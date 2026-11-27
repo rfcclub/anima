@@ -1,9 +1,10 @@
 import type { AgentMemoryEntry, MemoryScope } from "../../../src/memory/contract.ts";
-import { RoomCommitRejectedError } from "../../../src/identity-runtime/contract/remote-continuity.ts";
+import { ConsolidateRejectedError, RoomCommitRejectedError } from "../../../src/identity-runtime/contract/remote-continuity.ts";
 import { isCalendarDay } from "../../../src/shared-knowledge/calendar.ts";
 import {
   TenantIdentityRuntime,
   RuntimeDrainingError,
+  type TenantConsolidateInput,
   type TenantRecallInput,
   type TenantSubstrateLoadInput,
   type TenantRememberInput,
@@ -162,6 +163,13 @@ export function tenantIdentityRuntimeFetch(
           ...(body.since !== undefined ? { since: optionalDayField(body, "since") } : {}),
         }));
       }
+      if (url.pathname === "/identity-runtime/continuity/consolidate") {
+        const allowed = ["leaseId", "clientId", "sessionToken", "stateHash", "idempotencyKey", "batch"];
+        if (body.agentId !== undefined || Object.keys(body).some(key => !allowed.includes(key))) {
+          return Response.json({ error: "identity runtime consolidate input is invalid" }, { status: 400 });
+        }
+        return Response.json(await runtime.consolidate(consolidateInput(body)));
+      }
       if (url.pathname === "/identity-runtime/shared/commit-room") {
         const allowed = ["leaseId", "clientId", "sessionToken", "stateHash", "placeId", "conversationId", "requestKey", "text"];
         let input;
@@ -282,6 +290,34 @@ function substrateLoadInput(agentId: string, body: Record<string, unknown>): Ten
   };
 }
 
+function consolidateInput(body: Record<string, unknown>): TenantConsolidateInput {
+  const batch = body.batch;
+  if (!isRecord(batch)) throw new ConsolidateRejectedError("remote consolidate batch is invalid");
+  const candidates = batch.candidates;
+  if (candidates !== undefined && !Array.isArray(candidates)) {
+    throw new ConsolidateRejectedError("remote consolidate candidates are invalid");
+  }
+  return {
+    leaseId: stringField(body, "leaseId"),
+    clientId: stringField(body, "clientId"),
+    sessionToken: stringField(body, "sessionToken"),
+    stateHash: stringField(body, "stateHash"),
+    idempotencyKey: stringField(body, "idempotencyKey"),
+    batch: {
+      sessionId: typeof batch.sessionId === "string" ? batch.sessionId : "",
+      sequence: typeof batch.sequence === "number" ? batch.sequence : Number.NaN,
+      summary: typeof batch.summary === "string" ? batch.summary : "",
+      ...(candidates !== undefined ? {
+        candidates: (candidates as unknown[]).map((candidate) => isRecord(candidate) ? {
+          claim: typeof candidate.claim === "string" ? candidate.claim : "",
+          evidence: typeof candidate.evidence === "string" ? candidate.evidence : "",
+          confidence: typeof candidate.confidence === "number" ? candidate.confidence : Number.NaN,
+        } : { claim: "", evidence: "", confidence: Number.NaN }),
+      } : {}),
+    },
+  };
+}
+
 function recallInput(body: Record<string, unknown>): TenantRecallInput {
   return {
     leaseId: stringField(body, "leaseId"),
@@ -344,6 +380,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function statusFor(error: unknown): number {
   if (error instanceof RuntimeDrainingError) return 503;
+  // A proven pre-write refusal (bad batch, over the cap, out of scope, stale
+  // state) wrote nothing, so it is the client's to fix; a dead session or
+  // expired lease is an admission failure.
+  if (error instanceof ConsolidateRejectedError) {
+    return error.message.includes("unavailable") ? 401 : 400;
+  }
   if (!(error instanceof Error)) return 409;
   if (error.message.endsWith(" is invalid")) return 400;
   if (error.message.endsWith(" calendar day")) return 400;
