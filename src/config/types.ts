@@ -77,6 +77,10 @@ export interface SessionConfig {
   maxTokens?: number;
   /** Token budget for the substrate section of the compiled prompt (default 2000). */
   substrateViewMaxTokens?: number;
+  /** End this agent's idle conversational sessions after the nightly consolidation. Default true. */
+  resetAfterDream?: boolean;
+  /** Idle threshold for that reset; a session with a newer turn is left alone. Default 30 minutes. */
+  resetIdleMs?: number;
 }
 
 export interface BootConfig {
@@ -235,6 +239,8 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
       idleTimeoutMs: readNumber(session, "session.idleTimeoutMs"),
       maxTokens: readNumber(session, "session.maxTokens"),
       substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
+      resetAfterDream: readOptionalBoolean(session, "session.resetAfterDream"),
+      resetIdleMs: readNumber(session, "session.resetIdleMs"),
     },
     boot: {
       gene,
