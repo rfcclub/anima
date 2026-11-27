@@ -6,18 +6,34 @@ import {
   type AcpTurnRequest,
 } from "../../src/acp/stdio-adapter";
 
-/** Feeds JSON-RPC lines in and records JSON-RPC lines out. */
+/**
+ * Feeds JSON-RPC lines in and records JSON-RPC lines out.
+ *
+ * `send` mirrors a stdin reader: it hands the line to the adapter and returns
+ * without waiting for the turn, then `idle()` waits for the adapter to finish
+ * whatever it started. The reader never awaits a turn, so `session/cancel` can
+ * arrive while a prompt is running.
+ */
 function harness(host: AcpHost) {
   const out: Array<Record<string, unknown>> = [];
   const adapter = new AcpStdioAdapter({
     host,
     write: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
   });
+  const raw = (message: unknown) => adapter.handleLine(JSON.stringify(message));
   return {
     adapter,
     out,
-    send: (message: unknown) => adapter.handleLine(JSON.stringify(message)),
-    request: (id: number | string, method: string, params?: unknown) => adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id, method, params })),
+    /** Dispatch without awaiting the request, then wait for the adapter to go idle. */
+    send: async (message: unknown) => {
+      raw(message);
+      await adapter.idle();
+    },
+    request: async (id: number | string, method: string, params?: unknown) =>
+      raw({ jsonrpc: "2.0", id, method, params }),
+    /** Dispatch without waiting at all, for ordering cancel behind a running turn. */
+    dispatch: (message: unknown) => raw(message),
+    idle: () => adapter.idle(),
   };
 }
 
@@ -39,10 +55,13 @@ function host(overrides: Partial<AcpHost> = {}): AcpHost & { prompts: AcpTurnReq
   };
 }
 
+const FRAMES = (out: Array<Record<string, unknown>>) =>
+  out.map((line) => JSON.stringify(line)).join("\n");
+
 describe("ACP stdio adapter: the four methods the prototype must answer", () => {
   test("initialize advertises the protocol version and no client file-system access", async () => {
-    const { request, out } = harness(host());
-    await request(1, "initialize", { protocolVersion: 1, clientCapabilities: {} });
+    const { send, out } = harness(host());
+    await send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
     const reply = out.at(-1) as { result: { protocolVersion: number; agentCapabilities: Record<string, unknown> } };
     expect(reply.result.protocolVersion).toBe(1);
     // The client must not be told it may read or write the local file system.
@@ -51,25 +70,25 @@ describe("ACP stdio adapter: the four methods the prototype must answer", () => 
   });
 
   test("session/new returns a session handle and never an absolute path", async () => {
-    const { request, out } = harness(host());
-    await request(2, "session/new", { cwd: "/home/user/rooms/agent-a", mcpServers: [] });
+    const { send, out } = harness(host());
+    await send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: "/home/user/rooms/agent-a", mcpServers: [] } });
     const reply = out.at(-1) as { result: { sessionId: string } };
     expect(reply.result.sessionId).toBe("s-1");
     expect(JSON.stringify(reply)).not.toContain("/home/user");
   });
 
   test("session/prompt streams one agent_message_chunk and ends the turn", async () => {
-    const { request, out } = harness(host());
-    await request(30, "session/new", {});
-    await request(3, "session/prompt", { sessionId: "s-1", prompt: [{ type: "text", text: "hi" }] });
+    const { send, out } = harness(host());
+    await send({ jsonrpc: "2.0", id: 30, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "hi" }] } });
     const updates = out.filter((line) => line.method === "session/update") as Array<{ params: { update: { sessionUpdate: string } } }>;
     expect(updates.map((line) => line.params.update.sessionUpdate)).toEqual(["agent_message_chunk"]);
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
   });
 
-  test("session/cancel aborts the in-flight prompt and the turn reports cancelled", async () => {
+  test("a sequential reader still reads session/cancel while a prompt is running", async () => {
     let aborted = false;
-    const cancelled = host({
+    const slow = host({
       prompt: async (request) => {
         await new Promise<void>((resolve) => {
           request.signal.addEventListener("abort", () => {
@@ -80,17 +99,57 @@ describe("ACP stdio adapter: the four methods the prototype must answer", () => 
         return { stopReason: request.signal.aborted ? "cancelled" : "end_turn" };
       },
     });
-    const { request, out } = harness(cancelled);
+    const { dispatch, idle, request, out } = harness(slow);
     await request(40, "session/new", {});
-    const pending = request(4, "session/prompt", { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] });
-    await request(5, "session/cancel", { sessionId: "s-1" });
-    await pending;
+    await idle();
+    // A stdin reader hands each line to the adapter and immediately reads the
+    // next one: the prompt line must not hold the reader.
+    dispatch({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
     expect(aborted).toBe(true);
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 4, result: { stopReason: "cancelled" } });
   });
 
-  test("a permission request is a session/request_permission the client answers, not an auto-allow", async () => {
+  test("session/cancel settles an outstanding permission request", async () => {
     const replies: Array<{ outcome: { outcome: string } }> = [];
+    let asked = 0;
+    const asking = host({
+      prompt: async (request) => {
+        // Only the first turn asks: the second turn is the one that proves the
+        // session is usable again, so it must not block on a prompt nobody answers.
+        if (asked++ > 0) return { stopReason: "end_turn" };
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-1", title: "write file", kind: "edit" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        replies.push(decision);
+        return { stopReason: request.signal.aborted ? "cancelled" : "end_turn" };
+      },
+    });
+    const { dispatch, idle, out } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 50, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 6, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    await Bun.sleep(0);
+    expect(out.some((line) => line.method === "session/request_permission")).toBe(true);
+    // The client never answers: the editor shows the prompt and the user hits cancel.
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
+    expect(replies).toEqual([{ outcome: { outcome: "cancelled" } }]);
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 6, result: { stopReason: "cancelled" } });
+    // The session is usable again after the cancelled turn.
+    await dispatch({ jsonrpc: "2.0", id: 7, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "again" }] } });
+    await idle();
+    expect(out.filter((line) => line.id === 7 && "result" in line)).toHaveLength(1);
+  });
+
+  test("a permission request is a session/request_permission the client answers, not an auto-allow", async () => {
+    const replies: Array<{ outcome: { outcome: string; optionId?: string } }> = [];
     const asking = host({
       prompt: async (request) => {
         const decision = await request.requestPermission({
@@ -104,30 +163,146 @@ describe("ACP stdio adapter: the four methods the prototype must answer", () => 
         return { stopReason: "end_turn" };
       },
     });
-    const { request, out, adapter } = harness(asking);
-    await request(50, "session/new", {});
-    const pending = request(6, "session/prompt", { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 51, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 8, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
     await Bun.sleep(0);
     const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
     expect(ask).toBeDefined();
-    adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "reject" } } }));
-    await pending;
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "reject" } } }));
+    await idle();
     expect(replies).toEqual([{ outcome: { outcome: "selected", optionId: "reject" } }]);
   });
 
   test("client file-system and terminal methods are refused, so no local path is served", async () => {
-    const { request, out } = harness(host());
-    await request(7, "fs/read_text_file", { sessionId: "s-1", path: "/etc/passwd" });
+    const { send, out } = harness(host());
+    await send({ jsonrpc: "2.0", id: 9, method: "fs/read_text_file", params: { sessionId: "s-1", path: "/etc/passwd" } });
     const reply = out.at(-1) as { error?: { code: number; message: string } };
     expect(reply.error?.code).toBe(-32601);
     expect(JSON.stringify(reply)).not.toContain("/etc/passwd");
   });
 
   test("a payload that mentions an absolute path is refused at session/new", async () => {
-    const { request, out } = harness(host());
-    await request(8, "session/new", { cwd: "/Users/user/substrate/agent-a" });
+    const { send, out } = harness(host());
+    await send({ jsonrpc: "2.0", id: 10, method: "session/new", params: { cwd: "/Users/user/substrate/agent-a" } });
     const reply = out.at(-1) as { error?: { code: number } };
     expect(reply.error?.code).toBe(-32602);
+  });
+});
+
+describe("ACP stdio adapter: client frames carry only projected fields", () => {
+  test("updates are projected to the documented fields, and no private value reaches a frame", async () => {
+    const leaky = host({
+      prompt: async (request) => {
+        request.onUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "wrote to /home/user/rooms/agent-a/notes.md" },
+          // Fields outside the projection must not be forwarded.
+          substrate: "SUBSTRATE-FIXTURE-VALUE",
+          providerToken: "TOKEN-FIXTURE-VALUE",
+        });
+        request.onUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "t-1",
+          title: "read /Users/user/substrate/agent-a/secret.md",
+          kind: "read",
+          status: "pending",
+          rawInput: { path: "/Users/user/substrate/agent-a/secret.md", note: "SUBSTRATE-FIXTURE-VALUE" },
+        });
+        request.onUpdate({
+          // An update type the prototype does not map is dropped, not passed through.
+          sessionUpdate: "plan",
+          entries: [{ content: "SUBSTRATE-FIXTURE-VALUE" }],
+        });
+        return { stopReason: "end_turn" };
+      },
+    });
+    const { send, out } = harness(leaky);
+    await send({ jsonrpc: "2.0", id: 60, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 11, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "go" }] } });
+    const frames = FRAMES(out);
+    expect(frames).not.toContain("SUBSTRATE-FIXTURE-VALUE");
+    expect(frames).not.toContain("TOKEN-FIXTURE-VALUE");
+    expect(frames).not.toContain("/home/user");
+    expect(frames).not.toContain("/Users/user");
+    const updates = out.filter((line) => line.method === "session/update") as Array<{
+      params: { update: Record<string, unknown> & { content?: { text?: string } } };
+    }>;
+    expect(updates.map((line) => line.params.update.sessionUpdate)).toEqual(["agent_message_chunk", "tool_call"]);
+    expect(Object.keys(updates[1].params.update).sort()).toEqual(["kind", "sessionUpdate", "status", "title", "toolCallId"]);
+    expect(updates[0].params.update.content?.text).toContain("<path>");
+  });
+
+  test("permission requests are projected, so a denied tool stays denied and no private path is sent", async () => {
+    const asking = host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: {
+            toolCallId: "t-2",
+            title: "write /home/user/rooms/agent-a/substrate/notes.md",
+            kind: "edit",
+            rawInput: { path: "/home/user/rooms/agent-a/substrate/notes.md", value: "SUBSTRATE-FIXTURE-VALUE" },
+          },
+          options: [
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+          ],
+        });
+        // A client "Allow" is the answer to the existing policy gate's request:
+        // it never widens the policy, so a denied tool stays denied.
+        return { stopReason: decision.outcome.optionId === "allow" ? "end_turn" : "refusal" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 61, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 12, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    await Bun.sleep(0);
+    const frames = FRAMES(out);
+    expect(frames).not.toContain("SUBSTRATE-FIXTURE-VALUE");
+    expect(frames).not.toContain("/home/user");
+    const ask = out.find((line) => line.method === "session/request_permission") as {
+      id: number;
+      params: { toolCall: Record<string, unknown>; options: Array<Record<string, unknown>> };
+    };
+    // Only the documented permission fields are forwarded: no tool input, no path.
+    expect(Object.keys(ask.params.toolCall).sort()).toEqual(["kind", "title", "toolCallId"]);
+    expect(ask.params.options.every((option) => Object.keys(option).sort().join(",") === "kind,name,optionId")).toBe(true);
+    expect(ask.params.toolCall.title).toContain("<path>");
+
+    // The client rejects the tool. The host's policy decision is what the turn
+    // reports: a client answer can only choose among the options that the
+    // existing gate offered, it cannot widen them.
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "reject" } } }));
+    await idle();
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 12, result: { stopReason: "refusal" } });
+  });
+
+  test("a throwing host.cancel does not break the read loop", async () => {
+    const broken = host({
+      prompt: async (request) => {
+        await new Promise<void>((resolve) => {
+          request.signal.addEventListener("abort", () => resolve());
+        });
+        return { stopReason: "cancelled" };
+      },
+      cancel: () => {
+        throw new Error("host cancel failed");
+      },
+    });
+    const { dispatch, idle, out } = harness(broken);
+    await dispatch({ jsonrpc: "2.0", id: 62, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 13, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
+    // The adapter still answers the turn, and stays usable afterwards.
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 13, result: { stopReason: "cancelled" } });
+    dispatch({ jsonrpc: "2.0", id: 14, method: "initialize", params: {} });
+    await idle();
+    expect(out.at(-1)).toMatchObject({ id: 14 });
   });
 });
 

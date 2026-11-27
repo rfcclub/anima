@@ -25,18 +25,32 @@ Consuming ACP (ANIMA as an ACP client driving other harnesses) is **not adopted*
 ## Prototype
 
 `src/acp/stdio-adapter.ts` is a throwaway stdio adapter: JSON-RPC lines in, JSON-RPC lines out,
-with all room behaviour behind an `AcpHost` seam. `__tests__/acp/stdio-adapter.test.ts` pins the
-behaviour the mapping claims. Measured:
+with all room behaviour behind an `AcpHost` seam. `test/fixtures/acp-eval-agent.ts` binds it to a
+process's real stdin/stdout behind `ANIMA_ACP_AGENT`, and that subprocess is what the wire tests
+drive. Measured:
 
 | Behaviour | Result |
 | --- | --- |
 | `initialize` | advertises protocol version `1`, `loadSession: false`, no `fs` capability |
 | `session/new` | returns only a `sessionId`; the client's `cwd` is never echoed |
 | `session/prompt` | streams `session/update` notifications, then one `stopReason` |
-| `session/cancel` | aborts the in-flight prompt; the turn resolves with `stopReason: "cancelled"` |
-| `session/request_permission` | sent to the client with no default; the client's answer is passed through |
+| `session/cancel` | aborts the in-flight turn; the prompt request gets `stopReason: "cancelled"` |
+| `session/cancel` while a permission prompt is pending | settles the pending prompt with `cancelled`, ends the turn, and the same session accepts the next prompt |
+| a stdin reader that does not await a prompt | still reads the `session/cancel` line behind it (no reader deadlock) |
+| `session/request_permission` | sent to the client with no default; only the client's answer to that request id settles it |
 | `fs/*`, `terminal/*`, `session/load` | answered `-32601` (method not found), params never echoed |
 | `session/new` with a substrate/secrets segment in `cwd` | refused `-32602` |
+| a host cancel that throws | does not break the read loop; the turn still ends |
+
+Two suites measure this: `__tests__/acp/stdio-subprocess.test.ts` spawns the fixture as a
+subprocess and speaks newline-delimited JSON-RPC over its pipes (handshake, session, streamed
+prompt, cancel, cancel-during-permission, and a scan of every frame for absolute paths);
+`__tests__/acp/stdio-adapter.test.ts` pins the mapping and the field projection in-process.
+
+**Not measured: a real editor.** No ACP client was available in the environment this was written
+in (no network, no editor, no ACP client library installed), so the external half of the wire is a
+test client, not Zed or another editor. That is the gap this note does not close: the protocol
+mapping and the stdio framing are measured, a specific editor's quirks are not.
 
 The adapter does not load the agent, does not read the substrate, does not touch the file system
 and does not run a provider call itself. That is deliberate: it is enough to test the mapping
@@ -54,8 +68,8 @@ session for one agent, with the agent's `policy` applied by `executeTool`.
 | `session/new` | open a `SessionManager` session for the configured agent (the `talk` channel equivalent). `mcpServers` from the client are ignored: ANIMA starts none of them. The returned handle is an opaque ANIMA session id, never a path. |
 | `session/prompt` | one room turn: the text blocks become the user message, `AgentSession.runStream` runs the turn, and each provider text chunk becomes an `agent_message_chunk` update. The terminal `stopReason` is `end_turn`. |
 | `session/update` (agent → client) | provider text chunks (`agent_message_chunk`) and tool activity (`tool_call`) from the existing turn event stream. No new event source. |
-| `session/cancel` | abort the `AbortSignal` the turn already accepts (`RunAgentSessionOptions.signal`). The turn's `stopReason` becomes `cancelled`. |
-| `session/request_permission` | the ACP view of the existing policy gate: `checkPolicy` / `createAutoGuard` decides, and the ACP options are the *decision request*. A deny at the policy gate is never upgraded to an allow because a client clicked Allow. |
+| `session/cancel` | abort the `AbortSignal` the turn already accepts (`RunAgentSessionOptions.signal`), and settle any outstanding permission prompt with a `cancelled` outcome so the turn can finish. The prompt request's `stopReason` becomes `cancelled`. |
+| `session/request_permission` | a display of the existing policy gate, not a second gate. Today the gate is `checkPolicy` (path and denied-pattern rules) plus `createAutoGuard`, which is an existing allowlist check over `policy.allowedTools` that appends a `tool_blocked` event; neither is an interactive approval hook. ACP therefore has nothing to *ask* in this prototype, and a client's Allow can never widen the policy. Wiring the prompt to a real decision is follow-up work. |
 | `fs/read_text_file`, `fs/write_text_file`, `terminal/*` | not implemented, and refused rather than advertised. ANIMA tool handlers reach the file system only through `executeTool` and the agent's policy; the client gets neither. |
 | `session/load` | not implemented. Resuming an old session is a session-store concern, not a protocol concern. |
 
@@ -64,14 +78,27 @@ session for one agent, with the agent's `policy` applied by `executeTool`.
 - **Identity.** A session's agent is fixed by `ANIMA_ACP_AGENT` and validated as an agent name
   (`/^[a-z0-9][a-z0-9_-]*$/`), so a client cannot address another room or pass a path where an
   agent belongs. The client's `cwd` is metadata only and is never used to locate anything.
-- **Permissions.** Allowed tools come from the agent's configured `policy.allowedTools`. An ACP
-  permission request is how a policy *deny* or an `auto`-mode *unknown tool* is surfaced to the
-  human in the editor; it is not a second gate that can widen the policy. Where the policy says
-  no, the turn says no.
-- **Paths and substrate.** The adapter refuses a `session/new` whose `cwd` names a protected
-  segment (`substrate`, `secrets`, `credentials`, `providers.d`, `.ssh`, `.anima`, `.config`),
-  refuses `fs/*` and `terminal/*` outright, and never echoes client-supplied params in an error.
-  An agent's room directory and its substrate therefore never appear on the wire.
+- **Permissions.** Allowed tools come from the agent's configured `policy.allowedTools`, checked
+  by the existing `createAutoGuard` allowlist and `checkPolicy` rules. Neither is an interactive
+  approval hook, so this prototype has no policy decision to forward; the permission request is
+  protocol plumbing that a follow-up would wire to the gate. What is already true, and tested: a
+  client answer is only ever the answer to the request the adapter sent, so an Allow cannot widen
+  the policy, and a denied tool stays denied.
+- **Paths and substrate, in both directions.** Input: the adapter refuses a `session/new` whose
+  `cwd` names a protected segment (`substrate`, `secrets`, `credentials`, `providers.d`, `.ssh`,
+  `.anima`, `.config`), refuses `fs/*` and `terminal/*` outright, and never echoes
+  client-supplied params in an error. Output: every frame is built from a projection, not from
+  the host's object — `session/update` forwards only `agent_message_chunk` text and
+  `tool_call` id/title/kind/status, `session/request_permission` forwards only the tool-call
+  identity and the option list, so a tool's input, a token or a substrate value attached to a
+  host update has no field to travel in. Text that does reach the client has absolute paths
+  replaced with `<path>`.
+- **What that projection is not.** It is a bounded, best-effort filter, not a proof: it is a
+  regular expression over free text plus an allowlist of fields. Text that names a path in a form
+  the expression does not match, or a private value that a host puts into a `title` or a message
+  chunk, can still reach the client. The follow-up must replace the regex with a projection the
+  host composes (the host never hands the adapter text it has not classified), and must keep
+  tests proving that a denied tool stays denied and that fixture secrets never appear in a frame.
 
 ## What could not be mapped
 
@@ -113,6 +140,9 @@ If editors stop adopting ACP, the cost of removal is the adapter file and its te
 
 Ship the adapter for one agent behind `ANIMA_ACP_AGENT`, add a stdio entry point that wires
 `AcpHost` to `AgentSession`/`SessionManager`, and test: session creation, a streamed prompt,
-cancellation, a policy-denied tool surfaced as a permission request, and that no absolute path or
-substrate content appears in any frame. Nothing in that follow-up may change how identity or
-permissions are decided.
+cancellation (including while a permission prompt is pending), a policy-denied tool surfaced as a
+permission request, and that no absolute path or substrate content appears in any frame. Two
+things must be required rather than assumed: an explicit client-facing field projection for every
+frame (not a regex over host text), and a run against a named, versioned editor or unmodified ACP
+client, since only in-process and subprocess test clients were measured here. Nothing in that
+follow-up may change how identity or permissions are decided.

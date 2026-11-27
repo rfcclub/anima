@@ -13,7 +13,12 @@
  *   answered with "method not found", so the client is never told this agent
  *   can read or write local files;
  * - a permission prompt is a request to the client with no default; the host
- *   decides what to do with the answer.
+ *   decides what to do with the answer;
+ * - every frame is a projection: only documented ACP fields are forwarded, and
+ *   absolute paths in host text are replaced with `<path>`, so nothing private
+ *   from a room turn reaches the client;
+ * - a `session/cancel` settles an outstanding permission prompt with a
+ *   `cancelled` outcome and leaves the session usable for the next prompt.
  */
 
 /** One `session/update` payload. The prototype emits text chunks and tool calls. */
@@ -71,6 +76,8 @@ const INVALID_REQUEST = -32600;
 const PARSE_ERROR = -32700;
 const INTERNAL_ERROR = -32603;
 
+const CANCELLED: AcpPermissionOutcome = { outcome: { outcome: "cancelled" } };
+
 /** Client methods that are refused rather than implemented. */
 const REFUSED_CLIENT_METHODS = new Set([
   "fs/read_text_file",
@@ -94,6 +101,15 @@ function protectedSegment(path: string): string | undefined {
   return path.split(/[\\/]+/).find((segment) => PROTECTED_SEGMENTS.has(segment.toLowerCase()));
 }
 
+/**
+ * Absolute paths never reach the client. A room turn can mention its own room
+ * directory or a substrate file in text or a tool title; those runs are
+ * replaced with `<path>` rather than forwarded.
+ */
+function redactPaths(text: string): string {
+  return text.replace(/(?:[A-Za-z]:)?(?:[\\/][^\s"'`)\]}>,;]*)+/g, "<path>");
+}
+
 /** Prompt content blocks to plain text. Only `text` blocks are used; others are ignored. */
 function promptText(blocks: unknown): string | undefined {
   if (!Array.isArray(blocks)) return undefined;
@@ -104,9 +120,60 @@ function promptText(blocks: unknown): string | undefined {
   return parts.length > 0 ? parts.join("\n") : undefined;
 }
 
+/**
+ * The update types the prototype maps, projected to their documented fields.
+ * Anything else is dropped: an unknown update must not become a passthrough for
+ * whatever the host happened to attach to it.
+ */
+function projectUpdate(update: AcpSessionUpdate): AcpSessionUpdate | undefined {
+  switch (update.sessionUpdate) {
+    case "agent_message_chunk": {
+      const content = update.content as { type?: unknown; text?: unknown } | null | undefined;
+      if (content?.type !== "text" || typeof content.text !== "string") return undefined;
+      return {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: redactPaths(content.text) },
+      };
+    }
+    case "tool_call": {
+      const projected: AcpSessionUpdate = {
+        sessionUpdate: "tool_call",
+        toolCallId: typeof update.toolCallId === "string" ? update.toolCallId : "",
+        title: typeof update.title === "string" ? redactPaths(update.title) : "",
+      };
+      if (typeof update.kind === "string") projected.kind = update.kind;
+      if (typeof update.status === "string") projected.status = update.status;
+      return projected;
+    }
+    default:
+      return undefined;
+  }
+}
+
+/** The permission prompt is projected too: the client sees the tool, not its input. */
+function projectPermission(request: AcpPermissionRequest): AcpPermissionRequest {
+  const toolCall: AcpPermissionRequest["toolCall"] = {
+    toolCallId: request.toolCall.toolCallId,
+    title: redactPaths(request.toolCall.title),
+  };
+  if (typeof request.toolCall.kind === "string") toolCall.kind = request.toolCall.kind;
+  const options = request.options.map((option) => ({
+    optionId: option.optionId,
+    name: option.name,
+    kind: option.kind,
+  }));
+  return { toolCall, options };
+}
+
+interface PendingPermission {
+  settle(outcome: AcpPermissionOutcome): void;
+}
+
 interface Session {
   id: string;
   controller?: AbortController;
+  /** Permission prompts the client has not answered yet, settled on cancel. */
+  pendingPermissions: Set<PendingPermission>;
 }
 
 /** One JSON-RPC message, in or out. Only the fields the prototype uses. */
@@ -125,6 +192,8 @@ export class AcpStdioAdapter {
   private readonly nextRequestId: () => number;
   private readonly sessions = new Map<string, Session>();
   private readonly pending = new Map<number | string, (message: RpcMessage) => void>();
+  /** Requests still running. `handleLine` never holds a reader on these. */
+  private readonly inflight = new Set<Promise<void>>();
 
   constructor(options: AcpStdioAdapterOptions) {
     this.host = options.host;
@@ -133,25 +202,43 @@ export class AcpStdioAdapter {
     this.nextRequestId = options.nextRequestId ?? (() => ++requestId);
   }
 
-  /** Handle one line of client input. Resolves when the answer has been written. */
-  async handleLine(line: string): Promise<void> {
+  /**
+   * Handle one line of client input. The request is dispatched without being
+   * awaited, so a reader that does `for each line: handleLine(line)` still
+   * reads the next line — in particular `session/cancel` during a prompt.
+   * Callers that need to wait use `idle()`.
+   */
+  handleLine(line: string): Promise<void> {
     let message: RpcMessage;
     try {
       message = JSON.parse(line) as RpcMessage;
     } catch {
       this.writeError(null, PARSE_ERROR, "invalid JSON");
-      return;
+      return Promise.resolve();
     }
     if (typeof message !== "object" || message === null) {
       this.writeError(null, INVALID_REQUEST, "invalid request");
-      return;
+      return Promise.resolve();
     }
     // A message without a method is the client answering a request of ours.
     if (message.method === undefined) {
       this.settle(message);
-      return;
+      return Promise.resolve();
     }
-    await this.handleRequest(message);
+    const task = this.handleRequest(message).catch(() => {
+      // A failing handler must not end the read loop; the reply, if any, is written already.
+    });
+    this.inflight.add(task);
+    return task.finally(() => {
+      this.inflight.delete(task);
+    });
+  }
+
+  /** Wait until every dispatched request and turn has finished. */
+  async idle(): Promise<void> {
+    while (this.inflight.size > 0) {
+      await Promise.allSettled([...this.inflight]);
+    }
   }
 
   private settle(message: RpcMessage): void {
@@ -219,7 +306,7 @@ export class AcpStdioAdapter {
     }
     try {
       const { sessionId } = await this.host.newSession();
-      this.sessions.set(sessionId, { id: sessionId });
+      this.sessions.set(sessionId, { id: sessionId, pendingPermissions: new Set() });
       // `mcpServers` is ignored: the prototype starts no client-supplied servers.
       this.writeResult(message.id ?? null, { sessionId });
     } catch {
@@ -252,13 +339,19 @@ export class AcpStdioAdapter {
         sessionId: session.id,
         prompt,
         signal: controller.signal,
-        onUpdate: (update) => this.writeNotification("session/update", { sessionId: session.id, update }),
-        requestPermission: (request) => this.requestPermission(session.id, request),
+        onUpdate: (update) => {
+          const projected = projectUpdate(update);
+          if (!projected) return;
+          this.writeNotification("session/update", { sessionId: session.id, update: projected });
+        },
+        requestPermission: (request) => this.requestPermission(session, request),
       });
       this.writeResult(id, { stopReason });
     } catch {
       this.writeError(id, INTERNAL_ERROR, "the turn failed");
     } finally {
+      // Any prompt the client never answered is cancelled with the turn.
+      this.cancelPendingPermissions(session);
       session.controller = undefined;
     }
   }
@@ -267,19 +360,41 @@ export class AcpStdioAdapter {
     const params = (message.params ?? {}) as { sessionId?: unknown };
     const session = typeof params.sessionId === "string" ? this.sessions.get(params.sessionId) : undefined;
     if (!session) return;
+    // Settle an outstanding permission prompt first: a turn blocked on the
+    // client's answer must not outlive the cancel.
+    this.cancelPendingPermissions(session);
     session.controller?.abort();
-    await this.host.cancel(session.id);
+    try {
+      await this.host.cancel(session.id);
+    } catch {
+      // A failing host cancel must not end the read loop or leave the turn stuck.
+    }
     // `session/cancel` is a notification in ACP; it has no reply even when it carries an id.
   }
 
-  private requestPermission(sessionId: string, request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
+  private cancelPendingPermissions(session: Session): void {
+    const outstanding = [...session.pendingPermissions];
+    session.pendingPermissions.clear();
+    for (const permission of outstanding) permission.settle(CANCELLED);
+  }
+
+  private requestPermission(session: Session, request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
     const id = this.nextRequestId();
     return new Promise<AcpPermissionOutcome>((resolve) => {
+      const pending: PendingPermission = {
+        settle: (outcome) => {
+          this.pending.delete(id);
+          resolve(outcome);
+        },
+      };
+      session.pendingPermissions.add(pending);
       this.pending.set(id, (message) => {
+        session.pendingPermissions.delete(pending);
+        // Only a well-formed answer is accepted; anything else is a cancel.
         const result = message.result as AcpPermissionOutcome | undefined;
-        resolve(result ?? { outcome: { outcome: "cancelled" } });
+        resolve(result?.outcome ? result : CANCELLED);
       });
-      this.writeNotification("session/request_permission", { sessionId, ...request }, id);
+      this.writeNotification("session/request_permission", { sessionId: session.id, ...projectPermission(request) }, id);
     });
   }
 
