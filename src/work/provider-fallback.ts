@@ -48,7 +48,9 @@ async function toResponse(gen: AsyncGenerator<ProviderChunk>): Promise<ProviderR
 
 function toChunks(res: ProviderResponse): ProviderChunk[] {
   const chunks: ProviderChunk[] = [];
-  const text = typeof res.message.content === "string" ? res.message.content : "";
+  const content = res.message.content;
+  const text = typeof content === "string" ? content
+    : Array.isArray(content) ? content.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text as string).join("") : "";
   if (text) chunks.push({ type: "text", content: text });
   for (const call of res.tool_calls ?? []) chunks.push({ type: "tool_call", tool_call: call });
   if (res.usage) {
@@ -70,6 +72,8 @@ export function withFallback(primary: Provider, fallback: FallbackTarget | undef
       hooks.onUnavailable?.(cause);
       throw error;
     }
+    // The turn may have been canceled while the fallback was being built: never dispatch it then.
+    if ((req as { signal?: AbortSignal }).signal?.aborted) throw error;
     hooks.onFallback?.(error);
     return provider.query({ ...req, model: fallback.model });
   };

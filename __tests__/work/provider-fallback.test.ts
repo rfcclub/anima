@@ -93,6 +93,37 @@ describe("work provider fallback", () => {
     expect(chunks.at(-1)?.usage).toEqual({ input_tokens: 3, output_tokens: 4 } as never);
   });
 
+  test("a turn canceled while the fallback is still being built never reaches the fallback", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const fb = ok("too late");
+    const slow = { model: "m", create: async () => { await gate; return fb; } };
+    const ctrl = new AbortController();
+    const pending = Promise.resolve(withFallback(failing("TIMEOUT"), slow).query({ ...req, signal: ctrl.signal } as ProviderRequest));
+    await new Promise((r) => setTimeout(r, 5));
+    ctrl.abort();
+    release();
+    await expect(pending).rejects.toThrow("TIMEOUT");
+    expect(fb.calls).toBe(0);
+  });
+
+  test("a whole-response fallback with content blocks keeps their text when streamed, and every chunk keeps its type", async () => {
+    const early: Provider = { name: "p", async *query() { throw new ProviderError("RATE_LIMITED", "p", "busy"); } };
+    const blocks: Provider = { name: "f", query: async () => ({ message: { role: "assistant", content: [{ type: "text", text: "one " }, { type: "image", url: "x" }, { type: "text", text: "two" }] }, usage: { input_tokens: 1, output_tokens: 1 } } as unknown as ProviderResponse) };
+    const chunks = await collect(withFallback(early, target(blocks)).query(req));
+    expect(chunks).toEqual([{ type: "text", content: "one two", usage: { input_tokens: 1, output_tokens: 1 } as never }]);
+  });
+
+  test("usage rides on the last real chunk without changing its type", async () => {
+    const early: Provider = { name: "p", async *query() { throw new ProviderError("RATE_LIMITED", "p", "busy"); } };
+    const call = { id: "c1", name: "read_file", arguments: "{}" };
+    const whole: Provider = { name: "f", query: async () => ({ message: { role: "assistant", content: "t" }, tool_calls: [call], usage: { input_tokens: 3, output_tokens: 4 } } as unknown as ProviderResponse) };
+    expect(await collect(withFallback(early, target(whole)).query(req))).toEqual([
+      { type: "text", content: "t" },
+      { type: "tool_call", tool_call: call as never, usage: { input_tokens: 3, output_tokens: 4 } as never },
+    ]);
+  });
+
   test("a whole-response primary can fall back to a streaming provider", async () => {
     const call = { id: "c1", name: "bash", arguments: "{}" };
     const stream: Provider = { name: "f", async *query() { yield { type: "text", content: "a" }; yield { type: "text", content: "b" }; yield { type: "tool_call", tool_call: call as never, usage: { input_tokens: 1, output_tokens: 2 } as never }; } };
