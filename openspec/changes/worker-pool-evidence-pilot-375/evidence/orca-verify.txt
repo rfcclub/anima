@@ -1,0 +1,5 @@
+⚠  phase.json not found — running in degraded mode (no state enforcement)
+
+✓ worker-pool-evidence-pilot-375
+  Coverage: 100% (9/9)
+  Verdict: PASS

@@ -1,0 +1,167 @@
+{
+  "verdict": "REVISE",
+  "trust_score": 80,
+  "risk_level": "MEDIUM",
+  "summary": "REVISE (trust_score=80, risk=MEDIUM): 3 blocking, 3 non-blocking, 0 fabricated",
+  "deterministic_findings": [
+    {
+      "type": "MISSING_EVIDENCE",
+      "severity": "HIGH",
+      "layer": "L3",
+      "source": "core",
+      "evidence": "Command failed with exit_code 1",
+      "required_fix": "Fix evidence path or snapshot",
+      "is_blocking": true,
+      "citation_status": "not_applicable"
+    },
+    {
+      "type": "MISSING_EVIDENCE",
+      "severity": "HIGH",
+      "layer": "L3",
+      "source": "core",
+      "evidence": "Command failed with exit_code 1",
+      "required_fix": "Fix evidence path or snapshot",
+      "is_blocking": true,
+      "citation_status": "not_applicable"
+    },
+    {
+      "type": "MISSING_EVIDENCE",
+      "severity": "HIGH",
+      "layer": "L3",
+      "source": "core",
+      "evidence": "Command failed with exit_code 1",
+      "required_fix": "Fix evidence path or snapshot",
+      "is_blocking": true,
+      "citation_status": "not_applicable"
+    },
+    {
+      "type": "SPEC_MISMATCH",
+      "severity": "MEDIUM",
+      "layer": "L1",
+      "source": "core",
+      "rule_id": "SV101",
+      "trust_deduction": 10,
+      "evidence": "Acceptance criterion not covered at execution level: \"**WHEN** a pool with spare capacity reserves for several sessions at once\"",
+      "suggested_fix": "Add a test or assertion covering: **WHEN** a pool with spare capacity reserves for several sessions at once",
+      "is_blocking": false,
+      "citation_status": "not_applicable"
+    },
+    {
+      "type": "SPEC_MISMATCH",
+      "severity": "MEDIUM",
+      "layer": "L1",
+      "source": "core",
+      "rule_id": "SV101",
+      "trust_deduction": 10,
+      "evidence": "Acceptance criterion not covered at execution level: \"**THEN** every session receives a distinct slot and the pool's snapshot shows on\"",
+      "suggested_fix": "Add a test or assertion covering: **THEN** every session receives a distinct slot and the pool's snapshot shows on",
+      "is_blocking": false,
+      "citation_status": "not_applicable"
+    },
+    {
+      "type": "OTHER",
+      "severity": "LOW",
+      "layer": "L2",
+      "source": "core",
+      "evidence": "L2 unreviewed — semantic issues may exist",
+      "is_blocking": false
+    }
+  ],
+  "llm_findings": [],
+  "blocking_issues": [
+    {
+      "type": "MISSING_EVIDENCE",
+      "severity": "HIGH",
+      "layer": "L3",
+      "source": "core",
+      "evidence": "Command failed with exit_code 1",
+      "required_fix": "Fix evidence path or snapshot",
+      "is_blocking": true,
+      "citation_status": "not_applicable"
+    },
+    {
+      "type": "MISSING_EVIDENCE",
+      "severity": "HIGH",
+      "layer": "L3",
+      "source": "core",
+      "evidence": "Command failed with exit_code 1",
+      "required_fix": "Fix evidence path or snapshot",
+      "is_blocking": true,
+      "citation_status": "not_applicable"
+    },
+    {
+      "type": "MISSING_EVIDENCE",
+      "severity": "HIGH",
+      "layer": "L3",
+      "source": "core",
+      "evidence": "Command failed with exit_code 1",
+      "required_fix": "Fix evidence path or snapshot",
+      "is_blocking": true,
+      "citation_status": "not_applicable"
+    }
+  ],
+  "non_blocking_issues": [
+    {
+      "type": "SPEC_MISMATCH",
+      "severity": "MEDIUM",
+      "layer": "L1",
+      "source": "core",
+      "rule_id": "SV101",
+      "trust_deduction": 10,
+      "evidence": "Acceptance criterion not covered at execution level: \"**WHEN** a pool with spare capacity reserves for several sessions at once\"",
+      "suggested_fix": "Add a test or assertion covering: **WHEN** a pool with spare capacity reserves for several sessions at once",
+      "is_blocking": false,
+      "citation_status": "not_applicable"
+    },
+    {
+      "type": "SPEC_MISMATCH",
+      "severity": "MEDIUM",
+      "layer": "L1",
+      "source": "core",
+      "rule_id": "SV101",
+      "trust_deduction": 10,
+      "evidence": "Acceptance criterion not covered at execution level: \"**THEN** every session receives a distinct slot and the pool's snapshot shows on\"",
+      "suggested_fix": "Add a test or assertion covering: **THEN** every session receives a distinct slot and the pool's snapshot shows on",
+      "is_blocking": false,
+      "citation_status": "not_applicable"
+    },
+    {
+      "type": "OTHER",
+      "severity": "LOW",
+      "layer": "L2",
+      "source": "core",
+      "evidence": "L2 unreviewed — semantic issues may exist",
+      "is_blocking": false
+    }
+  ],
+  "missing_evidence": [],
+  "assumptions_detected": [
+    "L2 (semantic correctness) not reviewed — no LLM reviewer registered"
+  ],
+  "advisory_notes": [],
+  "score_breakdown": {
+    "base": 100,
+    "issue_deductions": 20,
+    "missing_evidence_deductions": 0,
+    "risk_deductions": 5,
+    "overconfidence_deductions": 0,
+    "evidence_bonuses": 5,
+    "final": 80
+  },
+  "fabricated_evidence": [],
+  "next_action": "Return to producing agent with blocking_issues",
+  "version": "0.5.2",
+  "schema_version": "0.2.0",
+  "trust_memory_summary": {
+    "agent_id": "orca-agent",
+    "reliability_score": 59,
+    "drift_trend": "stable",
+    "review_count": 3,
+    "last_reviewed_at": 1795833315642
+  },
+  "bound_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "evidence_bound": {
+    "test_log_sha256": "bf4b39f944c3fdf22f6c200f979e0baa86c2eeb94f02d165ed839b4da6934582",
+    "build_log_sha256": null
+  }
+}

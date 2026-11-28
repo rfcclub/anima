@@ -1,0 +1,25 @@
+{
+  "orca-agent": [
+    {
+      "ts": 1795833246642,
+      "verdict": "REVISE",
+      "trust_score": 80,
+      "risk_level": "MEDIUM",
+      "blocking_count": 1
+    },
+    {
+      "ts": 1795833295580,
+      "verdict": "REVISE",
+      "trust_score": 80,
+      "risk_level": "MEDIUM",
+      "blocking_count": 1
+    },
+    {
+      "ts": 1795833315642,
+      "verdict": "REVISE",
+      "trust_score": 80,
+      "risk_level": "MEDIUM",
+      "blocking_count": 3
+    }
+  ]
+}

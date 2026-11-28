@@ -1,0 +1,170 @@
+{
+  "version": 1,
+  "mode": "executable",
+  "change": "worker-pool-evidence-pilot-375",
+  "timestamp": "2026-11-28T02:51:47.776Z",
+  "total_scenarios": 9,
+  "passing": 9,
+  "coverage": 1,
+  "threshold": 100,
+  "passed": true,
+  "execution_verified": true,
+  "execution": {
+    "version": 1,
+    "outcome": "green",
+    "source": {
+      "head": "362b98fe5172627871b61d8f4454145e32b98b29",
+      "diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "tree_sha256": "6a21e8982a76a9ad14b62af85949166b81788a305d658744c15b9e71f18d6055"
+    },
+    "tests": {
+      "__tests__/work/worker-pool.test.ts": "4f98a8a51013f6b285de52652de808ba2ae4d647d17f797c43001c84f3098733"
+    },
+    "runner": {
+      "entry": "/opt/homebrew/Cellar/bun/1.3.14/bin/bun",
+      "sha256": "e0c90ec15d33363e6b70713d56bc3b2c7585c17f40a0fe0f8fd9305901d4e233",
+      "version": "1.3.14",
+      "node_version": "v26.5.0",
+      "framework": "bun"
+    },
+    "selection": [
+      {
+        "id": "one-slot-one-session-every-concurrently-reserved-session-receives-a-distinct-slot",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "assertion": "worker pool: one slot, one session (SC-1) > every concurrently reserved session receives a distinct slot"
+      },
+      {
+        "id": "one-slot-one-session-reserving-the-same-session-twice-spends-one-slot",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "assertion": "worker pool: one slot, one session (SC-1) > reserving the same session twice returns the same slot and never spends a second one"
+      },
+      {
+        "id": "one-slot-one-session-a-full-pool-refuses-without-side-effects",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "assertion": "worker pool: a full pool refuses without side effects (SC-1) > a refusal consumes no session and leaves the waiting work's reservation state untouched"
+      },
+      {
+        "id": "no-slot-reused-without-proven-cessation-an-unproven-stop-quarantines-the-slot",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "assertion": "worker pool: no slot reused without proven cessation (SC-2) > an unproven stop quarantines the slot, so a full pool keeps refusing"
+      },
+      {
+        "id": "no-slot-reused-without-proven-cessation-a-slot-is-reused-only-after-positive-cessation-proof",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "assertion": "worker pool: no slot reused without proven cessation (SC-2) > a slot is reused only after positive cessation proof"
+      },
+      {
+        "id": "no-slot-reused-without-proven-cessation-a-restart-quarantines-every-occupied-slot",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "assertion": "worker pool: restart (SC-2) > a restored pool quarantines every slot that was occupied when the host died"
+      },
+      {
+        "id": "no-slot-reused-without-proven-cessation-a-real-host-process-snapshot-still-refuses-the-dead-slot",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "assertion": "worker pool: restart (SC-2) > a real bun process writes the snapshot; the restored pool still refuses the dead session's slot"
+      },
+      {
+        "id": "fresh-per-session-home-a-resumed-session-gets-a-new-home-with-no-marker-or-credential",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "assertion": "fresh per-session home (SC-3) > a resumed session gets a new HOME and inherits no readiness marker or credential"
+      },
+      {
+        "id": "inputs-are-checked-invalid-capacity-session-ids-and-snapshots-are-refused",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "assertion": "worker pool: inputs are checked (fail closed) > invalid capacity, session ids and snapshots are refused"
+      }
+    ],
+    "command": {
+      "executable": "/opt/homebrew/Cellar/bun/1.3.14/bin/bun",
+      "args": [
+        "test",
+        "./__tests__/work/worker-pool.test.ts",
+        "--preload",
+        "/Users/thoor/.anima/work/rfcclub/anima/wea547d554a/tmp/orca-bun-V1besA/orca-preload.js",
+        "--reporter=junit",
+        "--reporter-outfile=/Users/thoor/.anima/work/rfcclub/anima/wea547d554a/tmp/orca-bun-V1besA/report.xml"
+      ],
+      "exit_code": 0,
+      "stdout": "bun test v1.3.14 (0d9b296a)\n",
+      "stderr": "\n__tests__/work/worker-pool.test.ts:\n(pass) worker pool: one slot, one session (SC-1) > every concurrently reserved session receives a distinct slot [0.39ms]\n(pass) worker pool: one slot, one session (SC-1) > reserving the same session twice returns the same slot and never spends a second one [0.04ms]\n(pass) worker pool: a full pool refuses without side effects (SC-1) > a refusal consumes no session and leaves the waiting work's reservation state untouched [0.10ms]\n(pass) worker pool: no slot reused without proven cessation (SC-2) > an unproven stop quarantines the slot, so a full pool keeps refusing [0.04ms]\n(pass) worker pool: no slot reused without proven cessation (SC-2) > a slot is reused only after positive cessation proof [0.04ms]\n(pass) worker pool: restart (SC-2) > a restored pool quarantines every slot that was occupied when the host died [0.09ms]\n(pass) worker pool: restart (SC-2) > a real bun process writes the snapshot; the restored pool still refuses the dead session's slot [22.14ms]\n(pass) worker pool: inputs are checked (fail closed) > invalid capacity, session ids and snapshots are refused [0.34ms]\n(pass) fresh per-session home (SC-3) > a resumed session gets a new HOME and inherits no readiness marker or credential [628.35ms]\n\n 9 pass\n 0 fail\n 54 expect() calls\nRan 9 tests across 1 file. [669.00ms]\n"
+    },
+    "report": "{\"junit\":\"<?xml version=\\\"1.0\\\" encoding=\\\"UTF-8\\\"?>\\n<testsuites name=\\\"bun test\\\" tests=\\\"9\\\" assertions=\\\"54\\\" failures=\\\"0\\\" skipped=\\\"0\\\" time=\\\"0.669598\\\">\\n  <testsuite name=\\\"__tests__/work/worker-pool.test.ts\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" tests=\\\"9\\\" assertions=\\\"54\\\" failures=\\\"0\\\" skipped=\\\"0\\\" time=\\\"0\\\" hostname=\\\"Nams-Mac-mini.local\\\">\\n    <testsuite name=\\\"worker pool: one slot, one session (SC-1)\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"12\\\" tests=\\\"2\\\" assertions=\\\"10\\\" failures=\\\"0\\\" skipped=\\\"0\\\" time=\\\"0\\\" hostname=\\\"Nams-Mac-mini.local\\\">\\n      <testcase name=\\\"every concurrently reserved session receives a distinct slot\\\" classname=\\\"worker pool: one slot, one session (SC-1)\\\" time=\\\"0.000394\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"13\\\" assertions=\\\"5\\\" />\\n      <testcase name=\\\"reserving the same session twice returns the same slot and never spends a second one\\\" classname=\\\"worker pool: one slot, one session (SC-1)\\\" time=\\\"0.000042\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"27\\\" assertions=\\\"5\\\" />\\n    </testsuite>\\n    <testsuite name=\\\"worker pool: a full pool refuses without side effects (SC-1)\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"41\\\" tests=\\\"1\\\" assertions=\\\"5\\\" failures=\\\"0\\\" skipped=\\\"0\\\" time=\\\"0\\\" hostname=\\\"Nams-Mac-mini.local\\\">\\n      <testcase name=\\\"a refusal consumes no session and leaves the waiting work&apos;s reservation state untouched\\\" classname=\\\"worker pool: a full pool refuses without side effects (SC-1)\\\" time=\\\"0.0001\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"42\\\" assertions=\\\"5\\\" />\\n    </testsuite>\\n    <testsuite name=\\\"worker pool: no slot reused without proven cessation (SC-2)\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"60\\\" tests=\\\"2\\\" assertions=\\\"8\\\" failures=\\\"0\\\" skipped=\\\"0\\\" time=\\\"0\\\" hostname=\\\"Nams-Mac-mini.local\\\">\\n      <testcase name=\\\"an unproven stop quarantines the slot, so a full pool keeps refusing\\\" classname=\\\"worker pool: no slot reused without proven cessation (SC-2)\\\" time=\\\"0.000043\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"61\\\" assertions=\\\"4\\\" />\\n      <testcase name=\\\"a slot is reused only after positive cessation proof\\\" classname=\\\"worker pool: no slot reused without proven cessation (SC-2)\\\" time=\\\"0.000037\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"72\\\" assertions=\\\"4\\\" />\\n    </testsuite>\\n    <testsuite name=\\\"worker pool: restart (SC-2)\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"84\\\" tests=\\\"2\\\" assertions=\\\"9\\\" failures=\\\"0\\\" skipped=\\\"0\\\" time=\\\"0.022\\\" hostname=\\\"Nams-Mac-mini.local\\\">\\n      <testcase name=\\\"a restored pool quarantines every slot that was occupied when the host died\\\" classname=\\\"worker pool: restart (SC-2)\\\" time=\\\"0.000087\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"85\\\" assertions=\\\"4\\\" />\\n      <testcase name=\\\"a real bun process writes the snapshot; the restored pool still refuses the dead session&apos;s slot\\\" classname=\\\"worker pool: restart (SC-2)\\\" time=\\\"0.022137\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"102\\\" assertions=\\\"5\\\" />\\n    </testsuite>\\n    <testsuite name=\\\"worker pool: inputs are checked (fail closed)\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"133\\\" tests=\\\"1\\\" assertions=\\\"13\\\" failures=\\\"0\\\" skipped=\\\"0\\\" time=\\\"0\\\" hostname=\\\"Nams-Mac-mini.local\\\">\\n      <testcase name=\\\"invalid capacity, session ids and snapshots are refused\\\" classname=\\\"worker pool: inputs are checked (fail closed)\\\" time=\\\"0.000335\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"134\\\" assertions=\\\"13\\\" />\\n    </testsuite>\\n    <testsuite name=\\\"fresh per-session home (SC-3)\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"160\\\" tests=\\\"1\\\" assertions=\\\"9\\\" failures=\\\"0\\\" skipped=\\\"0\\\" time=\\\"0.628\\\" hostname=\\\"Nams-Mac-mini.local\\\">\\n      <testcase name=\\\"a resumed session gets a new HOME and inherits no readiness marker or credential\\\" classname=\\\"fresh per-session home (SC-3)\\\" time=\\\"0.628349\\\" file=\\\"__tests__/work/worker-pool.test.ts\\\" line=\\\"161\\\" assertions=\\\"9\\\" />\\n    </testsuite>\\n  </testsuite>\\n</testsuites>\\n\",\"stderr\":\"\\n__tests__/work/worker-pool.test.ts:\\n(pass) worker pool: one slot, one session (SC-1) > every concurrently reserved session receives a distinct slot [0.39ms]\\n(pass) worker pool: one slot, one session (SC-1) > reserving the same session twice returns the same slot and never spends a second one [0.04ms]\\n(pass) worker pool: a full pool refuses without side effects (SC-1) > a refusal consumes no session and leaves the waiting work's reservation state untouched [0.10ms]\\n(pass) worker pool: no slot reused without proven cessation (SC-2) > an unproven stop quarantines the slot, so a full pool keeps refusing [0.04ms]\\n(pass) worker pool: no slot reused without proven cessation (SC-2) > a slot is reused only after positive cessation proof [0.04ms]\\n(pass) worker pool: restart (SC-2) > a restored pool quarantines every slot that was occupied when the host died [0.09ms]\\n(pass) worker pool: restart (SC-2) > a real bun process writes the snapshot; the restored pool still refuses the dead session's slot [22.14ms]\\n(pass) worker pool: inputs are checked (fail closed) > invalid capacity, session ids and snapshots are refused [0.34ms]\\n(pass) fresh per-session home (SC-3) > a resumed session gets a new HOME and inherits no readiness marker or credential [628.35ms]\\n\\n 9 pass\\n 0 fail\\n 54 expect() calls\\nRan 9 tests across 1 file. [669.00ms]\\n\",\"mark\":\"ORCA-ASSERT-77f391f1-d0d6-405e-90a1-57f89dcd4a04\"}",
+    "report_sha256": "789cad338a864bcfa67d484f7a726e87391e118be6519dfd1dd2ad362d32993e",
+    "assertions": [
+      {
+        "id": "one-slot-one-session-every-concurrently-reserved-session-receives-a-distinct-slot",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "name": "worker pool: one slot, one session (SC-1) > every concurrently reserved session receives a distinct slot",
+        "status": "passed",
+        "failures": []
+      },
+      {
+        "id": "one-slot-one-session-reserving-the-same-session-twice-spends-one-slot",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "name": "worker pool: one slot, one session (SC-1) > reserving the same session twice returns the same slot and never spends a second one",
+        "status": "passed",
+        "failures": []
+      },
+      {
+        "id": "one-slot-one-session-a-full-pool-refuses-without-side-effects",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "name": "worker pool: a full pool refuses without side effects (SC-1) > a refusal consumes no session and leaves the waiting work's reservation state untouched",
+        "status": "passed",
+        "failures": []
+      },
+      {
+        "id": "no-slot-reused-without-proven-cessation-an-unproven-stop-quarantines-the-slot",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "name": "worker pool: no slot reused without proven cessation (SC-2) > an unproven stop quarantines the slot, so a full pool keeps refusing",
+        "status": "passed",
+        "failures": []
+      },
+      {
+        "id": "no-slot-reused-without-proven-cessation-a-slot-is-reused-only-after-positive-cessation-proof",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "name": "worker pool: no slot reused without proven cessation (SC-2) > a slot is reused only after positive cessation proof",
+        "status": "passed",
+        "failures": []
+      },
+      {
+        "id": "no-slot-reused-without-proven-cessation-a-restart-quarantines-every-occupied-slot",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "name": "worker pool: restart (SC-2) > a restored pool quarantines every slot that was occupied when the host died",
+        "status": "passed",
+        "failures": []
+      },
+      {
+        "id": "no-slot-reused-without-proven-cessation-a-real-host-process-snapshot-still-refuses-the-dead-slot",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "name": "worker pool: restart (SC-2) > a real bun process writes the snapshot; the restored pool still refuses the dead session's slot",
+        "status": "passed",
+        "failures": []
+      },
+      {
+        "id": "fresh-per-session-home-a-resumed-session-gets-a-new-home-with-no-marker-or-credential",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "name": "fresh per-session home (SC-3) > a resumed session gets a new HOME and inherits no readiness marker or credential",
+        "status": "passed",
+        "failures": []
+      },
+      {
+        "id": "inputs-are-checked-invalid-capacity-session-ids-and-snapshots-are-refused",
+        "test": "__tests__/work/worker-pool.test.ts",
+        "name": "worker pool: inputs are checked (fail closed) > invalid capacity, session ids and snapshots are refused",
+        "status": "passed",
+        "failures": []
+      }
+    ],
+    "reasons": [],
+    "started_at": "2026-11-28T02:51:46.924Z",
+    "finished_at": "2026-11-28T02:51:47.775Z"
+  },
+  "replay": null,
+  "inputs": {
+    "openspec/changes/worker-pool-evidence-pilot-375/specs/worker-pool-evidence-pilot-375/spec.md": "614688197d28a5deadd9afaebc647dd28a3f0c4e3beea321492cfb469faac026",
+    "openspec/changes/worker-pool-evidence-pilot-375/.traceability.yaml": "93d540b62e055e0dbd3054625777d29f72f2bfc78017588064856dce83c8ef3a",
+    "openspec/changes/worker-pool-evidence-pilot-375/intent.md": null
+  },
+  "reasons": [],
+  "uncovered": []
+}

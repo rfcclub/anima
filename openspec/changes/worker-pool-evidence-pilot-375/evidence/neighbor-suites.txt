@@ -1,0 +1,63 @@
+bun test v1.3.14 (0d9b296a)
+
+__tests__/work/container-runner.test.ts:
+(pass) container runner (cartridge-worker-dispatch S7) > container command refuses an unspecified relay socket [1.27ms]
+(pass) container runner (cartridge-worker-dispatch S7) > session home is removed if provider config creation fails [188.80ms]
+(pass) container runner (cartridge-worker-dispatch S7) > container-runner-boundary [283.01ms]
+(pass) container runner (cartridge-worker-dispatch S7) > reject insecure relay socket parent [1.81ms]
+(pass) container runner (cartridge-worker-dispatch S7) > cleanup failures are reported after VM cessation [580.21ms]
+(pass) container runner (cartridge-worker-dispatch S7) > an ambiguous inspect uses the complete container list before cleanup [872.44ms]
+(pass) container runner (cartridge-worker-dispatch S7) > output cutoff never exposes a token fragment [789.80ms]
+(skip) real VM isolates the worker and killing it stops a detached writer
+(skip) real VM relay survives an idle gap longer than 12 seconds
+
+__tests__/work/supervisor.test.ts:
+26 |   for (const h of handles.splice(0)) await h.stopAndProve({ graceMs: 100 });
+27 | });
+28 | 
+29 | const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+30 | const groupAlive = (pgid: number) => { try { process.kill(-pgid, 0); return true; } catch { return false; } };
+31 | const pgidOf = (pid: number) => Number(Bun.spawnSync(["ps", "-o", "pgid=", "-p", String(pid)]).stdout.toString().trim());
+                                                ^
+EPERM: operation not permitted, posix_spawn 'ps'
+    path: "ps",
+ syscall: "posix_spawn",
+   errno: -1,
+    code: "EPERM"
+
+      at pgidOf (/Users/thoor/.anima/work/rfcclub/anima/wea547d554a/tree/__tests__/work/supervisor.test.ts:31:44)
+      at <anonymous> (/Users/thoor/.anima/work/rfcclub/anima/wea547d554a/tree/__tests__/work/supervisor.test.ts:43:12)
+(fail) process group > a session runs in its own process group, not the supervisor's [231.82ms]
+(pass) process group > the deadline stops the session and reports it timed out [2836.45ms]
+(pass) stopAndProve > kills a child and a grandchild that keeps writing, and nothing changes in the tree afterwards [885.31ms]
+(pass) stopAndProve > a child that ignores SIGTERM is killed after the grace period [688.01ms]
+(pass) stopAndProve > stopping twice is harmless [382.27ms]
+26 |   for (const h of handles.splice(0)) await h.stopAndProve({ graceMs: 100 });
+27 | });
+28 | 
+29 | const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+30 | const groupAlive = (pgid: number) => { try { process.kill(-pgid, 0); return true; } catch { return false; } };
+31 | const pgidOf = (pid: number) => Number(Bun.spawnSync(["ps", "-o", "pgid=", "-p", String(pid)]).stdout.toString().trim());
+                                                ^
+EPERM: operation not permitted, posix_spawn 'ps'
+    path: "ps",
+ syscall: "posix_spawn",
+   errno: -1,
+    code: "EPERM"
+
+      at pgidOf (/Users/thoor/.anima/work/rfcclub/anima/wea547d554a/tree/__tests__/work/supervisor.test.ts:31:44)
+      at <anonymous> (/Users/thoor/.anima/work/rfcclub/anima/wea547d554a/tree/__tests__/work/supervisor.test.ts:99:12)
+(fail) stopAndProve > a process that left the group by starting its own session is found by working directory and killed [359.65ms]
+(pass) stopAndProve > when a straggler cannot be killed the result is unproven and names it, so the work can be blocked [440.32ms]
+(pass) workspace lock > a second holder is refused while the first holds it, and succeeds after release [0.60ms]
+(pass) workspace lock > a lock left by a process that no longer exists is taken over [0.25ms]
+(pass) workspace lock > release is idempotent [0.16ms]
+(pass) generation fence > the current generation passes and an older one is rejected [2.56ms]
+(pass) generation fence > an unknown work is rejected [0.57ms]
+
+ 17 pass
+ 2 skip
+ 2 fail
+ 64 expect() calls
+Ran 21 tests across 2 files. [8.58s]
+exit=1

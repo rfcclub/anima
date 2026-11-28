@@ -1,0 +1,17 @@
+bun test v1.3.14 (0d9b296a)
+
+__tests__/work/worker-pool.test.ts:
+(pass) worker pool: one slot, one session (SC-1) > every concurrently reserved session receives a distinct slot [0.30ms]
+(pass) worker pool: one slot, one session (SC-1) > reserving the same session twice returns the same slot and never spends a second one [0.03ms]
+(pass) worker pool: a full pool refuses without side effects (SC-1) > a refusal consumes no session and leaves the waiting work's reservation state untouched [0.08ms]
+(pass) worker pool: no slot reused without proven cessation (SC-2) > an unproven stop quarantines the slot, so a full pool keeps refusing [0.03ms]
+(pass) worker pool: no slot reused without proven cessation (SC-2) > a slot is reused only after positive cessation proof [0.03ms]
+(pass) worker pool: restart (SC-2) > a restored pool quarantines every slot that was occupied when the host died [0.07ms]
+(pass) worker pool: restart (SC-2) > a real bun process writes the snapshot; the restored pool still refuses the dead session's slot [16.25ms]
+(pass) worker pool: inputs are checked (fail closed) > invalid capacity, session ids and snapshots are refused [0.18ms]
+(pass) fresh per-session home (SC-3) > a resumed session gets a new HOME and inherits no readiness marker or credential [1029.98ms]
+
+ 9 pass
+ 0 fail
+ 54 expect() calls
+Ran 9 tests across 1 file. [1169.00ms]

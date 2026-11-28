@@ -1,0 +1,968 @@
+{
+  "gate_verdicts": {
+    "source": "openspec/changes/*/.harness/gate-verdicts/*.json",
+    "changes_with_verdict_history": 70,
+    "gate_code_verdicts_total": 444,
+    "verdict_counts": {
+      "BLOCK": 24,
+      "ESCALATE_TO_HUMAN": 19,
+      "PASS": 207,
+      "PASS_WITH_WARNINGS": 106,
+      "REVISE": 88
+    },
+    "review_rounds_per_change": {
+      "min": 2,
+      "max": 20,
+      "median": 6
+    },
+    "changes_whose_latest_verdict_is_not_passlike": [
+      "cwd-s1-adapter-seam",
+      "cwd-s2-loopback-sandbox",
+      "mesh-job-notice-single-turn"
+    ],
+    "lead_time_to_review": "missing \u2014 verdict files carry no collection timestamp, and neither git log nor the harness records when a review started",
+    "pilot_excluded_from_baseline": [
+      {
+        "change": "worker-pool-evidence-pilot-375",
+        "verdicts": [
+          "REVISE",
+          "REVISE",
+          "REVISE"
+        ],
+        "final": "REVISE"
+      }
+    ],
+    "rows": [
+      {
+        "change": "agent-github-app-tool",
+        "verdicts": [
+          "REVISE",
+          "REVISE",
+          "PASS",
+          "BLOCK",
+          "BLOCK",
+          "ESCALATE_TO_HUMAN",
+          "REVISE",
+          "ESCALATE_TO_HUMAN",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "agent-session-ignores-fallback",
+        "verdicts": [
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "agent-work-queue",
+        "verdicts": [
+          "BLOCK",
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "ESCALATE_TO_HUMAN",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "anima-agents-join-mesh",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "REVISE",
+          "BLOCK",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "anima-github-issue-comment",
+        "verdicts": [
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "anima-github-link-and-citation-check",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "anima-run-checkpoint",
+        "verdicts": [
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "anima-web-chatbot-bridge",
+        "verdicts": [
+          "BLOCK",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "BLOCK",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "bun-extra-stdio-3",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "cartridge-worker-dispatch",
+        "verdicts": [
+          "BLOCK",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "castle-lantern-hotspots",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "castle-work-loop",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "REVISE",
+          "REVISE",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "cli-talk-ignores-fallback",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "REVISE",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "core-server-local-callers",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "cost-factory-runtime-coverage",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "cost-ledger-accuracy",
+        "verdicts": [
+          "PASS",
+          "BLOCK",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "cwd-s1-adapter-seam",
+        "verdicts": [
+          "REVISE",
+          "REVISE"
+        ],
+        "final": "REVISE"
+      },
+      {
+        "change": "cwd-s2-loopback-sandbox",
+        "verdicts": [
+          "REVISE",
+          "REVISE"
+        ],
+        "final": "REVISE"
+      },
+      {
+        "change": "cwd-s3-work-order",
+        "verdicts": [
+          "REVISE",
+          "REVISE",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "cwd-s4-session-gateway",
+        "verdicts": [
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "cwd-s5-stop-records",
+        "verdicts": [
+          "REVISE",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "cwd-s6-completion",
+        "verdicts": [
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "dead-runtime-cleanup",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "fresh-clone-ci-3",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "identity-mesh-enrollment",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "BLOCK",
+          "BLOCK",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "identity-mesh-send",
+        "verdicts": [
+          "REVISE",
+          "REVISE",
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "identity-runtime-dependency-direction",
+        "verdicts": [
+          "PASS",
+          "REVISE",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "REVISE",
+          "PASS",
+          "REVISE",
+          "PASS",
+          "REVISE",
+          "REVISE",
+          "PASS",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "identity-watcher-contracts-3",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "isolated-store-registry-3",
+        "verdicts": [
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "mesh-job-notice-single-turn",
+        "verdicts": [
+          "REVISE",
+          "REVISE",
+          "REVISE",
+          "REVISE",
+          "REVISE",
+          "REVISE"
+        ],
+        "final": "REVISE"
+      },
+      {
+        "change": "mesh-jobs-worker-model",
+        "verdicts": [
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "mesh-session-result-and-retry",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "narrative-bookkeeping-split",
+        "verdicts": [
+          "ESCALATE_TO_HUMAN",
+          "PASS",
+          "PASS",
+          "BLOCK",
+          "BLOCK",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "pinned-ci-3",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "PASS",
+          "PASS",
+          "BLOCK",
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "REVISE",
+          "PASS",
+          "REVISE",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "prior-history-budget",
+        "verdicts": [
+          "PASS",
+          "REVISE",
+          "PASS",
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "ESCALATE_TO_HUMAN",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "pulse-single-owner",
+        "verdicts": [
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "recall-orphan-lock-181",
+        "verdicts": [
+          "REVISE",
+          "BLOCK",
+          "PASS",
+          "PASS",
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "BLOCK",
+          "BLOCK",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "recall-process-fixtures-3",
+        "verdicts": [
+          "PASS",
+          "REVISE",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "recall-session-dedup",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "remote-talk-listener",
+        "verdicts": [
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "repository-hygiene-4",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "REVISE",
+          "PASS",
+          "REVISE",
+          "PASS",
+          "REVISE",
+          "REVISE",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "review-approval-http-45",
+        "verdicts": [
+          "PASS",
+          "BLOCK",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "review-base-receipt-45",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "BLOCK",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "review-branch-snapshot-45",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "review-ci-45",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "REVISE",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "review-ci-http-45",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "BLOCK",
+          "PASS",
+          "BLOCK",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "review-diff-priority",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "review-eligibility-45",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "review-evidence-45",
+        "verdicts": [
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "review-evidence-audit-45",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "review-evidence-bundle-45",
+        "verdicts": [
+          "PASS",
+          "REVISE",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "review-github-get-45",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "PASS",
+          "BLOCK",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "review-graphql-45",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "BLOCK",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "review-issue-signature-45",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "review-round-ledger-45",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "PASS",
+          "BLOCK",
+          "BLOCK",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "room-avatar-late-render",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "room-beat-streaming",
+        "verdicts": [
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "room-chat-bubbles",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "REVISE",
+          "PASS",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "room-lock-silent-wait",
+        "verdicts": [
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS",
+          "REVISE",
+          "REVISE",
+          "REVISE",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "telegram-session-fixtures-3",
+        "verdicts": [
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "REVISE",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "tool-command-timeout",
+        "verdicts": [
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "tool-loop-characterization-21",
+        "verdicts": [
+          "REVISE",
+          "REVISE",
+          "ESCALATE_TO_HUMAN",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "tool-policy-docs-completion",
+        "verdicts": [
+          "REVISE",
+          "PASS",
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "turn-runner-22",
+        "verdicts": [
+          "REVISE",
+          "REVISE",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "turn-runner-stream-23",
+        "verdicts": [
+          "PASS",
+          "REVISE",
+          "PASS_WITH_WARNINGS",
+          "ESCALATE_TO_HUMAN",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "ui-server-local-only",
+        "verdicts": [
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "ui-session-auto-compact",
+        "verdicts": [
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "web-chat-console",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS",
+          "PASS_WITH_WARNINGS",
+          "PASS",
+          "PASS_WITH_WARNINGS"
+        ],
+        "final": "PASS_WITH_WARNINGS"
+      },
+      {
+        "change": "web-chat-service-lineup",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      },
+      {
+        "change": "workspace-package-boundaries",
+        "verdicts": [
+          "PASS",
+          "PASS",
+          "REVISE",
+          "REVISE",
+          "REVISE",
+          "REVISE",
+          "REVISE",
+          "PASS",
+          "ESCALATE_TO_HUMAN",
+          "PASS",
+          "PASS"
+        ],
+        "final": "PASS"
+      }
+    ]
+  },
+  "evidence_hygiene": {
+    "self_checks_with_parsable_evidence": 86,
+    "self_checks_with_nonzero_exit_in_machine_evidence": 3,
+    "self_checks_without_parsable_evidence": [
+      {
+        "change": "room-scoped-context-channels",
+        "reason": "no machine-readable evidence block"
+      }
+    ],
+    "detail": [
+      {
+        "change": "cwd-s1-adapter-seam",
+        "entries": [
+          "bun run test (full suite)"
+        ]
+      },
+      {
+        "change": "cwd-s2-loopback-sandbox",
+        "entries": [
+          "bun run test (full suite)"
+        ]
+      },
+      {
+        "change": "mesh-job-notice-single-turn",
+        "entries": [
+          "bun run test (full suite, with the change)"
+        ]
+      }
+    ],
+    "reading": "seal-gate's EvidenceChecker marks any command envelope with a non-zero exit_code as blocking MISSING_EVIDENCE, so a deliberately red run quoted there lowers the verdict even when the author explains it in prose."
+  },
+  "gate_evidence_findings": {
+    "gate_code_verdicts_scanned": 444,
+    "verdicts_with_nonzero_exit_blocking_finding": 29,
+    "blocking_findings_for_nonzero_exit": 42,
+    "share": 0.065,
+    "changes_affected": [
+      "agent-work-queue",
+      "anima-agents-join-mesh",
+      "anima-run-checkpoint",
+      "anima-web-chatbot-bridge",
+      "cli-talk-ignores-fallback",
+      "core-server-local-callers",
+      "cost-factory-runtime-coverage",
+      "cwd-s1-adapter-seam",
+      "cwd-s2-loopback-sandbox",
+      "identity-mesh-enrollment",
+      "identity-mesh-send",
+      "identity-runtime-dependency-direction",
+      "mesh-job-notice-single-turn",
+      "pinned-ci-3",
+      "prior-history-budget",
+      "pulse-single-owner",
+      "repository-hygiene-4",
+      "telegram-session-fixtures-3",
+      "turn-runner-22",
+      "web-chat-console",
+      "workspace-package-boundaries"
+    ],
+    "pilot_excluded_from_baseline": {
+      "verdicts": 3,
+      "verdicts_with_finding": 1,
+      "findings": 3
+    },
+    "reading": "A blocking MISSING_EVIDENCE whose evidence text is 'Command failed with exit_code N' counts a quoted, explained red run as a missing proof. This is observed from stored verdicts; it is not an estimate."
+  }
+}

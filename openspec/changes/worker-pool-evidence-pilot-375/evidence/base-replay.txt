@@ -1,0 +1,15 @@
+bun test v1.3.14 (0d9b296a)
+
+__tests__/work/worker-pool.test.ts:
+
+# Unhandled error between tests
+-------------------------------
+error: Cannot find module '../../src/work/pool' from '/Users/thoor/.anima/work/rfcclub/anima/wea547d554a/tmp/base-wt/__tests__/work/worker-pool.test.ts'
+-------------------------------
+
+
+ 0 pass
+ 1 fail
+ 1 error
+Ran 1 test across 1 file. [30.00ms]
+exit=1

@@ -1,0 +1,1 @@
+{"changes": 70, "verdicts": 444, "self_checks_parsed": 86, "self_checks_with_nonzero_exit": 3, "self_checks_without_parsable_evidence": 1}
