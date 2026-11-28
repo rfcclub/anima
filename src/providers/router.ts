@@ -156,7 +156,9 @@ export class ModeRouter {
     }
 
     const trail = errors.map((e) => `${e.ref}: ${e.code} — ${e.message}`).join("; ");
-    throw new ProviderError("SERVER_ERROR", "router", `all providers exhausted. tried: ${trail}`);
+    // Every entry refused the credentials: say so, so callers do not treat a revoked key as an outage.
+    const code = errors.length > 0 && errors.every((e) => e.code === "AUTH_ERROR") ? "AUTH_ERROR" : "SERVER_ERROR";
+    throw new ProviderError(code, "router", `all providers exhausted. tried: ${trail}`);
   }
 
   /** Existing modeMap-based query (backward compatible — agents without fallback). */
