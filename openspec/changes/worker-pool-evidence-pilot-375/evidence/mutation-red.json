@@ -1,0 +1,57 @@
+{
+  "restored": true,
+  "mutations": {
+    "share-slot-one": {
+      "applied": true,
+      "property": "SC-1 no slot is concurrently assigned to two sessions",
+      "exit_code": 1,
+      "failing_tests": [
+        "worker pool: a full pool refuses without side effects (SC-1) > a refusal consumes no session and leaves the waiting work's reservation state untouched",
+        "worker pool: no slot reused without proven cessation (SC-2) > a slot is reused only after positive cessation proof",
+        "worker pool: no slot reused without proven cessation (SC-2) > an unproven stop quarantines the slot, so a full pool keeps refusing",
+        "worker pool: one slot, one session (SC-1) > every concurrently reserved session receives a distinct slot",
+        "worker pool: one slot, one session (SC-1) > reserving the same session twice returns the same slot and never spends a second one",
+        "worker pool: restart (SC-2) > a real bun process writes the snapshot; the restored pool still refuses the dead session's slot",
+        "worker pool: restart (SC-2) > a restored pool quarantines every slot that was occupied when the host died"
+      ],
+      "caught": true
+    },
+    "side-effect-on-refusal": {
+      "applied": true,
+      "property": "SC-1 a refused reservation leaves the pool and the waiting work untouched",
+      "exit_code": 1,
+      "failing_tests": [
+        "worker pool: a full pool refuses without side effects (SC-1) > a refusal consumes no session and leaves the waiting work's reservation state untouched",
+        "worker pool: no slot reused without proven cessation (SC-2) > a slot is reused only after positive cessation proof"
+      ],
+      "caught": true
+    },
+    "reuse-quarantined-slot": {
+      "applied": true,
+      "property": "SC-2 a slot is not reused without positive cessation proof",
+      "exit_code": 1,
+      "failing_tests": [
+        "worker pool: no slot reused without proven cessation (SC-2) > a slot is reused only after positive cessation proof",
+        "worker pool: no slot reused without proven cessation (SC-2) > an unproven stop quarantines the slot, so a full pool keeps refusing",
+        "worker pool: restart (SC-2) > a real bun process writes the snapshot; the restored pool still refuses the dead session's slot",
+        "worker pool: restart (SC-2) > a restored pool quarantines every slot that was occupied when the host died"
+      ],
+      "caught": true
+    },
+    "trust-restored-snapshot": {
+      "applied": true,
+      "property": "SC-2 a restart does not reuse a slot whose cessation was never reported",
+      "exit_code": 1,
+      "failing_tests": [
+        "worker pool: restart (SC-2) > a restored pool quarantines every slot that was occupied when the host died"
+      ],
+      "caught": true
+    }
+  },
+  "summary": {
+    "mutations": 4,
+    "caught": 4,
+    "missed": [],
+    "source_restored": true
+  }
+}
