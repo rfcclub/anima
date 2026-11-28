@@ -2,11 +2,26 @@
  * A fallback model for the work lane (owner, 2026-11-28): when the pinned provider is rate limited, out of quota,
  * failing on its side or timing out, the same turn is sent to the configured fallback instead of failing the session.
  * Authentication errors and aborted requests are never hidden. A streamed answer falls back only before its first
- * chunk, so no turn is ever stitched together from two models.
+ * chunk, so no turn is ever stitched together from two models. The fallback is asked with its own model, and it is
+ * built only when a turn first needs it, so a broken fallback can never stop a healthy primary.
  */
-import { ProviderError, type Provider, type ProviderChunk, type ProviderRequest, type ProviderResponse } from "../providers/interface";
+import { ProviderError, type Provider, type ProviderChunk, type ProviderRequest, type ProviderResponse, type ProviderToolCall } from "../providers/interface";
 
 const FALLBACK_CODES = new Set(["RATE_LIMITED", "QUOTA_EXHAUSTED", "SERVER_ERROR", "TIMEOUT"]);
+
+export interface FallbackTarget {
+  /** The model the fallback is asked with; the request's own model belongs to the pinned provider. */
+  model: string;
+  /** Builds the fallback provider; called at most once, and only after a turn qualifies for fallback. */
+  create: () => Provider | Promise<Provider>;
+}
+
+export interface FallbackHooks {
+  /** A turn went to the fallback because of this error. */
+  onFallback?: (error: ProviderError) => void;
+  /** The fallback could not be built; the primary's own error is thrown instead. */
+  onUnavailable?: (error: unknown) => void;
+}
 
 function shouldFallBack(error: unknown, req: ProviderRequest): error is ProviderError {
   const signal = (req as { signal?: AbortSignal }).signal;
@@ -17,34 +32,91 @@ function isPromise<T>(value: unknown): value is Promise<T> {
   return typeof (value as { then?: unknown })?.then === "function";
 }
 
-export function withFallback(primary: Provider, fallback: Provider | undefined, onFallback?: (error: ProviderError) => void): Provider {
+async function toResponse(gen: AsyncGenerator<ProviderChunk>): Promise<ProviderResponse> {
+  let text = "";
+  let usage: ProviderResponse["usage"] | undefined;
+  const toolCalls: ProviderToolCall[] = [];
+  for await (const chunk of gen) {
+    if (chunk.type === "error") throw new Error(chunk.error ?? "provider stream error");
+    if (chunk.type === "text" && chunk.content) text += chunk.content;
+    const call = chunk.tool_call ?? chunk.tool_use;
+    if (call) toolCalls.push(call);
+    if (chunk.usage) usage = chunk.usage;
+  }
+  return { message: { role: "assistant", content: text }, ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}), ...(usage ? { usage } : {}) };
+}
+
+function toChunks(res: ProviderResponse): ProviderChunk[] {
+  const chunks: ProviderChunk[] = [];
+  const text = typeof res.message.content === "string" ? res.message.content : "";
+  if (text) chunks.push({ type: "text", content: text });
+  for (const call of res.tool_calls ?? []) chunks.push({ type: "tool_call", tool_call: call });
+  if (res.usage) {
+    if (chunks.length === 0) chunks.push({ type: "text", content: "" });
+    chunks[chunks.length - 1] = { ...chunks[chunks.length - 1]!, usage: res.usage };
+  }
+  return chunks;
+}
+
+export function withFallback(primary: Provider, fallback: FallbackTarget | undefined, hooks: FallbackHooks = {}): Provider {
   if (!fallback) return primary;
-  return {
-    name: primary.name,
-    ...(primary.sharedSafe !== undefined ? { sharedSafe: primary.sharedSafe } : {}),
-    query(req: ProviderRequest): AsyncGenerator<ProviderChunk> | Promise<ProviderResponse> {
-      const first = primary.query(req);
-      if (isPromise<ProviderResponse>(first)) {
-        return first.catch((error: unknown) => {
-          if (!shouldFallBack(error, req)) throw error;
-          const second = fallback.query(req);
-          if (!isPromise<ProviderResponse>(second)) throw error;
-          onFallback?.(error);
-          return second;
-        });
-      }
-      return (async function* () {
-        let yielded = false;
-        try {
-          for await (const chunk of first) { yielded = true; yield chunk; }
-        } catch (error) {
-          if (yielded || !shouldFallBack(error, req)) throw error;
-          onFallback?.(error);
-          const second = fallback.query(req);
-          if (isPromise<ProviderResponse>(second)) throw error;
-          yield* second;
-        }
-      })();
-    },
+  let built: Promise<Provider> | undefined;
+  /** The fallback's turn, or the primary's own error when the fallback cannot be built. */
+  const second = async (req: ProviderRequest, error: ProviderError): Promise<ProviderResponse | AsyncGenerator<ProviderChunk>> => {
+    built ??= Promise.resolve().then(fallback.create);
+    let provider: Provider;
+    try { provider = await built; } catch (cause) {
+      built = undefined;
+      hooks.onUnavailable?.(cause);
+      throw error;
+    }
+    hooks.onFallback?.(error);
+    return provider.query({ ...req, model: fallback.model });
   };
+  const query = (req: ProviderRequest): AsyncGenerator<ProviderChunk> | Promise<ProviderResponse> => {
+    const first = primary.query(req);
+    if (isPromise<ProviderResponse>(first)) {
+      return first.catch(async (error: unknown) => {
+        if (!shouldFallBack(error, req)) throw error;
+        const answer = await second(req, error);
+        return isPromise<ProviderResponse>(answer) || !(Symbol.asyncIterator in answer) ? answer as ProviderResponse : toResponse(answer);
+      });
+    }
+    return (async function* () {
+      let yielded = false;
+      try {
+        for await (const chunk of first) { yielded = true; yield chunk; }
+      } catch (error) {
+        if (yielded || !shouldFallBack(error, req)) throw error;
+        const answer = await second(req, error);
+        if (Symbol.asyncIterator in answer) yield* answer as AsyncGenerator<ProviderChunk>;
+        else yield* toChunks(answer as ProviderResponse);
+      }
+    })();
+  };
+  // Every other member of the primary (name, sharedSafe, methods, metadata) stays reachable.
+  return new Proxy(primary, {
+    get(target, prop) {
+      if (prop === "query") return query;
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+/** The work lane's provider: the pinned provider, wrapped with the configured fallback (both executors use this). */
+export async function createWorkProvider(input: {
+  work: { provider: string; model: string };
+  fallback?: { provider: string; model: string };
+  create: (config: { type: string; model: string }) => Promise<Provider>;
+  onFallback?: (error: ProviderError) => void;
+  onUnavailable?: (error: unknown) => void;
+}): Promise<Provider> {
+  const primary = await input.create({ type: input.work.provider, model: input.work.model });
+  const fb = input.fallback;
+  if (!fb) return primary;
+  return withFallback(primary, { model: fb.model, create: () => input.create({ type: fb.provider, model: fb.model }) }, {
+    ...(input.onFallback ? { onFallback: input.onFallback } : {}),
+    ...(input.onUnavailable ? { onUnavailable: input.onUnavailable } : {}),
+  });
 }
