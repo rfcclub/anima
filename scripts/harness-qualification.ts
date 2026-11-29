@@ -157,8 +157,16 @@ function defaultCanonicalise(path: string): string {
 }
 
 function winPathIsAbsolute(path: string): boolean {
-  // `\foo` is drive-relative on Windows, not absolute: require a drive letter or a UNC prefix.
-  return win32.isAbsolute(path) && (/^[A-Za-z]:[\\/]/.test(path) || /^\\\\[^\\]/.test(path));
+  // `\\?\` and `\\?\UNC\` are extended-length spellings of a fully-qualified path: judge the path they name.
+  const extended = /^\\\\\?\\/i.exec(path);
+  if (extended) {
+    const rest = path.slice(4);
+    return winPathIsAbsolute(/^UNC\\/i.test(rest) ? `\\\\${rest.slice(4)}` : rest);
+  }
+  // `\foo` and `\\foo` are drive-relative on Windows, not absolute: require a drive letter, or a UNC prefix that
+  // names both a server and a share. `win32.isAbsolute` alone accepts the one-component `\\foo` spelling, which
+  // `win32.normalize` rewrites to `\foo`, so it would be judged a separate root and skip the isolation check.
+  return win32.isAbsolute(path) && (/^[A-Za-z]:[\\/]/.test(path) || /^\\\\[^\\]+[\\/][^\\/]+/.test(path));
 }
 
 function isAbsolutePath(path: string, platform: NodeJS.Platform): boolean {
