@@ -5,12 +5,38 @@ import {
   evaluateQualification,
   loadRuns,
   renderReport,
+  type QualificationObservation,
   type QualificationRun,
   type StepId,
 } from "./harness-qualification";
 
+/** The typed facts a complete run records; the judge reads these, so they are part of every fixture. */
+const OBSERVATIONS: Record<StepId, QualificationObservation | undefined> = {
+  launch: { rpcMode: true },
+  prompt: { responseChars: 42 },
+  "settled-report": { settled: true },
+  "revision-1": { revisionCount: 1 },
+  "revision-2": { revisionCount: 2 },
+  cancellation: { cancelled: true, exitProved: true },
+  resume: { resumed: true },
+  "codemode-store": { storedValue: "nonce-123" },
+  "codemode-load": { loadedValue: "nonce-123" },
+  "codemode-load-after-resume": { loadedValue: "nonce-123" },
+  "tool-denial": { denied: true, deniedBy: "harness" },
+  "strong-model": { responseChars: 120, model: "strong-model-a", provider: "coralbricks" },
+  "extension-compat": { extensions: [{ name: "pi-fabric", version: "0.9.0", compatible: true }] },
+  "global-install-unchanged": undefined,
+};
+
 function step(id: StepId, over: Partial<QualificationRun["steps"][number]> = {}) {
-  return { id, output: `pi: ${id} ok\n`, exitCode: 0, sessionId: "sess-1", ...over };
+  return {
+    id,
+    output: `pi: ${id} ok\n`,
+    exitCode: 0,
+    sessionId: "sess-1",
+    observation: OBSERVATIONS[id] === undefined ? undefined : { ...OBSERVATIONS[id] },
+    ...over,
+  };
 }
 
 function run(over: Partial<QualificationRun> = {}): QualificationRun {
@@ -20,11 +46,17 @@ function run(over: Partial<QualificationRun> = {}): QualificationRun {
     version: "1.1.0",
     isolatedProfile: "/home/user/harness-qualify/profile",
     globalProfile: "/home/user/.pi",
-    steps: REQUIRED_STEPS.filter((id) => id !== "global-install-unchanged").map((id) => step(id)),
+    steps: REQUIRED_STEPS.map((id) => step(id)),
     globalInstallDigestBefore: "sha256:aaa",
     globalInstallDigestAfter: "sha256:aaa",
     ...over,
   };
+}
+
+/** Replace one step's observation, keeping the rest of the record. */
+function withObservation(id: StepId, observation: QualificationObservation, over: Partial<QualificationRun> = {}) {
+  const base = run(over);
+  return { ...base, steps: base.steps.map((s) => (s.id === id ? { ...s, observation } : s)) };
 }
 
 describe("evaluateQualification", () => {
@@ -110,86 +142,260 @@ describe("evaluateQualification", () => {
   });
 });
 
+describe("evidence must prove the named operation", () => {
+  test("HQ-13 exit 0 with generic output and no observation is not evidence, step by step", () => {
+    for (const id of ["cancellation", "codemode-load-after-resume", "tool-denial", "strong-model"] as const) {
+      const steps = run().steps.map((s) => (s.id === id ? { ...s, observation: undefined } : s));
+      const result = evaluateQualification(run({ steps }));
+      expect(result.pass).toBe(false);
+      expect(result.failures).toHaveLength(1);
+      expect(result.failures[0]!).toStartWith(`${id}: observation has no `);
+    }
+  });
+
+  test("HQ-14 cancellation needs a cancelled run and a proved exit", () => {
+    expect(evaluateQualification(withObservation("cancellation", { cancelled: true, exitProved: false })).failures).toEqual([
+      "cancellation: observation exitProved is not true",
+    ]);
+    expect(evaluateQualification(withObservation("cancellation", { cancelled: false, exitProved: true })).failures).toEqual([
+      "cancellation: observation cancelled is not true",
+    ]);
+    expect(evaluateQualification(withObservation("cancellation", { cancelled: true, exitProved: true }, { steps: run().steps.map((s) => (s.id === "cancellation" ? { ...s, exitCode: 130 } : s)) })).pass).toBe(true);
+  });
+
+  test("HQ-15 the resume must reopen the same session", () => {
+    expect(evaluateQualification(withObservation("resume", {})).failures).toEqual(["resume: observation has no resumed"]);
+    expect(evaluateQualification(withObservation("resume", { resumed: false })).failures).toEqual([
+      "resume: observation resumed is not true",
+    ]);
+  });
+
+  test("HQ-16 Code Mode state must be read back, and still read back after resume", () => {
+    expect(evaluateQualification(withObservation("codemode-load", { loadedValue: "other" })).failures).toEqual([
+      "codemode-load: observation loadedValue does not match the stored value",
+    ]);
+    expect(evaluateQualification(withObservation("codemode-load-after-resume", { loadedValue: "other" })).failures).toEqual([
+      "codemode-load-after-resume: observation loadedValue does not match the stored value",
+    ]);
+    expect(evaluateQualification(withObservation("codemode-store", {})).failures).toEqual([
+      "codemode-store: observation has no storedValue",
+      "codemode-load: no storedValue to compare against",
+      "codemode-load-after-resume: no storedValue to compare against",
+    ]);
+  });
+
+  test("HQ-17 a denial must come from inside the harness", () => {
+    expect(evaluateQualification(withObservation("tool-denial", { denied: true, deniedBy: "anima" })).failures).toEqual([
+      "tool-denial: observation deniedBy is anima, expected harness",
+    ]);
+    expect(evaluateQualification(withObservation("tool-denial", { denied: false, deniedBy: "harness" })).failures).toEqual([
+      "tool-denial: observation denied is not true",
+    ]);
+  });
+
+  test("HQ-18 a strong-model run must name its model and its custom provider", () => {
+    expect(evaluateQualification(withObservation("strong-model", { responseChars: 0, model: "m", provider: "p" })).failures).toEqual([
+      "strong-model: observation responseChars is not greater than 0",
+    ]);
+    expect(evaluateQualification(withObservation("strong-model", { responseChars: 10, model: "m" })).failures).toEqual([
+      "strong-model: observation has no provider",
+    ]);
+    expect(evaluateQualification(withObservation("strong-model", { responseChars: 10, provider: "p" })).failures).toEqual([
+      "strong-model: observation has no model",
+    ]);
+  });
+
+  test("HQ-19 a revision must prove how many revisions the same session has taken", () => {
+    expect(evaluateQualification(withObservation("revision-2", { revisionCount: 1 })).failures).toEqual([
+      "revision-2: observation revisionCount is 1, expected 2",
+    ]);
+    expect(evaluateQualification(withObservation("revision-1", {})).failures).toEqual([
+      "revision-1: observation has no revisionCount",
+    ]);
+  });
+
+  test("HQ-20 launch, settled report and extension compat carry their own facts", () => {
+    expect(evaluateQualification(withObservation("launch", {})).failures).toEqual(["launch: observation has no rpcMode"]);
+    expect(evaluateQualification(withObservation("settled-report", { settled: false })).failures).toEqual([
+      "settled-report: observation settled is not true",
+    ]);
+    expect(evaluateQualification(withObservation("extension-compat", { extensions: [] })).failures).toEqual([
+      "extension-compat: observation lists no extensions",
+    ]);
+    expect(
+      evaluateQualification(withObservation("extension-compat", { extensions: [{ name: "pi-fovea", version: "0.2.0" } as never] }))
+        .failures,
+    ).toEqual(["extension-compat: observation lists an extension without a compatible flag"]);
+  });
+});
+
+describe("path containment is decided on canonical paths", () => {
+  const windowsRun = (over: Partial<QualificationRun> = {}) =>
+    run({
+      platform: "windows",
+      globalProfile: "C:\\Users\\user\\.pi",
+      isolatedProfile: "C:\\Users\\user\\qualify\\profile",
+      ...over,
+    });
+
+  test("HQ-21 a parent-directory segment that resolves into the global install is refused", () => {
+    const result = evaluateQualification(run({ isolatedProfile: "/home/user/.pi/../.pi/qualify" }));
+    expect(result.failures).toEqual(["isolated profile is inside the global install"]);
+    const exact = evaluateQualification(run({ isolatedProfile: "/home/user/.pi/../.pi" }));
+    expect(exact.failures).toEqual(["isolated profile is the global install"]);
+  });
+
+  test("HQ-22 an alias resolved on the qualifying machine is judged by its target", () => {
+    const env = {
+      platform: "linux" as const,
+      canonicalise: (path: string) => (path === "/home/user/qualify-link" ? "/home/user/.pi/qualify" : path),
+    };
+    expect(evaluateQualification(run({ isolatedProfile: "/home/user/qualify-link" }), env).failures).toEqual([
+      "isolated profile is inside the global install",
+    ]);
+  });
+
+  test("HQ-23 a drive-relative Windows path is not absolute and cannot pass containment", () => {
+    const env = { platform: "win32" as const, canonicalise: (path: string) => path };
+    for (const isolatedProfile of ["\\Users\\user\\.pi\\qualify", "\\Users\\user\\qualify"]) {
+      expect(evaluateQualification(windowsRun({ isolatedProfile }), env).failures).toEqual([
+        "isolated profile must be an absolute path",
+      ]);
+    }
+  });
+
+  test("HQ-24 Windows containment is case-insensitive and separator-aware", () => {
+    const env = { platform: "win32" as const, canonicalise: (path: string) => path };
+    expect(evaluateQualification(windowsRun({ isolatedProfile: "c:\\users\\user\\.pi\\qualify" }), env).failures).toEqual([
+      "isolated profile is inside the global install",
+    ]);
+    expect(evaluateQualification(windowsRun({ isolatedProfile: "C:\\Users\\user\\.pi" }), env).failures).toEqual([
+      "isolated profile is the global install",
+    ]);
+    expect(evaluateQualification(windowsRun({ isolatedProfile: "C:\\Users\\user\\.pi-local" }), env).pass).toBe(true);
+  });
+
+  test("HQ-25 a POSIX backslash-prefixed path is relative, not absolute", () => {
+    const env = { platform: "linux" as const, canonicalise: (path: string) => path };
+    expect(evaluateQualification(run({ isolatedProfile: "\\qualify" }), env).failures).toEqual([
+      "isolated profile must be an absolute path",
+    ]);
+  });
+});
+
 describe("decideHarness", () => {
   const windows = (over: Partial<QualificationRun> = {}) => run({ platform: "windows", ...over });
 
-  test("HQ-13 a passing Pi run on both platforms decides Pi", () => {
+  test("HQ-26 a passing Pi run on both platforms decides Pi", () => {
     const decision = decideHarness([run(), windows()]);
     expect(decision.harness).toBe("pi");
     expect(decision.reasons).toEqual(["mac-mini: pi 1.1.0 passed 13 checks", "windows: pi 1.1.0 passed 13 checks"]);
   });
 
-  test("HQ-14 a Mac failure falls back to Crush with the failures named", () => {
+  test("HQ-27 a Mac failure falls back to Crush with the failures named", () => {
     const decision = decideHarness([run({ version: "1.0.1" }), windows()]);
     expect(decision.harness).toBe("crush");
     expect(decision.reasons).toContain("mac-mini: version 1.0.1 is not 1.1.x");
   });
 
-  test("HQ-15 a Windows check that fails with its output recorded is not blocking", () => {
+  test("HQ-28 a Mac step with exit 0 but no observation never decides Pi", () => {
+    const steps = run().steps.map((s) => (s.id === "cancellation" ? { ...s, observation: undefined } : s));
+    const decision = decideHarness([run({ steps }), windows()]);
+    expect(decision.harness).toBe("crush");
+    expect(decision.reasons).toContain("mac-mini: cancellation: observation has no cancelled");
+  });
+
+  test("HQ-29 a Windows check that fails with its output recorded is not blocking", () => {
     const steps = windows().steps.map((s) => (s.id === "codemode-load-after-resume" ? { ...s, exitCode: 1 } : s));
     const decision = decideHarness([run(), windows({ steps })]);
     expect(decision.harness).toBe("pi");
     expect(decision.reasons).toContain("windows: codemode-load-after-resume exited 1, recorded");
   });
 
-  test("HQ-16 a Windows failure with no output is blocking", () => {
+  test("HQ-30 a Windows failure with no output is blocking", () => {
     const steps = windows().steps.map((s) => (s.id === "tool-denial" ? { ...s, exitCode: 1, output: "" } : s));
     const decision = decideHarness([run(), windows({ steps })]);
     expect(decision.harness).toBe("crush");
     expect(decision.reasons).toContain("windows: tool-denial: a pass without output does not count");
   });
 
-  test("HQ-17 with no Windows run at all the decision stays on Pi, unqualified for Windows", () => {
+  test("HQ-31 without a Windows run the Pi decision is reported as provisional", () => {
     const decision = decideHarness([run()]);
     expect(decision.harness).toBe("pi");
-    expect(decision.reasons).toEqual(["mac-mini: pi 1.1.0 passed 13 checks", "windows: not run"]);
+    expect(decision.reasons).toEqual(["mac-mini: pi 1.1.0 passed 13 checks", "windows: not run, the Pi decision stays provisional"]);
   });
 
-  test("HQ-18 a run of the fallback harness never decides Pi", () => {
+  test("HQ-32 a run of the fallback harness never decides Pi", () => {
     expect(decideHarness([run({ harness: "crush" })]).harness).toBe("crush");
   });
 });
 
 describe("renderReport", () => {
-  test("HQ-19 the report lists each step with its exit code and never a secret", () => {
+  test("HQ-33 the report lists each step with its exit code, its observation and never a secret", () => {
     const token = "ghp_" + "c".repeat(36);
     const steps = run().steps.map((s) => (s.id === "prompt" ? { ...s, output: `ok ${token}\n` } : s));
     const report = renderReport([run({ steps })]);
-    expect(report).toContain("| step | exit | output |");
+    expect(report).toContain("| step | exit | observation | output |");
     expect(report).toContain("| launch | 0 |");
+    expect(report).toContain("rpcMode");
     expect(report).not.toContain(token);
     expect(report).toContain("[redacted]");
   });
 
-  test("HQ-20 the report records the decision and its reasons", () => {
+  test("HQ-34 the report records the decision and its reasons", () => {
     const report = renderReport([run()]);
     expect(report).toContain("decision: pi");
     expect(report).toContain("mac-mini: pi 1.1.0 passed 13 checks");
+    expect(report).toContain("windows: not run, the Pi decision stays provisional");
   });
 });
 
 describe("loadRuns", () => {
-  test("HQ-21 evidence is read back as runs", () => {
-    const text = JSON.stringify({ runs: [run()] });
-    expect(loadRuns(text)).toEqual([run()]);
+  const evidence = (over: Partial<QualificationRun> = {}) => JSON.stringify({ runs: [run(over)] });
+
+  test("HQ-35 evidence is read back as runs", () => {
+    expect(loadRuns(evidence())).toEqual([run()]);
   });
 
-  test("HQ-22 evidence that is not a run list is refused, not judged as a pass", () => {
+  test("HQ-36 evidence that is not a run list is refused, not judged as a pass", () => {
     expect(() => loadRuns("{}")).toThrow("evidence has no runs array");
     expect(() => loadRuns("[1]")).toThrow("evidence has no runs array");
     expect(() => loadRuns("{not json")).toThrow("evidence is not JSON");
   });
 
-  test("HQ-23 a run without the fields the judgement needs is refused by name", () => {
+  test("HQ-37 a run without the fields the judgement needs is refused by name", () => {
     const { platform, ...rest } = run();
     expect(() => loadRuns(JSON.stringify({ runs: [rest] }))).toThrow("run 0 has no platform");
-    expect(() => loadRuns(JSON.stringify({ runs: [{ ...run(), steps: [null] }] }))).toThrow("run 0 has no steps");
+    expect(() => loadRuns(JSON.stringify({ runs: [{ ...run(), steps: [null] }] }))).toThrow("run 0 step 0 is not an object");
   });
 
-  test("HQ-24 a run without the strings the judgement reads is refused before it can crash", () => {
+  test("HQ-38 a run without the strings the judgement reads is refused before it can crash", () => {
     for (const field of ["version", "isolatedProfile", "globalProfile", "harness"] as const) {
       const { [field]: _dropped, ...rest } = run();
       expect(() => loadRuns(JSON.stringify({ runs: [rest] }))).toThrow(`run 0 has no ${field}`);
     }
+  });
+
+  test("HQ-39 a step the judge cannot read is refused with exit-2 semantics", () => {
+    const steps = (over: Record<string, unknown>) => [{ ...step("launch"), ...over }];
+    expect(() => loadRuns(evidence({ steps: steps({ output: undefined }) as never }))).toThrow("run 0 step 0 has no output");
+    expect(() => loadRuns(evidence({ steps: steps({ exitCode: "0" }) as never }))).toThrow(
+      "run 0 step 0 has an exitCode that is not a number or null",
+    );
+    expect(() => loadRuns(evidence({ steps: steps({ exitCode: undefined }) as never }))).toThrow(
+      "run 0 step 0 has an exitCode that is not a number or null",
+    );
+    expect(() => loadRuns(evidence({ steps: steps({ id: "made-up" }) as never }))).toThrow(
+      'run 0 step 0 has an unknown id "made-up"',
+    );
+    expect(() => loadRuns(evidence({ steps: steps({ observation: "ok" }) as never }))).toThrow(
+      "run 0 step 0 has an observation that is not an object",
+    );
+    expect(() => loadRuns(evidence({ steps: steps({ extra: 1 }) as never }))).toThrow("run 0 step 0 has unknown field extra");
+  });
+
+  test("HQ-40 duplicate steps are refused rather than silently collapsed", () => {
+    const steps = [step("launch"), step("launch")];
+    expect(() => loadRuns(evidence({ steps }))).toThrow("run 0 has a duplicate step launch");
   });
 });
