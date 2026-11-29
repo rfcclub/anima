@@ -1,6 +1,7 @@
-# ADR-0003: Pi as the harness runtime, qualified at 1.1.x
+# ADR-0003: Pi as the harness runtime candidate, qualified at 1.1.x
 
-**Status:** Proposed (pending the qualification run on the Mac Mini, then Windows)
+**Status:** Proposed (recommendation only; no qualification run is recorded yet — the Mac Mini run and then a
+Windows run must pass through the judge below before this can move to Accepted)
 
 ## Context
 
@@ -21,20 +22,52 @@ The comparison of 2026-10-11 looked at Pi, Crush and Prime Agent:
 
 ## Decision
 
-**Pi**, qualified at 1.1.x in an isolated profile, is the harness runtime. **Crush** stays the fallback: it is the
-strongest on Windows and has an HTTP API. **Prime Agent** is left for later evaluation — pre-1.0, beta-only
-Windows builds, and it runs model-written Python with user permissions.
+**Recommendation, not yet a decision: Pi, qualified at 1.1.x in an isolated profile.** **Crush** is the named
+fallback: it is the strongest on Windows and has an HTTP API. **Prime Agent** is left for later evaluation —
+pre-1.0, beta-only Windows builds, and it runs model-written Python with user permissions.
 
-`scripts/harness-qualification.ts` holds the decision rule, so it is judged from recorded evidence rather than
-from a summary. A run is a set of steps, each with the raw output and the exit code it left behind:
+This ADR stays **Proposed** until the evidence exists:
 
-- `launch`, `prompt`, `settled-report`, `revision-1`, `revision-2`, `cancellation`, `resume`
-- `codemode-store`, `codemode-load`, `codemode-load-after-resume`
-- `tool-denial`, `strong-model`, `extension-compat`
+- **Provisional Mac result:** a Mac Mini run that passes the judge below is a *provisional* result. On its own it
+  does not make Pi the harness runtime, because the issue requires the same checks on Windows.
+- **Completed cross-platform decision:** the Mac Mini run passes **and** a Windows run either passes or records
+  every failure with its raw output and exit code. Only then does this ADR move to Accepted.
+- **No run recorded yet.** The judging half is versioned here; the runner that produces real evidence (isolated
+  Pi 1.1.x install, disposable repository, the owner's custom provider config) has not been run in this
+  repository's CI, and the CLI accepting a hand-written or empty Windows section does not prove Windows. Without
+  Windows evidence a Pi decision stays provisional, and the reasons say so (`windows: not run, the Pi decision
+  stays provisional`).
 
-A step passes only with a recorded exit code of 0 and non-empty output; the lifecycle steps must all name the
-same session ID; the isolated profile must be absolute and outside the global install, whose digest must be
-unchanged; output carrying a credential fails the step and is never repeated in the report.
+### What the judge accepts as evidence
+
+`scripts/harness-qualification.ts` judges recorded evidence, not a summary. A step's exit code and output are
+necessary but **not sufficient**: a process that exits 0 with generic progress chatter proves nothing. Each
+required step must also carry a typed `observation` of the facts that prove the named operation, and the judge
+fails a step whose facts are missing or mismatched:
+
+| step | required observation |
+| --- | --- |
+| `launch` | `rpcMode: true` |
+| `prompt` | `responseChars > 0` |
+| `settled-report` | `settled: true` |
+| `revision-1` / `revision-2` | `revisionCount: 1` / `revisionCount: 2` (same session) |
+| `cancellation` | `cancelled: true`, `exitProved: true` (the process was seen gone) |
+| `resume` | `resumed: true` |
+| `codemode-store` | non-empty `storedValue` |
+| `codemode-load` / `codemode-load-after-resume` | `loadedValue` equal to the stored value |
+| `tool-denial` | `denied: true`, `deniedBy: "harness"` (ANIMA's tool layer does not count) |
+| `strong-model` | `responseChars > 0`, plus `model` and `provider` (the custom provider) |
+| `extension-compat` | a non-empty `extensions` list, each with `name`, `version`, `compatible` |
+
+A step additionally passes only with a recorded exit code (`cancellation` may exit non-zero, since a cancelled
+run does), non-empty raw output, and no credential in that output (the report redacts, and a credential fails the
+step). The lifecycle steps must all name the same session ID.
+
+Isolation is checked on **canonical absolute paths** as resolved on the machine that ran qualification, not on
+spellings: the install prefix and profile are canonicalised (aliases and `..` segments resolved) and compared with
+the platform's own containment rules against the global install and settings path, which must be separate. A
+before/after digest of the global install is a separate check. The judge takes an injectable platform/canonical
+seam so Windows semantics can be tested on another host; that is a test seam, not proof of a Windows run.
 
 `decideHarness` returns Pi only when every Mac Mini run qualifies and no Windows failure is unrecorded. A
 Windows check that failed with its output kept is a recorded failure, as the issue's Windows criterion says,
@@ -47,14 +80,16 @@ from the evidence file and not from a retyped summary:
 bun scripts/harness-qualification.ts evidence.json   # 0 pi, 1 not-pi, 2 unreadable evidence
 ```
 
-Evidence that is not JSON, that has no `runs` array, or that carries a run without a platform or without
-steps is refused with exit 2 — an unrecorded run is never counted as a pass.
+Evidence that is not JSON, that has no `runs` array, or that carries a run or step the judge cannot read (unknown
+or duplicate step id, missing `output`, an `exitCode` that is not a number or `null`, malformed `observation`) is
+refused with exit 2 — never judged as a pass, never allowed to crash the judge.
 
 ## Consequences
 
 - **Positive:** the harness choice is a judged artefact, not a preference; a pass cannot be claimed from a
-  summary, and a platform-specific failure has to name its output.
+  summary or from exit 0, and a platform-specific failure has to name its output and its typed facts.
 - **Negative:** the runner that collects the evidence lives outside the repository (it uses the owner's
-  provider config and a disposable repository), so only the judging half is versioned here.
+  provider config and a disposable repository), so only the judging half is versioned here. Nothing in this
+  repository can produce real Mac Mini or Windows evidence on its own.
 - **Open:** whether the harness uses Fabric's `fabric_exec` or Pi's native `codemode`; where the kourier and
   opendesign provider configs live; whether pi-soffio's identity integration is loaded into the harness profile.
