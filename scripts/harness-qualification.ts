@@ -165,14 +165,62 @@ function isAbsolutePath(path: string, platform: NodeJS.Platform): boolean {
   return platform === "win32" ? winPathIsAbsolute(path) : posix.isAbsolute(path);
 }
 
-/** True when `inner` is `outer` or lies under it, using the platform's own containment rules. */
+/**
+ * Split an absolute Windows path into its root (drive or UNC share) and the segments under it. Windows treats
+ * `\\?\` extended-length prefixes as the same path, ignores case, and ignores trailing dots and spaces on a
+ * segment, so those are normalised here rather than compared literally.
+ */
+function winSegments(path: string): { root: string; segments: string[] } {
+  let rest = win32.normalize(path);
+  // `\\?\C:\dir` and `\\?\UNC\server\share\dir` name the same paths as the plain spellings.
+  const extended = /^\\\\\?\\(UNC\\)?(.*)$/i.exec(rest);
+  if (extended) rest = (extended[1] ? "\\\\" : "") + extended[2];
+  const unc = /^\\\\\\([^\\]+)\\([^\\]+)(.*)$/.exec(rest);
+  const drive = /^([A-Za-z]):(.*)$/.exec(rest);
+  let root: string;
+  let tail: string;
+  if (unc) {
+    root = `\\\\${unc[1]}\\${unc[2]}`.toLowerCase();
+    tail = unc[3];
+  } else if (drive) {
+    root = `${drive[1].toLowerCase()}:`;
+    tail = drive[2];
+  } else {
+    root = "";
+    tail = rest;
+  }
+  const segments = tail
+    .split(/[\\/]+/)
+    .filter((segment) => segment !== "")
+    // Windows drops trailing dots and spaces when it resolves a segment: `\.pi.` and `\.pi ` are `\.pi`.
+    .map((segment) => segment.replace(/[. ]+$/, "").toLowerCase())
+    .filter((segment) => segment !== "");
+  return { root, segments };
+}
+
+function posixSegments(path: string): { root: string; segments: string[] } {
+  return { root: "/", segments: posix.normalize(path).split("/").filter((segment) => segment !== "") };
+}
+
+/**
+ * True when `inner` is `outer` or lies under it.
+ *
+ * Compared segment by segment on normalised absolute paths, never with `path.relative`: `win32.relative` is
+ * drive-sensitive (a different drive comes back as an absolute "relative" path) and compares segment strings
+ * literally, so an extended-length or trailing-dot spelling of a path inside the global install would be judged a
+ * sibling. Whole-segment matching keeps `\.pi-local` a sibling of `\.pi`.
+ */
 function containment(outer: string, inner: string, platform: NodeJS.Platform): "same" | "inside" | "separate" {
-  const api = platform === "win32" ? win32 : posix;
-  const rel = api.relative(api.normalize(outer), api.normalize(inner));
-  if (rel === "") return "same";
-  if (api.isAbsolute(rel)) return "separate";
-  if (rel === ".." || rel.startsWith(`..${api.sep}`) || rel.startsWith("../")) return "separate";
-  return "inside";
+  const split = platform === "win32" ? winSegments : posixSegments;
+  const a = split(outer);
+  const b = split(inner);
+  // Different roots (another drive, another UNC share, a drive against a UNC path) cannot contain each other.
+  if (a.root !== b.root) return "separate";
+  if (a.segments.length > b.segments.length) return "separate";
+  for (let i = 0; i < a.segments.length; i += 1) {
+    if (a.segments[i] !== b.segments[i]) return "separate";
+  }
+  return a.segments.length === b.segments.length ? "same" : "inside";
 }
 
 function fact(value: unknown, key: string): unknown {
