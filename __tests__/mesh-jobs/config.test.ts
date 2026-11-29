@@ -57,6 +57,19 @@ describe("loadMeshJobsConfig", () => {
       });
     });
 
+    test("review-budget-config: snapshot budget has a validated operator setting", () => {
+      write(work());
+      expect((loadMeshJobsConfig(path)!.work as any).progressObservationBudgetMs).toBe(1_000);
+      for (const budget of [0, 5_000]) {
+        write(work({ progressObservationBudgetMs: budget }));
+        expect((loadMeshJobsConfig(path)!.work as any).progressObservationBudgetMs).toBe(budget);
+      }
+      for (const budget of [-1, 1.5, 3_600_001, "5000"]) {
+        write(work({ progressObservationBudgetMs: budget }));
+        expect(() => loadMeshJobsConfig(path)).toThrow(/progressObservationBudgetMs/);
+      }
+    });
+
     test("invalid enforcement and polling paths are rejected", () => {
       for (const extra of [
         { progressGuardEnforce: "true" },

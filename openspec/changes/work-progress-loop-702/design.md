@@ -10,9 +10,13 @@ Store a per-work, per-call fingerprint and the last result fingerprint, observab
 
 The work-state fingerprint covers the current work branch and bounded tracked or nonignored workspace files. Compute it inside the existing work sandbox and do not follow symlinks. If inspection is unsafe, incomplete, exceeds bounds, fails or times out, classify it as unknown and never enforce from that sample. This is observable local state, not proof about external effects or ignored files. A call/result fingerprint uses a deterministic digest; no provider text is copied into telemetry.
 
-Each guard has a one-second total snapshot budget per session, including observe-only mode. Expiry aborts the current sandboxed child; later observations skip the snapshot, report unknown and mark the budget limit in telemetry. This bounds observation cost, but even bounded overhead can affect a tight deadline. Compare elapsed time and deadline outcomes against observation off before broad rollout, and collect a real false-positive baseline before enabling enforcement.
+Each guard has a configurable total snapshot budget per session, defaulting to one second, including observe-only mode. Expiry aborts the current sandboxed child; later observations skip the snapshot, report unknown and mark the budget limit in telemetry. Exhaustion disables enforcement for the rest of that session. This bounds observation cost, but even bounded overhead can affect a tight deadline. Compare elapsed time and deadline outcomes against observation off before broad rollout, and collect a real false-positive baseline before enabling enforcement.
+
+A sandboxed guardian holds the snapshot process group while its worker and Git descendants run. Abort is sent over the guardian's private stdin pipe; the still-running guardian kills its own process group. The host never signals a group by a PID that might have been reaped and reused. A broken or closed pipe causes no external process to be signalled.
 
 An unknown sample clears the fingerprints and streak for only that work and call, while retaining the advisory cache row. This durable invalidation prevents an old known sample from becoming an apparent match after a restart.
+
+The separate deadline handoff task does not run ordinary work-loop observation or enforcement; it retains its own bounded turns and deadline outcome.
 
 The operator can designate exact relative read paths or exact shell command strings for polling; a strictly recognized read-only Git status command is also polling. Commands are compared literally and are never executed by the guard. A polling call can record that an unqualified counter would have intervened, but cannot be warned or stopped. Changed results or states reset the streak.
 

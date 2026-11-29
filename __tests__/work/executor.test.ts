@@ -114,6 +114,15 @@ function run(executor: ReturnType<typeof setup>["executor"], over: { maxIteratio
 }
 
 sbx("a session", () => {
+  test("review-budget-executor: a zero observation budget reaches the live guard", async () => {
+    const p = provider([{ text: "continue", tools: [call("r1", "read", { path: "README.md" })] }, { text: '<DONE reason="checked" />' }]);
+    const { executor } = setup(p, { progressObservationBudgetMs: 0 });
+    await run(executor);
+    const events = store.listEvents(work.workId).filter((event) => event.kind === "progress-guard").map((event) => event.detail);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ classification: "unknown", budgetExhausted: true, action: "none" });
+  });
+
   test("an external adapter reports per-tool observation as unavailable", async () => {
     const adapter = { kind: "low", run: async () => ({ stopCause: "done" as const, iterations: 0, cessation: "proven" as const }) };
     const { executor } = setup(provider([]), { adapter });
@@ -128,7 +137,8 @@ sbx("a session", () => {
       ...Array.from({ length: 4 }, (_, index) => ({ text: "continue", tools: [call(`r${index}`, "read", { path: "README.md" })] })),
       { text: '<DONE reason="checked" />' },
     ]);
-    const { executor } = setup(p);
+    // Keep this classification test independent of sandbox startup speed; budget exhaustion is tested separately.
+    const { executor } = setup(p, { progressObservationBudgetMs: 5_000 });
     const result = await run(executor);
     const events = store.listEvents(work.workId).filter((event) => event.kind === "progress-guard").map((event) => event.detail as any);
     expect(result.stopCause).toBe("done");
@@ -139,7 +149,7 @@ sbx("a session", () => {
 
   test("enabled enforcement warns on a real provider turn before a later read stops", async () => {
     const p = provider(Array.from({ length: 5 }, (_, index) => ({ text: "continue", tools: [call(`r${index}`, "read", { path: "README.md" })] })));
-    const { executor } = setup(p, { progressGuardEnforce: true } as unknown as Partial<ExecutorDeps>);
+    const { executor } = setup(p, { progressGuardEnforce: true, progressObservationBudgetMs: 5_000 });
     const result = await run(executor);
     expect(result.stopCause).toBe("blocked");
     expect(p.requests.length).toBe(4);
@@ -152,7 +162,7 @@ sbx("a session", () => {
       ...Array.from({ length: 4 }, (_, index) => ({ text: "poll", tools: [call(`r${index}`, "read", { path: "README.md" })] })),
       { text: '<DONE reason="checked" />' },
     ]);
-    const { executor } = setup(p, { progressGuardEnforce: true, progressPollingReadPaths: ["README.md"] } as unknown as Partial<ExecutorDeps>);
+    const { executor } = setup(p, { progressGuardEnforce: true, progressObservationBudgetMs: 5_000, progressPollingReadPaths: ["README.md"] });
     const result = await run(executor);
     const events = store.listEvents(work.workId).filter((event) => event.kind === "progress-guard").map((event) => event.detail as any);
     expect(result.stopCause).toBe("done");
@@ -165,7 +175,7 @@ sbx("a session", () => {
       ...Array.from({ length: 4 }, (_, index) => ({ text: "poll", tools: [call(`b${index}`, "bash", { command })] })),
       { text: '<DONE reason="checked" />' },
     ]);
-    const { executor } = setup(p, { progressGuardEnforce: true, progressPollingCommands: [command] });
+    const { executor } = setup(p, { progressGuardEnforce: true, progressObservationBudgetMs: 5_000, progressPollingCommands: [command] });
     const result = await run(executor);
     const events = store.listEvents(work.workId).filter((event) => event.kind === "progress-guard").map((event) => event.detail as any);
     expect(result.stopCause).toBe("done");

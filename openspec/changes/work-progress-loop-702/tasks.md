@@ -30,3 +30,13 @@
 - [x] Capture failing tests for warning reset on changed and unknown observations and for clearing only the affected pending warning within a tool batch.
 - [x] Capture failing tests for the per-session snapshot budget, slow snapshots and aborting a snapshot at expiry. Record a synthetic observer-off/on deadline comparison; retain enforcement disabled by default pending real baseline collection.
 - [x] Capture failing cross-platform snapshot-logic tests, run actual sandbox cases only when available and add a macOS command that requires the real sandbox. A CI workflow would require a publisher with workflow permission.
+
+## Current-head review regressions
+
+- [x] Capture a RED test proving identical call keys get the same hash under different injected collations, then use locale-independent ordering.
+- [x] Capture a RED test proving abort after child exit never signals a reused PID; also test a live guardian kills its own process group. Transfer abort over the guardian's pipe instead of signalling a remembered group PID.
+- [x] Capture RED tests for a validated, operator-configurable snapshot budget and verify the executor honors it. Preserve the existing one-second default and document that exhaustion disables enforcement until the next session.
+- [x] Capture a RED test for handoff enforcement after rebasing, then keep observation out of the separate handoff phase.
+- [x] Run the relevant suites, typecheck and build after the rebase.
+
+Before pushing, rerun Orca gates and compare publish-guard findings with the published master baseline.

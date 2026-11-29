@@ -36,6 +36,45 @@ function sampleSnapshotLogic(ws: ReturnType<typeof workspace>) {
 }
 
 describe("progress state fingerprint", () => {
+  test("review-pid: abort after child exit never signals a remembered process group", async () => {
+    const ws = workspace();
+    const originalSpawn = Bun.spawn; const originalKill = process.kill;
+    const signals: unknown[] = []; let output!: ReadableStreamDefaultController<Uint8Array>; let endCount = 0;
+    const fake = { pid: 41818, exited: Promise.resolve(0), stdout: new ReadableStream<Uint8Array>({ start(c) { output = c; } }), stdin: { end() { endCount++; } }, kill() { signals.push("child.kill"); } };
+    (Bun as any).spawn = () => fake;
+    (process as any).kill = (...args: unknown[]) => { signals.push(args); return true; };
+    try {
+      const abort = new AbortController();
+      const pending = sample(ws, abort.signal);
+      await fake.exited;
+      abort.abort(); output.close();
+      expect(await pending).toBeNull();
+      expect(signals).toEqual([]);
+      expect(endCount).toBe(1);
+    } finally { (Bun as any).spawn = originalSpawn; (process as any).kill = originalKill; }
+  });
+
+  test("review-pid: a live guardian terminates its own worker group when its control pipe closes", async () => {
+    expect(typeof implementation.SNAPSHOT_GUARDIAN).toBe("string");
+    const root = mkdtempSync(join(tmpdir(), "progress-guardian-")); dirs.push(root);
+    const marker = join(root, "worker-pid");
+    const worker = 'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 3000);';
+    const child = Bun.spawn([process.execPath, "-e", implementation.SNAPSHOT_GUARDIAN, worker, marker], { stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: true });
+    try {
+      const deadline = Date.now() + 2_000;
+      while (!existsSync(marker) && Date.now() < deadline) await Bun.sleep(10);
+      expect(existsSync(marker)).toBe(true);
+      const pid = Number((await Bun.file(marker).text()).trim());
+      child.stdin.end();
+      const exit = await Promise.race([child.exited, Bun.sleep(2_000).then(() => null)]);
+      expect(exit).not.toBeNull();
+      const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+      const goneBy = Date.now() + 1_000;
+      while (alive() && Date.now() < goneBy) await Bun.sleep(10);
+      expect(alive()).toBe(false);
+    } finally { if (child.exitCode === null) child.kill("SIGKILL"); }
+  });
+
   test("review-snapshot: snapshot logic detects changes without following outside links", () => {
     const ws = workspace(); const outside = join(ws.root, "outside.txt");
     writeFileSync(outside, "first"); symlinkSync(outside, join(ws.tree, "link"));

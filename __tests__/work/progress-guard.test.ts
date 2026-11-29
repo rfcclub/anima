@@ -40,6 +40,20 @@ afterEach(() => {
 });
 
 describe("review regressions", () => {
+  test("review-locale: call identity is stable under different collations", async () => {
+    const input = setup(); const g = guard(input);
+    const original = String.prototype.localeCompare;
+    const entry = { ...response(), call: { id: "call", name: "read", arguments: JSON.stringify({ "\u00e4": 1, z: 2 }) } };
+    try {
+      String.prototype.localeCompare = function (other: string) { return original.call(String(this), other, "en-US"); };
+      const first = await g.observe(entry);
+      String.prototype.localeCompare = function (other: string) { return original.call(String(this), other, "sv-SE"); };
+      const second = await g.observe({ ...entry, iteration: 2 });
+      expect(second.callHash).toBe(first.callHash);
+      expect(second.classification).toBe("unchanged");
+    } finally { String.prototype.localeCompare = original; }
+  });
+
   for (const reset of ["changed", "unknown"] as const) {
     test(`review-reset: ${reset} requires a new warning before stop`, async () => {
       const input = setup(); let state: string | null = hash("a");

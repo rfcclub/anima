@@ -364,6 +364,8 @@ export async function runLoopMode(
           }
         }
         sections.push(`#${toolCall.id} ${toolCall.name} ${toolCall.arguments.slice(0, 300)}\n${text}`);
+        // Handoff is a separate, bounded task: ordinary loop enforcement must not interrupt its note.
+        if (inHandoff) continue;
         try {
           const progress = await options.host?.observeTool?.({ call: toolCall, result: rawResult ?? text, iteration: i, completed });
           if (progress?.clearWarningKey !== undefined) progressWarnings.delete(progress.clearWarningKey);

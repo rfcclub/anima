@@ -26,6 +26,8 @@ export interface MeshJobsWorkConfig {
   externalAdapter?: "off" | "low";
   /** Observe repeated calls by default; enforcement requires explicit operator opt-in. */
   progressGuardEnforce?: boolean;
+  /** Total snapshot time per session; exhaustion skips observations and disables enforcement. */
+  progressObservationBudgetMs?: number;
   /** Exact relative paths whose read calls are known polling. */
   progressPollingReadPaths?: string[];
   /** Exact shell command strings whose executions are known polling. */
@@ -153,7 +155,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "progressGuardEnforce", "progressPollingReadPaths", "progressPollingCommands", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "progressGuardEnforce", "progressObservationBudgetMs", "progressPollingReadPaths", "progressPollingCommands", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -241,6 +243,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   if (typeof hostPublish !== "boolean") fail("hostPublish");
   const progressGuardEnforce = raw.progressGuardEnforce === undefined ? false : raw.progressGuardEnforce;
   if (typeof progressGuardEnforce !== "boolean") fail("progressGuardEnforce");
+  const progressObservationBudgetMs = ms("progressObservationBudgetMs", 1_000, 0);
   let progressPollingReadPaths: string[] = [];
   if (raw.progressPollingReadPaths !== undefined) {
     if (!Array.isArray(raw.progressPollingReadPaths) || raw.progressPollingReadPaths.length > 64) fail("progressPollingReadPaths");
@@ -328,7 +331,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
 
   return {
     author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean,
-    progressGuardEnforce: progressGuardEnforce as boolean, progressPollingReadPaths, progressPollingCommands,
+    progressGuardEnforce: progressGuardEnforce as boolean, progressObservationBudgetMs, progressPollingReadPaths, progressPollingCommands,
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl,
     releaseBackoffMs: ms("releaseBackoffMs", 30_000, 5_000),
     reconcileIntervalMs: ms("reconcileIntervalMs", 60_000, 10_000),

@@ -55,6 +55,7 @@ export interface ExecutorDeps {
   denyReadRoots?: string[];
   perToolCallMs?: number;
   progressGuardEnforce?: boolean;
+  progressObservationBudgetMs?: number;
   progressPollingReadPaths?: readonly string[];
   progressPollingCommands?: readonly string[];
   parentEnv?: Record<string, string | undefined>;
@@ -213,7 +214,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         : { definitions: workTools.definitions, execute: workTools.execute };
       const progress = createProgressGuard({
         store: deps.store, workId: work.workId, sessionId: session.sessionId, claimId: input.claim.id,
-        generation: session.generation, signal, enforce: deps.progressGuardEnforce,
+        generation: session.generation, signal, enforce: deps.progressGuardEnforce, observationBudgetMs: deps.progressObservationBudgetMs,
         pollingReadPaths: deps.progressPollingReadPaths, pollingCommands: deps.progressPollingCommands,
         state: (snapshotSignal) => fingerprintWorkState({
           workspace: ws, denyReadRoots: deps.denyReadRoots ?? [], signal: snapshotSignal, parentEnv: deps.parentEnv ?? process.env,

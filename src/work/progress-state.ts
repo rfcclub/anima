@@ -82,6 +82,34 @@ try {
 } catch { fail(); }
 `;
 
+/**
+ * This process is the detached group leader and remains alive while the worker runs. It receives
+ * cancellation on stdin and kills its own group, so the host never signals a potentially reused PID.
+ * The worker inherits the guardian's sandbox and its group. An unexpected closed pipe is cancellation.
+ */
+export const SNAPSHOT_GUARDIAN = String.raw`
+const cp = require("node:child_process");
+const [program, ...args] = process.argv.slice(1);
+let finished = false;
+const stop = () => {
+  if (finished) return;
+  try { process.kill(-process.pid, "SIGKILL"); } catch { process.exit(1); }
+};
+process.stdin.once("data", stop);
+process.stdin.once("end", stop);
+process.stdin.resume();
+const worker = cp.spawn(process.execPath, ["-e", program, ...args], { stdio: ["ignore", "pipe", "ignore"] });
+worker.stdout.pipe(process.stdout, { end: false });
+worker.once("error", () => { finished = true; process.exit(1); });
+worker.once("close", (code) => {
+  finished = true;
+  process.stdin.removeListener("data", stop);
+  process.stdin.removeListener("end", stop);
+  process.stdin.pause();
+  process.stdout.write("", () => process.exit(code === 0 ? 0 : 1));
+});
+`;
+
 export async function fingerprintWorkState(input: {
   workspace: Workspace;
   denyReadRoots: string[];
@@ -96,11 +124,14 @@ export async function fingerprintWorkState(input: {
   const stop = () => {
     aborted = true;
     if (!child) return;
-    try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch { /* already gone */ } }
+    try {
+      const stdin = child.stdin;
+      if (stdin && typeof stdin !== "number") stdin.end();
+    } catch { /* the guardian has already closed its control pipe */ }
   };
   try {
-    const argv = sandboxCommand({ writableRoots: [ws.root], denyReadRoots: input.denyReadRoots }, [process.execPath, "-e", SNAPSHOT_PROGRAM, ws.root, ws.tree, ws.gitDir]);
-    child = Bun.spawn(argv, { cwd: ws.tree, env: sanitizedEnv(input.parentEnv, { home: ws.home, tmp: ws.tmp }), detached: true, stdout: "pipe", stderr: "ignore" });
+    const argv = sandboxCommand({ writableRoots: [ws.root], denyReadRoots: input.denyReadRoots }, [process.execPath, "-e", SNAPSHOT_GUARDIAN, SNAPSHOT_PROGRAM, ws.root, ws.tree, ws.gitDir]);
+    child = Bun.spawn(argv, { cwd: ws.tree, env: sanitizedEnv(input.parentEnv, { home: ws.home, tmp: ws.tmp }), detached: true, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
     input.signal.addEventListener("abort", stop, { once: true });
     if (input.signal.aborted) stop();
     timer = setTimeout(stop, 5_000);
