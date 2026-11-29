@@ -323,6 +323,50 @@ describe("path containment is decided on canonical paths", () => {
     ]);
   });
 
+  test("HQ-46 a one-component UNC spelling is not an absolute path", () => {
+    const env = { platform: "win32" as const, canonicalise: (path: string) => path };
+    // `\\qualify` has no share component: Windows normalises it to the drive-relative `\qualify`, so accepting
+    // it as absolute would let it pass containment as a "separate" root and skip the isolation check.
+    for (const isolatedProfile of [
+      "\\\\qualify",
+      "\\\\qualify\\\\inner",
+      // The extended-length spelling names the same drive-relative path, so it is not absolute either.
+      "\\\\?\\\\qualify",
+      "\\\\?\\\\qualify\\\\inner",
+      "\\\\?\\\\UNC\\\\qualify",
+    ]) {
+      expect(evaluateQualification(windowsRun({ isolatedProfile }), env).failures).toEqual([
+        "isolated profile must be an absolute path",
+      ]);
+    }
+    // A true UNC path (server and share) stays absolute.
+    expect(evaluateQualification(windowsRun({ isolatedProfile: "\\\\server\\share\\qualify" }), env).pass).toBe(true);
+  });
+
+  test("HQ-47 an extended-length UNC spelling cannot hide the global install", () => {
+    const env = { platform: "win32" as const, canonicalise: (path: string) => path };
+    // `\\?\UNC\server\share\...` names the same path as `\\server\share\...`, so the prefix must be stripped
+    // before containment; otherwise the roots `\\?\unc` and `\\server` differ and the run wrongly passes.
+    for (const isolatedProfile of ["\\\\?\\UNC\\server\\share\\.pi\\qualify", "\\\\?\\unc\\SERVER\\share\\.pi\\q"]) {
+      expect(
+        evaluateQualification(windowsRun({ globalProfile: "\\\\server\\share\\.pi", isolatedProfile }), env).failures,
+      ).toEqual(["isolated profile is inside the global install"]);
+    }
+    // The reverse nesting is judged on the same normalised paths too: the global install under the share is
+    // inside the isolated profile's parent, so the extended spelling cannot hide it either.
+    expect(
+      evaluateQualification(
+        windowsRun({
+          globalProfile: "\\\\?\\UNC\\server\\share\\qualify\\.pi",
+          isolatedProfile: "\\\\server\\share\\qualify",
+        }),
+        env,
+      ).failures,
+    ).toEqual(["global install is inside the isolated profile"]);
+    // A plain sibling share and a plain separate path stay separate.
+    expect(evaluateQualification(windowsRun({ isolatedProfile: "\\\\server\\other\\qualify" }), env).pass).toBe(true);
+  });
+
   test("HQ-25 a POSIX backslash-prefixed path is relative, not absolute", () => {
     const env = { platform: "linux" as const, canonicalise: (path: string) => path };
     expect(evaluateQualification(run({ isolatedProfile: "\\qualify" }), env).failures).toEqual([
