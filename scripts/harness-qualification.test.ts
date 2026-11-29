@@ -275,6 +275,12 @@ describe("path containment is decided on canonical paths", () => {
     expect(evaluateQualification(windowsRun({ isolatedProfile: "C:\\Users\\user\\.pi-local" }), env).pass).toBe(true);
   });
 
+  test("HQ-42 a global install inside the isolated profile is refused in both directions", () => {
+    expect(evaluateQualification(run({ globalProfile: "/home/user/harness-qualify/profile/.pi" })).failures).toEqual([
+      "global install is inside the isolated profile",
+    ]);
+  });
+
   test("HQ-25 a POSIX backslash-prefixed path is relative, not absolute", () => {
     const env = { platform: "linux" as const, canonicalise: (path: string) => path };
     expect(evaluateQualification(run({ isolatedProfile: "\\qualify" }), env).failures).toEqual([
@@ -310,6 +316,19 @@ describe("decideHarness", () => {
     const decision = decideHarness([run(), windows({ steps })]);
     expect(decision.harness).toBe("pi");
     expect(decision.reasons).toContain("windows: codemode-load-after-resume exited 1, recorded");
+  });
+
+  test("HQ-41 a Windows failure with exit 0 but a judged problem is still blocking", () => {
+    const token = "ghp_" + "d".repeat(36);
+    const leaked = windows().steps.map((s) => (s.id === "strong-model" ? { ...s, output: `provider said ${token}\n` } : s));
+    const leakedDecision = decideHarness([run(), windows({ steps: leaked })]);
+    expect(leakedDecision.harness).toBe("crush");
+    expect(leakedDecision.reasons).toContain("windows: strong-model: output contains a credential (github-token)");
+
+    const unpaid = windows().steps.map((s) => (s.id === "resume" ? { ...s, sessionId: "sess-2" } : s));
+    const unpaidDecision = decideHarness([run(), windows({ steps: unpaid })]);
+    expect(unpaidDecision.harness).toBe("crush");
+    expect(unpaidDecision.reasons).toContain("windows: resume: session sess-2, expected sess-1");
   });
 
   test("HQ-30 a Windows failure with no output is blocking", () => {

@@ -65,13 +65,16 @@ step). The lifecycle steps must all name the same session ID.
 
 Isolation is checked on **canonical absolute paths** as resolved on the machine that ran qualification, not on
 spellings: the install prefix and profile are canonicalised (aliases and `..` segments resolved) and compared with
-the platform's own containment rules against the global install and settings path, which must be separate. A
+the platform's own containment rules against the global install and settings path, which must be separate. Nesting
+is refused in **both** directions: the isolated profile must not be inside the global install, and the global
+install must not be inside the isolated profile. A
 before/after digest of the global install is a separate check. The judge takes an injectable platform/canonical
 seam so Windows semantics can be tested on another host; that is a test seam, not proof of a Windows run.
 
 `decideHarness` returns Pi only when every Mac Mini run qualifies and no Windows failure is unrecorded. A
-Windows check that failed with its output kept is a recorded failure, as the issue's Windows criterion says,
-not a blocker.
+Windows check that failed with a non-zero exit and its output kept is a recorded failure, as the issue's Windows
+criterion says, not a blocker. A judged problem at exit 0 (a credential in the output, a session mismatch, a
+missing or mismatched observation) is still blocking on either platform: keeping the output does not excuse it.
 
 The runner writes its record as `{ "runs": [ ... ] }` and the same script judges it, so the decision is taken
 from the evidence file and not from a retyped summary:

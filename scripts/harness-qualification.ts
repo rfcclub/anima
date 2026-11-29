@@ -300,6 +300,8 @@ export function evaluateQualification(run: QualificationRun, env: QualificationE
       const where = containment(global, isolated, platform);
       if (where === "same") failures.push("isolated profile is the global install");
       else if (where === "inside") failures.push("isolated profile is inside the global install");
+      // The reverse nesting overlaps the global install too, so it is refused in both directions.
+      else if (containment(isolated, global, platform) === "inside") failures.push("global install is inside the isolated profile");
     }
   }
 
@@ -371,7 +373,10 @@ export function decideHarness(runs: QualificationRun[], env: QualificationEnv = 
     }
     for (const failure of result.failures) {
       const step = stepOf(run, failure);
-      const recorded = step !== undefined && step.output.trim() !== "" && typeof step.exitCode === "number";
+      // Only a non-zero exit with its output kept is a recorded failure; a judged problem at exit 0 (a leaked
+      // credential, a session mismatch) is still blocking.
+      const recorded =
+        step !== undefined && step.output.trim() !== "" && typeof step.exitCode === "number" && step.exitCode !== 0;
       if (recorded) reasons.push(`windows: ${step.id} exited ${step.exitCode}, recorded`);
       else {
         pi = false;
