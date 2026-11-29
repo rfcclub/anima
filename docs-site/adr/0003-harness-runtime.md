@@ -64,8 +64,12 @@ run does), non-empty raw output, and no credential in that output (the report re
 step). The lifecycle steps must all name the same session ID.
 
 Isolation is checked on **canonical absolute paths** as resolved on the machine that ran qualification, not on
-spellings: the install prefix and profile are canonicalised (aliases and `..` segments resolved) and compared with
-the platform's own containment rules against the global install and settings path, which must be separate. Nesting
+spellings: the install prefix and profile are canonicalised (aliases and `..` segments resolved) and compared against
+the global install and settings path, which must be separate. Containment is decided segment by segment on
+normalised absolute paths, never with `path.relative`, which is drive-sensitive: a different drive or UNC share is
+`separate`, and otherwise the roots and every whole segment must match. The Windows comparison folds case, strips
+`\\?\`/`\\?\UNC\` extended-length prefixes and trailing dots and spaces per segment, so those spellings of a path
+inside the global install are refused, while `.pi-local` stays a sibling of `.pi`. Nesting
 is refused in **both** directions: the isolated profile must not be inside the global install, and the global
 install must not be inside the isolated profile. A
 before/after digest of the global install is a separate check. The judge takes an injectable platform/canonical

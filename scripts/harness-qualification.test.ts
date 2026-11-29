@@ -275,6 +275,48 @@ describe("path containment is decided on canonical paths", () => {
     expect(evaluateQualification(windowsRun({ isolatedProfile: "C:\\Users\\user\\.pi-local" }), env).pass).toBe(true);
   });
 
+  test("HQ-43 an extended-length Windows spelling of a path inside the global install is refused", () => {
+    const env = { platform: "win32" as const, canonicalise: (path: string) => path };
+    for (const isolatedProfile of ["\\\\?\\C:\\Users\\user\\.pi\\qualify", "\\\\?\\c:\\users\\user\\.pi\\qualify"]) {
+      expect(evaluateQualification(windowsRun({ isolatedProfile }), env).failures).toEqual([
+        "isolated profile is inside the global install",
+      ]);
+    }
+    expect(evaluateQualification(windowsRun({ isolatedProfile: "\\\\?\\C:\\Users\\user\\.pi" }), env).failures).toEqual([
+      "isolated profile is the global install",
+    ]);
+    // The reverse nesting is judged on the same normalised paths, so the extended spelling cannot hide it.
+    expect(
+      evaluateQualification(windowsRun({ globalProfile: "\\\\?\\C:\\Users\\user\\qualify\\profile\\.pi" }), env).failures,
+    ).toEqual(["global install is inside the isolated profile"]);
+  });
+
+  test("HQ-44 Windows ignores trailing dots and spaces on a segment, so `.pi.\\qualify` is not separate", () => {
+    const env = { platform: "win32" as const, canonicalise: (path: string) => path };
+    for (const isolatedProfile of ["C:\\Users\\user\\.pi.\\qualify", "C:\\Users\\user\\.pi \\qualify", "C:\\Users\\user\\.pi.\\qualify. "]) {
+      expect(evaluateQualification(windowsRun({ isolatedProfile }), env).failures).toEqual([
+        "isolated profile is inside the global install",
+      ]);
+    }
+    // Trailing dots on the global install spelling name the same directory: the profile stays separate, so it passes.
+    expect(evaluateQualification(windowsRun({ globalProfile: "C:\\Users\\user\\.pi." }), env).pass).toBe(true);
+  });
+
+  test("HQ-45 a cross-drive Windows profile is separate, and whole-segment matching keeps `.pi-local` a sibling", () => {
+    const env = { platform: "win32" as const, canonicalise: (path: string) => path };
+    expect(evaluateQualification(windowsRun({ isolatedProfile: "D:\\qualify" }), env).pass).toBe(true);
+    expect(evaluateQualification(windowsRun({ isolatedProfile: "C:\\Users\\user\\.pi-local" }), env).pass).toBe(true);
+    expect(evaluateQualification(windowsRun({ isolatedProfile: "\\\\server\\share\\qualify" }), env).pass).toBe(true);
+    expect(evaluateQualification(windowsRun({ isolatedProfile: "C:\\Users\\user\\.pi\\..\\other" }), env).pass).toBe(true);
+    // A UNC root is compared as its own root, so containment still holds under it.
+    expect(
+      evaluateQualification(
+        windowsRun({ globalProfile: "\\\\server\\share\\.pi", isolatedProfile: "\\\\server\\share\\.pi\\qualify" }),
+        env,
+      ).failures,
+    ).toEqual(["isolated profile is inside the global install"]);
+  });
+
   test("HQ-42 a global install inside the isolated profile is refused in both directions", () => {
     expect(evaluateQualification(run({ globalProfile: "/home/user/harness-qualify/profile/.pi" })).failures).toEqual([
       "global install is inside the isolated profile",
