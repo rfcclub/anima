@@ -1,0 +1,197 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { DedicatedEpisodicStore } from "../../src/memory/dedicated-episodic-store";
+import type { AgentMemoryEntry } from "../../src/memory/contract";
+import { MemoryWriteError } from "../../src/memory/errors";
+
+let testDir: string;
+let dbPath: string;
+let store: DedicatedEpisodicStore;
+
+function makeEntry(
+  overrides: Partial<Omit<AgentMemoryEntry, "id" | "createdAt">> = {},
+): Omit<AgentMemoryEntry, "id" | "createdAt"> {
+  return {
+    content: "test observation",
+    scope: "observation",
+    tags: [],
+    confidence: 0.8,
+    source: "fixture-agent",
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  testDir = mkdtempSync(join(tmpdir(), "dedicated-episodic-test-"));
+  dbPath = join(testDir, "episodic.db");
+  store = new DedicatedEpisodicStore({ dbPath, agentName: "fixture-agent" });
+});
+
+afterEach(() => {
+  try {
+    store.close();
+  } catch {
+    // already closed by the test
+  }
+  if (existsSync(testDir)) rmSync(testDir, { recursive: true, force: true });
+});
+
+describe("DedicatedEpisodicStore round trip", () => {
+  test("remember then recall returns the entry from the dedicated database only", async () => {
+    const written = await store.remember(
+      makeEntry({ content: "the lighthouse keeper counts gulls", tags: ["gulls"] }),
+    );
+
+    expect(written.id).toBeTruthy();
+    expect(existsSync(dbPath)).toBe(true);
+
+    const recalled = await store.recall("lighthouse");
+    expect(recalled).toHaveLength(1);
+    expect(recalled[0]!.content).toBe("the lighthouse keeper counts gulls");
+    expect(recalled[0]!.tags).toEqual(["gulls"]);
+    expect(recalled[0]!.source).toBe("fixture-agent");
+  });
+
+  test("recall never reads a per-agent memory.db fallback", async () => {
+    // A stale per-agent store holding a matching neuron must not be consulted.
+    const legacyDir = join(testDir, ".anima", "agents", "fixture-agent");
+    mkdirSync(legacyDir, { recursive: true });
+    const legacyDb = new Database(join(legacyDir, "memory.db"));
+    legacyDb.exec(`
+      CREATE TABLE neurons (
+        id TEXT PRIMARY KEY,
+        type TEXT,
+        scope TEXT,
+        content TEXT NOT NULL,
+        tags TEXT,
+        source TEXT,
+        confidence REAL,
+        created_at TEXT,
+        updated_at TEXT
+      )
+    `);
+    legacyDb
+      .prepare("INSERT INTO neurons (id, content) VALUES (?, ?)")
+      .run("legacy-1", "the lighthouse keeper counts gulls");
+    legacyDb.close();
+
+    await store.remember(makeEntry({ content: "only this one is dedicated" }));
+
+    const recalled = await store.recall("lighthouse");
+    expect(recalled).toHaveLength(0);
+
+    const rows = new Database(dbPath)
+      .prepare("SELECT COUNT(*) as c FROM memories")
+      .get() as { c: number };
+    expect(rows.c).toBe(1);
+  });
+
+  test("bootstrap returns active rows by confidence", async () => {
+    await store.remember(makeEntry({ content: "low confidence", confidence: 0.2 }));
+    await store.remember(makeEntry({ content: "high confidence", confidence: 0.95 }));
+
+    const entries = await store.bootstrap({ maxEntries: 10 });
+    expect(entries.map((entry) => entry.content)).toEqual([
+      "high confidence",
+      "low confidence",
+    ]);
+  });
+
+  test("forget soft-deletes so recall and bootstrap stop returning the entry", async () => {
+    const written = await store.remember(makeEntry({ content: "temporary note" }));
+    await store.forget(written.id);
+
+    expect(await store.recall("temporary")).toHaveLength(0);
+    expect(await store.bootstrap()).toHaveLength(0);
+  });
+});
+
+describe("DedicatedEpisodicStore write failures", () => {
+  test("reports a failed write as MemoryWriteError instead of redirecting it", async () => {
+    store.close();
+
+    await expect(store.remember(makeEntry({ content: "must not vanish" }))).rejects.toThrow(
+      MemoryWriteError,
+    );
+  });
+});
+
+describe("DedicatedEpisodicStore recall mode", () => {
+  test("reports keyword-only when the backend has no embeddings table", () => {
+    expect(store.hasEmbeddings).toBe(false);
+    expect(store.recallMode).toBe("keyword-only");
+  });
+
+  test("reports semantic when an embeddings table exists", () => {
+    const other = new DedicatedEpisodicStore({
+      dbPath: join(testDir, "with-embeddings.db"),
+      agentName: "fixture-agent",
+    });
+    try {
+      new Database(join(testDir, "with-embeddings.db"));
+      const db = new Database(join(testDir, "with-embeddings.db"));
+      db.exec("CREATE TABLE embeddings (neuron_id INTEGER, embedding BLOB)");
+      db.close();
+
+      const reloaded = new DedicatedEpisodicStore({
+        dbPath: join(testDir, "with-embeddings.db"),
+        agentName: "fixture-agent",
+      });
+      expect(reloaded.hasEmbeddings).toBe(true);
+      expect(reloaded.recallMode).toBe("semantic");
+      reloaded.close();
+    } finally {
+      other.close();
+    }
+  });
+});
+
+describe("DedicatedEpisodicStore.findByTag", () => {
+  test("finds a previously written entry carrying the exact tag", async () => {
+    const written = await store.remember(
+      makeEntry({ content: "tagged entry", tags: ["idem:abc-123"] }),
+    );
+
+    const found = await store.findByTag("idem:abc-123");
+    expect(found?.id).toBe(written.id);
+    expect(found?.content).toBe("tagged entry");
+  });
+
+  test("does not match a tag that is only a substring", async () => {
+    await store.remember(makeEntry({ content: "other entry", tags: ["idem:abc-123-extra"] }));
+
+    await expect(store.findByTag("idem:abc-123")).resolves.toBeUndefined();
+  });
+
+  test("returns undefined when nothing carries the tag", async () => {
+    await expect(store.findByTag("idem:missing")).resolves.toBeUndefined();
+  });
+});
+
+describe("DedicatedEpisodicStore tool surface", () => {
+  test("stats and diagnose report the dedicated database", async () => {
+    await store.remember(makeEntry({ content: "one", confidence: 0.1 }));
+    await store.remember(makeEntry({ content: "two", scope: "fact", confidence: 0.9 }));
+
+    const stats = store.stats();
+    expect(stats.total_neurons).toBe(2);
+    expect(stats.db_path).toBe(dbPath);
+    expect(stats.recall_mode).toBe("keyword-only");
+
+    const diagnose = store.diagnose();
+    expect(diagnose.total_entries).toBe(2);
+    expect(diagnose.low_confidence_count).toBe(1);
+    expect(diagnose.recall_mode).toBe("keyword-only");
+  });
+
+  test("contentExists backs idempotent migration", async () => {
+    await store.remember(makeEntry({ content: "already here" }));
+
+    expect(store.contentExists("already here")).toBe(true);
+    expect(store.contentExists("not here")).toBe(false);
+  });
+});

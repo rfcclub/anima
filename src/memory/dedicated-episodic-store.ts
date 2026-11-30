@@ -11,7 +11,9 @@
 // ---------------------------------------------------------------------------
 
 import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
+import { dirname } from "node:path";
 import type {
   AgentMemoryEntry,
   AgentMemoryStore,
@@ -68,6 +70,8 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     }
     this.dbPath = expandHomePath(options.dbPath);
     this.agentName = options.agentName;
+    // The backend may live in a directory the operator has not created yet.
+    mkdirSync(dirname(this.dbPath), { recursive: true });
     this.db = new Database(this.dbPath);
     this.db.exec("PRAGMA journal_mode=WAL");
     this.ensureSchema();

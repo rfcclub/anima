@@ -6,10 +6,15 @@ import type { RoomConfig } from "../src/config/types";
 
 // Real factory execution lives in a fresh process: importing its defaults must
 // never bind this test process to an operator HOME or a shared module mock.
-async function probeFactory(config: RoomConfig, forceFailure = false): Promise<string> {
+interface ProbeResult {
+  type: string;
+  perAgentDbExists: boolean;
+  dedicatedDbExists: boolean;
+}
+
+async function runProbe(config: RoomConfig, forceFailure = false): Promise<ProbeResult> {
   const home = mkdtempSync(join(tmpdir(), "store-registry-fixture-"));
   try {
-    mkdirSync(join(home, "work/abel-mem/data"), { recursive: true });
     const child = Bun.spawnSync([
       process.execPath,
       join(import.meta.dir, "fixtures/store-registry-probe.ts"),
@@ -36,11 +41,19 @@ async function probeFactory(config: RoomConfig, forceFailure = false): Promise<s
     expect(result.home).toBe(home);
     expect(result.parentSecretPresent).toBe(false);
     expect(result.healthRegistered).toBe(result.type !== "undefined");
-    return result.type;
+    return {
+      type: result.type,
+      perAgentDbExists: result.perAgentDbExists,
+      dedicatedDbExists: result.dedicatedDbExists,
+    };
   } finally {
     rmSync(home, { recursive: true, force: true });
     expect(existsSync(home)).toBe(false);
   }
+}
+
+async function probeFactory(config: RoomConfig, forceFailure = false): Promise<string> {
+  return (await runProbe(config, forceFailure)).type;
 }
 
 function makeConfig(
@@ -59,12 +72,34 @@ function makeConfig(
   };
 }
 
+/** The probe child resolves `__ROOT__` to its own temporary HOME. */
+function makeDedicatedConfig(name: string): RoomConfig {
+  const config = makeConfig(name);
+  config.memory = {
+    crossSessionBootstrap: true,
+    dedicatedStore: { agent: name, dbPath: "__ROOT__/episodic/fixture-agent.db" },
+  };
+  return config;
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 describe("createAgentMemoryStore", () => {
-  test("returns AbelMemBunAdapter for abel agent", async () => {
-    const store = await probeFactory(makeConfig("abel"));
-    expect(store).toBe("AbelMemBunAdapter");
+  test("routes a configured dedicated backend for that agent only", async () => {
+    const result = await runProbe(makeDedicatedConfig("fixture-agent"));
+    expect(result.type).toBe("DedicatedEpisodicStore");
+    expect(result.dedicatedDbExists).toBe(true);
+  });
+
+  test("writes nothing to a per-agent memory.db when a dedicated backend is configured", async () => {
+    const result = await runProbe(makeDedicatedConfig("fixture-agent"));
+    expect(result.perAgentDbExists).toBe(false);
+  });
+
+  test("a standard colony agent still writes a per-agent memory.db", async () => {
+    const result = await runProbe(makeConfig("cleo"));
+    expect(result.type).toBe("AnimaEntityStore");
+    expect(result.perAgentDbExists).toBe(true);
   });
 
   test("returns AnimaEntityStore for cleo agent", async () => {
