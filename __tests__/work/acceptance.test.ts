@@ -53,7 +53,7 @@ describe("reconciler acceptance", () => {
   let workId: string;
   let clock: number;
   const config: ReconcilerConfig = {
-    base: "master", authorActor: "finn-gotako[bot]", authorMeshIds: ["finn@anima"],
+    base: "master", authorActorByAgent: { finn: "finn-gotako[bot]" }, authorMeshIds: ["finn@anima"],
     reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }, { agent: "pia", meshId: "pia@anima", login: "pia-gotako[bot]" }],
     retryBackoffMs: 60_000,
   };
