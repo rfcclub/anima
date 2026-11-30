@@ -9,6 +9,8 @@ export interface WorkCaps {
   maxSessions: number;
   /** Additional original allowances after a trusted limit stop. */
   maxContinuations: number;
+  /** Consecutive revise rounds without a new pull request head before a work with an open pull request is blocked. */
+  maxStalledRounds: number;
   /** Provider/tool-loop iterations per session. */
   maxIterationsPerSession: number;
   /** Wall time of one session. */
@@ -28,6 +30,7 @@ export interface WorkConfig {
 export const DEFAULT_CAPS: Readonly<WorkCaps> = Object.freeze({
   maxSessions: 3,
   maxContinuations: 2,
+  maxStalledRounds: 3,
   maxIterationsPerSession: 5,
   sessionWallMs: 10 * 60_000,
   workWallMs: 30 * 60_000,
@@ -90,7 +93,7 @@ export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
   };
 }
 
-/** Reads persisted caps. Legacy records predate maxContinuations; all other keys must be present. */
+/** Reads persisted caps. Legacy records predate maxContinuations and maxStalledRounds; all other keys must be present. */
 export function parseStoredCaps(json: string): WorkCaps {
   let raw: unknown;
   try {
@@ -100,7 +103,11 @@ export function parseStoredCaps(json: string): WorkCaps {
   }
   if (typeof raw !== "object" || raw === null) throw new RangeError("stored work caps are not an object");
   const stored = raw as Record<string, unknown>;
-  return checkCaps({ ...stored, ...(!Object.hasOwn(stored, "maxContinuations") ? { maxContinuations: DEFAULT_CAPS.maxContinuations } : {}) } as unknown as WorkCaps);
+  return checkCaps({
+    ...stored,
+    ...(!Object.hasOwn(stored, "maxContinuations") ? { maxContinuations: DEFAULT_CAPS.maxContinuations } : {}),
+    ...(!Object.hasOwn(stored, "maxStalledRounds") ? { maxStalledRounds: DEFAULT_CAPS.maxStalledRounds } : {}),
+  } as unknown as WorkCaps);
 }
 
 /**

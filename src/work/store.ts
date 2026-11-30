@@ -133,7 +133,7 @@ export interface CreateWorkResult {
 
 export type ReserveResult =
   | { ok: true; session: SessionRecord; maxIterations: number; deadlineMs: number }
-  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" };
+  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" | "stalled" };
 
 export interface StoreOptions {
   /** Base of the per-work roots; defaults to `ANIMA_WORK_ROOT` or `~/.anima/work`. */
@@ -478,19 +478,36 @@ export class WorkStore {
     return work.prNumber === null && wallMs <= work.execMsUsed;
   }
 
-  /** Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent. */
-  reserveSession(workId: string, claim: { jobId: string; claimId: string }, adapter?: string, graceMs = 0): ReserveResult {
+  /**
+   * Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent.
+   *
+   * Once a pull request is recorded the work is in review (rfcclub/anima#712): maxSessions no longer bounds it,
+   * because a review round spends the same allowance as the first pass and a few rounds exhaust it. What bounds it
+   * instead is progress — consecutive revise rounds that end without a new pull request head.
+   */
+  reserveSession(
+    workId: string, claim: { jobId: string; claimId: string }, adapter?: string, graceMs = 0,
+    kind: "start-work" | "revise" = "start-work",
+  ): ReserveResult {
     return this.db.transaction((): ReserveResult => {
       const w = this.getWork(workId);
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
-      if (w.sessionsUsed >= w.caps.maxSessions) {
+      const revise = kind === "revise" || w.prNumber !== null;
+      if (!revise && w.sessionsUsed >= w.caps.maxSessions) {
         this.blockIfOpen(workId, `sessions exhausted (${w.caps.maxSessions} of ${w.caps.maxSessions} used)`);
         return { ok: false, reason: "sessions" };
       }
+      if (revise) {
+        const stalled = this.countEventsSince(workId, "revise-round-stalled", "pull-request");
+        if (stalled >= w.caps.maxStalledRounds) {
+          this.blockIfOpen(workId, `no progress in ${w.caps.maxStalledRounds} revise rounds`);
+          return { ok: false, reason: "stalled" };
+        }
+      }
       // A work that has recorded a pull request is in review or revising. Its revise sessions are bounded by
-      // sessionWallMs and maxSessions, not by the running total workWallMs, which bounds the start-work sessions
-      // before the first publish. (#379: the wall was spent by review rounds and stranded the PR.)
+      // sessionWallMs, not by the running total workWallMs, which bounds the start-work sessions before the first
+      // publish. (#379: the wall was spent by review rounds and stranded the PR.)
       const remaining = w.prNumber !== null ? w.caps.sessionWallMs : w.caps.workWallMs - w.execMsUsed;
       if (remaining <= 0) {
         this.blockIfOpen(workId, "execution time limit reached");
@@ -508,7 +525,7 @@ export class WorkStore {
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [no, w.generation + 1, this.stamp(), workId],
       );
-      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs });
+      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead });
       return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
     })();
   }
@@ -524,7 +541,29 @@ export class WorkStore {
       this.charge(s.workId, result.iterations, result.execMs);
       this.demoteRunning(s.workId);
       this.writeEvent(s.workId, "session-closed", { no: s.no, stopCause: result.stopCause, iterations: result.iterations, execMs: result.execMs });
+      this.recordRoundProgress(s.workId, s.no);
     })();
+  }
+
+  /**
+   * A revise round that ends without a new pull request head counts as a round without progress; a later
+   * pull-request event resets the count. The work is blocked once the configured number in a row is reached.
+   */
+  private recordRoundProgress(workId: string, no: number): void {
+    const w = this.getWork(workId);
+    if (!w || w.prNumber === null) return;
+    const events = this.listEvents(workId);
+    let reservedSeq = 0;
+    for (const event of events) {
+      if (event.kind === "session-reserved" && (event.detail as { no?: number }).no === no) reservedSeq = event.seq;
+    }
+    if (reservedSeq === 0) return;
+    const headMoved = events.some((event) => event.kind === "pull-request" && event.seq > reservedSeq);
+    if (headMoved) return;
+    this.writeEvent(workId, "revise-round-stalled", { no });
+    if (this.countEventsSince(workId, "revise-round-stalled", "pull-request") >= w.caps.maxStalledRounds) {
+      this.blockIfOpen(workId, `no progress in ${w.caps.maxStalledRounds} revise rounds`);
+    }
   }
 
   /**
