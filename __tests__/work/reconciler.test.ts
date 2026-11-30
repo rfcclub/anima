@@ -11,6 +11,7 @@ import { WorkStore } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
+import { isActorMismatchBlock, NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX, verifyPullRequest } from "../../src/work/evidence";
 
 const HEAD1 = "a".repeat(40);
 const HEAD2 = "b".repeat(40);
@@ -302,6 +303,27 @@ describe("revise cycle", () => {
       expect([w.state, w.prNumber, w.prHead]).toEqual(["in-review", 12, HEAD1]);
       expect(mesh.jobs("review").length).toBe(1);
       expect(store.listEvents(workId).some((event) => event.kind === "actor-mismatch-recovered")).toBe(true);
+    });
+
+    test("a work blocked by the publish fallback with the author mismatch also recovers", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      github.prByBranch = jadePr();
+      const mismatch = verifyPullRequest(store.getWork(workId)!, jadePr()!, { base: "master", authorActor: "finn-gotako[bot]" });
+      expect(mismatch.ok).toBe(false);
+      store.setState(workId, "blocked", `${PUBLISH_FALLBACK_NO_PR_PREFIX}${(mismatch as { reason: string }).reason}`);
+      await reconciler.tick();
+      expect(store.getWork(workId)!.state).toBe("in-review");
+      expect(mesh.jobs("review").length).toBe(1);
+    });
+
+    test("the recovery recognises exactly the reasons the consumer writes for an author mismatch", () => {
+      const reason = "pull request author is jade-gotako[bot], expected finn-gotako[bot]";
+      expect(isActorMismatchBlock(`${NO_VERIFIED_PR_PREFIX}${reason}`)).toBe(true);
+      expect(isActorMismatchBlock(`${PUBLISH_FALLBACK_NO_PR_PREFIX}${reason}`)).toBe(true);
+      expect(isActorMismatchBlock(`${NO_VERIFIED_PR_PREFIX}pull request base is dev, expected master`)).toBe(false);
+      expect(isActorMismatchBlock(reason)).toBe(false);
+      expect(isActorMismatchBlock(null)).toBe(false);
     });
 
     test("a blocked work whose pull request is by a third actor stays blocked", async () => {

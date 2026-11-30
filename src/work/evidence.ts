@@ -72,6 +72,20 @@ export interface WorkGitHub {
 
 export type Verdict = { ok: true } | { ok: false; reason: string };
 
+/** Prefixes the consumer puts before an evidence reason when it blocks a work without a verified pull request. */
+export const NO_VERIFIED_PR_PREFIX = "no verified pull request: ";
+export const PUBLISH_FALLBACK_NO_PR_PREFIX = "publish fallback produced no verified pull request: ";
+const AUTHOR_MISMATCH_PREFIX = "pull request author is ";
+
+/**
+ * True for a block written by the consumer (either path) only because the pull request's author did not match the
+ * expected actor (rfcclub/anima#714). Any other evidence failure is not recovered automatically.
+ */
+export function isActorMismatchBlock(reason: string | null | undefined): boolean {
+  const r = reason ?? "";
+  return [NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX].some((prefix) => r.startsWith(prefix + AUTHOR_MISMATCH_PREFIX));
+}
+
 const LINK = /(?:closes|fixes|resolves)\s+#(\d+)/gi;
 
 /** The pull request is this work's: same repository, expected base, the work branch, the approved issue, the pinned author. */
@@ -82,7 +96,7 @@ export function verifyPullRequest(work: WorkRecord, pr: PullRequestInfo, expect:
   if (pr.headRef !== work.branch) return { ok: false, reason: `pull request head is ${pr.headRef}, expected ${work.branch}` };
   const linked = [...(pr.body ?? "").matchAll(LINK)].map((m) => Number(m[1]));
   if (!linked.includes(work.issue)) return { ok: false, reason: `pull request does not link the approved issue #${work.issue}` };
-  if (pr.authorLogin.toLowerCase() !== expect.authorActor.toLowerCase()) return { ok: false, reason: `pull request author is ${pr.authorLogin}, expected ${expect.authorActor}` };
+  if (pr.authorLogin.toLowerCase() !== expect.authorActor.toLowerCase()) return { ok: false, reason: `${AUTHOR_MISMATCH_PREFIX}${pr.authorLogin}, expected ${expect.authorActor}` };
   return { ok: true };
 }
 
