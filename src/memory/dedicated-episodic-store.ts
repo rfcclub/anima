@@ -410,6 +410,17 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return result.changes > 0;
   }
 
+  /**
+   * Map of source -> memory id for every record whose source starts with the
+   * prefix (used by the Hindsight sync to recognise what it already imported).
+   */
+  sourceIndex(prefix: string): Map<string, number> {
+    const rows = this.db
+      .prepare("SELECT id, source FROM memories WHERE source LIKE ? ESCAPE '\\'")
+      .all(`${prefix.replace(/[\\%_]/g, "\\$&")}%`) as Array<{ id: number; source: string }>;
+    return new Map(rows.map((row) => [row.source, row.id]));
+  }
+
   /** Run fn in one SQLite transaction: any throw rolls back every write inside. */
   transaction<T>(fn: () => T): T {
     return this.db.transaction(fn)();
