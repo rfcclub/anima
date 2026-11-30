@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { MeshJobsClient } from "./client";
 import { loadMeshJobsConfig } from "./config";
@@ -33,7 +34,7 @@ export function intentReviewEnv(intent?: IntentTarget): Record<string, string | 
  * The reviewer path used by request-review.sh: `anima talk --permission auto`
  * in a child process, killed when the consumer aborts the turn.
  */
-export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", "dist", "cli.js"), log?: ConsumerLog): TurnRunner {
+export function cliTurnRunner(cliPath = join(homedir(), ".anima", "dist", "cli.js"), log?: ConsumerLog): TurnRunner {
   return async ({ agent, message, signal, provider, model, profile, repo, intent }) => {
     // The message goes through stdin: a long diff would exceed Linux's per-argument limit.
     const reviewModel = provider && model ? ["--provider", provider, "--model", model] : [];
@@ -145,7 +146,8 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     // parts cannot be built the consumer still starts for reviews and hands work jobs back untouched.
     const work = config.work;
     const timers: Array<ReturnType<typeof setInterval>> = [];
-    const markerPath = join(process.env.HOME ?? "~", ".anima", "staging", ".work-lane-report.json");
+    // homedir(), not process.env.HOME: an unset HOME must not write the marker into a literal "~" directory.
+    const markerPath = join(homedir(), ".anima", "staging", ".work-lane-report.json");
     const sendLaneReport = async (text: string): Promise<void> => {
       if (!work.ownerMeshId) {
         log("info", "work lane telemetry report", { report: text });

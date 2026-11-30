@@ -73,6 +73,8 @@ export interface SessionRecord {
   iterations: number;
   execMs: number;
   endedUnknown: boolean;
+  /** `start-work` for the first pass, `revise` when a review asked for changes (rfcclub/anima#715). */
+  kind: "start-work" | "revise";
 }
 
 /** What the host knows about a session's end (rfcclub/anima#238 AC-8): each tree field is a value or a marker. */
@@ -267,6 +269,7 @@ function toSession(r: Row): SessionRecord {
     iterations: r.iterations as number,
     execMs: r.exec_ms as number,
     endedUnknown: (r.ended_unknown as number) === 1,
+    kind: (r.kind as string | null) === "revise" ? "revise" : "start-work",
   };
 }
 
@@ -444,6 +447,7 @@ export class WorkStore {
         iterations INTEGER NOT NULL DEFAULT 0,
         exec_ms INTEGER NOT NULL DEFAULT 0,
         ended_unknown INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL DEFAULT 'start-work',
         UNIQUE (work_id, no)
       )
     `);
@@ -561,6 +565,8 @@ export class WorkStore {
     if (!sessionColumns.includes("adapter")) this.db.run("ALTER TABLE work_sessions ADD COLUMN adapter TEXT");
     // Extra time past the deadline the executor may use for the handoff task; charged in full if the host crashes.
     if (!sessionColumns.includes("grace_ms")) this.db.run("ALTER TABLE work_sessions ADD COLUMN grace_ms INTEGER NOT NULL DEFAULT 0");
+    // What the session was for: its kind must survive a restart, so recovery records it as what it was (#715).
+    if (!sessionColumns.includes("kind")) this.db.run("ALTER TABLE work_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'start-work'");
   }
 
   private stamp(): string {
@@ -747,7 +753,9 @@ export class WorkStore {
   }
 
   /** Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent. */
-  reserveSession(workId: string, claim: { jobId: string; claimId: string }, adapter?: string, graceMs = 0): ReserveResult {
+  reserveSession(
+    workId: string, claim: { jobId: string; claimId: string; kind?: "start-work" | "revise" }, adapter?: string, graceMs = 0,
+  ): ReserveResult {
     return this.db.transaction((): ReserveResult => {
       const w = this.getWork(workId);
       if (!w) return { ok: false, reason: "no-work" };
@@ -768,9 +776,10 @@ export class WorkStore {
       const no = w.sessionsUsed + 1;
       const sessionId = id("s");
       this.db.run(
-        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, Math.max(0, Math.floor(graceMs))],
+        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms, kind)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null,
+          Math.max(0, Math.floor(graceMs)), claim.kind === "revise" ? "revise" : "start-work"],
       );
       this.db.run(
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",

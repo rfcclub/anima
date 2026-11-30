@@ -64,10 +64,11 @@ function recordRecoveredTelemetry(
     const work = store.getWork(session.workId);
     const closed = store.getSession(session.sessionId);
     if (!work || !closed || !closed.endedAt) continue;
-    // An interrupted session is recorded as what it was: the adapter it ran, a stop cause of `unknown`.
+    // An interrupted session is recorded as what it was: the adapter it ran, the kind it was reserved for, and a
+    // stop cause of `unknown`. The kind lives in the session ledger, so a revise recovered after a crash stays a revise.
     record({
       work, session: closed, adapter: store.sessionAdapter(session.sessionId) ?? "loop",
-      kind: "start-work", model: work.model,
+      kind: closed.kind, model: work.model,
     });
   }
 }

@@ -291,7 +291,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       const continuation = deps.continuation?.(work) ?? { ok: false as const, reason: "continuation check unavailable" };
       if (!continuation.ok) return blockWork(work.workId, continuation.reason);
     }
-    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter, executor.handoffGraceMs ?? 0);
+    const kind = job.type === "revise" ? "revise" : "start-work";
+    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, kind }, adapter, executor.handoffGraceMs ?? 0);
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
       return failed;
@@ -320,7 +321,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       const closed = store.getSession(reserved.session.sessionId) ?? reserved.session;
       try {
         deps.recordSessionTelemetry({
-          work, session: closed, adapter, kind: job.type === "revise" ? "revise" : "start-work", model: work.model,
+          work, session: closed, adapter, kind, model: work.model,
         });
       } catch (error) {
         log("error", "work session telemetry failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
