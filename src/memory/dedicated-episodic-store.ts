@@ -36,6 +36,8 @@ interface MemoryRow {
   updated_at: string;
   is_active: number;
   abstraction_level: string | null;
+  /** Exact scope name written by the caller; null on rows written before it. */
+  scope: string | null;
 }
 
 export interface DedicatedEpisodicStoreOptions {
@@ -56,9 +58,9 @@ export function expandHomePath(path: string): string {
  * DedicatedEpisodicStore — the agent's only episodic store.
  *
  * Implements AgentMemoryStore against the dedicated backend schema
- * (`memories` rows). Recall is keyword (LIKE) based; when the backend exposes
- * an embeddings table, `semanticRecall` reports that it is available, otherwise
- * `recallMode` reports `"keyword-only"` so callers never assume embeddings.
+ * (`memories` rows). Recall is keyword (LIKE) based, so `recallMode` always
+ * reports `"keyword-only"`: an embeddings table alone does not make a recall
+ * semantic, and callers must never assume embeddings are used.
  */
 export class DedicatedEpisodicStore implements AgentMemoryStore {
   private db: Database;
@@ -95,12 +97,17 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
         deactivated_at TEXT
       )
     `);
-    // Older backend databases predate the source column; add it in place.
     const columns = this.db
       .prepare("SELECT name FROM pragma_table_info('memories')")
       .all() as Array<{ name: string }>;
+    // Older backend databases predate the source column; add it in place.
     if (!columns.some((column) => column.name === "source")) {
       this.db.exec("ALTER TABLE memories ADD COLUMN source TEXT");
+    }
+    // The exact scope name the caller asked for. memory_type keeps the legacy
+    // many-to-one mapping for older readers; this column round-trips losslessly.
+    if (!columns.some((column) => column.name === "scope")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN scope TEXT");
     }
     // The backend may also carry the neuron graph; a migrated memory.db keeps
     // its synapses. Both endpoints are memory ids in this database.
@@ -135,9 +142,15 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return this.tableExists("embeddings");
   }
 
-  /** Whether recall for this agent is semantic or keyword-only. */
+  /**
+   * Whether recall for this agent is semantic or keyword-only.
+   *
+   * `recall()` only ever runs keyword (LIKE) search, so the mode reported is
+   * keyword-only even when the backend carries an embeddings table: an
+   * embeddings table alone does not make recall semantic.
+   */
   get recallMode(): "semantic" | "keyword-only" {
-    return this.hasEmbeddings ? "semantic" : "keyword-only";
+    return "keyword-only";
   }
 
   private tableExists(name: string): boolean {
@@ -160,15 +173,16 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     try {
       const result = this.db
         .prepare(
-          `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'direct', ?, ?)`,
+          `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'direct', ?, ?, ?)`,
         )
         .run(
           scopeToMemoryType(entry.scope),
-          entry.content.substring(0, 2000),
+          entry.content,
           confidence,
           tagsJson,
           entry.source ?? this.agentName,
+          entry.scope,
           now,
           now,
         );
@@ -289,10 +303,14 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     db_size_bytes: number;
     recall_mode: "semantic" | "keyword-only";
   } {
-    const rows = this.db.prepare("SELECT memory_type FROM memories").all() as Array<{ memory_type: string }>;
+    const rows = this.db
+      .prepare("SELECT memory_type, scope FROM memories")
+      .all() as Array<{ memory_type: string; scope: string | null }>;
     const by_scope: Record<string, number> = {};
     for (const row of rows) {
-      const scope = memoryTypeToScope(row.memory_type);
+      const scope = row.scope && isMemoryScope(row.scope)
+        ? row.scope
+        : memoryTypeToScope(row.memory_type);
       by_scope[scope] = (by_scope[scope] ?? 0) + 1;
     }
     const low = (this.db.prepare("SELECT COUNT(*) as c FROM memories WHERE confidence < 0.4").get() as { c: number }).c;
@@ -344,15 +362,16 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
         }
         this.db
           .prepare(
-            `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'direct', ?, ?)`,
+            `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'direct', ?, ?, ?)`,
           )
           .run(
             String(raw.memoryType ?? raw.type ?? scopeToMemoryType(String(raw.scope ?? "fact"))),
-            content.substring(0, 2000),
+            content,
             typeof raw.confidence === "number" ? raw.confidence : 0.5,
             JSON.stringify(Array.isArray(raw.tags) ? raw.tags : []),
             typeof raw.source === "string" && raw.source.length > 0 ? raw.source : this.agentName,
+            typeof raw.scope === "string" && isMemoryScope(raw.scope) ? raw.scope : null,
             typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
             typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
           );
@@ -377,11 +396,13 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     confidence: number;
     createdAt: string;
     updatedAt?: string;
+    /** Exact scope name; falls back to the memory type's legacy mapping. */
+    scope?: string;
   }): number {
     const result = this.db
       .prepare(
-        `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'migrated', ?, ?)`,
+        `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'migrated', ?, ?, ?)`,
       )
       .run(
         record.memoryType,
@@ -389,6 +410,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
         record.confidence,
         JSON.stringify(record.tags),
         record.source,
+        record.scope && isMemoryScope(record.scope) ? record.scope : null,
         record.createdAt,
         record.updatedAt ?? record.createdAt,
       );
@@ -434,20 +456,38 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return this.db.transaction(fn)();
   }
 
-  /** Id of a record with this exact content, if the backend already holds one. */
+  /**
+   * Id of an *active* record with this exact content.
+   *
+   * A forgotten (inactive) row does not count: it is absent from recall, so
+   * treating it as already present would silently drop a live memory.
+   */
   findIdByContent(content: string): number | undefined {
     const row = this.db
-      .prepare("SELECT id FROM memories WHERE content = ? LIMIT 1")
+      .prepare("SELECT id FROM memories WHERE content = ? AND is_active = 1 LIMIT 1")
       .get(content) as { id: number } | null;
     return row?.id;
   }
 
-  /** True when the dedicated backend already holds this exact content. */
+  /** True when the dedicated backend holds this exact content in an active row. */
   contentExists(content: string): boolean {
     const row = this.db
-      .prepare("SELECT 1 as present FROM memories WHERE content = ? LIMIT 1")
+      .prepare("SELECT 1 as present FROM memories WHERE content = ? AND is_active = 1 LIMIT 1")
       .get(content) as { present: number } | null;
     return row !== null;
+  }
+
+  /**
+   * Id of a forgotten (inactive) row with this exact content, if any.
+   *
+   * Callers use this to report a conflict instead of silently treating the
+   * content as migrated: the memory is in the database but not in recall.
+   */
+  findInactiveIdByContent(content: string): number | undefined {
+    const row = this.db
+      .prepare("SELECT id FROM memories WHERE content = ? AND is_active = 0 LIMIT 1")
+      .get(content) as { id: number } | null;
+    return row?.id;
   }
 
   close(): void {
@@ -521,15 +561,17 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
             .all(limit, offset)
         : this.db
             .prepare(
-              "SELECT * FROM memories WHERE is_active = 1 AND memory_type = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+              `SELECT * FROM memories WHERE is_active = 1
+               AND (scope = ? OR (scope IS NULL AND memory_type = ?))
+               ORDER BY created_at DESC LIMIT ? OFFSET ?`,
             )
-            .all(scopeToMemoryType(scope), limit, offset)
+            .all(scope, scopeToMemoryType(scope), limit, offset)
     ) as MemoryRow[];
     return rows.map((row) => ({
       id: String(row.id),
       type: row.memory_type,
       content: row.content,
-      scope: memoryTypeToScope(row.memory_type),
+      scope: rowScope(row),
       tags: parseTags(row.tags),
       source: row.source ?? this.agentName,
       confidence: row.confidence,
@@ -671,7 +713,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return {
       id: String(row.id),
       content: row.content,
-      scope: memoryTypeToScope(row.memory_type),
+      scope: rowScope(row),
       tags: parseTags(row.tags),
       confidence: row.confidence,
       source: row.source ?? this.agentName,
@@ -719,6 +761,23 @@ const TYPE_TO_SCOPE: Record<string, MemoryScope> = {
   decision: "decision",
   correction: "observation",
 };
+
+const MEMORY_SCOPES: ReadonlySet<string> = new Set(Object.keys(SCOPE_TO_TYPE));
+
+/** True when `value` is one of the contract's memory scopes. */
+export function isMemoryScope(value: string): value is MemoryScope {
+  return MEMORY_SCOPES.has(value);
+}
+
+/**
+ * The entry scope for a backend row: the exact scope the writer asked for, or
+ * the legacy many-to-one mapping for rows written before that column existed.
+ */
+function rowScope(row: { scope: string | null; memory_type: string }): MemoryScope {
+  return row.scope && isMemoryScope(row.scope)
+    ? row.scope
+    : memoryTypeToScope(row.memory_type);
+}
 
 export function scopeToMemoryType(scope: string): string {
   return SCOPE_TO_TYPE[scope] ?? "reflection";

@@ -126,13 +126,12 @@ describe("DedicatedEpisodicStore recall mode", () => {
     expect(store.recallMode).toBe("keyword-only");
   });
 
-  test("reports semantic when an embeddings table exists", () => {
+  test("reports the mode recall actually uses, even when an embeddings table exists", () => {
     const other = new DedicatedEpisodicStore({
       dbPath: join(testDir, "with-embeddings.db"),
       agentName: "fixture-agent",
     });
     try {
-      new Database(join(testDir, "with-embeddings.db"));
       const db = new Database(join(testDir, "with-embeddings.db"));
       db.exec("CREATE TABLE embeddings (neuron_id INTEGER, embedding BLOB)");
       db.close();
@@ -142,7 +141,11 @@ describe("DedicatedEpisodicStore recall mode", () => {
         agentName: "fixture-agent",
       });
       expect(reloaded.hasEmbeddings).toBe(true);
-      expect(reloaded.recallMode).toBe("semantic");
+      // recall() only runs keyword search, so an empty embeddings table must
+      // not be reported as semantic recall.
+      expect(reloaded.recallMode).toBe("keyword-only");
+      expect(reloaded.stats().recall_mode).toBe("keyword-only");
+      expect(reloaded.diagnose().recall_mode).toBe("keyword-only");
       reloaded.close();
     } finally {
       other.close();
@@ -248,5 +251,55 @@ describe("DedicatedEpisodicStore agent-tool surface", () => {
     expect(store.scratchpadGet("todo").value).toBe("write the migration");
     expect(store.scratchpadDelete("todo")).toBe(1);
     expect(store.scratchpadGet("todo").value).toBeNull();
+  });
+});
+
+describe("DedicatedEpisodicStore preserves what it stores", () => {
+  test("remember persists the exact content and never acknowledges more than it stored", async () => {
+    const content = "x".repeat(2017);
+    const written = await store.remember(makeEntry({ content }));
+
+    const row = new Database(dbPath, { readonly: true })
+      .prepare("SELECT content FROM memories WHERE id = ?")
+      .get(Number(written.id)) as { content: string } | null;
+    expect(row?.content).toBe(content);
+    expect(written.content).toBe(content);
+    expect((await store.recall("xxx"))[0]!.content).toBe(content);
+  });
+
+  test("remember round-trips every scope name exactly", async () => {
+    const scopes = [
+      "private",
+      "scent",
+      "identity",
+      "episode",
+      "project",
+      "growth_ring",
+      "canopy",
+      "narrative",
+      "scar",
+      "heartwood",
+      "behavior",
+    ] as const;
+    for (const scope of scopes) {
+      const written = await store.remember(
+        makeEntry({ scope, content: `scope marker ${scope}` }),
+      );
+      expect(written.scope).toBe(scope);
+      // Recall by the scope's unique token; the marker words are shared.
+      const recalled = await store.recall(scope, { topK: 50 });
+      expect(recalled.find((entry) => entry.content === `scope marker ${scope}`)?.scope).toBe(
+        scope,
+      );
+    }
+  });
+
+  test("forget leaves no active row and content dedupe ignores inactive rows", async () => {
+    const written = await store.remember(makeEntry({ content: "forgotten fact" }));
+    await store.forget(written.id);
+
+    expect(store.contentExists("forgotten fact")).toBe(false);
+    expect(store.findIdByContent("forgotten fact")).toBeUndefined();
+    expect(store.findInactiveIdByContent("forgotten fact")).toBe(Number(written.id));
   });
 });
