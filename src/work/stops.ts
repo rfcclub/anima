@@ -32,7 +32,11 @@ export interface StopInput {
 const NO_EVIDENCE = "unavailable";
 
 const HEAD_ARGS = ["rev-parse", "HEAD"];
-const STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all"];
+/**
+ * The status a stop record keeps: every untracked file listed one by one, and ignored ones too, so a stop whose only
+ * change is an ignored file is not mistaken for lost work.
+ */
+const STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all", "--ignored"];
 
 const treeOf = (work: WorkRecord) => join(work.root, "tree");
 
@@ -113,21 +117,31 @@ export function checkContinuation(store: WorkStore, work: WorkRecord, read: Tree
   if (head === latest.head && status === latest.status) return { ok: true };
   // A limit stop is followed by a host checkpoint commit on the work branch (#682): the tree is then clean at a
   // head the stop record predates. Only a checkpoint recorded for this session and naming this head counts.
-  // The checkpoint never commits generated files, so they stay untracked after it: they do not make it dirty.
-  const clean = status === "" || onlyGenerated(status);
-  if (clean && checkpointedHead(store, work, latest.sessionId) === head) return { ok: true };
+  // The checkpoint never commits generated or ignored files, so they stay untracked after it: they are not lost work.
+  if (cleanExceptExcluded(status) && checkpointedHead(store, work, latest.sessionId) === head) return { ok: true };
   if (head !== latest.head) return { ok: false, reason: `recovery needed: the tree head ${head} does not match the checkpoint ${latest.head}` };
   if (status !== latest.status) return { ok: false, reason: "recovery needed: the tree status does not match the checkpoint" };
   return { ok: true };
 }
 
 /**
- * True when the porcelain status lists only untracked generated files (`.orca-verify.json`, the file the host tools
- * rewrite on every run and never commit). A checkpoint commit leaves them behind; they are not lost work.
+ * Whether one porcelain status line is not lost work: blank, an ignored path (`!! `, which a checkpoint never commits
+ * and which belongs to the author's own setup) or an untracked generated file (`.orca-verify.json`, which the host
+ * tools rewrite on every run and never commit). Everything else is a change the checkpoint has to keep.
  */
-function onlyGenerated(status: string): boolean {
-  const lines = status.split("\n").filter((line) => line.trim() !== "");
-  return lines.length > 0 && lines.every((line) => line.startsWith("?? ") && isGeneratedPath(line.slice(3).trim()));
+export function isExcludedStatusLine(line: string): boolean {
+  const text = line.trim();
+  if (text === "") return true;
+  if (text.startsWith("!! ")) return true;
+  return text.startsWith("?? ") && isGeneratedPath(text.slice(3).trim());
+}
+
+/**
+ * True when a porcelain status holds no lost work: only ignored paths, generated files and blank lines. A checkpoint
+ * commit leaves the excluded ones behind, so they must not refuse the continuation that follows it.
+ */
+export function cleanExceptExcluded(status: string): boolean {
+  return status.split("\n").every(isExcludedStatusLine);
 }
 
 /** The head of the latest `limit-checkpoint` event of this work when it was recorded for `sessionId`, else undefined. */

@@ -1624,7 +1624,7 @@ describe("limit checkpoint and continuation (#682)", () => {
   const CHECKPOINT = "b".repeat(40);
 
   /** A start-work at a spent wall cap whose stop record is trusted and whose tree is dirty. */
-  function dirtyLimit(over: { maxContinuations?: number; proven?: boolean } = {}) {
+  function dirtyLimit(over: { maxContinuations?: number; proven?: boolean; status?: string } = {}) {
     const config = loadWorkConfig({
       caps: { maxSessions: 1, workWallMs: 500, sessionWallMs: 500,
         ...(over.maxContinuations !== undefined ? { maxContinuations: over.maxContinuations } : {}) },
@@ -1634,7 +1634,7 @@ describe("limit checkpoint and continuation (#682)", () => {
     executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500,
       cessation: over.proven === false ? "unproven" : "proven" });
     const recordStop = createStopRecorder({ store, read: (_tree, args) =>
-      args[0] === "rev-parse" ? HEAD : " M src/a.ts\n" });
+      args[0] === "rev-parse" ? HEAD : over.status ?? " M src/a.ts\n" });
     return { executor, recordStop };
   }
 
@@ -1674,6 +1674,21 @@ describe("limit checkpoint and continuation (#682)", () => {
     expect(store.getWork("wabc1234ef0")).toMatchObject({ state: "blocked" });
     expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("secret-found");
     expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-continuation")).toBe(false);
+  });
+
+  test("a stop whose only change is ignored is never checkpointed", async () => {
+    const { executor, recordStop } = dirtyLimit({ status: "!! node_modules/pkg/package.json\n" });
+    let calls = 0;
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => { calls++; return { checked: true as const, sha: CHECKPOINT, files: [] }; },
+      publishFallback: async () => ({ published: false, reason: "no commit ahead of base" }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(calls).toBe(0);
+    // Nothing is lost, so the ordinary limit path owns the work: it continues as before the checkpoint existed.
+    expect(store.getWork("wabc1234ef0")!.state).toBe("checkpointed");
+    expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-checkpoint")).toBe(false);
   });
 
   test("an unproven limit stop is never checkpointed", async () => {

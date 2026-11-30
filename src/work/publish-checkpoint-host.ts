@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { createHostCommit } from "./publish-commit";
 import { judgeCheckpointTree, runHostCheckpoint, type CheckpointResult, type HostCheckpointCommit } from "./publish-checkpoint";
-import { fetchBase, recordHostBranch, type GitRun } from "./publish-stage";
+import { fetchBase, fetchCommit, recordHostBranch, type GitRun } from "./publish-stage";
 import { GENERATED_EXCLUDES, isolatedGit, snapshotChange, type IsolatedGit } from "./publish-snapshot";
 import { spawnGitSync } from "./publish-host";
 import { sandboxCommand } from "./sandbox";
@@ -25,7 +25,7 @@ const NEUTRAL = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
 export interface HostCheckpointDeps {
   /** Runs `git <args>` in `cwd` with exactly `env`; throws on a non-zero exit. Defaults to `spawnGitSync`. */
   spawnGit?: (args: string[], options: { cwd: string; env: Record<string, string> }) => string;
-  /** The commit the work branched from, read from the author's Git directory. */
+  /** The commit the work branched from, read from the author's Git directory (the diff baseline only). */
   baseSha: (work: WorkRecord) => string;
   /** Roots the sandboxed calls may not read (credentials, agent substrate secrets); used by the bound `spawnGit`. */
   denyReadRoots?: string[];
@@ -62,6 +62,8 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
     const inTree = (args: string[]): string => spawnArgv(wrap(["git", ...NEUTRAL, ...args]), args, { cwd: tree, env: plainEnv });
 
     let base = "";
+    /** The branch tip the checkpoint is parented on and that adoption may still see when it moves the branch. */
+    let tip = "";
     let iso: IsolatedGit | undefined;
     let scannedTree = "";
     const run = (isolated: IsolatedGit, args: string[]): string =>
@@ -102,7 +104,12 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
           },
         }),
         commit: (treeHash) => {
-          sha = createHostCommit(run, { iso: iso!, treeHash, base, issue: work.issue, workId: work.workId });
+          // The parent is the branch tip, not the clone base: an earlier worker commit or checkpoint must stay an
+          // ancestor of the work branch. `base` stays the diff baseline the snapshot and the checks are taken against.
+          // The tip is read here, before the commit exists, so adoption can require the branch to still be at it.
+          tip = inTree(["rev-parse", "--verify", `refs/heads/${work.branch}^{commit}`]).trim();
+          fetchCommit(plain, { bare, authorGitDir, sha: tip, name: "tip" });
+          sha = createHostCommit(run, { iso: iso!, treeHash, base: tip, issue: work.issue, workId: work.workId });
           return sha;
         },
         adopt: (commit) => {
@@ -112,7 +119,8 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
           recordHostBranch(plain, { bare, branch: work.branch, sha: commit });
           inTree(["-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags", "--no-write-fetch-head", bare,
             `+refs/heads/${work.branch}:refs/host/checkpoint`]);
-          inTree(["update-ref", `refs/heads/${work.branch}`, commit]);
+          // Compare and swap: a branch that moved under the commit is not overwritten (the caller blocks the work).
+          inTree(["update-ref", `refs/heads/${work.branch}`, commit, tip]);
           inTree(["reset", "-q", "--mixed", commit]);
           const head = inTree(["rev-parse", "HEAD"]).trim();
           if (head !== commit) throw new Error("checkpoint not adopted");

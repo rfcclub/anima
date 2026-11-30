@@ -14,10 +14,9 @@ import { LeaseLostError, type MeshClaim, type MeshJob } from "../mesh-jobs/clien
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
 import { issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
-import { isGeneratedPath } from "./publish-checks";
 import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
-import type { StopInput } from "./stops";
+import { cleanExceptExcluded, type StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 
 /** A heartbeat request got no answer within its timeout. */
@@ -132,16 +131,12 @@ const LOOKUP_RECOVERED_EVENT = "issue-lookup-recovered";
 
 /**
  * Whether a trusted stop left work that the host checkpoint should commit (rfcclub/anima#682): a dirty tree holding
- * at least one change that is not a generated file. A clean tree, or one whose only untracked files are generated,
- * has nothing to checkpoint and keeps the existing continuation path.
+ * at least one change that is not generated or ignored. A tree whose status holds nothing else has nothing to
+ * checkpoint and keeps the existing continuation path.
  */
 function dirtyBeyondGenerated(stop: StopRecord | null): boolean {
   if (!stop?.trusted) return false;
-  return stop.status.split("\n").some((line) => {
-    const text = line.trim();
-    if (text === "") return false;
-    return !(text.startsWith("?? ") && isGeneratedPath(text.slice(3).trim()));
-  });
+  return !cleanExceptExcluded(stop.status);
 }
 
 export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {

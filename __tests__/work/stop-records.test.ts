@@ -380,6 +380,24 @@ describe("checkpointed limit continuations (#682)", () => {
     expect(changed.ok).toBe(false);
   });
 
+  test("an ignored file left behind by the checkpoint does not refuse the continuation", () => {
+    const work = create();
+    const r = store.reserveSession(WORK, { jobId: "j", claimId: "c1" }, "low");
+    if (!r.ok) throw new Error(r.reason);
+    store.closeSession(r.session.sessionId, { iterations: 1, execMs: 1, stopCause: "max_reached" });
+    const session = store.getSession(r.session.sessionId)!;
+    // A real limit stop: the work changed a file and the tree also held files the author's ignore rules exclude.
+    createStopRecorder({ store, read: tree(HEAD, " M src/a.ts\n!! node_modules/pkg/package.json\n") })({
+      work, session, adapter: "low", stopCause: "max_reached", cessation: "proven", leaseHeld: true, generationCurrent: true,
+    });
+    store.appendEvent(WORK, "limit-checkpoint", { sha: NEXT, sessionId: session.sessionId, stopCause: "max_reached" });
+    // After the checkpoint the ignored files are still there; they are never committed and never lost work.
+    expect(checkContinuation(store, work, tree(NEXT, "!! node_modules/pkg/package.json\n"))).toEqual({ ok: true });
+    // A real change next to an ignored file is still refused.
+    const changed = checkContinuation(store, work, tree(NEXT, "!! node_modules/pkg/package.json\n M src/a.ts\n"));
+    expect(changed.ok).toBe(false);
+  });
+
   test("a tree that is dirty again after the checkpoint is refused", () => {
     const { work } = stoppedThenCheckpointed();
     const dirty = checkContinuation(store, work, tree(NEXT, " M src/a.ts\n"));

@@ -4,7 +4,7 @@ import { baseForRepo } from "./config";
 import { readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
 import { verifyRecoveryTree } from "./recovery-tree";
 import type { WorkStore } from "./store";
-import type { TreeRead } from "./stops";
+import { cleanExceptExcluded, type TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 
@@ -52,7 +52,7 @@ export async function requestRevisionRetry(deps: {
     const session = deps.store.latestEndedSession(work.workId);
     const stop = session && deps.store.getStop(session.sessionId);
     if (!session || !stop || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
-        stop.head.toLowerCase() !== head || stop.status.trim() !== "") {
+        stop.head.toLowerCase() !== head || !cleanExceptExcluded(stop.status)) {
       throw new Error("retry refused: no matching trusted stopped checkpoint");
     }
     const tree = join(work.root, "tree");

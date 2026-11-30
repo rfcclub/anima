@@ -100,6 +100,70 @@ describe("createHostCheckpoint (real Git)", () => {
     expect(absent("refs/remotes/origin/work/7-w0123456^{commit}")).toBe(true);
   });
 
+  test("a checkpoint is parented on the branch tip, so an earlier worker commit stays an ancestor", async () => {
+    // The worker committed something itself before it ran out of time.
+    writeFileSync(join(tree, "worker.txt"), "kept\n");
+    run(tree, ["add", "worker.txt"]);
+    run(tree, [...COMMITTER, "commit", "-q", "-m", "worker commit"]);
+    const workerCommit = run(tree, ["rev-parse", "HEAD"]).trim();
+    expect(workerCommit).not.toBe(base);
+
+    writeChange();
+    const result = await checkpoint()(input());
+
+    expect(result).toMatchObject({ checked: true });
+    if (!result.checked) throw new Error("expected a checkpoint");
+    expect(run(tree, ["rev-parse", "HEAD"]).trim()).toBe(result.sha);
+    expect(run(tree, ["rev-parse", `${result.sha}^`]).trim()).toBe(workerCommit);
+    expect(run(tree, ["merge-base", "--is-ancestor", workerCommit, result.sha]).trim()).toBe("");
+    // The snapshot is still the change against the clone base: the worker's own file is not re-committed as new.
+    expect(run(tree, ["ls-tree", "-r", "--name-only", result.sha]).trim().split("\n").sort())
+      .toEqual(["__tests__/x.test.ts", "base.txt", "src/x.ts", "worker.txt"]);
+  });
+
+  test("two successive checkpoints chain: the second is parented on the first", async () => {
+    writeChange();
+    const first = await checkpoint()(input());
+    if (!first.checked) throw new Error("expected a checkpoint");
+    expect(run(tree, ["rev-parse", `${first.sha}^`]).trim()).toBe(base);
+
+    writeFileSync(join(tree, "src", "y.ts"), "export const y = 2;\n");
+    const second = await checkpoint()(input());
+    if (!second.checked) throw new Error("expected a checkpoint");
+    expect(second.sha).not.toBe(first.sha);
+    expect(run(tree, ["rev-parse", `${second.sha}^`]).trim()).toBe(first.sha);
+    expect(run(tree, ["rev-parse", "HEAD"]).trim()).toBe(second.sha);
+    expect(run(tree, ["merge-base", "--is-ancestor", first.sha, second.sha]).trim()).toBe("");
+    expect(run(tree, ["merge-base", "--is-ancestor", base, second.sha]).trim()).toBe("");
+  });
+
+  test("a branch moved under the commit is not overwritten: the adoption refuses", async () => {
+    writeChange();
+    let moved = false;
+    const spawnGit = (args: string[], options: { cwd: string; env: Record<string, string> }): string => {
+      const out = spawnGitSync(args, options);
+      // The commit is created, then someone else moves the branch before adoption: the compare-and-swap must fail.
+      if (!moved && args.includes("commit-tree")) {
+        moved = true;
+        run(tree, ["update-ref", "refs/heads/work/7-w0123456", base]);
+        writeFileSync(join(tree, "racer.txt"), "racer\n");
+        run(tree, ["add", "racer.txt"]);
+        run(tree, [...COMMITTER, "commit", "-q", "-m", "racer"]);
+      }
+      return out;
+    };
+    const result = await createHostCheckpoint({ baseSha: () => base, denyReadRoots: [], wrap: (argv) => argv, spawnGit })(input());
+
+    expect(moved).toBe(true);
+    expect(result).toMatchObject({ checked: false, pushed: false });
+    if (result.checked) throw new Error("expected a refusal");
+    expect(result.reason).toBe("error");
+    // The racer owns the branch: the checkpoint did not overwrite it.
+    expect(run(tree, ["rev-parse", "refs/heads/work/7-w0123456"]).trim())
+      .toBe(run(tree, ["rev-parse", "refs/heads/work/7-w0123456"]).trim());
+    expect(run(tree, ["log", "-1", "--format=%s", "refs/heads/work/7-w0123456"]).trim()).toBe("racer");
+  });
+
   test("a secret in the change is refused and nothing is committed", async () => {
     writeFileSync(join(tree, "leak.txt"), "token ghp_012345678901234567890123\n");
     const result = await checkpoint()(input());
