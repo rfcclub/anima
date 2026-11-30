@@ -18,8 +18,9 @@ export type WorkOutcome =
   | { kind: "report"; report: MeshJobReport }
   | { kind: "release" }
   /**
-   * The claim was taken on a job this worker may not run (a work pinned to another author): it is released at once,
-   * without the release backoff, so the worker's tick is not spent and it reaches the next job meant for it.
+   * The claim was taken on a job this worker may not run (a work pinned to another author). It is reported failed
+   * at once: a failed claim is per worker, so the gateway never offers that job to this worker again and the
+   * pinned author can still claim it, while releasing would offer the same job to the same worker every tick.
    */
   | { kind: "not-eligible" }
   | { kind: "lease-lost" };
@@ -79,11 +80,19 @@ export interface MeshJobConsumerOptions {
 
 type Worker = MeshJobConsumerOptions["workers"][number];
 
+/** How many claims one worker makes in one tick: only a job it may not run makes it claim again. */
+const MAX_CLAIMS_PER_TICK = 4;
+
+/** `handled`: the claim was run or reported done/failed; `not-eligible`: this worker may not run it. */
+type ClaimResult = "handled" | "not-eligible";
+
 /**
  * Pull-based job consumer for ANIMA agents (rfcclub/anima#76, slice 3).
- * Each tick, an idle worker checks its pending count and claims at most one
- * job. Only review jobs on the PR's current head are run. A claim is reported
- * `done` only with a matching review on GitHub as evidence.
+ * Each tick, an idle worker checks its pending count and claims a job. A claim
+ * the worker may not run (a work pinned to another author) is reported failed
+ * for that worker alone and the tick claims again, so a free author still
+ * reaches the job meant for it. Only review jobs on the PR's current head are
+ * run. A claim is reported `done` only with a matching review on GitHub as evidence.
  */
 export class MeshJobConsumer {
   private readonly busy = new Set<string>();
@@ -106,12 +115,21 @@ export class MeshJobConsumer {
     if (this.now() < (this.cooldownUntil.get(worker.agent) ?? 0)) return;
     this.busy.add(worker.agent);
     try {
-      if ((await worker.jobs.pending()) <= 0) return;
-      const claim = await worker.jobs.claim();
-      if (!claim) return;
-      const claimedAt = this.now();
-      this.log("info", "mesh job claimed", { agent: worker.agent, jobId: claim.jobId, claimId: claim.id });
-      await this.runClaim(worker, claim, claimedAt);
+      // A claim the worker may not run (a work pinned to another author) is reported failed for this worker and the
+      // tick claims again, so a free author reaches the next job meant for it in the same tick even where the gateway
+      // re-offers the skipped job (anima#716). A job skipped once already ends the tick rather than being claimed
+      // again, and the attempts are bounded so a gateway that keeps re-offering cannot spin.
+      const skipped = new Set<string>();
+      for (let attempt = 0; attempt < MAX_CLAIMS_PER_TICK; attempt++) {
+        if ((await worker.jobs.pending()) <= 0) return;
+        const claim = await worker.jobs.claim();
+        if (!claim) return;
+        const claimedAt = this.now();
+        this.log("info", "mesh job claimed", { agent: worker.agent, jobId: claim.jobId, claimId: claim.id });
+        if ((await this.runClaim(worker, claim, claimedAt)) === "handled") return;
+        if (skipped.has(claim.jobId)) return;
+        skipped.add(claim.jobId);
+      }
     } catch (error) {
       this.log("error", "mesh job tick failed", { agent: worker.agent, error: errorText(error) });
     } finally {
@@ -119,23 +137,26 @@ export class MeshJobConsumer {
     }
   }
 
-  private async runClaim(worker: Worker, claim: MeshClaim, claimedAt: number): Promise<void> {
+  /**
+   * Runs one claim. `not-eligible` means the worker may not run that job (already reported failed for this worker);
+   * the tick may then claim the next job.
+   */
+  private async runClaim(worker: Worker, claim: MeshClaim, claimedAt: number): Promise<ClaimResult> {
     let report: MeshJobReport;
     try {
       const job = await worker.jobs.getJob(claim.jobId);
       if (job.type === "start-work" || job.type === "revise") {
-        await this.runWorkClaim(worker, claim, job);
-        return;
+        return (await this.runWorkClaim(worker, claim, job)) ? "not-eligible" : "handled";
       }
       const outcome = job.type === "review-intent"
         ? await this.runIntentReview(worker, claim, job, claimedAt)
         : await this.runReview(worker, claim, job, claimedAt);
-      if (outcome === "lease-lost") return;
+      if (outcome === "lease-lost") return "handled";
       report = outcome;
     } catch (error) {
       if (error instanceof LeaseLostError) {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
-        return;
+        return "handled";
       }
       this.log("error", "mesh job failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
       report = { outcome: "failed" };
@@ -146,13 +167,15 @@ export class MeshJobConsumer {
     } catch (error) {
       this.log("error", "mesh job report failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
     }
+    return "handled";
   }
 
-  private async runWorkClaim(worker: Worker, claim: MeshClaim, job: MeshJob): Promise<void> {
+  /** Runs one start-work or revise claim; returns true when the worker was not eligible for it. */
+  private async runWorkClaim(worker: Worker, claim: MeshClaim, job: MeshJob): Promise<boolean> {
     if (!this.options.work) {
       this.log("info", "mesh work job handed back: work jobs are not enabled here", { agent: worker.agent, claimId: claim.id });
       await this.handBack(worker, claim);
-      return;
+      return false;
     }
     let outcome: WorkOutcome;
     try {
@@ -160,25 +183,40 @@ export class MeshJobConsumer {
     } catch (error) {
       if (error instanceof LeaseLostError) {
         this.log("info", "mesh work lease lost", { agent: worker.agent, claimId: claim.id });
-        return;
+        return false;
       }
       this.log("error", "mesh work job failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
       outcome = { kind: "report", report: { outcome: "failed" } };
     }
-    if (outcome.kind === "lease-lost") return;
+    if (outcome.kind === "lease-lost") return false;
     if (outcome.kind === "release") {
       await this.handBack(worker, claim);
-      return;
+      return false;
     }
     if (outcome.kind === "not-eligible") {
-      await this.handBack(worker, claim, { backoff: false });
-      return;
+      // A failed claim is per worker: the gateway never offers this job to this worker again, so a free author is
+      // not stuck re-claiming a job pinned to another author, and the tick moves on to the next job (anima#716).
+      await this.reportSkipped(worker, claim);
+      return true;
     }
     try {
       await worker.jobs.report(claim.id, outcome.report);
       this.log("info", "mesh job reported", { agent: worker.agent, claimId: claim.id, outcome: outcome.report.outcome });
     } catch (error) {
       this.log("error", "mesh job report failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
+    }
+    return false;
+  }
+
+  /** Reports a claim on a job this worker may not run as failed for this worker only. */
+  private async reportSkipped(worker: Worker, claim: MeshClaim): Promise<void> {
+    try {
+      await worker.jobs.report(claim.id, { outcome: "failed" });
+      this.log("info", "mesh work job skipped: not eligible for this worker", { agent: worker.agent, claimId: claim.id, jobId: claim.jobId });
+    } catch (error) {
+      if (!(error instanceof LeaseLostError)) {
+        this.log("error", "mesh job report failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
+      }
     }
   }
 

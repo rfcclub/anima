@@ -253,6 +253,27 @@ async function startJobIsDead(
     details.claims.some((claim) => claim.worker === worker && (claim.state === "failed" || claim.state === "reported")));
 }
 
+/**
+ * A job queued before a work was pinned may still be eligible for every author. Mesh returns the existing row for a
+ * replayed idempotency key without updating `eligible`, and a second job would duplicate the work (anima#716), so the
+ * wide job is left in place: the wrong authors report it failed for themselves once and reach the next job, and the
+ * pinned author can still claim it.
+ */
+async function warnIfWideEligibility(
+  mesh: IssueDispatchDeps["mesh"], job: { id: string }, pinnedAuthor: string,
+  fields: { repo: string; issue: number; workId: string }, log: ConsumerLog,
+): Promise<void> {
+  if (!mesh.getJob) return;
+  try {
+    const { eligible } = await mesh.getJob(job.id);
+    if (!eligible || eligible.length <= 1) return;
+    if (!eligible.some((worker) => worker.toLowerCase() === pinnedAuthor.toLowerCase())) return;
+    log("info", "start job already queued with a wider eligibility; left in place", { ...fields, jobId: job.id, eligible });
+  } catch {
+    // An unreadable job is not a reason to change anything here.
+  }
+}
+
 const REDISPATCH_EVENT = "start-job-redispatched";
 
 /**
@@ -283,6 +304,7 @@ async function recoverQueuedWork(
   try {
     // A replay of the current attempt's key returns the existing job, so its state tells whether it can still run.
     const current = await mesh.enqueue(buildStartWorkJob({ ...input, attempt: attempts }));
+    await warnIfWideEligibility(mesh, current, authorMeshId, { repo, issue, workId: record.workId }, log);
     if (!(await startJobIsDead(mesh, current, authorMeshId))) {
       log("info", "issue dispatch skipped: work already active", { repo, issue });
       return false;
@@ -384,6 +406,7 @@ async function recoverCheckpointedWork(
       const dispatchedId = (latestDispatch?.detail as { jobId?: unknown } | undefined)?.jobId;
       const currentId = typeof dispatchedId === "string" ? dispatchedId : session.jobId;
       const current = await mesh.getJob(currentId);
+      await warnIfWideEligibility(mesh, current, authorMeshId, { repo, issue, workId: record.workId }, log);
       if (current.id !== currentId || !(await startJobIsDead(mesh, current, authorMeshId))) return false;
       // Every replacement enqueue rechecks the issue, including a retry after an allowance was already granted.
       if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel))) return false;

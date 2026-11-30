@@ -41,8 +41,9 @@ export interface ReconcilerConfig {
   /** Mesh IDs of the author; excluded from review jobs and the only ones eligible for revise jobs. */
   authorMeshIds: string[];
   /**
-   * The mesh ID of each author agent. With several authors a revise job is eligible only for the author the work is
-   * pinned to. Absent: every `authorMeshIds` entry is eligible, as with a single author.
+   * The mesh ID of each author agent, including the primary author. A revise job is eligible only for the author the
+   * work is pinned to and must be built from this map: a work whose author has no entry here gets no revise job at
+   * all, never one offered to another author.
    */
   authorMeshIdByAgent?: Record<string, string>;
   /**
@@ -268,9 +269,9 @@ export class Reconciler {
     } else if (entry.purpose === "revise") {
       // A revise job is never offered to an author the work is not pinned to: with no resolvable mesh ID for that
       // author the job is not enqueued at all (the outbox keeps it and logs why), instead of falling back to everyone.
-      const pinned = config.authorMeshIdByAgent
-        ? config.authorMeshIdByAgent[work.author]
-        : (config.authorMeshIds.length === 1 ? config.authorMeshIds[0] : undefined);
+      // Exactly the recorded author, never a fallback: a lone configured mesh ID proves nothing about a work pinned
+      // to an author that has since left the pool.
+      const pinned = config.authorMeshIdByAgent?.[work.author];
       if (!pinned) {
         this.log("error", "revise refused: the work's author has no mesh ID", { workId: work.workId, author: work.author });
         throw new Error("revise refused: the work's author has no mesh ID");
@@ -319,8 +320,11 @@ export class Reconciler {
             old.target.number !== payload.number || old.target.headSha?.toLowerCase() !== payload.head.toLowerCase() ||
             old.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` ||
             !Array.isArray(old.eligible) || old.eligible.length !== 1 || !matchesAuthor(old.eligible[0]!) ||
-            !Array.isArray(old.claims) || old.claims.some((claim) => !matchesAuthor(claim.worker) ||
-              !["failed", "lost", "released"].includes(claim.state)) ||
+            // Every claim must be finished. A claim by a worker the job was not pinned to is tolerated only in a
+            // finished state: a legacy job whose eligibility was too wide carries such a claim after the wrong worker
+            // skipped it (anima#716), while an active or reported claim there still means another holds the job.
+            !Array.isArray(old.claims) ||
+            old.claims.some((claim) => !["failed", "lost", "released"].includes(claim.state)) ||
             !old.claims.some((claim) => matchesAuthor(claim.worker) && claim.state === "failed")) {
           throw new Error("retry refused: prior job is not the failed, single-author revision");
         }

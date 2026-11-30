@@ -477,6 +477,34 @@ describe("dispatchApprovedIssues", () => {
       expect(eligible).toEqual([[WORK.authorMeshId]]);
     });
 
+    test("a live job already queued with every author eligible is left in place and reported (#716)", async () => {
+      // Rollout: a broad attempt-0 job was queued before the fix. The replay returns that same row, and Mesh does not
+      // narrow the eligibility of an existing job, so no second job may be created for the work.
+      const keys: string[] = [];
+      const lines: Array<{ level: string; message: string; fields?: Record<string, unknown> }> = [];
+      const { store, recorded, states } = fakeStore([queuedWork()]);
+      await dispatchApprovedIssues({
+        config: CONFIG, work: { ...WORK, extraAuthors: [{ agent: "jade", meshId: "jade-anima@host-1" }] }, store,
+        mesh: {
+          getJob: async () => ({ id: "broad-job", state: "queued", claims: [],
+            eligible: [WORK.authorMeshId, "jade-anima@host-1"] }) as never,
+          enqueue: async (input: Record<string, unknown>) => {
+            keys.push(String(input.idempotencyKey));
+            return { id: "broad-job", state: "queued", createdAt: 0 } as never;
+          },
+        },
+        gh: async () => JSON.stringify([issue(7, body)]),
+        log: (level: string, message: string, fields?: Record<string, unknown>) => { lines.push({ level, message, ...(fields ? { fields } : {}) }); },
+        now: () => 1_000,
+      });
+      // One job per work and head: only the replay ran, and no replacement was enqueued.
+      expect(keys).toEqual([`work:rfcclub/anima#7:${digest}`]);
+      expect(recorded).toEqual([]);
+      expect(states).toEqual([]);
+      const warning = lines.find((line) => line.message === "start job already queued with a wider eligibility; left in place");
+      expect(warning?.fields).toMatchObject({ issue: 7, workId: "w1111111111", jobId: "broad-job", eligible: [WORK.authorMeshId, "jade-anima@host-1"] });
+    });
+
     test("a queued job nobody has claimed yet is alive and left alone", async () => {
       const keys: string[] = [];
       const { store, recorded } = fakeStore([queuedWork()]);

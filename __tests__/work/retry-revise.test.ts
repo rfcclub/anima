@@ -17,6 +17,7 @@ const DIGEST = issueDigest12(BODY);
 /** The reconciler's config, plus the author fields the revision reads take from the work-loop config. */
 const config: ReconcilerConfig & { author: string; authorActor: string } = {
   base: "master", author: "finn", authorActor: "finn-gotako[bot]", authorActorByAgent: { finn: "finn-gotako[bot]" }, authorMeshIds: ["finn@anima"],
+  authorMeshIdByAgent: { finn: "finn@anima" },
   reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], retryBackoffMs: 60_000,
 };
 let store: WorkStore;
@@ -50,6 +51,28 @@ function priorJob(state: "failed" | "active" | "reported" = "failed") {
     slots: 1, eligible: ["finn@anima"], excluded: [], state: "queued", workRef: `${workId}.${DIGEST}`,
     claims: [{ id: "claim", jobId: JOB, worker: "finn@anima", state }] };
 }
+/**
+ * A Mesh port for an explicit operator retry. The read and enqueue ride the original producer's pinned capability,
+ * which is the only way a retry is allowed to touch the job (anima#pre-716 commit "bind revision retries to queue
+ * producer"): an unpinned read or enqueue fails the test.
+ */
+function retryMesh(input: {
+  getJob: () => Promise<unknown>;
+  enqueue: (job: Record<string, unknown>) => Promise<{ id: string }>;
+  /** The identity bound to the pinned capability; "finn@anima" is the producer of `priorJob`. */
+  enqueuer?: string | null;
+}) {
+  const unpinned = async () => { throw new Error("the unpinned capability was used for a retry"); };
+  return {
+    getJob: unpinned, enqueue: unpinned, confirm: async () => {},
+    retrySession: () => ({
+      ...(input.enqueuer === null ? {} : { enqueuer: input.enqueuer ?? "finn@anima" }),
+      getJob: input.getJob as never,
+      enqueue: input.enqueue,
+    }),
+  };
+}
+
 function enqueueRetry() {
   store.enqueueOutbox({ key: `revise-retry:${workId}@${HEAD}:recovery:23`, workId, purpose: "revise",
     payload: { repo: "test/anima", number: 12, head: HEAD, failedJobId: JOB, recoverySeq: 23, reviewers: ["rfcclub"] } });
@@ -132,7 +155,10 @@ describe("operator retry of a recovered revision", () => {
   test("regression: a failed revise gets a new deterministic key while preserving the work, PR, head, and author", async () => {
     enqueueRetry();
     const sent: Record<string, unknown>[] = [];
-    const mesh = { getJob: async () => priorJob(), enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; }, confirm: async () => {} };
+    const mesh = retryMesh({
+      getJob: async () => priorJob(),
+      enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; },
+    });
     await new Reconciler({ store, github: github(), mesh, config, now: () => 1_000_000 }).tick();
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ type: "revise", target: { repo: "test/anima", kind: "pr", number: 12, headSha: HEAD },
@@ -172,12 +198,15 @@ describe("operator retry of a recovered revision", () => {
     const old: any = priorJob();
     old.claims.push({ ...old.claims[0], id: "other", state });
     const sent: Record<string, unknown>[] = [];
-    const mesh = { getJob: async () => old, enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; }, confirm: async () => {} };
+    const mesh = retryMesh({
+      getJob: async () => old,
+      enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; },
+    });
     await new Reconciler({ store, github: github(), mesh, config, now: () => 1_000_000 }).tick();
     expect(sent).toHaveLength(1);
   });
 
-  test.each(["wrong-work", "wrong-head", "wrong-repo", "wrong-author", "wrong-enqueuer", "other-claimant", "another-eligible", "no-failed-claim"] as const)(
+  test.each(["wrong-work", "wrong-head", "wrong-repo", "wrong-author", "wrong-enqueuer", "another-eligible", "no-failed-claim"] as const)(
     "a %s prior job cannot be retried",
     async (problem) => {
       enqueueRetry();
@@ -187,13 +216,49 @@ describe("operator retry of a recovered revision", () => {
       if (problem === "wrong-repo") old.target.repo = "other/repo";
       if (problem === "wrong-author") old.claims[0].worker = "another@anima";
       if (problem === "wrong-enqueuer") old.enqueuer = "another@anima";
-      if (problem === "other-claimant") old.claims.push({ ...old.claims[0], worker: "another@anima" });
       if (problem === "another-eligible") old.eligible.push("another@anima");
       if (problem === "no-failed-claim") old.claims = [];
       const sent: Record<string, unknown>[] = [];
-      const mesh = { getJob: async () => old, enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; }, confirm: async () => {} };
+      const mesh = retryMesh({
+        getJob: async () => old,
+        enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; },
+      });
       await new Reconciler({ store, github: github(), mesh, config, now: () => 1_000_000 }).tick();
       expect(sent).toHaveLength(0);
+    },
+  );
+
+  // anima#716: a job queued before the work was pinned could still be claimed by another author. That author skipped it
+  // (a failed claim of its own); the pinned author's own failed claim is what allows the retry, so the extra claim must
+  // not refuse it. A claim that is still open there does refuse: someone may still hold the job.
+  test("a legacy too-wide job with another author's finished claim can be retried", async () => {
+    enqueueRetry();
+    const old: any = priorJob();
+    old.claims.push({ id: "other", jobId: JOB, worker: "another@anima", state: "failed" });
+    const sent: Record<string, unknown>[] = [];
+    const mesh = retryMesh({
+      getJob: async () => old,
+      enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; },
+    });
+    await new Reconciler({ store, github: github(), mesh, config, now: () => 1_000_000 }).tick();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ eligible: ["finn@anima"] });
+  });
+
+  test.each(["active", "reported"] as const)(
+    "another author's %s claim on the prior job still refuses the retry",
+    async (state) => {
+      enqueueRetry();
+      const old: any = priorJob();
+      old.claims.push({ id: "other", jobId: JOB, worker: "another@anima", state });
+      const sent: Record<string, unknown>[] = [];
+      const mesh = retryMesh({
+        getJob: async () => old,
+        enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; },
+      });
+      await new Reconciler({ store, github: github(), mesh, config, now: () => 1_000_000 }).tick();
+      expect(sent).toHaveLength(0);
+      expect(store.listOutbox(workId)[0]!.status).toBe("pending");
     },
   );
 
@@ -201,7 +266,10 @@ describe("operator retry of a recovered revision", () => {
     enqueueRetry();
     pr.headSha = "b".repeat(40);
     const sent: Record<string, unknown>[] = [];
-    const mesh = { getJob: async () => priorJob(), enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; }, confirm: async () => {} };
+    const mesh = retryMesh({
+      getJob: async () => priorJob(),
+      enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; },
+    });
     await new Reconciler({ store, github: github(), mesh, config, now: () => 1_000_000 }).tick();
     expect(sent).toHaveLength(0);
   });
@@ -210,7 +278,10 @@ describe("operator retry of a recovered revision", () => {
     enqueueRetry();
     feedback = feedback.filter((review) => review.authorLogin !== "rfcclub");
     const sent: Record<string, unknown>[] = [];
-    const mesh = { getJob: async () => priorJob(), enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; }, confirm: async () => {} };
+    const mesh = retryMesh({
+      getJob: async () => priorJob(),
+      enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; },
+    });
     await new Reconciler({ store, github: github(), mesh, config, now: () => 1_000_000 }).tick();
     expect(sent).toHaveLength(0);
     expect(store.listOutbox(workId)[0]!.status).toBe("pending");
@@ -221,7 +292,7 @@ describe("operator retry of a recovered revision", () => {
     let now = 1_000_000;
     let calls = 0;
     const remote = new Map<string, string>();
-    const mesh = {
+    const mesh = retryMesh({
       getJob: async () => priorJob(),
       enqueue: async (input: Record<string, unknown>) => {
         const key = String(input.idempotencyKey);
@@ -230,8 +301,7 @@ describe("operator retry of a recovered revision", () => {
         if (++calls === 1) throw new Error("response lost after enqueue");
         return { id };
       },
-      confirm: async () => {},
-    };
+    });
     const reconciler = new Reconciler({ store, github: github(), mesh, config, now: () => now });
     await reconciler.tick();
     expect(store.listOutbox(workId)[0]!.status).toBe("pending");
