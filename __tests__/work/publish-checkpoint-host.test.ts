@@ -2,10 +2,13 @@
  * The real bindings of the host checkpoint commit (rfcclub/anima#682): real Git in temporary directories, and the
  * adoption into the author's tree. Nothing is pushed and no pull request is opened: the checkpoint has no publisher.
  *
- * These tests inject `wrap: (argv) => argv` instead of the default write sandbox. The sandbox binary exists on this
- * host but cannot apply a profile here (`sandbox-exec: sandbox_apply: Operation not permitted`, exit 71), so a test
- * that went through it would test the host's sandbox rather than the adoption; the presence of the sandbox binary is
- * therefore not a usable skip predicate. The adoption itself only writes inside the work root.
+ * These tests inject `wrap: (argv) => argv` and `stagingWrap: (argv) => argv` instead of the default write sandboxes.
+ * The sandbox binary exists on this host but cannot apply a profile here (`sandbox-exec: sandbox_apply: Operation not
+ * permitted`, exit 71), so a test that went through it would test the host's sandbox rather than the adoption; the
+ * presence of the sandbox binary is therefore not a usable skip predicate. Two boundaries are in place in production:
+ * the staging area (`<root>.push.git`, `<root>.empty-hooks`) is a sibling of the work root, so the commands that fill
+ * it run under a profile that also allows those two directories, and only the adoption into the author's tree runs
+ * under the work-root-only profile.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -51,7 +54,8 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
-const checkpoint = () => createHostCheckpoint({ baseSha: () => base, denyReadRoots: [], wrap: (argv) => argv });
+const checkpoint = () => createHostCheckpoint({ baseSha: () => base, denyReadRoots: [], wrap: (argv) => argv,
+  stagingWrap: (argv) => argv });
 const input = (guard: () => Promise<void> = async () => {}) => ({ work, stopCause: "deadline" as const, guard });
 
 function writeChange(): void {
@@ -152,7 +156,8 @@ describe("createHostCheckpoint (real Git)", () => {
       }
       return out;
     };
-    const result = await createHostCheckpoint({ baseSha: () => base, denyReadRoots: [], wrap: (argv) => argv, spawnGit })(input());
+    const result = await createHostCheckpoint({ baseSha: () => base, denyReadRoots: [], wrap: (argv) => argv,
+      stagingWrap: (argv) => argv, spawnGit })(input());
 
     expect(moved).toBe(true);
     expect(result).toMatchObject({ checked: false, pushed: false });
@@ -162,6 +167,25 @@ describe("createHostCheckpoint (real Git)", () => {
     expect(run(tree, ["rev-parse", "refs/heads/work/7-w0123456"]).trim())
       .toBe(run(tree, ["rev-parse", "refs/heads/work/7-w0123456"]).trim());
     expect(run(tree, ["log", "-1", "--format=%s", "refs/heads/work/7-w0123456"]).trim()).toBe("racer");
+  });
+
+  test("the staging commands do not run under the work-root-only profile", async () => {
+    writeChange();
+    const staging: string[][] = [];
+    const adoption: string[][] = [];
+    const result = await createHostCheckpoint({ baseSha: () => base, denyReadRoots: [],
+      stagingWrap: (argv) => { staging.push(argv); return argv; },
+      wrap: (argv) => { adoption.push(argv); return argv; } })(input());
+
+    expect(result).toMatchObject({ checked: true });
+    // Every command that fills the staging repository went through the wider profile ...
+    expect(staging.length).toBeGreaterThan(0);
+    expect(staging.some((argv) => argv.includes("fetch"))).toBe(true);
+    expect(staging.some((argv) => argv.includes("commit-tree") || argv.includes("write-tree"))).toBe(true);
+    // ... and only the adoption into the author's tree used the work-root-only one.
+    // The adoption still fetches the object back into the author's Git directory, but it never builds the commit.
+    expect(adoption.some((argv) => argv.includes("update-ref"))).toBe(true);
+    expect(adoption.every((argv) => argv.includes("commit-tree") === false && argv.includes("init") === false)).toBe(true);
   });
 
   test("a secret in the change is refused and nothing is committed", async () => {

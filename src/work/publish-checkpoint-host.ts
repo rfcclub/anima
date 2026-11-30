@@ -6,6 +6,11 @@
  * excludes, the checks, the secret scan and the neutral identity — but it never pushes and never opens a pull request.
  * The commit is created in the staging repository and then adopted into the author's tree: the work branch is moved to
  * it and the work tree is left clean at it, so the next session starts from the committed work.
+ *
+ * Two write boundaries, both applied explicitly rather than left to the caller's runner. Every command that fills the
+ * staging area (the bare repository, its index, the isolated commit) runs under a profile whose writable roots are the
+ * work root and the staging area, because the staging area lives next to the work root, not inside it. Only the
+ * adoption into the author's tree runs under the narrower profile: the work root alone.
  */
 
 import { existsSync, mkdirSync, readdirSync } from "node:fs";
@@ -23,17 +28,25 @@ const MAX_READ_BYTES = 2_000_000;
 const NEUTRAL = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"];
 
 export interface HostCheckpointDeps {
-  /** Runs `git <args>` in `cwd` with exactly `env`; throws on a non-zero exit. Defaults to `spawnGitSync`. */
+  /**
+   * A raw runner for `git <args>` in `cwd` with exactly `env`; throws on a non-zero exit. Tests inject it to observe or
+   * perturb a command. Production leaves it absent so every command goes through the staging write sandbox below.
+   */
   spawnGit?: (args: string[], options: { cwd: string; env: Record<string, string> }) => string;
   /** The commit the work branched from, read from the author's Git directory (the diff baseline only). */
   baseSha: (work: WorkRecord) => string;
-  /** Roots the sandboxed calls may not read (credentials, agent substrate secrets); used by the bound `spawnGit`. */
+  /** Roots the sandboxed calls may not read (credentials, agent substrate secrets). */
   denyReadRoots?: string[];
   /**
    * Wraps an argv in the write sandbox that confines the adoption to the work root. Tests inject the identity, because
    * `sandbox-exec` cannot apply a profile on every host (the binary exists but exits 71 there).
    */
   wrap?: (argv: string[]) => string[];
+  /**
+   * Wraps an argv in the write sandbox of the staging area: the work root and the two host directories beside it. The
+   * staging area must exist before this is used, which `createHostCheckpoint` makes sure of. Tests inject the identity.
+   */
+  stagingWrap?: (argv: string[]) => string[];
 }
 
 /** Runs a fully-formed argv (already naming the binary) without a shell; failures throw a generic error. */
@@ -43,9 +56,9 @@ function spawnArgv(argv: string[], args: string[], options: { cwd: string; env: 
   return child.stdout.toString();
 }
 
-/** Build the checkpoint commit factory; `spawnGit` is the runner production binds to the sandboxed fetch. */
+/** Build the checkpoint commit factory. */
 export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCommit {
-  const spawn = deps.spawnGit ?? spawnGitSync;
+  const raw = deps.spawnGit ?? spawnGitSync;
   return (input) => {
     const { work } = input;
     const tree = join(work.root, "tree");
@@ -54,10 +67,19 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
     const emptyHooks = `${work.root}.empty-hooks`;
     const baseEnv = { PATH: process.env.PATH ?? "", LANG: process.env.LANG ?? "C" };
     const plainEnv = { ...baseEnv, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" };
-    const plain: GitRun = (args) => spawn(args, { cwd: work.root, env: plainEnv });
+    const denyRead = deps.denyReadRoots ?? [];
+    // The staging area is a sibling of the work root, so it needs its own writable root: the work-root-only profile
+    // would refuse every write into it. Both directories are created before the profile is built.
+    const stagingWrap = deps.stagingWrap ??
+      ((argv: string[]) => sandboxCommand({ writableRoots: [work.root, bare, emptyHooks], denyReadRoots: denyRead }, argv));
     // The adoption only ever writes inside the work root, and it runs the author's Git with the neutral options that
     // keep its hooks and fsmonitor out of the way: a `reference-transaction` hook would otherwise run on the update-ref.
-    const wrap = deps.wrap ?? ((argv: string[]) => sandboxCommand({ writableRoots: [work.root], denyReadRoots: deps.denyReadRoots ?? [] }, argv));
+    const wrap = deps.wrap ??
+      ((argv: string[]) => sandboxCommand({ writableRoots: [work.root], denyReadRoots: denyRead }, argv));
+    // The default runner sandboxes every staging command; an injected runner is raw and used as it is.
+    const spawn = deps.spawnGit ??
+      ((args: string[], options: { cwd: string; env: Record<string, string> }) => spawnArgv(stagingWrap(["git", ...args]), args, options));
+    const plain: GitRun = (args) => spawn(args, { cwd: work.root, env: plainEnv });
     // The wrapped argv already names the binary, so it goes to the raw runner: `spawn` adds `git` itself.
     const inTree = (args: string[]): string => spawnArgv(wrap(["git", ...NEUTRAL, ...args]), args, { cwd: tree, env: plainEnv });
 
@@ -71,7 +93,11 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
 
     const checkpoint = async (guard: () => Promise<void>): Promise<CheckpointResult> => {
       try {
-        if (!existsSync(bare)) plain(["init", "--bare", "-q", "--template=", bare]);
+        // Both staging directories exist before the profile naming them is built (a profile refuses a missing root).
+        if (!existsSync(bare)) {
+          mkdirSync(bare, { recursive: true });
+          plain(["init", "--bare", "-q", "--template=", bare]);
+        }
         mkdirSync(emptyHooks, { recursive: true });
         if (readdirSync(emptyHooks).length > 0) throw new Error("hooks directory is not empty");
         base = deps.baseSha(work);

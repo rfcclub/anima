@@ -106,11 +106,10 @@ export function buildHostCheckpoint(
   overrides: { readBase?: (path: string) => string } = {},
 ): ReturnType<typeof createHostCheckpoint> {
   const denyReadRoots = defaultDenyReadRoots();
-  return createHostCheckpoint({
-    spawnGit: sandboxedFetchSpawn({ denyReadRoots }),
-    baseSha: hostBaseSha(overrides.readBase),
-    denyReadRoots,
-  });
+  // No Git runner is injected: `createHostCheckpoint` then wraps every command itself — the staging commands (the bare
+  // repository, its index, the commit) in the profile that also allows the two host directories beside the work root,
+  // and the adoption in the work-root-only profile. An injected runner would run raw and lose both boundaries.
+  return createHostCheckpoint({ baseSha: hostBaseSha(overrides.readBase), denyReadRoots });
 }
 
 /** Recovery additionally binds Git's worktree and gitdir to the recorded workspace. */
