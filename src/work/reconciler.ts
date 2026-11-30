@@ -14,7 +14,10 @@ import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGr
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo } from "./evidence";
+import { checkRecoveryCheckpoint } from "./recover";
 import { LIMIT_BLOCK_REASON, type OutboxEntry, type WorkRecord, type WorkStore } from "./store";
+import type { TreeRead } from "./stops";
+import { acquireWorkLock } from "./supervisor";
 
 /** Above start-work jobs (-10): a pull request that is waiting for its author is finished before new work starts. */
 export const REVISE_PRIORITY = 0;
@@ -62,6 +65,8 @@ export interface ReconcilerDeps {
   github: WorkGitHub;
   mesh: MeshEnqueuer;
   config: ReconcilerConfig;
+  /** Read-only git on a work tree, for the checkpoint check before a blocked work is re-armed. Absent fails closed. */
+  read?: TreeRead;
   now?: () => number;
   log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
 }
@@ -239,26 +244,67 @@ export class Reconciler {
    * A work blocked for a session or time limit whose pull request is still open, with a change request standing on
    * its current head, is eligible again (rfcclub/anima#712): it gets the same one revise round per head an in-review
    * work gets, so the review is answered instead of new work starting.
+   *
+   * The gates an operator recovery passes hold here unchanged: only a proven, trusted, uninterrupted limit stop
+   * with a clean tree record re-arms, and the tree must still equal that checkpoint under the work lock. A stop
+   * nobody proved, or a tree that moved since, leaves the work blocked for a person to look at.
    */
   private async rearmBlocked(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
-    const { store, github, config } = this.deps;
+    const { store, github, config, read } = this.deps;
     if (!LIMIT_BLOCK_REASON.test(work.blockedReason ?? "")) return;
     if (!work.prHead || work.prHead.toLowerCase() !== pr.headSha.toLowerCase()) return;
     const reviews = await github.reviews(work.repo, pr.number);
     const reviewerLogins = [...config.reviewers.map((r) => r.login), ...(config.externalReviewers ?? [])];
     const standing = readReviews(reviews, { head: pr.headSha, authorActor: config.authorActor, reviewerLogins }).standingChanges;
     if (standing.length === 0) return;
+    if (!read || !this.limitCheckpoint(work)) return;
     const ids = standing.map((r) => r.id);
-    // A key of its own: the normal revise for this head may already be a delivered (done) outbox row, and
-    // INSERT OR IGNORE would silently refuse the re-arm. Mesh still sees `revise:work:<id>@<head>`, so at most one
-    // revise job exists per head.
-    const inserted = store.enqueueOutbox({
-      key: `revise-rearm:${work.workId}@${pr.headSha}`, workId: work.workId, purpose: "revise",
-      payload: { repo: work.repo, number: pr.number, head: pr.headSha, reviews: ids },
-    });
-    if (!inserted) return;
-    store.setState(work.workId, "revising");
-    store.appendEvent(work.workId, "re-armed", { head: pr.headSha, reviews: ids, previousReason: work.blockedReason });
+    // The tree check reads Git; the lock keeps a supervisor from starting on the same work meanwhile. Absent lock or
+    // read: nothing is proven, so nothing is re-armed.
+    let lock: ReturnType<typeof acquireWorkLock>;
+    try {
+      lock = acquireWorkLock(work.root);
+    } catch (error) {
+      this.log("error", "blocked work re-arm could not take the work lock", { workId: work.workId, error: errorText(error) });
+      return;
+    }
+    if (!lock) return;
+    try {
+      // The remote calls above may have taken a while: decide on the work as it is now.
+      const current = store.getWork(work.workId);
+      if (!current || current.state !== "blocked" || current.generation !== work.generation ||
+          current.prHead?.toLowerCase() !== pr.headSha.toLowerCase()) return;
+      const checkpoint = checkRecoveryCheckpoint({ store, read }, current, null);
+      if (!checkpoint.ok) {
+        this.log("info", "blocked work not re-armed: its tree fails the recovery checks", {
+          workId: work.workId, reason: checkpoint.reason,
+        });
+        store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
+        return;
+      }
+      // A key of its own: the normal revise for this head may already be a delivered (done) outbox row, and
+      // INSERT OR IGNORE would silently refuse the re-arm. Mesh still sees `revise:work:<id>@<head>`, so at most one
+      // revise job exists per head.
+      const inserted = store.enqueueOutbox({
+        key: `revise-rearm:${work.workId}@${pr.headSha}`, workId: work.workId, purpose: "revise",
+        payload: { repo: work.repo, number: pr.number, head: pr.headSha, reviews: ids },
+      });
+      if (!inserted) return;
+      store.setState(work.workId, "revising");
+      store.appendEvent(work.workId, "re-armed", { head: pr.headSha, reviews: ids, previousReason: work.blockedReason });
+    } finally {
+      lock.release();
+    }
+  }
+
+  /** Whether the work's latest session ended in a stop that proves where its tree stands (AC-8, AC-10). */
+  private limitCheckpoint(work: WorkRecord): boolean {
+    const { store } = this.deps;
+    const session = store.latestEndedSession(work.workId);
+    const stop = session && store.getStop(session.sessionId);
+    return Boolean(session && stop && stop.trusted && stop.cessation === "proven" && !stop.interrupted &&
+      stop.status.trim() === "" && stop.stopCause === session.stopCause &&
+      (session.stopCause === "deadline" || session.stopCause === "max_reached"));
   }
 
   private queueReview(work: WorkRecord, number: number, head: string): void {

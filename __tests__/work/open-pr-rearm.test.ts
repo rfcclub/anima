@@ -5,10 +5,15 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
 import { WorkStore } from "../../src/work/store";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
+import type { TreeRead } from "../../src/work/stops";
+import type { TreeRead } from "../../src/work/stops";
 
 const HEAD1 = "a".repeat(40);
 const HEAD2 = "b".repeat(40);
@@ -17,6 +22,19 @@ const url = "https://github.com/rfcclub/anima/pull/12";
 let store: WorkStore;
 let clock: number;
 let workId: string;
+let rootBase: string;
+
+/**
+ * Read-only Git of an empty, clean work tree whose HEAD is the checkpoint: the checkpoint check compares HEAD, the
+ * index, the branch and the recorded pull request; with no tracked file there is nothing else to compare.
+ */
+function treeRead(head: string, branch: string): TreeRead {
+  return (_tree, args) => {
+    if (args[0] === "rev-parse") return `${head}\n`;
+    if (args[0] === "symbolic-ref") return `refs/heads/${branch}\n`;
+    return "";
+  };
+}
 
 const config: ReconcilerConfig = {
   base: "master",
@@ -30,7 +48,8 @@ const config: ReconcilerConfig = {
 };
 
 beforeEach(() => {
-  store = WorkStore.open(":memory:", { rootBase: "/w" });
+  rootBase = mkdtempSync(join(tmpdir(), "rearm-712-"));
+  store = WorkStore.open(":memory:", { rootBase });
   clock = 1_000_000;
   workId = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work.workId;
   store.setState(workId, "running");
@@ -74,14 +93,38 @@ class FakeMesh implements MeshEnqueuer {
   jobs(type: string) { return [...this.byKey.values()].filter((job) => job.input.type === type); }
 }
 
-function make() {
+function make(read?: TreeRead) {
   const github = new FakeGitHub();
   const mesh = new FakeMesh();
-  return { github, mesh, reconciler: new Reconciler({ store, github, mesh, config, now: () => clock }) };
+  const work = store.getWork(workId)!;
+  return {
+    github, mesh,
+    reconciler: new Reconciler({
+      store, github, mesh, config, now: () => clock, read: read ?? treeRead(HEAD1, work.branch),
+    }),
+  };
 }
 
-/** A work blocked after a review round, with the pull request recorded on HEAD1. */
-function blockedWork(reason = "sessions exhausted (2 of 2 used)", head = HEAD1): void {
+/**
+ * A work whose last session stopped at a limit with a trusted, proven record, its pull request recorded on `head`,
+ * and the block the store writes for that limit. The tree is clean and its HEAD is `head`.
+ */
+function blockedWork(
+  reason = "sessions exhausted (2 of 2 used)", head = HEAD1,
+  stop: "trusted" | "untrusted" | "missing" = "trusted",
+): void {
+  const work = store.getWork(workId)!;
+  mkdirSync(work.root, { recursive: true, mode: 0o700 });
+  store.setState(workId, "checkpointed");
+  const reserved = store.reserveSession(workId, { jobId: "job-limit", claimId: "claim-limit" });
+  if (!reserved.ok) throw new Error(`reserve refused: ${reserved.reason}`);
+  store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "max_reached" });
+  if (stop !== "missing") {
+    store.recordStop({
+      sessionId: reserved.session.sessionId, workId, adapter: "loop", stopCause: "max_reached", cessation: "proven",
+      cessationCheck: null, head, status: "", evidence: "unavailable", trusted: stop === "trusted", interrupted: false,
+    });
+  }
   store.recordPullRequest(workId, { number: 12, head, url });
   store.setState(workId, "blocked", reason);
 }
@@ -141,6 +184,38 @@ describe("a blocked work with a recorded pull request", () => {
     await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("revising");
     expect(mesh.jobs("revise").length).toBe(1);
+  });
+
+  test("stays blocked when the limit session has no stop record at all", async () => {
+    // An unproven stop is never enough to re-arm, exactly as for an operator recovery.
+    blockedWork(undefined, HEAD1, "missing");
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toEqual([]);
+  });
+
+  test("stays blocked when the limit stop is not trusted", async () => {
+    blockedWork(undefined, HEAD1, "untrusted");
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toEqual([]);
+  });
+
+  test("stays blocked and is listed when its tree no longer matches the stop checkpoint", async () => {
+    blockedWork();
+    const work = store.getWork(workId)!;
+    // The tree moved after the stop record: nothing proves the checkpoint any more.
+    const { github, mesh, reconciler } = make(treeRead(HEAD2, work.branch));
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toEqual([]);
+    const refused = store.listEvents(workId).find((event) => event.kind === "re-arm-refused");
+    expect(refused?.detail).toMatchObject({ reason: expect.stringContaining("head differs") });
   });
 
   test("stays blocked when the pull request is open but nothing asks for changes", async () => {

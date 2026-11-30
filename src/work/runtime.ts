@@ -72,6 +72,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       externalReviewers: config.externalReviewers,
       retryBackoffMs: config.releaseBackoffMs * 2,
     },
+    ...(deps.treeRead ? { read: deps.treeRead } : {}),
     now: deps.now,
     log: deps.log,
   });
@@ -100,6 +101,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       ...(config.provider && config.model ? { provider: config.provider, model: config.model } : {}),
       ...(config.caps !== undefined ? { caps: config.caps } : {}),
     }),
+    ...(deps.treeRead ? { read: deps.treeRead } : {}),
     now: deps.now,
     log: deps.log,
   });

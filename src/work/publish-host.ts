@@ -171,7 +171,7 @@ export function createHostPublish(deps: HostPublishDeps): (input: HostPublishInp
         },
         runTests: (argv) => deps.runTests(argv, tree),
       }),
-      commit: (treeHash) => createHostCommit(run, { iso: iso!, treeHash, base, issue: work.issue, workId: work.workId }),
+      commit: (treeHash) => createHostCommit(run, { iso: iso!, treeHash, base, issue: work.issue, workId: work.workId, kind }),
       recordBranch: (sha) => recordHostBranch(plain, { bare, branch: work.branch, sha }),
       push: () => deps.publisher.pushHostStaged(work, input.guard),
       // A revise has no pull request to open; leaving it out keeps that call unreachable.

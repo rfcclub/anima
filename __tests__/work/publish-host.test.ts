@@ -250,6 +250,8 @@ describe("createHostPublish (real Git)", () => {
     });
     expect(r.pushed).toHaveLength(1);
     expect(r.pushed[0]!.parent).toBe(prHead);
+    // A revise limit commit says so: identical metadata would read as a start-work open in the audit trail.
+    expect(r.pushed[0]!.message).toBe("Host-published revise for #7 (w0123456)|ANIMA host publish");
     expect(r.pushed[0]!.files.sort()).toEqual(["__tests__/x.test.ts", "base.txt", "reviewed.txt", "src/x.ts"]);
     expect(r.prs).toHaveLength(0);
   });
