@@ -151,6 +151,14 @@ describe("createAgentMemoryStore", () => {
   });
 });
 
+test("a dedicated config that names a different agent is refused, not written", async () => {
+  const config = makeDedicatedConfig("fixture-agent");
+  // A config typo must never attribute one agent's memories to another owner.
+  config.memory!.dedicatedStore!.agent = "someone-else";
+
+  await expect(runProbe(config)).rejects.toThrow(/dedicated store for/);
+});
+
 test("regression: parent credentials are forbidden and failed children leave no fixture state", async () => {
   const key = "ANIMA_FIXTURE_PARENT_SECRET";
   const previous = process.env[key];

@@ -58,6 +58,13 @@ export async function createAgentMemoryStore(
   // ── Configured dedicated backend — the agent's only episodic store ───────
   const dedicated = config.memory?.dedicatedStore;
   if (dedicated) {
+    // `agent` is the row owner inside the backend. A config typo must not
+    // attribute this agent's memories to another agent's rows.
+    if (dedicated.agent !== agentName) {
+      throw new Error(
+        `[store-registry] config routes ${agentName} to the dedicated store for ${dedicated.agent}`,
+      );
+    }
     const store = new DedicatedEpisodicStore({
       dbPath: expandHomePath(dedicated.dbPath),
       agentName: dedicated.agent,
