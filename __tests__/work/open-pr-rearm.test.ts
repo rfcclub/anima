@@ -13,7 +13,6 @@ import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/
 import { WorkStore } from "../../src/work/store";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
 import type { TreeRead } from "../../src/work/stops";
-import type { TreeRead } from "../../src/work/stops";
 
 const HEAD1 = "a".repeat(40);
 const HEAD2 = "b".repeat(40);
@@ -235,13 +234,16 @@ describe("a blocked work with a recorded pull request", () => {
     expect(mesh.jobs("revise")).toEqual([]);
   });
 
-  test("is not re-armed when the review asked for changes on a head that is no longer current", async () => {
+  test("is not re-armed for a review on a head that is no longer current, and the new head is reviewed instead", async () => {
+    // The stale change request belongs to a head nobody has any more: re-arming for it would run the author against
+    // code that is gone. The head that is current needs its own review, and that is what the work moves to.
     blockedWork();
     const { github, mesh, reconciler } = make();
     github.current = pr({ headSha: HEAD2 });
     github.reviewList = [review({ commitId: HEAD1 })];
     await reconciler.tick();
-    expect(store.getWork(workId)!.state).toBe("blocked");
+    const work = store.getWork(workId)!;
+    expect([work.state, work.prHead]).toEqual(["in-review", HEAD2]);
     expect(mesh.jobs("revise")).toEqual([]);
   });
 
