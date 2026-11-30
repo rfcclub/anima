@@ -193,16 +193,22 @@ const LOGIN = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?(?:\[bot\])?$/i;
  * and from every reviewer, and no agent, mesh ID or GitHub actor repeats, so an author never reviews and no identity is
  * shared. `actor` is the GitHub login this author's own pull requests and reviews carry; it is optional, and a work
  * pinned to an author without one fails closed. A reviewer or outside reviewer whose login equals an author's actor is
- * rejected where the reviewers are read. Never names the offending value, only the field.
+ * rejected here, blamed on `extraAuthors` because that is where the duplicated actor is written. Never names the
+ * offending value, only the field.
  */
 function parseExtraAuthors(
-  value: unknown, workers: MeshJobsWorker[], author: string, authorMeshId: string, authorActor: string, reviewers: unknown,
+  value: unknown, workers: MeshJobsWorker[], author: string, authorMeshId: string, authorActor: string,
+  reviewers: unknown, externalReviewers: unknown,
 ): WorkExtraAuthor[] {
   const fail = (): never => { throw new Error("mesh jobs config: invalid work.extraAuthors"); };
   if (value === undefined) return [];
   if (!Array.isArray(value)) return fail();
   const reviewerList = Array.isArray(reviewers) ? (reviewers as Array<Record<string, unknown>>) : [];
-  const reviewerLogins = new Set(reviewerList.flatMap((r) => (typeof r?.login === "string" ? [r.login.toLowerCase()] : [])));
+  // A shadowed reviewer or outside reviewer is blamed here: the duplicated actor is the one written in extraAuthors.
+  const reviewerLogins = new Set<string>([
+    ...reviewerList.flatMap((r) => (typeof r?.login === "string" ? [r.login.toLowerCase()] : [])),
+    ...(Array.isArray(externalReviewers) ? (externalReviewers as unknown[]).flatMap((login) => (typeof login === "string" ? [login.toLowerCase()] : [])) : []),
+  ]);
   const agents = new Set<string>([author]);
   const meshIds = new Set<string>([authorMeshId.toLowerCase()]);
   const actors = new Set<string>([authorActor.toLowerCase()]);
@@ -274,7 +280,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const base = text("base");
   const repoBases = raw.repoBases === undefined ? undefined : parseRepoBases(raw.repoBases);
 
-  const extraAuthors = parseExtraAuthors(raw.extraAuthors, workers, author, authorMeshId, authorActor, raw.reviewers);
+  const extraAuthors = parseExtraAuthors(raw.extraAuthors, workers, author, authorMeshId, authorActor, raw.reviewers, raw.externalReviewers);
   // Every author, primary or extra, has its own GitHub actor: no reviewer or outside reviewer may share one.
   const authorActors = new Set<string>([authorActor.toLowerCase(), ...extraAuthors.flatMap((extra) => extra.actor ? [extra.actor.toLowerCase()] : [])]);
   let fallback: { provider: string; model: string } | undefined;

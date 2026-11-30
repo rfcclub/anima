@@ -215,12 +215,13 @@ describe("loadMeshJobsConfig", () => {
       expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.extraAuthors/);
     });
 
-    test("an external reviewer may not use an extra author's actor", () => {
+    test("an extra author's actor may not be an external reviewer's login, and the error names extraAuthors", () => {
       write(work({
         extraAuthors: [{ agent: "jade", meshId: "jade@anima", actor: "jade-gotako[bot]" }],
         externalReviewers: ["JADE-gotako[bot]"],
       }));
-      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.externalReviewers/);
+      // The duplicated actor is configured in extraAuthors, so that is the field the operator is pointed at.
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.extraAuthors/);
     });
 
     test.each([

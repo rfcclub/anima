@@ -301,6 +301,65 @@ describe("revise cycle", () => {
       expect(store.listEvents(workId).some((event) => event.kind === "actor-mismatch-recovered")).toBe(true);
     });
 
+    test("the recovered review is queued durably, so a restart still delivers it", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler, restart } = make(pool);
+      github.prByBranch = jadePr();
+      store.setState(workId, "blocked", "no verified pull request: pull request author is jade-gotako[bot], expected finn-gotako[bot]");
+      // The process dies after the transition and before Mesh took the review job.
+      mesh.failNext = "before";
+      await reconciler.tick();
+      expect(store.listOutbox(workId).map((entry) => [entry.purpose, entry.status])).toEqual([["review", "pending"]]);
+      expect(store.getWork(workId)!.state).toBe("in-review");
+      // A new process retries the outbox without any operator command.
+      clock += 61_000;
+      await restart().tick();
+      expect(mesh.jobs("review").length).toBe(1);
+      expect(store.listOutbox(workId)[0]!.status).toBe("done");
+    });
+
+    test("a newer block during the GitHub lookup is not cleared by the recovery", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      github.prByBranch = jadePr();
+      const mismatch = "no verified pull request: pull request author is jade-gotako[bot], expected finn-gotako[bot]";
+      store.setState(workId, "blocked", mismatch);
+      github.findPullRequest = async () => {
+        store.setState(workId, "blocked", "approval changed");
+        return github.prByBranch;
+      };
+      await reconciler.tick();
+      const w = store.getWork(workId)!;
+      expect([w.state, w.blockedReason, w.prNumber]).toEqual(["blocked", "approval changed", null]);
+      expect(mesh.jobs("review").length).toBe(0);
+      expect(store.listOutbox(workId)).toEqual([]);
+    });
+
+    test("a work that moved on to a new generation during the lookup is not recovered", async () => {
+      pinnedTo("jade");
+      const { github, reconciler } = make(pool);
+      github.prByBranch = jadePr();
+      store.setState(workId, "blocked", "no verified pull request: pull request author is jade-gotako[bot], expected finn-gotako[bot]");
+      github.findPullRequest = async () => {
+        store.setState(workId, "running");
+        return github.prByBranch;
+      };
+      await reconciler.tick();
+      expect(store.getWork(workId)!.state).toBe("running");
+      expect(store.getWork(workId)!.prNumber).toBeNull();
+    });
+
+    test("an already merged pull request does not recover the work", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      github.prByBranch = jadePr({ state: "closed", merged: true });
+      store.setState(workId, "blocked", "no verified pull request: pull request author is jade-gotako[bot], expected finn-gotako[bot]");
+      await reconciler.tick();
+      const w = store.getWork(workId)!;
+      expect([w.state, w.prNumber]).toEqual(["blocked", null]);
+      expect(mesh.jobs("review").length).toBe(0);
+    });
+
     test("a blocked work whose pull request is by a third actor stays blocked", async () => {
       pinnedTo("jade");
       const { github, mesh, reconciler } = make(pool);

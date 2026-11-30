@@ -348,21 +348,24 @@ export class Reconciler {
 
   /**
    * A work blocked only because its pull request carried a different actor than expected: re-read the pull request
-   * and verify it against the pinned author's own actor. A verifying one moves back to review; anything else leaves
-   * the work blocked, with no repeated churn.
+   * and verify it against the pinned author's own actor. A verifying, still open pull request moves the work back to
+   * review; anything else leaves the work blocked, with no repeated churn. GitHub answered while another decision
+   * could have replaced the block, so the store re-reads and compares the work before transitioning.
    */
   private async recheckActorMismatch(work: WorkRecord): Promise<void> {
     const { store, github, config } = this.deps;
+    const reason = work.blockedReason;
     const authorActor = this.authorActorFor(work);
-    if (!authorActor) return;
+    if (!authorActor || !reason) return;
     const pr = await github.findPullRequest(work.repo, work.branch);
-    if (!pr) return;
+    // Recovery is for a pull request waiting for review: a merged or closed one is settled by `observe` instead.
+    if (!pr || pr.state !== "open" || pr.merged) return;
     const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
     if (!verdict.ok) return;
-    store.recordPullRequest(work.workId, { number: pr.number, head: pr.headSha, url: pr.url });
-    store.setState(work.workId, "in-review");
-    store.appendEvent(work.workId, "actor-mismatch-recovered", { number: pr.number, head: pr.headSha });
-    this.queueReview(work, pr.number, pr.headSha);
+    store.recoverActorMismatch({
+      workId: work.workId, generation: work.generation, reason,
+      pr: { number: pr.number, head: pr.headSha, url: pr.url },
+    });
   }
 
   private log(level: "info" | "error", message: string, fields?: Record<string, unknown>): void {

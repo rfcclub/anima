@@ -795,6 +795,32 @@ export class WorkStore {
     this.writeEvent(workId, "pull-request", { number: pr.number, head: pr.head });
   }
 
+  /**
+   * Automatic recovery of a work blocked only because its pull request carried another actor than expected
+   * (anima #714). GitHub answered while a newer decision could have replaced that block, so the work is re-read
+   * here: only a work still blocked with exactly this reason, on this generation, records the pull request, moves
+   * to review and queues the review in the outbox — all in one transaction, so a crash after the transition still
+   * delivers the review and no newer decision is cleared. Returns null and writes nothing otherwise.
+   */
+  recoverActorMismatch(input: {
+    workId: string; generation: number; reason: string;
+    pr: { number: number; head: string; url: string };
+  }): WorkRecord | null {
+    return this.db.transaction((): WorkRecord | null => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "blocked" || work.blockedReason !== input.reason ||
+          work.generation !== input.generation) return null;
+      this.recordPullRequest(work.workId, input.pr);
+      this.setState(work.workId, "in-review");
+      this.enqueueOutbox({
+        key: `review:${work.workId}:${input.pr.number}@${input.pr.head}`, workId: work.workId, purpose: "review",
+        payload: { repo: work.repo, number: input.pr.number, head: input.pr.head },
+      });
+      this.appendEvent(work.workId, "actor-mismatch-recovered", { number: input.pr.number, head: input.pr.head });
+      return this.mustGet(work.workId);
+    }).immediate();
+  }
+
   setStartJob(workId: string, jobId: string): void {
     this.db.run("UPDATE works SET start_job_id = COALESCE(start_job_id, ?), updated_at = ? WHERE work_id = ?", [jobId, this.stamp(), workId]);
   }
