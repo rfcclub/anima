@@ -224,8 +224,10 @@ export class Reconciler {
     const decided = decideAcceptance(pr, reviews, {
       head: pr.headSha, authorActor: this.requireAuthorActor(work), reviewerLogins: config.reviewers.map((r) => r.login),
     });
-    // Only a lane block, never a reconciliation finding (settle writes those itself, so they are no proof of intent).
-    const laneBlocked = work.state === "blocked" && !work.blockedReason?.endsWith("needs reconciliation");
+    // Only the session or time limit this issue is about is replaced by the owner's merge. Any other block — an
+    // approval change, a reconciliation finding (settle writes those itself) — keeps the acceptance rules: merge
+    // stays with the owner and the approval, and a merge without approval is flagged, never accepted.
+    const laneBlocked = work.state === "blocked" && LIMIT_BLOCK_REASON.test(work.blockedReason ?? "");
     const decision = pr.merged && laneBlocked && decided.kind === "blocked"
       ? { kind: "accepted" as const, approvals: [] }
       : decided;

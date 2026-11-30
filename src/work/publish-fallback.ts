@@ -75,6 +75,11 @@ async function publishFromHost(deps: PublishFallbackDeps, input: PublishFallback
   const guard = input.guard ?? (() => {});
   // The model may already have opened the pull request (SC-025): leave it to the normal flow, never open a second one.
   // A revise publishes onto that pull request, so its existence is the point, not a decline (#712).
+  // A revise publishes onto the recorded head; without a verified head there is nothing to build on, and the host
+  // publish would throw after the judge had already run (#712).
+  if (kind === "revise" && !/^[0-9a-f]{40}$/.test(work.prHead?.toLowerCase() ?? "")) {
+    return { published: false, reason: "a revise needs the recorded pull request head" };
+  }
   if (kind !== "revise" && await deps.findPullRequest(work.repo, work.branch)) {
     return { published: false, reason: "pull request already exists" };
   }

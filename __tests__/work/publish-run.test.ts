@@ -276,7 +276,6 @@ describe("runHostPublish lease", () => {
 describe("runHostPublish revise (push-only)", () => {
   test("SC-034 a revise publishes the new head and opens no pull request", async () => {
     const { deps, calls, prArgs } = fakes();
-    delete (deps as { openDraftPr?: unknown }).openDraftPr;
     const result = await runHostPublish({ ...deps, kind: "revise" });
 
     expect(calls).toEqual(["guard", "fetchBase", "judge", "guard", "commit", "recordBranch", "guard", "push"]);

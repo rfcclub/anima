@@ -260,6 +260,18 @@ describe("a blocked work with a recorded pull request", () => {
     expect(mesh.jobs("revise")).toEqual([]);
   });
 
+  test("is not accepted on a merge when its block was not a session or time limit", async () => {
+    // "Merge stays with the owner and the existing approval rules": a merge that lacks an approval is flagged for
+    // reconciliation. Only the lane limit this issue is about (sessions or time) is replaced by the owner's merge.
+    blockedWork("approval changed");
+    const { github, reconciler } = make();
+    github.current = pr({ merged: true, state: "closed" });
+    await reconciler.tick();
+    const work = store.getWork(workId)!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("needs reconciliation");
+  });
+
   test("stays blocked when the pull request was closed without a merge, without writing the same block every tick", async () => {
     blockedWork();
     const { github, reconciler } = make();

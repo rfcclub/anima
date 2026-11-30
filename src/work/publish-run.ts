@@ -14,8 +14,8 @@ export interface HostRunDeps {
   recordBranch: (sha: string) => void;
   /** Publisher.pushHostStaged bound to the work; returns the tool output (JSON text). */
   push: () => Promise<string>;
-  /** Publisher.openDraftPr bound to the work; returns the tool output (JSON text). A revise opens none, so it may be absent. */
-  openDraftPr?: (title: string, body: string) => Promise<string>;
+  /** Publisher.openDraftPr bound to the work; returns the tool output (JSON text). Required for every caller; a revise never calls it (#712). */
+  openDraftPr: (title: string, body: string) => Promise<string>;
   /** A start-work pushes a new branch and opens the draft pull request; a revise pushes onto the existing pull request (#712). */
   kind?: "start-work" | "revise";
   /** The lease/generation guard. A throw means this writer lost the work: it is NOT caught here. */
@@ -96,7 +96,6 @@ export async function runHostPublish(deps: HostRunDeps): Promise<HostRunResult> 
   }
 
   if (deps.kind === "revise") return { published: true, sha, prOutput: "", checks: [...outcome.checks] };
-  if (!deps.openDraftPr) return failed(true, sha);
 
   let title: string;
   let body: string;
