@@ -5,7 +5,8 @@
 import { test, expect } from "bun:test";
 import { WorkStore } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
-import { buildWorkRuntime } from "../../src/work/runtime";
+import { buildWorkRuntime, reviewFeedback, validateRevisionFeedback } from "../../src/work/runtime";
+import { authorActorFor, authorActorsByAgent } from "../../src/work/evidence";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 
 const config: MeshJobsWorkConfig = {
@@ -67,9 +68,81 @@ test("reviewFeedback returns the standing changes-requested text on the current 
       { id: 3, state: "CHANGES_REQUESTED", commitId: head, authorLogin: "stranger", authorType: "User", url: "u", submittedAt: "t", body: "not a reviewer" },
     ],
   };
-  const text = await reviewFeedback(github as never, { authorActor: "finn-gotako[bot]", reviewers: config.reviewers })({ repo: "a/x", prNumber: 12, prHead: head });
+  const text = await reviewFeedback(github as never, { author: "finn", authorActor: "finn-gotako[bot]", reviewers: config.reviewers })({ author: "finn", repo: "a/x", prNumber: 12, prHead: head });
   expect(text).toContain("add a test for the empty case");
   expect(text).not.toContain("old head");
   expect(text).not.toContain("not a reviewer");
   expect(await reviewFeedback(github as never, config)({ repo: "a/x", prNumber: null, prHead: null })).toBe("");
+});
+
+test("a work carried by an extra author is verified against that author's actor (rfcclub/anima#714)", async () => {
+  const head = "a".repeat(40);
+  const store = WorkStore.open(":memory:", { rootBase: "/w" });
+  const w = store.createWork({ repo: "a/x", issue: 2, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({ author: "jade" }) }).work;
+  const many: MeshJobsWorkConfig = {
+    ...config,
+    extraAuthors: [{ agent: "jade", meshId: "jade-anima-1@mac", actor: "jade-gotako[bot]" }],
+  };
+  const deps = {
+    ...fakes(store),
+    workGithub: {
+      findPullRequest: async () => ({
+        repo: "a/x", number: 12, url: "u", state: "open" as const, merged: false, headSha: head,
+        headRef: w.branch, baseRef: "master", body: "Closes #2", authorLogin: "jade-gotako[bot]", mergeable: true,
+      }),
+      pullRequest: async () => { throw new Error("x"); },
+      reviews: async () => [],
+    },
+  };
+  const { reconciler } = buildWorkRuntime(many, deps as never);
+  expect(await reconciler.collectEvidence(w.workId)).toEqual({ ok: true, url: "u" });
+  expect(store.getWork(w.workId)!.prNumber).toBe(12);
+
+  // An extra author that names no actor: the work fails closed instead of being checked against the primary one.
+  const noActor: MeshJobsWorkConfig = { ...config, extraAuthors: [{ agent: "jade", meshId: "jade-anima-1@mac" }] };
+  const other = store.createWork({ repo: "a/x", issue: 3, approvedDigest: "d2d2d2d2d2d2", config: loadWorkConfig({ author: "jade" }) }).work;
+  const closed = buildWorkRuntime(noActor, deps as never).reconciler;
+  expect(await closed.collectEvidence(other.workId)).toEqual({
+    ok: false, reason: "the work's author jade has no GitHub actor",
+  });
+  expect(store.getWork(other.workId)!.prNumber).toBeNull();
+  store.close();
+});
+
+test("one resolver: only the primary author and an extra author that names an actor have one (rfcclub/anima#714)", () => {
+  const byAgent = authorActorsByAgent({
+    author: "finn", authorActor: "finn-gotako[bot]",
+    extraAuthors: [{ agent: "jade", meshId: "jade-anima-1@mac", actor: "jade-gotako[bot]" }, { agent: "kai", meshId: "kai-anima-1@mac" }],
+  });
+  expect(byAgent).toEqual({ finn: "finn-gotako[bot]", jade: "jade-gotako[bot]" });
+  expect(["finn", "jade", "kai", "removed", undefined].map((author) => authorActorFor(byAgent, author)))
+    .toEqual(["finn-gotako[bot]", "jade-gotako[bot]", null, null, null]);
+});
+
+test("a work pinned to an extra author since removed from the config resolves no actor anywhere (rfcclub/anima#714)", async () => {
+  const head = "a".repeat(40);
+  const store = WorkStore.open(":memory:", { rootBase: "/w" });
+  const w = store.createWork({ repo: "a/x", issue: 2, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({ author: "jade" }) }).work;
+  store.recordPullRequest(w.workId, { number: 12, head, url: "u" });
+  const workGithub = {
+    // A pull request carrying the primary author's actor must not pass as the removed author's.
+    findPullRequest: async () => ({
+      repo: "a/x", number: 12, url: "u", state: "open" as const, merged: false, headSha: head,
+      headRef: w.branch, baseRef: "master", body: "Closes #2", authorLogin: "finn-gotako[bot]", mergeable: true,
+    }),
+    pullRequest: async () => { throw new Error("x"); },
+    reviews: async () => [
+      { id: 1, state: "CHANGES_REQUESTED", commitId: head, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "t", body: "fix it" },
+    ],
+  };
+  const kai = { agent: "kai", meshId: "kai-anima-1@mac", actor: "kai-gotako[bot]" };
+  for (const removed of [config, { ...config, extraAuthors: [kai] }] as MeshJobsWorkConfig[]) {
+    const work = store.getWork(w.workId)!;
+    expect(await validateRevisionFeedback(workGithub as never, removed, store)(work))
+      .toEqual({ ok: false, reason: "the work's author jade has no GitHub actor" });
+    expect(await reviewFeedback(workGithub as never, removed, store)(work)).toBe("");
+    const { reconciler } = buildWorkRuntime(removed, { ...fakes(store), workGithub } as never);
+    expect(await reconciler.collectEvidence(w.workId)).toEqual({ ok: false, reason: "the work's author jade has no GitHub actor" });
+  }
+  store.close();
 });

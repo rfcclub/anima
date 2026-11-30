@@ -173,7 +173,7 @@ describe("consumers resolve the same per-repo base", () => {
       const created = store.createWork({ repo: GARDEN, issue: 11, approvedDigest: "d1d1d1d1d1d1", config: { author: "finn", provider: "agnes", model: "agnes-3.0-flash", externalAdapter: "off", caps: { maxSessions: 3, maxIterationsPerSession: 5, sessionWallMs: 600_000, workWallMs: 1_800_000 } } }).work;
       store.setState(created.workId, "running");
       const config: ReconcilerConfig = {
-        base: "master", repoBases: { [GARDEN]: "main" }, authorActor: "finn-gotako[bot]", authorMeshIds: ["finn@anima"],
+        base: "master", repoBases: { [GARDEN]: "main" }, authorActorByAgent: { finn: "finn-gotako[bot]" }, authorMeshIds: ["finn@anima"],
         reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], retryBackoffMs: 60_000,
       };
       const pr = (baseRef: string) => ({
