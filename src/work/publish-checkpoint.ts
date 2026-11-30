@@ -8,6 +8,7 @@
  */
 
 import type { CheckName } from "./publish-checks";
+import type { WorkRecord } from "./store";
 import { checkChange, partitionGenerated } from "./publish-checks";
 import type { ChangedFile } from "./publish-snapshot";
 
@@ -59,6 +60,17 @@ export type CheckpointResult =
   | { checked: true; sha: string; files: ChangedFile[] }
   /** The checkpoint was refused or could not be made; `reason` is a check name or `error`. */
   | { checked: false; reason: string; pushed: false };
+
+/** What a host checkpoint is given: the work whose tree is committed, the stop cause and its lease/generation guard. */
+export interface HostCheckpointInput {
+  work: WorkRecord;
+  stopCause: "deadline" | "max_reached";
+  /** Throws when this writer lost the lease or the generation. A throw propagates: it is not a refusal. */
+  guard: () => Promise<void>;
+}
+
+/** The host checkpoint commit, bound to one work (production: `createHostCheckpoint` in publish-checkpoint-host.ts). */
+export type HostCheckpointCommit = (input: HostCheckpointInput) => Promise<CheckpointResult>;
 
 /** Run the host checkpoint: guard, fetch, judge, commit and adopt, in that order, stopping at the first failure. */
 export async function runHostCheckpoint(deps: HostCheckpointDeps): Promise<CheckpointResult> {
