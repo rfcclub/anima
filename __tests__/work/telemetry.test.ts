@@ -140,10 +140,14 @@ async function runOnce(
   await consumer.tick();
 }
 
-/** A real reserved-and-closed session of a work, so a telemetry row satisfies the foreign key. */
-function endedSession(workId = WORK, adapter = "loop", claimId = `c${Math.random()}`) {
+/**
+ * A real reserved-and-closed session of a work, so a telemetry row satisfies the foreign key. The clock advances by
+ * `wallMs` between the reservation and the end, so the session ledger holds that wall time.
+ */
+function endedSession(workId = WORK, adapter = "loop", claimId = `c${Math.random()}`, wallMs = 60_000) {
   const reserved = store.reserveSession(workId, { jobId: "j", claimId }, adapter);
   if (!reserved.ok) throw new Error(reserved.reason);
+  clock += wallMs;
   store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
   return store.getSession(reserved.session.sessionId)!;
 }
@@ -206,6 +210,18 @@ describe("a session leaves exactly one telemetry record (AC-1, AC-4)", () => {
     expect(store.getSessionTelemetry(reserved.session.sessionId)).toMatchObject({ openedPr: true, updatedPr: false });
     store.recordPullRequest(WORK, { number: 12, head: "b".repeat(40), url: "https://github.com/rfcclub/anima/pull/12" });
     expect(store.getSessionTelemetry(reserved.session.sessionId)).toMatchObject({ openedPr: true, updatedPr: true });
+  });
+
+  test("marking an update alone never raises the opened flag", () => {
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK }).work;
+    const record = createSessionTelemetryRecorder({ store });
+    const reserved = store.reserveSession(WORK, { jobId: "j", claimId: "c1" }, "loop");
+    if (!reserved.ok) throw new Error(reserved.reason);
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
+    record({ work, session: store.getSession(reserved.session.sessionId)!, adapter: "loop", kind: "start-work" });
+
+    expect(store.markSessionPullRequest(reserved.session.sessionId, "updated")).toBe(true);
+    expect(store.getSessionTelemetry(reserved.session.sessionId)).toMatchObject({ openedPr: false, updatedPr: true });
   });
 });
 
@@ -302,13 +318,42 @@ describe("a work leaves one current outcome record (AC-2)", () => {
     // Recovery: the work goes back to a runnable state and spends one more session.
     store.setState(WORK, "checkpointed");
     expect(store.getOutcomeTelemetry(WORK)!.state).toBe("blocked");
-    expect(store.recordSessionTelemetry(session({ sessionId: endedSession().sessionId, no: 2, wallMs: 30_000, costUsd: 0.25 }))).toBe(true);
+    expect(store.recordSessionTelemetry(session({ sessionId: endedSession(WORK, "loop", "c2", 30_000).sessionId, no: 2, wallMs: 30_000, costUsd: 0.25 }))).toBe(true);
     store.setState(WORK, "accepted");
 
     const rows = store.listOutcomeTelemetry();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ state: "accepted", reason: null, sessions: 2, wallMs: 90_000 });
     expect(rows[0]!.costUsd).toBeCloseTo(0.75, 6);
+  });
+
+  test("a session whose telemetry write failed still counts, with its cost from the cost ledger", () => {
+    store.close();
+    // The cost ledger knows both sessions; the work store knows both sessions too, but only one telemetry row exists.
+    const costDb = new TokenLedger(new Database(costPath));
+    for (const [sessionNo, latencyMs] of [[1, 1000], [2, 500]] as const) {
+      costDb.recordCall({
+        callId: `c${sessionNo}`, agentId: "finn", sessionId: "s", backend: "claude",
+        startedAt: "2026-01-01T00:00:00.000Z", latencyMs, status: "ok", coverage: "complete",
+        details: [{ model: "claude-sonnet-4-6", inputTokens: 1000, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 }],
+        work: { workId: WORK, jobId: "j", claimId: "c", sessionNo },
+      });
+    }
+    store = WorkStore.open(dbPath, {
+      rootBase: root, now: () => clock, readSessionCost: sessionCostReader(costPath, () => PRICES),
+    });
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
+    // Session one keeps its telemetry row (with its cost); session two's row never landed.
+    expect(store.recordSessionTelemetry(session({ sessionId: endedSession().sessionId, costUsd: 0.5 }))).toBe(true);
+    endedSession(WORK, "loop", "c2", 30_000);
+    expect(store.listSessionTelemetry({})).toHaveLength(1);
+
+    store.setState(WORK, "accepted");
+    const outcome = store.getOutcomeTelemetry(WORK)!;
+    // Both sessions are counted and both walls are summed, from the session ledger alone.
+    expect(outcome).toMatchObject({ sessions: 2, wallMs: 90_000 });
+    // The missing row's cost comes from the cost ledger instead of being dropped: 1000 in / 100 out at the fixed prices.
+    expect(outcome.costUsd).toBeCloseTo(0.5 + 0.0045, 6);
   });
 
   test("a work whose pull request is closed without merge leaves one closed outcome record", () => {

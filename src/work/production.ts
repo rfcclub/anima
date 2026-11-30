@@ -30,6 +30,7 @@ import { spawnRun } from "./publish-tests";
 import { publishCommittedWork, type PublishFallbackInput } from "./publish-fallback";
 import { buildWorkRuntime, reviewFeedback, type WorkRuntime } from "./runtime";
 import { WorkStore } from "./store";
+import { sessionCostReader } from "./telemetry";
 import { readRecoveryTreeGit, readTreeGit } from "./workspace";
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
@@ -75,6 +76,20 @@ export function hostBaseSha(read: (path: string) => string = (path) => readFileS
     try { text = read(`${work.root}.base-sha`).trim(); } catch { throw new Error("no recorded base commit for this work"); }
     if (!/^[0-9a-f]{40}$/.test(text)) throw new Error("recorded base commit is not a commit id");
     return text;
+  };
+}
+
+/**
+ * Wraps the host's base-commit reader so a work without a trusted recorded base (rfcclub/anima#715 tree facts) yields
+ * `null` instead of throwing: the telemetry recorder then records no commits or files rather than a guess.
+ */
+export function optionalBaseSha(read: (work: WorkRecord) => string): (work: WorkRecord) => string | null {
+  return (work) => {
+    try {
+      return read(work);
+    } catch {
+      return null;
+    }
   };
 }
 
@@ -174,7 +189,9 @@ export function shouldContinueAfterLimit(store: WorkStore, input: PublishFallbac
 
 export async function createProductionWorkRuntime(input: ProductionWorkInput): Promise<WorkRuntime> {
   const { config, log } = input;
-  const store = WorkStore.open();
+  // The outcome totals fall back to the cost ledger for any session whose telemetry row is missing, so a failed
+  // telemetry write never shrinks a work's recorded cost (rfcclub/anima#715).
+  const store = WorkStore.open(undefined, { readSessionCost: sessionCostReader() });
   const sessionStore = new SessionStore(join(defaultStateDir(), "sessions.db"));
   const sessionManager = new SessionManager({ store: sessionStore, maxTokens: 200_000 });
   const loader = new AgentLoader({ roomsDir: defaultRoomsDir() });
@@ -264,12 +281,13 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
         }, fallbackInput);
 
   log("info", "work loop enabled", { author: config.author, base: config.base, ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
+  // The commits and files each session added are measured from the host's recorded base commit; a work without one
+  // records no tree facts rather than a guess. The reader is built once, not per session.
+  const recordedBaseSha = optionalBaseSha(hostBaseSha());
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
     publishFallback, treeRead: gitInTree,
-    // The commits and files each session added are measured from the host's recorded base commit; a work without
-    // one records no tree facts rather than a guess.
-    baseSha: (work) => { try { return hostBaseSha()(work); } catch { return null; } },
+    baseSha: recordedBaseSha,
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),
   });
 }

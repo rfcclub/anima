@@ -190,6 +190,12 @@ export interface StoreOptions {
   /** Base of the per-work roots; defaults to `ANIMA_WORK_ROOT` or `~/.anima/work`. */
   rootBase?: string;
   now?: () => number;
+  /**
+   * Reads one session's cost from the cost ledger, by `(workId, sessionNo)`. It is the fallback for a session whose
+   * telemetry record is missing or carries no cost, so a failed telemetry write cannot shrink a work's outcome.
+   * Absent, an unrecorded session contributes no cost, exactly as an unobserved fact.
+   */
+  readSessionCost?: (workId: string, sessionNo: number) => { costUsd: number } | null;
 }
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -262,6 +268,17 @@ function toSession(r: Row): SessionRecord {
     execMs: r.exec_ms as number,
     endedUnknown: (r.ended_unknown as number) === 1,
   };
+}
+
+/**
+ * A session's wall time from the session ledger alone: its start to its recorded end, or its charged execution time
+ * when it never recorded an end. It is the same quantity the telemetry recorder stores, so an outcome sums the same
+ * wall time whether or not a session's telemetry write landed.
+ */
+function sessionWallMs(session: SessionRecord): number {
+  if (!session.endedAt) return Math.max(0, session.execMs);
+  const ms = Date.parse(session.endedAt) - Date.parse(session.startedAt);
+  return Number.isFinite(ms) && ms >= 0 ? ms : Math.max(0, session.execMs);
 }
 
 function toStop(r: Row): StopRecord {
@@ -361,10 +378,12 @@ export const LIMIT_BLOCK_REASON = /^(?:execution time limit reached|sessions exh
 export class WorkStore {
   private readonly now: () => number;
   private readonly rootBase: string;
+  private readonly readSessionCost: ((workId: string, sessionNo: number) => { costUsd: number } | null) | null;
 
   private constructor(private readonly db: Database, options: StoreOptions) {
     this.now = options.now ?? Date.now;
     this.rootBase = options.rootBase ?? process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
+    this.readSessionCost = options.readSessionCost ?? null;
     this.migrate();
   }
 
@@ -662,20 +681,44 @@ export class WorkStore {
       const ms = Date.parse(to) - Date.parse(from);
       return Number.isFinite(ms) && ms >= 0 ? ms : null;
     };
-    const costs = sessions.map((row) => row.costUsd).filter((v): v is number => v !== null);
+    // The session ledger is the count and the wall time: it exists whether or not a session's telemetry write landed,
+    // so a failed telemetry record can never shrink the work's totals. Cost prefers the telemetry row and falls back
+    // to the cost ledger rows for that session.
+    const ledger = this.listSessions(workId);
+    const bySession = new Map(sessions.map((row) => [row.sessionId, row]));
+    let wallMs = 0;
+    const costs: number[] = [];
+    for (const session of ledger) {
+      wallMs += sessionWallMs(session);
+      const cost = bySession.get(session.sessionId)?.costUsd ?? this.readCost(session);
+      if (cost !== null) costs.push(cost);
+    }
     return this.recordOutcomeTelemetry({
       workId,
       author: work.author,
       state,
       reason: state === "accepted" ? null : boundedReason(reason),
       at: merge ?? this.stamp(),
-      sessions: sessions.length,
-      wallMs: sessions.reduce((sum, row) => sum + row.wallMs, 0),
+      sessions: ledger.length,
+      wallMs,
       costUsd: costs.length === 0 ? null : Math.round(costs.reduce((sum, v) => sum + v, 0) * 10000) / 10000,
       approvalToPrMs: elapsed(created, pr),
       approvalToMergeMs: merge ? elapsed(created, merge) : null,
       reviewRounds: events.filter((event) => event.kind === "changes-requested").length,
     });
+  }
+
+  /**
+   * One session's cost from the cost ledger, used when its telemetry record is missing or carries no cost. A read that
+   * throws or finds nothing is null: an unobserved fact, never a guess, and never a failed outcome.
+   */
+  private readCost(session: SessionRecord): number | null {
+    if (!this.readSessionCost) return null;
+    try {
+      return this.readSessionCost(session.workId, session.no)?.costUsd ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /** Blocks a work that is not already finished or blocked; keeps an earlier blocked reason. */
@@ -1242,10 +1285,12 @@ export class WorkStore {
    */
   markSessionPullRequest(sessionId: string, kind: "opened" | "updated"): boolean {
     try {
+      // One column per kind, so opening a pull request never also marks the session as having updated one.
       this.db.run(
-        `UPDATE work_session_telemetry SET opened_pr = CASE WHEN ? = 'opened' THEN 1 ELSE opened_pr END,
-           updated_pr = CASE WHEN ? = 'updated' THEN 1 ELSE updated_pr END WHERE session_id = ?`,
-        [kind, kind, sessionId],
+        kind === "opened"
+          ? "UPDATE work_session_telemetry SET opened_pr = 1 WHERE session_id = ?"
+          : "UPDATE work_session_telemetry SET updated_pr = 1 WHERE session_id = ?",
+        [sessionId],
       );
       return true;
     } catch {
