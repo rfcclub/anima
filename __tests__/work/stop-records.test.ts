@@ -331,3 +331,41 @@ describe("stop records (cartridge-worker-dispatch)", () => {
     if (!changed.ok) expect(changed.reason).toContain("does not match");
   });
 });
+
+describe("checkpointed limit continuations (#682)", () => {
+  const create = () => store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({ caps: { maxSessions: 10, workWallMs: 120 * 60_000 } }), workId: WORK }).work;
+  const NEXT = "c".repeat(40);
+
+  /** A trusted limit stop whose tree was dirty, followed by the host checkpoint that committed it. */
+  function stoppedThenCheckpointed(sha = NEXT) {
+    const work = create();
+    const r = store.reserveSession(WORK, { jobId: "j", claimId: "c1" }, "low");
+    if (!r.ok) throw new Error(r.reason);
+    store.closeSession(r.session.sessionId, { iterations: 1, execMs: 1, stopCause: "max_reached" });
+    const session = store.getSession(r.session.sessionId)!;
+    createStopRecorder({ store, read: tree(HEAD, " M src/a.ts\n") })({
+      work, session, adapter: "low", stopCause: "max_reached", cessation: "proven", leaseHeld: true, generationCurrent: true,
+    });
+    store.appendEvent(WORK, "limit-checkpoint", { sha, sessionId: session.sessionId, stopCause: "max_reached" });
+    return { work, session };
+  }
+
+  test("a verified checkpoint commit lets the next session start from the committed clean tree", () => {
+    const { work } = stoppedThenCheckpointed();
+    expect(checkContinuation(store, work, tree(NEXT, ""))).toEqual({ ok: true });
+  });
+
+  test("a checkpoint event that does not name the head or the session is refused", () => {
+    const { work } = stoppedThenCheckpointed("d".repeat(40));
+    const moved = checkContinuation(store, work, tree(NEXT, ""));
+    expect(moved.ok).toBe(false);
+    if (!moved.ok) expect(moved.reason).toContain("does not match");
+  });
+
+  test("a tree that is dirty again after the checkpoint is refused", () => {
+    const { work } = stoppedThenCheckpointed();
+    const dirty = checkContinuation(store, work, tree(NEXT, " M src/a.ts\n"));
+    expect(dirty.ok).toBe(false);
+    if (!dirty.ok) expect(dirty.reason).toContain("does not match");
+  });
+});

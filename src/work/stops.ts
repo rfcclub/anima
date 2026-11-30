@@ -109,7 +109,19 @@ export function checkContinuation(store: WorkStore, work: WorkRecord, read: Tree
   } catch {
     return { ok: false, reason: "recovery needed: the work tree cannot be read" };
   }
+  if (head === latest.head && status === latest.status) return { ok: true };
+  // A limit stop is followed by a host checkpoint commit on the work branch (#682): the tree is then clean at a
+  // head the stop record predates. Only a checkpoint recorded for this session and naming this head counts.
+  if (status === "" && checkpointedHead(store, work, latest.sessionId) === head) return { ok: true };
   if (head !== latest.head) return { ok: false, reason: `recovery needed: the tree head ${head} does not match the checkpoint ${latest.head}` };
   if (status !== latest.status) return { ok: false, reason: "recovery needed: the tree status does not match the checkpoint" };
   return { ok: true };
+}
+
+/** The head of the latest `limit-checkpoint` event of this work when it was recorded for `sessionId`, else undefined. */
+function checkpointedHead(store: WorkStore, work: WorkRecord, sessionId: string): string | undefined {
+  const detail = store.listEvents(work.workId).filter((event) => event.kind === "limit-checkpoint").at(-1)?.detail as
+    { sha?: unknown; sessionId?: unknown } | undefined;
+  if (detail?.sessionId !== sessionId || typeof detail.sha !== "string") return undefined;
+  return detail.sha;
 }
