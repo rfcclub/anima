@@ -974,6 +974,35 @@ describe("host publish fallback", () => {
     expect(jobs.released).toEqual(["claim-1"]);
   });
 
+  test("a revise round whose fallback publishes a new head is not counted as a stalled round", async () => {
+    // The evidence collection inside the fallback records the new head before the round is counted, so the round
+    // compares the reserved head with the verified one and never writes `revise-round-stalled` (rfcclub/anima#712).
+    const HEAD = "a".repeat(40);
+    const NEXT = "b".repeat(40);
+    const url = "https://github.com/rfcclub/anima/pull/12";
+    const created = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
+      config: loadWorkConfig({ caps: { maxStalledRounds: 1 } }) }).work;
+    store.recordPullRequest(created.workId, { number: 12, head: HEAD, url });
+    store.setState(created.workId, "revising");
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "max_reached", iterations: 1, execMs: 600_000, cessation: "proven" });
+    let pushes = 0;
+    const { jobs, consumer } = build({
+      executor,
+      publishFallback: async () => { pushes++; return { published: true }; },
+      evidence: async (workId) => {
+        store.recordPullRequest(workId, { number: 12, head: NEXT, url });
+        return { ok: true, url };
+      },
+    });
+    jobs.queued.push(workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD } }));
+    await consumer.tick();
+    expect(pushes).toBe(1);
+    expect(store.getWork(created.workId)?.prHead).toBe(NEXT);
+    expect(store.listEvents(created.workId).filter((event) => event.kind === "revise-round-stalled")).toEqual([]);
+    expect(store.getWork(created.workId)?.state).not.toBe("blocked");
+  });
+
   test("SC-026 max_reached sets limitTerminal only when a cap is exhausted", async () => {
     const inputs: Array<{ limitTerminal?: boolean }> = [];
     const { jobs, consumer } = build({ publishFallback: async (input) => {

@@ -569,6 +569,49 @@ describe("dispatchApprovedIssues", () => {
       expect(enqueued).toHaveLength(0);
     });
 
+    test("a blocked work whose open pull request can still be re-armed also defers the start", async () => {
+      // The reconciler re-arms it on its next tick (#712); until then it is the author's next job, not a new start.
+      const enqueued: unknown[] = [];
+      const count = await dispatchApprovedIssues({
+        config: CONFIG, work: WORK,
+        store: { listWorks: () => [revising({ state: "blocked", blockedReason: "sessions exhausted (3 of 3 used)" })] },
+        mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+        gh: async () => JSON.stringify([issue(7, "body")]),
+        log: () => {},
+        now: () => 1_000,
+      });
+      expect(count).toBe(0);
+      expect(enqueued).toHaveLength(0);
+    });
+
+    test("a blocked work with no recorded head does not hold the author's start", async () => {
+      const enqueued: unknown[] = [];
+      const count = await dispatchApprovedIssues({
+        config: CONFIG, work: WORK,
+        store: { listWorks: () => [revising({ state: "blocked", prHead: null, blockedReason: "sessions exhausted (3 of 3 used)" })] },
+        mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+        gh: async () => JSON.stringify([issue(7, "body")]),
+        log: () => {},
+        now: () => 1_000,
+      });
+      expect(count).toBe(1);
+      expect(enqueued).toHaveLength(1);
+    });
+
+    test("a blocked work for another reason than a limit does not hold the author's start", async () => {
+      const enqueued: unknown[] = [];
+      const count = await dispatchApprovedIssues({
+        config: CONFIG, work: WORK,
+        store: { listWorks: () => [revising({ state: "blocked", blockedReason: "approval changed" })] },
+        mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+        gh: async () => JSON.stringify([issue(7, "body")]),
+        log: () => {},
+        now: () => 1_000,
+      });
+      expect(count).toBe(1);
+      expect(enqueued).toHaveLength(1);
+    });
+
     test("an in-review work never blocks a start: the author is not needed until a review asks", async () => {
       const enqueued: unknown[] = [];
       const count = await dispatchApprovedIssues({

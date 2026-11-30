@@ -245,6 +245,21 @@ describe("a blocked work with a recorded pull request", () => {
     expect(mesh.jobs("revise")).toEqual([]);
   });
 
+  test("is back in review when the author pushed a new head onto the blocked pull request", async () => {
+    // Nothing to re-arm for the old head any more: the new head needs its review, and its `pull-request` event
+    // resets the rounds without progress that blocked the work (#712).
+    blockedWork("no progress in 3 revise rounds");
+    store.recordRoundProgress(store.listSessions(workId)[0]!.sessionId);
+    const { github, mesh, reconciler } = make();
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    const work = store.getWork(workId)!;
+    expect([work.state, work.prHead]).toEqual(["in-review", HEAD2]);
+    const review = store.listOutbox(workId).filter((entry) => entry.purpose === "review");
+    expect(review.map((entry) => entry.payload)).toEqual([{ repo: "rfcclub/anima", number: 12, head: HEAD2 }]);
+    expect(mesh.jobs("revise")).toEqual([]);
+  });
+
   test("stays blocked when the pull request was closed without a merge, without writing the same block every tick", async () => {
     blockedWork();
     const { github, reconciler } = make();

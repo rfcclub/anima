@@ -15,7 +15,7 @@ import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo } from "./evidence";
 import { checkRecoveryCheckpoint } from "./recover";
-import { LIMIT_BLOCK_REASON, type OutboxEntry, type WorkRecord, type WorkStore } from "./store";
+import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type OutboxEntry, type WorkRecord, type WorkStore } from "./store";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 
@@ -132,14 +132,19 @@ export class Reconciler {
       await this.settle(work, pr);
       return;
     }
-    if (work.state === "blocked") {
-      await this.rearmBlocked(work, pr);
-      return;
-    }
-    if (work.prHead && pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) {
+    // A head that moved on a work blocked for no progress is progress exactly as the block said it was missing
+    // (rfcclub/anima#712): the new head is recorded — its `pull-request` event resets the stalled count — and gets
+    // its own review instead of staying behind a block no later round could lift. Any other block (a session or time
+    // limit, an approval change, a reconciliation finding) keeps its own path below.
+    if (work.prHead && pr.headSha.toLowerCase() !== work.prHead.toLowerCase() &&
+        (work.state !== "blocked" || NO_PROGRESS_BLOCK_REASON.test(work.blockedReason ?? ""))) {
       store.recordPullRequest(work.workId, { number: pr.number, head: pr.headSha, url: pr.url });
       store.setState(work.workId, "in-review");
       this.queueReview(work, pr.number, pr.headSha);
+      return;
+    }
+    if (work.state === "blocked") {
+      await this.rearmBlocked(work, pr);
       return;
     }
     if (work.state !== "in-review") return;

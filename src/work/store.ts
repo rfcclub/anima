@@ -243,6 +243,14 @@ const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "r
 /** A block written when a work reached its time or session limit; only such a block may be continued. */
 export const LIMIT_BLOCK_REASON = /^(?:execution time limit reached|sessions exhausted \(\d+ of \d+ used\))(?:; publish fallback declined: .*)?$/;
 
+/** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
+export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
+
+/** Records the no-progress block with the reason the reconciler recognizes (rfcclub/anima#712). */
+export function noProgressReason(maxStalledRounds: number): string {
+  return `no progress in ${maxStalledRounds} revise rounds`;
+}
+
 export class WorkStore {
   private readonly now: () => number;
   private readonly rootBase: string;
@@ -501,7 +509,7 @@ export class WorkStore {
       if (revise) {
         const stalled = this.countEventsSince(workId, "revise-round-stalled", "pull-request");
         if (stalled >= w.caps.maxStalledRounds) {
-          this.blockIfOpen(workId, `no progress in ${w.caps.maxStalledRounds} revise rounds`);
+          this.blockIfOpen(workId, noProgressReason(w.caps.maxStalledRounds));
           return { ok: false, reason: "stalled" };
         }
       }
@@ -571,7 +579,7 @@ export class WorkStore {
       if (!reservedHead || !head || head !== reservedHead) return;
       this.writeEvent(s.workId, "revise-round-stalled", { no: s.no, sessionId, head });
       if (this.countEventsSince(s.workId, "revise-round-stalled", "pull-request") >= w.caps.maxStalledRounds) {
-        this.blockIfOpen(s.workId, `no progress in ${w.caps.maxStalledRounds} revise rounds`);
+        this.blockIfOpen(s.workId, noProgressReason(w.caps.maxStalledRounds));
       }
     })();
   }

@@ -343,13 +343,17 @@ function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: n
 
 /**
  * Whether the author group already has a revise to run (rfcclub/anima#712): a work whose pull request is open with a
- * change request standing on its current head waits in state `revising` for the next session. Starting new work for the
- * same author then would leave that review unanswered, so the poll defers the start instead.
+ * change request standing on its current head waits in state `revising` for the next session. A work the reconciler
+ * has not re-armed yet — blocked for a session or time limit with its pull request head still recorded — is able to
+ * run the same way, so it counts too: until the reconciler's next tick it is the author's next job, not a new start.
+ * Starting new work for the same author then would leave that review unanswered, so the poll defers the start instead.
  */
 function reviseWaiting(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): boolean {
   const authors = new Set([work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]);
   return store.listWorks().some((record) =>
-    record.state === "revising" && record.prNumber !== null && authors.has(record.author));
+    record.prNumber !== null && authors.has(record.author) &&
+    (record.state === "revising" ||
+      (record.state === "blocked" && record.prHead !== null && LIMIT_BLOCK_REASON.test(record.blockedReason ?? ""))));
 }
 
 /** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
