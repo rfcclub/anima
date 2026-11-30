@@ -362,6 +362,24 @@ describe("checkpointed limit continuations (#682)", () => {
     if (!moved.ok) expect(moved.reason).toContain("does not match");
   });
 
+  test("a generated file left untracked by the checkpoint does not refuse the continuation", () => {
+    const work = create();
+    const r = store.reserveSession(WORK, { jobId: "j", claimId: "c1" }, "low");
+    if (!r.ok) throw new Error(r.reason);
+    store.closeSession(r.session.sessionId, { iterations: 1, execMs: 1, stopCause: "max_reached" });
+    const session = store.getSession(r.session.sessionId)!;
+    // A real limit stop: the work changed a file and the tools rewrote their generated file.
+    createStopRecorder({ store, read: tree(HEAD, " M src/a.ts\n?? openspec/changes/c1/.orca-verify.json\n") })({
+      work, session, adapter: "low", stopCause: "max_reached", cessation: "proven", leaseHeld: true, generationCurrent: true,
+    });
+    store.appendEvent(WORK, "limit-checkpoint", { sha: NEXT, sessionId: session.sessionId, stopCause: "max_reached" });
+    // After the checkpoint only the generated file is still untracked, and it is neither committed nor a lost change.
+    expect(checkContinuation(store, work, tree(NEXT, "?? openspec/changes/c1/.orca-verify.json\n"))).toEqual({ ok: true });
+    // A real change is still refused: the generated exclude hides nothing else.
+    const changed = checkContinuation(store, work, tree(NEXT, "?? openspec/changes/c1/.orca-verify.json\n M src/a.ts\n"));
+    expect(changed.ok).toBe(false);
+  });
+
   test("a tree that is dirty again after the checkpoint is refused", () => {
     const { work } = stoppedThenCheckpointed();
     const dirty = checkContinuation(store, work, tree(NEXT, " M src/a.ts\n"));
