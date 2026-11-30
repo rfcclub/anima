@@ -89,6 +89,7 @@ describe("judgeWorkTree", () => {
       files,
       generated: [],
       testOutput: " 3 pass\n 0 fail\n",
+      checks: ["no-change", "outside-repo", "denied-path", "too-large", "secret-found", "tests", "tree-unchanged"],
     });
   });
 

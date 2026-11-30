@@ -1,3 +1,4 @@
+import type { ReportedCheck } from "./publish-checks";
 import type { JudgeOutcome } from "./publish-judge";
 import { hostPrBody, hostPrTitle } from "./publish-pr-text";
 import type { HostPrTextInput } from "./publish-pr-text";
@@ -25,11 +26,8 @@ export interface HostRunDeps {
 }
 
 export type HostRunResult =
-  | { published: true; sha: string; prOutput: string; checks: string[] }
+  | { published: true; sha: string; prOutput: string; checks: ReportedCheck[] }
   | { published: false; reason: string; pushed: boolean; /** The host commit that is on the remote when `pushed` is true, for an operator who opens the pull request by hand. */ sha?: string };
-
-/** The checks the judge runs, in the order it runs them (the spec's five checks, the tests and the second snapshot). */
-const CHECKS = ["no-change", "outside-repo", "denied-path", "too-large", "secret-found", "tests", "tree-unchanged"];
 
 /** A tool output is ok only when it is JSON with `status: "ok"`; an error string is never parsed. */
 function isOk(output: string): boolean {
@@ -97,7 +95,7 @@ export async function runHostPublish(deps: HostRunDeps): Promise<HostRunResult> 
     return failed(false);
   }
 
-  if (deps.kind === "revise") return { published: true, sha, prOutput: "", checks: [...CHECKS] };
+  if (deps.kind === "revise") return { published: true, sha, prOutput: "", checks: [...outcome.checks] };
   if (!deps.openDraftPr) return failed(true, sha);
 
   let title: string;
@@ -131,5 +129,5 @@ export async function runHostPublish(deps: HostRunDeps): Promise<HostRunResult> 
     return prFailed(sha);
   }
 
-  return { published: true, sha, prOutput, checks: [...CHECKS] };
+  return { published: true, sha, prOutput, checks: [...outcome.checks] };
 }

@@ -15,12 +15,16 @@ function file(path: string, added: number, deleted: number): ChangedFile {
   return { path, added, deleted, binary: false };
 }
 
+/** The checks a real judge run reports; the outcome carries them rather than the run guessing them. */
+const JUDGE_CHECKS = ["no-change", "outside-repo", "denied-path", "too-large", "secret-found", "tests", "tree-unchanged"];
+
 const judged: JudgeOutcome = {
   ok: true,
   treeHash: TREE,
   files: [file("src/a.ts", 10, 2), file("src/b.ts", 5, 3)],
   generated: [file(".orca-verify.json", 1, 1)],
   testOutput: " 5 pass\n 0 fail\n",
+  checks: JUDGE_CHECKS,
 };
 
 const OK_PUSH = JSON.stringify({ status: "ok" });
@@ -130,7 +134,7 @@ describe("runHostPublish success", () => {
       published: true,
       sha: COMMIT,
       prOutput: OK_PR,
-      checks: ["no-change", "outside-repo", "denied-path", "too-large", "secret-found", "tests", "tree-unchanged"],
+      checks: JUDGE_CHECKS,
     });
 
     const pr = prArgs[0]!;
@@ -280,9 +284,17 @@ describe("runHostPublish revise (push-only)", () => {
       published: true,
       sha: COMMIT,
       prOutput: "",
-      checks: ["no-change", "outside-repo", "denied-path", "too-large", "secret-found", "tests", "tree-unchanged"],
+      checks: JUDGE_CHECKS,
     });
     expect(prArgs).toHaveLength(0);
+  });
+
+  test("reports the checks the judge ran, not a fixed list", async () => {
+    const { deps } = fakes({ outcome: async () => ({ ...judged, checks: ["tests"] }) });
+
+    const result = await runHostPublish({ ...deps, kind: "revise" });
+
+    expect(result).toEqual({ published: true, sha: COMMIT, prOutput: "", checks: ["tests"] });
   });
 });
 
