@@ -131,6 +131,18 @@ describe("a blocked work with a recorded pull request", () => {
     expect(store.listEvents(workId).filter((event) => event.kind === "not-accepted").length).toBe(1);
   });
 
+  test("is re-armed although the normal revise for this head was already delivered", async () => {
+    // The round that hit the limit had its own revise row, and `enqueueOutbox` is INSERT OR IGNORE (#712).
+    blockedWork();
+    store.enqueueOutbox({ key: `revise:${workId}@${HEAD1}`, workId, purpose: "revise", payload: {} });
+    store.completeOutbox(`revise:${workId}@${HEAD1}`);
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("revising");
+    expect(mesh.jobs("revise").length).toBe(1);
+  });
+
   test("stays blocked when the pull request is open but nothing asks for changes", async () => {
     blockedWork();
     const { mesh, reconciler } = make();

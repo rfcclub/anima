@@ -249,8 +249,11 @@ export class Reconciler {
     const standing = readReviews(reviews, { head: pr.headSha, authorActor: config.authorActor, reviewerLogins }).standingChanges;
     if (standing.length === 0) return;
     const ids = standing.map((r) => r.id);
+    // A key of its own: the normal revise for this head may already be a delivered (done) outbox row, and
+    // INSERT OR IGNORE would silently refuse the re-arm. Mesh still sees `revise:work:<id>@<head>`, so at most one
+    // revise job exists per head.
     const inserted = store.enqueueOutbox({
-      key: `revise:${work.workId}@${pr.headSha}`, workId: work.workId, purpose: "revise",
+      key: `revise-rearm:${work.workId}@${pr.headSha}`, workId: work.workId, purpose: "revise",
       payload: { repo: work.repo, number: pr.number, head: pr.headSha, reviews: ids },
     });
     if (!inserted) return;
