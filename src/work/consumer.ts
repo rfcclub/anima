@@ -378,11 +378,16 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     }
     store.closeSession(reserved.session.sessionId, { iterations: result.iterations, execMs: result.execMs, stopCause: result.stopCause });
     const closedWork = store.getWork(work.workId);
-    const limitTerminal = job.type === "start-work" &&
-      (result.stopCause === "deadline" || result.stopCause === "max_reached") && Boolean(closedWork) &&
-      (closedWork!.execMsUsed >= closedWork!.caps.workWallMs || closedWork!.sessionsUsed >= closedWork!.caps.maxSessions);
+    // A revise on an open pull request has no limit that ends the work (#712): sessionWallMs bounds one session and
+    // consecutive rounds without a new head bound the work. Its session end is still terminal for the host publish,
+    // which commits the remaining changes onto the pull request branch, though.
+    const reviseLimit = job.type === "revise" && closedWork?.prNumber != null;
+    const limitTerminal = (result.stopCause === "deadline" || result.stopCause === "max_reached") && Boolean(closedWork) &&
+      (reviseLimit || (job.type === "start-work" &&
+        (closedWork!.execMsUsed >= closedWork!.caps.workWallMs || closedWork!.sessionsUsed >= closedWork!.caps.maxSessions)));
     // The host fallback publishes under the same lease as the session did, so the heartbeat runs until it is done.
-    const priorLimitDecline = store.listEvents(work.workId).some((event, index, events) =>
+    // A decline is remembered per work for a start-work's one terminal attempt; every revise round tries again (#712).
+    const priorLimitDecline = job.type === "start-work" && store.listEvents(work.workId).some((event, index, events) =>
       event.kind === "limit-terminal-declined" &&
       !events.slice(index + 1).some((later) => later.kind === "operator-recovery" || later.kind === "limit-continuation"));
     const fallbackRuns = (result.stopCause === "done" || result.stopCause === "max_reached" ||
@@ -485,6 +490,14 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         if (fallback.reason) log("info", "work publish fallback skipped", { workId: work.workId, reason: fallback.reason });
         if (limitTerminal) {
           const reason = fallback.reason || "no reason given";
+          if (job.type === "revise") {
+            // A revise is never blocked for a session or time limit (#712): the job is released so the same author can
+            // run another round from the recorded head, and consecutive rounds without a new head bound the work
+            // (WorkStore.recordRoundProgress) instead of the session count.
+            await settledGuard();
+            store.appendEvent(work.workId, "limit-terminal-declined", { limit: "revise session limit reached", reason });
+            return { kind: "release" };
+          }
           let hasPublishedPr = reason === "pull request already exists" ? true : null;
           if (hasPublishedPr === null && deps.findPublishedPr) {
             try {
