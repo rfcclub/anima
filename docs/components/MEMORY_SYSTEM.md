@@ -192,16 +192,26 @@ backend:
 ```
 createAgentMemoryStore(config, roomDir)
   │
-  ├─ agentName === "abel"    → AbelMemAdapter
-  ├─ agentName === "bruno"  → BrunoEntityAdapter
-  └─ else                  → AnimaEntityStore (shared SQLite)
+  ├─ config.memory.dedicatedStore → DedicatedEpisodicStore (configured backend)
+  ├─ agentName === "bruno"        → BrunoEntityAdapter
+  ├─ type: shared | crossSessionBootstrap → AnimaEntityStore (shared SQLite)
+  └─ else                         → undefined (no cross-session memory)
 ```
 
-Only agents with `config.memory.crossSessionBootstrap === true` get a store.
-All others return `undefined` (no cross-session memory).
+A room config that sets `memory.dedicatedStore` routes that agent to a single
+dedicated episodic backend (`agent` is the row owner, `dbPath` the database
+file). The backend is the agent's only episodic store: every ANIMA path that
+writes or reads its episodic memory — room recall and bootstrap, pulse,
+think/do, cross-session memory, agent tools, nap/lucid/deep dream and the
+Hindsight sync — uses it. Nothing is dual-written to or read from the per-agent
+`memory.db`, and a failed backend write raises `MemoryWriteError` instead of
+falling back. When the backend has no `embeddings` table, recall is keyword-only
+and reports `recall_mode: keyword-only`.
 
-Agent classification sets:
-- `ABEL_MEM_AGENTS = new Set(["abel"])`
+Only agents with `config.memory.crossSessionBootstrap === true` (or a
+`memory.dedicatedStore`) get a store. All others return `undefined`.
+
+Agent classification set:
 - `BRUNO_ENTITY_AGENTS = new Set(["bruno"])`
 
 ---

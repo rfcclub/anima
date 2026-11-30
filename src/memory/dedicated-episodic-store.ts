@@ -11,7 +11,7 @@
 // ---------------------------------------------------------------------------
 
 import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname } from "node:path";
 import type {
@@ -120,6 +120,14 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_synapses_pair ON synapses(source_id, target_id, type)",
     );
+    // Scratchpad: short-lived key/value notes an agent keeps beside its memory.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS scratchpad (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
   }
 
   /** True when the backend carries an embeddings table. */
@@ -446,7 +454,195 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     this.db.close();
   }
 
+  // ── Agent-tool surface (anima_update/list_all/triple_*/scratchpad_*) ─────
+
+  /** One memory in the shape the memory tools expect, or null when absent. */
+  getNeuron(id: string): {
+    id: string;
+    type: string;
+    content: string;
+    metadata: Record<string, unknown>;
+    confidence: number;
+    accessCount: number;
+    createdAt: string;
+    updatedAt: string;
+  } | null {
+    const row = this.memoryById(id);
+    if (!row) return null;
+    const entry = this.rowToEntry(row);
+    return {
+      id: entry.id,
+      type: row.memory_type,
+      content: entry.content,
+      metadata: entry.metadata ?? {},
+      confidence: entry.confidence,
+      accessCount: 0,
+      createdAt: entry.createdAt,
+      updatedAt: entry.updatedAt ?? entry.createdAt,
+    };
+  }
+
+  /** Rewrite a memory's content/confidence in place; a missing id is ignored. */
+  updateNeuron(
+    id: string,
+    content?: string,
+    metadata?: Record<string, unknown>,
+    confidence?: number,
+  ): void {
+    const row = this.memoryById(id);
+    if (!row) return;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE memories
+         SET content = ?, confidence = COALESCE(?, confidence),
+             abstraction_level = COALESCE(?, abstraction_level), updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        content ?? row.content,
+        confidence ?? null,
+        typeof metadata?.["abstraction"] === "string"
+          ? (metadata["abstraction"] as string)
+          : null,
+        now,
+        row.id,
+      );
+  }
+
+  /** Page through active memories, optionally narrowed to one scope. */
+  listAll(scope?: string, limit = 20, offset = 0): unknown[] {
+    const rows = (
+      scope === undefined
+        ? this.db
+            .prepare(
+              "SELECT * FROM memories WHERE is_active = 1 ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            )
+            .all(limit, offset)
+        : this.db
+            .prepare(
+              "SELECT * FROM memories WHERE is_active = 1 AND memory_type = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            )
+            .all(scopeToMemoryType(scope), limit, offset)
+    ) as MemoryRow[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      type: row.memory_type,
+      content: row.content,
+      scope: memoryTypeToScope(row.memory_type),
+      tags: parseTags(row.tags),
+      source: row.source ?? this.agentName,
+      confidence: row.confidence,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    }));
+  }
+
+  /** Ids of the memories a source wrote (dry run for anima_invalidate). */
+  dryRunInvalidateBySource(source: string): string[] {
+    const rows = this.db
+      .prepare("SELECT id FROM memories WHERE source = ? AND is_active = 1")
+      .all(source) as Array<{ id: number }>;
+    return rows.map((row) => String(row.id));
+  }
+
+  /** Zero the confidence of every memory a source wrote (anima_invalidate). */
+  invalidateBySource(source: string): number {
+    const result = this.db
+      .prepare(
+        "UPDATE memories SET confidence = 0, updated_at = ? WHERE source = ? AND is_active = 1",
+      )
+      .run(new Date().toISOString(), source);
+    return result.changes;
+  }
+
+  /** Link two memories already in this database; returns the synapse id. */
+  addSynapse(
+    sourceId: string,
+    targetId: string,
+    type: string,
+    weight = 1.0,
+    metadata: Record<string, unknown> = {},
+  ): string {
+    const from = Number.parseInt(sourceId, 10);
+    const to = Number.parseInt(targetId, 10);
+    if (Number.isNaN(from) || Number.isNaN(to)) {
+      throw new MemoryWriteError("dedicated store synapses require numeric memory ids");
+    }
+    this.insertSynapse({ sourceId: from, targetId: to, type, weight, metadata });
+    const row = this.db
+      .prepare("SELECT id FROM synapses WHERE source_id = ? AND target_id = ? AND type = ?")
+      .get(from, to, type) as { id: number } | null;
+    return row ? String(row.id) : "";
+  }
+
+  /** Every synapse touching this memory, in either direction. */
+  getSynapses(memoryId: string): Array<{
+    id: string;
+    sourceId: string;
+    targetId: string;
+    type: string;
+    weight: number;
+    metadata: Record<string, unknown>;
+  }> {
+    const id = Number.parseInt(memoryId, 10);
+    if (Number.isNaN(id)) return [];
+    const rows = this.db
+      .prepare("SELECT * FROM synapses WHERE source_id = ? OR target_id = ?")
+      .all(id, id) as Array<{
+      id: number;
+      source_id: number;
+      target_id: number;
+      type: string;
+      weight: number;
+      metadata: string;
+    }>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      sourceId: String(row.source_id),
+      targetId: String(row.target_id),
+      type: row.type,
+      weight: row.weight,
+      metadata: parseJsonObject(row.metadata),
+    }));
+  }
+
+  scratchpadSet(key: string, value: string): void {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO scratchpad (key, value, updated_at) VALUES (?, ?, ?)",
+      )
+      .run(key, value, new Date().toISOString());
+  }
+
+  scratchpadGet(key: string): {
+    key: string;
+    value: string | null;
+    updated_at: string | null;
+  } {
+    const row = this.db
+      .prepare("SELECT key, value, updated_at FROM scratchpad WHERE key = ?")
+      .get(key) as { key: string; value: string; updated_at: string } | null;
+    return row ?? { key, value: null, updated_at: null };
+  }
+
+  scratchpadDelete(key?: string): number {
+    const result =
+      key === undefined
+        ? this.db.prepare("DELETE FROM scratchpad").run()
+        : this.db.prepare("DELETE FROM scratchpad WHERE key = ?").run(key);
+    return result.changes;
+  }
+
   // ── Internals ────────────────────────────────────────────────────────────
+
+  private memoryById(id: string): MemoryRow | null {
+    const numId = Number.parseInt(id, 10);
+    if (Number.isNaN(numId)) return null;
+    return (this.db
+      .prepare("SELECT * FROM memories WHERE id = ? AND is_active = 1")
+      .get(numId) as MemoryRow | null);
+  }
 
   private keywordSearch(query: string, limit: number): MemoryRow[] {
     const words = query
@@ -556,7 +752,5 @@ function parseTags(tags: string | null): string[] {
 }
 
 function statSyncSafe(path: string): number {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { statSync } = require("node:fs") as typeof import("node:fs");
   return statSync(path).size;
 }

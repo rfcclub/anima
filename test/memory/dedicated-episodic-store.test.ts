@@ -195,3 +195,58 @@ describe("DedicatedEpisodicStore tool surface", () => {
     expect(store.contentExists("not here")).toBe(false);
   });
 });
+
+describe("DedicatedEpisodicStore agent-tool surface", () => {
+  test("getNeuron / updateNeuron rewrite a memory in the dedicated database", async () => {
+    const written = await store.remember(makeEntry({ content: "draft note", confidence: 0.4 }));
+
+    const neuron = store.getNeuron(written.id);
+    expect(neuron?.id).toBe(written.id);
+    expect(neuron?.content).toBe("draft note");
+
+    store.updateNeuron(written.id, "final note", undefined, 0.9);
+
+    const updated = store.getNeuron(written.id);
+    expect(updated?.content).toBe("final note");
+    expect(await store.recall("final")).toHaveLength(1);
+    expect(store.getNeuron("999999")).toBeNull();
+  });
+
+  test("listAll pages through the dedicated memories", async () => {
+    await store.remember(makeEntry({ content: "first" }));
+    await store.remember(makeEntry({ content: "second" }));
+
+    const all = store.listAll() as Array<{ id: string; content: string; scope: string }>;
+    expect(all).toHaveLength(2);
+    expect(all.map((row) => row.content).sort()).toEqual(["first", "second"]);
+
+    const factsOnly = store.listAll("fact") as unknown[];
+    expect(factsOnly).toHaveLength(0);
+    const limited = store.listAll(undefined, 1, 0) as unknown[];
+    expect(limited).toHaveLength(1);
+  });
+
+  test("addSynapse / getSynapses / invalidateBySource work on the dedicated graph", async () => {
+    const a = await store.remember(makeEntry({ content: "node a", source: "pulse" }));
+    const b = await store.remember(makeEntry({ content: "node b" }));
+
+    const synapseId = store.addSynapse(a.id, b.id, "relates_to", 0.7);
+    expect(synapseId).toBeTruthy();
+
+    const synapses = store.getSynapses(a.id);
+    expect(synapses).toHaveLength(1);
+    expect(synapses[0]!.targetId).toBe(b.id);
+    expect(synapses[0]!.type).toBe("relates_to");
+
+    expect(store.dryRunInvalidateBySource("pulse")).toEqual([a.id]);
+    expect(store.invalidateBySource("pulse")).toBe(1);
+    expect((store.getNeuron(a.id) as { confidence: number }).confidence).toBe(0);
+  });
+
+  test("scratchpad round-trips in the dedicated database", () => {
+    store.scratchpadSet("todo", "write the migration");
+    expect(store.scratchpadGet("todo").value).toBe("write the migration");
+    expect(store.scratchpadDelete("todo")).toBe(1);
+    expect(store.scratchpadGet("todo").value).toBeNull();
+  });
+});

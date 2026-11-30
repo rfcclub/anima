@@ -3,7 +3,11 @@ import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { Database } from "bun:sqlite";
+import yaml from "js-yaml";
+import { expandHomePath } from "../memory/dedicated-episodic-store";
 import { parseBeamEntries, type BeamEntry } from "./light-nap";
+
+const BEAM_KEYWORDS = ["insight", "learned", "discovered", "realized", "pattern", "decision", "observation"];
 
 export interface DreamState {
   /** ISO timestamp when this dream run started. */
@@ -160,7 +164,8 @@ export class DeepDream {
 
   /**
    * Read beam entries for an agent across the given dates.
-   * Falls back to reading recent neurons from anima memory.db if no beams exist.
+   * Falls back to the agent's memory store when no beams exist — its configured
+   * dedicated backend when it has one, otherwise the per-agent memory.db.
    */
   async readAgentBeams(agentDir: string, dates: string[]): Promise<BeamEntry[]> {
     const allBeams: BeamEntry[] = [];
@@ -180,9 +185,77 @@ export class DeepDream {
 
     if (allBeams.length > 0) return allBeams;
 
-    // Phase 2: Fallback — read recent neurons from anima memory.db
+    // Phase 2: Fallback — read recent memories from the agent's store
     const agentName = agentDir.split("/").pop() ?? "";
+    const dedicatedDbPath = await readDedicatedStoreDbPath(agentDir);
+    if (dedicatedDbPath !== undefined) {
+      return this.readDedicatedMemoriesAsBeams(dedicatedDbPath, agentName, dates);
+    }
+    // No dedicated backend configured: the agent's memory is its memory.db.
     return this.readNeuronsAsBeams(agentName, dates);
+  }
+
+  /**
+   * Read recent memories from the agent's dedicated backend and convert them to
+   * beam entries. A routed agent never has its per-agent memory.db read.
+   */
+  private readDedicatedMemoriesAsBeams(
+    dbPath: string,
+    agentName: string,
+    dates: string[],
+  ): BeamEntry[] {
+    if (!existsSync(dbPath)) return [];
+
+    try {
+      const db = new Database(dbPath, { readonly: true });
+      const startDate = dates[0] + "T00:00:00.000Z";
+      const endDate = (dates[dates.length - 1] ?? dates[0]) + "T23:59:59.999Z";
+
+      const rows = db.prepare(
+        `SELECT id, content, tags, confidence, created_at FROM memories
+         WHERE created_at >= ? AND created_at <= ?
+         ORDER BY created_at DESC LIMIT 50`
+      ).all(startDate, endDate) as Array<{
+        id: number; content: string;
+        tags: string | null; confidence: number; created_at: string;
+      }>;
+
+      db.close();
+
+      return rows.map((row) => this.memoryRowToBeam(
+        row.created_at,
+        agentName,
+        "dedicated-store",
+        String(row.id),
+        row.content,
+        row.tags,
+      ));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Shared beam mapping for both fallback stores. */
+  private memoryRowToBeam(
+    timestamp: string,
+    agentName: string,
+    session: string,
+    source: string,
+    content: string,
+    tags: string | null,
+  ): BeamEntry {
+    const contentLower = content.toLowerCase();
+    const keywords = BEAM_KEYWORDS.filter((kw) => contentLower.includes(kw));
+    let parsedTags: string[] = [];
+    try { parsedTags = JSON.parse(tags ?? "[]"); } catch {}
+    return {
+      timestamp,
+      agent: agentName,
+      session,
+      keywords: keywords.length > 0 ? keywords : parsedTags.slice(0, 3),
+      source,
+      content: content.slice(0, 500),
+    };
   }
 
   /**
@@ -210,22 +283,16 @@ export class DeepDream {
 
       db.close();
 
-      const BEAM_KEYWORDS = ["insight", "learned", "discovered", "realized", "pattern", "decision", "observation"];
-
-      return rows.map(row => {
-        const contentLower = row.content.toLowerCase();
-        const keywords = BEAM_KEYWORDS.filter(kw => contentLower.includes(kw));
-        let parsedTags: string[] = [];
-        try { parsedTags = JSON.parse(row.tags ?? "[]"); } catch {}
-        return {
-          timestamp: row.created_at,
-          agent: agentName,
-          session: "memory-db",
-          keywords: keywords.length > 0 ? keywords : parsedTags.slice(0, 3),
-          source: row.id,
-          content: row.content.slice(0, 500),
-        };
-      });
+      return rows.map((row) =>
+        this.memoryRowToBeam(
+          row.created_at,
+          agentName,
+          "memory-db",
+          row.id,
+          row.content,
+          row.tags,
+        ),
+      );
     } catch {
       return [];
     }
@@ -370,5 +437,29 @@ export class DeepDream {
       }
     }
     return agents.sort();
+  }
+}
+
+/**
+ * Read the agent's room config.yaml and return the database path of its
+ * configured dedicated episodic backend, or undefined when the agent is not
+ * routed to one. The dream fallback must never open a per-agent memory.db for a
+ * routed agent.
+ */
+async function readDedicatedStoreDbPath(agentDir: string): Promise<string | undefined> {
+  const configPath = join(agentDir, "config.yaml");
+  if (!existsSync(configPath)) return undefined;
+  try {
+    const parsed = yaml.load(await readFile(configPath, "utf-8"));
+    if (typeof parsed !== "object" || parsed === null) return undefined;
+    const memory = (parsed as Record<string, unknown>)["memory"];
+    if (typeof memory !== "object" || memory === null) return undefined;
+    const dedicated = (memory as Record<string, unknown>)["dedicatedStore"];
+    if (typeof dedicated !== "object" || dedicated === null) return undefined;
+    const dbPath = (dedicated as Record<string, unknown>)["dbPath"];
+    if (typeof dbPath !== "string" || dbPath.length === 0) return undefined;
+    return expandHomePath(dbPath);
+  } catch {
+    return undefined;
   }
 }
