@@ -311,6 +311,24 @@ describe("a work leaves one current outcome record (AC-2)", () => {
     expect(rows[0]!.costUsd).toBeCloseTo(0.75, 6);
   });
 
+  test("a work whose pull request is closed without merge leaves one closed outcome record", () => {
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
+    expect(store.recordSessionTelemetry(session({ sessionId: endedSession().sessionId }))).toBe(true);
+    expect(store.recordClosedOutcome(WORK, "pull request #12 closed without merge")).toBe(true);
+
+    const rows = store.listOutcomeTelemetry();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      workId: WORK, author: "finn", state: "closed", reason: "pull request #12 closed without merge",
+      sessions: 1, wallMs: 60_000, approvalToMergeMs: null,
+    });
+    expect(rows[0]!.costUsd).toBeCloseTo(0.5, 6);
+    // The closure counts as an ended work in the lane report, not as a work that never ended.
+    const report = readLaneReport(dbPath);
+    expect(report.outcomes).toMatchObject({ accepted: 0, blocked: 0, closed: 1 });
+    expect(report.perAuthor.find((a) => a.key === "finn")!.works).toBe(1);
+  });
+
   test("a blocked reason is a bounded code, never raw error or model text", () => {
     const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK }).work;
     const long = `session executor failed: ${"x".repeat(400)}`;

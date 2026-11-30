@@ -625,11 +625,29 @@ export class WorkStore {
     }
   }
 
-  /** The current outcome of a work that has not ended, or a final one; null for a running or queued work. */
+  /** The outcome of a work that has ended, or nothing while it runs; a later end replaces the stored row. */
   private recordOutcomeIfTerminal(workId: string, state: WorkState, reason: string | null): void {
     if (state !== "accepted" && state !== "blocked") return;
+    this.recordEndedOutcome(workId, state, reason);
+  }
+
+  /**
+   * Writes the outcome of a work the lane has finished with, marked closed rather than recoverable. Nothing else
+   * happens: the work's own state is left as the caller set it, so scheduling and recovery keep their rules.
+   * Returns false when there is no such work or the write failed, never throwing into the ending.
+   */
+  recordClosedOutcome(workId: string, reason: string | null): boolean {
+    try {
+      return this.recordEndedOutcome(workId, "closed", reason);
+    } catch {
+      return false;
+    }
+  }
+
+  /** One outcome row from what the store already knows: sessions, wall time, cost, review rounds and the two waits. */
+  private recordEndedOutcome(workId: string, state: WorkOutcomeTelemetry["state"], reason: string | null): boolean {
     const work = this.getWork(workId);
-    if (!work) return;
+    if (!work) return false;
     const sessions = this.listSessionTelemetry({}).filter((row) => row.workId === workId);
     const events = this.listEvents(workId);
     const at = (kind: string): string | null => {
@@ -645,11 +663,11 @@ export class WorkStore {
       return Number.isFinite(ms) && ms >= 0 ? ms : null;
     };
     const costs = sessions.map((row) => row.costUsd).filter((v): v is number => v !== null);
-    this.recordOutcomeTelemetry({
+    return this.recordOutcomeTelemetry({
       workId,
       author: work.author,
       state,
-      reason: state === "blocked" ? boundedReason(reason) : null,
+      reason: state === "accepted" ? null : boundedReason(reason),
       at: merge ?? this.stamp(),
       sessions: sessions.length,
       wallMs: sessions.reduce((sum, row) => sum + row.wallMs, 0),

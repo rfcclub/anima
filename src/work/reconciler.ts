@@ -205,6 +205,10 @@ export class Reconciler {
     if (decision.kind === "blocked") {
       store.setState(work.workId, "blocked", decision.reason);
       store.appendEvent(work.workId, "not-accepted", { reason: decision.reason, number: pr.number });
+      // A pull request closed without merge is how a work ends unfinished: its outcome is `closed`, not the
+      // recoverable `blocked` snapshot the transition just stored. The work's own state stays blocked, so
+      // scheduling and recovery keep their rules.
+      if (pr.state === "closed" && !pr.merged) store.recordClosedOutcome(work.workId, decision.reason);
     } else if (decision.kind === "accepted") {
       store.setState(work.workId, "accepted");
       store.appendEvent(work.workId, "accepted", { number: pr.number, head: pr.headSha, approvals: decision.approvals.map((r) => r.id) });
