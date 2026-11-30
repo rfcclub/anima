@@ -115,6 +115,16 @@ export interface WorkHandlerDeps {
   log?: ConsumerLog;
 }
 
+/** What `runRound` hands back to `runOne` so the round can be counted after its publication outcome is known (#712). */
+interface RoundState {
+  /** The session this round reserved, set once it exists. */
+  sessionId?: string;
+  /** The generation that session fenced: only the writer that still owns it counts the round. */
+  generation?: number;
+  /** Set when the lease is lost (or may be), so a writer that no longer holds the work never counts it. */
+  leaseLost: boolean;
+}
+
 const failed: WorkOutcome = { kind: "report", report: { outcome: "failed" } };
 
 /** GitHub's own answer for an issue number that does not exist. Anything vaguer (a 404 for a missing permission, a missing binary, DNS) may pass and is not proof. */
@@ -275,9 +285,36 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     },
   };
 
+  /** Runs one session and, once its publication outcome is known, counts the round it made for a revise (#712). */
   async function runOne(
     work: WorkRecord, claim: MeshClaim, job: MeshJob, jobs: JobsPort,
     blockWork: (workId: string, reason: string) => WorkOutcome,
+  ): Promise<WorkOutcome> {
+    // Filled in by runRound once a session is reserved, and settled to the generation that session fenced.
+    const round: RoundState = { leaseLost: false };
+    try {
+      return await runRound(work, claim, job, jobs, blockWork, round);
+    } finally {
+      // Never before the host publish and the evidence collection: the last allowed round can still publish a new
+      // head, and only the verified head tells whether the round moved the pull request. A writer whose generation
+      // went is not the one to count the round either.
+      if (job.type === "revise" && round.sessionId && round.generation !== undefined && !round.leaseLost &&
+          store.getWork(work.workId)?.generation === round.generation) {
+        try {
+          store.recordRoundProgress(round.sessionId);
+        } catch (error) {
+          log("error", "could not record the revise round progress", {
+            workId: work.workId, error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+  }
+
+  async function runRound(
+    work: WorkRecord, claim: MeshClaim, job: MeshJob, jobs: JobsPort,
+    blockWork: (workId: string, reason: string) => WorkOutcome,
+    round: RoundState,
   ): Promise<WorkOutcome> {
     const adapter = executor.adapterKind ?? "loop";
     if (adapter !== "loop") {
@@ -327,10 +364,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         inflight = null;
         if (error instanceof LeaseLostError) {
           leaseLost = true;
+          round.leaseLost = true;
           controller.abort();
         } else if (error instanceof HeartbeatUnanswered) {
           // Whether the lease still holds is unknown: stop writing, as for a lost lease.
           leaseLost = true;
+          round.leaseLost = true;
           controller.abort();
           log("error", "work heartbeat unanswered; treating the lease as lost", { claimId: claim.id, timeoutMs: heartbeatTimeoutMs });
         } else {
@@ -346,6 +385,10 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         controller.abort();
       }
     }, reserved.deadlineMs + Math.max(0, executor.handoffGraceMs ?? 0));
+
+    // The round is counted only after its publication outcome is known (runOne), and only by the writer that owns it.
+    round.sessionId = reserved.session.sessionId;
+    round.generation = reserved.session.generation;
 
     let result: SessionResult;
     try {

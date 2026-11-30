@@ -541,29 +541,39 @@ export class WorkStore {
       this.charge(s.workId, result.iterations, result.execMs);
       this.demoteRunning(s.workId);
       this.writeEvent(s.workId, "session-closed", { no: s.no, stopCause: result.stopCause, iterations: result.iterations, execMs: result.execMs });
-      this.recordRoundProgress(s.workId, s.no);
     })();
   }
 
   /**
-   * A revise round that ends without a new pull request head counts as a round without progress; a later
-   * pull-request event resets the count. The work is blocked once the configured number in a row is reached.
+   * Records whether a revise round made progress, once its publication outcome is known (rfcclub/anima#712).
+   *
+   * The round made progress only when the work's verified pull request head differs from the head reserved when the
+   * session started; a duplicate observation of the same head is one round, not two. The work is blocked after
+   * `maxStalledRounds` consecutive rounds without a new head.
+   *
+   * Never called from `closeSession`: the last allowed round can still publish a new head after the session ends, so
+   * the consumer calls this after the host publish and the evidence collection.
    */
-  private recordRoundProgress(workId: string, no: number): void {
-    const w = this.getWork(workId);
-    if (!w || w.prNumber === null) return;
-    const events = this.listEvents(workId);
-    let reservedSeq = 0;
-    for (const event of events) {
-      if (event.kind === "session-reserved" && (event.detail as { no?: number }).no === no) reservedSeq = event.seq;
-    }
-    if (reservedSeq === 0) return;
-    const headMoved = events.some((event) => event.kind === "pull-request" && event.seq > reservedSeq);
-    if (headMoved) return;
-    this.writeEvent(workId, "revise-round-stalled", { no });
-    if (this.countEventsSince(workId, "revise-round-stalled", "pull-request") >= w.caps.maxStalledRounds) {
-      this.blockIfOpen(workId, `no progress in ${w.caps.maxStalledRounds} revise rounds`);
-    }
+  recordRoundProgress(sessionId: string): void {
+    this.db.transaction(() => {
+      const s = this.getSession(sessionId);
+      if (!s || !s.endedAt) return;
+      const w = this.getWork(s.workId);
+      if (!w || w.prNumber === null) return;
+      const events = this.listEvents(s.workId);
+      // One round is counted once, however often the caller asks.
+      if (events.some((event) => event.kind === "revise-round-counted" && (event.detail as { sessionId?: string }).sessionId === sessionId)) return;
+      const reserved = events.find((event) => event.kind === "session-reserved" && (event.detail as { no?: number }).no === s.no);
+      const reservedHead = ((reserved?.detail as { head?: string | null } | undefined)?.head ?? null)?.toLowerCase() ?? null;
+      const head = w.prHead?.toLowerCase() ?? null;
+      this.writeEvent(s.workId, "revise-round-counted", { no: s.no, sessionId, reservedHead, head });
+      // The reserved head is the only honest comparison; without heads on both sides nothing is claimed either way.
+      if (!reservedHead || !head || head !== reservedHead) return;
+      this.writeEvent(s.workId, "revise-round-stalled", { no: s.no, sessionId, head });
+      if (this.countEventsSince(s.workId, "revise-round-stalled", "pull-request") >= w.caps.maxStalledRounds) {
+        this.blockIfOpen(s.workId, `no progress in ${w.caps.maxStalledRounds} revise rounds`);
+      }
+    })();
   }
 
   /**
