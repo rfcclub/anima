@@ -14,8 +14,9 @@ const HEAD = "a".repeat(40);
 const JOB = "52a16701-2060-4ab5-9afd-920e45131d44";
 const BODY = "approved intent";
 const DIGEST = issueDigest12(BODY);
-const config: ReconcilerConfig = {
-  base: "master", authorActor: "finn-gotako[bot]", authorMeshIds: ["finn@anima"],
+/** The reconciler's config, plus the author fields the revision reads take from the work-loop config. */
+const config: ReconcilerConfig & { author: string; authorActor: string } = {
+  base: "master", author: "finn", authorActor: "finn-gotako[bot]", authorActorByAgent: { finn: "finn-gotako[bot]" }, authorMeshIds: ["finn@anima"],
   reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], retryBackoffMs: 60_000,
 };
 let store: WorkStore;
@@ -62,6 +63,7 @@ describe("operator retry of a recovered revision", () => {
       config: loadWorkConfig({ author: "jade" }) }).work;
     workId = work.workId;
     pr.headRef = work.branch;
+    pr.authorLogin = "jade-gotako[bot]"; // jade's own actor carries its pull request
     store.recordPullRequest(workId, { number: 12, head: HEAD, url: pr.url });
     store.setState(workId, "checkpointed");
     enqueueRetry();
@@ -79,6 +81,7 @@ describe("operator retry of a recovered revision", () => {
     const poolConfig: ReconcilerConfig = { ...config,
       authorMeshIds: ["finn@anima", "jade@anima"],
       authorMeshIdByAgent: { finn: "finn@anima", jade: "jade@anima" },
+      authorActorByAgent: { finn: "finn-gotako[bot]", jade: "jade-gotako[bot]" },
     };
     await new Reconciler({ store, github: github(), mesh, config: poolConfig, now: () => 1_000_000 }).tick();
     return { sent, outbox: store.listOutbox(workId)[0]! };
@@ -282,7 +285,7 @@ describe("operator retry of a recovered revision", () => {
         { reviewId: 2, commitId: "b".repeat(40), authorLogin: "rfcclub", path: "x", line: 1, body: "stale inline" },
       ],
     };
-    const read = (reviewFeedback as any)(source, { authorActor: config.authorActor, reviewers: config.reviewers }, store);
+    const read = (reviewFeedback as any)(source, { author: config.author, authorActor: config.authorActor, reviewers: config.reviewers }, store);
     const text: string = await read(store.getWork(workId)!);
     expect(text).toContain("fix bootout");
     expect(text).toContain("verify dispatcher readiness");

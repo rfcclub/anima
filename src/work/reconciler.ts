@@ -9,7 +9,7 @@
  */
 
 import { baseForRepo } from "./config";
-import { anyCurrentChangeRequest, checksGreen, decideAcceptance, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { anyCurrentChangeRequest, authorActorFor, checksGreen, decideAcceptance, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo } from "./evidence";
@@ -37,8 +37,6 @@ export interface ReconcilerConfig {
   base: string;
   /** Per-repository base branches (anima #372); a repository without an entry uses `base`. */
   repoBases?: Record<string, string>;
-  /** GitHub login the author's pull requests and reviews carry (from the trusted authors map). */
-  authorActor: string;
   /** Mesh IDs of the author; excluded from review jobs and the only ones eligible for revise jobs. */
   authorMeshIds: string[];
   /**
@@ -47,11 +45,11 @@ export interface ReconcilerConfig {
    */
   authorMeshIdByAgent?: Record<string, string>;
   /**
-   * The GitHub actor of each author agent: the login its pull requests and reviews carry. With several authors the
-   * work is verified, and its own reviews are told apart from reviewers', against the actor of the author the work is
-   * pinned to. Absent: `authorActor`, as with a single author. A pinned author missing from the map fails closed.
+   * The GitHub actor of each author agent (`authorActorsByAgent`): the login its pull requests and reviews carry. A
+   * work is verified, and its author's own reviews are told apart from reviewers', against the actor of the author it is
+   * pinned to. A pinned author missing from the map fails closed.
    */
-  authorActorByAgent?: Record<string, string>;
+  authorActorByAgent: Record<string, string>;
   reviewers: Array<{ agent: string; meshId: string; login: string }>;
   /** Outside reviewers whose standing change request starts a revise; never counted as approvals. */
   externalReviewers?: string[];
@@ -333,9 +331,7 @@ export class Reconciler {
 
   /** The GitHub actor of the agent the work is pinned to, or null when there is no mapping for it. */
   private authorActorFor(work: WorkRecord): string | null {
-    const byAgent = this.deps.config.authorActorByAgent;
-    if (!byAgent) return this.deps.config.authorActor;
-    return byAgent[work.author] ?? null;
+    return authorActorFor(this.deps.config.authorActorByAgent, work.author);
   }
 
   private requireAuthorActor(work: WorkRecord, refusal = "the work's author has no GitHub actor"): string {
@@ -355,6 +351,9 @@ export class Reconciler {
     const authorActor = this.authorActorFor(work);
     if (!authorActor) return;
     const pr = await github.findPullRequest(work.repo, work.branch);
+    // The state, the merge flag and the head come from this one GitHub read, taken before the transaction below; GitHub
+    // cannot be read inside it. A pull request closed or merged after this read is handled by the normal in-review
+    // reconciliation (`observe` settles it).
     if (!pr || pr.state !== "open" || pr.merged) return;
     const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
     if (!verdict.ok) return;
