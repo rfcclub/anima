@@ -25,6 +25,7 @@ import { createContainerRunner } from "./container-runner";
 import { ghWorkGitHub } from "./gh-adapter";
 import { createPublisher, type Publisher } from "./publish";
 import { createHostPublish, sandboxedFetchSpawn } from "./publish-host";
+import { createHostCheckpoint } from "./publish-checkpoint-host";
 import { createHostTestRunner } from "./publish-test-runner";
 import { spawnRun } from "./publish-tests";
 import { publishCommittedWork, type PublishFallbackInput } from "./publish-fallback";
@@ -94,6 +95,21 @@ export function buildHostPublish(
     runTests: createHostTestRunner({ run: spawnRun, denyReadRoots, parentEnv: process.env }),
     publisher,
     baseSha: hostBaseSha(overrides.readBase),
+  });
+}
+
+/**
+ * The host checkpoint commit of a dirty limit stop (rfcclub/anima#682): the host publish plumbing without a publisher,
+ * so it never pushes and never opens a pull request. It is bound whether or not `work.hostPublish` is on.
+ */
+export function buildHostCheckpoint(
+  overrides: { readBase?: (path: string) => string } = {},
+): ReturnType<typeof createHostCheckpoint> {
+  const denyReadRoots = defaultDenyReadRoots();
+  return createHostCheckpoint({
+    spawnGit: sandboxedFetchSpawn({ denyReadRoots }),
+    baseSha: hostBaseSha(overrides.readBase),
+    denyReadRoots,
   });
 }
 
@@ -249,6 +265,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
   });
 
   const hostPublish = buildHostPublish(config, publisher);
+  const checkpointCommit = buildHostCheckpoint();
   const publishFallback = (fallbackInput: PublishFallbackInput) =>
     shouldContinueAfterLimit(store, fallbackInput)
       ? Promise.resolve({ published: false as const })
@@ -266,7 +283,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
   log("info", "work loop enabled", { author: config.author, base: config.base, ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
-    publishFallback, treeRead: gitInTree,
+    publishFallback, treeRead: gitInTree, checkpointCommit,
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),
   });
 }

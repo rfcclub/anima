@@ -14,7 +14,9 @@ import { LeaseLostError, type MeshClaim, type MeshJob } from "../mesh-jobs/clien
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
 import { issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
-import type { SessionRecord, WorkRecord, WorkStore } from "./store";
+import { isGeneratedPath } from "./publish-checks";
+import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
+import type { HostCheckpointCommit } from "./publish-checkpoint";
 import type { StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 
@@ -108,6 +110,11 @@ export interface WorkHandlerDeps {
   }>;
   /** Writes the session's stop record (rfcclub/anima#238 AC-8). Absent keeps the old behavior. */
   recordStop?: (input: StopInput) => unknown;
+  /**
+   * Commits what a start-work left uncommitted when it stops at a work limit, on the work's own branch
+   * (rfcclub/anima#682). It never pushes and never opens a pull request. Absent keeps the old behavior.
+   */
+  checkpointCommit?: HostCheckpointCommit;
   /** External workers may continue only from a trusted checkpoint. */
   continuation?: (work: WorkRecord) => { ok: true } | { ok: false; reason: string };
   now?: () => number;
@@ -122,6 +129,20 @@ const ISSUE_GONE = /could not resolve to an issue or pull request with the numbe
 const MAX_TRANSIENT_RELEASES = 240;
 const LOOKUP_RETRY_EVENT = "issue-lookup-retry";
 const LOOKUP_RECOVERED_EVENT = "issue-lookup-recovered";
+
+/**
+ * Whether a trusted stop left work that the host checkpoint should commit (rfcclub/anima#682): a dirty tree holding
+ * at least one change that is not a generated file. A clean tree, or one whose only untracked files are generated,
+ * has nothing to checkpoint and keeps the existing continuation path.
+ */
+function dirtyBeyondGenerated(stop: StopRecord | null): boolean {
+  if (!stop?.trusted) return false;
+  return stop.status.split("\n").some((line) => {
+    const text = line.trim();
+    if (text === "") return false;
+    return !(text.startsWith("?? ") && isGeneratedPath(text.slice(3).trim()));
+  });
+}
 
 export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   const { store, executor } = deps;
@@ -446,6 +467,43 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         return null;
       }
     };
+
+    // #682: a start-work that reaches a work limit keeps whatever it left uncommitted. The host commits the tree on
+    // the work's own branch (it never pushes and opens no pull request) and the work is continued, bounded by
+    // `maxContinuations`; only when no continuation is left does the old block path below own the work.
+    if (deps.checkpointCommit && limitTerminal && result.cessation === "proven" &&
+        (result.stopCause === "deadline" || result.stopCause === "max_reached") &&
+        dirtyBeyondGenerated(store.getStop(reserved.session.sessionId)) &&
+        store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation").length < work.caps.maxContinuations) {
+      try {
+        await settledGuard();
+        const checkpoint = await deps.checkpointCommit({ work, stopCause: result.stopCause, guard: settledGuard });
+        await settle();
+        if (leaseLost) {
+          clearInterval(heartbeat);
+          return { kind: "lease-lost" };
+        }
+        if (!checkpoint.checked) return blockWork(work.workId, `limit checkpoint refused: ${checkpoint.reason}`);
+        store.appendEvent(work.workId, "limit-checkpoint", {
+          sha: checkpoint.sha, sessionId: reserved.session.sessionId, stopCause: result.stopCause,
+        });
+        await settledGuard();
+        const continued = store.continueAfterLimit({ workId: work.workId, root: work.root,
+          generation: reserved.session.generation, sessionId: reserved.session.sessionId,
+          jobType: job.type === "revise" ? "revise" : "start-work", state: "checkpointed" });
+        if (continued) {
+          clearInterval(heartbeat);
+          return { kind: "release" };
+        }
+      } catch (error) {
+        const outcome = fenced(error);
+        if (outcome) {
+          clearInterval(heartbeat);
+          return outcome;
+        }
+        log("error", "limit checkpoint commit failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
 
     if (fallbackRuns && deps.publishFallback) {
       try {

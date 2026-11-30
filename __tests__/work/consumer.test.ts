@@ -118,7 +118,7 @@ class FakeExecutor implements SessionExecutor {
   }
 }
 
-function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (workId: string) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string }> } = {}) {
+function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (workId: string) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; recordStop?: (input: import("../../src/work/stops").StopInput) => unknown; checkpointCommit?: (input: { work: unknown; stopCause: "deadline" | "max_reached"; guard: () => Promise<void> }) => Promise<{ checked: true; sha: string; files: unknown[] } | { checked: false; reason: string; pushed: false }>; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string }> } = {}) {
   const jobs = over.jobs ?? new FakeJobs();
   const executor = over.executor ?? new FakeExecutor();
   const logs: string[] = [];
@@ -129,6 +129,8 @@ function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (wor
     findPublishedPr: over.findPublishedPr ?? (async () => false),
       heartbeatTimeoutMs: 30,
     ...(over.publishFallback ? { publishFallback: over.publishFallback as never } : {}),
+    ...(over.recordStop ? { recordStop: over.recordStop as never } : {}),
+    ...(over.checkpointCommit ? { checkpointCommit: over.checkpointCommit as never } : {}),
     log: (_level, message) => { logs.push(message); },
   });
   const consumer = new MeshJobConsumer({
@@ -1614,5 +1616,99 @@ describe("Slice 1 continuation bounds", () => {
     expect(await handler.run({ worker: config.author, claim, job, jobs })).toEqual({ kind: "lease-lost" });
     expect(store.getWork(work.workId)?.state).toBe("checkpointed");
     expect(store.listEvents(work.workId).some((event) => event.kind === "limit-continuation" || event.kind === "limit-terminal-declined")).toBe(false);
+  });
+});
+
+describe("limit checkpoint and continuation (#682)", () => {
+  const HEAD = "a".repeat(40);
+  const CHECKPOINT = "b".repeat(40);
+
+  /** A start-work at a spent wall cap whose stop record is trusted and whose tree is dirty. */
+  function dirtyLimit(over: { maxContinuations?: number; proven?: boolean } = {}) {
+    const config = loadWorkConfig({
+      caps: { maxSessions: 1, workWallMs: 500, sessionWallMs: 500,
+        ...(over.maxContinuations !== undefined ? { maxContinuations: over.maxContinuations } : {}) },
+    });
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500,
+      cessation: over.proven === false ? "unproven" : "proven" });
+    const recordStop = createStopRecorder({ store, read: (_tree, args) =>
+      args[0] === "rev-parse" ? HEAD : " M src/a.ts\n" });
+    return { executor, recordStop };
+  }
+
+  test("a dirty trusted limit stop is committed on the work branch and continued", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    const calls: Array<{ workId: string; stopCause: string }> = [];
+    const checkpointCommit = async (input: { work: { workId: string }; stopCause: string }) => {
+      calls.push({ workId: input.work.workId, stopCause: input.stopCause });
+      return { checked: true as const, sha: CHECKPOINT, files: [{ path: "src/a.ts", added: 1, deleted: 0, binary: false }] };
+    };
+    const { jobs, consumer } = build({ executor, recordStop, checkpointCommit,
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(calls).toEqual([{ workId: "wabc1234ef0", stopCause: "deadline" }]);
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("checkpointed");
+    expect(work.caps.maxSessions).toBe(2);
+    const events = store.listEvents("wabc1234ef0");
+    expect(events.filter((event) => event.kind === "limit-checkpoint").map((event) => event.detail)).toEqual([
+      { sha: CHECKPOINT, sessionId: store.listSessions("wabc1234ef0")[0]!.sessionId, stopCause: "deadline" },
+    ]);
+    expect(events.filter((event) => event.kind === "limit-continuation")).toHaveLength(1);
+    expect(jobs.released).toEqual(["claim-1"]);
+    expect(jobs.reports).toEqual([]);
+  });
+
+  test("a refused checkpoint blocks the work with the check's reason and grants no continuation", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => ({ checked: false as const, reason: "secret-found", pushed: false as const }),
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(store.getWork("wabc1234ef0")).toMatchObject({ state: "blocked" });
+    expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("secret-found");
+    expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-continuation")).toBe(false);
+  });
+
+  test("an unproven limit stop is never checkpointed", async () => {
+    const { executor, recordStop } = dirtyLimit({ proven: false });
+    let calls = 0;
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => { calls++; return { checked: true as const, sha: CHECKPOINT, files: [] }; },
+      publishFallback: async () => ({ published: false }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(calls).toBe(0);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+  });
+
+  test("a work with no continuations left is not checkpointed and blocks as today", async () => {
+    const { executor, recordStop } = dirtyLimit({ maxContinuations: 1 });
+    let calls = 0;
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => { calls++; return { checked: true as const, sha: CHECKPOINT, files: [] }; },
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    const first = store.getWork("wabc1234ef0")!;
+    expect(calls).toBe(1);
+    expect(first.state).toBe("checkpointed");
+
+    // the continuation is spent: a second limit stop at the same work is blocked, not checkpointed again
+    (store as unknown as { db: { run: (sql: string, params: unknown[]) => void } }).db.run(
+      "UPDATE works SET exec_ms_used = 0, sessions_used = 1 WHERE work_id = ?", ["wabc1234ef0"]);
+    // past the release backoff, so the consumer claims the released job again
+    clock += 60_000;
+    jobs.queued.push(workJob({ id: "job-2" }));
+    await consumer.tick();
+    expect(calls).toBe(1);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
   });
 });

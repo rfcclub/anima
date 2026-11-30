@@ -10,6 +10,7 @@ import type { ConsumerLog } from "../mesh-jobs/consumer";
 import { createWorkHandler, type SessionExecutor, type StopCause } from "./consumer";
 import { loadWorkConfig } from "./config";
 import { readReviews, type WorkGitHub } from "./evidence";
+import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
 import type { StopRecord, WorkRecord, WorkStore } from "./store";
 import { checkContinuation, createStopRecorder, recordInterruptedStops, type TreeRead } from "./stops";
@@ -27,6 +28,8 @@ export interface WorkRuntimeDeps {
    */
   treeRead?: TreeRead;
   onTrustedStop?: (work: WorkRecord, stop: StopRecord) => void;
+  /** Host checkpoint commit of a dirty limit stop (rfcclub/anima#682); absent keeps the old behavior. */
+  checkpointCommit?: HostCheckpointCommit;
   /** Host-side publish safety net; absent keeps the old behavior. */
   publishFallback?: (input: {
     work: WorkRecord;
@@ -86,6 +89,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     findPublishedPr: async (repo, branch) => (await deps.workGithub.findPullRequest(repo, branch)) !== null,
     validateRevision: validateRevisionFeedback(deps.workGithub, config, deps.store),
     ...(deps.publishFallback ? { publishFallback: deps.publishFallback } : {}),
+    ...(deps.checkpointCommit ? { checkpointCommit: deps.checkpointCommit } : {}),
     ...(recordStop ? { recordStop: (input) => {
       const stop = recordStop(input);
       if (stop.trusted) deps.onTrustedStop?.(input.work, stop);
