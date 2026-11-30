@@ -9,7 +9,7 @@
  */
 
 import { baseForRepo } from "./config";
-import { anyCurrentChangeRequest, authorActorFor, checksGreen, decideAcceptance, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGreen, decideAcceptance, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo } from "./evidence";
@@ -66,8 +66,6 @@ export interface ReconcilerDeps {
 }
 
 const DAY_MS = 24 * 3_600_000;
-/** The block reason written when a finished work's pull request carried another actor than the expected one. */
-const ACTOR_MISMATCH_REASON = "no verified pull request: pull request author is ";
 
 export class Reconciler {
   private readonly now: () => number;
@@ -110,7 +108,7 @@ export class Reconciler {
         } catch (error) {
           this.log("error", "work observation failed", { workId: work.workId, error: errorText(error) });
         }
-      } else if (work.state === "blocked" && (work.blockedReason ?? "").startsWith(ACTOR_MISMATCH_REASON)) {
+      } else if (work.state === "blocked" && isActorMismatchBlock(work.blockedReason)) {
         try {
           await this.recheckActorMismatch(work);
         } catch (error) {
