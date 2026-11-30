@@ -202,9 +202,11 @@ export class Reconciler {
   /**
    * A merged or closed pull request: accept, flag for reconciliation, or block. Only GitHub's state counts.
    *
-   * A work that was blocked is accepted as soon as its pull request is merged (rfcclub/anima#712): the owner merged
-   * it, so no recorded approval of the merged head is needed to settle it. A closed pull request leaves the work
-   * blocked; the same block is written once, not on every tick.
+   * A work that was blocked for a session or time limit is accepted as soon as its pull request is merged
+   * (rfcclub/anima#712): the owner merged it, so the limit that ended the lane is no longer what decides it. A work
+   * whose block *is* an acceptance finding (`… needs reconciliation`) keeps it: that finding is what the reconciler
+   * wrote itself, so reading it back as owner intent would accept a merge nobody approved on the next poll. A closed
+   * pull request leaves the work blocked; the same block is written once, not on every tick.
    */
   private async settle(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
     const { store, github, config } = this.deps;
@@ -212,7 +214,9 @@ export class Reconciler {
     const decided = decideAcceptance(pr, reviews, {
       head: pr.headSha, authorActor: this.requireAuthorActor(work), reviewerLogins: config.reviewers.map((r) => r.login),
     });
-    const decision = pr.merged && work.state === "blocked" && decided.kind === "blocked"
+    // Only a lane block, never a reconciliation finding (settle writes those itself, so they are no proof of intent).
+    const laneBlocked = work.state === "blocked" && !work.blockedReason?.endsWith("needs reconciliation");
+    const decision = pr.merged && laneBlocked && decided.kind === "blocked"
       ? { kind: "accepted" as const, approvals: [] }
       : decided;
     if (decision.kind === "blocked") {

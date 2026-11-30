@@ -112,6 +112,25 @@ describe("a blocked work with a recorded pull request", () => {
     expect(store.getWork(workId)!.state).toBe("revising");
   });
 
+  test("stays flagged for reconciliation on every poll of a merge nobody approved", async () => {
+    // settle writes the reconciliation block itself: reading it back as owner intent would accept on the next tick.
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url });
+    store.setState(workId, "in-review");
+    const { github, reconciler } = make();
+    github.current = pr({ merged: true, state: "closed" });
+    await reconciler.tick();
+    const first = store.getWork(workId)!;
+    expect(first.state).toBe("blocked");
+    expect(first.blockedReason).toContain("needs reconciliation");
+    await reconciler.tick();
+    await reconciler.tick();
+    const work = store.getWork(workId)!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("needs reconciliation");
+    expect(store.listEvents(workId).some((event) => event.kind === "accepted")).toBe(false);
+    expect(store.listEvents(workId).filter((event) => event.kind === "not-accepted").length).toBe(1);
+  });
+
   test("stays blocked when the pull request is open but nothing asks for changes", async () => {
     blockedWork();
     const { mesh, reconciler } = make();
