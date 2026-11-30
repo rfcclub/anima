@@ -31,6 +31,7 @@ interface MemoryRow {
   content: string;
   confidence: number;
   tags: string | null;
+  source: string | null;
   created_at: string;
   updated_at: string;
   is_active: number;
@@ -86,6 +87,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
         content TEXT NOT NULL,
         confidence REAL NOT NULL,
         tags TEXT,
+        source TEXT,
         abstraction_level TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -93,8 +95,30 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
         deactivated_at TEXT
       )
     `);
+    // Older backend databases predate the source column; add it in place.
+    const columns = this.db
+      .prepare("SELECT name FROM pragma_table_info('memories')")
+      .all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === "source")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN source TEXT");
+    }
+    // The backend may also carry the neuron graph; a migrated memory.db keeps
+    // its synapses. Both endpoints are memory ids in this database.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS synapses (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_id  INTEGER NOT NULL,
+        target_id  INTEGER NOT NULL,
+        type       TEXT NOT NULL,
+        weight     REAL NOT NULL DEFAULT 1.0,
+        metadata   TEXT NOT NULL DEFAULT '{}'
+      )
+    `);
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_memories_active ON memories(is_active)",
+    );
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_synapses_pair ON synapses(source_id, target_id, type)",
     );
   }
 
@@ -128,14 +152,15 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     try {
       const result = this.db
         .prepare(
-          `INSERT INTO memories (memory_type, content, confidence, tags, abstraction_level, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'direct', ?, ?)`,
+          `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'direct', ?, ?)`,
         )
         .run(
           scopeToMemoryType(entry.scope),
           entry.content.substring(0, 2000),
           confidence,
           tagsJson,
+          entry.source ?? this.agentName,
           now,
           now,
         );
@@ -168,7 +193,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     const rows = this.keywordSearch(query, topK * 2)
       .map((row) => this.rowToEntry(row))
       .filter((entry) =>
-        	  options?.scopes && options.scopes.length > 0
+          options?.scopes && options.scopes.length > 0
           ? options.scopes.includes(entry.scope)
           : true,
       )
@@ -238,7 +263,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     } catch { /* ok */ }
     return {
       total_neurons: total,
-      total_synapses: 0,
+      total_synapses: (this.db.prepare("SELECT COUNT(*) as c FROM synapses").get() as { c: number }).c,
       total_embeddings: 0,
       db_path: this.dbPath,
       db_size_bytes,
@@ -285,7 +310,17 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     const filtered = scopes && scopes.length > 0
       ? entries.filter((entry) => scopes.includes(entry.scope))
       : entries;
-    return { neurons: filtered, synapses: [] };
+    const synapses = this.db.prepare("SELECT * FROM synapses").all().map((row) => {
+      const s = row as { source_id: number; target_id: number; type: string; weight: number; metadata: string };
+      return {
+        sourceId: String(s.source_id),
+        targetId: String(s.target_id),
+        type: s.type,
+        weight: s.weight,
+        metadata: parseJsonObject(s.metadata),
+      };
+    });
+    return { neurons: filtered, synapses };
   }
 
   importAll(entries: unknown[], _synapses: unknown[], merge: boolean): { imported: number; skipped: number; errors: string[] } {
@@ -301,16 +336,17 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
         }
         this.db
           .prepare(
-            `INSERT INTO memories (memory_type, content, confidence, tags, abstraction_level, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 'direct', ?, ?)`,
+            `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'direct', ?, ?)`,
           )
           .run(
-            scopeToMemoryType(String(raw.scope ?? "fact")),
+            String(raw.memoryType ?? raw.type ?? scopeToMemoryType(String(raw.scope ?? "fact"))),
             content.substring(0, 2000),
             typeof raw.confidence === "number" ? raw.confidence : 0.5,
             JSON.stringify(Array.isArray(raw.tags) ? raw.tags : []),
+            typeof raw.source === "string" && raw.source.length > 0 ? raw.source : this.agentName,
             typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
-            new Date().toISOString(),
+            typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
           );
         imported++;
       } catch (err) {
@@ -318,6 +354,73 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
       }
     }
     return { imported, skipped, errors };
+  }
+
+  /**
+   * Insert one record with its provenance preserved (used by the migration).
+   * Unlike remember()/importAll() this is synchronous, keeps the content intact
+   * and reports the insert failure to the caller instead of swallowing it.
+   */
+  insertRecord(record: {
+    memoryType: string;
+    content: string;
+    source: string;
+    tags: string[];
+    confidence: number;
+    createdAt: string;
+    updatedAt?: string;
+  }): number {
+    const result = this.db
+      .prepare(
+        `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'migrated', ?, ?)`,
+      )
+      .run(
+        record.memoryType,
+        record.content,
+        record.confidence,
+        JSON.stringify(record.tags),
+        record.source,
+        record.createdAt,
+        record.updatedAt ?? record.createdAt,
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  /** Copy one synapse between two memories already in this database. */
+  insertSynapse(record: {
+    sourceId: number;
+    targetId: number;
+    type: string;
+    weight: number;
+    metadata: Record<string, unknown>;
+  }): boolean {
+    const result = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO synapses (source_id, target_id, type, weight, metadata)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.sourceId,
+        record.targetId,
+        record.type,
+        record.weight,
+        JSON.stringify(record.metadata),
+      );
+    return result.changes > 0;
+  }
+
+  /** Run fn in one SQLite transaction: any throw rolls back every write inside. */
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn)();
+  }
+
+  /** Id of a record with this exact content, if the backend already holds one. */
+  findIdByContent(content: string): number | undefined {
+    const row = this.db
+      .prepare("SELECT id FROM memories WHERE content = ? LIMIT 1")
+      .get(content) as { id: number } | null;
+    return row?.id;
   }
 
   /** True when the dedicated backend already holds this exact content. */
@@ -364,7 +467,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
       scope: memoryTypeToScope(row.memory_type),
       tags: parseTags(row.tags),
       confidence: row.confidence,
-      source: this.agentName,
+      source: row.source ?? this.agentName,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       metadata: {
@@ -420,6 +523,16 @@ export function memoryTypeToScope(memoryType: string): MemoryScope {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function parseJsonObject(raw: string | null): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }
 
 function parseTags(tags: string | null): string[] {
