@@ -62,6 +62,11 @@ export interface MeshJobsWorkConfig {
   externalReviewers: string[];
   releaseBackoffMs: number;
   reconcileIntervalMs: number;
+  /**
+   * The owner's mesh ID: the lane sends its scheduled telemetry report here (rfcclub/anima#715). Absent, the report
+   * is written to the lane log instead — it is never sent anywhere off this machine by any other path.
+   */
+  ownerMeshId?: string;
   perToolCallMs: number;
   /**
    * Where a work clones from; `{repo}` is replaced by owner/name. Either an https URL or an absolute path on this
@@ -152,7 +157,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "releaseBackoffMs", "reconcileIntervalMs", "ownerMeshId", "perToolCallMs", "cloneUrl"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -322,8 +327,10 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const localPath = cloneUrl.startsWith("/") && !cloneUrl.split("/").includes("..") && !/["\\\n\r\0]/.test(cloneUrl);
   if (!(cloneUrl.startsWith("https://") || localPath) || !cloneUrl.includes("{repo}")) fail("cloneUrl");
 
+  const ownerMeshId = raw.ownerMeshId === undefined ? undefined : meshId("ownerMeshId");
+
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean,
+    author, ...(ownerMeshId ? { ownerMeshId } : {}), ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean,
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl,
     releaseBackoffMs: ms("releaseBackoffMs", 30_000, 5_000),
     reconcileIntervalMs: ms("reconcileIntervalMs", 60_000, 10_000),

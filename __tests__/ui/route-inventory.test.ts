@@ -136,6 +136,22 @@ describe("route inventory — API routes respond with expected status", () => {
     expect(body).toHaveProperty("summary");
   });
 
+  test("GET /api/work/telemetry with no work DB returns the empty lane report", async () => {
+    const res = await handleUIRequest(new Request("http://localhost:3000/api/work/telemetry", { headers: { host: "localhost:3000" } }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toHaveProperty("perAdapter");
+    expect(body).toHaveProperty("perAuthor");
+    expect(body).toHaveProperty("perModel");
+    expect(body).toHaveProperty("outcomes");
+    expect(body.perAdapter).toEqual([]);
+  });
+
+  test("GET /api/work/telemetry with an unreadable window returns 400", async () => {
+    const res = await handleUIRequest(new Request("http://localhost:3000/api/work/telemetry?since=not-a-date", { headers: { host: "localhost:3000" } }));
+    expect(res.status).toBe(400);
+  });
+
   test("GET /api/vn/assets returns an assets listing", async () => {
     const res = await handleUIRequest(new Request("http://localhost:3000/api/vn/assets", { headers: { host: "localhost:3000" } }));
     expect(res.status).toBe(200);
