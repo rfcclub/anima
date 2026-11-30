@@ -187,9 +187,17 @@ export class DeepDream {
 
     // Phase 2: Fallback — read recent memories from the agent's store
     const agentName = agentDir.split("/").pop() ?? "";
-    const dedicatedDbPath = await readDedicatedStoreDbPath(agentDir);
-    if (dedicatedDbPath !== undefined) {
-      return this.readDedicatedMemoriesAsBeams(dedicatedDbPath, agentName, dates);
+    const routing = await readDedicatedStoreRouting(agentDir);
+    if (routing.kind === "dedicated") {
+      return this.readDedicatedMemoriesAsBeams(routing.dbPath, agentName, dates);
+    }
+    if (routing.kind === "invalid") {
+      // The room config exists but its routing cannot be trusted. Reading the
+      // legacy per-agent memory.db here would resurrect a retired store.
+      console.warn(
+        `[deep-dream] skipping ${agentName}: unreadable dedicated store routing (${routing.reason})`,
+      );
+      return [];
     }
     // No dedicated backend configured: the agent's memory is its memory.db.
     return this.readNeuronsAsBeams(agentName, dates);
@@ -211,9 +219,11 @@ export class DeepDream {
       const startDate = dates[0] + "T00:00:00.000Z";
       const endDate = (dates[dates.length - 1] ?? dates[0]) + "T23:59:59.999Z";
 
+      // A forgotten (inactive) memory is not part of the agent's memory: the
+      // dream must read exactly what recall reads.
       const rows = db.prepare(
         `SELECT id, content, tags, confidence, created_at FROM memories
-         WHERE created_at >= ? AND created_at <= ?
+         WHERE created_at >= ? AND created_at <= ? AND is_active = 1
          ORDER BY created_at DESC LIMIT 50`
       ).all(startDate, endDate) as Array<{
         id: number; content: string;
@@ -230,7 +240,14 @@ export class DeepDream {
         row.content,
         row.tags,
       ));
-    } catch {
+    } catch (err) {
+      // The dedicated backend is the only store for a routed agent, so a read
+      // failure is reported instead of being papered over with another store.
+      console.warn(
+        `[deep-dream] dedicated store read failed for ${agentName} (${dbPath}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
       return [];
     }
   }
@@ -440,26 +457,59 @@ export class DeepDream {
   }
 }
 
+/** How an agent's room config routes its episodic memory. */
+type DedicatedStoreRouting =
+  /** No room config, or a config that declares no dedicated backend. */
+  | { kind: "none" }
+  /** The agent is routed to this dedicated backend. */
+  | { kind: "dedicated"; dbPath: string }
+  /** A room config exists but its routing cannot be read: never fall back. */
+  | { kind: "invalid"; reason: string };
+
 /**
- * Read the agent's room config.yaml and return the database path of its
- * configured dedicated episodic backend, or undefined when the agent is not
- * routed to one. The dream fallback must never open a per-agent memory.db for a
- * routed agent.
+ * Read the agent's room config.yaml and resolve its dedicated episodic backend.
+ *
+ * A routed agent must never be read from a per-agent memory.db, so a config
+ * that declares `memory.dedicatedStore` but cannot be parsed or lacks a usable
+ * `dbPath` reports `invalid` instead of quietly meaning "not routed".
  */
-async function readDedicatedStoreDbPath(agentDir: string): Promise<string | undefined> {
+async function readDedicatedStoreRouting(
+  agentDir: string,
+): Promise<DedicatedStoreRouting> {
   const configPath = join(agentDir, "config.yaml");
-  if (!existsSync(configPath)) return undefined;
+  if (!existsSync(configPath)) return { kind: "none" };
+
+  let parsed: unknown;
   try {
-    const parsed = yaml.load(await readFile(configPath, "utf-8"));
-    if (typeof parsed !== "object" || parsed === null) return undefined;
-    const memory = (parsed as Record<string, unknown>)["memory"];
-    if (typeof memory !== "object" || memory === null) return undefined;
-    const dedicated = (memory as Record<string, unknown>)["dedicatedStore"];
-    if (typeof dedicated !== "object" || dedicated === null) return undefined;
-    const dbPath = (dedicated as Record<string, unknown>)["dbPath"];
-    if (typeof dbPath !== "string" || dbPath.length === 0) return undefined;
-    return expandHomePath(dbPath);
-  } catch {
-    return undefined;
+    // Explicit core schema: local room configs are plain YAML data, and the
+    // default loader must never be able to construct arbitrary objects.
+    parsed = yaml.load(await readFile(configPath, "utf-8"), {
+      schema: yaml.CORE_SCHEMA,
+    });
+  } catch (err) {
+    return {
+      kind: "invalid",
+      reason: `cannot parse ${configPath}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    };
   }
+  if (typeof parsed !== "object" || parsed === null) {
+    return { kind: "invalid", reason: `${configPath} is not a YAML object` };
+  }
+  const memory = (parsed as Record<string, unknown>)["memory"];
+  if (memory === undefined) return { kind: "none" };
+  if (typeof memory !== "object" || memory === null) {
+    return { kind: "invalid", reason: `${configPath} has a non-object memory block` };
+  }
+  const dedicated = (memory as Record<string, unknown>)["dedicatedStore"];
+  if (dedicated === undefined) return { kind: "none" };
+  if (typeof dedicated !== "object" || dedicated === null) {
+    return { kind: "invalid", reason: `${configPath} has a non-object memory.dedicatedStore` };
+  }
+  const dbPath = (dedicated as Record<string, unknown>)["dbPath"];
+  if (typeof dbPath !== "string" || dbPath.length === 0) {
+    return { kind: "invalid", reason: `${configPath} declares memory.dedicatedStore without a dbPath` };
+  }
+  return { kind: "dedicated", dbPath: expandHomePath(dbPath) };
 }
