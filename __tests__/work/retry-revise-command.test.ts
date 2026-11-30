@@ -128,7 +128,7 @@ esac
       confirm: async () => {},
     };
     await new Reconciler({ store, github, mesh: mesh as any,
-      config: { base: "master", authorActor: config.authorActor, authorMeshIds: [config.authorMeshId],
+      config: { base: "master", authorActorByAgent: { [config.author]: config.authorActor }, authorMeshIds: [config.authorMeshId],
         reviewers: config.reviewers, retryBackoffMs: 60_000 } }).tick();
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head },
