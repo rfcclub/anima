@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -83,6 +83,7 @@ function makeDedicatedWith(content: string): void {
 }
 
 function dedicatedCount(): number {
+  if (!existsSync(toPath)) return 0;
   const db = new Database(toPath, { readonly: true });
   try {
     return (db.prepare("SELECT COUNT(*) as c FROM memories").get() as { c: number }).c;
@@ -113,6 +114,8 @@ describe("migrate-agent-memory", () => {
     expect(report.skipped).toBe(0);
     expect(report.synapses).toBe(1);
     expect(report.embeddings).toBe("keyword-only");
+    // A dry run never creates the destination.
+    expect(existsSync(toPath)).toBe(false);
     expect(dedicatedCount()).toBe(0);
   });
 
@@ -129,7 +132,8 @@ describe("migrate-agent-memory", () => {
 
     expect(report.inserted).toBe(3);
     expect(report.skipped).toBe(0);
-    expect(report.backups).toHaveLength(2);
+    // Only the source existed, so only the source needed a backup.
+    expect(report.backups).toEqual([`${fromPath}.backup-2026-11-30T00-00-00-000Z`]);
     for (const backup of report.backups) expect(existsSync(backup)).toBe(true);
 
     const store = new DedicatedEpisodicStore({ dbPath: toPath, agentName: "fixture-agent" });
@@ -277,5 +281,117 @@ describe("migrate-agent-memory", () => {
     } finally {
       source.close();
     }
+  });
+});
+
+describe("migrate-agent-memory safety fences", () => {
+  test("dry run never creates the destination database or its directory", () => {
+    makeSource(2);
+
+    const nested = join(testDir, "not-yet", "episodic.db");
+    const report = migrateAgentMemory({ from: fromPath, to: nested, agent: "fixture-agent" });
+
+    expect(report.inserted).toBe(2);
+    expect(existsSync(nested)).toBe(false);
+    expect(existsSync(join(testDir, "not-yet"))).toBe(false);
+  });
+
+  test("dry run against an existing destination writes nothing to it", () => {
+    makeSource(2);
+    makeDedicatedWith("memory number 0");
+    const before = readFileSync(toPath);
+
+    migrateAgentMemory({ from: fromPath, to: toPath, agent: "fixture-agent" });
+
+    expect(readFileSync(toPath).equals(before)).toBe(true);
+    expect(dedicatedCount()).toBe(1);
+  });
+
+  test("apply backs up the original destination before the store mutates it", () => {
+    makeSource(1);
+    makeDedicatedWith("memory number 1");
+
+    const report = migrateAgentMemory({
+      from: fromPath,
+      to: toPath,
+      agent: "fixture-agent",
+      apply: true,
+      now: "2026-11-30T00:00:00.000Z",
+    });
+
+    const destinationBackup = report.backups.find((path) => path.startsWith(`${toPath}.backup-`));
+    expect(destinationBackup).toBeDefined();
+    const backupDb = new Database(destinationBackup!, { readonly: true });
+    try {
+      const rows = backupDb.prepare("SELECT content FROM memories").all() as Array<{ content: string }>;
+      // The pre-migration content only: the backup predates the migrated row.
+      expect(rows.map((row) => row.content)).toEqual(["memory number 1"]);
+    } finally {
+      backupDb.close();
+    }
+  });
+
+  test("retire is refused when a source neuron exists only as a forgotten destination row", () => {
+    makeSource(2);
+    const store = new DedicatedEpisodicStore({ dbPath: toPath, agentName: "fixture-agent" });
+    const written = store.insertRecord({
+      memoryType: "reflection",
+      content: "memory number 1",
+      source: "fixture-agent",
+      tags: [],
+      confidence: 0.8,
+      createdAt: "2026-10-01T00:00:00.000Z",
+    });
+    store.close();
+    const db = new Database(toPath);
+    db.prepare("UPDATE memories SET is_active = 0 WHERE id = ?").run(written);
+    db.close();
+
+    const report = migrateAgentMemory({
+      from: fromPath,
+      to: toPath,
+      agent: "fixture-agent",
+      apply: true,
+      retire: true,
+      now: "2026-11-30T00:00:00.000Z",
+    });
+
+    expect(report.retireRefused).toContain("only as forgotten");
+    expect(report.inactiveConflicts).toBe(1);
+    expect(existsSync(fromPath)).toBe(true);
+  });
+
+  test("retire verifies the final source snapshot, not the first read", () => {
+    makeSource(2);
+
+    const report = migrateAgentMemory({
+      from: fromPath,
+      to: toPath,
+      agent: "fixture-agent",
+      apply: true,
+      retire: true,
+      now: "2026-11-30T00:00:00.000Z",
+      // Simulates a writer that commits to the source after the first read.
+      beforeVerify: () => {
+        const db = new Database(fromPath);
+        db.prepare(
+          "INSERT INTO neurons (id, type, content, scope, tags, source, confidence, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ).run(
+          "late",
+          "pulse",
+          "a neuron written during migration",
+          "observation",
+          "[]",
+          "pulse-cycle",
+          0.7,
+          "2026-11-30T00:00:00.000Z",
+          "2026-11-30T00:00:00.000Z",
+        );
+        db.close();
+      },
+    });
+
+    expect(report.retireRefused).toContain("final snapshot");
+    expect(existsSync(fromPath)).toBe(true);
   });
 });

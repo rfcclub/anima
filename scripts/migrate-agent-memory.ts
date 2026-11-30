@@ -7,15 +7,19 @@
  *   bun scripts/migrate-agent-memory.ts --from <memory.db> --to <dedicated.db> \
  *     [--agent <name>] [--apply] [--retire]
  *
- * Dry run by default: nothing is written without --apply. Every neuron in the
- * source is copied with its type, source, tags, confidence and timestamps;
- * neurons whose exact content already exists in the dedicated backend are
- * skipped, so a second run inserts nothing. Both databases are snapshotted to
- * `<path>.backup-<iso>` before anything is written.
+ * Dry run by default: nothing is written without --apply, and a dry run never
+ * creates or opens the destination for writing. Every neuron in the source is
+ * copied with its type, source, tags, confidence and timestamps; neurons whose
+ * content is already active in the dedicated backend are skipped, so a second
+ * run inserts nothing. Both databases are snapshotted to `<path>.backup-<iso>`
+ * before anything is written, and the destination snapshot is taken before the
+ * store opens (and so migrates) it.
  *
  * --retire renames the source `memory.db` (and its `-wal`/`-shm`) aside to
- * `memory.db.retired-<iso>` once the report proves every source neuron is
- * either migrated or already present. It never deletes anything.
+ * `memory.db.retired-<iso>` only after an exclusive fence over the source and a
+ * verification of the *final* source snapshot against the destination. A neuron
+ * that exists only as a forgotten (inactive) destination row is an unresolved
+ * conflict: retirement is refused and the operator decides. Nothing is deleted.
  */
 
 import { Database } from "bun:sqlite";
@@ -39,6 +43,11 @@ export interface MigrationOptions {
   retire?: boolean;
   /** Timestamp used in backup/retired file names (tests pin it). */
   now?: string;
+  /**
+   * Test hook: runs after the writes and before the final source verification,
+   * simulating a writer that commits to the source during the migration.
+   */
+  beforeVerify?: () => void;
 }
 
 export interface MigrationReport {
@@ -57,6 +66,11 @@ export interface MigrationReport {
   retiredTo?: string;
   /** Set when --retire was requested but refused. */
   retireRefused?: string;
+  /**
+   * Source contents that exist in the destination only as forgotten (inactive)
+   * rows. Unresolved: they are neither migrated nor counted as duplicates.
+   */
+  inactiveConflicts?: number;
 }
 
 interface SourceNeuron {
@@ -200,11 +214,57 @@ export function readSourceSynapses(db: Database): SourceSynapse[] {
   });
 }
 
+/** Snapshot of the source neuron graph, read from one connection. */
+interface SourceSnapshot {
+  hasNeuronTable: boolean;
+  neurons: SourceNeuron[];
+  synapses: SourceSynapse[];
+}
+
+function readSnapshot(db: Database, defaultSource: string): SourceSnapshot {
+  const hasNeuronTable = tableExists(db, "neurons");
+  return {
+    hasNeuronTable,
+    neurons: hasNeuronTable ? readSourceNeurons(db, defaultSource) : [],
+    synapses: hasNeuronTable ? readSourceSynapses(db) : [],
+  };
+}
+
+/** What a dry run can learn from the destination without opening it for write. */
+interface DestinationProbe {
+  active: Set<string>;
+  inactive: Set<string>;
+}
+
+/**
+ * Inspect an existing destination read-only. A missing destination holds
+ * nothing, and probing it never creates the file, its directory or its schema.
+ */
+function probeDestination(path: string): DestinationProbe {
+  const empty: DestinationProbe = { active: new Set(), inactive: new Set() };
+  if (!existsSync(path)) return empty;
+  const db = new Database(path, { readonly: true });
+  try {
+    if (!tableExists(db, "memories")) return empty;
+    const rows = db
+      .prepare("SELECT content, is_active FROM memories")
+      .all() as Array<{ content: string; is_active: number }>;
+    const active = new Set<string>();
+    const inactive = new Set<string>();
+    for (const row of rows) (row.is_active === 1 ? active : inactive).add(row.content);
+    return { active, inactive };
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * Copy the per-agent memory.db into the dedicated backend.
  *
- * Dedupe is by exact content, so the migration is idempotent: a second run
- * reports the same neurons as skipped and inserts nothing.
+ * Dedupe is by exact content against the destination's *active* rows, so the
+ * migration is idempotent: a second run reports the same neurons as skipped and
+ * inserts nothing. Content that survives only as a forgotten (inactive) row is
+ * an unresolved conflict, not a duplicate.
  */
 export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
   const { from, to } = options;
@@ -213,55 +273,64 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
   const defaultSource = options.agent ?? "agent";
 
   const source = new Database(from, { readonly: true });
-  let neurons: SourceNeuron[];
-  let synapses: SourceSynapse[];
-  let hasNeuronTable: boolean;
+  let snapshot: SourceSnapshot;
   try {
-    hasNeuronTable = tableExists(source, "neurons");
-    neurons = readSourceNeurons(source, defaultSource);
-    synapses = readSourceSynapses(source);
+    snapshot = readSnapshot(source, defaultSource);
   } finally {
     source.close();
   }
 
-  const store = new DedicatedEpisodicStore({
-    dbPath: to,
-    agentName: defaultSource,
-  });
-  const backups: string[] = [];
+  const { neurons, synapses, hasNeuronTable } = snapshot;
   const report: MigrationReport = {
     scanned: neurons.length,
     inserted: 0,
     skipped: 0,
     synapses: 0,
     applied: options.apply === true,
-    embeddings: store.recallMode,
-    backups,
+    // recall() in the dedicated store only runs keyword search.
+    embeddings: "keyword-only",
+    backups: [],
   };
 
-  try {
-    if (!options.apply) {
-      for (const neuron of neurons) {
-        if (store.contentExists(neuron.content)) report.skipped++;
-        else report.inserted++;
-      }
-      report.synapses = synapses.length;
-      if (options.retire) {
-        report.retireRefused = "refused: --retire needs --apply";
-      }
-      return report;
+  // ── Dry run: strictly read-only, including the destination ────────────────
+  if (!options.apply) {
+    const probe = probeDestination(to);
+    for (const neuron of neurons) {
+      if (probe.active.has(neuron.content)) report.skipped++;
+      else if (probe.inactive.has(neuron.content)) report.inactiveConflicts =
+        (report.inactiveConflicts ?? 0) + 1;
+      else report.inserted++;
     }
+    report.synapses = synapses.length;
+    if (options.retire) report.retireRefused = "refused: --retire needs --apply";
+    return report;
+  }
 
-    backups.push(backupDatabase(from, stamp), backupDatabase(to, stamp));
+  // ── Apply: back up the originals before anything can mutate them ──────────
+  const backups = report.backups;
+  backups.push(backupDatabase(from, stamp));
+  // The destination snapshot must predate the store constructor, which opens
+  // the file, switches it to WAL and applies schema changes.
+  const destinationExisted = existsSync(to);
+  if (destinationExisted) backups.push(backupDatabase(to, stamp));
 
+  const store = new DedicatedEpisodicStore({ dbPath: to, agentName: defaultSource });
+  try {
     const idBySourceId = new Map<string, number>();
     let skippedSynapses = 0;
+    let inactiveConflicts = 0;
     store.transaction(() => {
       for (const neuron of neurons) {
         const existing = store.findIdByContent(neuron.content);
         if (existing !== undefined) {
           report.skipped++;
           if (neuron.id) idBySourceId.set(neuron.id, existing);
+          continue;
+        }
+        if (store.findInactiveIdByContent(neuron.content) !== undefined) {
+          // Present but forgotten: re-inserting would duplicate it and skipping
+          // it would lose it. Report the conflict; the operator decides.
+          inactiveConflicts++;
           continue;
         }
         const inserted = store.insertRecord({
@@ -272,6 +341,7 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
           confidence: neuron.confidence,
           createdAt: neuron.createdAt,
           updatedAt: neuron.updatedAt,
+          scope: neuron.scope,
         });
         if (neuron.id) idBySourceId.set(neuron.id, inserted);
         report.inserted++;
@@ -297,30 +367,87 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
       }
     });
     report.skippedSynapses = skippedSynapses;
+    if (inactiveConflicts > 0) report.inactiveConflicts = inactiveConflicts;
 
     if (options.retire) {
-      // No memory is lost: every source neuron must now be present. A source
-      // with no neurons table at all is not a memory.db, so it is never moved.
-      const missing = hasNeuronTable
-        ? neurons.filter((neuron) => !store.contentExists(neuron.content))
-        : [];
-      if (!hasNeuronTable) {
-        report.retireRefused = "refused: source has no neurons table";
-      } else if (missing.length > 0) {
-        report.retireRefused = `refused: ${missing.length} source neuron(s) missing from the dedicated backend`;
-      } else {
-        const retiredTo = `${from}.retired-${stamp}`;
-        renameSync(from, retiredTo);
-        for (const suffix of ["-wal", "-shm"]) {
-          if (existsSync(`${from}${suffix}`)) renameSync(`${from}${suffix}`, `${retiredTo}${suffix}`);
-        }
-        report.retiredTo = retiredTo;
-      }
+      report.retireRefused = retireSource({
+        from,
+        stamp,
+        store,
+        hasNeuronTable,
+        defaultSource,
+        beforeVerify: options.beforeVerify,
+      }) ?? undefined;
+      if (report.retireRefused === undefined) report.retiredTo = `${from}.retired-${stamp}`;
     }
 
     return report;
   } finally {
     store.close();
+  }
+}
+
+/**
+ * Verify and then move the source aside, under an exclusive fence.
+ *
+ * The fence (`BEGIN EXCLUSIVE` on the source) is what makes the final snapshot
+ * meaningful: no writer can commit between the verification and the rename, so
+ * a memory written during the migration cannot slip through. Verification runs
+ * against that final snapshot, never the first read. Returns a refusal reason,
+ * or undefined when the source was retired.
+ */
+function retireSource(args: {
+  from: string;
+  stamp: string;
+  store: DedicatedEpisodicStore;
+  hasNeuronTable: boolean;
+  defaultSource: string;
+  beforeVerify?: () => void;
+}): string | undefined {
+  const { from, stamp, store, hasNeuronTable, defaultSource } = args;
+  args.beforeVerify?.();
+
+  const fence = new Database(from);
+  try {
+    // Wait rather than fail: a live writer finishes, then we hold the file.
+    fence.exec("PRAGMA busy_timeout = 5000");
+    fence.exec("BEGIN EXCLUSIVE");
+    const final = readSnapshot(fence, defaultSource);
+
+    // A neuron counts as migrated when the destination holds it in an active
+    // row. Content that survives only as a forgotten row is unresolved: it is
+    // neither recallable nor safe to drop, so retirement stops here.
+    const missing: SourceNeuron[] = [];
+    const forgotten: SourceNeuron[] = [];
+    for (const neuron of final.neurons) {
+      if (store.contentExists(neuron.content)) continue;
+      if (store.findInactiveIdByContent(neuron.content) !== undefined) forgotten.push(neuron);
+      else missing.push(neuron);
+    }
+
+    if (!hasNeuronTable || !final.hasNeuronTable) {
+      return "refused: source has no neurons table";
+    }
+    if (forgotten.length > 0) {
+      return `refused: ${forgotten.length} source neuron(s) present only as forgotten (inactive) rows in the dedicated backend`;
+    }
+    if (missing.length > 0) {
+      return `refused: ${missing.length} source neuron(s) missing from the dedicated backend in the final snapshot`;
+    }
+
+    const retiredTo = `${from}.retired-${stamp}`;
+    renameSync(from, retiredTo);
+    for (const suffix of ["-wal", "-shm"]) {
+      if (existsSync(`${from}${suffix}`)) renameSync(`${from}${suffix}`, `${retiredTo}${suffix}`);
+    }
+    return undefined;
+  } finally {
+    try {
+      fence.exec("ROLLBACK");
+    } catch {
+      // the rename moved the file out from under the fence
+    }
+    fence.close();
   }
 }
 
