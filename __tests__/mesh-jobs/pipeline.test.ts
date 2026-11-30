@@ -520,6 +520,70 @@ describe("dispatchApprovedIssues", () => {
     });
   });
 
+  describe("an author's open pull request comes first (#712)", () => {
+    const revising = (over: Partial<WorkRecord> = {}) => workRecord({
+      workId: "w9999999999", issue: 3, state: "revising", prNumber: 232, prHead: "a".repeat(40), ...over,
+    });
+
+    test("no start-work job while the author has a revise to run", async () => {
+      const enqueued: unknown[] = [];
+      const logs = logLines();
+      const count = await dispatchApprovedIssues({
+        config: CONFIG, work: WORK,
+        store: { listWorks: () => [revising()] },
+        mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+        gh: async () => JSON.stringify([issue(7, "body")]),
+        log: (level, message, fields) => logs.push({ level, message, fields }),
+        now: () => 1_000,
+      });
+      expect(count).toBe(0);
+      expect(enqueued).toHaveLength(0);
+      expect(logs.some((line) => line.message === "issue dispatch deferred: the author has a pull request waiting for changes")).toBe(true);
+    });
+
+    test("another author's revise does not hold this author's start", async () => {
+      const enqueued: unknown[] = [];
+      const count = await dispatchApprovedIssues({
+        config: CONFIG, work: WORK,
+        store: { listWorks: () => [revising({ author: "jade" })] },
+        mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+        gh: async () => JSON.stringify([issue(7, "body")]),
+        log: () => {},
+        now: () => 1_000,
+      });
+      expect(count).toBe(1);
+      expect(enqueued).toHaveLength(1);
+    });
+
+    test("a revise carried by an extra author also defers the poll", async () => {
+      const enqueued: unknown[] = [];
+      const count = await dispatchApprovedIssues({
+        config: CONFIG, work: { ...WORK, extraAuthors: [{ agent: "jade", meshId: "jade@anima" }] },
+        store: { listWorks: () => [revising({ author: "jade" })] },
+        mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+        gh: async () => JSON.stringify([issue(7, "body")]),
+        log: () => {},
+        now: () => 1_000,
+      });
+      expect(count).toBe(0);
+      expect(enqueued).toHaveLength(0);
+    });
+
+    test("an in-review work never blocks a start: the author is not needed until a review asks", async () => {
+      const enqueued: unknown[] = [];
+      const count = await dispatchApprovedIssues({
+        config: CONFIG, work: WORK,
+        store: { listWorks: () => [revising({ state: "in-review" })] },
+        mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+        gh: async () => JSON.stringify([issue(7, "body")]),
+        log: () => {},
+        now: () => 1_000,
+      });
+      expect(count).toBe(1);
+      expect(enqueued).toHaveLength(1);
+    });
+  });
+
   test("skips issues created before notBefore", async () => {
     const enqueued: Array<Record<string, any>> = [];
     const count = await dispatchApprovedIssues({

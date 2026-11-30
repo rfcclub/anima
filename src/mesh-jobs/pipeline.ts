@@ -341,6 +341,17 @@ function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: n
   return now - last < DAY_MS;
 }
 
+/**
+ * Whether the author group already has a revise to run (rfcclub/anima#712): a work whose pull request is open with a
+ * change request standing on its current head waits in state `revising` for the next session. Starting new work for the
+ * same author then would leave that review unanswered, so the poll defers the start instead.
+ */
+function reviseWaiting(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): boolean {
+  const authors = new Set([work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]);
+  return store.listWorks().some((record) =>
+    record.state === "revising" && record.prNumber !== null && authors.has(record.author));
+}
+
 /** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
 function mayContinue(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
   if (!LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") || !existsSync(record.root)) return false;
@@ -497,6 +508,11 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     // issue changes the digest and is the only way to ask for a new attempt.
     if (records.some((record) => record.approvedDigest === digest)) {
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
+      continue;
+    }
+    // Open pull requests come first (rfcclub/anima#712): the deferred approval stays queued and starts on a later poll.
+    if (reviseWaiting(store, work)) {
+      log("info", "issue dispatch deferred: the author has a pull request waiting for changes", { repo, issue: issue.number });
       continue;
     }
     try {
