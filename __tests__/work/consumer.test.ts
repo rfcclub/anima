@@ -380,6 +380,29 @@ describe("who may run it", () => {
     expect(first.executor.inputs.length).toBe(before);
   });
 
+  // anima#716: a claim on a work pinned to another author must not cost the free author its tick.
+  test("a pinned-work claim does not stop a free author claiming the next job meant for it", async () => {
+    const pinned = store.createWork({
+      repo: "rfcclub/anima", issue: 9, approvedDigest: DIGEST, config: loadWorkConfig({ author: "jade" }), workId: "w0000000009",
+    }).work;
+    const { jobs, executor, consumer } = build({ agent: "finn", authors: ["jade"] });
+    jobs.queued.push(workJob({ id: "pinned-job", workRef: `w0000000009.${DIGEST}`, target: { repo: "rfcclub/anima", kind: "issue", number: 9 } }));
+    jobs.queued.push(workJob({ id: "new-issue-job", workRef: `w0000000007.${DIGEST}` }));
+
+    const before = clock;
+    await consumer.tick();
+    expect(jobs.released).toEqual(["claim-1"]);
+    expect(jobs.reports).toEqual([]);
+    expect(executor.inputs).toEqual([]);
+
+    // no release backoff: the very same tick cycle reaches the job that is meant for this author
+    await consumer.tick();
+    expect(clock).toBe(before);
+    expect(executor.inputs.map((input) => input.workId)).toEqual(["w0000000007"]);
+    expect(store.getWork(pinned.workId)!.author).toBe("jade");
+    expect(store.getWork(pinned.workId)!.state).toBe("queued");
+  });
+
   test("a job without a readable work reference is not run", async () => {
     const { jobs, executor, consumer } = build();
     jobs.queued.push(workJob({ workRef: undefined }));

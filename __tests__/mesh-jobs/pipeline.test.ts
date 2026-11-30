@@ -184,6 +184,16 @@ describe("buildStartWorkJob", () => {
     });
     expect(job.eligible).toEqual([WORK.authorMeshId, "jade@anima", "kai@anima"]);
   });
+
+  // anima#716: a work that already exists is pinned to its author, however many authors the pool has.
+  test("a re-dispatch of an existing work is eligible only for the author it is pinned to", () => {
+    const job = buildStartWorkJob({
+      repo: "rfcclub/anima", issue: 7, digest: "abcdef123456", authorMeshId: WORK.authorMeshId,
+      extraAuthorMeshIds: ["jade@anima", "kai@anima"], workId: "w13873f3ae3", attempt: 1, now: 1_000,
+    });
+    expect(job.eligible).toEqual([WORK.authorMeshId]);
+    expect(job.workRef).toBe("w13873f3ae3.abcdef123456");
+  });
 });
 
 describe("dispatchApprovedIssues", () => {
@@ -448,6 +458,23 @@ describe("dispatchApprovedIssues", () => {
       });
       expect(keys).toEqual([`work:rfcclub/anima#7:${digest}`, `work:rfcclub/anima#7:${digest}:r1`]);
       expect(recorded).toHaveLength(1);
+    });
+
+    test("the replacement job for a queued work is eligible only for the pinned author", async () => {
+      const eligible: unknown[] = [];
+      const { store } = fakeStore([queuedWork()]);
+      await dispatchApprovedIssues({
+        config: CONFIG, work: { ...WORK, extraAuthors: [{ agent: "jade", meshId: "jade@anima" }] }, store,
+        mesh: { getJob: async () => ({ claims: [] }) as never, enqueue: async (input: Record<string, unknown>) => {
+          if (String(input.idempotencyKey).endsWith(":r1")) eligible.push(input.eligible);
+          return (String(input.idempotencyKey).endsWith(":r1")
+            ? { id: "new-job", state: "queued", createdAt: 1_000 }
+            : { id: "old-job", state: "expired", createdAt: 0 }) as never;
+        } },
+        gh: async () => JSON.stringify([issue(7, body)]),
+        log: () => {}, now: () => 1_000,
+      });
+      expect(eligible).toEqual([[WORK.authorMeshId]]);
     });
 
     test("a queued job nobody has claimed yet is alive and left alone", async () => {

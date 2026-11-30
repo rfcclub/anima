@@ -534,6 +534,35 @@ describe("revise cycle", () => {
       expect(revise.eligible).toEqual(["jade@anima"]);
       expect(revise.priority).toBeGreaterThan(-10);
     });
+
+    test("a revise job for an author with no mesh ID is not enqueued for anyone else", async () => {
+      const { github, mesh, reconciler } = await poolInReview();
+      // The map knows finn only, and the work is pinned to jade: there is no mesh ID to pin its revise job to.
+      const partial: ReconcilerConfig = { ...pool, authorMeshIdByAgent: { finn: "finn@anima" } };
+      const fresh = new Reconciler({ store, github, mesh, config: partial, now: () => clock });
+      github.reviewList = [review()];
+      await fresh.tick();
+      expect(mesh.jobs("revise")).toEqual([]);
+      const reviseEntry = store.listOutbox(workId).find((entry) => entry.purpose === "revise")!;
+      expect(reviseEntry.status).toBe("pending");
+      expect(reviseEntry.lastError).toContain("no mesh ID");
+      // a reconciler that can pin it enqueues the job once the refused operation is due again; a job for the wrong
+      // author was never created in the meantime
+      clock += pool.retryBackoffMs + 1;
+      await reconciler.tick();
+      expect(mesh.jobs("revise")[0]!.input.eligible).toEqual(["jade@anima"]);
+    });
+
+    test("a revise job is never offered to every author when the pin cannot be resolved", async () => {
+      // No author -> mesh ID map: the pinned author of this work cannot be named, so no revise job may be enqueued.
+      const unmapped: ReconcilerConfig = { ...config, authorMeshIds: ["finn@anima", "jade@anima"] };
+      const { github, mesh } = await poolInReview();
+      github.reviewList = [review()];
+      const scoped = new Reconciler({ store, github, mesh, config: unmapped, now: () => clock });
+      await scoped.tick();
+      expect(mesh.jobs("revise")).toEqual([]);
+      expect(store.listOutbox(workId).find((entry) => entry.purpose === "revise")!.status).toBe("pending");
+    });
   });
 
   test("a changes-requested review on the current head yields one author-only revise job, however often it is seen", async () => {

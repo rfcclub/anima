@@ -160,7 +160,9 @@ export function buildStartWorkJob(input: StartWorkJobInput): Record<string, unkn
     type: "start-work",
     target: { repo: input.repo, kind: "issue", number: input.issue },
     slots: 1,
-    eligible: [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
+    // A job for a work that already exists is pinned to that work's author: no other author may run it. Only the
+    // first job for a new approval may be offered to the other authors, which is how a new issue picks its author.
+    eligible: input.workId ? [input.authorMeshId] : [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
     priority: input.priority ?? -10,
     workRef: `${input.workId ?? `w${randomBytes(5).toString("hex")}`}.${input.digest}`,
     expiresAt: input.now + DAY_MS,

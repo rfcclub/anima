@@ -17,6 +17,11 @@ export interface JobsPort {
 export type WorkOutcome =
   | { kind: "report"; report: MeshJobReport }
   | { kind: "release" }
+  /**
+   * The claim was taken on a job this worker may not run (a work pinned to another author): it is released at once,
+   * without the release backoff, so the worker's tick is not spent and it reaches the next job meant for it.
+   */
+  | { kind: "not-eligible" }
   | { kind: "lease-lost" };
 
 /** Runs claimed start-work and revise jobs (anima#135). Review jobs never reach it. */
@@ -165,6 +170,10 @@ export class MeshJobConsumer {
       await this.handBack(worker, claim);
       return;
     }
+    if (outcome.kind === "not-eligible") {
+      await this.handBack(worker, claim, { backoff: false });
+      return;
+    }
     try {
       await worker.jobs.report(claim.id, outcome.report);
       this.log("info", "mesh job reported", { agent: worker.agent, claimId: claim.id, outcome: outcome.report.outcome });
@@ -173,9 +182,12 @@ export class MeshJobConsumer {
     }
   }
 
-  /** Release the claim and stay away from the queue for the backoff. A port without `release` reports failed, as before. */
-  private async handBack(worker: Worker, claim: MeshClaim): Promise<void> {
-    this.cooldownUntil.set(worker.agent, this.now() + (this.options.releaseBackoffMs ?? 30_000));
+  /**
+   * Release the claim and, unless `backoff` is false, stay away from the queue for the backoff. A port without
+   * `release` reports failed, as before.
+   */
+  private async handBack(worker: Worker, claim: MeshClaim, options: { backoff?: boolean } = {}): Promise<void> {
+    if (options.backoff !== false) this.cooldownUntil.set(worker.agent, this.now() + (this.options.releaseBackoffMs ?? 30_000));
     try {
       if (worker.jobs.release) await worker.jobs.release(claim.id);
       else await worker.jobs.report(claim.id, { outcome: "failed" });

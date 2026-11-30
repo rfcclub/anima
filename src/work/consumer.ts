@@ -154,10 +154,11 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
 
       const existing = store.getWork(ref.workId);
-      // Another listed author owns this work: leave the job for it. Failing it would end a live work.
+      // Another listed author owns this work: leave the job for it, and do not spend this worker's tick on it.
+      // Failing it would end a live work.
       if (existing && existing.author !== worker && authors.has(existing.author)) {
         log("info", "work job is pinned to another author", { agent: worker, workId: existing.workId, claimId: claim.id });
-        return { kind: "release" };
+        return { kind: "not-eligible" };
       }
       let work: WorkRecord;
       if (existing) {

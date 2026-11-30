@@ -266,9 +266,16 @@ export class Reconciler {
         expiresAt, idempotencyKey: `review:work:${work.workId}:${payload.number}@${payload.head}`,
       });
     } else if (entry.purpose === "revise") {
-      const pinned = config.authorMeshIdByAgent?.[work.author];
-      if (config.authorMeshIdByAgent && !pinned) throw new Error("revise refused: the work's author has no mesh ID");
-      const reviseEligible = pinned ? [pinned] : config.authorMeshIds;
+      // A revise job is never offered to an author the work is not pinned to: with no resolvable mesh ID for that
+      // author the job is not enqueued at all (the outbox keeps it and logs why), instead of falling back to everyone.
+      const pinned = config.authorMeshIdByAgent
+        ? config.authorMeshIdByAgent[work.author]
+        : (config.authorMeshIds.length === 1 ? config.authorMeshIds[0] : undefined);
+      if (!pinned) {
+        this.log("error", "revise refused: the work's author has no mesh ID", { workId: work.workId, author: work.author });
+        throw new Error("revise refused: the work's author has no mesh ID");
+      }
+      const reviseEligible = [pinned];
       const retry = entry.key.startsWith("revise-retry:");
       const session = retry ? mesh.retrySession?.() : undefined;
       if (retry && config.authorMeshIdByAgent && !session) {
