@@ -269,6 +269,23 @@ describe("runHostPublish lease", () => {
   }
 });
 
+describe("runHostPublish revise (push-only)", () => {
+  test("SC-034 a revise publishes the new head and opens no pull request", async () => {
+    const { deps, calls, prArgs } = fakes();
+    delete (deps as { openDraftPr?: unknown }).openDraftPr;
+    const result = await runHostPublish({ ...deps, kind: "revise" });
+
+    expect(calls).toEqual(["guard", "fetchBase", "judge", "guard", "commit", "recordBranch", "guard", "push"]);
+    expect(result).toEqual({
+      published: true,
+      sha: COMMIT,
+      prOutput: "",
+      checks: ["no-change", "outside-repo", "denied-path", "too-large", "secret-found", "tests", "tree-unchanged"],
+    });
+    expect(prArgs).toHaveLength(0);
+  });
+});
+
 describe("runHostPublish secrets", () => {
   test("the redacted test output carries no token into the body", async () => {
     const raw = ` 5 pass\n 0 fail\n$ GH_TOKEN=${fakeToken}\n`;

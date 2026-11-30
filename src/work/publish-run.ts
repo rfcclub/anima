@@ -13,8 +13,10 @@ export interface HostRunDeps {
   recordBranch: (sha: string) => void;
   /** Publisher.pushHostStaged bound to the work; returns the tool output (JSON text). */
   push: () => Promise<string>;
-  /** Publisher.openDraftPr bound to the work; returns the tool output (JSON text). */
-  openDraftPr: (title: string, body: string) => Promise<string>;
+  /** Publisher.openDraftPr bound to the work; returns the tool output (JSON text). A revise opens none, so it may be absent. */
+  openDraftPr?: (title: string, body: string) => Promise<string>;
+  /** A start-work pushes a new branch and opens the draft pull request; a revise pushes onto the existing pull request (#712). */
+  kind?: "start-work" | "revise";
   /** The lease/generation guard. A throw means this writer lost the work: it is NOT caught here. */
   guard: () => Promise<void>;
   issueTitle: string;
@@ -51,6 +53,7 @@ const prFailed = (sha: string): HostRunResult => ({ published: false, reason: "p
 /**
  * Run the host publish: guard, fetch, judge, commit, record, push and open the draft pull request, in that order,
  * stopping at the first failure. Every effect is injected; a guard throw is a lost lease and propagates (#305, E4b).
+ * A revise publishes onto the existing pull request branch: it pushes the new head and opens nothing (#712).
  */
 export async function runHostPublish(deps: HostRunDeps): Promise<HostRunResult> {
   await deps.guard();
@@ -93,6 +96,9 @@ export async function runHostPublish(deps: HostRunDeps): Promise<HostRunResult> 
     await deps.guard();
     return failed(false);
   }
+
+  if (deps.kind === "revise") return { published: true, sha, prOutput: "", checks: [...CHECKS] };
+  if (!deps.openDraftPr) return failed(true, sha);
 
   let title: string;
   let body: string;
