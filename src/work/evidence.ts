@@ -86,6 +86,23 @@ export function verifyPullRequest(work: WorkRecord, pr: PullRequestInfo, expect:
   return { ok: true };
 }
 
+/**
+ * The GitHub actor of the agent a work is pinned to (rfcclub/anima#714): each author agent may name its own actor, and
+ * the primary author's is `authorActor`. Null when the pinned author has no actor, so a work is never verified against
+ * a guessed one.
+ */
+export function authorActorFor(
+  mapping: { authorActor: string; extraAuthors?: Array<{ agent: string; actor?: string }> },
+  author: string | undefined,
+): string | null {
+  const extras = mapping.extraAuthors ?? [];
+  if (extras.length === 0) return mapping.authorActor;
+  const pinned = author === undefined ? undefined : extras.find((entry) => entry.agent === author);
+  if (pinned) return pinned.actor ?? null;
+  // Not an extra author: the primary author, whose actor is `authorActor`.
+  return mapping.authorActor;
+}
+
 export interface ReviewContext {
   head: string;
   authorActor: string;
