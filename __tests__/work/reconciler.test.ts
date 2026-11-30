@@ -208,24 +208,119 @@ describe("revise cycle", () => {
   }
 
   describe("with several authors", () => {
+    const jadePr = (over: Partial<PullRequestInfo> = {}) => pr({ authorLogin: "jade-gotako[bot]", ...over });
     const pool: ReconcilerConfig = {
       ...config,
       authorMeshIds: ["finn@anima", "jade@anima"],
       authorMeshIdByAgent: { finn: "finn@anima", jade: "jade@anima" },
+      authorActorByAgent: { finn: "finn-gotako[bot]", jade: "jade-gotako[bot]" },
     };
 
-    async function poolInReview() {
+    function pinnedTo(author: string) {
       store.close();
       store = WorkStore.open(":memory:", { rootBase: "/w" });
-      workId = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({ author: "jade" }) }).work.workId;
+      workId = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({ author }) }).work.workId;
       store.setState(workId, "running");
+    }
+
+    async function poolInReview() {
+      pinnedTo("jade");
       const ctx = make(pool);
-      ctx.github.prByBranch = pr();
+      ctx.github.prByBranch = jadePr();
       await ctx.reconciler.collectEvidence(workId);
       store.setState(workId, "in-review");
       await ctx.reconciler.tick();
       return ctx;
     }
+
+    test("a work carried by an extra author is verified against that author's own GitHub actor", async () => {
+      const { github, reconciler } = await poolInReview();
+      expect(store.getWork(workId)!.prNumber).toBe(12);
+      expect(github.prByBranch!.authorLogin).toBe("jade-gotako[bot]");
+    });
+
+    test("a pull request opened by another author's actor is still not evidence", async () => {
+      pinnedTo("jade");
+      const { github, reconciler } = make(pool);
+      github.prByBranch = pr({ authorLogin: "finn-gotako[bot]" });
+      expect(await reconciler.collectEvidence(workId)).toEqual({
+        ok: false, reason: "pull request author is finn-gotako[bot], expected jade-gotako[bot]",
+      });
+      expect(store.getWork(workId)!.prNumber).toBeNull();
+    });
+
+    test("the pinned author's own change request is not an independent review", async () => {
+      const { github, mesh, reconciler } = await pooled();
+      github.reviewList = [review({ authorLogin: "jade-gotako[bot]" })];
+      await reconciler.tick();
+      expect(mesh.jobs("revise").length).toBe(0);
+      expect(store.getWork(workId)!.state).toBe("in-review");
+    });
+
+    test("the other author's change request is still a reviewer's review", async () => {
+      const { github, mesh, reconciler } = await pooled();
+      github.reviewList = [review({ authorLogin: "finn-gotako[bot]" })];
+      await reconciler.tick();
+      expect(mesh.jobs("revise").length).toBe(0); // finn is not a listed reviewer either
+      github.reviewList = [review()]; // cleo, a listed reviewer
+      await reconciler.tick();
+      expect(mesh.jobs("revise").length).toBe(1);
+    });
+
+    /** A work pinned to jade, in review, with the given pull request open on GitHub. */
+    async function pooled(open: () => PullRequestInfo = () => jadePr()) {
+      pinnedTo("jade");
+      const ctx = make(pool);
+      // The branch carries the work ID, so the pull request is built only after the work exists.
+      ctx.github.prByBranch = open();
+      await ctx.reconciler.collectEvidence(workId);
+      store.setState(workId, "in-review");
+      await ctx.reconciler.tick();
+      return ctx;
+    }
+
+    test("a work whose pinned author has no GitHub actor fails closed", async () => {
+      pinnedTo("jade");
+      const { github, reconciler } = make({ ...pool, authorActorByAgent: { finn: "finn-gotako[bot]" } });
+      github.prByBranch = jadePr();
+      const r = await reconciler.collectEvidence(workId);
+      expect(r.ok).toBe(false);
+      expect((r as { reason: string }).reason).toContain("no GitHub actor");
+      expect(store.getWork(workId)!.prNumber).toBeNull();
+    });
+
+    test("a work blocked only by the author mismatch is verified on the next pass without an operator", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      github.prByBranch = jadePr();
+      store.setState(workId, "blocked", "no verified pull request: pull request author is jade-gotako[bot], expected finn-gotako[bot]");
+      await reconciler.tick();
+      const w = store.getWork(workId)!;
+      expect([w.state, w.prNumber, w.prHead]).toEqual(["in-review", 12, HEAD1]);
+      expect(mesh.jobs("review").length).toBe(1);
+      expect(store.listEvents(workId).some((event) => event.kind === "actor-mismatch-recovered")).toBe(true);
+    });
+
+    test("a blocked work whose pull request is by a third actor stays blocked", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      github.prByBranch = jadePr({ authorLogin: "someone-else" });
+      const reason = "no verified pull request: pull request author is jade-gotako[bot], expected finn-gotako[bot]";
+      store.setState(workId, "blocked", reason);
+      await reconciler.tick();
+      expect(store.getWork(workId)!.state).toBe("blocked");
+      expect(store.getWork(workId)!.blockedReason).toBe(reason);
+      expect(mesh.jobs("review").length).toBe(0);
+    });
+
+    test("a work blocked for another reason is not retried by the reconciler", async () => {
+      pinnedTo("jade");
+      const { github, reconciler } = make(pool);
+      github.prByBranch = jadePr();
+      store.setState(workId, "blocked", "approval changed");
+      await reconciler.tick();
+      expect(store.getWork(workId)!.state).toBe("blocked");
+    });
 
     test("the review job excludes every author", async () => {
       const { mesh } = await poolInReview();

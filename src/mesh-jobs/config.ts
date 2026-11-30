@@ -13,8 +13,11 @@ export interface MeshJobsWorker {
 /** One independent reviewer of a work's pull request (anima #135). */
 export interface WorkReviewer { agent: string; meshId: string; login: string }
 
-/** An agent that may also carry works, besides `author`. It works as its own mesh ID. */
-export interface WorkExtraAuthor { agent: string; meshId: string }
+/**
+ * An agent that may also carry works, besides `author`. It works as its own mesh ID, and its pull requests and
+ * reviews carry its own GitHub actor (`actor`), not the primary `authorActor`.
+ */
+export interface WorkExtraAuthor { agent: string; meshId: string; actor?: string }
 
 /** The castle work loop (anima #135). Absent unless `work.enabled` is true. */
 export interface MeshJobsWorkConfig {
@@ -36,8 +39,10 @@ export interface MeshJobsWorkConfig {
   authorMeshId: string;
   /**
    * More agents that may carry works, so several works run at once (one writer per work). Each must be a listed
-   * worker and never a reviewer. A work is pinned to the author that first claims it. They share `authorActor`,
-   * the model and the limits above. Absent or empty: `author` alone carries every work, as before.
+   * worker and never a reviewer, and may name its own GitHub `actor` (the login its pull requests and reviews
+   * carry); without one its works fail closed, since no actor is guessed. A work is pinned to the author that first
+   * claims it and is verified against that author's actor. They share the model and the limits above.
+   * Absent or empty: `author` alone carries every work, as before.
    */
   extraAuthors?: WorkExtraAuthor[];
   /** Model answering a turn when the work's own provider is rate limited, out of quota, failing or timing out. */
@@ -181,31 +186,44 @@ function parseRepoBases(value: unknown): Record<string, string> {
   return out;
 }
 
+const LOGIN = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?(?:\[bot\])?$/i;
+
 /**
- * `work.extraAuthors`: `[{ agent, meshId }]`. Every agent is a listed worker, differs from the primary author and from
- * every reviewer, and no agent or mesh ID repeats, so an author never reviews and no identity is shared. Never names
- * the offending value, only the field.
+ * `work.extraAuthors`: `[{ agent, meshId, actor? }]`. Every agent is a listed worker, differs from the primary author
+ * and from every reviewer, and no agent, mesh ID or GitHub actor repeats, so an author never reviews and no identity is
+ * shared. `actor` is the GitHub login this author's own pull requests and reviews carry; it is optional, and a work
+ * pinned to an author without one fails closed. A reviewer or outside reviewer whose login equals an author's actor is
+ * rejected where the reviewers are read. Never names the offending value, only the field.
  */
-function parseExtraAuthors(value: unknown, workers: MeshJobsWorker[], author: string, authorMeshId: string, reviewers: unknown): WorkExtraAuthor[] {
+function parseExtraAuthors(
+  value: unknown, workers: MeshJobsWorker[], author: string, authorMeshId: string, authorActor: string, reviewers: unknown,
+): WorkExtraAuthor[] {
   const fail = (): never => { throw new Error("mesh jobs config: invalid work.extraAuthors"); };
   if (value === undefined) return [];
   if (!Array.isArray(value)) return fail();
   const reviewerList = Array.isArray(reviewers) ? (reviewers as Array<Record<string, unknown>>) : [];
+  const reviewerLogins = new Set(reviewerList.flatMap((r) => (typeof r?.login === "string" ? [r.login.toLowerCase()] : [])));
   const agents = new Set<string>([author]);
   const meshIds = new Set<string>([authorMeshId.toLowerCase()]);
+  const actors = new Set<string>([authorActor.toLowerCase()]);
   const out: WorkExtraAuthor[] = [];
   for (const entry of value as unknown[]) {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return fail();
-    const { agent, meshId, ...rest } = entry as Record<string, unknown>;
+    const { agent, meshId, actor, ...rest } = entry as Record<string, unknown>;
     if (Object.keys(rest).length > 0) return fail();
     if (typeof agent !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(agent)) return fail();
     if (typeof meshId !== "string" || !MESH_ID.test(meshId)) return fail();
+    if (actor !== undefined && (typeof actor !== "string" || !LOGIN.test(actor))) return fail();
     if (!workers.some((worker) => worker.agent === agent)) return fail();
     if (agents.has(agent) || meshIds.has(meshId.toLowerCase())) return fail();
     if (reviewerList.some((r) => r?.agent === agent || (typeof r?.meshId === "string" && r.meshId.toLowerCase() === meshId.toLowerCase()))) return fail();
+    if (typeof actor === "string") {
+      if (actors.has(actor.toLowerCase()) || reviewerLogins.has(actor.toLowerCase())) return fail();
+      actors.add(actor.toLowerCase());
+    }
     agents.add(agent);
     meshIds.add(meshId.toLowerCase());
-    out.push({ agent, meshId });
+    out.push({ agent, meshId, ...(typeof actor === "string" ? { actor } : {}) });
   }
   return out;
 }
@@ -256,7 +274,9 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const base = text("base");
   const repoBases = raw.repoBases === undefined ? undefined : parseRepoBases(raw.repoBases);
 
-  const extraAuthors = parseExtraAuthors(raw.extraAuthors, workers, author, authorMeshId, raw.reviewers);
+  const extraAuthors = parseExtraAuthors(raw.extraAuthors, workers, author, authorMeshId, authorActor, raw.reviewers);
+  // Every author, primary or extra, has its own GitHub actor: no reviewer or outside reviewer may share one.
+  const authorActors = new Set<string>([authorActor.toLowerCase(), ...extraAuthors.flatMap((extra) => extra.actor ? [extra.actor.toLowerCase()] : [])]);
   let fallback: { provider: string; model: string } | undefined;
   if (raw.fallback !== undefined) {
     const f = raw.fallback as Record<string, unknown>;
@@ -277,7 +297,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
       && typeof r.login === "string" && r.login.trim() !== "";
     if (!ok) return fail("reviewers");
     // the author never reviews its own work
-    if (r.agent === author || r.meshId === authorMeshId || (r.login as string).toLowerCase() === authorActor.toLowerCase()) return fail("reviewers");
+    if (r.agent === author || r.meshId === authorMeshId || authorActors.has((r.login as string).toLowerCase())) return fail("reviewers");
     return { agent: r.agent as string, meshId: r.meshId as string, login: r.login as string };
   });
 
@@ -285,8 +305,8 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   if (raw.externalReviewers !== undefined) {
     if (!Array.isArray(raw.externalReviewers) || raw.externalReviewers.length > 10) fail("externalReviewers");
     for (const login of raw.externalReviewers as unknown[]) {
-      const ok = typeof login === "string" && /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?(?:\[bot\])?$/i.test(login)
-        && login.toLowerCase() !== authorActor.toLowerCase()
+      const ok = typeof login === "string" && LOGIN.test(login)
+        && !authorActors.has(login.toLowerCase())
         && !externalReviewers.some((seen) => seen.toLowerCase() === login.toLowerCase());
       if (!ok) fail("externalReviewers");
       externalReviewers.push(login as string);

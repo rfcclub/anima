@@ -46,6 +46,12 @@ export interface ReconcilerConfig {
    * pinned to. Absent: every `authorMeshIds` entry is eligible, as with a single author.
    */
   authorMeshIdByAgent?: Record<string, string>;
+  /**
+   * The GitHub actor of each author agent: the login its pull requests and reviews carry. With several authors the
+   * work is verified, and its own reviews are told apart from reviewers', against the actor of the author the work is
+   * pinned to. Absent: `authorActor`, as with a single author. A pinned author missing from the map fails closed.
+   */
+  authorActorByAgent?: Record<string, string>;
   reviewers: Array<{ agent: string; meshId: string; login: string }>;
   /** Outside reviewers whose standing change request starts a revise; never counted as approvals. */
   externalReviewers?: string[];
@@ -62,6 +68,8 @@ export interface ReconcilerDeps {
 }
 
 const DAY_MS = 24 * 3_600_000;
+/** The block reason written when a finished work's pull request carried another actor than the expected one. */
+const ACTOR_MISMATCH_REASON = "no verified pull request: pull request author is ";
 
 export class Reconciler {
   private readonly now: () => number;
@@ -81,7 +89,9 @@ export class Reconciler {
     // A writer whose lease or generation went while GitHub answered must not record the PR or queue a review.
     await options.guard?.();
     if (!pr) return { ok: false, reason: `no pull request from branch ${work.branch}` };
-    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor: config.authorActor });
+    const authorActor = this.authorActorFor(work);
+    if (!authorActor) return { ok: false, reason: `the work's author ${work.author} has no GitHub actor` };
+    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
     if (!verdict.ok) return { ok: false, reason: verdict.reason };
     // Decided by the kind of session that ran, not by the work's state: closing the session has already moved
     // the state on from `revising` by the time the evidence is collected.
@@ -102,6 +112,12 @@ export class Reconciler {
         } catch (error) {
           this.log("error", "work observation failed", { workId: work.workId, error: errorText(error) });
         }
+      } else if (work.state === "blocked" && (work.blockedReason ?? "").startsWith(ACTOR_MISMATCH_REASON)) {
+        try {
+          await this.recheckActorMismatch(work);
+        } catch (error) {
+          this.log("error", "work actor re-check failed", { workId: work.workId, error: errorText(error) });
+        }
       }
     }
     await this.runOutbox();
@@ -121,12 +137,13 @@ export class Reconciler {
       return;
     }
     if (work.state !== "in-review") return;
+    const authorActor = this.requireAuthorActor(work);
     const reviews = await github.reviews(work.repo, work.prNumber!);
     const reviewerLogins = config.reviewers.map((r) => r.login);
-    const reading = readReviews(reviews, { head: pr.headSha, authorActor: config.authorActor, reviewerLogins });
+    const reading = readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins });
     // A listed outside reviewer can ask for changes (it starts a revise) but never approves for the merge.
     const standingChanges = (config.externalReviewers?.length ?? 0) > 0
-      ? readReviews(reviews, { head: pr.headSha, authorActor: config.authorActor, reviewerLogins: [...reviewerLogins, ...config.externalReviewers!] }).standingChanges
+      ? readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins: [...reviewerLogins, ...config.externalReviewers!] }).standingChanges
       : reading.standingChanges;
     if (standingChanges.length > 0) {
       const key = `revise:${work.workId}@${pr.headSha}`;
@@ -140,7 +157,7 @@ export class Reconciler {
       }
       return;
     }
-    const externalChange = anyCurrentChangeRequest(reviews, { head: pr.headSha, authorActor: config.authorActor });
+    const externalChange = anyCurrentChangeRequest(reviews, { head: pr.headSha, authorActor });
     if (externalChange) {
       this.log("info", "work merge blocked by a standing change request", {
         workId: work.workId, number: pr.number, reviewer: externalChange.authorLogin,
@@ -186,7 +203,7 @@ export class Reconciler {
     const { store, github, config } = this.deps;
     const reviews = pr.merged ? await github.reviews(work.repo, work.prNumber!) : [];
     const decision = decideAcceptance(pr, reviews, {
-      head: pr.headSha, authorActor: config.authorActor, reviewerLogins: config.reviewers.map((r) => r.login),
+      head: pr.headSha, authorActor: this.requireAuthorActor(work), reviewerLogins: config.reviewers.map((r) => r.login),
     });
     if (decision.kind === "blocked") {
       store.setState(work.workId, "blocked", decision.reason);
@@ -270,13 +287,14 @@ export class Reconciler {
           throw new Error("retry refused: work state or recorded PR head changed");
         }
         const pr = await this.deps.github.pullRequest(work.repo, payload.number);
-        const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor: config.authorActor });
+        const authorActor = this.requireAuthorActor(work, "retry refused");
+        const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
         if (!verdict.ok || pr.state !== "open" || pr.merged || pr.headSha.toLowerCase() !== payload.head.toLowerCase()) {
           throw new Error("retry refused: the verified pull request or its head changed");
         }
         const extra = payload.reviewers ?? [];
         const reading = readReviews(await this.deps.github.reviews(work.repo, payload.number), {
-          head: payload.head, authorActor: config.authorActor,
+          head: payload.head, authorActor,
           reviewerLogins: [...config.reviewers.map((reviewer) => reviewer.login), ...extra],
         });
         const standing = new Set(reading.standingChanges.map((review) => review.authorLogin.toLowerCase()));
@@ -313,6 +331,38 @@ export class Reconciler {
         idempotencyKey: retry ? entry.key : `revise:work:${work.workId}@${payload.head}`,
       });
     }
+  }
+
+  /** The GitHub actor of the agent the work is pinned to, or null when there is no mapping for it. */
+  private authorActorFor(work: WorkRecord): string | null {
+    const byAgent = this.deps.config.authorActorByAgent;
+    if (!byAgent) return this.deps.config.authorActor;
+    return byAgent[work.author] ?? null;
+  }
+
+  private requireAuthorActor(work: WorkRecord, refusal = "the work's author has no GitHub actor"): string {
+    const actor = this.authorActorFor(work);
+    if (!actor) throw new Error(`${refusal}: ${work.author} has no GitHub actor`);
+    return actor;
+  }
+
+  /**
+   * A work blocked only because its pull request carried a different actor than expected: re-read the pull request
+   * and verify it against the pinned author's own actor. A verifying one moves back to review; anything else leaves
+   * the work blocked, with no repeated churn.
+   */
+  private async recheckActorMismatch(work: WorkRecord): Promise<void> {
+    const { store, github, config } = this.deps;
+    const authorActor = this.authorActorFor(work);
+    if (!authorActor) return;
+    const pr = await github.findPullRequest(work.repo, work.branch);
+    if (!pr) return;
+    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
+    if (!verdict.ok) return;
+    store.recordPullRequest(work.workId, { number: pr.number, head: pr.headSha, url: pr.url });
+    store.setState(work.workId, "in-review");
+    store.appendEvent(work.workId, "actor-mismatch-recovered", { number: pr.number, head: pr.headSha });
+    this.queueReview(work, pr.number, pr.headSha);
   }
 
   private log(level: "info" | "error", message: string, fields?: Record<string, unknown>): void {

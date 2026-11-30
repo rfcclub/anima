@@ -194,6 +194,35 @@ describe("loadMeshJobsConfig", () => {
       ]);
     });
 
+    test("each extra author carries its own GitHub actor, and it is kept", () => {
+      write(work({ extraAuthors: [{ agent: "jade", meshId: "jade@anima", actor: "jade-gotako[bot]" }, { agent: "kai", meshId: "kai@anima" }] }));
+      expect(loadMeshJobsConfig(path)!.work!.extraAuthors).toEqual([
+        { agent: "jade", meshId: "jade@anima", actor: "jade-gotako[bot]" }, { agent: "kai", meshId: "kai@anima" },
+      ]);
+    });
+
+    test.each([
+      ["an actor that is not a login", [{ agent: "jade", meshId: "jade@anima", actor: "not a login" }]],
+      ["a non-string actor", [{ agent: "jade", meshId: "jade@anima", actor: 7 }]],
+      ["the primary author's actor", [{ agent: "jade", meshId: "jade@anima", actor: "FINN-gotako[bot]" }]],
+      ["a reviewer's login", [{ agent: "jade", meshId: "jade@anima", actor: "cleo-gotako[bot]" }]],
+      ["a duplicate actor", [
+        { agent: "jade", meshId: "jade@anima", actor: "jade-gotako[bot]" },
+        { agent: "kai", meshId: "kai@anima", actor: "JADE-gotako[bot]" },
+      ]],
+    ])("%s is rejected", (_name, value) => {
+      write(work({ extraAuthors: value }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.extraAuthors/);
+    });
+
+    test("an external reviewer may not use an extra author's actor", () => {
+      write(work({
+        extraAuthors: [{ agent: "jade", meshId: "jade@anima", actor: "jade-gotako[bot]" }],
+        externalReviewers: ["JADE-gotako[bot]"],
+      }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.externalReviewers/);
+    });
+
     test.each([
       ["an agent that is not a worker", [{ agent: "ghost", meshId: "ghost@anima" }]],
       ["the primary author again", [{ agent: "finn", meshId: "finn2@anima" }]],
