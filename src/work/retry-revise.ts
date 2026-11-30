@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { issueDigest12 } from "./approval";
 import { baseForRepo } from "./config";
-import { authorActorFor, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { authorActorFor, authorActorsByAgent, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
 import { verifyRecoveryTree } from "./recovery-tree";
 import type { WorkStore } from "./store";
 import type { TreeRead } from "./stops";
@@ -72,7 +72,7 @@ export async function requestRevisionRetry(deps: {
       throw new Error("retry refused: issue approval digest changed");
     }
     const pr = await deps.github.pullRequest(work.repo, work.prNumber!);
-    const authorActor = authorActorFor(deps.config, work.author);
+    const authorActor = authorActorFor(authorActorsByAgent(deps.config), work.author);
     if (!authorActor) throw new Error(`retry refused: the work's author ${work.author} has no GitHub actor`);
     const verdict = verifyPullRequest(work, pr, { base: baseForRepo(deps.config.repoBases, deps.config.base, work.repo), authorActor });
     if (!verdict.ok || pr.number !== work.prNumber || pr.state !== "open" || pr.merged || pr.headSha.toLowerCase() !== head) {

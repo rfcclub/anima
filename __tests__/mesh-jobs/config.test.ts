@@ -215,6 +215,19 @@ describe("loadMeshJobsConfig", () => {
       expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.extraAuthors/);
     });
 
+    test("a config with reviewers, outside reviewers and extra authors naming actors loads through the full parse", () => {
+      write(work({
+        extraAuthors: [{ agent: "jade", meshId: "jade@anima", actor: "jade-gotako[bot]" }, { agent: "kai", meshId: "kai@anima", actor: "kai-gotako[bot]" }],
+        externalReviewers: ["outside-reviewer"],
+      }));
+      const loaded = loadMeshJobsConfig(path)!.work!;
+      expect(loaded.reviewers).toEqual([{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }]);
+      expect(loaded.externalReviewers).toEqual(["outside-reviewer"]);
+      expect(loaded.extraAuthors).toEqual([
+        { agent: "jade", meshId: "jade@anima", actor: "jade-gotako[bot]" }, { agent: "kai", meshId: "kai@anima", actor: "kai-gotako[bot]" },
+      ]);
+    });
+
     test("an external reviewer may not use an extra author's actor", () => {
       write(work({
         extraAuthors: [{ agent: "jade", meshId: "jade@anima", actor: "jade-gotako[bot]" }],

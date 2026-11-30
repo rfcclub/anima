@@ -87,20 +87,26 @@ export function verifyPullRequest(work: WorkRecord, pr: PullRequestInfo, expect:
 }
 
 /**
- * The GitHub actor of the agent a work is pinned to (rfcclub/anima#714): each author agent may name its own actor, and
- * the primary author's is `authorActor`. Null when the pinned author has no actor, so a work is never verified against
- * a guessed one.
+ * The GitHub actor of each author agent (rfcclub/anima#714): the primary `author`'s is `authorActor`, and an extra
+ * author has one only when it names its own `actor`.
  */
-export function authorActorFor(
-  mapping: { authorActor: string; extraAuthors?: Array<{ agent: string; actor?: string }> },
-  author: string | undefined,
-): string | null {
-  const extras = mapping.extraAuthors ?? [];
-  if (extras.length === 0) return mapping.authorActor;
-  const pinned = author === undefined ? undefined : extras.find((entry) => entry.agent === author);
-  if (pinned) return pinned.actor ?? null;
-  // Not an extra author: the primary author, whose actor is `authorActor`.
-  return mapping.authorActor;
+export function authorActorsByAgent(config: {
+  author: string; authorActor: string; extraAuthors?: Array<{ agent: string; actor?: string }>;
+}): Record<string, string> {
+  return {
+    ...Object.fromEntries((config.extraAuthors ?? []).flatMap((extra) => (extra.actor ? [[extra.agent, extra.actor]] : []))),
+    [config.author]: config.authorActor,
+  };
+}
+
+/**
+ * The GitHub actor of the agent a work is pinned to, from `authorActorsByAgent`. The one resolver every path uses
+ * (evidence, review reading, acceptance, revision and retry). Null, so the caller fails closed, for any agent the map
+ * does not name: an extra author without an actor, or one since removed from the config. A work is never verified
+ * against a guessed actor.
+ */
+export function authorActorFor(byAgent: Record<string, string>, author: string | undefined): string | null {
+  return author !== undefined && Object.hasOwn(byAgent, author) ? byAgent[author]! : null;
 }
 
 export interface ReviewContext {

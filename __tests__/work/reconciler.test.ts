@@ -20,7 +20,7 @@ let workId: string;
 
 const config: ReconcilerConfig = {
   base: "master",
-  authorActor: "finn-gotako[bot]",
+  authorActorByAgent: { finn: "finn-gotako[bot]" },
   authorMeshIds: ["finn@anima"],
   reviewers: [
     { agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" },
@@ -355,6 +355,30 @@ describe("revise cycle", () => {
       expect(store.listOutbox(workId)).toEqual([]);
       github.findPullRequest = async () => jadePr();
       await reconciler.tick(); // read afresh on the next pass, it recovers
+      expect(store.getWork(workId)!.state).toBe("in-review");
+      expect(mesh.jobs("review").length).toBe(1);
+    });
+
+    test("a pull request whose head differs from the work's recorded head does not recover it", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      store.recordPullRequest(workId, { number: 12, head: HEAD2, url: "https://github.com/rfcclub/anima/pull/12" });
+      store.setState(workId, "blocked", MISMATCH);
+      github.prByBranch = jadePr(); // the branch moved on to HEAD1 after the work was blocked
+      await reconciler.tick();
+      const w = store.getWork(workId)!;
+      expect([w.state, w.blockedReason, w.prHead]).toEqual(["blocked", MISMATCH, HEAD2]);
+      expect(store.listOutbox(workId)).toEqual([]);
+      expect(mesh.jobs("review").length).toBe(0);
+    });
+
+    test("a pull request on the work's recorded head recovers it", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      store.recordPullRequest(workId, { number: 12, head: HEAD1.toUpperCase(), url: "https://github.com/rfcclub/anima/pull/12" });
+      store.setState(workId, "blocked", MISMATCH);
+      github.prByBranch = jadePr();
+      await reconciler.tick();
       expect(store.getWork(workId)!.state).toBe("in-review");
       expect(mesh.jobs("review").length).toBe(1);
     });
