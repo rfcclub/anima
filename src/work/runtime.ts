@@ -9,7 +9,7 @@ import type { GitHubReader } from "../mesh-jobs/consumer";
 import type { ConsumerLog } from "../mesh-jobs/consumer";
 import { createWorkHandler, type SessionExecutor, type StopCause } from "./consumer";
 import { loadWorkConfig } from "./config";
-import { readReviews, type WorkGitHub } from "./evidence";
+import { authorActorFor, readReviews, type WorkGitHub } from "./evidence";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
 import type { StopRecord, WorkRecord, WorkStore } from "./store";
 import { checkContinuation, createStopRecorder, recordInterruptedStops, type TreeRead } from "./stops";
@@ -67,6 +67,10 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
           [config.author]: config.authorMeshId,
           ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
         },
+        authorActorByAgent: {
+          [config.author]: config.authorActor,
+          ...Object.fromEntries((config.extraAuthors ?? []).flatMap((extra) => (extra.actor ? [[extra.agent, extra.actor]] : []))),
+        },
       } : {}),
       reviewers: config.reviewers,
       externalReviewers: config.externalReviewers,
@@ -122,17 +126,22 @@ function authorizedExtraReviewers(
   return Array.isArray(extra) ? extra.filter((login): login is string => typeof login === "string") : [];
 }
 
+/** The work-loop config the revision reads need, including the author-to-actor mapping (rfcclub/anima#714). */
+type RevisionConfig = Pick<MeshJobsWorkConfig, "authorActor" | "reviewers" | "extraAuthors"> & { externalReviewers?: string[] };
+
 /** Refuse an obsolete request before reserving a session, including any explicitly selected reviewer. */
 export function validateRevisionFeedback(
   github: WorkGitHub,
-  config: Pick<MeshJobsWorkConfig, "authorActor" | "reviewers"> & { externalReviewers?: string[] },
+  config: RevisionConfig,
   store?: Pick<WorkStore, "listEvents">,
 ): (work: WorkRecord) => Promise<{ ok: true } | { ok: false; reason: string }> {
   return async (work) => {
     if (work.prNumber === null || !work.prHead) return { ok: false, reason: "work has no recorded PR head" };
+    const authorActor = authorActorFor(config, work.author);
+    if (!authorActor) return { ok: false, reason: `the work's author ${work.author} has no GitHub actor` };
     const extra = authorizedExtraReviewers(work, store);
     const reading = readReviews(await github.reviews(work.repo, work.prNumber), {
-      head: work.prHead, authorActor: config.authorActor, reviewerLogins: [...config.reviewers.map((r) => r.login), ...(config.externalReviewers ?? []), ...extra],
+      head: work.prHead, authorActor, reviewerLogins: [...config.reviewers.map((r) => r.login), ...(config.externalReviewers ?? []), ...extra],
     });
     const standing = new Set(reading.standingChanges.map((review) => review.authorLogin.toLowerCase()));
     if (standing.size === 0 || extra.some((reviewer) => !standing.has(reviewer.toLowerCase()))) {
@@ -145,14 +154,16 @@ export function validateRevisionFeedback(
 /** What the independent reviewers asked for on the work's current head: the brief for a revise session. */
 export function reviewFeedback(
   github: WorkGitHub,
-  config: Pick<MeshJobsWorkConfig, "authorActor" | "reviewers"> & { externalReviewers?: string[] },
+  config: RevisionConfig,
   store?: Pick<WorkStore, "listEvents">,
-): (work: { workId?: string; repo: string; prNumber: number | null; prHead: string | null }) => Promise<string> {
+): (work: { workId?: string; author?: string; repo: string; prNumber: number | null; prHead: string | null }) => Promise<string> {
   return async (work) => {
     if (work.prNumber === null || !work.prHead) return "";
+    const authorActor = authorActorFor(config, work.author);
+    if (!authorActor) return ""; // the pinned author has no actor: nothing is known to be a reviewer's finding
     const reviewers = authorizedExtraReviewers(work, store);
     const reading = readReviews(await github.reviews(work.repo, work.prNumber), {
-      head: work.prHead, authorActor: config.authorActor, reviewerLogins: [...config.reviewers.map((r) => r.login), ...(config.externalReviewers ?? []), ...reviewers],
+      head: work.prHead, authorActor, reviewerLogins: [...config.reviewers.map((r) => r.login), ...(config.externalReviewers ?? []), ...reviewers],
     });
     const comments = github.reviewComments ? await github.reviewComments(work.repo, work.prNumber) : [];
     const entries = reading.standingChanges.map((review) => {

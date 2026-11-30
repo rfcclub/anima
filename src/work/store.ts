@@ -788,6 +788,33 @@ export class WorkStore {
     }).immediate();
   }
 
+  /**
+   * Moves a work blocked by an author mismatch back to review once its open pull request verified against the pinned
+   * author's own actor (rfcclub/anima#714). `expected` is the work as read before GitHub answered: the transaction reads
+   * it again and changes nothing unless it is still blocked with the same reason, author and generation, so a newer
+   * decision is never overwritten. The pull request, the state, the audit event and the review operation are committed
+   * together, so a crash cannot leave the work in review without its review queued.
+   */
+  recoverActorMismatch(input: {
+    expected: Pick<WorkRecord, "workId" | "state" | "blockedReason" | "author" | "generation">;
+    pr: { number: number; head: string; url: string };
+    review: { key: string; payload: unknown };
+  }): boolean {
+    return this.db.transaction((): boolean => {
+      const { expected } = input;
+      const work = this.getWork(expected.workId);
+      if (!work || work.state !== "blocked" || work.state !== expected.state || work.blockedReason !== expected.blockedReason ||
+          work.author !== expected.author || work.generation !== expected.generation) {
+        return false;
+      }
+      this.recordPullRequest(work.workId, input.pr);
+      this.setState(work.workId, "in-review");
+      this.writeEvent(work.workId, "actor-mismatch-recovered", { number: input.pr.number, head: input.pr.head });
+      this.enqueueOutbox({ key: input.review.key, workId: work.workId, purpose: "review", payload: input.review.payload });
+      return true;
+    }).immediate();
+  }
+
   // ---- pull request and outbox -------------------------------------------------
 
   recordPullRequest(workId: string, pr: { number: number; head: string; url: string }): void {
