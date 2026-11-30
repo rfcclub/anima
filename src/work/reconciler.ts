@@ -14,7 +14,7 @@ import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGr
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo } from "./evidence";
-import type { OutboxEntry, WorkRecord, WorkStore } from "./store";
+import { LIMIT_BLOCK_REASON, type OutboxEntry, type WorkRecord, type WorkStore } from "./store";
 
 /** Above start-work jobs (-10): a pull request that is waiting for its author is finished before new work starts. */
 export const REVISE_PRIORITY = 0;
@@ -103,7 +103,7 @@ export class Reconciler {
   /** Watches open pull requests and runs the outbox. Safe to run again at any time. */
   async tick(): Promise<void> {
     for (const work of this.deps.store.listWorks()) {
-      if ((work.state === "in-review" || work.state === "revising") && work.prNumber !== null) {
+      if ((work.state === "in-review" || work.state === "revising" || work.state === "blocked") && work.prNumber !== null) {
         try {
           await this.observe(work);
         } catch (error) {
@@ -125,6 +125,10 @@ export class Reconciler {
     const pr = await github.pullRequest(work.repo, work.prNumber!);
     if (pr.merged || pr.state !== "open") {
       await this.settle(work, pr);
+      return;
+    }
+    if (work.state === "blocked") {
+      await this.rearmBlocked(work, pr);
       return;
     }
     if (work.prHead && pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) {
@@ -195,14 +199,24 @@ export class Reconciler {
     }
   }
 
-  /** A merged or closed pull request: accept, flag for reconciliation, or block. Only GitHub's state counts. */
+  /**
+   * A merged or closed pull request: accept, flag for reconciliation, or block. Only GitHub's state counts.
+   *
+   * A work that was blocked is accepted as soon as its pull request is merged (rfcclub/anima#712): the owner merged
+   * it, so no recorded approval of the merged head is needed to settle it. A closed pull request leaves the work
+   * blocked; the same block is written once, not on every tick.
+   */
   private async settle(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
     const { store, github, config } = this.deps;
     const reviews = pr.merged ? await github.reviews(work.repo, work.prNumber!) : [];
-    const decision = decideAcceptance(pr, reviews, {
+    const decided = decideAcceptance(pr, reviews, {
       head: pr.headSha, authorActor: this.requireAuthorActor(work), reviewerLogins: config.reviewers.map((r) => r.login),
     });
+    const decision = pr.merged && work.state === "blocked" && decided.kind === "blocked"
+      ? { kind: "accepted" as const, approvals: [] }
+      : decided;
     if (decision.kind === "blocked") {
+      if (work.state === "blocked" && work.blockedReason === decision.reason) return;
       store.setState(work.workId, "blocked", decision.reason);
       store.appendEvent(work.workId, "not-accepted", { reason: decision.reason, number: pr.number });
     } else if (decision.kind === "accepted") {
@@ -215,6 +229,29 @@ export class Reconciler {
       // The transport jobs are confirmed only now, and a failed confirmation is retried without re-running anything.
       store.enqueueOutbox({ key: `confirm:${work.workId}`, workId: work.workId, purpose: "confirm", payload: { jobIds: [...new Set(jobIds)] } });
     }
+  }
+
+  /**
+   * A work blocked for a session or time limit whose pull request is still open, with a change request standing on
+   * its current head, is eligible again (rfcclub/anima#712): it gets the same one revise round per head an in-review
+   * work gets, so the review is answered instead of new work starting.
+   */
+  private async rearmBlocked(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
+    const { store, github, config } = this.deps;
+    if (!LIMIT_BLOCK_REASON.test(work.blockedReason ?? "")) return;
+    if (!work.prHead || work.prHead.toLowerCase() !== pr.headSha.toLowerCase()) return;
+    const reviews = await github.reviews(work.repo, pr.number);
+    const reviewerLogins = [...config.reviewers.map((r) => r.login), ...(config.externalReviewers ?? [])];
+    const standing = readReviews(reviews, { head: pr.headSha, authorActor: config.authorActor, reviewerLogins }).standingChanges;
+    if (standing.length === 0) return;
+    const ids = standing.map((r) => r.id);
+    const inserted = store.enqueueOutbox({
+      key: `revise:${work.workId}@${pr.headSha}`, workId: work.workId, purpose: "revise",
+      payload: { repo: work.repo, number: pr.number, head: pr.headSha, reviews: ids },
+    });
+    if (!inserted) return;
+    store.setState(work.workId, "revising");
+    store.appendEvent(work.workId, "re-armed", { head: pr.headSha, reviews: ids, previousReason: work.blockedReason });
   }
 
   private queueReview(work: WorkRecord, number: number, head: string): void {

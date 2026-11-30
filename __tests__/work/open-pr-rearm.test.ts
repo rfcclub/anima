@@ -1,0 +1,153 @@
+/**
+ * A work that is blocked with a recorded pull request is not finished (issue #712): the reconciler accepts it when
+ * the pull request is merged, and re-arms one revise round when a review asked for changes on the current head and
+ * the block was a session or time limit.
+ */
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { loadWorkConfig } from "../../src/work/config";
+import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
+import { WorkStore } from "../../src/work/store";
+import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
+
+const HEAD1 = "a".repeat(40);
+const HEAD2 = "b".repeat(40);
+const url = "https://github.com/rfcclub/anima/pull/12";
+
+let store: WorkStore;
+let clock: number;
+let workId: string;
+
+const config: ReconcilerConfig = {
+  base: "master",
+  authorActor: "finn-gotako[bot]",
+  authorMeshIds: ["finn@anima"],
+  reviewers: [
+    { agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" },
+    { agent: "pia", meshId: "pia@anima", login: "pia-gotako[bot]" },
+  ],
+  retryBackoffMs: 60_000,
+};
+
+beforeEach(() => {
+  store = WorkStore.open(":memory:", { rootBase: "/w" });
+  clock = 1_000_000;
+  workId = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work.workId;
+  store.setState(workId, "running");
+});
+afterEach(() => store.close());
+
+function pr(over: Partial<PullRequestInfo> = {}): PullRequestInfo {
+  return {
+    repo: "rfcclub/anima", number: 12, url, state: "open", merged: false,
+    headSha: HEAD1, headRef: `work/7-${workId}`, baseRef: "master", body: "Closes #7", authorLogin: "finn-gotako[bot]",
+    mergeable: true, ...over,
+  };
+}
+
+function review(over: Partial<ReviewInfo> = {}): ReviewInfo {
+  return {
+    id: 1, state: "CHANGES_REQUESTED", commitId: HEAD1, authorLogin: "cleo-gotako[bot]", authorType: "Bot",
+    url: `${url}#pullrequestreview-1`, submittedAt: "2026-11-30T13:00:00Z", ...over,
+  };
+}
+
+class FakeGitHub implements WorkGitHub {
+  current: PullRequestInfo = pr();
+  reviewList: ReviewInfo[] = [];
+  checksList: CheckInfo[] = [];
+  async findPullRequest() { return this.current; }
+  async pullRequest() { return this.current; }
+  async reviews() { return this.reviewList; }
+  async checks() { return this.checksList; }
+  async unresolvedThreads() { return 0; }
+}
+
+class FakeMesh implements MeshEnqueuer {
+  byKey = new Map<string, { id: string; input: Record<string, any> }>();
+  async enqueue(input: Record<string, any>) {
+    let job = this.byKey.get(input.idempotencyKey);
+    if (!job) { job = { id: `job-${this.byKey.size + 1}`, input }; this.byKey.set(input.idempotencyKey, job); }
+    return { id: job.id };
+  }
+  async confirm() {}
+  jobs(type: string) { return [...this.byKey.values()].filter((job) => job.input.type === type); }
+}
+
+function make() {
+  const github = new FakeGitHub();
+  const mesh = new FakeMesh();
+  return { github, mesh, reconciler: new Reconciler({ store, github, mesh, config, now: () => clock }) };
+}
+
+/** A work blocked after a review round, with the pull request recorded on HEAD1. */
+function blockedWork(reason = "sessions exhausted (2 of 2 used)", head = HEAD1): void {
+  store.recordPullRequest(workId, { number: 12, head, url });
+  store.setState(workId, "blocked", reason);
+}
+
+describe("a blocked work with a recorded pull request", () => {
+  test("is accepted when the pull request was merged, even with no recorded approval", async () => {
+    blockedWork();
+    const { github, reconciler } = make();
+    github.current = pr({ merged: true, state: "closed" });
+    await reconciler.tick();
+    const work = store.getWork(workId)!;
+    expect([work.state, work.blockedReason]).toEqual(["accepted", null]);
+    expect(store.listEvents(workId).some((event) => event.kind === "accepted")).toBe(true);
+  });
+
+  test("is re-armed for one revise round when a review asks for changes on the current head", async () => {
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("revising");
+    const revise = mesh.jobs("revise");
+    expect(revise.length).toBe(1);
+    expect(revise[0]!.input.target).toEqual({ repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD1 });
+    await reconciler.tick();
+    await reconciler.tick();
+    expect(mesh.jobs("revise").length).toBe(1);
+    expect(store.getWork(workId)!.state).toBe("revising");
+  });
+
+  test("stays blocked when the pull request is open but nothing asks for changes", async () => {
+    blockedWork();
+    const { mesh, reconciler } = make();
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toEqual([]);
+  });
+
+  test("is not re-armed for a block that is not a session or time limit", async () => {
+    blockedWork("approval changed");
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toEqual([]);
+  });
+
+  test("is not re-armed when the review asked for changes on a head that is no longer current", async () => {
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review({ commitId: HEAD1 })];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toEqual([]);
+  });
+
+  test("stays blocked when the pull request was closed without a merge, without writing the same block every tick", async () => {
+    blockedWork();
+    const { github, reconciler } = make();
+    github.current = pr({ state: "closed" });
+    await reconciler.tick();
+    await reconciler.tick();
+    const work = store.getWork(workId)!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("closed without merge");
+    expect(store.listEvents(workId).filter((event) => event.kind === "not-accepted").length).toBe(1);
+  });
+});
