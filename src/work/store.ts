@@ -289,8 +289,25 @@ function toOutbox(r: Row): OutboxEntry {
   };
 }
 
+/**
+ * A bounded reason code for a blocked outcome: the clause before the first colon, lowercased and cut to 60
+ * characters. Raw error text and anything a model wrote must never be persisted, but the leading clause is the
+ * lane's own wording ("approval changed", "sessions exhausted (...)").
+ */
+export function boundedReason(reason: string | null): string | null {
+  if (!reason) return null;
+  const head = reason.split(":")[0]!.trim().toLowerCase();
+  if (head.length === 0) return null;
+  return head.length > 60 ? head.slice(0, 60) : head;
+}
+
+/** A nullable numeric column, read as a number or as absent. Nothing else is coerced to a number. */
+function numOrNull(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
 function toSessionTelemetry(r: Row): SessionTelemetry {
-  const num = (v: unknown) => (v === null || v === undefined ? null : (v as number));
+  const num = numOrNull;
   return {
     sessionId: r.session_id as string,
     workId: r.work_id as string,
@@ -320,7 +337,7 @@ function toSessionTelemetry(r: Row): SessionTelemetry {
 }
 
 function toOutcomeTelemetry(r: Row): WorkOutcomeTelemetry {
-  const num = (v: unknown) => (v === null || v === undefined ? null : (v as number));
+  const num = numOrNull;
   return {
     workId: r.work_id as string,
     author: r.author as string,
@@ -596,6 +613,48 @@ export class WorkStore {
     const reason = state === "blocked" ? (blockedReason ?? "blocked") : null;
     this.db.run("UPDATE works SET state = ?, blocked_reason = ?, updated_at = ? WHERE work_id = ?", [state, reason, this.stamp(), workId]);
     this.writeEvent(workId, "state", { state, reason });
+    // Telemetry (rfcclub/anima#715) rides along the one transition choke point. It is additive and never affects the
+    // transition: a failure here is invisible to the caller, and a later transition replaces the stored outcome.
+    try {
+      this.recordOutcomeIfTerminal(workId, state, reason);
+    } catch {
+      /* telemetry never fails a state change */
+    }
+  }
+
+  /** The current outcome of a work that has not ended, or a final one; null for a running or queued work. */
+  private recordOutcomeIfTerminal(workId: string, state: WorkState, reason: string | null): void {
+    if (state !== "accepted" && state !== "blocked") return;
+    const work = this.getWork(workId);
+    if (!work) return;
+    const sessions = this.listSessionTelemetry({}).filter((row) => row.workId === workId);
+    const events = this.listEvents(workId);
+    const at = (kind: string): string | null => {
+      const event = events.find((e) => e.kind === kind);
+      return event ? event.at : null;
+    };
+    const created = at("created");
+    const pr = at("pull-request");
+    const merge = state === "accepted" ? (events.at(-1)?.at ?? null) : null;
+    const elapsed = (from: string | null, to: string | null): number | null => {
+      if (!from || !to) return null;
+      const ms = Date.parse(to) - Date.parse(from);
+      return Number.isFinite(ms) && ms >= 0 ? ms : null;
+    };
+    const costs = sessions.map((row) => row.costUsd).filter((v): v is number => v !== null);
+    this.recordOutcomeTelemetry({
+      workId,
+      author: work.author,
+      state,
+      reason: state === "blocked" ? boundedReason(reason) : null,
+      at: merge ?? this.stamp(),
+      sessions: sessions.length,
+      wallMs: sessions.reduce((sum, row) => sum + row.wallMs, 0),
+      costUsd: costs.length === 0 ? null : Math.round(costs.reduce((sum, v) => sum + v, 0) * 10000) / 10000,
+      approvalToPrMs: elapsed(created, pr),
+      approvalToMergeMs: merge ? elapsed(created, merge) : null,
+      reviewRounds: events.filter((event) => event.kind === "changes-requested").length,
+    });
   }
 
   /** Blocks a work that is not already finished or blocked; keeps an earlier blocked reason. */
@@ -1105,22 +1164,30 @@ export class WorkStore {
 
   // ---- telemetry (rfcclub/anima#715) --------------------------------------------
 
-  /** Writes a session's telemetry once; the first record wins, a repeat is ignored. */
-  recordSessionTelemetry(record: SessionTelemetry): void {
-    this.db.run(
-      `INSERT OR IGNORE INTO work_session_telemetry
-         (session_id, work_id, no, author, adapter, model, kind, at, wall_ms, model_ms, model_calls,
-          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, iterations, stop_cause,
-          commits, files_changed, tests_run, tests_passed, opened_pr, updated_pr)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        record.sessionId, record.workId, record.no, record.author, record.adapter, record.model, record.kind, record.at,
-        record.wallMs, record.modelMs, record.modelCalls, record.inputTokens, record.outputTokens,
-        record.cacheReadTokens, record.cacheWriteTokens, record.costUsd, record.iterations, record.stopCause,
-        record.commits, record.filesChanged, record.testsRun, record.testsPassed,
-        record.openedPr ? 1 : 0, record.updatedPr ? 1 : 0,
-      ],
-    );
+  /**
+   * Writes a session's telemetry once; a repeat is ignored. Returns false when the write failed: telemetry never
+   * throws into a session, so a caller logs the failure and the session result is unchanged.
+   */
+  recordSessionTelemetry(record: SessionTelemetry): boolean {
+    try {
+      this.db.run(
+        `INSERT OR IGNORE INTO work_session_telemetry
+           (session_id, work_id, no, author, adapter, model, kind, at, wall_ms, model_ms, model_calls,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, iterations, stop_cause,
+            commits, files_changed, tests_run, tests_passed, opened_pr, updated_pr)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          record.sessionId, record.workId, record.no, record.author, record.adapter, record.model, record.kind, record.at,
+          record.wallMs, record.modelMs, record.modelCalls, record.inputTokens, record.outputTokens,
+          record.cacheReadTokens, record.cacheWriteTokens, record.costUsd, record.iterations, record.stopCause,
+          record.commits, record.filesChanged, record.testsRun, record.testsPassed,
+          record.openedPr ? 1 : 0, record.updatedPr ? 1 : 0,
+        ],
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   getSessionTelemetry(sessionId: string): SessionTelemetry | null {
@@ -1139,17 +1206,48 @@ export class WorkStore {
       .map(toSessionTelemetry);
   }
 
-  /** Writes a work's outcome once; the first record wins. */
-  recordOutcomeTelemetry(record: WorkOutcomeTelemetry): void {
-    this.db.run(
-      `INSERT OR IGNORE INTO work_outcomes
-         (work_id, author, state, reason, at, sessions, wall_ms, cost_usd, approval_to_pr_ms, approval_to_merge_ms, review_rounds)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        record.workId, record.author, record.state, record.reason, record.at, record.sessions, record.wallMs,
-        record.costUsd, record.approvalToPrMs, record.approvalToMergeMs, record.reviewRounds,
-      ],
-    );
+  /**
+   * Marks the ended session that opened (or updated) the work's pull request. A flag is only ever raised, never
+   * cleared: the session that published is the one the work's PR event followed.
+   */
+  markSessionPullRequest(sessionId: string, kind: "opened" | "updated"): boolean {
+    try {
+      this.db.run(
+        `UPDATE work_session_telemetry SET opened_pr = CASE WHEN ? = 'opened' THEN 1 ELSE opened_pr END,
+           updated_pr = CASE WHEN ? = 'updated' THEN 1 ELSE updated_pr END WHERE session_id = ?`,
+        [kind, kind, sessionId],
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Writes a work's current outcome, replacing an earlier one. A recoverable `blocked` snapshot is not final, so the
+   * stored row always describes where the work stands now; a later accepted or closed result overwrites it.
+   * Returns false when the write failed, never throwing into the transition that produced it.
+   */
+  recordOutcomeTelemetry(record: WorkOutcomeTelemetry): boolean {
+    try {
+      this.db.run(
+        `INSERT INTO work_outcomes
+           (work_id, author, state, reason, at, sessions, wall_ms, cost_usd, approval_to_pr_ms, approval_to_merge_ms, review_rounds)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(work_id) DO UPDATE SET
+           author = excluded.author, state = excluded.state, reason = excluded.reason, at = excluded.at,
+           sessions = excluded.sessions, wall_ms = excluded.wall_ms, cost_usd = excluded.cost_usd,
+           approval_to_pr_ms = excluded.approval_to_pr_ms, approval_to_merge_ms = excluded.approval_to_merge_ms,
+           review_rounds = excluded.review_rounds`,
+        [
+          record.workId, record.author, record.state, record.reason, record.at, record.sessions, record.wallMs,
+          record.costUsd, record.approvalToPrMs, record.approvalToMergeMs, record.reviewRounds,
+        ],
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   getOutcomeTelemetry(workId: string): WorkOutcomeTelemetry | null {
