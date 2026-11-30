@@ -267,6 +267,9 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
     publishFallback, treeRead: gitInTree,
+    // The commits and files each session added are measured from the host's recorded base commit; a work without
+    // one records no tree facts rather than a guess.
+    baseSha: (work) => { try { return hostBaseSha()(work); } catch { return null; } },
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),
   });
 }

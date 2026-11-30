@@ -372,6 +372,9 @@ export class WorkStore {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     const db = new Database(path);
     db.run("PRAGMA busy_timeout = 500");
+    // The telemetry tables and the work log declare their parents by `REFERENCES`; enforce them so a record can
+    // never point at a session or work that does not exist (rfcclub/anima#715).
+    db.run("PRAGMA foreign_keys = ON");
     if (path !== ":memory:") db.run("PRAGMA journal_mode = WAL");
     return new WorkStore(db, options);
   }
@@ -1045,8 +1048,17 @@ export class WorkStore {
   // ---- pull request and outbox -------------------------------------------------
 
   recordPullRequest(workId: string, pr: { number: number; head: string; url: string }): void {
+    const hadPullRequest = this.getWork(workId)?.prNumber != null;
     this.db.run("UPDATE works SET pr_number = ?, pr_head = ?, pr_url = ?, updated_at = ? WHERE work_id = ?", [pr.number, pr.head, pr.url, this.stamp(), workId]);
     this.writeEvent(workId, "pull-request", { number: pr.number, head: pr.head });
+    // The session that just ended published this pull request: its telemetry record says so. A missing record is not
+    // an error — telemetry never affects a work transition.
+    try {
+      const latest = this.latestEndedSession(workId);
+      if (latest) this.markSessionPullRequest(latest.sessionId, hadPullRequest ? "updated" : "opened");
+    } catch {
+      /* telemetry never fails a transition */
+    }
   }
 
   setStartJob(workId: string, jobId: string): void {
