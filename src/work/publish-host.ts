@@ -37,6 +37,11 @@ export interface HostPublishInput {
   work: WorkRecord;
   stopCause: "deadline" | "max_reached";
   issue: { title: string; body: string };
+  /**
+   * A start-work commits on the recorded base and opens the draft pull request; a revise commits on the recorded pull
+   * request head and pushes it onto the existing pull request, opening nothing (rfcclub/anima#712). Defaults to a start-work.
+   */
+  kind?: "start-work" | "revise";
   /** Throws when this writer lost the lease or the generation. A throw propagates; the guard must stay failed once it has failed. */
   guard: () => Promise<void>;
 }
@@ -91,10 +96,18 @@ function existsInTree(tree: string, path: string): boolean {
   }
 }
 
+/** The head a revise must build on: the recorded pull request head, or a throw (there is nothing to publish onto). */
+function recordedPrHead(work: WorkRecord): string {
+  const head = work.prHead?.toLowerCase();
+  if (!head || !/^[0-9a-f]{40}$/.test(head)) throw new Error("a revise needs the recorded pull request head");
+  return head;
+}
+
 export function createHostPublish(deps: HostPublishDeps): (input: HostPublishInput) => Promise<HostRunResult> {
   const spawn = deps.spawnGit ?? spawnGitSync;
   return (input) => {
     const { work } = input;
+    const kind = input.kind ?? "start-work";
     const tree = join(work.root, "tree");
     const authorGitDir = join(work.root, "git");
     const bare = `${work.root}.push.git`;
@@ -112,13 +125,16 @@ export function createHostPublish(deps: HostPublishDeps): (input: HostPublishInp
 
     return runHostPublish({
       guard: input.guard,
+      kind,
       issueTitle: input.issue.title,
       fetchBase: () => {
         if (!existsSync(bare)) plain(["init", "--bare", "-q", "--template=", bare]);
         mkdirSync(emptyHooks, { recursive: true });
         // The hooks directory must stay empty: anything in it would run as a hook. Fail closed rather than trust what is there.
         if (readdirSync(emptyHooks).length > 0) throw new Error("hooks directory is not empty");
-        base = deps.baseSha(work);
+        // A revise pushes a new commit on top of the head the reviewer looked at: that head is what the host commit
+        // parents on and what the judged snapshot is taken against. A start-work uses the commit it branched from.
+        base = kind === "revise" ? recordedPrHead(work) : deps.baseSha(work);
         fetchBase(plain, { bare, authorGitDir, base });
         iso = isolatedGit({ gitDir: bare, indexFile: join(bare, "host-index"), tree, emptyHooksDir: emptyHooks });
       },
@@ -158,7 +174,8 @@ export function createHostPublish(deps: HostPublishDeps): (input: HostPublishInp
       commit: (treeHash) => createHostCommit(run, { iso: iso!, treeHash, base, issue: work.issue, workId: work.workId }),
       recordBranch: (sha) => recordHostBranch(plain, { bare, branch: work.branch, sha }),
       push: () => deps.publisher.pushHostStaged(work, input.guard),
-      openDraftPr: (title, body) => deps.publisher.openDraftPr(work, { title, body }, input.guard),
+      // A revise has no pull request to open; leaving it out keeps that call unreachable.
+      ...(kind === "revise" ? {} : { openDraftPr: (title: string, body: string) => deps.publisher.openDraftPr(work, { title, body }, input.guard) }),
       // Read when the pull request text is built, after the judge has derived the command.
       get text() {
         return {

@@ -232,6 +232,37 @@ describe("createHostPublish (real Git)", () => {
     expect(r.testRuns).toHaveLength(0);
   });
 
+  test("SC-034 a revise commits onto the pull request head and pushes it without opening a pull request", async () => {
+    // The reviewer looked at this commit; the host commit must sit on top of it, never replace it.
+    writeFileSync(join(tree, "reviewed.txt"), "reviewed\n");
+    run(tree, ["add", "."]);
+    run(tree, [...COMMITTER, "commit", "-q", "-m", "reviewed head"]);
+    const prHead = run(tree, ["rev-parse", "HEAD"]).trim();
+    writeChange();
+    const r = rig();
+    const result = await createHostPublish(r.deps)({ ...input(), kind: "revise", work: { ...work, prHead } });
+
+    expect(result).toEqual({
+      published: true,
+      sha: r.pushed[0]!.branchSha,
+      prOutput: "",
+      checks: ["no-change", "outside-repo", "denied-path", "too-large", "secret-found", "tests", "tree-unchanged"],
+    });
+    expect(r.pushed).toHaveLength(1);
+    expect(r.pushed[0]!.parent).toBe(prHead);
+    expect(r.pushed[0]!.files.sort()).toEqual(["__tests__/x.test.ts", "base.txt", "reviewed.txt", "src/x.ts"]);
+    expect(r.prs).toHaveLength(0);
+  });
+
+  test("a revise without a recorded pull request head publishes nothing", async () => {
+    writeChange();
+    const r = rig();
+    const result = await createHostPublish(r.deps)({ ...input(), kind: "revise", work: { ...work, prHead: null } });
+
+    expect(result).toEqual({ published: false, reason: "error", pushed: false });
+    expect(r.pushed).toHaveLength(0);
+  });
+
   test("SC-023 a lost lease propagates and nothing is pushed", async () => {
     writeChange();
     const r = rig();

@@ -29,13 +29,15 @@ export interface PublishFallbackDeps {
   excludeGenerated?: boolean;
   /**
    * Publishes an uncommitted tree: the host judges it, commits it from its own repository and opens a draft pull
-   * request (publish-host.ts). Absent means a dirty tree is declined, as before. Only a limit-terminal start-work
-   * session in `deadline` or `max_reached` may use it.
+   * request (publish-host.ts). Absent means a dirty tree is declined, as before. Only a limit-terminal session in
+   * `deadline` or `max_reached` may use it: a start-work opens the pull request, a revise pushes onto the open one.
    */
   hostPublish?: (input: {
     work: WorkRecord;
     stopCause: "deadline" | "max_reached";
     issue: { title: string; body: string };
+    /** A revise commits onto the open pull request head and opens nothing (#712). Defaults to a start-work. */
+    kind?: "start-work" | "revise";
     guard: () => Promise<void>;
   }) => Promise<HostRunResult>;
 }
@@ -69,14 +71,18 @@ export interface PublishFallbackResult {
 
 /** SC-006: the tree was left uncommitted at the limit; the host judges, commits, pushes and opens the draft pull request. */
 async function publishFromHost(deps: PublishFallbackDeps, input: PublishFallbackInput): Promise<PublishFallbackResult> {
-  const { work } = input;
+  const { work, kind } = input;
   const guard = input.guard ?? (() => {});
   // The model may already have opened the pull request (SC-025): leave it to the normal flow, never open a second one.
-  if (await deps.findPullRequest(work.repo, work.branch)) return { published: false, reason: "pull request already exists" };
+  // A revise publishes onto that pull request, so its existence is the point, not a decline (#712).
+  if (kind !== "revise" && await deps.findPullRequest(work.repo, work.branch)) {
+    return { published: false, reason: "pull request already exists" };
+  }
   const issue = await deps.issue(work.repo, work.issue);
   const result = await deps.hostPublish!({
     work,
     stopCause: input.stopCause as "deadline" | "max_reached",
+    kind,
     issue,
     guard: async () => { if (input.settledGuard) await input.settledGuard(); guard(); },
   });
@@ -113,7 +119,7 @@ export async function publishCommittedWork(
     ? gitWithGeneratedExcludes(deps.git, tree, statusArgs)
     : deps.git(tree, statusArgs);
   if (status.trim() !== "") {
-    const hostMayPublish = deps.hostPublish && input.limitTerminal === true && kind === "start-work" &&
+    const hostMayPublish = deps.hostPublish && input.limitTerminal === true &&
       (input.stopCause === "deadline" || input.stopCause === "max_reached");
     if (!hostMayPublish) return { published: false, reason: "working tree is not clean" };
     return publishFromHost(deps, input);
