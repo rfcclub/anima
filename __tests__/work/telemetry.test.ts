@@ -427,6 +427,26 @@ describe("the lane report aggregates the stored records (AC-3)", () => {
     expect(() => readLaneReport(dbPath, { since: "not a date" })).toThrow(RangeError);
   });
 
+  test("a row whose stop cause is missing is counted as an unknown non-deadline row, not dropped", () => {
+    // A record written before the stop cause was known, or read back from a row that lost it: the row still counts in
+    // the denominator and its cause is the enumerated `unknown`, never the string "undefined".
+    const base: SessionTelemetry = {
+      sessionId: "s1", workId: WORK, no: 1, author: "finn", adapter: "loop", model: "agnes-3.0-flash",
+      kind: "start-work", at: "2026-06-01T00:00:00.000Z", wallMs: 60_000, modelMs: null, modelCalls: null,
+      inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null, costUsd: null, iterations: 1,
+      stopCause: "deadline", commits: null, filesChanged: null, testsRun: null, testsPassed: null,
+      openedPr: false, updatedPr: false,
+    };
+    const report = buildLaneReport(
+      [base, { ...base, sessionId: "s2", stopCause: undefined as unknown as string }],
+      [],
+    );
+    const loop = report.perAdapter.find((a) => a.key === "loop")!;
+    expect(loop.sessions).toBe(2);
+    expect(loop.stopCauses).toEqual({ deadline: 1, unknown: 1 });
+    expect(loop.deadlineShare).toBe(0.5);
+  });
+
   test("the report is a pure aggregation of the records it is given, and prefers no rows over guesses", () => {
     expect(buildLaneReport([], [], {})).toEqual({
       window: {}, perAdapter: [], perAuthor: [], perModel: [],

@@ -146,6 +146,19 @@ test("a work pinned to an extra author since removed from the config resolves no
   }
 });
 
+test("a session a restart closed is recorded with the adapter it ran, not the loop default", () => {
+  const store = WorkStore.open(":memory:", { rootBase: "/w" });
+  const w = store.createWork({ repo: "a/x", issue: 4, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({ externalAdapter: "low" }) }).work;
+  const reserved = store.reserveSession(w.workId, { jobId: "j", claimId: "c" }, "low");
+  if (!reserved.ok) throw new Error(reserved.reason);
+  // The host dies mid-session: recovery closes it and the runtime records it (rfcclub/anima#715).
+  buildWorkRuntime(config, { ...fakes(store), baseSha: () => null } as never);
+  const rows = store.listSessionTelemetry();
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ sessionId: reserved.session.sessionId, adapter: "low", stopCause: "unknown" });
+  store.close();
+});
+
 test("a revise session a restart closed is recorded as revise, not start-work", () => {
   const store = WorkStore.open(":memory:", { rootBase: "/w" });
   const w = store.createWork({ repo: "a/x", issue: 3, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work;

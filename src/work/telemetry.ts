@@ -260,7 +260,10 @@ function aggregate(sessions: SessionTelemetry[], keyOf: (r: SessionTelemetry) =>
     let wallMs = 0, modelMs = 0, modelCalls = 0;
     let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost = 0;
     for (const r of rows) {
-      stopCauses[r.stopCause] = (stopCauses[r.stopCause] ?? 0) + 1;
+      // Every row counts in the denominator. A row whose cause was never observed is the enumerated `unknown`, so it
+      // is a non-deadline row rather than a missing key that would inflate the deadline share.
+      const cause = r.stopCause || "unknown";
+      stopCauses[cause] = (stopCauses[cause] ?? 0) + 1;
       wallMs += r.wallMs;
       modelMs += r.modelMs ?? 0;
       modelCalls += r.modelCalls ?? 0;
