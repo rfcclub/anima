@@ -536,6 +536,31 @@ describe("MeshJobConsumer: a written review is posted (#725)", () => {
     expect(jobs.reports).toEqual([{ outcome: "failed" }]);
     expect(lines.some((line) => line.includes("stale-head"))).toBe(true);
   });
+
+  test("a head that moves while the diff is read fails stale-head before the turn, so the diff and the checkout are one revision", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    // The first read is the claim's head; the pull request moves to a new revision while the diff is being fetched.
+    let reads = 0;
+    const gh = github();
+    const ghMoving: GitHubReader = {
+      ...world.gh,
+      async pullRequest(repo, pr) {
+        reads += 1;
+        return reads === 1
+          ? { headSha: "abc1234def5678abc1234def5678abc1234def56", state: "open", merged: false, title: "Queue", body: "", author: "example-author" }
+          : { headSha: "fff9999def5678abc1234def5678abc1234def56", state: "open", merged: false, title: "Queue", body: "", author: "example-author" };
+      },
+      async diff() { await gh.diff(); return "diff --git a/src/a.ts b/src/a.ts\n+x\n"; },
+    };
+    const t = textTurn("Reviewer: jade\nAPPROVE\nNo findings");
+    const { c, lines } = consumerWith(jobs, ghMoving, t as unknown as FakeTurn, { postReview: world.postReview });
+    await c.tick();
+    expect(t.calls).toEqual([]);
+    expect(world.calls).toEqual([]);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("stale-head"))).toBe(true);
+  });
 });
 
 describe("parseReviewText", () => {

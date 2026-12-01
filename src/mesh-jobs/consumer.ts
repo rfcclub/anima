@@ -266,9 +266,18 @@ export class MeshJobConsumer {
         } catch (error) {
           this.log("error", "mesh job review tree unavailable", { agent: worker.agent, claimId: claim.id, repo, error: redactSecrets(errorText(error)) });
         }
+        const diff = await this.options.github.diff(repo, number);
+        // The diff, the checkout and the prompt name one revision: if the pull request moved while the diff was
+        // fetched, this job's head is stale and a review written now would describe code that is no longer there
+        // (#725).
+        const atDiff = await this.options.github.pullRequest(repo, number);
+        if (!sameHead(atDiff.headSha, headSha)) {
+          this.log("info", "mesh job head is stale", { agent: worker.agent, claimId: claim.id, jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
+          return failed("stale-head", { jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
+        }
         const message = buildReviewMessage({
           agent: worker.agent, repo, pr: number, headSha, title: pr.title, author: pr.author,
-          diff: await this.options.github.diff(repo, number),
+          diff,
           intent: await this.linkedIntent(repo, pr.body),
           readable: Boolean(tree),
         });
