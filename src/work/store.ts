@@ -15,7 +15,6 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from "./config";
-import { cleanExceptExcluded } from "./stops";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -733,7 +732,7 @@ export class WorkStore {
         if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(stop.head)) {
           throw new Error("recovery refused: checkpoint head is unavailable");
         }
-        if (!cleanExceptExcluded(stop.status)) {
+        if (stop.status.trim() !== "") {
           throw new Error("recovery refused: dirty checkpoint contents cannot be verified from Git status");
         }
         const checked = input.check(work);
@@ -776,7 +775,7 @@ export class WorkStore {
           latest.generation !== work.generation || latest.endedUnknown || !latest.stopCause ||
           !stop || stop.workId !== work.workId || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
           stop.stopCause === "unknown" || stop.stopCause === "interrupted" || stop.stopCause !== latest.stopCause ||
-          stop.head.toLowerCase() !== input.head || !cleanExceptExcluded(stop.status)) {
+          stop.head.toLowerCase() !== input.head || stop.status.trim() !== "") {
         throw new Error("retry refused: there is no matching trusted, stopped checkpoint");
       }
       if (work.caps.maxSessions <= work.sessionsUsed || this.wallSpent(work, work.caps.workWallMs)) {

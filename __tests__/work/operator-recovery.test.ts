@@ -153,6 +153,19 @@ describe("explicit blocked-work recovery", () => {
     expect(store.listEvents(WORK)).toEqual(events);
   });
 
+  test("refuses a stop whose status holds only ignored paths (#682 revision)", async () => {
+    ended();
+    const before = store.getWork(WORK);
+    const events = store.listEvents(WORK);
+    // The limit checkpoint records ignored paths too, so an ignored-only status does not make a checkpoint dirty there.
+    // Operator recovery is not that path: it keeps the strict predicate, so an ignored-only stop is still refused.
+    const db = new Database(dbPath);
+    try { db.run("UPDATE work_stops SET status = '!! node_modules/pkg/package.json' WHERE work_id = ?", [WORK]); } finally { db.close(); }
+    await expect(recover({ maxSessions: 2 })).rejects.toThrow(/dirty|contents/i);
+    expect(store.getWork(WORK)).toEqual(before);
+    expect(store.listEvents(WORK)).toEqual(events);
+  });
+
   test("refuses a held supervisor lock", async () => {
     const work = create();
     store.setState(WORK, "blocked", "preflight");
