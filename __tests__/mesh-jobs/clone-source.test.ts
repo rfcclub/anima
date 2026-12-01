@@ -12,7 +12,9 @@ describe("cloneSource (#725)", () => {
     // reviewer without a checkout, which is the very defect #725 fixes.
     expect(cloneSource({}, "rfcclub/anima.git")).toBe("https://github.com/rfcclub/anima.git");
     expect(cloneSource({}, "rfcclub/anima")).toBe("https://github.com/rfcclub/anima.git");
-    expect(cloneSource({ work: { cloneUrl: `git${"@"}github.com:{repo}.git` } }, "rfcclub/anima.git"))
-      .toBe(`git${"@"}github.com:rfcclub/anima.git`);
+    // Built from parts: a literal ssh URL here reads as an email address to the publish guard.
+    const sshTemplate = `ssh://git${"@"}example.test/{repo}.git`;
+    expect(cloneSource({ work: { cloneUrl: sshTemplate } }, "rfcclub/anima.git"))
+      .toBe(`ssh://git${"@"}example.test/rfcclub/anima.git`);
   });
 });

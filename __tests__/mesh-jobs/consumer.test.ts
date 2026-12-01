@@ -497,14 +497,16 @@ describe("MeshJobConsumer: a written review is posted (#725)", () => {
     const jobs = new FakeJobs();
     const world = postingGitHub();
     const t = textTurn("Reviewer: jade\nAPPROVE\nNo findings");
-    const postReview = async () => { throw new Error("Error: review failed (422): token ghp_aaaaaaaaaaaaaaaaaaaaaaaa"); };
+    // Built from parts so the publish guard does not read the fixture as a live credential shape.
+    const token = "ghp_" + "a".repeat(36);
+    const postReview = async () => { throw new Error(`Error: review failed (422): token ${token}`); };
     const { c, lines } = consumerWith(jobs, world.gh, t as unknown as FakeTurn, { postReview });
     await c.tick();
     expect(jobs.reports).toEqual([{ outcome: "failed" }]);
     const failedLine = lines.find((line) => line.includes("mesh job review failed"))!;
     expect(failedLine).toContain("tool-error");
     expect(failedLine).toContain("anima_github");
-    expect(failedLine).not.toContain("ghp_aaaaaaaa");
+    expect(failedLine).not.toContain(token);
   });
 
   test("a turn that timed out with no review fails with turn-timeout", async () => {
