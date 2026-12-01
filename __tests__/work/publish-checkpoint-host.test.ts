@@ -190,6 +190,30 @@ describe("createHostCheckpoint (real Git)", () => {
     expect(run(tree, ["status", "--porcelain"]).trim().split("\n").every((entry) => entry.startsWith("?? "))).toBe(true);
   });
 
+  test("a failure after the branch moved leaves the commit on it and the recorded sha is passed on", async () => {
+    writeChange();
+    const recorded: string[] = [];
+    let failed = false;
+    // The adoption holds the injection point: the branch has moved to the checkpoint, then the reset of the work tree
+    // fails. The adoption is half done, but the commit is on the branch and the host recorded its sha before moving it.
+    const wrap = (argv: string[]): string[] => {
+      if (!failed && argv.includes("reset")) {
+        failed = true;
+        throw new Error("git reset failed (128)");
+      }
+      return argv;
+    };
+    const result = await createHostCheckpoint({ baseSha: () => base, denyReadRoots: [], wrap,
+      stagingWrap: (argv) => argv })({ ...input(), onCommitted: (sha: string) => { recorded.push(sha); } });
+
+    expect(failed).toBe(true);
+    expect(result).toMatchObject({ checked: false, pushed: false });
+    expect(recorded).toHaveLength(1);
+    // The commit the caller recorded is exactly the one the work branch holds, so reconciliation can adopt it.
+    expect(run(tree, ["rev-parse", "refs/heads/work/7-w0123456"]).trim()).toBe(recorded[0]!);
+    expect(run(tree, ["merge-base", "--is-ancestor", recorded[0]!, "refs/heads/work/7-w0123456"]).trim()).toBe("");
+  });
+
   test("the staging commands do not run under the work-root-only profile", async () => {
     writeChange();
     const staging: string[][] = [];

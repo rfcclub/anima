@@ -14,7 +14,7 @@ import { WorkStore } from "../../src/work/store";
 import { createWorkHandler, type SessionExecutor, type SessionResult } from "../../src/work/consumer";
 import { issueDigest12 } from "../../src/work/approval";
 import { loadWorkConfig } from "../../src/work/config";
-import { checkContinuation, createStopRecorder, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_PENDING, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "../../src/work/stops";
+import { checkContinuation, createStopRecorder, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "../../src/work/stops";
 
 const BODY = "Intent body v1";
 const DIGEST = issueDigest12(BODY);
@@ -457,6 +457,26 @@ describe("limit checkpoint adoption reconciliation (#682 revision)", () => {
     expect(store.getWork(WORK)!.state).toBe("blocked");
     expect(store.getWork(WORK)!.blockedReason).toContain("cannot be read");
     expect(store.listEvents(WORK).some((event) => event.kind === LIMIT_CHECKPOINT)).toBe(false);
+  });
+
+  test("a branch rewound to the old head after the commit was recorded is still adopted", () => {
+    const { session } = pendingAdoption();
+    // The host made the commit and recorded it, then the branch was moved back to the old head by another actor: the
+    // head alone cannot show the adoption, but the recorded commit is proof that the checkpoint exists.
+    store.appendEvent(WORK, LIMIT_CHECKPOINT_COMMITTING, { sha: NEXT, sessionId: session.sessionId, stopCause: "max_reached" });
+
+    expect(reconcileLimitCheckpoints(store, tree(HEAD, " M src/a.ts\n"))).toEqual({ adopted: [WORK], refused: [] });
+    expect(store.listEvents(WORK).filter((event) => event.kind === LIMIT_CHECKPOINT).map((event) => event.detail))
+      .toEqual([{ sha: NEXT, sessionId: session.sessionId, stopCause: "max_reached" }]);
+    expect(store.getWork(WORK)!.state).toBe("checkpointed");
+  });
+
+  test("a committing record written for another session is no proof", () => {
+    const { session } = pendingAdoption();
+    store.appendEvent(WORK, LIMIT_CHECKPOINT_COMMITTING, { sha: NEXT, sessionId: `${session.sessionId}-other`, stopCause: "max_reached" });
+
+    expect(reconcileLimitCheckpoints(store, tree(HEAD, " M src/a.ts\n"))).toEqual({ adopted: [], refused: [WORK] });
+    expect(store.getWork(WORK)!.state).toBe("blocked");
   });
 
   test("a work with no pending adoption is left alone", () => {
