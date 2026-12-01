@@ -1,19 +1,21 @@
 /**
  * anima#711: one shared definition of host-generated files, used by host publish, stop recording and operator
  * recovery. Generated files are reproducible, so they never make a checkpoint dirty and never block recovery;
- * every other path still blocks.
+ * every other path still blocks. The classifier is checked against real Git fixtures, so it cannot drift from
+ * the policy Git itself applies.
  */
 
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { TreeRead } from "../../src/work/stops";
 import {
   HOST_GENERATED_PATTERNS,
   isCleanStopStatus,
   isHostGeneratedPath,
-  removeGeneratedPaths,
+  planGeneratedCleanup,
+  removePlannedGeneratedPaths,
   withoutGeneratedStatus,
 } from "../../src/work/generated-excludes";
 
@@ -23,36 +25,42 @@ describe("host-generated files (anima#711)", () => {
   });
 
   test.each([
-    "node_modules/",
-    "node_modules",
-    "node_modules/x/i.js",
-    "tsconfig.tsbuildinfo",
-    "a/b/x.tsbuildinfo",
-    ".DS_Store",
-    ".DS_Store/",
-    "__pycache__/m.pyc",
-    "pkg/__pycache__/m.pyc",
-    ".venv/lib/x.py",
-  ])("matches generated path %p", (path) => {
-    expect(isHostGeneratedPath(path)).toBe(true);
+    ["node_modules/x/i.js", "file"],
+    ["tsconfig.tsbuildinfo", "file"],
+    ["a/b/x.tsbuildinfo", "file"],
+    [".DS_Store", "file"],
+    ["__pycache__/m.pyc", "file"],
+    ["pkg/__pycache__/m.pyc", "file"],
+    [".venv/lib/x.py", "file"],
+    ["a.pyc", "file"],
+    // `*.pyc` also covers a directory, exactly as gitignore does.
+    ["dircache.pyc/sub/f", "file"],
+  ] as const)("matches generated %p as a %s", (path, kind) => {
+    expect(isHostGeneratedPath(path, kind)).toBe(true);
   });
 
   test.each([
-    "",
-    "/",
-    ".",
-    "..",
-    "../x",
-    "a/../b.ts",
-    "state/",
-    "rooms/r1.json",
-    "src/a.ts",
-    "node_modules-file.txt",
-    "a.tsbuildinfo.bak",
-    "a.pyc.txt",
-    "node_modulesx/a.js",
-  ])("does not match other path %p", (path) => {
-    expect(isHostGeneratedPath(path)).toBe(false);
+    ["", "file"],
+    ["/", "file"],
+    [".", "file"],
+    ["..", "file"],
+    ["../x", "file"],
+    ["a/../b.ts", "file"],
+    ["state/s.json", "file"],
+    ["rooms/r1.json", "file"],
+    ["src/a.ts", "file"],
+    ["node_modules-file.txt", "file"],
+    ["a.tsbuildinfo.bak", "file"],
+    ["a.pyc.txt", "file"],
+    ["node_modulesx/a.js", "file"],
+    // A regular file named like a directory pattern is not generated (gitignore's trailing-slash rule).
+    ["node_modules", "file"],
+    [".venv", "file"],
+    ["__pycache__", "file"],
+    // A directory named like a suffix pattern is generated, but `.DS_Store` is a plain file pattern.
+    [".DS_Store", "directory"],
+  ] as const)("does not match other %p as a %s", (path, kind) => {
+    expect(isHostGeneratedPath(path, kind)).toBe(false);
   });
 
   test("status filtering drops only untracked generated entries, byte for byte otherwise", () => {
@@ -63,6 +71,8 @@ describe("host-generated files (anima#711)", () => {
     expect(withoutGeneratedStatus('?? "a b/node_modules/x i.js"\n')).toBe('?? "a b/node_modules/x i.js"\n');
     // A tracked change to a generated-looking path is still a change.
     expect(withoutGeneratedStatus(" M node_modules/x/i.js\n")).toBe(" M node_modules/x/i.js\n");
+    // A bare directory-named file is a file, not a generated directory.
+    expect(withoutGeneratedStatus("?? node_modules\n")).toBe("?? node_modules\n");
     expect(withoutGeneratedStatus("")).toBe("");
   });
 
@@ -75,44 +85,77 @@ describe("host-generated files (anima#711)", () => {
   });
 });
 
-describe("removing untracked generated paths before recovery verification (anima#711)", () => {
-  function treeWith(paths: string[]): { tree: string; read: TreeRead } {
-    const tree = realpathSync(mkdtempSync(join(tmpdir(), "generated-remove-")));
+describe("planning and removing untracked generated paths for explicit recovery (anima#711)", () => {
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+
+  /** A throwaway repository plus real, sandbox-free Git reads: the classifier must agree with Git itself. */
+  function repo(paths: readonly string[], ignored: readonly string[]): {
+    tree: string;
+    read: TreeRead;
+    sh: (args: string[]) => string;
+  } {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "generated-plan-")));
+    const tree = join(root, "tree");
+    mkdirSync(tree);
+    const sh = (args: string[]): string => {
+      const r = Bun.spawnSync(["git", ...args], { cwd: tree, env: { ...env, HOME: root } });
+      if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+      return r.stdout.toString();
+    };
+    sh(["init", "-q", "-b", "main"]);
+    sh(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
+    if (ignored.length) writeFileSync(join(tree, ".gitignore"), `${ignored.join("\n")}\n`);
     for (const path of paths) {
-      mkdirSync(join(tree, dirname(path)), { recursive: true });
+      mkdirSync(join(tree, path, ".."), { recursive: true });
       writeFileSync(join(tree, path), "generated\n");
     }
-    // `ls-files --others -z` lists ignored files too, exactly as the recovery check sees them.
-    return { tree, read: (_tree, args) => (args.includes("--others") ? paths.map((path) => `${path}\0`).join("") : "") };
+    const read: TreeRead = (_at, args) => sh(args);
+    return { tree, read, sh };
   }
 
-  test("removes only the generated paths, and reports them", () => {
-    const { tree, read } = treeWith(["node_modules/x/i.js", "tsconfig.tsbuildinfo", "pending.txt", "src/a.ts"]);
+  test("plans exactly the paths Git calls host-generated, ignored directory or not", () => {
+    const { tree, read } = repo(
+      ["node_modules/x/i.js", "tsconfig.tsbuildinfo", "a.pyc", "__pycache__/m.pyc", ".DS_Store",
+       "pending.txt", "state/s.json", "node_modulesfile"],
+      ["node_modules/", "state/", "tsconfig.tsbuildinfo"],
+    );
     try {
-      expect(removeGeneratedPaths(tree, read)).toEqual(["node_modules/x/i.js", "tsconfig.tsbuildinfo"]);
+      // `node_modules/` is listed in the repository's own .gitignore, so Git hides it from plain status; the
+      // plan still finds it. A repository's own ignored `state/` is never the host's to remove.
+      const expected = [".DS_Store", "__pycache__/m.pyc", "a.pyc", "node_modules/x/i.js", "tsconfig.tsbuildinfo"];
+      expect(planGeneratedCleanup(tree, read)).toEqual(expected);
+      expect(removePlannedGeneratedPaths(tree, planGeneratedCleanup(tree, read))).toEqual(expected);
+      // Git lists the files under a generated directory individually; the empty directory it leaves is invisible
+      // to Git, so it never blocks the checkpoint either.
       expect(existsSync(join(tree, "node_modules", "x", "i.js"))).toBe(false);
-      expect(existsSync(join(tree, "tsconfig.tsbuildinfo"))).toBe(false);
-      // Everything else is left for the unchanged tree check to refuse.
       expect(existsSync(join(tree, "pending.txt"))).toBe(true);
-      expect(existsSync(join(tree, "src", "a.ts"))).toBe(true);
+      expect(existsSync(join(tree, "state", "s.json"))).toBe(true);
+      expect(existsSync(join(tree, "node_modulesfile"))).toBe(true);
+    } finally { rmSync(tree, { recursive: true, force: true }); }
+  });
+
+  test("a regular file named like a directory pattern is not planned", () => {
+    const { tree, read } = repo(["node_modules", ".venv"], []);
+    try {
+      expect(planGeneratedCleanup(tree, read)).toEqual([]);
       expect(existsSync(join(tree, "node_modules"))).toBe(true);
+      expect(existsSync(join(tree, ".venv"))).toBe(true);
     } finally { rmSync(tree, { recursive: true, force: true }); }
   });
 
   test("a generated path under a symlinked parent is left in place so it still blocks", () => {
-    const { tree, read } = treeWith([]);
+    const { tree, read } = repo([], []);
     const outside = realpathSync(mkdtempSync(join(tmpdir(), "generated-outside-")));
     try {
       mkdirSync(join(outside, "node_modules", "x"), { recursive: true });
       writeFileSync(join(outside, "node_modules", "x", "i.js"), "keep\n");
       symlinkSync(join(outside, "node_modules"), join(tree, "node_modules"));
-      const linked: TreeRead = (_tree, args) => (args.includes("--others") ? "node_modules/x/i.js\0" : "");
-      expect(removeGeneratedPaths(tree, linked)).toEqual([]);
+      expect(planGeneratedCleanup(tree, read)).toEqual([]);
+      expect(removePlannedGeneratedPaths(tree, ["node_modules/x/i.js"])).toEqual([]);
       expect(existsSync(join(outside, "node_modules", "x", "i.js"))).toBe(true);
     } finally {
       rmSync(tree, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
     }
-    expect(read("", ["ls-files"])).toBe("");
   });
 });

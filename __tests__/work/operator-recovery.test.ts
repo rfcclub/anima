@@ -180,6 +180,44 @@ describe("explicit blocked-work recovery", () => {
     expect(event.detail).toMatchObject({ base: HEAD, removedGenerated: ["tsconfig.tsbuildinfo"] });
   });
 
+  test("a recovery refused for a tracked change removes nothing and records no event (anima#711)", async () => {
+    ended();
+    const work = store.getWork(WORK)!;
+    mkdirSync(join(work.root, "tree"), { recursive: true });
+    writeFileSync(join(work.root, "tree", "tsconfig.tsbuildinfo"), "reproducible\n");
+    const before = store.getWork(WORK);
+    const events = store.listEvents(WORK);
+    // The plan lists the generated cache, so it would be removed; the read-only tree check then finds an index
+    // flag that may hide a tracked change and refuses. Nothing may be deleted on that path.
+    const read: TreeRead = (_path, args) => {
+      if (args[0] === "rev-parse") return `${HEAD}\n`;
+      if (args.includes("--others")) return "tsconfig.tsbuildinfo\0";
+      if (args[0] === "ls-files" && args.includes("-v")) return "M  a.ts\0";
+      return "";
+    };
+    await expect(recover({ maxSessions: 2 }, read)).rejects.toThrow(/index flags|refused/i);
+    expect(existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo"))).toBe(true);
+    expect(store.getWork(WORK)).toEqual(before);
+    expect(store.listEvents(WORK)).toEqual(events);
+  });
+
+  test("a recovery refused for an exhausted cap removes nothing and records no event (anima#711)", async () => {
+    ended();
+    const work = store.getWork(WORK)!;
+    mkdirSync(join(work.root, "tree"), { recursive: true });
+    writeFileSync(join(work.root, "tree", "tsconfig.tsbuildinfo"), "reproducible\n");
+    const events = store.listEvents(WORK);
+    const read: TreeRead = (_path, args) => {
+      if (args[0] === "rev-parse") return `${HEAD}\n`;
+      if (args.includes("--others")) return "tsconfig.tsbuildinfo\0";
+      return "";
+    };
+    // The default caps already spent the single session, so the cap check refuses after the plan.
+    await expect(recover({}, read)).rejects.toThrow(/session limit|exhausted/i);
+    expect(existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo"))).toBe(true);
+    expect(store.listEvents(WORK)).toEqual(events);
+  });
+
   test("refuses a held supervisor lock", async () => {
     const work = create();
     store.setState(WORK, "blocked", "preflight");
@@ -213,6 +251,38 @@ describe("explicit blocked-work recovery", () => {
     try { await expect(recover({ maxSessions: 2 })).rejects.toThrow(/audit unavailable/); } finally { db.close(); }
     expect(store.getWork(WORK)).toEqual(before);
     expect(store.listEvents(WORK)).toEqual(events);
+  });
+
+  test("a rollback after cleanup names what was removed, and a retried recovery then succeeds (anima#711)", async () => {
+    ended();
+    const work = store.getWork(WORK)!;
+    mkdirSync(join(work.root, "tree"), { recursive: true });
+    writeFileSync(join(work.root, "tree", "tsconfig.tsbuildinfo"), "reproducible\n");
+    // The generated path is listed until it is really gone, so the tree check sees the removal it performed.
+    const read: TreeRead = (_path, args) => {
+      if (args[0] === "rev-parse") return `${HEAD}\n`;
+      if (args.includes("--others")) {
+        return existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo")) ? "tsconfig.tsbuildinfo\0" : "";
+      }
+      return "";
+    };
+    const db = new Database(dbPath);
+    db.run("CREATE TRIGGER refuse_recovery BEFORE INSERT ON work_events WHEN NEW.kind = 'operator-recovery' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END");
+    try {
+      // The audit event cannot be written, so the transaction rolls back. The deletion cannot: the error must
+      // name it, because no event survives to carry it.
+      await expect(recover({ maxSessions: 2 }, read)).rejects.toThrow(/audit unavailable.*removed generated paths: tsconfig\.tsbuildinfo/);
+    } finally {
+      db.run("DROP TRIGGER refuse_recovery");
+      db.close();
+    }
+    expect(existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo"))).toBe(false);
+    expect(store.getWork(WORK)!.state).toBe("blocked");
+    // The receipt is actionable: with the cache gone the same recovery now passes and records the event.
+    const out = await recover({ maxSessions: 2 }, read);
+    expect(out.state).toBe("checkpointed");
+    const event = store.listEvents(WORK).filter((e) => e.kind === "operator-recovery").at(-1)!;
+    expect(event.detail).toMatchObject({ base: HEAD, removedGenerated: [] });
   });
 
   test("CLI parses repeated --caps but refuses work with no checkpoint", async () => {

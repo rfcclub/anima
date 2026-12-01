@@ -1,6 +1,6 @@
-import { lstatSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { TreeGit } from "./complete";
 import type { TreeRead } from "./stops";
 
@@ -20,35 +20,68 @@ export const HOST_GENERATED_PATTERNS: readonly string[] = [
 /** The excludes file that encodes the list for Git (`core.excludesFile`), with gitignore's own semantics. */
 export const HOST_GENERATED_EXCLUDES = `${HOST_GENERATED_PATTERNS.join("\n")}\n`;
 
-const GENERATED_DIRECTORIES = new Set(["__pycache__", "node_modules", ".venv"]);
-const GENERATED_NAMES = new Set([".DS_Store"]);
-const GENERATED_SUFFIXES = [".pyc", ".tsbuildinfo"] as const;
+/** Patterns written with a trailing slash: they match a directory of that name, never a regular file (anima#711). */
+const DIRECTORY_PATTERNS = new Set(["__pycache__", "node_modules", ".venv"]);
 
-/**
- * The same policy as `HOST_GENERATED_EXCLUDES`, for one repository-relative path as Git prints it. A trailing
- * `/` marks a directory. Anything that is not a plain relative path is not generated, so it still blocks.
- */
-export function isHostGeneratedPath(path: string): boolean {
-  const trimmed = path.replace(/\/+$/, "");
-  const parts = trimmed.split("/");
-  if (!trimmed || parts.some((part) => !part || part === "." || part === "..")) return false;
-  if (parts.some((part) => GENERATED_DIRECTORIES.has(part))) return true;
-  const name = parts[parts.length - 1]!;
-  return GENERATED_NAMES.has(name) || GENERATED_SUFFIXES.some((suffix) => name.endsWith(suffix));
+type PathKind = "file" | "directory";
+
+/** A directory component matches a directory pattern, or `*.pyc`, which gitignore applies to directories too. */
+function generatedDirectoryComponent(part: string): boolean {
+  return DIRECTORY_PATTERNS.has(part) || part.endsWith(".pyc");
+}
+
+/** A regular file matches `.DS_Store`, `*.pyc` or `*.tsbuildinfo`; a directory only the patterns Git applies to both. */
+function generatedLastComponent(name: string, kind: PathKind): boolean {
+  if (kind === "directory") return generatedDirectoryComponent(name);
+  return name === ".DS_Store" || name.endsWith(".pyc") || name.endsWith(".tsbuildinfo");
+}
+
+/** Split a plain repository-relative path; anything else (`..`, `.`, empty, absolute) is not recognised. */
+function plainPath(path: string): string[] | null {
+  const cleaned = path.replace(/\/+$/, "");
+  const parts = cleaned.split("/");
+  if (!cleaned || parts.some((part) => !part || part === "." || part === "..")) return null;
+  return parts;
 }
 
 /**
- * Stop and continuation compare Git's `status --porcelain` output. Generated files are never part of the work, so
- * they must not make a checkpoint look dirty; every other line is kept byte for byte.
+ * The one host-generated classifier (anima#711), applied to a repository-relative path and what it actually is.
+ * It follows gitignore's trailing-slash rule: `node_modules/` covers everything under a `node_modules` directory
+ * but not a regular file of that name. `*.pyc` covers files and directories, as Git does. A path that is not plain
+ * relative is never generated, so it still blocks recovery.
+ */
+export function isHostGeneratedPath(path: string, kind: PathKind): boolean {
+  const parts = plainPath(path);
+  if (!parts) return false;
+  // Every parent component is a directory by construction, so the directory patterns apply to all of them.
+  if (parts.slice(0, -1).some(generatedDirectoryComponent)) return true;
+  return generatedLastComponent(parts[parts.length - 1]!, kind);
+}
+
+/**
+ * The classifier applied to one path from `git status --porcelain --untracked-files=all`. Status lists untracked
+ * *files*, never a directory, so the last component is a file: a bare `node_modules` entry is a regular file and
+ * is not generated, while `node_modules/x/i.js` is. A path Git had to quote (spaces, escapes) is not matched, so
+ * it still blocks.
+ */
+export function isHostGeneratedStatusPath(path: string): boolean {
+  if (/["\\]/.test(path) || path.endsWith("/")) return false;
+  return isHostGeneratedPath(path, "file");
+}
+
+/**
+ * A stop record's generated-only view, for explicit operator recovery and retry (anima#711). Recovery compares this
+ * with the tree while it holds the work lock; the normal continuation gate compares the raw status instead, so a
+ * generated file written after the stop still refuses continuation.
  */
 export function withoutGeneratedStatus(status: string): string {
   let kept = "";
   for (const line of status.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
     const body = line.endsWith("\n") ? line.slice(0, -1) : line;
     if (body === "") continue;
-    // An untracked entry Git had to quote (spaces, escapes) is never matched: left in place, so it still blocks.
+    // Only an untracked entry can be generated: a tracked change is always part of the work.
     const untracked = /^\?\? (.+)$/.exec(body);
-    if (untracked && !/["\\]/.test(untracked[1]!) && isHostGeneratedPath(untracked[1]!)) continue;
+    if (untracked && isHostGeneratedStatusPath(untracked[1]!)) continue;
     kept += line.endsWith("\n") ? line : `${line}\n`;
   }
   return kept;
@@ -60,17 +93,54 @@ export function isCleanStopStatus(status: string): boolean {
 }
 
 /**
- * Remove the tree's untracked generated paths, so `verifyRecoveryTree` can run unchanged. Only explicit operator
- * recovery calls this: the files are reproducible, and leaving them would let a later session run on bytes no
- * checkpoint established. A path whose parent is a symlink is left in place, so it still blocks. Returns the
- * removed paths, sorted.
+ * The read-only cleanup plan for explicit operator recovery: untracked paths (ignored ones included, because Git
+ * lists them here too) that the shared classifier calls host-generated given what they actually are on disk.
+ * Nothing is written. A path whose parent is not a plain directory, or that is neither a regular file nor a
+ * directory (a symlink), is never planned, so the unchanged tree check still refuses it. Paths no host pattern
+ * matches — a repository's own ignored `state/`, `rooms/`, test databases — are never planned either.
  */
-export function removeGeneratedPaths(tree: string, read: TreeRead): string[] {
-  const removed: string[] = [];
+export function planGeneratedCleanup(tree: string, read: TreeRead): string[] {
+  const planned = new Set<string>();
   for (const path of read(tree, ["ls-files", "--others", "-z"]).split("\0")) {
-    if (!path || !isHostGeneratedPath(path)) continue;
-    const parts = path.split("/");
-    const target = join(tree, ...parts);
+    if (!path) continue;
+    const parts = plainPath(path);
+    if (!parts) continue;
+    let parent = tree;
+    let plain = true;
+    for (const part of parts.slice(0, -1)) {
+      parent = join(parent, part);
+      try {
+        const info = lstatSync(parent);
+        if (!info.isDirectory() || info.isSymbolicLink()) plain = false;
+      } catch {
+        plain = false;
+      }
+      if (!plain) break;
+    }
+    if (!plain) continue;
+    let kind: PathKind | null = null;
+    try {
+      const info = lstatSync(join(tree, ...parts));
+      if (!info.isSymbolicLink() && info.isDirectory()) kind = "directory";
+      else if (!info.isSymbolicLink() && info.isFile()) kind = "file";
+    } catch {
+      kind = null;
+    }
+    if (kind && isHostGeneratedPath(path, kind)) planned.add(path);
+  }
+  return [...planned].sort();
+}
+
+/**
+ * Remove exactly the planned paths, after every check has passed. Only explicit operator recovery calls this: the
+ * files are reproducible, and leaving them would let a later session run on bytes no checkpoint established.
+ * Returns the removed paths; a path that was already gone is not reported.
+ */
+export function removePlannedGeneratedPaths(tree: string, paths: readonly string[]): string[] {
+  const removed: string[] = [];
+  for (const path of paths) {
+    const parts = plainPath(path);
+    if (!parts) continue;
     let safe = true;
     let parent = tree;
     for (const part of parts.slice(0, -1)) {
@@ -84,9 +154,10 @@ export function removeGeneratedPaths(tree: string, read: TreeRead): string[] {
       if (!safe) break;
     }
     if (!safe) continue;
+    const target = join(tree, ...parts);
     try {
-      if (lstatSync(target).isDirectory()) continue;
-      rmSync(target, { force: true });
+      if (lstatSync(target).isDirectory()) rmSync(target, { recursive: true, force: true });
+      else rmSync(target, { force: true });
       removed.push(path);
     } catch {
       // Already gone or unreadable: the tree check decides.
