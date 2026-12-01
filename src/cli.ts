@@ -36,6 +36,7 @@ import { MailChecker } from "./meeting/daemon";
 import { CartridgeRegistry } from "./cartridge/registry";
 import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless-profile";
 import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
+import { reviewFinalText } from "./mesh-jobs/review-text";
 import { runCartridgeCli } from "./cartridge/cli";
 import { runMeshTool } from "./mesh-a2a/agent-tools";
 import { rotateBearerToken } from "./services/abel-mem";
@@ -333,12 +334,14 @@ async function talk(args: ParsedArgs): Promise<void> {
       query: queryWith,
     });
 
-    let { result: currentResult, toolOutputs: allToolOutputs } = await runRounds(providerResult, conversation);
+    const first = await runRounds(providerResult, conversation);
+    let allToolOutputs = first.toolOutputs;
+    const written = responseContent(first.result);
 
     // A reviewer that writes its review as plain text instead of calling the tool loses it (#725). Ask the same
     // conversation once more, with the text it just wrote, to post it — and never more than once.
+    let finalText = written;
     if (headlessReview && !allToolOutputs.some((output) => output.startsWith("[anima_github]"))) {
-      const written = responseContent(currentResult);
       const retryMessages: ProviderMessage[] = [
         ...conversation,
         ...(written.trim() ? [{ role: "assistant" as const, content: written }] : []),
@@ -346,11 +349,16 @@ async function talk(args: ParsedArgs): Promise<void> {
       ];
       const retry = await runRounds(await queryWith(retryMessages), retryMessages);
       allToolOutputs = [...allToolOutputs, ...retry.toolOutputs];
-      // The host can still post text the agent wrote, so an empty retry keeps the first answer as the turn's text.
-      if (responseContent(retry.result).trim()) currentResult = retry.result;
+      // The review the agent wrote first survives the re-ask even when the re-ask only talks about posting it.
+      finalText = reviewFinalText({
+        agent: agent.name,
+        first: written,
+        retry: responseContent(retry.result),
+        posted: retry.toolOutputs.some((output) => output.startsWith("[anima_github]")),
+      });
     }
 
-    const finalText = responseContent(currentResult) || allToolOutputs.join("\n") || "(no output)";
+    finalText = finalText || allToolOutputs.join("\n") || "(no output)";
     sessionManager.appendTurn(sessionId, "assistant", finalText);
     process.stdout.write(finalText + "\n");
 

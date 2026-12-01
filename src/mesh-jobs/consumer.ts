@@ -2,6 +2,7 @@ import { redactSecrets } from "../work/publish-secrets";
 import { intentRevision, type IntentTarget } from "../tools/review-budget";
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
 import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
+import { parseReviewText, type ReviewEvent } from "./review-text";
 
 /** The `/jobs` calls one worker makes; `MeshJobsClient` implements it. */
 export interface JobsPort {
@@ -52,8 +53,9 @@ export type TurnRunner = (input: {
   reviewTree?: string;
 }) => Promise<{ finalText?: string } | void>;
 
-/** The verdict a review text carries; the three GitHub review events. */
-export type ReviewEvent = "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+/** The verdict a review text carries; the three GitHub review events (#725). */
+export type { ReviewEvent } from "./review-text";
+export { parseReviewText } from "./review-text";
 
 /**
  * Why a review job failed (#725). One of these is written to the consumer log for every failed review, so an
@@ -442,24 +444,6 @@ export function findReview(reviews: PullRequestReview[], agent: string, headSha:
     && (reviewerLine.test(review.body) || agentTrailer.test(review.body))
     && Date.parse(review.submittedAt) >= since,
   ) ?? null;
-}
-
-/**
- * The review the agent wrote as plain text, if it is one this job may post (#725): a first line
- * `Reviewer: <agent>` naming the claiming agent, and a verdict. The text is returned unchanged — the host
- * never writes or edits review content — with only the verdict read out for the review event.
- */
-export function parseReviewText(text: string | undefined, agent: string): { event: ReviewEvent; body: string } | null {
-  const body = (text ?? "").trim();
-  if (!body) return null;
-  const lines = body.split("\n");
-  const name = agent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (!new RegExp(`^\\s*Reviewer:\\s*${name}\\b`, "i").test(lines[0] ?? "")) return null;
-  const head = lines.slice(0, 6).join("\n");
-  const found = /\b(APPROVE|REQUEST_CHANGES|COMMENT)\b/.exec(head);
-  const word = found?.[1] ?? (/\brequest changes\b/i.test(head) ? "REQUEST_CHANGES" : /\bapprove/i.test(head) ? "APPROVE" : null);
-  if (!word) return null;
-  return { event: word.toUpperCase() as ReviewEvent, body };
 }
 
 function errorText(error: unknown): string {
