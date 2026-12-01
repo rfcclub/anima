@@ -62,7 +62,8 @@ export function isHostGeneratedPath(path: string, kind: PathKind): boolean {
  * The classifier applied to one path from `git status --porcelain --untracked-files=all`. Status lists untracked
  * *files*, never a directory, so the last component is a file: a bare `node_modules` entry is a regular file and
  * is not generated, while `node_modules/x/i.js` is. A path Git had to quote (spaces, escapes) is not matched, so
- * it still blocks.
+ * it still blocks. The same path applies to an ignored entry (`!!`): ignored generated files are just as
+ * reproducible, and a repository whose `.gitignore` lists `node_modules/` must not stay unrecoverable.
  */
 export function isHostGeneratedStatusPath(path: string): boolean {
   if (/["\\]/.test(path) || path.endsWith("/")) return false;
@@ -79,15 +80,16 @@ export function withoutGeneratedStatus(status: string): string {
   for (const line of status.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
     const body = line.endsWith("\n") ? line.slice(0, -1) : line;
     if (body === "") continue;
-    // Only an untracked entry can be generated: a tracked change is always part of the work.
-    const untracked = /^\?\? (.+)$/.exec(body);
+    // Only an untracked (`??`) or ignored (`!!`) entry can be generated: any other XY state is a tracked change,
+    // which is always part of the work.
+    const untracked = /^(?:\?\?|!!) (.+)$/.exec(body);
     if (untracked && isHostGeneratedStatusPath(untracked[1]!)) continue;
     kept += line.endsWith("\n") ? line : `${line}\n`;
   }
   return kept;
 }
 
-/** True when the recorded checkpoint status holds nothing but Git-untracked generated files. */
+/** True when the recorded checkpoint status holds nothing but Git-untracked or Git-ignored generated files. */
 export function isCleanStopStatus(status: string): boolean {
   return withoutGeneratedStatus(status).trim() === "";
 }
@@ -101,7 +103,13 @@ export function isCleanStopStatus(status: string): boolean {
  */
 export function planGeneratedCleanup(tree: string, read: TreeRead): string[] {
   const planned = new Set<string>();
-  for (const path of read(tree, ["ls-files", "--others", "-z"]).split("\0")) {
+  // Both queries, because the plan must see ignored generated paths too: plain `--others` lists only the ones
+  // the repository's own `.gitignore` does not hide, and `--ignored --exclude-standard` only the hidden ones.
+  const candidates = [
+    ...read(tree, ["ls-files", "--others", "-z"]).split("\0"),
+    ...read(tree, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).split("\0"),
+  ];
+  for (const path of candidates) {
     if (!path) continue;
     const parts = plainPath(path);
     if (!parts) continue;
