@@ -509,6 +509,19 @@ describe("MeshJobConsumer: a written review is posted (#725)", () => {
     expect(failedLine).not.toContain(token);
   });
 
+  test("a lease lost while the host posts is reported as lease-lost, not tool-error", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = textTurn("Reviewer: jade\nAPPROVE\nNo findings");
+    // The claim can be taken over between the liveness check and the write; the write then says the lease is gone.
+    const postReview = async () => { throw new LeaseLostError(409, "lease-lost"); };
+    const { c, lines } = consumerWith(jobs, world.gh, t as unknown as FakeTurn, { postReview });
+    await c.tick();
+    expect(jobs.reports).toEqual([]);
+    expect(lines.some((line) => line.includes("mesh job lease lost"))).toBe(true);
+    expect(lines.some((line) => line.includes("tool-error"))).toBe(false);
+  });
+
   test("a turn that timed out with no review fails with turn-timeout", async () => {
     const jobs = new FakeJobs();
     const world = postingGitHub();

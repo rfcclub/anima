@@ -329,12 +329,24 @@ export class MeshJobConsumer {
           agent: worker.agent, repo, pr: number, headSha, event: written.event, body: written.body,
         });
       } catch (error) {
+        // A write refused because the claim was taken over meanwhile is a lost lease, not a tool failure: the
+        // review was never ours to post any more (#725).
+        if (error instanceof LeaseLostError) {
+          this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id, before: "postReview" });
+          return "lease-lost";
+        }
         return failed("tool-error", { tool: "anima_github", error: redactSecrets(errorText(error)) });
       }
       const posted = await evidenceOf();
       if (posted) return { outcome: "done", evidenceRef: posted.url };
       return failed("review-not-posted", { posted: "review tool accepted the text but no review is on the head" });
     } catch (error) {
+      // A lost lease is never a review failure: the claim belongs to someone else, so nothing is reported and the
+      // reason stays "lease-lost" rather than being re-reported as a tool error (#725).
+      if (error instanceof LeaseLostError || lease.lost) {
+        this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
+        return "lease-lost";
+      }
       // The lifecycle's own infrastructure failure (the PR read, the diff, the review list) is still a review job
       // failing, and it must carry a reason rather than the generic claim failure (#725).
       return failed("tool-error", { tool: "anima_github", error: redactSecrets(errorText(error)) });
