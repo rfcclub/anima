@@ -116,9 +116,14 @@ export function checkContinuation(store: WorkStore, work: WorkRecord, read: Tree
   }
   if (head === latest.head && status === latest.status) return { ok: true };
   // A limit stop is followed by a host checkpoint commit on the work branch (#682): the tree is then clean at a
-  // head the stop record predates. Only a checkpoint recorded for this session and naming this head counts.
+  // head the stop record predates. Only a checkpoint recorded for this session and naming this head counts, and only
+  // when the head actually moved off the stop record's head: a checkpoint always commits on the branch tip, so a
+  // record naming the head the stop already holds adopted nothing. Accepting it would let a tree that lost its change
+  // pass as checkpointed and would let the same session be checkpointed twice (rfcclub/anima#682).
   // The checkpoint never commits generated or ignored files, so they stay untracked after it: they are not lost work.
-  if (cleanExceptExcluded(status) && checkpointedHead(store, work, latest.sessionId) === head) return { ok: true };
+  if (head !== latest.head && cleanExceptExcluded(status) && checkpointedHead(store, work, latest.sessionId) === head) {
+    return { ok: true };
+  }
   if (head !== latest.head) return { ok: false, reason: `recovery needed: the tree head ${head} does not match the checkpoint ${latest.head}` };
   if (status !== latest.status) return { ok: false, reason: "recovery needed: the tree status does not match the checkpoint" };
   return { ok: true };

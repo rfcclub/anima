@@ -403,6 +403,16 @@ describe("checkpointed limit continuations (#682)", () => {
     expect(changed.ok).toBe(false);
   });
 
+  test("a checkpoint event that names the stop head itself adopts nothing and is refused", () => {
+    // The host checkpoint always commits on top of the branch tip, so a `limit-checkpoint` naming the head the stop
+    // record already holds means the branch never moved. Accepting it would let a tree that lost its change pass as a
+    // checkpointed one and would let the same session be checkpointed twice: the stop record stays the authority.
+    const { work } = stoppedThenCheckpointed(HEAD);
+    const lost = checkContinuation(store, work, tree(HEAD, ""));
+    expect(lost.ok).toBe(false);
+    if (!lost.ok) expect(lost.reason).toContain("status does not match");
+  });
+
   test("a tree that is dirty again after the checkpoint is refused", () => {
     const { work } = stoppedThenCheckpointed();
     const dirty = checkContinuation(store, work, tree(NEXT, " M src/a.ts\n"));
