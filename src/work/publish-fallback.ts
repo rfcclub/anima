@@ -59,6 +59,12 @@ export interface PublishFallbackInput {
 export interface PublishFallbackResult {
   published: boolean;
   reason?: string;
+  /**
+   * The commit the host pushed, taken from its own push (the work branch head, or the host commit). Evidence is
+   * collected against it, so a pull request head GitHub has not updated yet is not mistaken for a missing push
+   * (rfcclub/anima#726).
+   */
+  pushedSha?: string;
   /** Set when the host itself committed and published: the commit, the tool output and the checks that ran. */
   host?: { sha: string; prOutput: string; checks: string[] };
   /** Set when the host pushed the branch but a pull request may not exist (SC-027). */
@@ -80,7 +86,9 @@ async function publishFromHost(deps: PublishFallbackDeps, input: PublishFallback
     issue,
     guard: async () => { if (input.settledGuard) await input.settledGuard(); guard(); },
   });
-  if (result.published) return { published: true, host: { sha: result.sha, prOutput: result.prOutput, checks: result.checks } };
+  if (result.published) {
+    return { published: true, pushedSha: result.sha, host: { sha: result.sha, prOutput: result.prOutput, checks: result.checks } };
+  }
   // A pushed branch without a pull request is one recorded state, whether the pull request call failed or threw.
   if (result.pushed) {
     return { published: false, reason: "pr-create-failed (branch pushed)", hostPushed: true, ...(result.sha ? { hostSha: result.sha } : {}) };
@@ -158,5 +166,6 @@ export async function publishCommittedWork(
     const prOut = await deps.publish(work, { action: "open_pr", title, body }, beforeWrite);
     if (!isOk(prOut)) return { published: false, reason: `open_pr failed: ${prOut.slice(0, 300)}` };
   }
-  return { published: true };
+  // The commit the push staged is the one the evidence check waits for: never what GitHub reports (rfcclub/anima#726).
+  return { published: true, pushedSha: head };
 }

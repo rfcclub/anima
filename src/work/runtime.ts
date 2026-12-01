@@ -34,7 +34,7 @@ export interface WorkRuntimeDeps {
     stopCause: StopCause;
     guard?: () => void;
     settledGuard?: () => Promise<void>;
-  }) => Promise<{ published: boolean; reason?: string }>;
+  }) => Promise<{ published: boolean; reason?: string; pushedSha?: string }>;
   log: ConsumerLog;
   now?: () => number;
 }

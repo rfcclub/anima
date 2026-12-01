@@ -47,6 +47,8 @@ describe("publishCommittedWork", () => {
     const { deps: d, calls } = deps();
     const result = await publishCommittedWork(d, { work: work(), kind: "start-work", stopCause: "max_reached" });
     expect(result.published).toBe(true);
+    // The commit the fallback pushed is passed on: evidence is collected against it (rfcclub/anima#726).
+    expect(result.pushedSha).toBe(HEAD);
     expect(calls).toEqual(["push", "open_pr"]);
   });
 
@@ -143,6 +145,7 @@ describe("publishCommittedWork", () => {
       work: work({ prNumber: 12, prHead: OLD }), kind: "revise", stopCause: "done",
     });
     expect(result.published).toBe(true);
+    expect(result.pushedSha).toBe(HEAD);
     expect(calls).toEqual(["push"]);
   });
 
@@ -178,7 +181,7 @@ describe("publishCommittedWork: host publish of an uncommitted tree", () => {
     const { deps: d, calls } = deps({ hostPublish: h.hostPublish, git: (_c, args) => dirty(args) ?? "" });
     const result = await publishCommittedWork(d, hostInput);
 
-    expect(result).toEqual({ published: true, host: { sha: "c".repeat(40), prOutput: "{}", checks: ["no-change", "tests"] } });
+    expect(result).toEqual({ published: true, pushedSha: "c".repeat(40), host: { sha: "c".repeat(40), prOutput: "{}", checks: ["no-change", "tests"] } });
     expect(h.calls).toEqual([{ stopCause: "deadline", issueTitle: "Intent", guard: true }]);
     expect(calls).toEqual([]); // the model-facing publish path was not used
   });

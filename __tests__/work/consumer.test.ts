@@ -118,14 +118,18 @@ class FakeExecutor implements SessionExecutor {
   }
 }
 
-function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (workId: string) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string }> } = {}) {
+function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidenceOptions?: Array<{ revise: boolean; expectHead?: string }>; evidence?: (workId: string, options?: { revise: boolean; expectHead?: string }) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string; pushedSha?: string }> } = {}) {
   const jobs = over.jobs ?? new FakeJobs();
   const executor = over.executor ?? new FakeExecutor();
   const logs: string[] = [];
   const handler = createWorkHandler({
     store, executor, github, heartbeatMs: 10, now: () => clock,
     ...(over.authors ? { authors: over.authors } : {}),
-    collectEvidence: over.evidence ?? (async () => ({ ok: false, reason: "no pull request" })),
+    collectEvidence: (workId, options) => {
+      // What the handler asked the evidence check to look for (rfcclub/anima#726).
+      over.evidenceOptions?.push({ revise: options.revise, ...(options.expectHead ? { expectHead: options.expectHead } : {}) });
+      return (over.evidence ?? (async () => ({ ok: false, reason: "no pull request" })))(workId, options);
+    },
     findPublishedPr: over.findPublishedPr ?? (async () => false),
       heartbeatTimeoutMs: 30,
     ...(over.publishFallback ? { publishFallback: over.publishFallback as never } : {}),
@@ -674,6 +678,40 @@ describe("final session exhaustion", () => {
     expect(store.listEvents("wabc1234ef0").filter((event) => event.kind === "published-by-host").map((event) => event.detail)).toEqual([
       { url: "https://github.com/rfcclub/anima/pull/12", stopCause: "max_reached", checks: ["no-change", "tests"] },
     ]);
+  });
+
+  test("a fallback push is verified against the commit the host pushed, not against what GitHub reports (rfcclub/anima#726)", async () => {
+    limited(1);
+    const PUSHED = "c".repeat(40);
+    const seen: Array<{ revise: boolean; expectHead?: string }> = [];
+    const { jobs, consumer } = build({
+      publishFallback: async () => ({ published: true, pushedSha: PUSHED }),
+      evidenceOptions: seen,
+      evidence: async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" }),
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(seen).toEqual([{ revise: false, expectHead: PUSHED }]);
+    expect(store.getWork("wabc1234ef0")?.state).toBe("in-review");
+    expect(jobs.reports[0]?.report.outcome).toBe("done");
+  });
+
+  test("a fallback push whose commit never becomes the head blocks with a reason naming both commits", async () => {
+    limited(1);
+    const PUSHED = "c".repeat(40);
+    const { jobs, consumer } = build({
+      publishFallback: async () => ({ published: true, pushedSha: PUSHED }),
+      evidence: async () => ({ ok: false, reason: `publish fallback head not visible: pushed ${PUSHED}, GitHub head ${"a".repeat(40)}` }),
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain(PUBLISH_FALLBACK_NO_PR_PREFIX);
+    expect(work.blockedReason).toContain(PUSHED);
+    expect(work.blockedReason).toContain("a".repeat(40));
   });
 
   test("SC-028 failing to record the host event does not stop the evidence flow", async () => {

@@ -86,6 +86,29 @@ export function isActorMismatchBlock(reason: string | null | undefined): boolean
   return [NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX].some((prefix) => r.startsWith(prefix + AUTHOR_MISMATCH_PREFIX));
 }
 
+/**
+ * The block written when a fallback push's own commit never showed up as the pull request head (rfcclub/anima#726).
+ * It names the commit the host pushed and the head GitHub returned, so the reason alone lets the reconciler recover:
+ * when that head becomes the pushed commit, the work returns to review.
+ */
+const FALLBACK_HEAD_PREFIX = "publish fallback head not visible: ";
+
+export function fallbackHeadNotVisible(pushed: string, head: string): string {
+  return `${FALLBACK_HEAD_PREFIX}pushed ${pushed}, GitHub head ${head}`;
+}
+
+/** True for a block written only because a fallback push's commit was not yet the pull request head. */
+export function isFallbackHeadBlock(reason: string | null | undefined): boolean {
+  const r = reason ?? "";
+  return [NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX].some((prefix) => r.startsWith(prefix + FALLBACK_HEAD_PREFIX));
+}
+
+/** The commit such a block names as pushed, or null when the reason is not one. */
+export function fallbackPushedHead(reason: string | null | undefined): string | null {
+  const match = /publish fallback head not visible: pushed ([0-9a-f]{40})\b/i.exec(reason ?? "");
+  return match ? match[1]!.toLowerCase() : null;
+}
+
 const LINK = /(?:closes|fixes|resolves)\s+#(\d+)/gi;
 
 /** The pull request is this work's: same repository, expected base, the work branch, the approved issue, the pinned author. */
