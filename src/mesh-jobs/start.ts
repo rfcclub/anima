@@ -50,7 +50,7 @@ export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", 
     const reviewModel = provider && model ? ["--provider", provider, "--model", model] : [];
     if (profile === "review" && !repo) throw new Error("headless review requires a repository");
     const headless = profile === "review"
-      ? ["--headless-review", "--review-repo", repo!, ...(reviewTree ? ["--review-tree", reviewTree] : [])]
+      ? ["--headless-review", "--review-repo", repo!, ...(pr ? ["--review-pr", String(pr)] : []), ...(reviewTree ? ["--review-tree", reviewTree] : [])]
       : [];
     const proc = Bun.spawn([process.execPath, cliPath, "talk", "-a", agent, "-m", "-", "--permission", "auto", ...reviewModel, ...headless], {
       stdin: new Blob([message]),

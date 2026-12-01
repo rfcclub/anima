@@ -36,7 +36,7 @@ import { MailChecker } from "./meeting/daemon";
 import { CartridgeRegistry } from "./cartridge/registry";
 import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless-profile";
 import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
-import { reviewFinalText } from "./mesh-jobs/review-text";
+import { postedReview, reviewFinalText } from "./mesh-jobs/review-text";
 import { runCartridgeCli } from "./cartridge/cli";
 import { runMeshTool } from "./mesh-a2a/agent-tools";
 import { rotateBearerToken } from "./services/abel-mem";
@@ -182,6 +182,9 @@ async function talk(args: ParsedArgs): Promise<void> {
   // A read-only checkout of the reviewed head (#725): the reviewer reads the code it reviews through it. The tree
   // comes from the job consumer and only ever grants reads; no path outside it becomes readable.
   const reviewTree = headlessReview ? readReviewTree(args.flags["review-tree"]) : undefined;
+  // The pull request under review, so only a review POST for this PR counts as posted (#725).
+  const reviewPrFlag = Number(args.flags["review-pr"]);
+  const reviewPr = headlessReview && Number.isInteger(reviewPrFlag) && reviewPrFlag > 0 ? reviewPrFlag : undefined;
   const agent = headlessReview
     ? await (async () => {
       const config = await loader.loadConfig(agentName);
@@ -336,12 +339,17 @@ async function talk(args: ParsedArgs): Promise<void> {
 
     const first = await runRounds(providerResult, conversation);
     let allToolOutputs = first.toolOutputs;
+    let allToolCalls = first.toolCalls;
     const written = responseContent(first.result);
+    // Only a successful review call for this pull request counts as posted (#725): a read of the threads, a review
+    // on another PR or a refused review also produce `[anima_github]` output but put nothing on GitHub.
+    const reviewTarget = { repo: reviewRepo as string, pr: reviewPr };
+    const alreadyPosted = () => postedReview(allToolCalls, reviewTarget);
 
     // A reviewer that writes its review as plain text instead of calling the tool loses it (#725). Ask the same
     // conversation once more, with the text it just wrote, to post it — and never more than once.
     let finalText = written;
-    if (headlessReview && !allToolOutputs.some((output) => output.startsWith("[anima_github]"))) {
+    if (headlessReview && !alreadyPosted()) {
       const retryMessages: ProviderMessage[] = [
         ...conversation,
         ...(written.trim() ? [{ role: "assistant" as const, content: written }] : []),
@@ -349,12 +357,13 @@ async function talk(args: ParsedArgs): Promise<void> {
       ];
       const retry = await runRounds(await queryWith(retryMessages), retryMessages);
       allToolOutputs = [...allToolOutputs, ...retry.toolOutputs];
+      allToolCalls = [...allToolCalls, ...retry.toolCalls];
       // The review the agent wrote first survives the re-ask even when the re-ask only talks about posting it.
       finalText = reviewFinalText({
         agent: agent.name,
         first: written,
         retry: responseContent(retry.result),
-        posted: retry.toolOutputs.some((output) => output.startsWith("[anima_github]")),
+        posted: alreadyPosted(),
       });
     }
 

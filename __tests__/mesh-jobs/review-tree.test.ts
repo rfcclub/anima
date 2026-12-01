@@ -65,7 +65,9 @@ describe("reviewPoster (#725)", () => {
     await post({ agent: "jade", repo: "rfcclub/anima", pr: 719, headSha: head, event: "COMMENT", body });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.agent).toBe("jade");
-    expect(calls[0]!.args).toEqual({ action: "review", repo: "rfcclub/anima", pr: 719, event: "COMMENT", body });
+    // The review is bound to the job's head: GitHub must not attach a verdict reached on the old checkout to a
+    // newer revision of the pull request (#725).
+    expect(calls[0]!.args).toEqual({ action: "review", repo: "rfcclub/anima", pr: 719, event: "COMMENT", body, commit_id: head });
   });
 
   test("a refusal from the GitHub tool is thrown so the job can report it", async () => {
