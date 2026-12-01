@@ -169,6 +169,27 @@ describe("createHostCheckpoint (real Git)", () => {
     expect(run(tree, ["log", "-1", "--format=%s", "refs/heads/work/7-w0123456"]).trim()).toBe("racer");
   });
 
+  test("a branch that vanishes between the tip read and the fetch is retried, not refused", async () => {
+    writeChange();
+    let fetches = 0;
+    const spawnGit = (args: string[], options: { cwd: string; env: Record<string, string> }): string => {
+      // The tie between reading the tip and staging it is a race: the branch is gone for a moment, then back.
+      if (args.includes("fetch") && args.some((arg) => arg.includes("refs/host/tip"))) {
+        fetches += 1;
+        if (fetches === 1) throw new Error("git fetch failed (128)");
+      }
+      return spawnGitSync(args, options);
+    };
+    const result = await createHostCheckpoint({ baseSha: () => base, denyReadRoots: [], wrap: (argv) => argv,
+      stagingWrap: (argv) => argv, spawnGit })(input());
+
+    expect(fetches).toBeGreaterThanOrEqual(1);
+    expect(result).toMatchObject({ checked: true });
+    if (!result.checked) throw new Error("expected a checkpoint");
+    expect(run(tree, ["rev-parse", "HEAD"]).trim()).toBe(result.sha);
+    expect(run(tree, ["status", "--porcelain"]).trim().split("\n").every((entry) => entry.startsWith("?? "))).toBe(true);
+  });
+
   test("the staging commands do not run under the work-root-only profile", async () => {
     writeChange();
     const staging: string[][] = [];

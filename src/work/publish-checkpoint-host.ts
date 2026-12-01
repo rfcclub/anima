@@ -24,6 +24,8 @@ import { sandboxCommand } from "./sandbox";
 import type { WorkRecord } from "./store";
 
 const MAX_READ_BYTES = 2_000_000;
+/** Tries for the tip read-and-stage pair: a branch moved or deleted between them is a transient race. */
+const TIP_ATTEMPTS = 3;
 /** Options that stop the author's repository configuration from naming a program for Git to run. */
 const NEUTRAL = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"];
 
@@ -133,8 +135,18 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
           // The parent is the branch tip, not the clone base: an earlier worker commit or checkpoint must stay an
           // ancestor of the work branch. `base` stays the diff baseline the snapshot and the checks are taken against.
           // The tip is read here, before the commit exists, so adoption can require the branch to still be at it.
-          tip = inTree(["rev-parse", "--verify", `refs/heads/${work.branch}^{commit}`]).trim();
-          fetchCommit(plain, { bare, authorGitDir, sha: tip, name: "tip" });
+          // The read and the staging are two commands: the branch may be moved or deleted between them by another
+          // writer, which is a transient race, not a reason to block the work. A bounded retry re-reads the tip.
+          for (let attempt = 1; ; attempt += 1) {
+            try {
+              tip = inTree(["rev-parse", "--verify", `refs/heads/${work.branch}^{commit}`]).trim();
+              fetchCommit(plain, { bare, authorGitDir, sha: tip, name: "tip" });
+              break;
+            } catch (error) {
+              // Only the last attempt is terminal: an absent branch after the retries is a refused checkpoint.
+              if (attempt >= TIP_ATTEMPTS) throw error;
+            }
+          }
           sha = createHostCommit(run, { iso: iso!, treeHash, base: tip, issue: work.issue, workId: work.workId });
           return sha;
         },
