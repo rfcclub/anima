@@ -10,10 +10,15 @@ import { headlessReviewTools } from "../cartridge/headless-profile";
 import type { ToolPolicy } from "../config/types";
 
 /** The read-only checkout of the reviewed head a review turn reads (#725): an absolute, existing directory, else
- *  nothing. The job consumer chooses it; anything else — a relative path, `..`, a file — grants no reads at all. */
+ *  nothing. The job consumer chooses it; anything else — a relative path, `..`, a backslash, a file — grants no
+ *  reads at all.
+ *
+ *  The value is checked lexically and then canonicalized, and the canonical path is what the policy enforcer
+ *  compares against: a symlink cannot widen what is granted, and no value that walks out of the tree is ever opened. */
 export function readReviewTree(value: string | boolean | undefined): string | undefined {
   if (typeof value !== "string" || value === "" || /[\n\r\0]/.test(value)) return undefined;
-  if (!isAbsolute(value) || value.split("/").includes("..")) return undefined;
+  // A backslash is not a separator on this host: accepting one would resolve a path nothing here opened.
+  if (value.includes("\\") || !isAbsolute(value) || value.split(/[\\/]/).includes("..")) return undefined;
   try {
     const real = realpathSync(value);
     return statSync(real).isDirectory() ? real : undefined;

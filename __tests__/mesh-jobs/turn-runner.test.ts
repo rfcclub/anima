@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "../../src/cli";
-import { cliTurnRunner } from "../../src/mesh-jobs/start";
+import { cliTurnRunner, cloneSource } from "../../src/mesh-jobs/start";
 
 let dir: string;
 let fakeCli: string;

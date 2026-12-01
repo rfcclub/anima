@@ -36,7 +36,7 @@ import { MailChecker } from "./meeting/daemon";
 import { CartridgeRegistry } from "./cartridge/registry";
 import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless-profile";
 import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
-import { postedReview, reviewFinalText } from "./mesh-jobs/review-text";
+import { reviewThread, type ReviewRound } from "./mesh-jobs/review-thread";
 import { runCartridgeCli } from "./cartridge/cli";
 import { runMeshTool } from "./mesh-a2a/agent-tools";
 import { rotateBearerToken } from "./services/abel-mem";
@@ -338,36 +338,23 @@ async function talk(args: ParsedArgs): Promise<void> {
     });
 
     const first = await runRounds(providerResult, conversation);
-    let allToolOutputs = first.toolOutputs;
-    let allToolCalls = first.toolCalls;
-    const written = responseContent(first.result);
-    // Only a successful review call for this pull request counts as posted (#725): a read of the threads, a review
-    // on another PR or a refused review also produce `[anima_github]` output but put nothing on GitHub.
-    const reviewTarget = { repo: reviewRepo as string, pr: reviewPr };
-    const alreadyPosted = () => postedReview(allToolCalls, reviewTarget);
+    // One round of the same conversation, as `reviewThread` asks for it: the query, then the tools it calls.
+    const round = async (messages: ProviderMessage[]): Promise<ReviewRound> => {
+      const next = await runRounds(await queryWith(messages), messages);
+      return { text: responseContent(next.result), toolOutputs: next.toolOutputs, toolCalls: next.toolCalls };
+    };
+    // A reviewer that writes its review as plain text instead of calling the tool loses it (#725). A headless review
+    // gets exactly one more round of the same conversation to post it; only a successful review call for this pull
+    // request counts as posted, so a GitHub read or a refused submission does not suppress that re-ask.
+    const turn = headlessReview
+      ? await reviewThread({
+        agent: agent.name, repo: reviewRepo as string, pr: reviewPr, conversation,
+        first: { text: responseContent(first.result), toolOutputs: first.toolOutputs, toolCalls: first.toolCalls },
+        rounds: round,
+      })
+      : { text: responseContent(first.result), toolOutputs: first.toolOutputs, toolCalls: first.toolCalls };
 
-    // A reviewer that writes its review as plain text instead of calling the tool loses it (#725). Ask the same
-    // conversation once more, with the text it just wrote, to post it — and never more than once.
-    let finalText = written;
-    if (headlessReview && !alreadyPosted()) {
-      const retryMessages: ProviderMessage[] = [
-        ...conversation,
-        ...(written.trim() ? [{ role: "assistant" as const, content: written }] : []),
-        { role: "user", content: REVIEW_NOT_POSTED_PROMPT },
-      ];
-      const retry = await runRounds(await queryWith(retryMessages), retryMessages);
-      allToolOutputs = [...allToolOutputs, ...retry.toolOutputs];
-      allToolCalls = [...allToolCalls, ...retry.toolCalls];
-      // The review the agent wrote first survives the re-ask even when the re-ask only talks about posting it.
-      finalText = reviewFinalText({
-        agent: agent.name,
-        first: written,
-        retry: responseContent(retry.result),
-        posted: alreadyPosted(),
-      });
-    }
-
-    finalText = finalText || allToolOutputs.join("\n") || "(no output)";
+    let finalText = turn.text || turn.toolOutputs.join("\n") || "(no output)";
     sessionManager.appendTurn(sessionId, "assistant", finalText);
     process.stdout.write(finalText + "\n");
 
@@ -857,11 +844,6 @@ export async function restartCommand(args: ParsedArgs, runner: ProcessRunner): P
   return 1;
 }
 
-/** What a review turn is told when it ended without calling the review tool (#725). Asked exactly once. */
-const REVIEW_NOT_POSTED_PROMPT =
-  "Your review was not posted: you ended your turn without calling anima_github action=review. Call that tool now, "
-  + "exactly once, with the review you just wrote as the body, the same repo, pr and event, and the body's first line "
-  + "`Reviewer: <your agent name>`. Do not rewrite the findings, do not edit files and do not call any other tool.";
 
 function responseContent(response: ProviderResponse): string {
   return typeof response.message.content === "string" ? response.message.content : JSON.stringify(response.message.content);

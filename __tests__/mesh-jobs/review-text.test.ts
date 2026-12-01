@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseReviewText, reviewFinalText } from "../../src/mesh-jobs/review-text";
+import { parseReviewText, postedReview, reviewFinalText, type ToolCallRecord } from "../../src/mesh-jobs/review-text";
 
 const review = "Reviewer: jade\nREQUEST_CHANGES\n- src/a.ts:1 quotes a line";
 
@@ -25,5 +25,61 @@ describe("reviewFinalText (#725)", () => {
     const other = "Reviewer: finn\nAPPROVE";
     expect(reviewFinalText({ agent: "jade", first: other, retry: "nothing to add", posted: false })).toBe("nothing to add");
     expect(reviewFinalText({ agent: "jade", first: "", retry: "", posted: false })).toBe("");
+  });
+});
+
+describe("postedReview (#725)", () => {
+  const call = (args: Record<string, unknown>, result: unknown, extra: Partial<ToolCallRecord> = {}): ToolCallRecord => ({
+    name: "anima_github", arguments: JSON.stringify(args), result: JSON.stringify(result), blocked: false, ...extra,
+  });
+  const ok = { status: "ok", event: "COMMENT" };
+  const target = { repo: "rfcclub/anima", pr: 723 };
+
+  test("a review POST for this pull request that GitHub accepted counts as posted", () => {
+    expect(postedReview([call({ action: "review", repo: "rfcclub/anima", pr: 723 }, ok)], target)).toBe(true);
+  });
+
+  test("a GitHub read before the review does not count: the review must still be asked for", () => {
+    const read = call({ action: "review_threads", repo: "rfcclub/anima", pr: 723 }, { status: "ok", threads: [] });
+    expect(postedReview([read], target)).toBe(false);
+    expect(postedReview([read, call({ action: "review", repo: "rfcclub/anima", pr: 723 }, ok)], target)).toBe(true);
+  });
+
+  test("a refused review submission is not a posted review, so the re-ask is not suppressed", () => {
+    const refused = call({ action: "review", repo: "rfcclub/anima", pr: 723 }, { status: "error", message: "Error: not found at the PR head: src/a.ts" });
+    expect(postedReview([refused], target)).toBe(false);
+    expect(postedReview([{ ...refused, blocked: true }], target)).toBe(false);
+  });
+
+  test("a review on another pull request or another repository is not this job's review", () => {
+    expect(postedReview([call({ action: "review", repo: "rfcclub/anima", pr: 719 }, ok)], target)).toBe(false);
+    expect(postedReview([call({ action: "review", repo: "rfcclub/other", pr: 723 }, ok)], target)).toBe(false);
+    expect(postedReview([call({ action: "review", pr: 723 }, ok)], { repo: "rfcclub/other", pr: 723 })).toBe(false);
+    expect(postedReview([call({ action: "review", repo: "rfcclub/anima", pr: 723 }, ok)], { repo: "rfcclub/anima" })).toBe(true);
+  });
+
+  test("a call whose arguments or result are not JSON is never mistaken for a posted review", () => {
+    expect(postedReview([{ name: "anima_github", arguments: "not json", result: JSON.stringify(ok), blocked: false }], target)).toBe(false);
+    expect(postedReview([{ name: "anima_github", arguments: JSON.stringify({ action: "review", pr: 723 }), result: "ok", blocked: false }], { repo: "rfcclub/anima", pr: 723 })).toBe(false);
+  });
+});
+
+describe("parseReviewText (#725)", () => {
+  test("the verdict is a standalone line anywhere in the review, prose is never a verdict", () => {
+    expect(parseReviewText("Reviewer: jade\nAPPROVE\nNo findings", "jade")?.event).toBe("APPROVE");
+    expect(parseReviewText("Reviewer: jade\nFindings:\n- a\n- b\n- c\n- d\nREQUEST_CHANGES\n- src/a.ts:1", "jade")?.event).toBe("REQUEST_CHANGES");
+    expect(parseReviewText("Reviewer: jade\nI cannot APPROVE while the check is pending.", "jade")).toBeNull();
+    expect(parseReviewText("Reviewer: jade\nAPPROVE\nREQUEST_CHANGES", "jade")).toBeNull();
+  });
+
+  test("the signature must name exactly the claiming agent", () => {
+    expect(parseReviewText("Reviewer: jade-x\nAPPROVE", "jade")).toBeNull();
+    expect(parseReviewText("Reviewer: finn\nAPPROVE", "jade")).toBeNull();
+    expect(parseReviewText("APPROVE\nReviewer: jade", "jade")).toBeNull();
+  });
+
+  test("the body is returned unchanged, so the host posts exactly what the agent wrote", () => {
+    const text = "\n\nReviewer: jade\nCOMMENT\n\n  indented finding\n\n";
+    expect(parseReviewText(text, "jade")?.body).toBe(text);
   });
 });

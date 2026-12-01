@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { executeTool } from "../../src/tools/executor";
@@ -33,6 +33,27 @@ describe("readReviewTree (#725)", () => {
     expect(readReviewTree(join(root, "missing"))).toBeUndefined();
     expect(readReviewTree("")).toBeUndefined();
     expect(readReviewTree(true)).toBeUndefined();
+  });
+
+  test("a Windows-style separator or a lexically traversing path grants no reads at all", () => {
+    // A backslash is not a separator on this host: taking it as one would resolve a path nothing here opened.
+    expect(readReviewTree(`${tree}\\src`)).toBeUndefined();
+    expect(readReviewTree(`${tree}\\src\\..\\..`)).toBeUndefined();
+    // `..` anywhere in the value is refused before anything is opened, so a caller cannot walk out of the tree.
+    expect(readReviewTree(`${tree}/src/../../room`)).toBeUndefined();
+    expect(readReviewTree(`${tree}/../../etc`)).toBeUndefined();
+  });
+
+  test("a symlink inside the tree is resolved, not followed blindly out of it", () => {
+    symlinkSync(root, join(tree, "escape"), "dir");
+    // The checkout is a symlink: the value is canonicalized before it is granted, so the policy compares real paths.
+    expect(readReviewTree(join(tree, "escape"))).toBe(realpathSync(root));
+    // Traversing a symlink and then leaving it again is refused lexically, before the symlink is ever read.
+    expect(readReviewTree(join(tree, "escape", "..", "room"))).toBeUndefined();
+    // A value that resolves through a symlink to something outside the tree is granted only as that one directory,
+    // canonicalized, so the policy enforcer's own comparison sees a real path (#725).
+    symlinkSync(join(root, "room"), join(root, "alias"), "dir");
+    expect(readReviewTree(join(root, "alias"))).toBe(realpathSync(join(root, "room")));
   });
 });
 

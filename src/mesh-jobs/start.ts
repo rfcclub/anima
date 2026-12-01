@@ -12,7 +12,10 @@ import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
  * URL. Same source and credential as a work, so a review adds no new network or secret path (#725).
  */
 export function cloneSource(config: { work?: { cloneUrl: string } }, repo: string): string {
-  return (config.work?.cloneUrl ?? "https://github.com/{repo}.git").replace("{repo}", repo);
+  // A job target may already name the repository with its `.git` suffix; the URL template already adds one, so
+  // strip it rather than asking for `name.git.git`, which no server serves (#725).
+  const name = repo.replace(/\.git$/i, "");
+  return (config.work?.cloneUrl ?? "https://github.com/{repo}.git").replace("{repo}", name);
 }
 
 /** The part of the server's mesh presence the workers need (rfcclub/anima#103). */
