@@ -394,4 +394,67 @@ describe("migrate-agent-memory safety fences", () => {
     expect(report.retireRefused).toContain("final snapshot");
     expect(existsSync(fromPath)).toBe(true);
   });
+
+  test("the cutover fence refuses a write that lands between the snapshot and the retire", () => {
+    makeSource(2);
+    let writerError: unknown;
+
+    const report = migrateAgentMemory({
+      from: fromPath,
+      to: toPath,
+      agent: "fixture-agent",
+      apply: true,
+      retire: true,
+      now: "2026-11-30T00:00:00.000Z",
+      // The window the fence exists to close: verification is done, the source
+      // is not retired yet, and another process tries to commit a neuron.
+      duringFence: () => {
+        const writer = new Database(fromPath);
+        // Do not wait out the fence: a real racing writer must be told no
+        // rather than block until the file is renamed out from under it.
+        writer.exec("PRAGMA busy_timeout = 0");
+        try {
+          writer
+            .prepare(
+              "INSERT INTO neurons (id, type, content, scope, tags, source, confidence, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .run(
+              "raced",
+              "pulse",
+              "a neuron the fence must not lose",
+              "observation",
+              "[]",
+              "pulse-cycle",
+              0.7,
+              "2026-11-30T00:00:00.000Z",
+              "2026-11-30T00:00:00.000Z",
+            );
+        } catch (err) {
+          writerError = err;
+        } finally {
+          writer.close();
+        }
+      },
+    });
+
+    // The racing write was refused, not silently absorbed: SQLITE_BUSY is the
+    // only correct outcome, because the alternative is losing the neuron.
+    expect(writerError).toBeDefined();
+    expect(String((writerError as { code?: string }).code)).toContain("SQLITE_BUSY");
+    // And the source was still retired, with no half-counted row in it.
+    expect(report.retireRefused).toBeUndefined();
+    expect(existsSync(fromPath)).toBe(false);
+    const retired = new Database(report.retiredTo!, { readonly: true });
+    try {
+      const rows = retired
+        .prepare("SELECT content FROM neurons ORDER BY content")
+        .all() as Array<{ content: string }>;
+      expect(rows.map((row) => row.content)).toEqual([
+        "memory number 0",
+        "memory number 1",
+      ]);
+    } finally {
+      retired.close();
+    }
+  });
 });

@@ -48,6 +48,12 @@ export interface MigrationOptions {
    * simulating a writer that commits to the source during the migration.
    */
   beforeVerify?: () => void;
+  /**
+   * Test hook: runs while the exclusive fence is held, after the final snapshot
+   * and before the source is renamed aside. A writer here must be refused: this
+   * is the window in which a memory could otherwise slip past verification.
+   */
+  duringFence?: () => void;
 }
 
 export interface MigrationReport {
@@ -377,6 +383,7 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
         hasNeuronTable,
         defaultSource,
         beforeVerify: options.beforeVerify,
+        duringFence: options.duringFence,
       }) ?? undefined;
       if (report.retireRefused === undefined) report.retiredTo = `${from}.retired-${stamp}`;
     }
@@ -403,6 +410,7 @@ function retireSource(args: {
   hasNeuronTable: boolean;
   defaultSource: string;
   beforeVerify?: () => void;
+  duringFence?: () => void;
 }): string | undefined {
   const { from, stamp, store, hasNeuronTable, defaultSource } = args;
   args.beforeVerify?.();
@@ -434,6 +442,10 @@ function retireSource(args: {
     if (missing.length > 0) {
       return `refused: ${missing.length} source neuron(s) missing from the dedicated backend in the final snapshot`;
     }
+
+    // Nothing may commit between this snapshot and the rename: the fence is
+    // still held, so a writer here is refused rather than lost.
+    args.duringFence?.();
 
     const retiredTo = `${from}.retired-${stamp}`;
     renameSync(from, retiredTo);
