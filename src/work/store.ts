@@ -836,7 +836,8 @@ export class WorkStore {
     return this.db.transaction((): boolean => {
       const { expected } = input;
       const work = this.getWork(expected.workId);
-      if (!work || work.state !== "blocked" || work.state !== expected.state || work.blockedReason !== expected.blockedReason ||
+      // The work as read before GitHub answered is still the blocked work this recovery was decided for.
+      if (!work || work.state !== "blocked" || work.blockedReason !== expected.blockedReason ||
           work.author !== expected.author || work.generation !== expected.generation ||
           work.prHead?.toLowerCase() !== expected.prHead?.toLowerCase() ||
           input.pr.head.toLowerCase() !== input.pushed.toLowerCase()) {

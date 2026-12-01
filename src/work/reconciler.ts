@@ -70,11 +70,13 @@ export interface ReconcilerDeps {
 const DAY_MS = 24 * 3_600_000;
 
 /**
- * A fallback push names the commit it pushed, but GitHub lists it as the pull request head a moment later. Evidence
- * for such a push re-reads the pull request this many times, this far apart: bounded at about 8s (rfcclub/anima#726).
+ * A fallback push names the commit it pushed, but GitHub lists it as the pull request head - or lists the pull request
+ * it opened - a moment later. Evidence for such a push re-reads GitHub this many times, this far apart, and never past
+ * one overall deadline that also covers a slow read: bounded at about 8s (rfcclub/anima#726).
  */
 const FALLBACK_HEAD_REREADS = 4;
 const FALLBACK_HEAD_REREAD_MS = 2_000;
+const FALLBACK_HEAD_DEADLINE_MS = 8_000;
 
 export class Reconciler {
   private readonly now: () => number;
@@ -101,16 +103,40 @@ export class Reconciler {
     const work = store.getWork(workId);
     if (!work) return { ok: false, reason: "unknown work" };
     const expectHead = options.expectHead?.toLowerCase();
-    let pr = await github.findPullRequest(work.repo, work.branch);
+    const deadline = this.now() + FALLBACK_HEAD_DEADLINE_MS;
+    let pr: PullRequestInfo | null = null;
+    /** The last head any read returned, and whether a read failed: both only ever shape a block reason. */
+    let lastHead: string | null = null;
+    let readFailed = false;
+    const read = async (): Promise<void> => {
+      try {
+        pr = await github.findPullRequest(work.repo, work.branch);
+        if (pr) lastHead = pr.headSha;
+        readFailed = false;
+      } catch (error) {
+        // Without a fallback push a failed read is still an error, as before; with one it says nothing about the
+        // push: it is retried inside the bound, never taken as success.
+        if (!expectHead) throw error;
+        pr = null;
+        readFailed = true;
+      }
+    };
+    await read();
     // A writer whose lease or generation went while GitHub answered must not record the PR or queue a review.
     await options.guard?.();
-    for (let reread = 0; expectHead && reread < FALLBACK_HEAD_REREADS && pr?.headSha.toLowerCase() !== expectHead; reread++) {
+    for (let reread = 0; expectHead && reread < FALLBACK_HEAD_REREADS && pr?.headSha?.toLowerCase() !== expectHead; reread++) {
+      // The deadline bounds the whole check, not just the waits: a read that took long enough to pass it ends here.
+      if (this.now() >= deadline) break;
       await this.sleep(FALLBACK_HEAD_REREAD_MS);
       // The lease may have gone while waiting: a writer that lost it neither reads on as its own nor writes.
       await options.guard?.();
-      pr = await github.findPullRequest(work.repo, work.branch);
+      if (this.now() >= deadline) break;
+      await read();
       await options.guard?.();
     }
+    // A fallback push that has not shown up yet still names the commit it pushed, so the block can be recognised and
+    // recovered later; the work's normal "no pull request" reason stays for a session that made no fallback push.
+    if (!pr && expectHead) return { ok: false, reason: fallbackHeadNotVisible(expectHead, readFailed ? "a failed lookup" : lastHead ?? "no pull request yet") };
     if (!pr) return { ok: false, reason: `no pull request from branch ${work.branch}` };
     const authorActor = this.authorActorFor(work);
     if (!authorActor) return { ok: false, reason: `the work's author ${work.author} has no GitHub actor` };
