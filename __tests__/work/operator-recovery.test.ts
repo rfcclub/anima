@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadWorkConfig, type WorkCaps } from "../../src/work/config";
@@ -151,6 +151,33 @@ describe("explicit blocked-work recovery", () => {
     await expect(recover({ maxSessions: 2 }, (_p, args) => args[0] === "rev-parse" ? HEAD : "?? pending.txt")).rejects.toThrow(/dirty|contents/i);
     expect(store.getWork(WORK)).toEqual(before);
     expect(store.listEvents(WORK)).toEqual(events);
+  });
+
+  test("a checkpoint whose only untracked paths were host-generated files is recoverable (anima#711)", async () => {
+    ended({ status: "?? node_modules/x/i.js\n?? tsconfig.tsbuildinfo\n" });
+    const out = await recover({ maxSessions: 2 });
+    expect(out.state).toBe("checkpointed");
+    const event = store.listEvents(WORK).filter((e) => e.kind === "operator-recovery").at(-1)!;
+    expect(event.detail).toMatchObject({ base: HEAD, removedGenerated: [] });
+  });
+
+  test("recovers only after removing the tree's untracked generated paths, and records what it removed", async () => {
+    ended();
+    const work = store.getWork(WORK)!;
+    mkdirSync(join(work.root, "tree"), { recursive: true });
+    writeFileSync(join(work.root, "tree", "tsconfig.tsbuildinfo"), "reproducible\n");
+    let others = 0;
+    const read: TreeRead = (_path, args) => {
+      if (args[0] === "rev-parse") return `${HEAD}\n`;
+      // The generated path is listed once, then gone: the unchanged tree check sees a clean tree.
+      if (args.includes("--others")) return ++others === 1 ? "tsconfig.tsbuildinfo\0" : "";
+      return "";
+    };
+    const out = await recover({ maxSessions: 2 }, read);
+    expect(out.state).toBe("checkpointed");
+    expect(existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo"))).toBe(false);
+    const event = store.listEvents(WORK).filter((e) => e.kind === "operator-recovery").at(-1)!;
+    expect(event.detail).toMatchObject({ base: HEAD, removedGenerated: ["tsconfig.tsbuildinfo"] });
   });
 
   test("refuses a held supervisor lock", async () => {

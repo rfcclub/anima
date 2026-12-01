@@ -15,6 +15,7 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from "./config";
+import { isCleanStopStatus } from "./generated-excludes";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -679,7 +680,7 @@ export class WorkStore {
    */
   recoverBlockedWork(input: {
     workId: string; root: string; caps: Partial<WorkCaps>; base: string;
-    check: (work: WorkRecord) => { ok: true } | { ok: false; reason: string };
+    check: (work: WorkRecord) => { ok: true; removedGenerated?: string[] } | { ok: false; reason: string };
   }): WorkRecord {
     return this.db.transaction(() => {
       const work = this.mustGet(input.workId);
@@ -692,6 +693,7 @@ export class WorkStore {
         throw new Error("recovery refused: session ledger does not match the usage counter");
       }
       const latest = sessions.at(-1);
+      let removedGenerated: string[] = [];
       if (latest) {
         if (latest.endedUnknown) throw new Error("recovery refused: latest session ended with unknown outcome");
         if (latest.generation !== work.generation) throw new Error("recovery refused: session generation does not match the work");
@@ -708,11 +710,14 @@ export class WorkStore {
         if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(stop.head)) {
           throw new Error("recovery refused: checkpoint head is unavailable");
         }
-        if (stop.status.trim() !== "") {
+        // A checkpoint whose only untracked paths were host-generated files is clean (anima#711): those bytes
+        // establish nothing, and the check removes them before verifying the tree.
+        if (!isCleanStopStatus(stop.status)) {
           throw new Error("recovery refused: dirty checkpoint contents cannot be verified from Git status");
         }
         const checked = input.check(work);
         if (!checked.ok) throw new Error(checked.reason);
+        removedGenerated = checked.removedGenerated ?? [];
       } else {
         throw new Error("recovery refused: no session checkpoint is available to compare with the base");
       }
@@ -724,7 +729,10 @@ export class WorkStore {
         "UPDATE works SET state = 'checkpointed', blocked_reason = NULL, caps_json = ?, updated_at = ? WHERE work_id = ?",
         [JSON.stringify(caps), this.stamp(), work.workId],
       );
-      this.writeEvent(work.workId, "operator-recovery", { previousReason: work.blockedReason, previousCaps: work.caps, caps, base: input.base });
+      this.writeEvent(work.workId, "operator-recovery", {
+        previousReason: work.blockedReason, previousCaps: work.caps, caps, base: input.base,
+        removedGenerated,
+      });
       return this.mustGet(work.workId);
     }).immediate();
   }
@@ -751,7 +759,7 @@ export class WorkStore {
           latest.generation !== work.generation || latest.endedUnknown || !latest.stopCause ||
           !stop || stop.workId !== work.workId || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
           stop.stopCause === "unknown" || stop.stopCause === "interrupted" || stop.stopCause !== latest.stopCause ||
-          stop.head.toLowerCase() !== input.head || stop.status.trim() !== "") {
+          stop.head.toLowerCase() !== input.head || !isCleanStopStatus(stop.status)) {
         throw new Error("retry refused: there is no matching trusted, stopped checkpoint");
       }
       if (work.caps.maxSessions <= work.sessionsUsed || this.wallSpent(work, work.caps.workWallMs)) {
