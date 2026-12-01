@@ -23,9 +23,13 @@ function gitEnv(home: string): Record<string, string> {
   };
 }
 
-function git(cwd: string, home: string, args: string[]): { ok: boolean; out: string } {
-  const result = Bun.spawnSync(["git", ...NEUTRAL, ...args], { cwd, env: gitEnv(home) });
-  return { ok: result.exitCode === 0, out: result.stdout.toString().trim() };
+/** Git off the event loop: a fetch is network I/O, and the claim's heartbeats must keep running during it. */
+async function git(cwd: string, home: string, args: string[], signal?: AbortSignal): Promise<{ ok: boolean; out: string }> {
+  const proc = Bun.spawn(["git", ...NEUTRAL, ...args], {
+    cwd, env: gitEnv(home), stdin: "ignore", stdout: "pipe", stderr: "pipe", signal,
+  });
+  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  return { ok: code === 0, out: out.trim() };
 }
 
 export interface ReviewTree {
@@ -40,8 +44,8 @@ export interface ReviewTree {
  * The clone source is the work loop's `cloneUrl` (an https URL or a local path), so no new credential or network
  * path is introduced. The turn may only read it: the CLI adds it to `readOnlyRoots` and blocks writes.
  */
-export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: { repo: string; headSha: string }) => Promise<ReviewTree | null> {
-  return async ({ repo, headSha }) => {
+export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: { repo: string; headSha: string; signal?: AbortSignal }) => Promise<ReviewTree | null> {
+  return async ({ repo, headSha, signal }) => {
     if (!REPO.test(repo) || !FULL_SHA.test(headSha)) return null;
     let root: string;
     try {
@@ -60,14 +64,15 @@ export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: 
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       mkdirSync(home, { recursive: true, mode: 0o700 });
       const url = cloneUrl(repo);
-      if (!git(dir, home, ["init", "-q", "--template="]).ok) return giveUp();
+      if (!(await git(dir, home, ["init", "-q", "--template="], signal)).ok) return giveUp();
       // A server that allows fetching a commit by id needs one round trip; otherwise take the branches and pick
       // the job's head out of them. Either way the checkout is detached at exactly `headSha`.
-      const fetched = git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, headSha]).ok
-        || git(dir, home, ["fetch", "-q", "--no-tags", "--", url, "+refs/heads/*:refs/remotes/anima/*"]).ok;
+      const fetched = (await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, headSha], signal)).ok
+        || (await git(dir, home, ["fetch", "-q", "--no-tags", "--", url, "+refs/heads/*:refs/remotes/anima/*"], signal)).ok;
       if (!fetched) return giveUp();
-      if (!git(dir, home, ["checkout", "-q", "--detach", headSha]).ok) return giveUp();
-      if (git(dir, home, ["rev-parse", "HEAD"]).out !== headSha) return giveUp();
+      if (!(await git(dir, home, ["checkout", "-q", "--detach", headSha], signal)).ok) return giveUp();
+      // The reviewer must read the reviewed revision or nothing: a tree at another commit would be worse than none.
+      if ((await git(dir, home, ["rev-parse", "HEAD"], signal)).out !== headSha) return giveUp();
       return { dir, dispose };
     } catch {
       return giveUp();
@@ -88,11 +93,15 @@ export interface PostReviewInput {
  * Posts a review through the claiming agent's own GitHub App, with the same review action its tool would call.
  * Only text the agent wrote in the turn reaches this function, unchanged; a refusal or an error is thrown so the
  * consumer can record the failure reason. The body is never logged here.
+ *
+ * The review is bound to the job's head (`commit_id`), and the tool refuses when the pull request has moved since
+ * the claim: a verdict reached on the old checkout must never land on a newer revision.
  */
 export function reviewPoster(handle: typeof handleGithubTool = handleGithubTool): (input: PostReviewInput) => Promise<void> {
-  return async ({ agent, repo, pr, event, body }) => {
+  return async ({ agent, repo, pr, headSha, event, body }) => {
+    if (!FULL_SHA.test(headSha)) throw new Error("the job head is not a full commit SHA; refusing to post a review against an unpinned revision");
     const out = await handle(
-      { action: "review", repo, pr, event, body },
+      { action: "review", repo, pr, event, body, commit_id: headSha },
       { agentName: agent, policy: { allowedTools: ["anima_github"], allowedRoots: [], readOnlyRoots: [] } },
     );
     let status: unknown;

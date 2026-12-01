@@ -5,6 +5,7 @@ import { MeshJobConsumer, type ConsumerLog, type TurnRunner, type WorkJobHandler
 import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
 import { reviewPoster, reviewTreePreparer } from "./review-tree";
+import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
 
 /**
  * Where a review tree clones from: the work loop's `cloneUrl` when it is configured, else the repository's GitHub
@@ -27,11 +28,15 @@ export interface StartMeshJobConsumerOptions {
   log: ConsumerLog;
 }
 
-/** The child's environment: ours, with the intent-review target set for an intent review and never inherited otherwise. */
-export function intentReviewEnv(intent?: IntentTarget): Record<string, string | undefined> {
+/** The child's environment: ours, with the intent-review target and the reviewed head set per turn, never inherited. */
+export function intentReviewEnv(intent?: IntentTarget, head?: { repo: string; pr: number; headSha: string }): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
   if (intent) env[INTENT_REVIEW_ENV] = formatIntentTarget(intent);
   else delete env[INTENT_REVIEW_ENV];
+  // A review's GitHub tool binds its POST to this exact revision, so a verdict on the old checkout cannot land on
+  // a newer head (#725).
+  if (head && /^[0-9a-f]{40}$/i.test(head.headSha)) env[REVIEW_HEAD_ENV] = formatReviewHead(head);
+  else delete env[REVIEW_HEAD_ENV];
   return env;
 }
 
@@ -40,7 +45,7 @@ export function intentReviewEnv(intent?: IntentTarget): Record<string, string | 
  * in a child process, killed when the consumer aborts the turn.
  */
 export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", "dist", "cli.js"), log?: ConsumerLog): TurnRunner {
-  return async ({ agent, message, signal, provider, model, profile, repo, intent, reviewTree }) => {
+  return async ({ agent, message, signal, provider, model, profile, repo, pr, headSha, intent, reviewTree }) => {
     // The message goes through stdin: a long diff would exceed Linux's per-argument limit.
     const reviewModel = provider && model ? ["--provider", provider, "--model", model] : [];
     if (profile === "review" && !repo) throw new Error("headless review requires a repository");
@@ -49,8 +54,9 @@ export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", 
       : [];
     const proc = Bun.spawn([process.execPath, cliPath, "talk", "-a", agent, "-m", "-", "--permission", "auto", ...reviewModel, ...headless], {
       stdin: new Blob([message]),
-      // The child is where the GitHub tool runs, so it is told which issue it reviews (#300). Never inherited.
-      env: intentReviewEnv(intent),
+      // The child is where the GitHub tool runs, so it is told which issue it reviews (#300) and, for a review,
+      // which revision its verdict is for (#725). Never inherited.
+      env: intentReviewEnv(intent, profile === "review" && repo && pr && headSha ? { repo, pr, headSha } : undefined),
       // A review's stdout is the turn's final text: the host may post it when the agent skipped the review tool.
       stdout: profile === "review" ? "pipe" : "ignore",
       stderr: "pipe",

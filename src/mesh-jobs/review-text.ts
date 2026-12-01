@@ -7,22 +7,69 @@
 /** The verdict a review text carries; the three GitHub review events. */
 export type ReviewEvent = "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
 
+const VERDICTS = new Set<string>(["APPROVE", "REQUEST_CHANGES", "COMMENT"]);
+
 /**
  * The review the agent wrote as plain text, if it is one this job may post: a first line
- * `Reviewer: <agent>` naming the claiming agent, and a verdict. The text is returned unchanged — the host
- * never writes or edits review content — with only the verdict read out for the review event.
+ * `Reviewer: <agent>` naming exactly the claiming agent, and one standalone verdict line naming the event.
+ * The text is returned unchanged — the host never writes or edits review content — with only the verdict read out.
+ *
+ * Prose is not a verdict: a sentence such as "I cannot approve while the check is pending" must not be posted as
+ * APPROVE, and a text carrying two different verdicts is ambiguous and refused.
  */
 export function parseReviewText(text: string | undefined, agent: string): { event: ReviewEvent; body: string } | null {
-  const body = (text ?? "").trim();
-  if (!body) return null;
-  const lines = body.split("\n");
+  if (typeof text !== "string" || text === "") return null;
+  const lines = text.split("\n");
+  // The Reviewer line is the review's signature (`findReview` reads it at the start of the body), so it is the
+  // first line that carries anything. The identity is exact: `Reviewer: jade-x` is not a review by `jade`.
   const name = agent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (!new RegExp(`^\\s*Reviewer:\\s*${name}\\b`, "i").test(lines[0] ?? "")) return null;
-  const head = lines.slice(0, 6).join("\n");
-  const found = /\b(APPROVE|REQUEST_CHANGES|COMMENT)\b/.exec(head);
-  const word = found?.[1] ?? (/\brequest changes\b/i.test(head) ? "REQUEST_CHANGES" : /\bapprove/i.test(head) ? "APPROVE" : null);
-  if (!word) return null;
-  return { event: word.toUpperCase() as ReviewEvent, body };
+  const signature = new RegExp(`^\\s*Reviewer:\\s*${name}\\s*$`, "i");
+  const firstContent = lines.find((line) => line.trim() !== "");
+  if (firstContent === undefined || !signature.test(firstContent)) return null;
+  const verdicts = lines.map((line) => line.trim()).filter((line) => VERDICTS.has(line));
+  if (verdicts.length !== 1) return null;
+  return { event: verdicts[0] as ReviewEvent, body: text };
+}
+
+/** One tool call a talk turn made, as the CLI records it: what was asked and what came back. */
+export interface ToolCallRecord {
+  name: string;
+  arguments: string;
+  result: string;
+  blocked: boolean;
+}
+
+/** The repository a GitHub call works on when it names none; the tool's own default. */
+const DEFAULT_REPO = "rfcclub/anima";
+
+/**
+ * True when these tool calls contain a successful `anima_github action=review` for this repository (and, when
+ * known, this pull request). The text prefix `[anima_github]` is not evidence: a read of the review threads, a
+ * refused review or a review on another pull request all produce one (#725).
+ */
+export function postedReview(
+  calls: readonly ToolCallRecord[],
+  target: { repo: string; pr?: number },
+): boolean {
+  return calls.some((call) => {
+    if (call.name !== "anima_github" || call.blocked) return false;
+    let args: Record<string, unknown>;
+    try {
+      args = JSON.parse(call.arguments) as Record<string, unknown>;
+    } catch {
+      return false;
+    }
+    if (args.action !== "review") return false;
+    const repo = typeof args.repo === "string" ? args.repo : DEFAULT_REPO;
+    if (repo !== target.repo) return false;
+    if (target.pr !== undefined && Number(args.pr) !== target.pr) return false;
+    try {
+      const out = JSON.parse(call.result) as { status?: unknown };
+      return out.status === "ok";
+    } catch {
+      return false;
+    }
+  });
 }
 
 /**
@@ -36,7 +83,7 @@ export function reviewFinalText(input: {
   first: string;
   /** The answer to the one re-ask to post the review. */
   retry: string;
-  /** True when the re-ask called the review tool, so a review is on GitHub whatever the text says. */
+  /** True when the re-ask really posted a review for this job, so a review is on GitHub whatever the text says. */
   posted: boolean;
 }): string {
   const first = input.first.trim();

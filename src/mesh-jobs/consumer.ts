@@ -51,6 +51,10 @@ export type TurnRunner = (input: {
   intent?: IntentTarget;
   /** Set for a review turn: a read-only checkout of the repository at the job head the turn may read (#725). */
   reviewTree?: string;
+  /** Set for a review turn: the pull request reviewed, so its review POST is bound to the right PR (#725). */
+  pr?: number;
+  /** Set for a review turn: the full commit the claim is for, so the turn's review POST is bound to it (#725). */
+  headSha?: string;
 }) => Promise<{ finalText?: string } | void>;
 
 /** The verdict a review text carries; the three GitHub review events (#725). */
@@ -95,7 +99,7 @@ export interface MeshJobConsumerOptions {
    * Prepares a read-only checkout of `repo` at `headSha` for one review turn (#725). Null means the turn gets no
    * tree and must review from the diff alone. The checkout is disposed by the consumer when the turn ends.
    */
-  prepareReviewTree?(input: { repo: string; headSha: string }): Promise<{ dir: string; dispose(): void } | null>;
+  prepareReviewTree?(input: { repo: string; headSha: string; signal?: AbortSignal }): Promise<{ dir: string; dispose(): void } | null>;
   /** How long a worker leaves the queue alone after handing a claim back, so a released job is not re-claimed in a loop. Default 30 s. */
   releaseBackoffMs?: number;
   now?: () => number;
@@ -110,6 +114,16 @@ interface TurnOutcome {
   timedOut: boolean;
   error?: unknown;
   finalText: string;
+}
+
+/** One claim's live lease (#725): the aborted-when-lost signal, the turn under it, and a liveness re-check. */
+interface LeaseWatch {
+  signal: AbortSignal;
+  lost: boolean;
+  timedOut: boolean;
+  run(fn: (signal: AbortSignal) => Promise<{ finalText?: string } | void>): Promise<TurnOutcome>;
+  alive(): Promise<boolean>;
+  stop(): void;
 }
 
 /**
@@ -234,51 +248,73 @@ export class MeshJobConsumer {
       this.log("error", "mesh job review failed", { agent: worker.agent, claimId: claim.id, repo, pr: number, reason, ...extra });
       return { outcome: "failed" };
     };
-    const pr = await this.options.github.pullRequest(repo, number);
-    if (!sameHead(pr.headSha, headSha)) {
-      this.log("info", "mesh job head is stale", { agent: worker.agent, claimId: claim.id, jobHead: headSha, prHead: pr.headSha });
-      return failed("stale-head", { jobHead: headSha, prHead: pr.headSha });
-    }
-    // The reviewer needs a readable copy of the code at exactly this head; without one it reviews the diff alone.
+    // One bounded lifecycle covers the checkout, the diff read, the turn, the evidence lookup and the host-side
+    // write, so the checkout is disposed on every exit and every failure is logged with its reason (#725).
+    const lease = this.leaseWatch(worker, claim);
     let tree: { dir: string; dispose(): void } | null = null;
+    let turn: TurnOutcome = { leaseLost: false, timedOut: false, finalText: "" };
     try {
-      tree = (await this.options.prepareReviewTree?.({ repo, headSha })) ?? null;
-    } catch (error) {
-      this.log("error", "mesh job review tree unavailable", { agent: worker.agent, claimId: claim.id, repo, error: redactSecrets(errorText(error)) });
-    }
-    const message = buildReviewMessage({
-      agent: worker.agent, repo, pr: number, headSha, title: pr.title, author: pr.author,
-      diff: await this.options.github.diff(repo, number),
-      intent: await this.linkedIntent(repo, pr.body),
-      readable: Boolean(tree),
-    });
-    let turn: TurnOutcome;
-    try {
-      turn = await this.runTurnUnderLease(worker, claim, message, {
-        profile: "review", repo, ...(tree ? { reviewTree: tree.dir } : {}),
-      });
-    } finally {
       try {
-        tree?.dispose();
-      } catch (error) {
-        this.log("error", "mesh job review tree cleanup failed", { agent: worker.agent, claimId: claim.id, repo, error: errorText(error) });
+        const pr = await this.options.github.pullRequest(repo, number);
+        if (!sameHead(pr.headSha, headSha)) {
+          this.log("info", "mesh job head is stale", { agent: worker.agent, claimId: claim.id, jobHead: headSha, prHead: pr.headSha });
+          return failed("stale-head", { jobHead: headSha, prHead: pr.headSha });
+        }
+        // The reviewer needs a readable copy of the code at exactly this head; without one it reviews the diff alone.
+        try {
+          tree = (await this.options.prepareReviewTree?.({ repo, headSha, signal: lease.signal })) ?? null;
+        } catch (error) {
+          this.log("error", "mesh job review tree unavailable", { agent: worker.agent, claimId: claim.id, repo, error: redactSecrets(errorText(error)) });
+        }
+        const message = buildReviewMessage({
+          agent: worker.agent, repo, pr: number, headSha, title: pr.title, author: pr.author,
+          diff: await this.options.github.diff(repo, number),
+          intent: await this.linkedIntent(repo, pr.body),
+          readable: Boolean(tree),
+        });
+        turn = await lease.run((signal) => this.options.runTurn({
+          agent: worker.agent, message, signal, profile: "review", repo, pr: number, headSha,
+          ...(tree ? { reviewTree: tree.dir } : {}),
+          ...(worker.provider && worker.model ? { provider: worker.provider, model: worker.model } : {}),
+        }));
+      } finally {
+        try {
+          tree?.dispose();
+        } catch (error) {
+          this.log("error", "mesh job review tree cleanup failed", { agent: worker.agent, claimId: claim.id, repo, error: errorText(error) });
+        }
       }
-    }
-    if (turn.leaseLost) {
-      this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
-      return "lease-lost";
-    }
+      if (turn.leaseLost) {
+        this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
+        return "lease-lost";
+      }
+      const evidenceOf = () => this.options.github.reviews(repo, number)
+        .then((reviews) => findReview(reviews, worker.agent, headSha, claimedAt));
+      const evidence = await evidenceOf();
+      if (evidence) return { outcome: "done", evidenceRef: evidence.url };
 
-    const evidenceOf = () => this.options.github.reviews(repo, number)
-      .then((reviews) => findReview(reviews, worker.agent, headSha, claimedAt));
-    const evidence = await evidenceOf();
-    if (evidence) return { outcome: "done", evidenceRef: evidence.url };
+      // A timed-out turn always fails as a timeout: text it happened to write before the abort is not a review the
+      // host may post (#725).
+      if (turn.timedOut) return failed("turn-timeout");
+      if (turn.error) return failed("tool-error", { tool: "anima talk", error: redactSecrets(errorText(turn.error)) });
 
-    // The review exists only as the turn's final text and the agent never called the review tool. Post exactly
-    // that text, unchanged, through the agent's own App — but only when it names the claiming agent and carries a
-    // verdict. The host never writes or edits review content (#725).
-    const written = parseReviewText(turn.finalText, worker.agent);
-    if (written && this.options.postReview) {
+      // The review exists only as the turn's final text and the agent never called the review tool. Post exactly
+      // that text, unchanged, through the agent's own App — but only when it names the claiming agent and carries a
+      // verdict. The host never writes or edits review content (#725).
+      const written = parseReviewText(turn.finalText, worker.agent);
+      if (!written || !this.options.postReview) {
+        if (turn.finalText.trim() === "") return failed("no-review-written", { empty: true });
+        return failed("review-not-posted");
+      }
+      // The claim must still be live before the host writes to GitHub: the turn may have outlived its lease.
+      if (turn.leaseLost || !(await lease.alive())) {
+        this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id, before: "postReview" });
+        return "lease-lost";
+      }
+      const current = await this.options.github.pullRequest(repo, number);
+      if (!sameHead(current.headSha, headSha)) {
+        return failed("stale-head", { jobHead: headSha, prHead: current.headSha, before: "postReview" });
+      }
       try {
         await this.options.postReview({
           agent: worker.agent, repo, pr: number, headSha, event: written.event, body: written.body,
@@ -289,13 +325,13 @@ export class MeshJobConsumer {
       const posted = await evidenceOf();
       if (posted) return { outcome: "done", evidenceRef: posted.url };
       return failed("review-not-posted", { posted: "review tool accepted the text but no review is on the head" });
+    } catch (error) {
+      // The lifecycle's own infrastructure failure (the PR read, the diff, the review list) is still a review job
+      // failing, and it must carry a reason rather than the generic claim failure (#725).
+      return failed("tool-error", { tool: "anima_github", error: redactSecrets(errorText(error)) });
+    } finally {
+      lease.stop();
     }
-    if (turn.timedOut) return failed("turn-timeout");
-    if (turn.error) return failed("tool-error", { tool: "anima talk", error: redactSecrets(errorText(turn.error)) });
-    // Nothing well formed in the final text either. The reviewer process already asked the session once more, in the
-    // same conversation, to post its review; there is still nothing on the head, so the job fails with the reason.
-    if (turn.finalText.trim() === "" && !turn.timedOut) return failed("no-review-written", { empty: true });
-    return failed("review-not-posted");
   }
 
   /**
@@ -364,14 +400,69 @@ export class MeshJobConsumer {
    * Runs the turn with heartbeats and a timeout. The turn's own failure decides nothing (the evidence check on
    * GitHub does), but it is reported back so a failed review can record why (#725).
    */
-  private async runTurnUnderLease(worker: Worker, claim: MeshClaim, message: string, extra?: { profile: "review"; repo: string; reviewTree?: string } | { intent: IntentTarget }): Promise<TurnOutcome> {
+  private async runTurnUnderLease(worker: Worker, claim: MeshClaim, message: string, extra?: { intent: IntentTarget }): Promise<TurnOutcome> {
+    const lease = this.leaseWatch(worker, claim);
+    try {
+      return await lease.run((signal) => this.options.runTurn({
+        agent: worker.agent, message, signal,
+        ...extra,
+        ...(worker.provider && worker.model ? { provider: worker.provider, model: worker.model } : {}),
+      }));
+    } finally {
+      lease.stop();
+    }
+  }
+
+  /**
+   * Heartbeats and one timeout spanning a whole claim lifecycle: the checkout, the diff read, the turn, the
+   * evidence lookup and the host-side write all happen under the same live lease (#725). `alive()` asks GitHub
+   * once more before the host writes, so a review is never posted for a claim that was taken over meanwhile.
+   */
+  private leaseWatch(worker: Worker, claim: MeshClaim): LeaseWatch {
     const controller = new AbortController();
-    let leaseLost = false;
-    let timedOut = false;
+    const log = this.log.bind(this);
+    const watch: LeaseWatch = {
+      signal: controller.signal,
+      lost: false,
+      timedOut: false,
+      async run(fn) {
+        const outcome: TurnOutcome = { leaseLost: false, timedOut: false, finalText: "" };
+        try {
+          const result = await fn(controller.signal);
+          if (result && typeof result.finalText === "string") outcome.finalText = result.finalText;
+        } catch (error) {
+          // The turn's own failure decides nothing: the evidence check on GitHub does.
+          outcome.error = error;
+          log("error", "mesh job turn failed", { agent: worker.agent, claimId: claim.id, error: redactSecrets(errorText(error)) });
+        }
+        outcome.leaseLost = watch.lost;
+        outcome.timedOut = watch.timedOut;
+        return outcome;
+      },
+      async alive() {
+        if (watch.lost) return false;
+        try {
+          await worker.jobs.heartbeat(claim.id);
+          return true;
+        } catch (error) {
+          if (error instanceof LeaseLostError) {
+            watch.lost = true;
+            controller.abort();
+            return false;
+          }
+          log("error", "mesh job heartbeat failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
+          return true;
+        }
+      },
+      stop() {
+        clearInterval(heartbeat);
+        clearTimeout(timeout);
+      },
+    };
     const heartbeat = setInterval(() => {
       worker.jobs.heartbeat(claim.id).catch((error) => {
         if (error instanceof LeaseLostError) {
-          leaseLost = true;
+          watch.lost = true;
           controller.abort();
         } else {
           this.log("error", "mesh job heartbeat failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
@@ -379,29 +470,11 @@ export class MeshJobConsumer {
       });
     }, this.options.heartbeatMs);
     const timeout = setTimeout(() => {
-      timedOut = true;
+      watch.timedOut = true;
       this.log("info", "mesh job turn timed out", { agent: worker.agent, claimId: claim.id });
       controller.abort();
     }, this.options.turnTimeoutMs);
-    const outcome: TurnOutcome = { leaseLost, timedOut, finalText: "" };
-    try {
-      const result = await this.options.runTurn({
-        agent: worker.agent, message, signal: controller.signal,
-        ...extra,
-        ...(worker.provider && worker.model ? { provider: worker.provider, model: worker.model } : {}),
-      });
-      if (result && typeof result.finalText === "string") outcome.finalText = result.finalText;
-    } catch (error) {
-      // The turn's own failure decides nothing: the evidence check on GitHub does.
-      outcome.error = error;
-      this.log("error", "mesh job turn failed", { agent: worker.agent, claimId: claim.id, error: redactSecrets(errorText(error)) });
-    } finally {
-      clearInterval(heartbeat);
-      clearTimeout(timeout);
-    }
-    outcome.leaseLost = leaseLost;
-    outcome.timedOut = timedOut;
-    return outcome;
+    return watch;
   }
 
   private async linkedIntent(repo: string, body: string): Promise<{ number: number; title: string; body: string } | null> {
