@@ -149,6 +149,40 @@ describe("publishCommittedWork", () => {
     expect(calls).toEqual(["push"]);
   });
 
+  test("the commit reported is the one the publisher staged, not a second read of the branch", async () => {
+    const STAGED = "d".repeat(40);
+    const { deps: d } = deps();
+    const publisher = Object.assign(
+      async (_w: unknown, args: { action: string }) => JSON.stringify({ status: "ok", action: args.action }),
+      { pushWorkBranch: async () => ({ output: JSON.stringify({ status: "ok" }), sha: STAGED }) },
+    ) as unknown as PublishFallbackDeps["publish"];
+    const result = await publishCommittedWork({ ...d, publish: publisher }, { work: work({ prNumber: 12, prHead: OLD }), kind: "revise", stopCause: "done" });
+    expect(result.published).toBe(true);
+    expect(result.pushedSha).toBe(STAGED);
+  });
+
+  test("a publisher that reports no staged commit falls back to the work branch head", async () => {
+    const { deps: d } = deps();
+    const publisher = Object.assign(
+      async (_w: unknown, args: { action: string }) => JSON.stringify({ status: "ok", action: args.action }),
+      { pushWorkBranch: async () => ({ output: JSON.stringify({ status: "ok" }) }) },
+    ) as unknown as PublishFallbackDeps["publish"];
+    const result = await publishCommittedWork({ ...d, publish: publisher }, { work: work({ prNumber: 12, prHead: OLD }), kind: "revise", stopCause: "done" });
+    expect(result.pushedSha).toBe(HEAD);
+  });
+
+  test("a failed push reports no commit and no PR", async () => {
+    const { deps: d, calls } = deps();
+    const publisher = Object.assign(
+      async (_w: unknown, args: { action: string }) => { calls.push(String(args.action)); return JSON.stringify({ error: "push refused" }); },
+      { pushWorkBranch: async () => ({ output: JSON.stringify({ error: "push refused" }) }) },
+    ) as unknown as PublishFallbackDeps["publish"];
+    const result = await publishCommittedWork({ ...d, publish: publisher }, { work: work(), kind: "start-work", stopCause: "max_reached" });
+    expect(result.published).toBe(false);
+    expect(result.pushedSha).toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
   test("a failed push is reported and does not open a PR", async () => {
     const { deps: d, calls } = deps({
       publish: async (_w, args) => {

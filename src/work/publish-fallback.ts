@@ -155,8 +155,13 @@ export async function publishCommittedWork(
   }
 
   await beforeWrite();
-  const pushOut = await deps.publish(work, { action: "push" }, beforeWrite);
-  if (!isOk(pushOut)) return { published: false, reason: `push failed: ${pushOut.slice(0, 300)}` };
+  // The publisher stages the branch itself and knows the commit it staged; that commit is what the push landed, so
+  // evidence is collected against it rather than against a second read of the branch (#726).
+  const pushBranch = deps.publish.pushWorkBranch;
+  const pushed = pushBranch
+    ? await pushBranch.call(deps.publish, work, beforeWrite)
+    : { output: await deps.publish(work, { action: "push" }, beforeWrite), sha: undefined };
+  if (!isOk(pushed.output)) return { published: false, reason: `push failed: ${pushed.output.slice(0, 300)}` };
 
   if (kind === "start-work") {
     const issue = await deps.issue(work.repo, work.issue);
@@ -167,5 +172,6 @@ export async function publishCommittedWork(
     if (!isOk(prOut)) return { published: false, reason: `open_pr failed: ${prOut.slice(0, 300)}` };
   }
   // The commit the push staged is the one the evidence check waits for: never what GitHub reports (rfcclub/anima#726).
-  return { published: true, pushedSha: head };
+  // A publisher that does not report the staged commit (a plain-function fake) leaves the branch head as the answer.
+  return { published: true, pushedSha: pushed.sha ?? head };
 }
