@@ -52,6 +52,11 @@ export interface HostCheckpointDeps {
    * writer that lost the lease leaves no half state: a throw is a failed checkpoint, never a lost lease.
    */
   adopt: (sha: string) => void;
+  /**
+   * Called once the commit exists and before the branch moves, so the record survives a crash inside the adoption
+   * (rfcclub/anima#682). A throw is a failed checkpoint, never a lost lease.
+   */
+  onCommitted?: (sha: string) => void;
   /** The lease/generation guard. A throw means this writer lost the work: it is NOT caught here. */
   guard: () => Promise<void>;
 }
@@ -67,6 +72,8 @@ export interface HostCheckpointInput {
   stopCause: "deadline" | "max_reached";
   /** Throws when this writer lost the lease or the generation. A throw propagates: it is not a refusal. */
   guard: () => Promise<void>;
+  /** Receives the checkpoint sha before it is adopted, so the caller can record it durably (#682). */
+  onCommitted?: (sha: string) => void;
 }
 
 /** The host checkpoint commit, bound to one work (production: `createHostCheckpoint` in publish-checkpoint-host.ts). */
@@ -94,6 +101,7 @@ export async function runHostCheckpoint(deps: HostCheckpointDeps): Promise<Check
 
   try {
     const sha = deps.commit(outcome.treeHash);
+    deps.onCommitted?.(sha);
     deps.adopt(sha);
     return { checked: true, sha, files: outcome.files };
   } catch {

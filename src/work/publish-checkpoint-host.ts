@@ -112,6 +112,7 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
       let sha = "";
       return runHostCheckpoint({
         guard,
+        ...(input.onCommitted ? { onCommitted: input.onCommitted } : {}),
         fetchBase: () => {},
         judge: () => judgeCheckpointTree({
           snapshot: () => {

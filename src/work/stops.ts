@@ -148,6 +148,11 @@ export function cleanExceptExcluded(status: string): boolean {
 export const LIMIT_CHECKPOINT_PENDING = "limit-checkpoint-pending";
 /** Written once the checkpoint commit is on the work branch; the continuation check reads it back. */
 export const LIMIT_CHECKPOINT = "limit-checkpoint";
+/**
+ * Written once the checkpoint commit exists and before the work branch is moved to it: durable proof that the commit
+ * was created, so a reconciliation can finish an adoption whose head is no longer distinguishable (rfcclub/anima#682).
+ */
+export const LIMIT_CHECKPOINT_COMMITTING = "limit-checkpoint-committing";
 
 /** The last event of `kind` for a work, or undefined. */
 function lastEvent(store: WorkStore, workId: string, kind: string) {
@@ -198,7 +203,15 @@ export function reconcileLimitCheckpoints(store: WorkStore, read: TreeRead, only
       refused.push(work.workId);
       continue;
     }
-    if (head === expectedOldHead) {
+    // A moved branch is the adoption. An unmoved one still is when the host recorded the commit it made before moving
+    // it: the commit exists, so the checkpoint is not lost, and the branch may have been rewound to the old head by
+    // another actor. Only a pending record with neither proof adopted nothing.
+    const committing = lastEvent(store, work.workId, LIMIT_CHECKPOINT_COMMITTING);
+    const committingDetail = committing && committing.seq > pending.seq
+      ? committing.detail as { sha?: unknown; sessionId?: unknown } | null : null;
+    const committedSha = committingDetail?.sessionId === sessionId && typeof committingDetail.sha === "string"
+      ? committingDetail.sha : undefined;
+    if (head === expectedOldHead && !committedSha) {
       // Nothing was adopted: the consumer's own refusal reason, when it wrote one, is the better one.
       if (work.state !== "blocked") {
         store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (the work branch did not move)`);
@@ -206,7 +219,8 @@ export function reconcileLimitCheckpoints(store: WorkStore, read: TreeRead, only
       refused.push(work.workId);
       continue;
     }
-    store.appendEvent(work.workId, LIMIT_CHECKPOINT, { sha: head, sessionId, stopCause });
+    const sha = head === expectedOldHead && committedSha ? committedSha : head;
+    store.appendEvent(work.workId, LIMIT_CHECKPOINT, { sha, sessionId, stopCause });
     // The work is now continued exactly as the consumer would have: the checkpoint names its own head, so the
     // continuation predicate sees a clean tree at a head the stop record predates. A block written for this very
     // gap (the consumer could not record the adoption) is lifted first; any other block keeps its reason.

@@ -16,7 +16,7 @@ import { issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
 import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
-import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_PENDING, type StopInput } from "./stops";
+import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, type StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 
 /** A heartbeat request got no answer within its timeout. */
@@ -510,7 +510,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         store.appendEvent(work.workId, LIMIT_CHECKPOINT_PENDING, {
           sessionId: reserved.session.sessionId, expectedOldHead: stop?.head ?? "unknown", stopCause: result.stopCause,
         });
-        const checkpoint = await deps.checkpointCommit({ work, stopCause: result.stopCause, guard: settledGuard });
+        const checkpoint = await deps.checkpointCommit({ work, stopCause: result.stopCause, guard: settledGuard,
+          // Durable proof that the commit exists, before the branch moves: a crash inside the adoption is then
+          // reconcilable even when the branch no longer shows the checkpoint head.
+          onCommitted: (sha) => store.appendEvent(work.workId, LIMIT_CHECKPOINT_COMMITTING, {
+            sha, sessionId: reserved.session.sessionId, stopCause: result.stopCause,
+          }) });
         await settle();
         if (leaseLost) {
           clearInterval(heartbeat);
