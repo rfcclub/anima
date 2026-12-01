@@ -294,6 +294,44 @@ describe("DedicatedEpisodicStore preserves what it stores", () => {
     }
   });
 
+  test("insertRecord keeps the exact scope the migration hands it", () => {
+    // The migration copies neurons through insertRecord; a lossy scope there
+    // would silently reshape a migrated memory.
+    const id = store.insertRecord({
+      memoryType: "behavior",
+      content: "kept behind the curtain",
+      source: "pulse-cycle",
+      tags: ["private-note"],
+      confidence: 0.9,
+      createdAt: "2026-11-01T00:00:00.000Z",
+      updatedAt: "2026-11-02T00:00:00.000Z",
+      scope: "private",
+    });
+
+    const row = new Database(dbPath, { readonly: true })
+      .prepare("SELECT content, scope, source, tags, confidence, created_at, updated_at FROM memories WHERE id = ?")
+      .get(id) as {
+        content: string;
+        scope: string | null;
+        source: string;
+        tags: string;
+        confidence: number;
+        created_at: string;
+        updated_at: string;
+      };
+    expect(row.scope).toBe("private");
+    expect(row.content).toBe("kept behind the curtain");
+    expect(row.source).toBe("pulse-cycle");
+    expect(JSON.parse(row.tags)).toEqual(["private-note"]);
+    expect(row.confidence).toBe(0.9);
+    expect(row.created_at).toBe("2026-11-01T00:00:00.000Z");
+    expect(row.updated_at).toBe("2026-11-02T00:00:00.000Z");
+
+    const entries = store.exportAll().neurons as Array<Record<string, unknown>>;
+    const migrated = entries.find((entry) => entry.content === "kept behind the curtain")!;
+    expect(migrated.scope).toBe("private");
+  });
+
   test("forget leaves no active row and content dedupe ignores inactive rows", async () => {
     const written = await store.remember(makeEntry({ content: "forgotten fact" }));
     await store.forget(written.id);
