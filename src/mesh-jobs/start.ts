@@ -31,24 +31,29 @@ export function intentReviewEnv(intent?: IntentTarget): Record<string, string | 
  * in a child process, killed when the consumer aborts the turn.
  */
 export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", "dist", "cli.js"), log?: ConsumerLog): TurnRunner {
-  return async ({ agent, message, signal, provider, model, profile, repo, intent }) => {
+  return async ({ agent, message, signal, provider, model, profile, repo, intent, reviewTree }) => {
     // The message goes through stdin: a long diff would exceed Linux's per-argument limit.
     const reviewModel = provider && model ? ["--provider", provider, "--model", model] : [];
     if (profile === "review" && !repo) throw new Error("headless review requires a repository");
-    const headless = profile === "review" ? ["--headless-review", "--review-repo", repo!] : [];
+    const headless = profile === "review"
+      ? ["--headless-review", "--review-repo", repo!, ...(reviewTree ? ["--review-tree", reviewTree] : [])]
+      : [];
     const proc = Bun.spawn([process.execPath, cliPath, "talk", "-a", agent, "-m", "-", "--permission", "auto", ...reviewModel, ...headless], {
       stdin: new Blob([message]),
       // The child is where the GitHub tool runs, so it is told which issue it reviews (#300). Never inherited.
       env: intentReviewEnv(intent),
-      stdout: "ignore",
+      // A review's stdout is the turn's final text: the host may post it when the agent skipped the review tool.
+      stdout: profile === "review" ? "pipe" : "ignore",
       stderr: "pipe",
       signal,
     });
     const stderrOutput = profile === "review" && log
       ? captureReviewStderr(proc.stderr, agent, log)
       : new Response(proc.stderr).text();
-    const [stderr, code] = await Promise.all([stderrOutput, proc.exited]);
+    const stdoutOutput = profile === "review" && proc.stdout ? new Response(proc.stdout).text() : Promise.resolve("");
+    const [stderr, stdout, code] = await Promise.all([stderrOutput, stdoutOutput, proc.exited]);
     if (code !== 0) throw new Error(`anima talk exited ${code}: ${stderr.trim().slice(-200)}`);
+    if (profile === "review") return { finalText: stdout.trim() };
   };
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
-import { findReview, MeshJobConsumer, type GitHubReader, type IssueState, type JobsPort, type PullRequestReview, type TurnRunner } from "../../src/mesh-jobs/consumer";
+import { findReview, MeshJobConsumer, parseReviewText, type GitHubReader, type IssueState, type JobsPort, type PullRequestReview, type TurnRunner } from "../../src/mesh-jobs/consumer";
 
 const CLAIM_AT = Date.parse("2026-10-14T01:00:00.000Z");
 const HEAD = "abc1234def5678abc1234def5678abc1234def56";
@@ -53,22 +53,23 @@ function review(overrides: Partial<PullRequestReview> = {}): PullRequestReview {
   };
 }
 
-interface FakeTurn { run: TurnRunner; calls: Array<{ agent: string; message: string; provider?: string; model?: string; intent?: { repo: string; issue: number; revision?: string } }>; aborted: boolean }
+interface FakeTurn { run: TurnRunner; calls: Array<{ agent: string; message: string; provider?: string; model?: string; reviewTree?: string; intent?: { repo: string; issue: number; revision?: string } }>; aborted: boolean }
 
-function turn(behaviour: (signal: AbortSignal) => Promise<void> = async () => {}): FakeTurn {
+function turn(behaviour: (signal: AbortSignal) => Promise<void> = async () => {}, finalText?: string): FakeTurn {
   const fake: FakeTurn = {
     calls: [],
     aborted: false,
-    run: async ({ agent, message, signal, provider, model, intent }) => {
-      fake.calls.push({ agent, message, ...(provider ? { provider } : {}), ...(model ? { model } : {}), ...(intent ? { intent } : {}) });
+    run: async ({ agent, message, signal, provider, model, intent, reviewTree }) => {
+      fake.calls.push({ agent, message, ...(provider ? { provider } : {}), ...(model ? { model } : {}), ...(reviewTree ? { reviewTree } : {}), ...(intent ? { intent } : {}) });
       signal.addEventListener("abort", () => { fake.aborted = true; });
       await behaviour(signal);
+      return finalText === undefined ? undefined : { finalText };
     },
   };
   return fake;
 }
 
-function consumer(jobs: FakeJobs, gh: GitHubReader, t: FakeTurn, opts: { heartbeatMs?: number; turnTimeoutMs?: number; provider?: string; model?: string; intentReviewers?: Array<{ agent: string; login: string }> } = {}) {
+function consumer(jobs: FakeJobs, gh: GitHubReader, t: FakeTurn, opts: { heartbeatMs?: number; turnTimeoutMs?: number; provider?: string; model?: string; intentReviewers?: Array<{ agent: string; login: string }>; postReview?: (input: any) => Promise<void>; prepareReviewTree?: (input: { repo: string; headSha: string }) => Promise<{ dir: string; dispose(): void } | null> } = {}) {
   const lines: string[] = [];
   const c = new MeshJobConsumer({
     workers: [{ agent: "jade", jobs, ...(opts.provider ? { provider: opts.provider, model: opts.model } : {}) }],
@@ -77,6 +78,8 @@ function consumer(jobs: FakeJobs, gh: GitHubReader, t: FakeTurn, opts: { heartbe
     heartbeatMs: opts.heartbeatMs ?? 60_000,
     turnTimeoutMs: opts.turnTimeoutMs ?? 600_000,
     ...(opts.intentReviewers ? { intentReviewers: opts.intentReviewers } : {}),
+    ...(opts.postReview ? { postReview: opts.postReview } : {}),
+    ...(opts.prepareReviewTree ? { prepareReviewTree: opts.prepareReviewTree } : {}),
     now: () => CLAIM_AT,
     log: (level, message, fields) => lines.push(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
   });
@@ -403,5 +406,187 @@ describe("MeshJobConsumer: intent review budget", () => {
     const t = turn();
     await consumer(jobs, github([review()]), t).c.tick();
     expect(t.calls[0]!.intent).toBeUndefined();
+  });
+});
+
+describe("MeshJobConsumer: a written review is posted (#725)", () => {
+  /** A GitHub whose review list gains the review once `postReview` is called through it. */
+  function postingGitHub(agent = "jade") {
+    const posted: PullRequestReview[] = [];
+    const gh = github([]);
+    const calls: Array<{ agent: string; repo: string; pr: number; headSha: string; event: string; body: string }> = [];
+    const postReview = async (input: { agent: string; repo: string; pr: number; headSha: string; event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT"; body: string }) => {
+      calls.push(input);
+      posted.push(review({ body: input.body, submittedAt: "2026-10-14T01:02:00Z" }));
+    };
+    const reviews = async () => {
+      gh.reviewReads += 1;
+      return [...posted];
+    };
+    return { gh: { ...gh, reviews }, postReview, calls, posted, agent };
+  }
+
+  function consumerWith(jobs: FakeJobs, gh: GitHubReader, t: FakeTurn, extra: Record<string, unknown>) {
+    const lines: string[] = [];
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: gh, runTurn: t.run, heartbeatMs: 60_000, turnTimeoutMs: 600_000,
+      now: () => CLAIM_AT,
+      log: (level, message, fields) => lines.push(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
+      ...extra,
+    });
+    return { c, lines };
+  }
+
+  function textTurn(text: string | undefined) {
+    const fake = turn();
+    const run: TurnRunner = async (input) => {
+      const result = await fake.run(input);
+      return { finalText: text };
+    };
+    return { run, calls: fake.calls };
+  }
+
+  test("a well-formed review in the final text is posted unchanged and the job reports done", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = textTurn("Reviewer: jade\nCOMMENT\nNo findings");
+    const { c } = consumerWith(jobs, world.gh, t as unknown as FakeTurn, { postReview: world.postReview });
+    await c.tick();
+    expect(world.calls).toEqual([{
+      agent: "jade", repo: "rfcclub/anima", pr: 80, headSha: "abc1234",
+      event: "COMMENT", body: "Reviewer: jade\nCOMMENT\nNo findings",
+    }]);
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+  });
+
+  test("text that does not name the claiming agent is never posted; the job fails review-not-posted", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = textTurn("Reviewer: finn\nAPPROVE\nNo findings");
+    const { c, lines } = consumerWith(jobs, world.gh, t as unknown as FakeTurn, { postReview: world.postReview });
+    await c.tick();
+    expect(world.calls).toEqual([]);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("review-not-posted"))).toBe(true);
+  });
+
+  test("text without a verdict is never posted; the job fails review-not-posted", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = textTurn("Reviewer: jade\nI read the diff. It looks fine to me overall.");
+    const { c, lines } = consumerWith(jobs, world.gh, t as unknown as FakeTurn, { postReview: world.postReview });
+    await c.tick();
+    expect(world.calls).toEqual([]);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("review-not-posted"))).toBe(true);
+  });
+
+  test("an empty final answer fails with no-review-written", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = textTurn("");
+    const { c, lines } = consumerWith(jobs, world.gh, t as unknown as FakeTurn, { postReview: world.postReview });
+    await c.tick();
+    expect(world.calls).toEqual([]);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("no-review-written"))).toBe(true);
+  });
+
+  test("a failing post is a tool-error naming the tool, with a redacted message", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = textTurn("Reviewer: jade\nAPPROVE\nNo findings");
+    const postReview = async () => { throw new Error("Error: review failed (422): token ghp_aaaaaaaaaaaaaaaaaaaaaaaa"); };
+    const { c, lines } = consumerWith(jobs, world.gh, t as unknown as FakeTurn, { postReview });
+    await c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    const failedLine = lines.find((line) => line.includes("mesh job review failed"))!;
+    expect(failedLine).toContain("tool-error");
+    expect(failedLine).toContain("anima_github");
+    expect(failedLine).not.toContain("ghp_aaaaaaaa");
+  });
+
+  test("a turn that timed out with no review fails with turn-timeout", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = turn(untilAborted);
+    const { c, lines } = consumerWith(jobs, world.gh, t, { postReview: world.postReview, turnTimeoutMs: 15 });
+    await c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("turn-timeout"))).toBe(true);
+  });
+
+  test("a turn that threw with no review fails with tool-error", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = turn(async () => { throw new Error("cli exited 1"); });
+    const { c, lines } = consumerWith(jobs, world.gh, t, { postReview: world.postReview });
+    await c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("tool-error"))).toBe(true);
+  });
+
+  test("a stale head fails with stale-head", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = textTurn("Reviewer: jade\nAPPROVE\nNo findings");
+    const { c, lines } = consumerWith(jobs, github([], "def5678000000000000000000000000000000000"), t as unknown as FakeTurn, { postReview: world.postReview });
+    await c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("stale-head"))).toBe(true);
+  });
+});
+
+describe("parseReviewText", () => {
+  test("reads the verdict and returns the text unchanged", () => {
+    expect(parseReviewText("Reviewer: jade\nREQUEST_CHANGES\n- src/a.ts:1 is wrong", "jade")).toEqual({
+      event: "REQUEST_CHANGES", body: "Reviewer: jade\nREQUEST_CHANGES\n- src/a.ts:1 is wrong",
+    });
+  });
+
+  test("refuses text from another agent, without a verdict, or empty", () => {
+    expect(parseReviewText("Reviewer: finn\nAPPROVE", "jade")).toBeNull();
+    expect(parseReviewText("APPROVE\nReviewer: jade", "jade")).toBeNull();
+    expect(parseReviewText("Reviewer: jade\nnothing to report", "jade")).toBeNull();
+    expect(parseReviewText("", "jade")).toBeNull();
+    expect(parseReviewText(undefined, "jade")).toBeNull();
+  });
+});
+
+describe("MeshJobConsumer: review tree (#725)", () => {
+  test("a review turn gets the prepared tree and it is disposed afterwards", async () => {
+    const jobs = new FakeJobs();
+    const gh = github([review()]);
+    let seen: string | undefined;
+    let disposed = false;
+    const lines: string[] = [];
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: gh,
+      runTurn: async (input) => { seen = input.reviewTree; return { finalText: "" }; },
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000, now: () => CLAIM_AT,
+      prepareReviewTree: async () => ({ dir: "/tmp/review-tree", dispose: () => { disposed = true; } }),
+      log: (level, message) => lines.push(`${level} ${message}`),
+    });
+    await c.tick();
+    expect(seen).toBe("/tmp/review-tree");
+    expect(disposed).toBe(true);
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+  });
+
+  test("a tree that cannot be prepared does not stop the review", async () => {
+    const jobs = new FakeJobs();
+    const { c } = consumer(jobs, github([review()]), turn());
+    const failing = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: github([review()]),
+      runTurn: async () => {},
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000, now: () => CLAIM_AT,
+      prepareReviewTree: async () => { throw new Error("git fetch failed"); },
+      log: () => {},
+    });
+    await failing.tick();
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
   });
 });
