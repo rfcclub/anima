@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import yaml from "js-yaml";
 import { AgentLoader, SubstrateNotMountedError } from "./agents/loader";
 import { headlessAgent } from "./agents/headless";
@@ -16,7 +16,7 @@ import { buildToolDefinitions } from "./tools/definitions";
 import type { ExecuteToolOptions } from "./tools/executor";
 export { buildSessionMessages } from "./agents/messages";
 import { resolveTalkMessage } from "./utils/talk-message";
-import type { ModeMap, PermissionMode, ProviderDef, ProviderType, TaskMode, ToolPolicy } from "./config/types";
+import type { ModeMap, PermissionMode, ProviderDef, ProviderType, TaskMode } from "./config/types";
 import type { Store } from "./memory/jsonl-store";
 import { SqliteStore } from "./memory/sqlite-store";
 import { SessionStore } from "./memory/session-store";
@@ -34,7 +34,8 @@ import { MeetingRoom } from "./meeting/room";
 import type { MeetingOptions } from "./meeting/types";
 import { MailChecker } from "./meeting/daemon";
 import { CartridgeRegistry } from "./cartridge/registry";
-import { buildHeadlessPromptParts, headlessCacheKey, headlessReviewTools } from "./cartridge/headless-profile";
+import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless-profile";
+import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
 import { runCartridgeCli } from "./cartridge/cli";
 import { runMeshTool } from "./mesh-a2a/agent-tools";
 import { rotateBearerToken } from "./services/abel-mem";
@@ -183,15 +184,7 @@ async function talk(args: ParsedArgs): Promise<void> {
   const agent = headlessReview
     ? await (async () => {
       const config = await loader.loadConfig(agentName);
-      const policy: ToolPolicy = {
-        ...config.policy,
-        allowedTools: headlessReviewTools(config.policy.allowedTools ?? []),
-        ...(reviewTree ? {
-          readOnlyRoots: [...(config.policy.readOnlyRoots ?? []), reviewTree],
-          // A warning would let a write through: a review must be refused, not logged.
-          enforce: "block" as const,
-        } : {}),
-      };
+      const policy = reviewTurnPolicy(config.policy, reviewTree);
       const roomDir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.env.HOME ?? "~", ".anima", "rooms"), agentName);
       return headlessAgent({ name: config.identity.name, label: config.identity.label }, { ...config, policy }, roomDir);
     })()
@@ -852,19 +845,6 @@ const REVIEW_NOT_POSTED_PROMPT =
   "Your review was not posted: you ended your turn without calling anima_github action=review. Call that tool now, "
   + "exactly once, with the review you just wrote as the body, the same repo, pr and event, and the body's first line "
   + "`Reviewer: <your agent name>`. Do not rewrite the findings, do not edit files and do not call any other tool.";
-
-/** The read-only checkout of the reviewed head a review turn reads (#725): an absolute, existing directory, else
- *  nothing. The job consumer chooses it; anything else — a relative path, `..`, a file — grants no reads at all. */
-export function readReviewTree(value: string | boolean | undefined): string | undefined {
-  if (typeof value !== "string" || value === "" || /[\n\r\0]/.test(value)) return undefined;
-  if (!isAbsolute(value) || value.split("/").includes("..")) return undefined;
-  try {
-    const real = realpathSync(value);
-    return statSync(real).isDirectory() ? real : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 function responseContent(response: ProviderResponse): string {
   return typeof response.message.content === "string" ? response.message.content : JSON.stringify(response.message.content);
