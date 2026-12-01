@@ -97,4 +97,23 @@ describe("createDedicatedHindsightSink", () => {
 
     expect([...sink.existing().keys()]).toEqual(["h9"]);
   });
+
+  test("a synced neuron keeps its exact scope, not the legacy memory type", async () => {
+    const sink = createDedicatedHindsightSink(store);
+    sink.addNeuron({
+      type: "hindsight-sync",
+      scope: "private",
+      content: "held in confidence",
+      tags: ["hindsight"],
+      source: "hindsight:h10",
+      confidence: 0.9,
+      metadata: {},
+    });
+
+    // `private` maps to the legacy type `behavior`; without the scope column
+    // the sync would silently reclassify the memory on the way back out.
+    const recalled = await store.recall("confidence");
+    expect(recalled).toHaveLength(1);
+    expect(recalled[0]!.scope).toBe("private");
+  });
 });

@@ -101,6 +101,61 @@ describe("DedicatedEpisodicStore round trip", () => {
     ]);
   });
 
+  test("scoped recall fills topK even when other scopes rank higher", async () => {
+    // Higher-confidence rows of another scope must not eat the page.
+    for (let i = 0; i < 20; i++) {
+      await store.remember(
+        makeEntry({ content: `harbor fact ${i}`, scope: "fact", confidence: 0.99 }),
+      );
+    }
+    for (let i = 0; i < 3; i++) {
+      await store.remember(
+        makeEntry({ content: `harbor impression ${i}`, scope: "observation", confidence: 0.1 }),
+      );
+    }
+
+    const recalled = await store.recall("harbor", { scopes: ["observation"], topK: 3 });
+    expect(recalled).toHaveLength(3);
+    expect(recalled.every((entry) => entry.scope === "observation")).toBe(true);
+  });
+
+  test("recall honours an offset past topK rows of filtered results", async () => {
+    for (let i = 0; i < 30; i++) {
+      await store.remember(
+        makeEntry({ content: `harbor fact ${i}`, scope: "fact", confidence: 0.9 }),
+      );
+    }
+    for (let i = 0; i < 5; i++) {
+      await store.remember(
+        makeEntry({ content: `harbor impression ${i}`, scope: "observation", confidence: 0.2 }),
+      );
+    }
+
+    const first = await store.recall("harbor", { scopes: ["observation"], topK: 2, offset: 0 });
+    const later = await store.recall("harbor", { scopes: ["observation"], topK: 2, offset: 3 });
+    expect(first).toHaveLength(2);
+    expect(later).toHaveLength(2);
+    const seen = new Set([...first, ...later].map((entry) => entry.id));
+    expect(seen.size).toBe(4);
+  });
+
+  test("minConfidence filters in the query so paging stays full", async () => {
+    for (let i = 0; i < 20; i++) {
+      await store.remember(
+        makeEntry({ content: `harbor noise ${i}`, confidence: 0.05 }),
+      );
+    }
+    for (let i = 0; i < 3; i++) {
+      await store.remember(
+        makeEntry({ content: `harbor signal ${i}`, confidence: 0.9 }),
+      );
+    }
+
+    const recalled = await store.recall("harbor", { minConfidence: 0.5, topK: 3 });
+    expect(recalled).toHaveLength(3);
+    expect(recalled.every((entry) => entry.confidence >= 0.5)).toBe(true);
+  });
+
   test("forget soft-deletes so recall and bootstrap stop returning the entry", async () => {
     const written = await store.remember(makeEntry({ content: "temporary note" }));
     await store.forget(written.id);
@@ -118,6 +173,37 @@ describe("DedicatedEpisodicStore write failures", () => {
       MemoryWriteError,
     );
   });
+});
+
+describe("DedicatedEpisodicStore shared-database writes", () => {
+  test("waits out a concurrent writer instead of surfacing SQLITE_BUSY", async () => {
+    // An external harness holds the write lock briefly while the store writes.
+    const holder = Bun.spawn(
+      [
+        process.execPath,
+        join(import.meta.dir, "fixtures", "brief-writer-lock.ts"),
+        dbPath,
+        "300",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    // Wait until the other process really holds the lock.
+    const reader = holder.stdout.getReader();
+    try {
+      const first = await reader.read();
+      expect(new TextDecoder().decode(first.value).trim()).toBe("locked");
+
+      const written = await store.remember(
+        makeEntry({ content: "written while another process held the lock" }),
+      );
+      expect(written.id).toBeTruthy();
+    } finally {
+      reader.releaseLock();
+    }
+
+    expect(await holder.exited).toBe(0);
+    expect(store.contentExists("written while another process held the lock")).toBe(true);
+  }, 10000);
 });
 
 describe("DedicatedEpisodicStore recall mode", () => {

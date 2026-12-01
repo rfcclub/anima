@@ -76,6 +76,9 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     // The backend may live in a directory the operator has not created yet.
     mkdirSync(dirname(this.dbPath), { recursive: true });
     this.db = new Database(this.dbPath);
+    // The backend is shared with an external harness, so a concurrent writer
+    // must wait for the lock instead of surfacing SQLITE_BUSY to the caller.
+    this.db.exec("PRAGMA busy_timeout=5000");
     this.db.exec("PRAGMA journal_mode=WAL");
     this.ensureSchema();
   }
@@ -212,20 +215,15 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
   ): Promise<AgentMemoryEntry[]> {
     if (!query || query.trim().length === 0) return [];
     const topK = options?.topK ?? 10;
-    const rows = this.keywordSearch(query, topK * 2)
-      .map((row) => this.rowToEntry(row))
-      .filter((entry) =>
-          options?.scopes && options.scopes.length > 0
-          ? options.scopes.includes(entry.scope)
-          : true,
-      )
-      .filter((entry) =>
-        options?.minConfidence === undefined
-          ? true
-          : entry.confidence >= options.minConfidence,
-      );
-    const offset = options?.offset ?? 0;
-    return rows.slice(offset, offset + topK);
+    // Scope, confidence and paging are applied by the query itself: filtering
+    // after an over-fetch would return short pages, and an offset past that
+    // over-fetch would return nothing at all.
+    return this.keywordSearch(query, {
+      scopes: options?.scopes,
+      minConfidence: options?.minConfidence,
+      limit: topK,
+      offset: options?.offset ?? 0,
+    }).map((row) => this.rowToEntry(row));
   }
 
   async bootstrap(options?: BootstrapOptions): Promise<AgentMemoryEntry[]> {
@@ -686,27 +684,50 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
       .get(numId) as MemoryRow | null);
   }
 
-  private keywordSearch(query: string, limit: number): MemoryRow[] {
+  private keywordSearch(
+    query: string,
+    page: {
+      scopes?: readonly string[];
+      minConfidence?: number;
+      limit: number;
+      offset: number;
+    },
+  ): MemoryRow[] {
     const words = query
       .toLowerCase()
       .split(/\s+/)
       .filter((word) => word.length > 1);
-    if (words.length === 0) {
-      return this.db
-        .prepare(
-          "SELECT * FROM memories WHERE is_active = 1 ORDER BY updated_at DESC LIMIT ?",
-        )
-        .all(limit) as MemoryRow[];
+    const where = ["is_active = 1"];
+    const params: Array<string | number> = [];
+    if (words.length > 0) {
+      where.push(`(${words.map(() => "LOWER(content) LIKE ?").join(" OR ")})`);
+      params.push(...words.map((word) => `%${word}%`));
     }
-    const likeClauses = words.map(() => "LOWER(content) LIKE ?").join(" OR ");
+    if (page.scopes && page.scopes.length > 0) {
+      // Rows written before the scope column existed fall back to their legacy
+      // memory type, so both spellings must match.
+      const legacyTypes = [...new Set(page.scopes.map((scope) => scopeToMemoryType(scope)))];
+      where.push(
+        `(scope IN (${page.scopes.map(() => "?").join(", ")})
+          OR (scope IS NULL AND memory_type IN (${legacyTypes.map(() => "?").join(", ")})))`,
+      );
+      params.push(...page.scopes, ...legacyTypes);
+    }
+    if (page.minConfidence !== undefined) {
+      where.push("confidence >= ?");
+      params.push(page.minConfidence);
+    }
+    // Without keywords, recency is the only meaningful order.
+    const orderBy =
+      words.length > 0 ? "confidence DESC, updated_at DESC" : "updated_at DESC";
     return this.db
       .prepare(
         `SELECT * FROM memories
-         WHERE is_active = 1 AND (${likeClauses})
-         ORDER BY confidence DESC, updated_at DESC
-         LIMIT ?`,
+         WHERE ${where.join(" AND ")}
+         ORDER BY ${orderBy}
+         LIMIT ? OFFSET ?`,
       )
-      .all(...words.map((word) => `%${word}%`), limit) as MemoryRow[];
+      .all(...params, page.limit, page.offset) as MemoryRow[];
   }
 
   private rowToEntry(row: MemoryRow): AgentMemoryEntry {

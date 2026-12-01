@@ -33,6 +33,9 @@ export function createDedicatedHindsightSink(
     addNeuron: (neuron: NewNeuron) => {
       const id = store.insertRecord({
         memoryType: scopeToMemoryType(neuron.scope),
+        // Keep the exact scope: memory_type alone is many-to-one, so a `private`
+        // memory would come back as `behavior` without this column.
+        scope: neuron.scope,
         content: neuron.content,
         source: neuron.source,
         tags: neuron.tags,

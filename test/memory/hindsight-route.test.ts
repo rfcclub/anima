@@ -96,6 +96,21 @@ describe("resolveHindsightRoute", () => {
     ).toThrow(/dedicated store for/);
   });
 
+  test("a config routing the agent to another owner is refused even with --db", () => {
+    // `--db` overrides the destination but not the row owner: agentName still
+    // comes from the config, so the mismatch must stop the sync.
+    writeRoomConfig("fixture-agent", ROOM_CONFIG("someone-else", join(testDir, "x.db")));
+
+    expect(() =>
+      resolveHindsightRoute({
+        agent: "fixture-agent",
+        dbPath: join(testDir, "explicit.db"),
+        env: { ANIMA_ROOMS_DIR: roomsDir },
+        cwd: testDir,
+      }),
+    ).toThrow(/dedicated store for/);
+  });
+
   test("only an agent with no dedicated backend keeps the legacy store", () => {
     const route = resolveHindsightRoute({
       agent: "cleo",

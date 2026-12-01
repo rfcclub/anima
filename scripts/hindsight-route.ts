@@ -102,7 +102,10 @@ export function resolveHindsightRoute(
   }
 
   const dedicated = config?.memory?.dedicatedStore;
-  if (dedicated && explicitDb === undefined && dedicated.agent !== options.agent) {
+  // The mismatch check applies whether or not `--db` was passed: `agentName`
+  // comes from the config, so a `--db` destination with a config routing an
+  // agent to another owner's store would still mis-attribute its memories.
+  if (dedicated && dedicated.agent !== options.agent) {
     throw new HindsightRouteError(
       `hindsight-neuron-sync.ts: config routes ${options.agent} to the dedicated store for ${dedicated.agent}`,
     );
