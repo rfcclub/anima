@@ -10,14 +10,14 @@
  * per-agent `memory.db`. `--db` overrides the configured dedicated path.
  * Dry run by default: nothing is written without --apply.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { loadRoomConfig } from "../src/config/types";
 import { AnimaEntityStore } from "../src/memory/anima-entity-store";
 import { DedicatedEpisodicStore } from "../src/memory/dedicated-episodic-store";
 import { createDedicatedHindsightSink } from "../src/memory/hindsight-dedicated-sink";
 import { syncHindsightBank, HindsightSyncError, type SyncSink } from "../src/memory/hindsight-neuron-sync";
+import { resolveHindsightRoute, HindsightRouteError } from "./hindsight-route";
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -32,20 +32,6 @@ if (!bank || !agent) {
 }
 const apply = process.argv.includes("--apply");
 
-/** The agent's room config, if it is present on this machine. */
-function roomConfig() {
-  const path = arg("config") ?? join(homedir(), ".anima", "rooms", agent!, "config.yaml");
-  if (!existsSync(path)) return { path, config: undefined };
-  return { path, config: loadRoomConfig(readFileSync(path, "utf8")) };
-}
-
-const room = roomConfig();
-const dedicated = room.config?.memory?.dedicatedStore;
-if (dedicated && !arg("db") && dedicated.agent !== agent) {
-  console.error(`hindsight-neuron-sync.ts: config routes ${agent} to the dedicated store for ${dedicated.agent}`);
-  process.exit(2);
-}
-
 let apiUrl = "http://localhost:8891";
 let apiToken: string | undefined;
 try {
@@ -56,19 +42,31 @@ try {
   // fall back to the local default without a token
 }
 
-const dedicatedPath = arg("db") ?? dedicated?.dbPath;
-let dbPath: string;
+// Routing follows the deployment's room root and the agent's room config, so a
+// routed agent's sync lands in its dedicated backend and a retired per-agent
+// memory.db is never re-created.
+let route: ReturnType<typeof resolveHindsightRoute>;
+try {
+  route = resolveHindsightRoute({
+    agent,
+    configPath: arg("config"),
+    dbPath: arg("db"),
+  });
+} catch (err) {
+  console.error(err instanceof HindsightRouteError ? err.message : `routing failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(2);
+}
+
+const dbPath = route.dbPath;
 let sink: SyncSink;
 let closeStore: () => Promise<void> | void;
 
-if (dedicatedPath) {
-  const store = new DedicatedEpisodicStore({ dbPath: dedicatedPath, agentName: dedicated?.agent ?? agent });
-  dbPath = dedicatedPath;
+if (route.dedicated) {
+  const store = new DedicatedEpisodicStore({ dbPath, agentName: route.agentName });
   sink = createDedicatedHindsightSink(store);
   closeStore = () => store.close();
 } else {
   // No dedicated backend configured for this agent: keep the legacy store.
-  dbPath = join(homedir(), ".anima", "agents", agent, "memory.db");
   const store = new AnimaEntityStore(dbPath);
   await store.initialize();
   sink = {
@@ -88,7 +86,7 @@ if (dedicatedPath) {
 
 try {
   const report = await syncHindsightBank({ bank, agent, apiUrl, apiToken, sink, apply, factType: arg("fact-type"), fetchFn: fetch });
-  console.log(JSON.stringify({ bank, agent, db: dbPath, dedicated: Boolean(dedicatedPath), ...report }));
+  console.log(JSON.stringify({ bank, agent, db: dbPath, dedicated: route.dedicated, ...report }));
 } catch (err) {
   console.error(err instanceof HindsightSyncError ? err.message : `sync failed: ${err instanceof Error ? err.name : "error"}`);
   process.exitCode = 1;
