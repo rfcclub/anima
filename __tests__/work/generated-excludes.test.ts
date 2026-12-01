@@ -76,11 +76,23 @@ describe("host-generated files (anima#711)", () => {
     expect(withoutGeneratedStatus("")).toBe("");
   });
 
+  test("status filtering drops ignored generated entries too", () => {
+    // A stop recorded with `--ignored` marks an ignored entry with `!!`: it is as reproducible as `??`.
+    expect(withoutGeneratedStatus("!! node_modules/x/i.js\n!! tsconfig.tsbuildinfo\n")).toBe("");
+    const status = " M a.ts\n!! node_modules/x/i.js\n?? pending.txt\n!! state/s.json\n";
+    expect(withoutGeneratedStatus(status)).toBe(" M a.ts\n?? pending.txt\n!! state/s.json\n");
+    // A quoted ignored path is never matched, and neither is an ignored path no host pattern covers.
+    expect(withoutGeneratedStatus('!! "a b/node_modules/x i.js"\n')).toBe('!! "a b/node_modules/x i.js"\n');
+    expect(withoutGeneratedStatus("!! state/s.json\n")).toBe("!! state/s.json\n");
+  });
+
   test("a status is clean only when nothing but generated files was dropped", () => {
     expect(isCleanStopStatus("")).toBe(true);
     expect(isCleanStopStatus("\n")).toBe(true);
     expect(isCleanStopStatus("?? node_modules/x/i.js\n?? tsconfig.tsbuildinfo\n")).toBe(true);
+    expect(isCleanStopStatus("!! node_modules/x/i.js\n!! tsconfig.tsbuildinfo\n")).toBe(true);
     expect(isCleanStopStatus("?? pending.txt\n")).toBe(false);
+    expect(isCleanStopStatus("!! state/s.json\n")).toBe(false);
     expect(isCleanStopStatus(" M a.ts\n")).toBe(false);
   });
 });
