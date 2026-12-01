@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
-import { existsSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import yaml from "js-yaml";
 import { AgentLoader, SubstrateNotMountedError } from "./agents/loader";
 import { headlessAgent } from "./agents/headless";
@@ -16,7 +16,7 @@ import { buildToolDefinitions } from "./tools/definitions";
 import type { ExecuteToolOptions } from "./tools/executor";
 export { buildSessionMessages } from "./agents/messages";
 import { resolveTalkMessage } from "./utils/talk-message";
-import type { ModeMap, PermissionMode, ProviderDef, ProviderType, TaskMode } from "./config/types";
+import type { ModeMap, PermissionMode, ProviderDef, ProviderType, TaskMode, ToolPolicy } from "./config/types";
 import type { Store } from "./memory/jsonl-store";
 import { SqliteStore } from "./memory/sqlite-store";
 import { SessionStore } from "./memory/session-store";
@@ -177,14 +177,28 @@ async function talk(args: ParsedArgs): Promise<void> {
   if (headlessReview && (loopMode || typeof reviewRepo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(reviewRepo))) {
     throw new Error("headless review requires a repository in owner/name form and cannot use loop mode");
   }
+  // A read-only checkout of the reviewed head (#725): the reviewer reads the code it reviews through it. The tree
+  // comes from the job consumer and only ever grants reads; no path outside it becomes readable.
+  const reviewTree = headlessReview ? readReviewTree(args.flags["review-tree"]) : undefined;
   const agent = headlessReview
     ? await (async () => {
       const config = await loader.loadConfig(agentName);
-      const policy = { ...config.policy, allowedTools: headlessReviewTools(config.policy.allowedTools ?? []) };
+      const policy: ToolPolicy = {
+        ...config.policy,
+        allowedTools: headlessReviewTools(config.policy.allowedTools ?? []),
+        ...(reviewTree ? {
+          readOnlyRoots: [...(config.policy.readOnlyRoots ?? []), reviewTree],
+          // A warning would let a write through: a review must be refused, not logged.
+          enforce: "block" as const,
+        } : {}),
+      };
       const roomDir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.env.HOME ?? "~", ".anima", "rooms"), agentName);
       return headlessAgent({ name: config.identity.name, label: config.identity.label }, { ...config, policy }, roomDir);
     })()
     : await loader.load(agentName);
+  // A review turn's tools resolve repository-relative paths inside the checkout of the reviewed head (#725), so
+  // `read src/x.ts` there reads the code under review instead of the agent's room. Ordinary talk keeps the room.
+  const turnCwd = reviewTree ?? agent.roomDir;
   const modelOverride = typeof args.flags.model === "string" ? args.flags.model : undefined;
   const providerName = readProvider(args.flags.provider ?? agent.config.provider.type);
   const taskMode = taskModeOverride ?? await readCurrentTaskMode();
@@ -276,7 +290,7 @@ async function talk(args: ParsedArgs): Promise<void> {
       agent: agent.name,
       sessionId,
       mode: effectiveMode,
-      cwd: agent.roomDir,
+      cwd: turnCwd,
       model: modelOverride ?? agent.config.provider.model,
       system,
       cachePrefix: staticPrefix,
@@ -292,37 +306,56 @@ async function talk(args: ParsedArgs): Promise<void> {
 
     sessionManager.appendTurn(sessionId, "user", message);
 
+    const conversation = buildSessionMessagesFromTurns(turns, message, mailContext);
+    const queryWith = async (messages: ProviderMessage[]): Promise<ProviderResponse> => {
+      const { full: sys2, staticPrefix: sp2, staticHash: sh2 } = prompt();
+      const next = await provider.query({
+        agent: agent.name,
+        sessionId,
+        mode: effectiveMode,
+        cwd: turnCwd,
+        model: modelOverride ?? agent.config.provider.model,
+        system: sys2,
+        cachePrefix: sp2,
+        staticHash: sh2,
+        ...(headlessReview ? { promptCacheKey: headlessCacheKey(sp2, toolDefinitions) } : {}),
+        messages,
+        tools: toolDefinitions,
+        canUseTool: autoGuard?.handler,
+      });
+      if (isAsyncGenerator(next)) {
+        throw new Error("streaming not supported by talk");
+      }
+      return next;
+    };
     // Execute tools and send their results back as tool messages (rfcclub/anima#97).
-    const { result: currentResult, toolOutputs: allToolOutputs } = await runTalkToolLoop({
-      first: providerResult,
-      messages: buildSessionMessagesFromTurns(turns, message, mailContext),
+    const runRounds = (first: ProviderResponse, messages: ProviderMessage[]) => runTalkToolLoop({
+      first,
+      messages,
       canUseTool: autoGuard?.handler,
-      execution: { cwd: agent.roomDir, agentName: agent.name, memoryStore: agent.memoryStore, contextEngine: agent.contextEngine as ExecuteToolOptions["contextEngine"], policy: agent.config.policy },
+      execution: { cwd: turnCwd, agentName: agent.name, memoryStore: agent.memoryStore, contextEngine: agent.contextEngine as ExecuteToolOptions["contextEngine"], policy: agent.config.policy },
       onRoundError: (round, err) => {
         process.stderr.write(`[talk] round ${round} failed: ${err instanceof Error ? err.message : String(err)}\n`);
       },
-      query: async (messages) => {
-        const { full: sys2, staticPrefix: sp2, staticHash: sh2 } = prompt();
-        const next = await provider.query({
-          agent: agent.name,
-          sessionId,
-          mode: effectiveMode,
-          cwd: agent.roomDir,
-          model: modelOverride ?? agent.config.provider.model,
-          system: sys2,
-          cachePrefix: sp2,
-          staticHash: sh2,
-          ...(headlessReview ? { promptCacheKey: headlessCacheKey(sp2, toolDefinitions) } : {}),
-          messages,
-          tools: toolDefinitions,
-          canUseTool: autoGuard?.handler,
-        });
-        if (isAsyncGenerator(next)) {
-          throw new Error("streaming not supported by talk");
-        }
-        return next;
-      },
+      query: queryWith,
     });
+
+    let { result: currentResult, toolOutputs: allToolOutputs } = await runRounds(providerResult, conversation);
+
+    // A reviewer that writes its review as plain text instead of calling the tool loses it (#725). Ask the same
+    // conversation once more, with the text it just wrote, to post it — and never more than once.
+    if (headlessReview && !allToolOutputs.some((output) => output.startsWith("[anima_github]"))) {
+      const written = responseContent(currentResult);
+      const retryMessages: ProviderMessage[] = [
+        ...conversation,
+        ...(written.trim() ? [{ role: "assistant" as const, content: written }] : []),
+        { role: "user", content: REVIEW_NOT_POSTED_PROMPT },
+      ];
+      const retry = await runRounds(await queryWith(retryMessages), retryMessages);
+      allToolOutputs = [...allToolOutputs, ...retry.toolOutputs];
+      // The host can still post text the agent wrote, so an empty retry keeps the first answer as the turn's text.
+      if (responseContent(retry.result).trim()) currentResult = retry.result;
+    }
 
     const finalText = responseContent(currentResult) || allToolOutputs.join("\n") || "(no output)";
     sessionManager.appendTurn(sessionId, "assistant", finalText);
@@ -812,6 +845,25 @@ export async function restartCommand(args: ParsedArgs, runner: ProcessRunner): P
 
   process.stderr.write(`[anima] production restart failed:\n${prodResult.stderr}\n`);
   return 1;
+}
+
+/** What a review turn is told when it ended without calling the review tool (#725). Asked exactly once. */
+const REVIEW_NOT_POSTED_PROMPT =
+  "Your review was not posted: you ended your turn without calling anima_github action=review. Call that tool now, "
+  + "exactly once, with the review you just wrote as the body, the same repo, pr and event, and the body's first line "
+  + "`Reviewer: <your agent name>`. Do not rewrite the findings, do not edit files and do not call any other tool.";
+
+/** The read-only checkout of the reviewed head a review turn reads (#725): an absolute, existing directory, else
+ *  nothing. The job consumer chooses it; anything else — a relative path, `..`, a file — grants no reads at all. */
+export function readReviewTree(value: string | boolean | undefined): string | undefined {
+  if (typeof value !== "string" || value === "" || /[\n\r\0]/.test(value)) return undefined;
+  if (!isAbsolute(value) || value.split("/").includes("..")) return undefined;
+  try {
+    const real = realpathSync(value);
+    return statSync(real).isDirectory() ? real : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function responseContent(response: ProviderResponse): string {
