@@ -195,6 +195,22 @@ describe("stop records (cartridge-worker-dispatch S5)", () => {
     expect([unreadable.trusted, unreadable.head, unreadable.status]).toEqual([false, "unavailable", "unavailable"]);
   });
 
+  test("generated-files-not-dirty: a stop records no host-generated paths, so the checkpoint stays recoverable (anima#711)", () => {
+    const config = loadWorkConfig({ caps: { maxSessions: 10, workWallMs: 120 * 60_000 } });
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config, workId: WORK }).work;
+    const r = store.reserveSession(WORK, { jobId: "j", claimId: "c1" });
+    if (!r.ok) throw new Error(r.reason);
+    store.closeSession(r.session.sessionId, { iterations: 1, execMs: 1, stopCause: "max_reached" });
+    const read = tree(HEAD, "?? node_modules/x/i.js\n?? tsconfig.tsbuildinfo\n M a.ts\n");
+    const stop = createStopRecorder({ store, read })({
+      work, session: store.getSession(r.session.sessionId)!, adapter: "loop", stopCause: "max_reached",
+      cessation: "proven", leaseHeld: true, generationCurrent: true,
+    });
+    expect([stop.trusted, stop.status]).toEqual([true, " M a.ts\n"]);
+    // The same tree still continues: generated files are not part of the checkpoint either way.
+    expect(checkContinuation(store, work, read)).toEqual({ ok: true });
+  });
+
   test("interrupted-after-crash: a recovered session gets one interrupted record; an external-adapter session blocks its work", () => {
     store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
     const r = store.reserveSession(WORK, { jobId: "j", claimId: "c1" });

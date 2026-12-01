@@ -1,6 +1,7 @@
 import { lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkCaps } from "./config";
+import { removeGeneratedPaths } from "./generated-excludes";
 import { RecoveryTreeError, verifyRecoveryTree } from "./recovery-tree";
 import type { WorkRecord, WorkStore } from "./store";
 import type { TreeRead } from "./stops";
@@ -65,12 +66,20 @@ export async function recoverWork(
               throw new RecoveryTreeError("checkpoint is not the current work branch head");
             }
           }
+          // Generated files are only removed once everything else checks out. Removing them before the tree
+          // check keeps the next session from running on bytes no checkpoint established (anima#711).
+          let removedGenerated: string[];
+          try {
+            removedGenerated = removeGeneratedPaths(tree, deps.read);
+          } catch {
+            throw new RecoveryTreeError("work tree generated files cannot be removed");
+          }
           verifyRecoveryTree(tree, head, deps.read);
+          return { ok: true, removedGenerated };
         } catch (error) {
           if (error instanceof RecoveryTreeError) return { ok: false, reason: `recovery refused: ${error.message}` };
           return { ok: false, reason: "recovery refused: work tree, Git index, or checkpoint contents cannot be verified" };
         }
-        return { ok: true };
       },
     });
   } finally {
