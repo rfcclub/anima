@@ -149,6 +149,11 @@ export const LIMIT_CHECKPOINT_PENDING = "limit-checkpoint-pending";
 /** Written once the checkpoint commit is on the work branch; the continuation check reads it back. */
 export const LIMIT_CHECKPOINT = "limit-checkpoint";
 /**
+ * Written when the host refused the checkpoint before it committed anything (a secret, a denied path, a broken tree):
+ * the pending record is then closed, so a reconciliation does not mistake the untouched branch for a lost adoption.
+ */
+export const LIMIT_CHECKPOINT_REFUSED = "limit-checkpoint-refused";
+/**
  * Written once the checkpoint commit exists and before the work branch is moved to it: durable proof that the commit
  * was created, so a reconciliation can finish an adoption whose head is no longer distinguishable (rfcclub/anima#682).
  */
@@ -183,6 +188,10 @@ export function reconcileLimitCheckpoints(store: WorkStore, read: TreeRead, only
     if (!pending) continue;
     const recorded = lastEvent(store, work.workId, LIMIT_CHECKPOINT);
     if (recorded && recorded.seq > pending.seq) continue;
+    // A refusal the consumer already recorded is final: nothing was committed, so there is no adoption to finish and
+    // the work keeps the refusal's own block reason (rfcclub/anima#682).
+    const refusal = lastEvent(store, work.workId, LIMIT_CHECKPOINT_REFUSED);
+    if (refusal && refusal.seq > pending.seq) continue;
     if (work.state === "accepted") continue;
     const detail = pending.detail as { sessionId?: unknown; expectedOldHead?: unknown; stopCause?: unknown } | null;
     const sessionId = typeof detail?.sessionId === "string" ? detail.sessionId : undefined;
@@ -220,6 +229,16 @@ export function reconcileLimitCheckpoints(store: WorkStore, read: TreeRead, only
       continue;
     }
     const sha = head === expectedOldHead && committedSha ? committedSha : head;
+    // The recorded head must be on the branch the continuation will read. A branch rewound after the commit leaves a
+    // commit that is no longer reachable: recording it would name a head the tree does not have, and the continuation
+    // would then read a tree that lost its work. Refuse instead of guessing (rfcclub/anima#682).
+    if (sha !== head && !isAncestor(read, treeOf(work), sha, head)) {
+      if (work.state !== "blocked") {
+        store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (the recorded commit is not on the work branch)`);
+      }
+      refused.push(work.workId);
+      continue;
+    }
     store.appendEvent(work.workId, LIMIT_CHECKPOINT, { sha, sessionId, stopCause });
     // The work is now continued exactly as the consumer would have: the checkpoint names its own head, so the
     // continuation predicate sees a clean tree at a head the stop record predates. A block written for this very
@@ -233,6 +252,17 @@ export function reconcileLimitCheckpoints(store: WorkStore, read: TreeRead, only
     adopted.push(work.workId);
   }
   return { adopted, refused };
+}
+
+/** Whether `sha` is reachable from `head` in the work tree; a git failure is not proof, so it reads as false. */
+function isAncestor(read: TreeRead, tree: string, sha: string, head: string): boolean {
+  if (sha === head) return true;
+  try {
+    read(tree, ["merge-base", "--is-ancestor", sha, head]);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The head of the latest `limit-checkpoint` event of this work when it was recorded for `sessionId`, else undefined. */

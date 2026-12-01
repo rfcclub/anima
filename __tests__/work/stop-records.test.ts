@@ -87,12 +87,17 @@ class ScriptedExecutor implements SessionExecutor {
   }
 }
 
-/** A tree read that answers HEAD and status, or fails. */
-function tree(head = HEAD, status = "", fail = false): TreeRead {
+/** A tree read that answers HEAD, status and an ancestry question, or fails. */
+function tree(head = HEAD, status = "", fail = false, reachable = true): TreeRead {
   return (_tree, args) => {
     if (fail) throw new Error("git failed");
     if (args[0] === "rev-parse") return `${head}\n`;
     if (args[0] === "status") return status;
+    // `merge-base --is-ancestor <sha> <head>` exits non-zero, and the read throws, when the sha is not on the branch.
+    if (args[0] === "merge-base") {
+      if (reachable) return "";
+      throw new Error("git merge-base failed (1)");
+    }
     throw new Error(`unexpected git ${args.join(" ")}`);
   };
 }
@@ -408,6 +413,7 @@ describe("checkpointed limit continuations (#682)", () => {
 
 describe("limit checkpoint adoption reconciliation (#682 revision)", () => {
   const NEXT = "e".repeat(40);
+  const MID = "c".repeat(40);
   const PENDING = "limit-checkpoint-pending";
 
   /** A start-work at a spent wall cap whose stop was trusted and whose tree was dirty; the adoption is unrecorded. */
@@ -459,13 +465,28 @@ describe("limit checkpoint adoption reconciliation (#682 revision)", () => {
     expect(store.listEvents(WORK).some((event) => event.kind === LIMIT_CHECKPOINT)).toBe(false);
   });
 
-  test("a branch rewound to the old head after the commit was recorded is still adopted", () => {
+  test("a branch rewound to the old head after the commit was recorded is refused, not adopted", () => {
     const { session } = pendingAdoption();
     // The host made the commit and recorded it, then the branch was moved back to the old head by another actor: the
-    // head alone cannot show the adoption, but the recorded commit is proof that the checkpoint exists.
+    // recorded commit is no longer on the branch, so recording it would name a head the tree does not hold and the
+    // continuation would read a tree that lost its work. Refuse instead of guessing.
     store.appendEvent(WORK, LIMIT_CHECKPOINT_COMMITTING, { sha: NEXT, sessionId: session.sessionId, stopCause: "max_reached" });
 
-    expect(reconcileLimitCheckpoints(store, tree(HEAD, " M src/a.ts\n"))).toEqual({ adopted: [WORK], refused: [] });
+    expect(reconcileLimitCheckpoints(store, tree(HEAD, " M src/a.ts\n", false, false))).toEqual({ adopted: [], refused: [WORK] });
+    expect(store.listEvents(WORK).some((event) => event.kind === LIMIT_CHECKPOINT)).toBe(false);
+    const work = store.getWork(WORK)!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("not on the work branch");
+    expect(store.listEvents(WORK).some((event) => event.kind === "limit-continuation")).toBe(false);
+  });
+
+  test("a recorded commit that is an ancestor of the branch head is adopted at that head", () => {
+    const { session } = pendingAdoption();
+    // Later work advanced the branch past the recorded checkpoint (a second commit on top of it): the recorded commit
+    // is reachable, so it is the checkpoint, and the branch head is what the next session reads from.
+    store.appendEvent(WORK, LIMIT_CHECKPOINT_COMMITTING, { sha: MID, sessionId: session.sessionId, stopCause: "max_reached" });
+
+    expect(reconcileLimitCheckpoints(store, tree(NEXT, "", false, true))).toEqual({ adopted: [WORK], refused: [] });
     expect(store.listEvents(WORK).filter((event) => event.kind === LIMIT_CHECKPOINT).map((event) => event.detail))
       .toEqual([{ sha: NEXT, sessionId: session.sessionId, stopCause: "max_reached" }]);
     expect(store.getWork(WORK)!.state).toBe("checkpointed");

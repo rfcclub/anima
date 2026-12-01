@@ -49,9 +49,11 @@ export interface HostCheckpointDeps {
   commit: (treeHash: string) => string;
   /**
    * Puts the commit on the work branch in the author's tree and leaves that tree clean at it. Runs last, so a
-   * writer that lost the lease leaves no half state: a throw is a failed checkpoint, never a lost lease.
+   * writer that lost the lease leaves no half state: a throw is a failed checkpoint, never a lost lease. It calls
+   * `record` as soon as the branch holds the commit and before the work tree is reset to it, so the durable record
+   * exists whenever the branch has moved (rfcclub/anima#682).
    */
-  adopt: (sha: string) => void;
+  adopt: (sha: string, record: (sha: string) => void) => void;
   /**
    * Called once the commit exists and before the branch moves, so the record survives a crash inside the adoption
    * (rfcclub/anima#682). A throw is a failed checkpoint, never a lost lease.
@@ -74,6 +76,11 @@ export interface HostCheckpointInput {
   guard: () => Promise<void>;
   /** Receives the checkpoint sha before it is adopted, so the caller can record it durably (#682). */
   onCommitted?: (sha: string) => void;
+  /**
+   * Receives the checkpoint sha once the work branch holds it and before the work tree is reset to it: the record
+   * then exists whenever the branch has moved, so a crash in the adoption leaves the event the next session needs.
+   */
+  onAdopted?: (sha: string) => void;
 }
 
 /** The host checkpoint commit, bound to one work (production: `createHostCheckpoint` in publish-checkpoint-host.ts). */
@@ -102,7 +109,7 @@ export async function runHostCheckpoint(deps: HostCheckpointDeps): Promise<Check
   try {
     const sha = deps.commit(outcome.treeHash);
     deps.onCommitted?.(sha);
-    deps.adopt(sha);
+    deps.adopt(sha, (adopted) => deps.onAdopted?.(adopted));
     return { checked: true, sha, files: outcome.files };
   } catch {
     return { checked: false, reason: "error", pushed: false };

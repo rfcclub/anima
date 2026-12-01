@@ -16,7 +16,7 @@ import { loadWorkConfig } from "../../src/work/config";
 import { captureLimitHandoff, shouldContinueAfterLimit } from "../../src/work/production";
 import { publishCommittedWork } from "../../src/work/publish-fallback";
 import { createSessionExecutor } from "../../src/work/executor";
-import { createStopRecorder } from "../../src/work/stops";
+import { createStopRecorder, reconcileLimitCheckpoints } from "../../src/work/stops";
 import { readTreeGit } from "../../src/work/workspace";
 
 const BODY = "Intent body v1";
@@ -1782,5 +1782,26 @@ describe("limit checkpoint adoption is durable (#682 revision)", () => {
     const events = store.listEvents("wabc1234ef0").map((event) => event.kind);
     expect(events.filter((kind) => kind === "limit-checkpoint-pending")).toHaveLength(1);
     expect(events).not.toContain("limit-checkpoint");
+  });
+
+  test("a refused checkpoint closes the pending record, so a restart does not continue it", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => ({ checked: false as const, reason: "secret-found", pushed: false as const }),
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("secret-found");
+    // The refusal is durable: the startup reconciliation reads the pending record as closed and writes nothing.
+    expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-checkpoint-refused")).toBe(true);
+    expect(reconcileLimitCheckpoints(store, (_tree, args) => (args[0] === "rev-parse" ? `${HEAD}\n` : " M src/a.ts\n")))
+      .toEqual({ adopted: [], refused: [] });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+    expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("secret-found");
+    expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-checkpoint")).toBe(false);
+    expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-continuation")).toBe(false);
   });
 });

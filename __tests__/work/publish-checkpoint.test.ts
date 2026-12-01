@@ -25,7 +25,7 @@ function fakes(options: {
   fetchBase?: () => void;
   judge?: () => never;
   commit?: () => string;
-  adopt?: () => void;
+  adopt?: (record: (sha: string) => void) => void;
 } = {}): Fakes {
   const calls: string[] = [];
   const adopted: string[] = [];
@@ -54,9 +54,9 @@ function fakes(options: {
       calls.push("commit");
       return (options.commit ?? (() => COMMIT))();
     },
-    adopt: (sha) => {
+    adopt: (sha, record) => {
       calls.push("adopt");
-      (options.adopt ?? (() => {}))();
+      (options.adopt ?? (() => {}))(record);
       adopted.push(sha);
     },
   };
@@ -131,6 +131,21 @@ describe("runHostCheckpoint", () => {
     const commitFails = fakes({ commit: () => { throw new Error("commit-tree failed"); } });
     expect(await runHostCheckpoint(commitFails.deps)).toEqual({ checked: false, reason: "error", pushed: false });
     expect(commitFails.adopted).toEqual([]);
+  });
+
+  test("#682 the adoption reports the recorded commit before the tree is reset", async () => {
+    const order: string[] = [];
+    const { deps } = fakes({ adopt: (record) => {
+      order.push("branch-moved");
+      record(COMMIT);
+      order.push("tree-reset");
+    } });
+    const result = await runHostCheckpoint({ ...deps, onAdopted: (sha) => { order.push(`recorded:${sha}`); } });
+
+    expect(result).toMatchObject({ checked: true, sha: COMMIT });
+    // The durable record exists while the branch holds the commit and before the tree moves to it, so a host that
+    // dies in the reset left the event the next session recognises (rfcclub/anima#682).
+    expect(order).toEqual(["branch-moved", `recorded:${COMMIT}`, "tree-reset"]);
   });
 
   test("#682 a guard throw propagates (a lost lease is not a refusal)", async () => {

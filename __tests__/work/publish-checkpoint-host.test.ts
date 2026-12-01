@@ -214,6 +214,45 @@ describe("createHostCheckpoint (real Git)", () => {
     expect(run(tree, ["merge-base", "--is-ancestor", recorded[0]!, "refs/heads/work/7-w0123456"]).trim()).toBe("");
   });
 
+  test("the adoption is recorded once the branch holds the commit, before the tree is reset", async () => {
+    writeChange();
+    const observed: Array<{ sha: string; branchHead: string; reset: boolean }> = [];
+    let resets = 0;
+    const wrap = (argv: string[]): string[] => {
+      if (argv.includes("reset")) resets++;
+      return argv;
+    };
+    const result = await createHostCheckpoint({ baseSha: () => base, denyReadRoots: [], wrap,
+      stagingWrap: (argv) => argv })({ ...input(), onAdopted: (sha: string) => {
+      // The record the next session reads is written while the branch already holds the checkpoint and before the
+      // work tree is reset to it: a host that dies right here leaves the adoption recognisable.
+      observed.push({ sha, branchHead: run(tree, ["rev-parse", "refs/heads/work/7-w0123456"]).trim(), reset: resets > 0 });
+    } });
+
+    expect(result).toMatchObject({ checked: true });
+    if (!result.checked) throw new Error("expected a checkpoint");
+    expect(observed).toEqual([{ sha: result.sha, branchHead: result.sha, reset: false }]);
+  });
+
+  test("a failure in the tree reset still records the adoption before it", async () => {
+    writeChange();
+    const recorded: string[] = [];
+    let failed = false;
+    const wrap = (argv: string[]): string[] => {
+      if (!failed && argv.includes("reset")) {
+        failed = true;
+        throw new Error("git reset failed (128)");
+      }
+      return argv;
+    };
+    const result = await createHostCheckpoint({ baseSha: () => base, denyReadRoots: [], wrap,
+      stagingWrap: (argv) => argv })({ ...input(), onAdopted: (sha: string) => { recorded.push(sha); } });
+
+    expect(result).toMatchObject({ checked: false });
+    expect(recorded).toHaveLength(1);
+    expect(run(tree, ["rev-parse", "refs/heads/work/7-w0123456"]).trim()).toBe(recorded[0]!);
+  });
+
   test("the staging commands do not run under the work-root-only profile", async () => {
     writeChange();
     const staging: string[][] = [];

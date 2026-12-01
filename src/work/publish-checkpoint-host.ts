@@ -113,6 +113,7 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
       return runHostCheckpoint({
         guard,
         ...(input.onCommitted ? { onCommitted: input.onCommitted } : {}),
+        ...(input.onAdopted ? { onAdopted: input.onAdopted } : {}),
         fetchBase: () => {},
         judge: () => judgeCheckpointTree({
           snapshot: () => {
@@ -151,7 +152,7 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
           sha = createHostCommit(run, { iso: iso!, treeHash, base: tip, issue: work.issue, workId: work.workId });
           return sha;
         },
-        adopt: (commit) => {
+        adopt: (commit, record) => {
           // The head is recorded in the staging repository, then the object is fetched back into the author's Git
           // directory under a host ref (a fetch may not update the branch it has checked out), and only then are the
           // work branch and the work tree moved to it. No push: the remote never sees this commit.
@@ -160,6 +161,9 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
             `+refs/heads/${work.branch}:refs/host/checkpoint`]);
           // Compare and swap: a branch that moved under the commit is not overwritten (the caller blocks the work).
           inTree(["update-ref", `refs/heads/${work.branch}`, commit, tip]);
+          // The branch holds the commit from here on: record it durably before the tree is reset, so a host that
+          // dies in the rest of the adoption leaves the event the next session recognises (rfcclub/anima#682).
+          record(commit);
           inTree(["reset", "-q", "--mixed", commit]);
           const head = inTree(["rev-parse", "HEAD"]).trim();
           if (head !== commit) throw new Error("checkpoint not adopted");

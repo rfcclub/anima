@@ -16,7 +16,7 @@ import { issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
 import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
-import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, type StopInput } from "./stops";
+import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, type StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 
 /** A heartbeat request got no answer within its timeout. */
@@ -143,6 +143,19 @@ const LOOKUP_RECOVERED_EVENT = "issue-lookup-recovered";
 function dirtyBeyondGenerated(stop: StopRecord | null): boolean {
   if (!stop?.trusted) return false;
   return !cleanExceptExcluded(stop.status);
+}
+
+/** The checkpoint sha this session already recorded, when the host wrote the event itself inside the adoption. */
+function checkpointedBy(store: WorkStore, workId: string, sessionId: string): string | undefined {
+  const detail = store.listEvents(workId).filter((event) => event.kind === LIMIT_CHECKPOINT).at(-1)?.detail as
+    { sha?: unknown; sessionId?: unknown } | null;
+  return detail?.sessionId === sessionId && typeof detail.sha === "string" ? detail.sha : undefined;
+}
+
+/** Whether this session's `limit-checkpoint` event is already durable. */
+function hasCheckpoint(store: WorkStore, workId: string, sessionId: string): boolean {
+  return store.listEvents(workId).some((event) => event.kind === LIMIT_CHECKPOINT &&
+    (event.detail as { sessionId?: unknown } | null)?.sessionId === sessionId);
 }
 
 /** The limit reason the block path writes, worded as `LIMIT_BLOCK_REASON` expects it (it may be continued). */
@@ -510,21 +523,43 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         store.appendEvent(work.workId, LIMIT_CHECKPOINT_PENDING, {
           sessionId: reserved.session.sessionId, expectedOldHead: stop?.head ?? "unknown", stopCause: result.stopCause,
         });
+        // Set once the work branch holds the checkpoint: the host records it from inside the adoption, before it
+        // resets the tree, so a crash in the rest of the adoption leaves the event the next session needs (#682).
+        let recordedSha: string | undefined;
         const checkpoint = await deps.checkpointCommit({ work, stopCause: result.stopCause, guard: settledGuard,
           // Durable proof that the commit exists, before the branch moves: a crash inside the adoption is then
           // reconcilable even when the branch no longer shows the checkpoint head.
           onCommitted: (sha) => store.appendEvent(work.workId, LIMIT_CHECKPOINT_COMMITTING, {
             sha, sessionId: reserved.session.sessionId, stopCause: result.stopCause,
-          }) });
+          }),
+          onAdopted: (sha) => {
+            store.appendEvent(work.workId, LIMIT_CHECKPOINT, {
+              sha, sessionId: reserved.session.sessionId, stopCause: result.stopCause,
+            });
+            recordedSha = sha;
+          } });
         await settle();
         if (leaseLost) {
           clearInterval(heartbeat);
           return { kind: "lease-lost" };
         }
-        if (!checkpoint.checked) return blockWork(work.workId, `limit checkpoint refused: ${checkpoint.reason}`);
-        store.appendEvent(work.workId, LIMIT_CHECKPOINT, {
-          sha: checkpoint.sha, sessionId: reserved.session.sessionId, stopCause: result.stopCause,
-        });
+        // A host that does not report the adoption itself still gets its commit recorded, but a refusal that moved
+        // nothing is recorded as one: a reconciliation must not read the untouched branch as a lost adoption.
+        recordedSha ??= checkpointedBy(store, work.workId, reserved.session.sessionId);
+        if (!checkpoint.checked) {
+          if (recordedSha === undefined) {
+            store.appendEvent(work.workId, LIMIT_CHECKPOINT_REFUSED, {
+              sessionId: reserved.session.sessionId, reason: checkpoint.reason, stopCause: result.stopCause,
+            });
+          }
+          return blockWork(work.workId, `limit checkpoint refused: ${checkpoint.reason}`);
+        }
+        const checkpointSha = recordedSha ?? checkpoint.sha;
+        if (!hasCheckpoint(store, work.workId, reserved.session.sessionId)) {
+          store.appendEvent(work.workId, LIMIT_CHECKPOINT, {
+            sha: checkpointSha, sessionId: reserved.session.sessionId, stopCause: result.stopCause,
+          });
+        }
         await settledGuard();
         if (store.continueAfterLimit(continueInput)) {
           clearInterval(heartbeat);
