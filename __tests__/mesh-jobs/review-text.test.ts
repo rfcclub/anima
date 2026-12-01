@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseReviewText, postedReview, reviewFinalText, type ToolCallRecord } from "../../src/mesh-jobs/review-text";
+import { parseReviewText, postedReview, reviewFinalText, reviewStdoutText, type ToolCallRecord } from "../../src/mesh-jobs/review-text";
 
 const review = "Reviewer: jade\nREQUEST_CHANGES\n- src/a.ts:1 quotes a line";
 
@@ -72,17 +72,41 @@ describe("postedReview (#725)", () => {
 });
 
 describe("parseReviewText (#725)", () => {
-  test("the verdict is a standalone line anywhere in the review, prose is never a verdict", () => {
+  test("the verdict is the line right after the signature, prose is never a verdict", () => {
     expect(parseReviewText("Reviewer: jade\nAPPROVE\nNo findings", "jade")?.event).toBe("APPROVE");
-    expect(parseReviewText("Reviewer: jade\nFindings:\n- a\n- b\n- c\n- d\nREQUEST_CHANGES\n- src/a.ts:1", "jade")?.event).toBe("REQUEST_CHANGES");
+    expect(parseReviewText("\nReviewer: jade\n\nREQUEST_CHANGES\n- src/a.ts:1", "jade")?.event).toBe("REQUEST_CHANGES");
     expect(parseReviewText("Reviewer: jade\nI cannot APPROVE while the check is pending.", "jade")).toBeNull();
     expect(parseReviewText("Reviewer: jade\nAPPROVE\nREQUEST_CHANGES", "jade")).toBeNull();
+  });
+
+  test("a verdict anywhere but the verdict position is not the review's verdict", () => {
+    // The prescribed shape is `Reviewer: <agent>`, then the verdict, then the findings. A standalone verdict quoted
+    // in the findings is a different event from the one the review states, so the text is ambiguous and refused.
+    expect(parseReviewText("Reviewer: jade\nFindings:\n- a\n- b\n- c\n- d\nREQUEST_CHANGES\n- src/a.ts:1", "jade")).toBeNull();
+    expect(parseReviewText("Reviewer: jade\nNo findings\nAPPROVE", "jade")).toBeNull();
+    // A correct verdict position does not launder a second, different verdict line further down.
+    expect(parseReviewText("Reviewer: jade\nAPPROVE\n- findings say REQUEST_CHANGES\nREQUEST_CHANGES", "jade")).toBeNull();
+    // Repeating the same verdict line is the same event, so it is not ambiguous.
+    expect(parseReviewText("Reviewer: jade\nCOMMENT\n- a\nCOMMENT", "jade")?.event).toBe("COMMENT");
+  });
+
+  test("text without findings after the verdict is still a review", () => {
+    expect(parseReviewText("Reviewer: jade\nAPPROVE", "jade")?.event).toBe("APPROVE");
+    expect(parseReviewText("Reviewer: jade\nAPPROVE\n\n", "jade")?.event).toBe("APPROVE");
   });
 
   test("the signature must name exactly the claiming agent", () => {
     expect(parseReviewText("Reviewer: jade-x\nAPPROVE", "jade")).toBeNull();
     expect(parseReviewText("Reviewer: finn\nAPPROVE", "jade")).toBeNull();
     expect(parseReviewText("APPROVE\nReviewer: jade", "jade")).toBeNull();
+  });
+
+  test("only the child's frame newline is removed from stdout, never the agent's own whitespace", () => {
+    // The CLI writes the turn's answer followed by one newline. Trimming stdout would edit the review (#725).
+    const padded = "\n\nReviewer: jade\nAPPROVE\n\n  indented finding\n\n";
+    expect(reviewStdoutText(`${padded}\n`)).toBe(padded);
+    expect(parseReviewText(reviewStdoutText(`${padded}\n`), "jade")?.body).toBe(padded);
+    expect(reviewStdoutText("Reviewer: jade\nAPPROVE")).toBe("Reviewer: jade\nAPPROVE");
   });
 
   test("the body is returned unchanged, so the host posts exactly what the agent wrote", () => {

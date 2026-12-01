@@ -26,9 +26,27 @@ export function parseReviewText(text: string | undefined, agent: string): { even
   const signature = new RegExp(`^\\s*Reviewer:\\s*${name}\\s*$`, "i");
   const firstContent = lines.find((line) => line.trim() !== "");
   if (firstContent === undefined || !signature.test(firstContent)) return null;
-  const verdicts = lines.map((line) => line.trim()).filter((line) => VERDICTS.has(line));
-  if (verdicts.length !== 1) return null;
-  return { event: verdicts[0] as ReviewEvent, body: text };
+  // The verdict sits at the prescribed position: the first line with content after the signature. A standalone
+  // verdict line anywhere else (a quoted finding, or a verdict after prose) is not this review's verdict.
+  const signatureAt = lines.indexOf(firstContent);
+  const verdictAt = lines.findIndex((line, index) => index > signatureAt && line.trim() !== "");
+  if (verdictAt === -1) return null;
+  const verdict = lines[verdictAt]!.trim();
+  if (!VERDICTS.has(verdict)) return null;
+  // A further standalone verdict line naming a different event makes the text ambiguous, so it is refused rather
+  // than guessed at; repeating the same verdict is the same event.
+  const others = lines.slice(verdictAt + 1).map((line) => line.trim()).filter((line) => VERDICTS.has(line) && line !== verdict);
+  if (others.length > 0) return null;
+  return { event: verdict as ReviewEvent, body: text };
+}
+
+/**
+ * The review text a headless review child printed on stdout (#725). The child writes the turn's final answer
+ * followed by one newline as its frame; that frame newline is removed and nothing else, so the host posts the
+ * agent's text with its own leading and trailing whitespace intact.
+ */
+export function reviewStdoutText(stdout: string): string {
+  return stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
 }
 
 /** One tool call a talk turn made, as the CLI records it: what was asked and what came back. */

@@ -6,6 +6,7 @@ import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
 import { reviewPoster, reviewTreePreparer } from "./review-tree";
 import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
+import { reviewStdoutText } from "./review-text";
 
 /**
  * Where a review tree clones from: the work loop's `cloneUrl` when it is configured, else the repository's GitHub
@@ -71,7 +72,9 @@ export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", 
     const stdoutOutput = profile === "review" && proc.stdout ? new Response(proc.stdout).text() : Promise.resolve("");
     const [stderr, stdout, code] = await Promise.all([stderrOutput, stdoutOutput, proc.exited]);
     if (code !== 0) throw new Error(`anima talk exited ${code}: ${stderr.trim().slice(-200)}`);
-    if (profile === "review") return { finalText: stdout.trim() };
+    // The child frames its answer with one newline; the review itself is kept exactly as the agent wrote it, with
+    // its own whitespace, so the host never edits review content before posting it (#725).
+    if (profile === "review") return { finalText: reviewStdoutText(stdout) };
   };
 }
 
