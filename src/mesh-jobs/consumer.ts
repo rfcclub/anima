@@ -237,12 +237,6 @@ export class MeshJobConsumer {
       this.log("info", "mesh job head is stale", { agent: worker.agent, claimId: claim.id, jobHead: headSha, prHead: pr.headSha });
       return failed("stale-head", { jobHead: headSha, prHead: pr.headSha });
     }
-    const message = buildReviewMessage({
-      agent: worker.agent, repo, pr: number, headSha, title: pr.title, author: pr.author,
-      diff: await this.options.github.diff(repo, number),
-      intent: await this.linkedIntent(repo, pr.body),
-    });
-
     // The reviewer needs a readable copy of the code at exactly this head; without one it reviews the diff alone.
     let tree: { dir: string; dispose(): void } | null = null;
     try {
@@ -250,6 +244,12 @@ export class MeshJobConsumer {
     } catch (error) {
       this.log("error", "mesh job review tree unavailable", { agent: worker.agent, claimId: claim.id, repo, error: redactSecrets(errorText(error)) });
     }
+    const message = buildReviewMessage({
+      agent: worker.agent, repo, pr: number, headSha, title: pr.title, author: pr.author,
+      diff: await this.options.github.diff(repo, number),
+      intent: await this.linkedIntent(repo, pr.body),
+      readable: Boolean(tree),
+    });
     let turn: TurnOutcome;
     try {
       turn = await this.runTurnUnderLease(worker, claim, message, {

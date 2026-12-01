@@ -4,6 +4,15 @@ import { loadMeshJobsConfig } from "./config";
 import { MeshJobConsumer, type ConsumerLog, type TurnRunner, type WorkJobHandler } from "./consumer";
 import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
+import { reviewPoster, reviewTreePreparer } from "./review-tree";
+
+/**
+ * Where a review tree clones from: the work loop's `cloneUrl` when it is configured, else the repository's GitHub
+ * URL. Same source and credential as a work, so a review adds no new network or secret path (#725).
+ */
+export function cloneSource(config: { work?: { cloneUrl: string } }, repo: string): string {
+  return (config.work?.cloneUrl ?? "https://github.com/{repo}.git").replace("{repo}", repo);
+}
 
 /** The part of the server's mesh presence the workers need (rfcclub/anima#103). */
 export interface MeshJobsPresence {
@@ -120,6 +129,10 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       })),
       github: ghReader(spawnGh()),
       runTurn: cliTurnRunner(undefined, log),
+      // A review reads the code at its head, and a review the agent wrote but never submitted is posted for it
+      // through the agent's own App (#725). The body is passed through unchanged and never logged here.
+      prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo)),
+      postReview: reviewPoster(),
       heartbeatMs: config.heartbeatMs,
       turnTimeoutMs: config.turnTimeoutMs,
       ...(work ? { work } : {}),

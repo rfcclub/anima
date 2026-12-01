@@ -14,6 +14,8 @@ export interface ReviewMessageInput {
   author: string;
   diff: string;
   intent: { number: number; title: string; body: string } | null;
+  /** True when the turn has a read-only checkout of the repository at exactly `headSha` (#725). */
+  readable?: boolean;
 }
 
 /** 0 = source and tests, 1 = other change documents, 2 = Orca evidence (logs, junit, gate records). */
@@ -60,12 +62,16 @@ export function filterDiff(diff: string): { diff: string; note: string } {
 export function buildReviewMessage(input: ReviewMessageInput): string {
   const { repo, pr, headSha, title, author } = input;
   const { diff, note } = filterDiff(input.diff);
+  // A reviewer that cannot open the code says so instead of guessing, so say plainly which of the two it is.
+  const code = input.readable
+    ? `You have a read-only checkout of the repository at exactly this head: repository-relative paths work, so read src/<path> (or any file path in the diff) to see the file as it is at ${headSha}. write and edit are refused there.`
+    : `You have no checkout of the repository, only the diff below: you cannot open a file that is not in it.`;
   const intent = input.intent ? `=== INTENT (issue #${input.intent.number}: ${input.intent.title}) ===\n${input.intent.body}` : "";
   return `NEW TASK, ignore any earlier task. A queued review job asks you to review PR #${pr} on ${repo} ("${title}") at head ${headSha}. The PR author is ${author}; you may review it unless you wrote it. If the PR has a comment titled "Addressing review comments", read it: it answers earlier reviews.
 
 IMPORTANT about the tool: use anima_github action=review (a plain review with a text body) unless you know a newer verb is deployed.
 
-How to review: read the intent and the diff below. ${note} Look for security issues and logic bugs only; no style nitpicks. Report at most 3 findings. For each finding quote the exact line from the diff that you are talking about, with its file name; never cite a file or line that is not in the diff below. If you find nothing wrong, say "No findings" and APPROVE: that is a valid answer, unless the note above says the review is INCOMPLETE; then follow that note. If something cannot be verified from the diff, say so in one line instead of guessing.
+How to review: read the intent and the diff below. ${code} ${note} Look for security issues and logic bugs only; no style nitpicks. Report at most 3 findings. For each finding quote the exact line from the diff that you are talking about, with its file name; never cite a file or line that is not in the diff below. If you find nothing wrong, say "No findings" and APPROVE: that is a valid answer, unless the note above says the review is INCOMPLETE; then follow that note. If something cannot be verified from the diff, say so in one line instead of guessing.
 
 Then call the tool anima_github EXACTLY ONCE with action=review, repo="${repo}", pr=${pr}, event=APPROVE, REQUEST_CHANGES or COMMENT (COMMENT only for an incomplete review), body = your review. You must really call the tool (a tool call, not text describing one). Write the body in ENGLISH, start it with "Reviewer: <your agent name>", first line the verdict, then the findings, at most 150 words in total. Do NOT use approve_intent, do NOT create issues, do NOT push. Finally report the tool result.
 

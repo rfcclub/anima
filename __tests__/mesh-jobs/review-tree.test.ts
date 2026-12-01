@@ -1,0 +1,77 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { reviewPoster, reviewTreePreparer } from "../../src/mesh-jobs/review-tree";
+
+let dir: string;
+let source: string;
+let head: string;
+
+function git(cwd: string, args: string[]): string {
+  const result = Bun.spawnSync(["git", ...args], {
+    cwd,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: cwd, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+  });
+  if (result.exitCode !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr.toString()}`);
+  return result.stdout.toString().trim();
+}
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), "review-tree-test-"));
+  source = join(dir, "source");
+  mkdirSync(join(source, "src"), { recursive: true });
+  writeFileSync(join(source, "src", "work.ts"), "export const marker = \"HEAD_CONTENT\";\n");
+  git(source, ["init", "-q", "-b", "main"]);
+  git(source, ["-c", "user.email=t@example.test", "-c", "user.name=t", "add", "-A"]);
+  git(source, ["-c", "user.email=t@example.test", "-c", "user.name=t", "commit", "-q", "-m", "one"]);
+  head = git(source, ["rev-parse", "HEAD"]);
+});
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+describe("reviewTreePreparer (#725)", () => {
+  test("checks out exactly the reviewed head from the clone source and disposes it", async () => {
+    const prepare = reviewTreePreparer((repo) => {
+      expect(repo).toBe("rfcclub/anima");
+      return source;
+    });
+    const tree = await prepare({ repo: "rfcclub/anima", headSha: head });
+    expect(tree).not.toBeNull();
+    try {
+      expect(readFileSync(join(tree!.dir, "src", "work.ts"), "utf-8")).toContain("HEAD_CONTENT");
+      expect(git(tree!.dir, ["rev-parse", "HEAD"])).toBe(head);
+    } finally {
+      tree!.dispose();
+    }
+    expect(existsSync(tree!.dir)).toBe(false);
+  }, 20_000);
+
+  test("a head the source does not have yields no tree instead of throwing", async () => {
+    const prepare = reviewTreePreparer(() => source);
+    expect(await prepare({ repo: "rfcclub/anima", headSha: "0".repeat(40) })).toBeNull();
+    expect(await prepare({ repo: "not a repo", headSha: head })).toBeNull();
+    expect(await prepare({ repo: "rfcclub/anima", headSha: "abc1234" })).toBeNull();
+  }, 20_000);
+});
+
+describe("reviewPoster (#725)", () => {
+  test("posts the agent's own text unchanged through the review action", async () => {
+    const calls: Array<{ args: Record<string, unknown>; agent: string }> = [];
+    const post = reviewPoster((async (args, ctx) => {
+      calls.push({ args, agent: ctx.agentName! });
+      return JSON.stringify({ status: "ok", event: args.event });
+    }) as unknown as typeof import("../../src/tools/github-app").handleGithubTool);
+    const body = "Reviewer: jade\nCOMMENT\nFindings: none.";
+    await post({ agent: "jade", repo: "rfcclub/anima", pr: 719, headSha: head, event: "COMMENT", body });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.agent).toBe("jade");
+    expect(calls[0]!.args).toEqual({ action: "review", repo: "rfcclub/anima", pr: 719, event: "COMMENT", body });
+  });
+
+  test("a refusal from the GitHub tool is thrown so the job can report it", async () => {
+    const post = reviewPoster((async () =>
+      JSON.stringify({ status: "error", message: "Error: four-eyes: cannot review a PR authored by the same App" })) as unknown as typeof import("../../src/tools/github-app").handleGithubTool);
+    await expect(post({ agent: "jade", repo: "rfcclub/anima", pr: 719, headSha: head, event: "APPROVE", body: "Reviewer: jade\nAPPROVE" }))
+      .rejects.toThrow("four-eyes");
+  });
+});

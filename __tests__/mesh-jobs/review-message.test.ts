@@ -25,6 +25,18 @@ describe("buildReviewMessage", () => {
     expect(message).toContain("Generated files were removed on purpose (1 files");
   });
 
+  test("tells a reviewer with a checkout where repository-relative paths resolve, and never claims a tree it has (#725)", () => {
+    const diff = fileDiff("src/a.ts", "+export const a = 1;");
+    const readable = buildReviewMessage({ ...base, diff, intent: null, readable: true });
+    expect(readable).toContain("read-only checkout");
+    expect(readable).toContain("repository-relative");
+    expect(readable).toContain("read src/<path>");
+    expect(readable).toContain("write");
+    const diffOnly = buildReviewMessage({ ...base, diff, intent: null });
+    expect(diffOnly).not.toContain("read-only checkout");
+    expect(buildReviewMessage({ ...base, diff, intent: null, readable: false })).not.toContain("read-only checkout");
+  });
+
   test("one source file longer than the budget is cut at 120000 characters and the review is incomplete", () => {
     const diff = fileDiff("src/big.ts", `+${"x".repeat(130_000)}`);
     const message = buildReviewMessage({ ...base, diff, intent: null });
