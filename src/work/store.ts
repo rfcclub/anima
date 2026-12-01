@@ -680,7 +680,10 @@ export class WorkStore {
    */
   recoverBlockedWork(input: {
     workId: string; root: string; caps: Partial<WorkCaps>; base: string;
-    check: (work: WorkRecord) => { ok: true; removedGenerated?: string[] } | { ok: false; reason: string };
+    /** Read-only: inspect the tree and plan any generated-file cleanup. Never mutates. */
+    plan: (work: WorkRecord) => { ok: true; removed: string[] } | { ok: false; reason: string };
+    /** Mutating: perform the planned cleanup and re-verify the tree. Runs only after every check passed. */
+    apply: (removed: readonly string[]) => { ok: true; removedGenerated: string[] } | { ok: false; reason: string };
   }): WorkRecord {
     return this.db.transaction(() => {
       const work = this.mustGet(input.workId);
@@ -694,6 +697,7 @@ export class WorkStore {
       }
       const latest = sessions.at(-1);
       let removedGenerated: string[] = [];
+      let nextCaps: WorkCaps | null = null;
       if (latest) {
         if (latest.endedUnknown) throw new Error("recovery refused: latest session ended with unknown outcome");
         if (latest.generation !== work.generation) throw new Error("recovery refused: session generation does not match the work");
@@ -715,16 +719,23 @@ export class WorkStore {
         if (!isCleanStopStatus(stop.status)) {
           throw new Error("recovery refused: dirty checkpoint contents cannot be verified from Git status");
         }
-        const checked = input.check(work);
-        if (!checked.ok) throw new Error(checked.reason);
-        removedGenerated = checked.removedGenerated ?? [];
+        const planned = input.plan(work);
+        if (!planned.ok) throw new Error(planned.reason);
+
+        // Every cap check runs before anything is removed: a refused recovery must not delete a byte.
+        const caps = loadWorkConfig({ caps: { ...work.caps, ...input.caps } }).caps;
+        if (caps.maxSessions <= work.sessionsUsed) throw new Error("recovery refused: session limit is already exhausted");
+        if (this.wallSpent(work, caps.workWallMs)) throw new Error("recovery refused: execution time limit is already exhausted");
+
+        const applied = input.apply(planned.removed);
+        if (!applied.ok) throw new Error(applied.reason);
+        removedGenerated = applied.removedGenerated;
+        nextCaps = caps;
       } else {
         throw new Error("recovery refused: no session checkpoint is available to compare with the base");
       }
 
-      const caps = loadWorkConfig({ caps: { ...work.caps, ...input.caps } }).caps;
-      if (caps.maxSessions <= work.sessionsUsed) throw new Error("recovery refused: session limit is already exhausted");
-      if (this.wallSpent(work, caps.workWallMs)) throw new Error("recovery refused: execution time limit is already exhausted");
+      const caps = nextCaps;
       this.db.run(
         "UPDATE works SET state = 'checkpointed', blocked_reason = NULL, caps_json = ?, updated_at = ? WHERE work_id = ?",
         [JSON.stringify(caps), this.stamp(), work.workId],

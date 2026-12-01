@@ -38,8 +38,8 @@ function entries(output: string, kind: "index" | "head"): Map<string, Entry> {
  * Compare HEAD, the index and the actual tracked bytes without trusting Git's stat cache or clean filters.
  * Regular-file hashes run through sandboxed Git with --no-filters; symlink contents are read as links.
  * Ignored untracked files also block recovery because the stop record does not establish their contents.
- * Untracked host-generated files are removed by `removeGeneratedPaths` before this check (anima#711), so what
- * remains here is exactly the work plus anything no checkpoint established.
+ * Explicit operator recovery plans and removes untracked host-generated files first (anima#711); this check
+ * itself is unchanged, so what remains is exactly the work plus anything no checkpoint established.
  */
 export function verifyRecoveryTree(tree: string, head: string, read: TreeRead): void {
   const flags = records(read(tree, ["ls-files", "-v", "-z"]));

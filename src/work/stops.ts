@@ -10,7 +10,6 @@
  */
 
 import { join } from "node:path";
-import { withoutGeneratedStatus } from "./generated-excludes";
 import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
 
 /** Read-only git on a work tree; throws when the command fails. Production: `readTreeGit` (sandboxed, neutral). */
@@ -56,9 +55,9 @@ export function createStopRecorder(deps: { store: WorkStore; read: TreeRead }): 
     let status: string;
     try {
       head = deps.read(treeOf(input.work), HEAD_ARGS).trim();
-      // Host-generated files are rebuilt by a tool run, never the work: they never make a checkpoint dirty
-      // (anima#711), under the same policy host publish applies.
-      status = withoutGeneratedStatus(deps.read(treeOf(input.work), STATUS_ARGS));
+      // The raw status is the checkpoint (anima#711): host-generated paths are filtered only on the explicit
+      // operator paths (recovery and retry), never in the normal continuation gate.
+      status = deps.read(treeOf(input.work), STATUS_ARGS);
     } catch {
       return deps.store.recordStop({ ...base, head: "unavailable", status: "unavailable", trusted: false });
     }
@@ -113,8 +112,7 @@ export function checkContinuation(store: WorkStore, work: WorkRecord, read: Tree
     return { ok: false, reason: "recovery needed: the work tree cannot be read" };
   }
   if (head !== latest.head) return { ok: false, reason: `recovery needed: the tree head ${head} does not match the checkpoint ${latest.head}` };
-  // Compare under the shared generated-file policy so a checkpoint recorded before anima#711 still matches.
-  if (withoutGeneratedStatus(status) !== withoutGeneratedStatus(latest.status)) {
+  if (status !== latest.status) {
     return { ok: false, reason: "recovery needed: the tree status does not match the checkpoint" };
   }
   return { ok: true };
