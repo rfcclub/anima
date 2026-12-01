@@ -14,7 +14,7 @@ import { WorkStore } from "../../src/work/store";
 import { createWorkHandler, type SessionExecutor, type SessionResult } from "../../src/work/consumer";
 import { issueDigest12 } from "../../src/work/approval";
 import { loadWorkConfig } from "../../src/work/config";
-import { checkContinuation, createStopRecorder, recordInterruptedStops, type TreeRead } from "../../src/work/stops";
+import { checkContinuation, createStopRecorder, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_PENDING, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "../../src/work/stops";
 
 const BODY = "Intent body v1";
 const DIGEST = issueDigest12(BODY);
@@ -403,5 +403,66 @@ describe("checkpointed limit continuations (#682)", () => {
     const dirty = checkContinuation(store, work, tree(NEXT, " M src/a.ts\n"));
     expect(dirty.ok).toBe(false);
     if (!dirty.ok) expect(dirty.reason).toContain("does not match");
+  });
+});
+
+describe("limit checkpoint adoption reconciliation (#682 revision)", () => {
+  const NEXT = "e".repeat(40);
+  const PENDING = "limit-checkpoint-pending";
+
+  /** A start-work at a spent wall cap whose stop was trusted and whose tree was dirty; the adoption is unrecorded. */
+  function pendingAdoption(config = loadWorkConfig({ caps: { maxSessions: 1, workWallMs: 500, sessionWallMs: 500 } })) {
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config, workId: WORK }).work;
+    const r = store.reserveSession(WORK, { jobId: "j", claimId: "c1" }, "loop");
+    if (!r.ok) throw new Error(r.reason);
+    store.closeSession(r.session.sessionId, { iterations: 1, execMs: 1, stopCause: "max_reached" });
+    const session = store.getSession(r.session.sessionId)!;
+    createStopRecorder({ store, read: tree(HEAD, " M src/a.ts\n") })({
+      work, session, adapter: "loop", stopCause: "max_reached", cessation: "proven", leaseHeld: true, generationCurrent: true,
+    });
+    // The host wrote its intent, then died inside the adoption: no final record follows.
+    store.appendEvent(WORK, LIMIT_CHECKPOINT_PENDING, { sessionId: session.sessionId, expectedOldHead: HEAD, stopCause: "max_reached" });
+    return { work, session };
+  }
+
+  test("an adoption whose branch moved is recorded and continued", () => {
+    const { session } = pendingAdoption();
+
+    expect(reconcileLimitCheckpoints(store, tree(NEXT, ""))).toEqual({ adopted: [WORK], refused: [] });
+    const detail = store.listEvents(WORK).filter((event) => event.kind === LIMIT_CHECKPOINT).map((event) => event.detail);
+    expect(detail).toEqual([{ sha: NEXT, sessionId: session.sessionId, stopCause: "max_reached" }]);
+    const work = store.getWork(WORK)!;
+    expect(work.state).toBe("checkpointed");
+    expect(work.caps.maxSessions).toBe(2);
+    expect(store.listEvents(WORK).filter((event) => event.kind === "limit-continuation")).toHaveLength(1);
+    // Reconciling twice writes nothing new.
+    expect(reconcileLimitCheckpoints(store, tree(NEXT, ""))).toEqual({ adopted: [], refused: [] });
+    expect(store.listEvents(WORK).filter((event) => event.kind === LIMIT_CHECKPOINT)).toHaveLength(1);
+  });
+
+  test("an adoption whose branch did not move blocks the work with the refusal reason", () => {
+    pendingAdoption();
+
+    expect(reconcileLimitCheckpoints(store, tree(HEAD, " M src/a.ts\n"))).toEqual({ adopted: [], refused: [WORK] });
+    expect(store.getWork(WORK)!.state).toBe("blocked");
+    expect(store.getWork(WORK)!.blockedReason).toContain("did not move");
+    expect(store.listEvents(WORK).some((event) => event.kind === LIMIT_CHECKPOINT)).toBe(false);
+    expect(store.listEvents(WORK).some((event) => event.kind === "limit-continuation")).toBe(false);
+  });
+
+  test("an adoption whose tree cannot be read blocks the work instead of guessing", () => {
+    pendingAdoption();
+
+    expect(reconcileLimitCheckpoints(store, tree(HEAD, "", true))).toEqual({ adopted: [], refused: [WORK] });
+    expect(store.getWork(WORK)!.state).toBe("blocked");
+    expect(store.getWork(WORK)!.blockedReason).toContain("cannot be read");
+    expect(store.listEvents(WORK).some((event) => event.kind === LIMIT_CHECKPOINT)).toBe(false);
+  });
+
+  test("a work with no pending adoption is left alone", () => {
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
+
+    expect(reconcileLimitCheckpoints(store, tree(NEXT, ""))).toEqual({ adopted: [], refused: [] });
+    expect(store.getWork(WORK)!.state).toBe("queued");
   });
 });

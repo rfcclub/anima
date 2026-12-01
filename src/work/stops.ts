@@ -144,6 +144,83 @@ export function cleanExceptExcluded(status: string): boolean {
   return status.split("\n").every(isExcludedStatusLine);
 }
 
+/** Written before the host checkpoint moves the branch, so an interrupted adoption can be reconciled or refused. */
+export const LIMIT_CHECKPOINT_PENDING = "limit-checkpoint-pending";
+/** Written once the checkpoint commit is on the work branch; the continuation check reads it back. */
+export const LIMIT_CHECKPOINT = "limit-checkpoint";
+
+/** The last event of `kind` for a work, or undefined. */
+function lastEvent(store: WorkStore, workId: string, kind: string) {
+  return store.listEvents(workId).filter((event) => event.kind === kind).at(-1);
+}
+
+/** The block a consumer writes when the checkpoint commit could not be recorded. Reconcilable, never an operator block. */
+export const LIMIT_UNRECORDED_BLOCK = "limit checkpoint adoption unrecorded: the checkpoint could not be recorded";
+/** A block written for the unrecorded-adoption gap; reconciliation may lift it once the adoption is proven. */
+const UNRECORDED_ADOPTION = /^limit checkpoint adoption unrecorded: /;
+
+/**
+ * Finish or refuse an adoption a previous host process could not record (rfcclub/anima#682).
+ *
+ * The checkpoint commit writes the branch before the `limit-checkpoint` event is durable; a stop in between leaves a
+ * moved tree nothing later recognises. For every work with a pending record and no later `limit-checkpoint`, the tree
+ * head decides: a head that moved off the recorded old head is the adopted checkpoint, recorded now so the work can
+ * continue; an unchanged head adopted nothing, so a work that is still open is blocked with that reason. A work the
+ * consumer already blocked keeps its own reason. Runs at startup, before any session starts.
+ */
+export function reconcileLimitCheckpoints(store: WorkStore, read: TreeRead, only?: string): {
+  adopted: string[]; refused: string[];
+} {
+  const adopted: string[] = [];
+  const refused: string[] = [];
+  for (const work of store.listWorks().filter((candidate) => only === undefined || candidate.workId === only)) {
+    const pending = lastEvent(store, work.workId, LIMIT_CHECKPOINT_PENDING);
+    if (!pending) continue;
+    const recorded = lastEvent(store, work.workId, LIMIT_CHECKPOINT);
+    if (recorded && recorded.seq > pending.seq) continue;
+    if (work.state === "accepted") continue;
+    const detail = pending.detail as { sessionId?: unknown; expectedOldHead?: unknown; stopCause?: unknown } | null;
+    const sessionId = typeof detail?.sessionId === "string" ? detail.sessionId : undefined;
+    const expectedOldHead = typeof detail?.expectedOldHead === "string" ? detail.expectedOldHead : undefined;
+    const stopCause = typeof detail?.stopCause === "string" ? detail.stopCause : "deadline";
+    if (!sessionId || !expectedOldHead) {
+      if (work.state !== "blocked") store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (the record is incomplete)`);
+      refused.push(work.workId);
+      continue;
+    }
+    let head: string;
+    try {
+      head = read(treeOf(work), HEAD_ARGS).trim();
+    } catch {
+      if (work.state !== "blocked") {
+        store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (the work tree cannot be read)`);
+      }
+      refused.push(work.workId);
+      continue;
+    }
+    if (head === expectedOldHead) {
+      // Nothing was adopted: the consumer's own refusal reason, when it wrote one, is the better one.
+      if (work.state !== "blocked") {
+        store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (the work branch did not move)`);
+      }
+      refused.push(work.workId);
+      continue;
+    }
+    store.appendEvent(work.workId, LIMIT_CHECKPOINT, { sha: head, sessionId, stopCause });
+    // The work is now continued exactly as the consumer would have: the checkpoint names its own head, so the
+    // continuation predicate sees a clean tree at a head the stop record predates. A block written for this very
+    // gap (the consumer could not record the adoption) is lifted first; any other block keeps its reason.
+    if (work.state === "blocked" && UNRECORDED_ADOPTION.test(work.blockedReason ?? "")) store.setState(work.workId, "checkpointed");
+    if (!store.continueAfterLimit({ workId: work.workId, root: work.root, generation: work.generation,
+      sessionId, jobType: "start-work", state: "checkpointed" })) {
+      // The work keeps the checkpoint; recovery or the dispatcher's blocked path owns it from here.
+      if (store.getWork(work.workId)?.state !== "blocked") store.setState(work.workId, "blocked", LIMIT_UNRECORDED_BLOCK);
+    }
+    adopted.push(work.workId);
+  }
+  return { adopted, refused };
+}
+
 /** The head of the latest `limit-checkpoint` event of this work when it was recorded for `sessionId`, else undefined. */
 function checkpointedHead(store: WorkStore, work: WorkRecord, sessionId: string): string | undefined {
   const detail = store.listEvents(work.workId).filter((event) => event.kind === "limit-checkpoint").at(-1)?.detail as

@@ -16,7 +16,7 @@ import { issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
 import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
-import { cleanExceptExcluded, type StopInput } from "./stops";
+import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_PENDING, type StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 
 /** A heartbeat request got no answer within its timeout. */
@@ -114,6 +114,12 @@ export interface WorkHandlerDeps {
    * (rfcclub/anima#682). It never pushes and never opens a pull request. Absent keeps the old behavior.
    */
   checkpointCommit?: HostCheckpointCommit;
+  /**
+   * Finishes or refuses an adoption whose record the host could not write (rfcclub/anima#682): `adopted` when the work
+   * branch already holds the checkpoint commit, `refused` otherwise. Absent leaves the pending record to startup
+   * reconciliation. The work is blocked with the refusal reason either way.
+   */
+  reconcileCheckpoint?: (workId: string) => "adopted" | "refused";
   /** External workers may continue only from a trusted checkpoint. */
   continuation?: (work: WorkRecord) => { ok: true } | { ok: false; reason: string };
   now?: () => number;
@@ -137,6 +143,19 @@ const LOOKUP_RECOVERED_EVENT = "issue-lookup-recovered";
 function dirtyBeyondGenerated(stop: StopRecord | null): boolean {
   if (!stop?.trusted) return false;
   return !cleanExceptExcluded(stop.status);
+}
+
+/** The limit reason the block path writes, worded as `LIMIT_BLOCK_REASON` expects it (it may be continued). */
+function limitReason(store: WorkStore, workId: string): string {
+  const latest = store.getWork(workId);
+  return latest && latest.execMsUsed >= latest.caps.workWallMs
+    ? "execution time limit reached"
+    : `sessions exhausted (${latest?.sessionsUsed ?? 0} of ${latest?.caps.maxSessions ?? 0} used)`;
+}
+
+/** A caught error's text, for a block reason or a log line. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
@@ -466,12 +485,31 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     // #682: a start-work that reaches a work limit keeps whatever it left uncommitted. The host commits the tree on
     // the work's own branch (it never pushes and opens no pull request) and the work is continued, bounded by
     // `maxContinuations`; only when no continuation is left does the old block path below own the work.
-    if (deps.checkpointCommit && limitTerminal && result.cessation === "proven" &&
-        (result.stopCause === "deadline" || result.stopCause === "max_reached") &&
-        dirtyBeyondGenerated(store.getStop(reserved.session.sessionId)) &&
-        store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation").length < work.caps.maxContinuations) {
+    const dirtyLimitStop = limitTerminal && result.cessation === "proven" &&
+      (result.stopCause === "deadline" || result.stopCause === "max_reached") &&
+      dirtyBeyondGenerated(store.getStop(reserved.session.sessionId));
+    const continueInput = {
+      workId: work.workId, root: work.root, generation: reserved.session.generation,
+      sessionId: reserved.session.sessionId, jobType: job.type === "revise" ? "revise" as const : "start-work" as const,
+      state: "checkpointed" as const,
+    };
+    // The granting write is asked first, before anything moves: a stop that would not be continued must not have its
+    // branch committed, because a moved tree with no continuation is a tree nothing later recognises.
+    if (deps.checkpointCommit && dirtyLimitStop && !store.canContinueAfterLimit(continueInput)) {
+      // Nothing may move the branch for a continuation the store would refuse: a moved tree with no continuation is a
+      // tree nothing later recognises. The work blocks with the limit reason, which the dispatcher may still continue.
+      log("info", "limit checkpoint preflight refused", { workId: work.workId });
+      clearInterval(heartbeat);
+      return blockWork(work.workId, limitReason(store, work.workId));
+    } else if (deps.checkpointCommit && dirtyLimitStop) {
+      const stop = store.getStop(reserved.session.sessionId);
       try {
         await settledGuard();
+        // Durable intent before the branch moves: a host that dies inside the adoption leaves a record that
+        // `reconcileLimitCheckpoints` can finish or refuse at the next startup.
+        store.appendEvent(work.workId, LIMIT_CHECKPOINT_PENDING, {
+          sessionId: reserved.session.sessionId, expectedOldHead: stop?.head ?? "unknown", stopCause: result.stopCause,
+        });
         const checkpoint = await deps.checkpointCommit({ work, stopCause: result.stopCause, guard: settledGuard });
         await settle();
         if (leaseLost) {
@@ -479,17 +517,16 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           return { kind: "lease-lost" };
         }
         if (!checkpoint.checked) return blockWork(work.workId, `limit checkpoint refused: ${checkpoint.reason}`);
-        store.appendEvent(work.workId, "limit-checkpoint", {
+        store.appendEvent(work.workId, LIMIT_CHECKPOINT, {
           sha: checkpoint.sha, sessionId: reserved.session.sessionId, stopCause: result.stopCause,
         });
         await settledGuard();
-        const continued = store.continueAfterLimit({ workId: work.workId, root: work.root,
-          generation: reserved.session.generation, sessionId: reserved.session.sessionId,
-          jobType: job.type === "revise" ? "revise" : "start-work", state: "checkpointed" });
-        if (continued) {
+        if (store.continueAfterLimit(continueInput)) {
           clearInterval(heartbeat);
           return { kind: "release" };
         }
+        // The checkpoint is on the branch and recorded; the limit reason keeps the work continuable by the dispatcher.
+        return blockWork(work.workId, limitReason(store, work.workId));
       } catch (error) {
         const outcome = fenced(error);
         if (outcome) {
@@ -497,6 +534,17 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           return outcome;
         }
         log("error", "limit checkpoint commit failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
+        // The tree may already hold the checkpoint commit: the ordinary publish fallback must not run on a partial
+        // adoption. Reconcile it now when the host can read the tree, else leave the promise for the next startup.
+        clearInterval(heartbeat);
+        let reconciled = false;
+        try {
+          reconciled = deps.reconcileCheckpoint?.(work.workId) === "adopted";
+        } catch (reconcileError) {
+          log("error", "limit checkpoint reconciliation failed", { workId: work.workId, error: errorText(reconcileError) });
+        }
+        if (reconciled) return { kind: "release" };
+        return blockWork(work.workId, `limit checkpoint adoption unrecorded: ${errorText(error)}`);
       }
     }
 

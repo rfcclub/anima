@@ -1727,3 +1727,60 @@ describe("limit checkpoint and continuation (#682)", () => {
     expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
   });
 });
+
+describe("limit checkpoint adoption is durable (#682 revision)", () => {
+  const HEAD = "a".repeat(40);
+  const CHECKPOINT = "b".repeat(40);
+
+  function dirtyLimit() {
+    const config = loadWorkConfig({ caps: { maxSessions: 1, workWallMs: 500, sessionWallMs: 500 } });
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => (args[0] === "rev-parse" ? HEAD : " M src/a.ts\n") });
+    return { executor, recordStop };
+  }
+
+  test("a preflight refusal runs no checkpoint and no publish fallback", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    let checkpoints = 0;
+    let fallbacks = 0;
+    // The granting write would refuse: the checkpoint must not move the tree for it.
+    (store as unknown as { canContinueAfterLimit: () => boolean }).canContinueAfterLimit = () => false;
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => { checkpoints++; return { checked: true as const, sha: CHECKPOINT, files: [] }; },
+      publishFallback: async () => { fallbacks++; return { published: false, reason: "working tree is not clean" }; } });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(checkpoints).toBe(0);
+    expect(fallbacks).toBe(0);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+  });
+
+  test("an adoption that cannot be recorded does not fall through to the publish fallback", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    let fallbacks = 0;
+    const appendEvent = store.appendEvent.bind(store);
+    // The commit is adopted, then recording it fails: the work must not be handled as an ordinary limit stop.
+    (store as unknown as { appendEvent: (workId: string, kind: string, detail?: unknown) => void }).appendEvent =
+      (workId: string, kind: string, detail?: unknown) => {
+        if (kind === "limit-checkpoint") throw new Error("disk full");
+        appendEvent(workId, kind, detail);
+      };
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => ({ checked: true as const, sha: CHECKPOINT, files: [] }),
+      publishFallback: async () => { fallbacks++; return { published: false, reason: "working tree is not clean" }; } });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(fallbacks).toBe(0);
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("unrecorded");
+    // The pending record the next startup reconciles is durable.
+    const events = store.listEvents("wabc1234ef0").map((event) => event.kind);
+    expect(events.filter((kind) => kind === "limit-checkpoint-pending")).toHaveLength(1);
+    expect(events).not.toContain("limit-checkpoint");
+  });
+});

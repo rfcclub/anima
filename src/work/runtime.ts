@@ -13,7 +13,7 @@ import { readReviews, type WorkGitHub } from "./evidence";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
 import type { StopRecord, WorkRecord, WorkStore } from "./store";
-import { checkContinuation, createStopRecorder, recordInterruptedStops, type TreeRead } from "./stops";
+import { checkContinuation, createStopRecorder, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "./stops";
 
 export interface WorkRuntimeDeps {
   store: WorkStore;
@@ -54,6 +54,11 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
   if (deps.treeRead) {
     const interrupted = recordInterruptedStops(deps.store);
     if (interrupted.length > 0) deps.log("info", "interrupted sessions recorded after a restart", { sessions: interrupted.length });
+    // A host that died between the checkpoint commit and its record left a moved tree: finish or refuse it now.
+    const reconciled = reconcileLimitCheckpoints(deps.store, deps.treeRead);
+    if (reconciled.adopted.length + reconciled.refused.length > 0) {
+      deps.log("info", "limit checkpoint adoption reconciled after a restart", reconciled);
+    }
   }
 
   const reconciler = new Reconciler({
@@ -90,6 +95,12 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     validateRevision: validateRevisionFeedback(deps.workGithub, config, deps.store),
     ...(deps.publishFallback ? { publishFallback: deps.publishFallback } : {}),
     ...(deps.checkpointCommit ? { checkpointCommit: deps.checkpointCommit } : {}),
+    ...(deps.treeRead ? {
+      reconcileCheckpoint: (workId: string) => {
+        const result = reconcileLimitCheckpoints(deps.store, deps.treeRead!, workId);
+        return result.adopted.includes(workId) ? "adopted" as const : "refused" as const;
+      },
+    } : {}),
     ...(recordStop ? { recordStop: (input) => {
       const stop = recordStop(input);
       if (stop.trusted) deps.onTrustedStop?.(input.work, stop);
