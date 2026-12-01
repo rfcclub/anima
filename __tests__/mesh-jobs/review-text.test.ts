@@ -21,6 +21,13 @@ describe("reviewFinalText (#725)", () => {
     expect(reviewFinalText({ agent: "jade", first: review, retry: "posted.", posted: true })).toBe("posted.");
   });
 
+  test("a review is kept exactly as the agent wrote it, not trimmed for submission", () => {
+    // The host posts only the text the agent wrote: leading and trailing whitespace is part of that text (#725).
+    const padded = "\n\nReviewer: jade\nAPPROVE\n\n  indented finding\n\n";
+    expect(reviewFinalText({ agent: "jade", first: padded, retry: "posted?", posted: false })).toBe(padded);
+    expect(reviewFinalText({ agent: "jade", first: "x", retry: padded, posted: false })).toBe(padded);
+  });
+
   test("two answers that are not reviews keep the later one rather than the review of another agent", () => {
     const other = "Reviewer: finn\nAPPROVE";
     expect(reviewFinalText({ agent: "jade", first: other, retry: "nothing to add", posted: false })).toBe("nothing to add");

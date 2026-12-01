@@ -86,10 +86,13 @@ export function reviewFinalText(input: {
   /** True when the re-ask really posted a review for this job, so a review is on GitHub whatever the text says. */
   posted: boolean;
 }): string {
-  const first = input.first.trim();
-  const retry = input.retry.trim();
-  if (input.posted) return retry || first;
+  // A review is reported exactly as the agent wrote it: the host never edits review content, so a chosen answer is
+  // returned unchanged rather than trimmed for submission (#725).
+  const first = input.first;
+  const retry = input.retry;
+  const blank = (text: string) => text.trim() === "";
+  if (input.posted) return blank(retry) ? first : retry;
   if (parseReviewText(retry, input.agent)) return retry;
   if (parseReviewText(first, input.agent)) return first;
-  return retry || first;
+  return blank(retry) ? first : retry;
 }
