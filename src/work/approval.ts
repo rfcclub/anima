@@ -18,3 +18,9 @@ export function parseWorkRef(ref: string | undefined | null): WorkRef | null {
   const match = WORK_REF.exec(ref ?? "");
   return match ? { workId: match[1]!, digest: match[2]! } : null;
 }
+
+/**
+ * Label that marks an approved issue as given directly to an agent, outside the work lane. The lane does not start
+ * (or first-start) a work for an issue that carries it; removing the label hands the issue to the lane again.
+ */
+export const ASSIGNED_LABEL = "orca:assigned";

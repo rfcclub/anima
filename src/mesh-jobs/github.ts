@@ -24,8 +24,10 @@ export function ghReader(run: GhRunner): GitHubReader {
       return run(["pr", "diff", String(n), "--repo", repo]);
     },
     async issue(repo, n) {
-      const issue = JSON.parse(await run(["issue", "view", String(n), "--repo", repo, "--json", "title,body"])) as { title: string; body: string | null };
-      return { title: issue.title, body: issue.body ?? "" };
+      const issue = JSON.parse(await run(["issue", "view", String(n), "--repo", repo, "--json", "title,body,labels"])) as {
+        title: string; body: string | null; labels?: Array<{ name?: string }>;
+      };
+      return { title: issue.title, body: issue.body ?? "", labels: (issue.labels ?? []).map((label) => String(label.name ?? "")).filter(Boolean) };
     },
     async issueState(repo, n) {
       const issue = JSON.parse(await run(["api", `repos/${repo}/issues/${n}`])) as {

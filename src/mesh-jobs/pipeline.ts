@@ -20,6 +20,7 @@ import type { MeshJobsWorkConfig } from "./config";
 import { LIMIT_BLOCK_REASON, WorkStore, type WorkRecord, type WorkState } from "../work/store";
 import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
 import { acquireWorkLock } from "../work/supervisor";
+import { ASSIGNED_LABEL } from "../work/approval";
 
 const DAY_MS = 24 * 3_600_000;
 /** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
@@ -38,11 +39,6 @@ export interface PipelineConfig {
   issueLabel: string;
   /** Label that marks a draft intent awaiting review. */
   intentLabel: string;
-  /**
-   * Label that marks an approved issue as given directly to an agent (outside the work lane). The issue dispatcher
-   * skips an issue that carries it; removing the label hands the issue to the lane again.
-   */
-  assignedLabel: string;
   /** Only issues and PRs created at or after this instant (ms). Required so a missing field cannot drain a backlog. */
   notBefore: number;
   /** Maximum number of start-work jobs enqueued in one poll. */
@@ -73,7 +69,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
     throw new Error("pipeline config must contain valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("pipeline config must be an object");
-  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "intentLabel", "assignedLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
+  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) throw new Error(`pipeline config: unknown field ${key}`);
 
   if (!Array.isArray(raw.repos) || raw.repos.length === 0) throw new Error("pipeline config: repos must be a non-empty array");
@@ -102,9 +98,6 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   const intentLabel = raw.intentLabel === undefined ? "orca:intent" : raw.intentLabel;
   if (typeof intentLabel !== "string" || !LABEL.test(intentLabel)) throw new Error("pipeline config: invalid intentLabel");
 
-  const assignedLabel = raw.assignedLabel === undefined ? "orca:assigned" : raw.assignedLabel;
-  if (typeof assignedLabel !== "string" || !LABEL.test(assignedLabel)) throw new Error("pipeline config: invalid assignedLabel");
-
   if (raw.notBefore === undefined) throw new Error("pipeline config: notBefore is required");
   const parsedNotBefore = typeof raw.notBefore === "string" ? Date.parse(raw.notBefore) : Number.NaN;
   if (!Number.isFinite(parsedNotBefore)) throw new Error("pipeline config: notBefore must be an ISO timestamp");
@@ -129,7 +122,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   }
 
   return {
-    repos, reviewRepos, intervalMs, issueLabel, intentLabel, assignedLabel, notBefore,
+    repos, reviewRepos, intervalMs, issueLabel, intentLabel, notBefore,
     maxPerPoll, maxIntentPerPoll, maxReviewPerPoll, maxStartRedispatch,
   };
 }
@@ -316,6 +309,17 @@ async function recoverQueuedWork(
 }
 
 /** Confirm a blocked issue is still approved, not parked, and has no merged closing PR. Any incomplete response fails closed. */
+/** Whether the issue's current labels leave it to the lane: readable, and not given directly to an agent. */
+async function issueIsLaneEligible(gh: GhRunner, repo: string, issue: number): Promise<boolean> {
+  try {
+    const raw = await gh(["api", `repos/${repo}/issues/${issue}`, "--jq", "[.labels[].name]"]);
+    const names = JSON.parse(raw) as unknown;
+    return Array.isArray(names) && names.every((name) => typeof name === "string") && !names.includes(ASSIGNED_LABEL);
+  } catch {
+    return false;
+  }
+}
+
 async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, digest: string, label: string): Promise<boolean> {
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){state body labels(first:100){nodes{name} pageInfo{hasNextPage}} closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
@@ -331,6 +335,7 @@ async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, di
     return !parsed.errors && current?.state === "OPEN" && typeof current.body === "string" && issueDigest(current.body) === digest &&
       Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false && labels.nodes.some((entry) => entry.name === label) &&
       !labels.nodes.some((entry) => entry.name === PARKED_LABEL) &&
+      !labels.nodes.some((entry) => entry.name === ASSIGNED_LABEL) &&
       Array.isArray(prs?.nodes) && prs.pageInfo?.hasNextPage === false && prs.nodes.every((entry) => entry.merged === false);
   } catch {
     return false;
@@ -453,7 +458,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
         Number.isInteger(issue?.number) && issue.number > 0
         && (issue.labels ?? []).some((label) => label?.name === config.issueLabel)
         && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
-        && !(issue.labels ?? []).some((label) => label?.name === config.assignedLabel)
+        && !(issue.labels ?? []).some((label) => label?.name === ASSIGNED_LABEL)
         && (config.notBefore === undefined
           || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore)));
     } catch {
@@ -506,6 +511,12 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     // issue changes the digest and is the only way to ask for a new attempt.
     if (records.some((record) => record.approvedDigest === digest)) {
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
+      continue;
+    }
+    // The list above is a snapshot; the owner may have given the issue to an agent since it was read. Read the labels
+    // again right before the first enqueue and fail closed when they cannot be read.
+    if (!(await issueIsLaneEligible(deps.gh, repo, issue.number))) {
+      log("info", "issue dispatch skipped: assigned directly or labels unreadable", { repo, issue: issue.number });
       continue;
     }
     try {
