@@ -38,6 +38,8 @@ export interface ReviewThreadInput {
   first: ReviewRound;
   /** Runs one more round of the same conversation (tools included). */
   rounds(messages: ProviderMessage[]): Promise<ReviewRound>;
+  /** Told when the re-ask round itself failed, so the caller can log it (#725). */
+  onRoundError?(error: unknown): void;
 }
 
 /**
@@ -56,7 +58,13 @@ export async function reviewThread(input: ReviewThreadInput): Promise<ReviewRoun
     ...(input.first.text.trim() ? [{ role: "assistant" as const, content: input.first.text }] : []),
     { role: "user", content: REVIEW_NOT_POSTED_PROMPT },
   ];
-  const retry = await input.rounds(retryMessages);
+  // A re-ask whose tool execution fails still must not lose the review the agent already wrote: the round is
+  // allowed to fail into an empty answer, which `reviewFinalText` then resolves in favour of the first text (#725).
+  const retry = await reviewRound(
+    () => input.rounds(retryMessages),
+    { text: "", toolOutputs: [], toolCalls: [] },
+    input.onRoundError,
+  );
   calls.push(...retry.toolCalls);
   return {
     // The review the agent wrote first survives the re-ask even when the re-ask only talks about posting it.
@@ -69,4 +77,23 @@ export async function reviewThread(input: ReviewThreadInput): Promise<ReviewRoun
     toolOutputs: [...input.first.toolOutputs, ...retry.toolOutputs],
     toolCalls: calls,
   };
+}
+
+/**
+ * One round of a review turn, kept alive when the round throws (#725). Talk rethrows a failed tool execution, and in
+ * an ordinary talk session that is the right exit; in a review it is not, because the throw would end the process
+ * before the one re-ask and the host would report a tool error where the turn's own outcome belongs. The review
+ * keeps the round it can still report, and the failure goes to the caller's log instead of ending the turn.
+ */
+export async function reviewRound<T>(
+  run: () => Promise<T>,
+  fallback: T,
+  onError?: (error: unknown) => void,
+): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    onError?.(error);
+    return fallback;
+  }
 }

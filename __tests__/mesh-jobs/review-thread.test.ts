@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { REVIEW_NOT_POSTED_PROMPT, reviewThread, type ReviewRound } from "../../src/mesh-jobs/review-thread";
+import { REVIEW_NOT_POSTED_PROMPT, reviewRound, reviewThread, type ReviewRound } from "../../src/mesh-jobs/review-thread";
 import type { ProviderMessage } from "../../src/providers/interface";
 
 const ok = { status: "ok", event: "APPROVE" };
@@ -48,6 +48,18 @@ describe("reviewThread (#725)", () => {
     expect(result.text).toBe(review);
   });
 
+  test("a re-ask round whose tool execution throws still reports the review written first", async () => {
+    const failures: unknown[] = [];
+    const result = await reviewThread({
+      agent: "jade", repo: "rfcclub/anima", pr: 723, conversation, first: round(review),
+      rounds: async () => { throw new Error("executeTool threw"); },
+      onRoundError: (error) => failures.push(error),
+    });
+    // The turn does not end at the throw: the review the agent wrote is still what it reports (#725).
+    expect(result.text).toBe(review);
+    expect(failures).toHaveLength(1);
+  });
+
   test("a successful review call for this pull request is not asked again", async () => {
     let asked = 0;
     const posted = round("Posted.", [call("review", 723, ok)]);
@@ -68,5 +80,23 @@ describe("reviewThread (#725)", () => {
     });
     expect(asked).toBe(1);
     expect(result.toolCalls).toHaveLength(2);
+  });
+});
+
+describe("reviewRound (#725)", () => {
+  test("a round that throws does not end the review turn", async () => {
+    const failures: unknown[] = [];
+    const result = await reviewRound(
+      async () => { throw new Error("tool execution failed"); },
+      { text: "Reviewer: jade\nCOMMENT\nfindings", toolOutputs: [], toolCalls: [] },
+      (error) => failures.push(error),
+    );
+    expect(result.text).toContain("Reviewer: jade");
+    expect(failures).toHaveLength(1);
+  });
+
+  test("a round that returns is reported unchanged", async () => {
+    const round1 = { text: "written", toolOutputs: [], toolCalls: [] };
+    expect(await reviewRound(async () => round1, { text: "", toolOutputs: [], toolCalls: [] })).toBe(round1);
   });
 });

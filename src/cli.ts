@@ -36,7 +36,7 @@ import { MailChecker } from "./meeting/daemon";
 import { CartridgeRegistry } from "./cartridge/registry";
 import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless-profile";
 import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
-import { reviewThread, type ReviewRound } from "./mesh-jobs/review-thread";
+import { reviewRound, reviewThread, type ReviewRound } from "./mesh-jobs/review-thread";
 import { runCartridgeCli } from "./cartridge/cli";
 import { runMeshTool } from "./mesh-a2a/agent-tools";
 import { rotateBearerToken } from "./services/abel-mem";
@@ -337,7 +337,19 @@ async function talk(args: ParsedArgs): Promise<void> {
       query: queryWith,
     });
 
-    const first = await runRounds(providerResult, conversation);
+    // A failed tool execution throws out of the talk loop, which is the right exit for an ordinary conversation.
+    // A review turn must instead keep the answer it can still report, because a throw here would end the process
+    // before the one re-ask and the job would report a tool error where the turn's own outcome belongs (#725).
+    const onReviewRoundError = (error: unknown) => {
+      process.stderr.write(`[talk] review round failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    };
+    const first = headlessReview
+      ? await reviewRound(
+        () => runRounds(providerResult, conversation),
+        { result: providerResult, toolOutputs: [], toolCalls: [] },
+        onReviewRoundError,
+      )
+      : await runRounds(providerResult, conversation);
     // One round of the same conversation, as `reviewThread` asks for it: the query, then the tools it calls.
     const round = async (messages: ProviderMessage[]): Promise<ReviewRound> => {
       const next = await runRounds(await queryWith(messages), messages);
@@ -351,6 +363,7 @@ async function talk(args: ParsedArgs): Promise<void> {
         agent: agent.name, repo: reviewRepo as string, pr: reviewPr, conversation,
         first: { text: responseContent(first.result), toolOutputs: first.toolOutputs, toolCalls: first.toolCalls },
         rounds: round,
+        onRoundError: onReviewRoundError,
       })
       : { text: responseContent(first.result), toolOutputs: first.toolOutputs, toolCalls: first.toolCalls };
 
