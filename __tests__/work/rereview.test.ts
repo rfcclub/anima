@@ -62,9 +62,11 @@ function review(over: Partial<ReviewInfo> = {}): ReviewInfo {
 class FakeGitHub implements WorkGitHub {
   current: PullRequestInfo = pr();
   reviewList: ReviewInfo[] = [];
+  /** How many times the review list was read, so a tick can prove it read it only once. */
+  reviewCalls = 0;
   async findPullRequest() { return this.current; }
   async pullRequest() { return this.current; }
-  async reviews() { return this.reviewList; }
+  async reviews() { this.reviewCalls++; return this.reviewList; }
 }
 
 class FakeMesh implements MeshEnqueuer {
@@ -149,6 +151,20 @@ describe("a head change notifies the reviewers who reviewed an earlier head", ()
     await reconciler.tick();
     await reconciler.tick();
     expect(sent).toHaveLength(1);
+  });
+
+  test("an unchanged head reads the reviews once per tick, not twice", async () => {
+    // The notice path and the review/merge path both need the review list of the same observation; on a head that
+    // has not moved they must share one read, so a quiet tick costs GitHub one review fetch (rfcclub/anima#730).
+    const { github, reconciler, sent } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD2, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review({ commitId: HEAD2, state: "APPROVED" })];
+    await reconciler.tick();
+    expect(github.reviewCalls).toBe(1);
+    expect(sent).toHaveLength(0);
+    await reconciler.tick();
+    expect(github.reviewCalls).toBe(2);
   });
 
   test("a new head again notifies again", async () => {

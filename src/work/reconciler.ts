@@ -146,13 +146,25 @@ export class Reconciler {
       store.setState(work.workId, "in-review");
       this.queueReview(work, pr.number, pr.headSha);
     }
+    // The notice path and the review/merge path below both need this observation's review list, so it is read once
+    // and shared. A failed read is not kept: the other path gets its own attempt instead of inheriting the error.
+    let reviewRead: Promise<ReviewInfo[]> | null = null;
+    const loadReviews = (): Promise<ReviewInfo[]> => {
+      if (!reviewRead) {
+        reviewRead = github.reviews(work.repo, work.prNumber!).catch((error) => {
+          reviewRead = null;
+          throw error;
+        });
+      }
+      return reviewRead;
+    };
     // Every open, unmerged, non-draft observation tells the reviewers who stand on an earlier head; the notice key
     // includes the head, so this is idempotent and a send that failed is retried on the next tick (rfcclub/anima#730).
-    if (isNotifiablePullRequest(pr)) await this.notifyHeadChange(work, pr);
+    if (isNotifiablePullRequest(pr)) await this.notifyHeadChange(work, pr, loadReviews);
     if (work.prHead && pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) return;
     if (work.state !== "in-review") return;
     const authorActor = this.requireAuthorActor(work);
-    const reviews = await github.reviews(work.repo, work.prNumber!);
+    const reviews = await loadReviews();
     const reviewerLogins = config.reviewers.map((r) => r.login);
     const reading = readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins });
     // A listed outside reviewer can ask for changes (it starts a revise) but never approves for the merge.
@@ -368,8 +380,10 @@ export class Reconciler {
   /**
    * Tells the reviewers who hold a standing review on an earlier head that this head needs one (rfcclub/anima#730).
    * One notice per reviewer per head, recorded in the store before it is sent. A failure here never blocks the work.
+   * `loadReviews` hands over the observation's review list when the caller already reads it, so a tick never fetches
+   * the same reviews twice (rfcclub/anima#730).
    */
-  private async notifyHeadChange(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
+  private async notifyHeadChange(work: WorkRecord, pr: PullRequestInfo, loadReviews?: () => Promise<ReviewInfo[]>): Promise<void> {
     const authorActor = this.authorActorFor(work);
     if (!authorActor) return;
     try {
@@ -378,6 +392,7 @@ export class Reconciler {
         github: this.deps.github,
         reviewers: this.deps.config.reviewers,
         ...(this.deps.notify ? { notify: this.deps.notify } : {}),
+        ...(loadReviews ? { loadReviews } : {}),
         log: (level, message, fields) => this.log(level, message, fields),
         pr: {
           repo: work.repo, number: pr.number, url: pr.url, head: pr.headSha, authorActor,

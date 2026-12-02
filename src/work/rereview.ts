@@ -164,13 +164,19 @@ export async function notifyStandingReviewers(deps: {
    * notice may ever name one of those (rfcclub/anima#730). Absent means the caller's state is current.
    */
   refresh?: () => Promise<{ state?: string; merged?: boolean; draft?: boolean }>;
+  /**
+   * The review list the caller already reads on the same observation, shared so a caller that watches a head does not
+   * read the reviews twice per tick (rfcclub/anima#730). It is only called when this path would read them anyway;
+   * absent means the reviews are read here.
+   */
+  loadReviews?: () => Promise<ReviewInfo[]>;
 }): Promise<string[]> {
-  const { store, github, reviewers, notify, log, pr, refresh } = deps;
+  const { store, github, reviewers, notify, log, pr, refresh, loadReviews } = deps;
   if (!notify || reviewers.length === 0) return [];
   // A draft, closed or merged pull request needs no review, so nobody is told about it here (rfcclub/anima#730).
   // The caller's state is checked first so a stale list never even costs a fetch.
   if (!isNotifiablePullRequest(pr)) return [];
-  const standing = standingOnEarlierHeads(await github.reviews(pr.repo, pr.number), {
+  const standing = standingOnEarlierHeads(await (loadReviews ? loadReviews() : github.reviews(pr.repo, pr.number)), {
     head: pr.head, authorActor: pr.authorActor, reviewerLogins: reviewers.map((reviewer) => reviewer.login),
   });
   // Only the reviewers who would actually be told are considered, so the fresh read below costs nothing on the
