@@ -19,6 +19,8 @@ import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
 import { LIMIT_BLOCK_REASON, WorkStore, type WorkRecord, type WorkState } from "../work/store";
 import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
+import { ghWorkGitHub } from "../work/gh-adapter";
+import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
 import { acquireWorkLock } from "../work/supervisor";
 
 const DAY_MS = 24 * 3_600_000;
@@ -212,9 +214,11 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
 export interface IssueDispatchDeps {
   config: PipelineConfig;
   work: MeshJobsWorkConfig;
-  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit">>;
+  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit" | "recordRereviewNotice" | "rereviewNoticeLogins">>;
   mesh: Pick<MeshJobsClient, "enqueue"> & Partial<Pick<MeshJobsClient, "getJob">>;
   gh: GhRunner;
+  /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice outside the lane. */
+  notify?: RereviewNotify;
   log: ConsumerLog;
   now?: () => number;
 }
@@ -614,6 +618,67 @@ interface GitHubPullRequest {
   createdAt?: string;
   author?: { login?: string };
   labels?: Array<{ name?: string }>;
+}
+
+/**
+ * One poll for open pull requests outside the work loop whose head moved on: a reviewer with a standing review
+ * (approval or change request) on an earlier head is told once that the new head needs one (rfcclub/anima#730).
+ * Duck-typed PRs, drafts, closed pull requests and lane pull requests produce nothing. The notice is recorded in
+ * the store before it is sent, so a restart never notifies twice. Returns the number of reviewers told.
+ */
+export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> {
+  const { config, work, gh, log, notify } = deps;
+  if (!notify || work.reviewers.length === 0 || !deps.store.recordRereviewNotice) return 0;
+  const workPrs = new Set(deps.store.listWorks()
+    .filter((record) => record.prNumber !== null)
+    .map((record) => `${record.repo.toLowerCase()}#${record.prNumber}`));
+  const github = ghWorkGitHub(gh);
+  let told = 0;
+
+  for (const repo of config.reviewRepos) {
+    let raw: string;
+    try {
+      raw = await gh([
+        "pr", "list", "--repo", repo, "--state", "open",
+        "--json", "number,headRefOid,isDraft,author,createdAt", "--limit", "100",
+      ]);
+    } catch (error) {
+      log("error", "re-review poll failed", { repo, error: errorText(error) });
+      continue;
+    }
+
+    let prs: GitHubPullRequest[];
+    try {
+      prs = (JSON.parse(raw) as GitHubPullRequest[]).filter((pr) =>
+        Number.isInteger(pr?.number) && pr.number > 0
+        && pr.isDraft !== true
+        && typeof pr.headRefOid === "string" && /^[0-9a-f]{40}$/i.test(pr.headRefOid)
+        && (config.notBefore === undefined
+          || (typeof pr.createdAt === "string" && Date.parse(pr.createdAt) >= config.notBefore))
+        && !workPrs.has(`${repo.toLowerCase()}#${pr.number}`));
+    } catch {
+      log("error", "re-review poll returned invalid JSON", { repo });
+      continue;
+    }
+
+    for (const pr of prs) {
+      const authorActor = String(pr.author?.login ?? "");
+      if (!authorActor) continue;
+      try {
+        told += (await notifyStandingReviewers({
+          store: deps.store as Pick<WorkStore, "recordRereviewNotice">,
+          github, reviewers: work.reviewers, notify, log,
+          pr: {
+            repo, number: pr.number, url: `https://github.com/${repo}/pull/${pr.number}`,
+            head: pr.headRefOid!, authorActor,
+          },
+        })).length;
+      } catch (error) {
+        log("error", "re-review notice failed", { repo, pr: pr.number, error: errorText(error) });
+      }
+    }
+  }
+  return told;
 }
 
 /**

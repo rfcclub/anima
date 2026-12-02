@@ -11,6 +11,7 @@ import {
   dispatchIntentReviews,
   dispatchPrReviews,
   freshJob,
+  notifyRereviews,
   intentRevision,
   issueDigest,
   loadPipelineConfig,
@@ -835,6 +836,92 @@ describe("intent review dispatch", () => {
     await dispatchIntentReviews(deps);
     expect(logs.filter((line) => line.message === "intent review enqueue failed")).toHaveLength(2);
     expect(logs.some((line) => line.message === "intent review dispatch observed (approximate)")).toBe(false);
+  });
+});
+
+describe("re-review notices outside the lane", () => {
+  const HEAD = "c".repeat(40);
+  const HEAD0 = "d".repeat(40);
+  function listRow(number: number, over: Record<string, unknown> = {}) {
+    return { number, headRefOid: HEAD, isDraft: false, createdAt: "2026-11-01T20:30:00Z", author: { login: "rfcclub" }, ...over };
+  }
+  function reviewRow(over: Record<string, unknown> = {}) {
+    return {
+      id: 1, state: "CHANGES_REQUESTED", commit_id: HEAD0, user: { login: "cleo-gotako[bot]", type: "Bot" },
+      html_url: "", submitted_at: "2026-11-01T20:00:00Z", body: "", ...over,
+    };
+  }
+  /** `gh pr list` answers the first call, the reviews API every later one. */
+  function ghOf(reviews: unknown[]): (args: string[]) => Promise<string> {
+    return async (args: string[]) => (args[0] === "pr" ? JSON.stringify([listRow(230)]) : JSON.stringify(reviews));
+  }
+
+  test("a reviewer with a standing review on an earlier head is told once, and only them", async () => {
+    const sent: Array<{ target: string; text: string }> = [];
+    const store = {
+      listWorks: () => [],
+      recordRereviewNotice: () => { if (sent.length > 0) return false; return true; },
+      rereviewNoticeLogins: () => [],
+    };
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK, store: store as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: ghOf([reviewRow()]),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.target).toBe("cleo-anima-cab0dbd4@host-1");
+    expect(sent[0]!.text).toContain("rfcclub/anima#230");
+    expect(sent[0]!.text).toContain(HEAD);
+    expect(sent[0]!.text).toContain("you asked for changes");
+  });
+
+  test("drafts, closed pull requests and works in the lane are skipped", async () => {
+    const sent: unknown[] = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: { listWorks: () => [workRecord({ issue: 231, prNumber: 231 })], recordRereviewNotice: () => true } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => (args[0] === "pr"
+        ? JSON.stringify([listRow(230, { isDraft: true }), listRow(231)])
+        : JSON.stringify([reviewRow()])),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(0);
+    expect(sent).toHaveLength(0);
+  });
+
+  test("an outside account and the author are never notified, and a repeated observation sends nothing new", async () => {
+    const sent: Array<{ target: string }> = [];
+    const seen = new Set<string>();
+    const store = {
+      listWorks: () => [],
+      recordRereviewNotice: (input: { login: string }) => (seen.has(input.login) ? false : (seen.add(input.login), true)),
+    };
+    const gh = ghOf([
+      reviewRow({ id: 1, user: { login: "outside-reviewer", type: "User" } }),
+      reviewRow({ id: 2, user: { login: "rfcclub", type: "User" } }),
+      reviewRow({ id: 3, user: { login: "pia-gotako[bot]", type: "Bot" } }),
+    ]);
+    const once = await notifyRereviews({
+      config: CONFIG, work: { ...WORK, reviewers: [...WORK.reviewers, { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" }] },
+      store: store as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh, notify: async (input) => { sent.push(input); }, log: () => {},
+    });
+    expect(once).toBe(1);
+    expect(sent.map((notice) => notice.target)).toEqual(["pia-anima-cab0dbd4@host-1"]);
+    const again = await notifyRereviews({
+      config: CONFIG, work: { ...WORK, reviewers: [...WORK.reviewers, { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" }] },
+      store: store as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh, notify: async (input) => { sent.push(input); }, log: () => {},
+    });
+    expect(again).toBe(0);
+    expect(sent).toHaveLength(1);
   });
 });
 
