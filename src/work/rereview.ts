@@ -20,7 +20,7 @@ export const DEFAULT_REREVIEW_SECOND_DEADLINE_MS = 45 * 60_000;
  * How one notice leaves the host: the reviewer's mesh ID is the target and the text is the whole message. The
  * reconciler is handed this port, so nothing in `src/work` reaches the mesh itself.
  */
-export type RereviewNotify = (input: { target: string; text: string }) => Promise<void>;
+export type RereviewNotify = (input: { target: string; text: string; messageId?: string }) => Promise<void>;
 
 export interface RereviewReviewer {
   agent: string;
@@ -35,6 +35,14 @@ export interface EarlierStandingReview {
   /** The head that review was written on. */
   commitId: string;
   reviewId: number;
+}
+
+/**
+ * The Mesh message ID of one notice, derived from its durable key: a retry after a send the mesh may or may not have
+ * taken reuses the same ID, so an ambiguous answer cannot deliver the same notice twice.
+ */
+export function rereviewMessageId(key: string): string {
+  return `rereview:${key}`;
 }
 
 /** The durable key of one notice: a repository, pull request, head, kind and the login (or owner) it went to. */
@@ -129,11 +137,11 @@ export function pickResendReviewer<T extends RereviewReviewer>(
 
 /**
  * Tell exactly the reviewers whose standing review is on another head. One notice per reviewer per head, recorded
- * before it is sent, so a restart never notifies twice; `reviewers` is the configured pool, so an outside account
- * is never notified. A failed send is logged and leaves the notice recorded: one notice per head, never a storm.
+ * before it is sent and marked delivered only after the mesh took it, so a restart never notifies twice and a send
+ * that failed is retried; `reviewers` is the configured pool, so an outside account is never notified.
  */
 export async function notifyStandingReviewers(deps: {
-  store: Pick<WorkStore, "recordRereviewNotice">;
+  store: Pick<WorkStore, "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent">;
   github: Pick<WorkGitHub, "reviews">;
   reviewers: RereviewReviewer[];
   notify?: RereviewNotify;
@@ -150,9 +158,16 @@ export async function notifyStandingReviewers(deps: {
     const reviewer = reviewers.find((entry) => entry.login.toLowerCase() === review.login.toLowerCase());
     if (!reviewer) continue;
     const notice = { repo: pr.repo, number: pr.number, head: pr.head, kind: "review" as const, login: reviewer.login };
-    if (!store.recordRereviewNotice(notice)) continue;
+    // Recorded before it is sent and marked delivered only once the mesh took it: a send that failed is retried on
+    // the next tick with the same message ID instead of being lost (rfcclub/anima#730).
+    if (!store.rereviewNoticePending(notice) && !store.recordRereviewNotice(notice)) continue;
     try {
-      await notify({ target: reviewer.meshId, text: buildRereviewNotice({ ...pr, standing: review }) });
+      await notify({
+        target: reviewer.meshId,
+        text: buildRereviewNotice({ ...pr, standing: review }),
+        messageId: rereviewMessageId(rereviewNoticeKey(notice)),
+      });
+      store.markRereviewNoticeSent(notice);
       told.push(reviewer.login);
     } catch (error) {
       log?.("error", "re-review notice could not be sent", {

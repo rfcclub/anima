@@ -8,7 +8,7 @@ import type { RereviewNotify, RereviewReviewer } from "./rereview";
 
 /** The part of the server's mesh presence this port needs (rfcclub/anima#103); `send` is optional, as on the server. */
 export interface RereviewPresence {
-  send?(agent: string, input: { target: string; content: string }): Promise<{ status: number }>;
+  send?(agent: string, input: { target: string; content: string; messageId?: string }): Promise<{ status: number }>;
 }
 
 /**
@@ -29,11 +29,12 @@ export function meshRereviewNotify(input: {
   const send = presence?.send;
   if (!send) return undefined;
   const byMeshId = new Map(reviewers.map((reviewer) => [reviewer.meshId.toLowerCase(), reviewer.agent]));
-  return async ({ target, text }) => {
+  return async ({ target, text, messageId }) => {
     const key = target.toLowerCase();
     const agent = byMeshId.get(key) ?? (ownerMeshId && key === ownerMeshId.toLowerCase() ? from : undefined);
     if (!agent) throw new Error(`no agent may send a re-review notice to ${target}`);
-    const reply = await send.call(presence, agent, { target, content: text });
+    // A retry of an unsent notice reuses its ID, so an ambiguous answer cannot deliver the same notice twice.
+    const reply = await send.call(presence, agent, { target, content: text, ...(messageId ? { messageId } : {}) });
     if (reply.status !== 200) throw new Error(`mesh presence refused a re-review notice to ${target} (status ${reply.status})`);
   };
 }

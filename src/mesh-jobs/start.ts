@@ -10,7 +10,7 @@ export interface MeshJobsPresence {
   meshId(agent: string): string | null;
   inbox(agent: string): { address: string; capability: string } | null;
   /** A direct message to another agent's mesh ID; absent means this presence cannot notify (rfcclub/anima#730). */
-  send?(agent: string, input: { target: string; content: string }): Promise<{ status: number }>;
+  send?(agent: string, input: { target: string; content: string; messageId?: string }): Promise<{ status: number }>;
 }
 
 export interface StartMeshJobConsumerOptions {

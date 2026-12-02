@@ -6,6 +6,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { meshRereviewNotify } from "../../src/work/rereview-notify";
+import { rereviewMessageId, rereviewNoticeKey } from "../../src/work/rereview";
 
 const REVIEWERS = [
   { agent: "cleo", meshId: "cleo-anima-1@host-1", login: "cleo-gotako[bot]" },
@@ -42,6 +43,31 @@ describe("mesh re-review notices", () => {
     })!;
     await notify({ target: "owner-anima-1@host-1", text: "nobody claimed it" });
     expect(sent).toEqual(["bruno>owner-anima-1@host-1"]);
+  });
+
+  test("a retry of the same notice reuses its message ID", async () => {
+    const ids: Array<string | undefined> = [];
+    const notify = meshRereviewNotify({
+      presence: {
+        send: async (_agent, input) => {
+          ids.push(input.messageId);
+          return { status: ids.length === 1 ? 503 : 200 };
+        },
+      },
+      reviewers: REVIEWERS,
+    })!;
+    const first = notify({ target: "cleo-anima-1@host-1", text: "hello", messageId: "rereview:k1" });
+    await expect(first).rejects.toThrow();
+    await notify({ target: "cleo-anima-1@host-1", text: "hello", messageId: "rereview:k1" });
+    expect(ids).toEqual(["rereview:k1", "rereview:k1"]);
+  });
+
+  test("a stable ID per durable notice key", () => {
+    const a = rereviewNoticeKey({ repo: "rfcclub/anima", number: 12, head: "A".repeat(40), kind: "review", login: "Cleo-gotako[bot]" });
+    const b = rereviewNoticeKey({ repo: "rfcclub/anima", number: 12, head: "A".repeat(40), kind: "review", login: "cleo-gotako[bot]" });
+    const c = rereviewNoticeKey({ repo: "rfcclub/anima", number: 12, head: "B".repeat(40), kind: "review", login: "cleo-gotako[bot]" });
+    expect(rereviewMessageId(a)).toBe(rereviewMessageId(b));
+    expect(rereviewMessageId(a)).not.toBe(rereviewMessageId(c));
   });
 
   test("a target the pool does not know is refused instead of guessed", async () => {

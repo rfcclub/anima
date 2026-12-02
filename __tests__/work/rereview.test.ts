@@ -211,7 +211,9 @@ describe("an unclaimed lane review job is offered once and then told to the owne
   test("a reviewer already asked is skipped for the offer", async () => {
     const { github, reconciler, sent } = make();
     queueReview(HEAD2, github);
-    store.recordRereviewNotice({ repo: "rfcclub/anima", number: 12, head: HEAD2, kind: "offer", login: "cleo-gotako[bot]" });
+    const offer = { repo: "rfcclub/anima", number: 12, head: HEAD2, kind: "offer" as const, login: "cleo-gotako[bot]" };
+    store.recordRereviewNotice(offer);
+    store.markRereviewNoticeSent(offer);
     await reconciler.tick();
     clock += config.rereviewFirstDeadlineMs!;
     await reconciler.tick();
@@ -263,6 +265,152 @@ describe("an unclaimed lane review job is offered once and then told to the owne
   });
 });
 
+describe("escalation survives every reviewer already asked, a failed send and a stale claim", () => {
+  function queueReview(head: string, github: FakeGitHub): void {
+    github.current = pr({ headSha: head });
+    store.recordPullRequest(workId, { number: 12, head, url: pr().url });
+    store.enqueueOutbox({ key: `review:${workId}:12@${head}`, workId, purpose: "review", payload: { repo: "rfcclub/anima", number: 12, head } });
+  }
+
+  test("every configured reviewer asked: the owner is still told once past the second deadline", async () => {
+    const { github, reconciler, sent } = make();
+    queueReview(HEAD2, github);
+    for (const login of ["cleo-gotako[bot]", "pia-gotako[bot]"]) {
+      store.recordRereviewNotice({ repo: "rfcclub/anima", number: 12, head: HEAD2, kind: "review", login });
+    }
+    await reconciler.tick();
+    clock += config.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(0); // nobody left to offer it to
+    clock += config.rereviewSecondDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.target).toBe(OWNER);
+    clock += config.rereviewSecondDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+  });
+
+  test("a notice whose first send failed is delivered once on a later tick", async () => {
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const sent: Array<{ target: string; messageId?: string }> = [];
+    let offline = true;
+    const notify = async (input: { target: string; text: string; messageId?: string }) => {
+      if (offline) { offline = false; throw new Error("mesh offline"); }
+      sent.push({ target: input.target, messageId: input.messageId });
+    };
+    const reconciler = new Reconciler({ store, github, mesh, notify, config, now: () => clock });
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(sent).toHaveLength(0);
+    await reconciler.tick();
+    expect(sent.map((notice) => notice.target)).toEqual(["cleo@anima"]);
+    expect(sent[0]!.messageId).toBe(`rereview:rfcclub/anima#12@${HEAD2}:review:cleo-gotako[bot]`);
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+  });
+
+  test("an offer whose first send failed is retried to the same reviewer, not a different one", async () => {
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const sent: Array<{ target: string; messageId?: string }> = [];
+    let offline = true;
+    const notify = async (input: { target: string; text: string; messageId?: string }) => {
+      if (offline) { offline = false; throw new Error("mesh offline"); }
+      sent.push({ target: input.target, messageId: input.messageId });
+    };
+    const reconciler = new Reconciler({ store, github, mesh, notify, config, now: () => clock });
+    queueReview(HEAD2, github);
+    await reconciler.tick();
+    clock += config.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(0);
+    // The offer was recorded but never delivered: it is retried to the same reviewer, with the same message ID.
+    await reconciler.tick();
+    expect(sent.map((notice) => notice.target)).toEqual(["cleo@anima"]);
+    expect(sent[0]!.messageId).toBe(`rereview:rfcclub/anima#12@${HEAD2}:offer:cleo-gotako[bot]`);
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+  });
+
+  test("a pull request closed before the first deadline is never offered and never told to the owner", async () => {
+    const { github, reconciler, sent } = make();
+    queueReview(HEAD2, github);
+    github.current = pr({ headSha: HEAD2, state: "closed" });
+    clock += config.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    clock += config.rereviewSecondDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(0);
+  });
+
+  test("the author is never offered the job even when its mesh ID is not configured", async () => {
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const sent: Array<{ target: string }> = [];
+    const notify = async (input: { target: string; text: string }) => { sent.push(input); };
+    const cfg: ReconcilerConfig = {
+      ...config,
+      authorMeshIds: [],
+      reviewers: [{ agent: "finn", meshId: "finn@anima", login: "finn-gotako[bot]" }, ...config.reviewers],
+    };
+    const reconciler = new Reconciler({ store, github, mesh, notify, config: cfg, now: () => clock });
+    queueReview(HEAD2, github);
+    await reconciler.tick();
+    clock += cfg.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    expect(sent.map((notice) => notice.target)).toEqual(["cleo@anima"]);
+  });
+
+  test("a reported claim that later fails is escalated instead of swallowed", async () => {
+    const { github, mesh, reconciler, sent } = make();
+    queueReview(HEAD2, github);
+    await reconciler.tick();
+    const jobId = [...mesh.byKey.values()][0]!.id;
+    mesh.claims = [{ jobId, worker: "cleo@anima", state: "reported" }];
+    clock += config.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(0);
+    mesh.claims = [{ jobId, worker: "cleo@anima", state: "failed" }];
+    await reconciler.tick();
+    expect(sent.map((notice) => notice.target)).toEqual(["cleo@anima"]);
+    clock += config.rereviewSecondDeadlineMs!;
+    await reconciler.tick();
+    expect(sent.map((notice) => notice.target)).toEqual(["cleo@anima", OWNER]);
+  });
+
+  test("a push after a restart, when the recorded head is already current, still notifies", async () => {
+    const { github, reconciler, restart, sent } = make();
+    // The work already records HEAD2 when the process starts: no head transition is observable.
+    store.recordPullRequest(workId, { number: 12, head: HEAD2, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review()];
+    const after = restart();
+    await after.tick();
+    expect(sent.map((notice) => notice.target)).toEqual(["cleo@anima"]);
+    // Another push after the restart is notified again, on the new head.
+    github.reviewList = [review(), review({ id: 2, commitId: HEAD2 })];
+    github.current = pr({ headSha: HEAD3 });
+    await after.tick();
+    expect(sent.map((notice) => notice.target)).toEqual(["cleo@anima", "cleo@anima"]);
+    expect(sent[1]!.text).toContain(HEAD3);
+  });
+
+  test("a revision session's new head tells the reviewer who asked on the earlier head", async () => {
+    const { github, reconciler, sent } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review()];
+    const r = await reconciler.collectEvidence(workId, { revise: true });
+    expect(r).toEqual({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" });
+    expect(sent.map((notice) => notice.target)).toEqual(["cleo@anima"]);
+    expect(sent[0]!.text).toContain(HEAD2);
+  });
+});
+
 describe("one notice per reviewer per head is durable across restarts", () => {
   let dir: string;
   let path: string;
@@ -274,10 +422,28 @@ describe("one notice per reviewer per head is durable across restarts", () => {
     const notice = { repo: "rfcclub/anima", number: 12, head: HEAD2, kind: "review" as const, login: "cleo-gotako[bot]" };
     expect(first.recordRereviewNotice(notice)).toBe(true);
     expect(first.recordRereviewNotice(notice)).toBe(false);
+    // Recorded, not yet delivered: a restart retries it instead of dropping it.
+    expect(first.rereviewNoticePending(notice)).toBe(true);
+    expect(first.rereviewNoticeSent(notice)).toBe(false);
+    first.close();
+    const second = WorkStore.open(path, { rootBase: "/w" });
+    expect(second.rereviewNoticePending(notice)).toBe(true);
+    expect(second.recordRereviewNotice(notice)).toBe(false);
+    second.markRereviewNoticeSent(notice);
+    expect(second.rereviewNoticeSent(notice)).toBe(true);
+    expect(second.rereviewNoticePending(notice)).toBe(false);
+    second.close();
+  });
+
+  test("a delivered notice stays delivered across a reopen", () => {
+    const first = WorkStore.open(path, { rootBase: "/w" });
+    const notice = { repo: "rfcclub/anima", number: 12, head: HEAD2, kind: "review" as const, login: "cleo-gotako[bot]" };
+    expect(first.recordRereviewNotice(notice)).toBe(true);
+    first.markRereviewNoticeSent(notice);
     first.close();
     const second = WorkStore.open(path, { rootBase: "/w" });
     expect(second.rereviewNoticeSent(notice)).toBe(true);
-    expect(second.recordRereviewNotice(notice)).toBe(false);
+    expect(second.rereviewNoticePending(notice)).toBe(false);
     second.close();
   });
 });

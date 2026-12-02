@@ -858,9 +858,13 @@ describe("re-review notices outside the lane", () => {
 
   test("a reviewer with a standing review on an earlier head is told once, and only them", async () => {
     const sent: Array<{ target: string; text: string }> = [];
+    const delivered = new Set<string>();
     const store = {
       listWorks: () => [],
-      recordRereviewNotice: () => { if (sent.length > 0) return false; return true; },
+      // One notice per reviewer per head, recorded before the send and delivered only once the mesh took it.
+      recordRereviewNotice: (input: { login: string }) => !delivered.has(input.login),
+      rereviewNoticePending: (input: { login: string }) => !delivered.has(input.login),
+      markRereviewNoticeSent: (input: { login: string }) => { delivered.add(input.login); },
       rereviewNoticeLogins: () => [],
     };
     const count = await notifyRereviews({
@@ -878,11 +882,33 @@ describe("re-review notices outside the lane", () => {
     expect(sent[0]!.text).toContain("you asked for changes");
   });
 
+  test("a pull request row without an author sends nothing", async () => {
+    const sent: unknown[] = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => (args[0] === "pr"
+        ? JSON.stringify([listRow(230, { author: undefined }), listRow(231, { author: null })])
+        : JSON.stringify([reviewRow()])),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(0);
+    expect(sent).toHaveLength(0);
+  });
+
   test("drafts, closed pull requests and works in the lane are skipped", async () => {
     const sent: unknown[] = [];
     const count = await notifyRereviews({
       config: CONFIG, work: WORK,
-      store: { listWorks: () => [workRecord({ issue: 231, prNumber: 231 })], recordRereviewNotice: () => true } as never,
+      store: {
+        listWorks: () => [workRecord({ issue: 231, prNumber: 231 })], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, markRereviewNoticeSent: () => {},
+      } as never,
       mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
       gh: async (args: string[]) => (args[0] === "pr"
         ? JSON.stringify([listRow(230, { isDraft: true }), listRow(231)])
@@ -897,9 +923,12 @@ describe("re-review notices outside the lane", () => {
   test("an outside account and the author are never notified, and a repeated observation sends nothing new", async () => {
     const sent: Array<{ target: string }> = [];
     const seen = new Set<string>();
+    const delivered = new Set<string>();
     const store = {
       listWorks: () => [],
       recordRereviewNotice: (input: { login: string }) => (seen.has(input.login) ? false : (seen.add(input.login), true)),
+      rereviewNoticePending: (input: { login: string }) => seen.has(input.login) && !delivered.has(input.login),
+      markRereviewNoticeSent: (input: { login: string }) => { delivered.add(input.login); },
     };
     const gh = ghOf([
       reviewRow({ id: 1, user: { login: "outside-reviewer", type: "User" } }),
