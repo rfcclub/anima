@@ -136,6 +136,17 @@ export function pickResendReviewer<T extends RereviewReviewer>(
 }
 
 /**
+ * True only for a pull request that can still take a review: open, not merged and not a draft (rfcclub/anima#730).
+ * A missing `state` counts as open, because the outside-lane poll only lists open pull requests; an explicit
+ * `state`, `merged` or `draft` that says otherwise always refuses. Every notice path asks this one question, so no
+ * caller can tell a reviewer about a pull request that closed, merged or became a draft.
+ */
+export function isNotifiablePullRequest(pr: { state?: string; merged?: boolean; draft?: boolean }): boolean {
+  if (pr.state !== undefined && pr.state !== "open") return false;
+  return pr.merged !== true && pr.draft !== true;
+}
+
+/**
  * Tell exactly the reviewers whose standing review is on another head. One notice per reviewer per head, recorded
  * before it is sent and marked delivered only after the mesh took it, so a restart never notifies twice and a send
  * that failed is retried; `reviewers` is the configured pool, so an outside account is never notified.
@@ -146,10 +157,12 @@ export async function notifyStandingReviewers(deps: {
   reviewers: RereviewReviewer[];
   notify?: RereviewNotify;
   log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
-  pr: { repo: string; number: number; url: string; head: string; authorActor: string };
+  pr: { repo: string; number: number; url: string; head: string; authorActor: string; state?: string; merged?: boolean; draft?: boolean };
 }): Promise<string[]> {
   const { store, github, reviewers, notify, log, pr } = deps;
   if (!notify || reviewers.length === 0) return [];
+  // A draft, closed or merged pull request needs no review, so nobody is told about it here (rfcclub/anima#730).
+  if (!isNotifiablePullRequest(pr)) return [];
   const standing = standingOnEarlierHeads(await github.reviews(pr.repo, pr.number), {
     head: pr.head, authorActor: pr.authorActor, reviewerLogins: reviewers.map((reviewer) => reviewer.login),
   });

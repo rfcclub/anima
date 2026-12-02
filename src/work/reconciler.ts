@@ -10,7 +10,7 @@
 
 import { HIGH_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
-import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
+import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
 import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGreen, decideAcceptance, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
@@ -109,7 +109,7 @@ export class Reconciler {
     // A revision session's push is a head change too: the reviewers who asked on the earlier head are told here,
     // because the reconciler may never observe this head as a change (rfcclub/anima#730). A draft, closed or merged
     // pull request is never notified, even though `verifyPullRequest` accepts a merged one for settling.
-    if (pr.state === "open" && pr.merged !== true && pr.draft !== true) await this.notifyHeadChange(work, pr);
+    if (isNotifiablePullRequest(pr)) await this.notifyHeadChange(work, pr);
     return { ok: true, url: pr.url };
   }
 
@@ -146,9 +146,9 @@ export class Reconciler {
       store.setState(work.workId, "in-review");
       this.queueReview(work, pr.number, pr.headSha);
     }
-    // Every open, non-draft observation tells the reviewers who stand on an earlier head; the notice key includes
-    // the head, so this is idempotent and a send that failed is retried on the next tick (rfcclub/anima#730).
-    if (pr.draft !== true) await this.notifyHeadChange(work, pr);
+    // Every open, unmerged, non-draft observation tells the reviewers who stand on an earlier head; the notice key
+    // includes the head, so this is idempotent and a send that failed is retried on the next tick (rfcclub/anima#730).
+    if (isNotifiablePullRequest(pr)) await this.notifyHeadChange(work, pr);
     if (work.prHead && pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) return;
     if (work.state !== "in-review") return;
     const authorActor = this.requireAuthorActor(work);
@@ -379,7 +379,10 @@ export class Reconciler {
         reviewers: this.deps.config.reviewers,
         ...(this.deps.notify ? { notify: this.deps.notify } : {}),
         log: (level, message, fields) => this.log(level, message, fields),
-        pr: { repo: work.repo, number: pr.number, url: pr.url, head: pr.headSha, authorActor },
+        pr: {
+          repo: work.repo, number: pr.number, url: pr.url, head: pr.headSha, authorActor,
+          state: pr.state, merged: pr.merged, draft: pr.draft,
+        },
       });
     } catch (error) {
       this.log("error", "re-review check failed", { workId: work.workId, number: pr.number, head: pr.headSha, error: errorText(error) });

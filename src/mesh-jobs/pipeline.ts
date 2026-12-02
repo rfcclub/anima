@@ -704,6 +704,9 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
           pr: {
             repo, number: pr.number, url: `https://github.com/${repo}/pull/${pr.number}`,
             head: pr.headRefOid!, authorActor,
+            // The poll lists open pull requests only, but the notice path is told the state it saw, so a draft
+            // written between the list and the reviews read is still refused (rfcclub/anima#730).
+            state: "open", merged: false, draft: pr.isDraft === true,
           },
         })).length;
       } catch (error) {

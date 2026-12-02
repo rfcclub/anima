@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { WorkStore } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
+import { notifyStandingReviewers } from "../../src/work/rereview";
 import type { MeshJobDetails } from "../../src/mesh-jobs/client";
 import type { PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
 
@@ -163,6 +164,28 @@ describe("a head change notifies the reviewers who reviewed an earlier head", ()
     await reconciler.tick();
     expect(sent).toHaveLength(2);
     expect(sent[1]!.text).toContain(HEAD3);
+  });
+
+  test("the notice path itself refuses a closed, merged or draft pull request", async () => {
+    // The guard lives where the notice is built, not only in one caller: no observation of a pull request that is
+    // closed, merged or a draft may tell a standing reviewer anything (rfcclub/anima#730).
+    const github = new FakeGitHub();
+    github.reviewList = [review()];
+    const sent: string[] = [];
+    for (const state of [
+      { state: "closed" as const, merged: false },
+      { state: "closed" as const, merged: true },
+      { state: "open" as const, merged: true },
+      { state: "open" as const, merged: false, draft: true },
+    ]) {
+      sent.length = 0;
+      await notifyStandingReviewers({
+        store, github, reviewers: config.reviewers,
+        notify: async (input) => { sent.push(input.target); },
+        pr: { repo: "rfcclub/anima", number: 12, url: pr().url, head: HEAD2, authorActor: "finn-gotako[bot]", ...state },
+      });
+      expect(sent).toEqual([]);
+    }
   });
 
   test("draft, closed and merged pull requests are never notified", async () => {
