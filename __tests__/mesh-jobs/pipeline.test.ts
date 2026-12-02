@@ -929,6 +929,64 @@ describe("re-review notices outside the lane", () => {
     expect(sent).toHaveLength(0);
   });
 
+  test("a lane pull request is never notified outside the lane, recorded by the store or not", async () => {
+    // A work-lane branch (`work/<issue>-w<workId>`, see src/work/store.ts) means the work reconciler owns the head
+    // change. A pull request of that shape must not also be notified here, even when the store has no work row for
+    // it (an adopted lane, or a store that was reset), or it would be told twice.
+    const sent: Array<{ target: string; text: string }> = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => (args[0] === "pr"
+        ? JSON.stringify([
+          listRow(230, { headRefName: "work/730-w9bda1769d5" }),
+          listRow(231, { headRefName: "aria/714-per-author-actor" }),
+        ])
+        : JSON.stringify([reviewRow()])),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.text).toContain("rfcclub/anima#231");
+  });
+
+  test("a failing poll backs off per repository instead of retrying every tick", async () => {
+    let clock = 1_000_000;
+    let calls = 0;
+    let failing = true;
+    const pollBackoff = new Map<string, { failures: number; retryAt: number }>();
+    const deps = {
+      config: { ...CONFIG, intervalMs: 300_000 }, work: WORK,
+      store: {
+        listWorks: () => [], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: async () => { calls += 1; if (failing) throw new Error("gh is down"); return "[]"; },
+      notify: async () => {},
+      log: () => {},
+      now: () => clock,
+      pollBackoff,
+    };
+    await notifyRereviews(deps as never);
+    expect(calls).toBe(1);
+    // The next tick is still inside the backoff window: the repository is not asked again.
+    clock += 60_000;
+    await notifyRereviews(deps as never);
+    expect(calls).toBe(1);
+    // Once the window passed, it is asked again; a success clears the backoff.
+    clock += 300_000;
+    failing = false;
+    await notifyRereviews(deps as never);
+    expect(calls).toBe(2);
+    expect(pollBackoff.size).toBe(0);
+  });
+
   test("an outside account and the author are never notified, and a repeated observation sends nothing new", async () => {
     const sent: Array<{ target: string }> = [];
     const seen = new Set<string>();

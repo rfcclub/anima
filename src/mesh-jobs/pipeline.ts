@@ -222,6 +222,11 @@ export interface IssueDispatchDeps {
   notify?: RereviewNotify;
   log: ConsumerLog;
   now?: () => number;
+  /**
+   * Per-repository backoff for the outside-lane re-review poll (rfcclub/anima#730): a failing `gh` call is retried
+   * with a growing delay instead of on every tick. The pipeline owns one map for its lifetime.
+   */
+  pollBackoff?: Map<string, { failures: number; retryAt: number }>;
 }
 
 /**
@@ -615,11 +620,21 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
 interface GitHubPullRequest {
   number: number;
   headRefOid?: string;
+  headRefName?: string;
   isDraft?: boolean;
   createdAt?: string;
   author?: { login?: string };
   labels?: Array<{ name?: string }>;
 }
+
+/**
+ * A work-lane branch, `work/<issue>-w<workId>` (src/work/store.ts). A pull request on one belongs to the work
+ * reconciler, which watches its head and its review job; the outside-lane poll must never notify it as well.
+ */
+const LANE_BRANCH = /^work\/[0-9]+-w[0-9a-f]{6,16}$/;
+
+/** The shortest backoff after a failed re-review poll; longer poll intervals start at half the interval. */
+const REREVIEW_POLL_BACKOFF_BASE_MS = 60_000;
 
 /**
  * One poll for open pull requests outside the work loop whose head moved on: a reviewer with a standing review
@@ -637,17 +652,30 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
   const github = ghWorkGitHub(gh);
   let told = 0;
 
+  const now = deps.now ?? Date.now;
   for (const repo of config.reviewRepos) {
+    // A repository whose poll failed is not asked again until its backoff passed, so a broken or slow `gh` is not
+    // re-read on every tick (rfcclub/anima#730). A success clears the entry.
+    const backoff = deps.pollBackoff?.get(repo);
+    if (backoff && now() < backoff.retryAt) continue;
     let raw: string;
     try {
       raw = await gh([
         "pr", "list", "--repo", repo, "--state", "open",
-        "--json", "number,headRefOid,isDraft,author,createdAt", "--limit", "100",
+        "--json", "number,headRefOid,headRefName,isDraft,author,createdAt", "--limit", "100",
       ]);
     } catch (error) {
+      // The first retry waits half a poll interval, each further failure doubles it, and the delay never exceeds one
+      // interval, so a broken repository is retried at most once per tick and never on every tick.
+      const base = Math.max(REREVIEW_POLL_BACKOFF_BASE_MS, Math.round(config.intervalMs / 2));
+      deps.pollBackoff?.set(repo, {
+        failures: (backoff?.failures ?? 0) + 1,
+        retryAt: now() + Math.min(config.intervalMs, base * 2 ** (backoff?.failures ?? 0)),
+      });
       log("error", "re-review poll failed", { repo, error: errorText(error) });
       continue;
     }
+    deps.pollBackoff?.delete(repo);
 
     let prs: GitHubPullRequest[];
     try {
@@ -655,6 +683,8 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
         Number.isInteger(pr?.number) && pr.number > 0
         && pr.isDraft !== true
         && typeof pr.headRefOid === "string" && /^[0-9a-f]{40}$/i.test(pr.headRefOid)
+        // A lane pull request belongs to the work reconciler even when the store has no row for it.
+        && !(typeof pr.headRefName === "string" && LANE_BRANCH.test(pr.headRefName))
         && (config.notBefore === undefined
           || (typeof pr.createdAt === "string" && Date.parse(pr.createdAt) >= config.notBefore))
         && !workPrs.has(`${repo.toLowerCase()}#${pr.number}`));
@@ -788,13 +818,33 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
       from: work.enqueuer,
     });
     let running = false;
+    // One backoff map for the pipeline's lifetime: a failing outside-lane poll backs off per repository instead of
+    // being re-read on every tick (rfcclub/anima#730).
+    const pollBackoff = new Map<string, { failures: number; retryAt: number }>();
+    // A re-review poll is a read of every open pull request plus its reviews, so it runs beside the lane dispatch
+    // instead of inside it: a slow or failing `gh` call never delays a start-work or review job. It is never allowed
+    // to overlap itself, which keeps one tick from stacking another poll on top of a slow one.
+    let polling = false;
+    const pollRereviews = async (deps: Omit<IssueDispatchDeps, "pollBackoff">): Promise<void> => {
+      if (polling) return;
+      polling = true;
+      try {
+        await notifyRereviews({ ...deps, pollBackoff });
+      } catch (error) {
+        log("error", "re-review poll failed", { error: errorText(error) });
+      } finally {
+        polling = false;
+      }
+    };
 
     const tick = async (): Promise<void> => {
       if (running) return;
       running = true;
       try {
         const deps = { config, work, store, mesh, gh, log, now: options.now, ...(notify ? { notify } : {}) };
-        await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps), notifyRereviews(deps)]);
+        await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps)]);
+        // Started, not awaited: the lane dispatch above is what a tick owes; the notice poll keeps its own cadence.
+        void pollRereviews(deps);
       } catch (error) {
         log("error", "issue dispatch tick failed", { error: errorText(error) });
       } finally {
