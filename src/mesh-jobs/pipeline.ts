@@ -38,6 +38,11 @@ export interface PipelineConfig {
   issueLabel: string;
   /** Label that marks a draft intent awaiting review. */
   intentLabel: string;
+  /**
+   * Label that marks an approved issue as given directly to an agent (outside the work lane). The issue dispatcher
+   * skips an issue that carries it; removing the label hands the issue to the lane again.
+   */
+  assignedLabel: string;
   /** Only issues and PRs created at or after this instant (ms). Required so a missing field cannot drain a backlog. */
   notBefore: number;
   /** Maximum number of start-work jobs enqueued in one poll. */
@@ -68,7 +73,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
     throw new Error("pipeline config must contain valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("pipeline config must be an object");
-  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
+  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "intentLabel", "assignedLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) throw new Error(`pipeline config: unknown field ${key}`);
 
   if (!Array.isArray(raw.repos) || raw.repos.length === 0) throw new Error("pipeline config: repos must be a non-empty array");
@@ -97,6 +102,9 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   const intentLabel = raw.intentLabel === undefined ? "orca:intent" : raw.intentLabel;
   if (typeof intentLabel !== "string" || !LABEL.test(intentLabel)) throw new Error("pipeline config: invalid intentLabel");
 
+  const assignedLabel = raw.assignedLabel === undefined ? "orca:assigned" : raw.assignedLabel;
+  if (typeof assignedLabel !== "string" || !LABEL.test(assignedLabel)) throw new Error("pipeline config: invalid assignedLabel");
+
   if (raw.notBefore === undefined) throw new Error("pipeline config: notBefore is required");
   const parsedNotBefore = typeof raw.notBefore === "string" ? Date.parse(raw.notBefore) : Number.NaN;
   if (!Number.isFinite(parsedNotBefore)) throw new Error("pipeline config: notBefore must be an ISO timestamp");
@@ -121,7 +129,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   }
 
   return {
-    repos, reviewRepos, intervalMs, issueLabel, intentLabel, notBefore,
+    repos, reviewRepos, intervalMs, issueLabel, intentLabel, assignedLabel, notBefore,
     maxPerPoll, maxIntentPerPoll, maxReviewPerPoll, maxStartRedispatch,
   };
 }
@@ -445,6 +453,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
         Number.isInteger(issue?.number) && issue.number > 0
         && (issue.labels ?? []).some((label) => label?.name === config.issueLabel)
         && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
+        && !(issue.labels ?? []).some((label) => label?.name === config.assignedLabel)
         && (config.notBefore === undefined
           || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore)));
     } catch {

@@ -49,7 +49,7 @@ const WORK: MeshJobsWorkConfig = {
 
 const CONFIG: PipelineConfig = {
   repos: ["rfcclub/anima"], reviewRepos: ["rfcclub/anima"], intervalMs: 300_000,
-  issueLabel: "orca:approved", intentLabel: "orca:intent", notBefore: 0,
+  issueLabel: "orca:approved", intentLabel: "orca:intent", assignedLabel: "orca:assigned", notBefore: 0,
   maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3,
 };
 
@@ -94,7 +94,7 @@ describe("loadPipelineConfig", () => {
     write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z" });
     expect(loadPipelineConfig(path)).toEqual({
       repos: ["rfcclub/anima"], reviewRepos: ["rfcclub/anima"], intervalMs: 300_000,
-      issueLabel: "orca:approved", intentLabel: "orca:intent",
+      issueLabel: "orca:approved", intentLabel: "orca:intent", assignedLabel: "orca:assigned",
       notBefore: Date.parse("2026-11-01T20:00:00Z"),
       maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3, maxStartRedispatch: 2,
     });
@@ -131,6 +131,7 @@ describe("loadPipelineConfig", () => {
       [{ repos: ["a/b"], intervalMs: 500 }, "intervalMs"],
       [{ repos: ["a/b"], issueLabel: "bad label" }, "issueLabel"],
       [{ repos: ["a/b"], intentLabel: "bad label" }, "intentLabel"],
+      [{ repos: ["a/b"], assignedLabel: "bad label" }, "assignedLabel"],
       [{ repos: ["a/b"], reviewRepos: ["bad"] }, "review repo"],
       [{ repos: ["a/b"], notBefore: "not a date" }, "notBefore"],
       [{ repos: ["a/b"], maxPerPoll: 0 }, "maxPerPoll"],
@@ -559,6 +560,39 @@ describe("dispatchApprovedIssues", () => {
       log: () => {},
     });
     expect(enqueued).toHaveLength(0);
+  });
+
+  test("skips an approved issue that carries the assigned label (given directly to an agent)", async () => {
+    const enqueued: unknown[] = [];
+    const count = await dispatchApprovedIssues({
+      config: CONFIG, work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+      gh: async () => JSON.stringify([
+        issue(7, "body", ["orca:intent", "orca:approved", "orca:assigned"]),
+        issue(8, "body", ["orca:intent", "orca:approved"]),
+      ]),
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({ target: { number: 8 } });
+  });
+
+  test("removing the assigned label hands the issue to the lane again", async () => {
+    const enqueued: unknown[] = [];
+    const labels = ["orca:intent", "orca:approved", "orca:assigned"];
+    const run = () => dispatchApprovedIssues({
+      config: CONFIG, work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+      gh: async () => JSON.stringify([issue(7, "body", labels)]),
+      log: () => {},
+    });
+    expect(await run()).toBe(0);
+    labels.pop();
+    expect(await run()).toBe(1);
+    expect(enqueued).toHaveLength(1);
   });
 
   test("a failing gh poll is logged and does not throw", async () => {
