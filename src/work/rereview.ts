@@ -1,0 +1,169 @@
+/**
+ * Re-review notices (rfcclub/anima#730): when the head of an open pull request moves, the reviewers who hold a
+ * standing review on an earlier head are told once that the new head needs a review. A notice never invents,
+ * edits or dismisses a review, and it carries no secret: the pull request, the new head and what that reviewer
+ * last said.
+ *
+ * The same module decides when a lane review job that nobody claimed is offered to one other reviewer and when
+ * the owner is told, once, that it is still unclaimed.
+ */
+
+import type { ReviewInfo, WorkGitHub } from "./evidence";
+import type { WorkStore } from "./store";
+
+/** How long a lane review job may sit unclaimed before one other reviewer is offered it (15 minutes). */
+export const DEFAULT_REREVIEW_FIRST_DEADLINE_MS = 15 * 60_000;
+/** How long the offer may sit unclaimed before the owner is told once and the escalation stops (45 minutes). */
+export const DEFAULT_REREVIEW_SECOND_DEADLINE_MS = 45 * 60_000;
+
+/**
+ * How one notice leaves the host: the reviewer's mesh ID is the target and the text is the whole message. The
+ * reconciler is handed this port, so nothing in `src/work` reaches the mesh itself.
+ */
+export type RereviewNotify = (input: { target: string; text: string }) => Promise<void>;
+
+export interface RereviewReviewer {
+  agent: string;
+  meshId: string;
+  login: string;
+}
+
+export interface EarlierStandingReview {
+  login: string;
+  /** What the reviewer last said on an earlier head. */
+  state: "APPROVED" | "CHANGES_REQUESTED";
+  /** The head that review was written on. */
+  commitId: string;
+  reviewId: number;
+}
+
+/** The durable key of one notice: a repository, pull request, head, kind and the login (or owner) it went to. */
+export function rereviewNoticeKey(input: {
+  repo: string;
+  number: number;
+  head: string;
+  kind: "review" | "offer" | "owner";
+  login: string;
+}): string {
+  return `${input.repo.toLowerCase()}#${input.number}@${input.head.toLowerCase()}:${input.kind}:${input.login.toLowerCase()}`;
+}
+
+/**
+ * The latest review per configured reviewer, kept only when it stands on a head other than `head`. Reviewers
+ * outside `reviewerLogins` (an outside account) and the author's own reviews are never part of it.
+ */
+export function standingOnEarlierHeads(
+  reviews: ReviewInfo[], ctx: { head: string; authorActor: string; reviewerLogins: string[] },
+): EarlierStandingReview[] {
+  const allowed = new Set(ctx.reviewerLogins.map((login) => login.toLowerCase()));
+  const author = ctx.authorActor.toLowerCase();
+  const latest = new Map<string, ReviewInfo>();
+  for (const review of [...reviews].sort((a, b) => a.id - b.id)) {
+    const login = review.authorLogin.toLowerCase();
+    if (login === author || !allowed.has(login)) continue;
+    if (review.state === "COMMENTED" || review.state === "PENDING" || review.state === "DISMISSED") continue;
+    latest.set(login, review);
+  }
+  return [...latest.values()]
+    .filter((review) => review.commitId.toLowerCase() !== ctx.head.toLowerCase())
+    .map((review) => ({
+      login: review.authorLogin,
+      state: review.state as "APPROVED" | "CHANGES_REQUESTED",
+      commitId: review.commitId,
+      reviewId: review.id,
+    }));
+}
+
+/**
+ * The one text a reviewer gets. It names the pull request, the new head and what that reviewer last said; it
+ * asks for a review and carries nothing else. Not shaped like a job notice, so the job consumer never takes it.
+ */
+export function buildRereviewNotice(input: {
+  repo: string;
+  number: number;
+  url: string;
+  head: string;
+  standing: EarlierStandingReview;
+}): string {
+  const said = input.standing.state === "APPROVED" ? "you approved" : "you asked for changes";
+  return [
+    `Re-review needed: ${input.repo}#${input.number} has a new head ${input.head}.`,
+    `On an earlier head (${input.standing.commitId}) ${said}; that review does not cover the new head.`,
+    `Pull request: ${input.url}`,
+    "Please review the new head when you can.",
+  ].join("\n");
+}
+
+/** The one text a second reviewer gets when nobody claimed the review job for a new head. */
+export function buildOfferNotice(input: { repo: string; number: number; url: string; head: string }): string {
+  return [
+    `Review job unclaimed: ${input.repo}#${input.number} at head ${input.head} was handed to the reviewers and nobody took it.`,
+    `Pull request: ${input.url}`,
+    "Please take the review of the new head when you can.",
+  ].join("\n");
+}
+
+/** The one owner notice, sent once when a review job stayed unclaimed past both deadlines. */
+export function buildExhaustedNotice(input: { repo: string; number: number; head: string; asked: string[] }): string {
+  const asked = input.asked.length > 0 ? input.asked.join(", ") : "nobody";
+  return `Review job unclaimed: ${input.repo}#${input.number} at head ${input.head} was offered to ${asked} and nobody claimed it.`;
+}
+
+/**
+ * One reviewer to offer an unclaimed review job to, or null when every configured reviewer was already asked or
+ * is an author of the work. The first configured reviewer not asked yet wins, so the choice never depends on order.
+ */
+export function pickResendReviewer<T extends RereviewReviewer>(
+  reviewers: T[],
+  ctx: { asked: string[]; authorMeshIds: string[]; authorActor?: string | null },
+): T | null {
+  const asked = new Set(ctx.asked.map((id) => id.toLowerCase()));
+  const authors = new Set(ctx.authorMeshIds.map((id) => id.toLowerCase()));
+  const author = ctx.authorActor?.toLowerCase();
+  return reviewers.find((reviewer) =>
+    !asked.has(reviewer.login.toLowerCase()) &&
+    !authors.has(reviewer.meshId.toLowerCase()) &&
+    (!author || reviewer.login.toLowerCase() !== author),
+  ) ?? null;
+}
+
+/**
+ * Tell exactly the reviewers whose standing review is on another head. One notice per reviewer per head, recorded
+ * before it is sent, so a restart never notifies twice; `reviewers` is the configured pool, so an outside account
+ * is never notified. A failed send is logged and leaves the notice recorded: one notice per head, never a storm.
+ */
+export async function notifyStandingReviewers(deps: {
+  store: Pick<WorkStore, "recordRereviewNotice">;
+  github: Pick<WorkGitHub, "reviews">;
+  reviewers: RereviewReviewer[];
+  notify?: RereviewNotify;
+  log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
+  pr: { repo: string; number: number; url: string; head: string; authorActor: string };
+}): Promise<string[]> {
+  const { store, github, reviewers, notify, log, pr } = deps;
+  if (!notify || reviewers.length === 0) return [];
+  const standing = standingOnEarlierHeads(await github.reviews(pr.repo, pr.number), {
+    head: pr.head, authorActor: pr.authorActor, reviewerLogins: reviewers.map((reviewer) => reviewer.login),
+  });
+  const told: string[] = [];
+  for (const review of standing) {
+    const reviewer = reviewers.find((entry) => entry.login.toLowerCase() === review.login.toLowerCase());
+    if (!reviewer) continue;
+    const notice = { repo: pr.repo, number: pr.number, head: pr.head, kind: "review" as const, login: reviewer.login };
+    if (!store.recordRereviewNotice(notice)) continue;
+    try {
+      await notify({ target: reviewer.meshId, text: buildRereviewNotice({ ...pr, standing: review }) });
+      told.push(reviewer.login);
+    } catch (error) {
+      log?.("error", "re-review notice could not be sent", {
+        repo: pr.repo, number: pr.number, head: pr.head, reviewer: reviewer.agent, error: errorText(error),
+      });
+    }
+  }
+  if (told.length > 0) log?.("info", "re-review notices sent", { repo: pr.repo, number: pr.number, head: pr.head, reviewers: told });
+  return told;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

@@ -1,0 +1,283 @@
+/**
+ * rfcclub/anima#730: a head change tells the reviewers who hold a standing review on an earlier head, once per
+ * reviewer per head, and a lane review job nobody claimed is offered once and then told to the owner once.
+ */
+
+import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WorkStore } from "../../src/work/store";
+import { loadWorkConfig } from "../../src/work/config";
+import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
+import type { MeshJobDetails } from "../../src/mesh-jobs/client";
+import type { PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
+
+const HEAD1 = "a".repeat(40);
+const HEAD2 = "b".repeat(40);
+const HEAD3 = "c".repeat(40);
+const OWNER = "owner-anima-1@host-1";
+
+let store: WorkStore;
+let clock: number;
+let workId: string;
+
+const config: ReconcilerConfig = {
+  base: "master",
+  authorActorByAgent: { finn: "finn-gotako[bot]" },
+  authorMeshIds: ["finn@anima"],
+  reviewers: [
+    { agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" },
+    { agent: "pia", meshId: "pia@anima", login: "pia-gotako[bot]" },
+  ],
+  ownerMeshId: OWNER,
+  rereviewFirstDeadlineMs: 15 * 60_000,
+  rereviewSecondDeadlineMs: 45 * 60_000,
+  retryBackoffMs: 60_000,
+};
+
+beforeEach(() => {
+  store = WorkStore.open(":memory:", { rootBase: "/w", now: () => clock });
+  clock = 1_000_000;
+  workId = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work.workId;
+  store.setState(workId, "in-review");
+});
+afterEach(() => store.close());
+
+function pr(over: Partial<PullRequestInfo> = {}): PullRequestInfo {
+  return {
+    repo: "rfcclub/anima", number: 12, url: "https://github.com/rfcclub/anima/pull/12", state: "open", merged: false,
+    headSha: HEAD1, headRef: `work/7-${workId}`, baseRef: "master", body: "Closes #7", authorLogin: "finn-gotako[bot]",
+    mergeable: true, ...over,
+  };
+}
+function review(over: Partial<ReviewInfo> = {}): ReviewInfo {
+  return {
+    id: 1, state: "CHANGES_REQUESTED", commitId: HEAD1, authorLogin: "cleo-gotako[bot]", authorType: "Bot",
+    url: "https://github.com/rfcclub/anima/pull/12#pullrequestreview-1", submittedAt: "2026-10-22T13:00:00Z", ...over,
+  };
+}
+
+class FakeGitHub implements WorkGitHub {
+  current: PullRequestInfo = pr();
+  reviewList: ReviewInfo[] = [];
+  async findPullRequest() { return this.current; }
+  async pullRequest() { return this.current; }
+  async reviews() { return this.reviewList; }
+}
+
+class FakeMesh implements MeshEnqueuer {
+  byKey = new Map<string, { id: string; input: Record<string, any> }>();
+  claims: Array<{ jobId: string; worker: string; state: string }> = [];
+  async enqueue(input: Record<string, any>) {
+    let job = this.byKey.get(input.idempotencyKey);
+    if (!job) { job = { id: `job-${this.byKey.size + 1}`, input }; this.byKey.set(input.idempotencyKey, job); }
+    return { id: job.id };
+  }
+  async confirm() {}
+  async getJob(jobId: string): Promise<MeshJobDetails> {
+    const job = [...this.byKey.values()].find((entry) => entry.id === jobId);
+    return {
+      id: jobId, enqueuer: "finn@anima", type: "review", target: job?.input.target ?? { repo: "rfcclub/anima", kind: "pr", number: 12 },
+      slots: 1, expiresAt: 0, state: "queued", createdAt: 0, eligible: null, excluded: [],
+      claims: this.claims.filter((claim) => claim.jobId === jobId).map((claim) => ({
+        id: `c-${claim.worker}`, jobId, worker: claim.worker, state: claim.state as never, leaseExpiresAt: 0, evidenceRef: null,
+      })),
+    };
+  }
+}
+
+function make() {
+  const github = new FakeGitHub();
+  const mesh = new FakeMesh();
+  const sent: Array<{ target: string; text: string }> = [];
+  const notify = async (input: { target: string; text: string }) => { sent.push(input); };
+  const build = () => new Reconciler({ store, github, mesh, notify, config, now: () => clock });
+  return { github, mesh, sent, reconciler: build(), restart: build };
+}
+
+describe("a head change notifies the reviewers who reviewed an earlier head", () => {
+  test("one reviewer with a standing change request is told once, and only them", async () => {
+    const { github, reconciler, sent } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.target).toBe("cleo@anima");
+    expect(sent[0]!.text).toContain("rfcclub/anima#12");
+    expect(sent[0]!.text).toContain(HEAD2);
+    expect(sent[0]!.text).toContain("you asked for changes");
+  });
+
+  test("an approval on an earlier head is named as an approval", async () => {
+    const { github, reconciler, sent } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review({ state: "APPROVED" })];
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.text).toContain("you approved");
+  });
+
+  test("several reviewers: exactly those with a standing review are told", async () => {
+    const { github, reconciler, sent } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review(), review({ id: 2, state: "APPROVED", authorLogin: "pia-gotako[bot]" })];
+    await reconciler.tick();
+    expect(sent.map((notice) => notice.target).sort()).toEqual(["cleo@anima", "pia@anima"]);
+  });
+
+  test("an outside account's standing review is never notified", async () => {
+    const { github, reconciler, sent } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review({ authorLogin: "outside-reviewer" })];
+    await reconciler.tick();
+    expect(sent).toHaveLength(0);
+  });
+
+  test("a second observation of the same head notifies nobody", async () => {
+    const { github, reconciler, sent } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+    await reconciler.tick();
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+  });
+
+  test("a new head again notifies again", async () => {
+    const { github, reconciler, sent } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+    // the reviewer reviews the new head and the author pushes once more
+    github.reviewList = [review(), review({ id: 2, state: "CHANGES_REQUESTED", commitId: HEAD2 })];
+    github.current = pr({ headSha: HEAD3 });
+    await reconciler.tick();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.text).toContain(HEAD3);
+  });
+
+  test("draft, closed and merged pull requests are never notified", async () => {
+    const { github, reconciler, sent } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.reviewList = [review()];
+    github.current = pr({ headSha: HEAD2, draft: true });
+    await reconciler.tick();
+    expect(sent).toHaveLength(0);
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.current = pr({ headSha: HEAD2, state: "closed" });
+    await reconciler.tick();
+    expect(sent).toHaveLength(0);
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    github.current = pr({ headSha: HEAD2, state: "closed", merged: true });
+    await reconciler.tick();
+    expect(sent).toHaveLength(0);
+  });
+});
+
+describe("an unclaimed lane review job is offered once and then told to the owner once", () => {
+  /** The reconciler's own path: the work already records this head, and its review is queued for it. */
+  function queueReview(head: string, github: FakeGitHub): void {
+    github.current = pr({ headSha: head });
+    store.recordPullRequest(workId, { number: 12, head, url: pr().url });
+    store.enqueueOutbox({ key: `review:${workId}:12@${head}`, workId, purpose: "review", payload: { repo: "rfcclub/anima", number: 12, head } });
+  }
+
+  test("past the first deadline one other reviewer is offered it, never the author", async () => {
+    const { github, mesh, reconciler, sent } = make();
+    queueReview(HEAD2, github);
+    await reconciler.tick();
+    expect(sent).toHaveLength(0);
+    clock += config.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.target).not.toBe("finn@anima");
+    expect(sent[0]!.target).toBe("cleo@anima");
+    // offered once: a later tick before the second deadline sends nothing
+    clock += 60_000;
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+    expect(mesh.byKey.size).toBe(1);
+  });
+
+  test("a reviewer already asked is skipped for the offer", async () => {
+    const { github, reconciler, sent } = make();
+    queueReview(HEAD2, github);
+    store.recordRereviewNotice({ repo: "rfcclub/anima", number: 12, head: HEAD2, kind: "offer", login: "cleo-gotako[bot]" });
+    await reconciler.tick();
+    clock += config.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    expect(sent.map((notice) => notice.target)).toEqual(["pia@anima"]);
+  });
+
+  test("a claimed job is never offered and never told to the owner", async () => {
+    const { github, mesh, reconciler, sent } = make();
+    queueReview(HEAD2, github);
+    await reconciler.tick();
+    const jobId = [...mesh.byKey.values()][0]!.id;
+    mesh.claims = [{ jobId, worker: "cleo@anima", state: "active" }];
+    clock += config.rereviewFirstDeadlineMs! + config.rereviewSecondDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(0);
+  });
+
+  test("unclaimed past the second deadline tells the owner exactly once and stops", async () => {
+    const { github, reconciler, sent } = make();
+    queueReview(HEAD2, github);
+    await reconciler.tick();
+    clock += config.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+    clock += config.rereviewSecondDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.target).toBe(OWNER);
+    expect(sent[1]!.text).toContain("rfcclub/anima#12");
+    clock += config.rereviewSecondDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(2);
+  });
+
+  test("a restart never notifies twice", async () => {
+    const { github, reconciler, restart, sent } = make();
+    queueReview(HEAD2, github);
+    await reconciler.tick();
+    clock += config.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(1);
+    const after = restart();
+    clock += config.rereviewSecondDeadlineMs!;
+    await after.tick();
+    expect(sent).toHaveLength(2);
+    const again = restart();
+    await again.tick();
+    expect(sent).toHaveLength(2);
+  });
+});
+
+describe("one notice per reviewer per head is durable across restarts", () => {
+  let dir: string;
+  let path: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "rereview-")); path = join(dir, "work.db"); });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  test("the store refuses the same notice key after a reopen", () => {
+    const first = WorkStore.open(path, { rootBase: "/w" });
+    const notice = { repo: "rfcclub/anima", number: 12, head: HEAD2, kind: "review" as const, login: "cleo-gotako[bot]" };
+    expect(first.recordRereviewNotice(notice)).toBe(true);
+    expect(first.recordRereviewNotice(notice)).toBe(false);
+    first.close();
+    const second = WorkStore.open(path, { rootBase: "/w" });
+    expect(second.rereviewNoticeSent(notice)).toBe(true);
+    expect(second.recordRereviewNotice(notice)).toBe(false);
+    second.close();
+  });
+});

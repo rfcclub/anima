@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from "./config";
 import { isCleanStopStatus } from "./generated-excludes";
+import { rereviewNoticeKey, type RereviewNoticeKind } from "./rereview";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -230,6 +231,19 @@ function toStop(r: Row): StopRecord {
   };
 }
 
+export type RereviewNoticeKind = "review" | "offer" | "owner";
+
+export interface RereviewJobRecord {
+  jobId: string;
+  repo: string;
+  number: number;
+  head: string;
+  /** When the review job was handed to the mesh. */
+  enqueuedAt: number;
+  /** When one other reviewer was offered it; null until then. */
+  offeredAt: number | null;
+}
+
 function toOutbox(r: Row): OutboxEntry {
   return {
     key: r.key as string, workId: r.work_id as string, purpose: r.purpose as OutboxEntry["purpose"],
@@ -371,6 +385,34 @@ export class WorkStore {
         trusted INTEGER NOT NULL DEFAULT 0,
         interrupted INTEGER NOT NULL DEFAULT 0,
         recorded_at TEXT NOT NULL
+      )
+    `);
+    // Re-review notices (rfcclub/anima#730). One row per notice and head: the primary key makes a second observation
+    // of the same head a no-op, so a restart never notifies twice. It is keyed by repository and number rather than a
+    // work, because pull requests outside the work lane are notified too.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS rereview_notices (
+        notice_key TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        login TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        sent_at INTEGER NOT NULL
+      )
+    `);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_rereview_notices_head ON rereview_notices(repo, number, head)");
+    // One row per review job that was handed to the mesh, so a later tick can tell whether a reviewer claimed it.
+    // `offered_at` is the moment one other reviewer was offered it (null until then).
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS rereview_jobs (
+        job_id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        enqueued_at INTEGER NOT NULL,
+        offered_at INTEGER,
+        finished INTEGER NOT NULL DEFAULT 0
       )
     `);
     const sessionColumns = (this.db.query("PRAGMA table_info(work_sessions)").all() as Array<{ name: string }>).map((c) => c.name);
@@ -970,6 +1012,63 @@ export class WorkStore {
          AND seq > COALESCE((SELECT MAX(seq) FROM work_events WHERE work_id = ? AND kind = ?), 0)`,
     ).get(workId, kind, workId, resetKind) as { n: number };
     return row.n;
+  }
+
+  // ---- re-review notices (rfcclub/anima#730) -----------------------------------
+
+  /** Records one notice before it is sent. False when that exact notice was already recorded, so nothing is sent twice. */
+  recordRereviewNotice(input: { repo: string; number: number; head: string; kind: RereviewNoticeKind; login: string }): boolean {
+    const key = rereviewNoticeKey(input);
+    const r = this.db.run(
+      "INSERT OR IGNORE INTO rereview_notices (notice_key, repo, number, head, login, kind, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [key, input.repo.toLowerCase(), input.number, input.head.toLowerCase(), input.login.toLowerCase(), input.kind, this.now()],
+    );
+    return r.changes > 0;
+  }
+
+  rereviewNoticeSent(input: { repo: string; number: number; head: string; kind: RereviewNoticeKind; login: string }): boolean {
+    return this.db.query("SELECT 1 FROM rereview_notices WHERE notice_key = ?").get(rereviewNoticeKey(input)) !== null;
+  }
+
+  /** The logins a notice of one of these kinds already reached for this head; the escalation never asks them again. */
+  rereviewNoticeLogins(input: { repo: string; number: number; head: string; kinds: RereviewNoticeKind[] }): string[] {
+    if (input.kinds.length === 0) return [];
+    const marks = input.kinds.map(() => "?").join(", ");
+    return (this.db.query(
+      `SELECT login FROM rereview_notices WHERE repo = ? AND number = ? AND head = ? AND kind IN (${marks})`,
+    ).all(input.repo.toLowerCase(), input.number, input.head.toLowerCase(), ...input.kinds) as Array<{ login: string }>)
+      .map((row) => row.login);
+  }
+
+  /** One row per review job handed to the mesh, so a later tick can tell whether a reviewer claimed it. */
+  recordRereviewJob(input: { jobId: string; repo: string; number: number; head: string }): void {
+    this.db.run(
+      "INSERT OR IGNORE INTO rereview_jobs (job_id, repo, number, head, enqueued_at) VALUES (?, ?, ?, ?, ?)",
+      [input.jobId, input.repo.toLowerCase(), input.number, input.head.toLowerCase(), this.now()],
+    );
+  }
+
+  /** Review jobs whose claim is still worth checking, oldest first. */
+  dueRereviewJobs(): RereviewJobRecord[] {
+    return (this.db.query("SELECT * FROM rereview_jobs WHERE finished = 0 ORDER BY enqueued_at, rowid").all() as Row[])
+      .map((row) => ({
+        jobId: row.job_id as string,
+        repo: row.repo as string,
+        number: row.number as number,
+        head: row.head as string,
+        enqueuedAt: row.enqueued_at as number,
+        offeredAt: (row.offered_at as number | null) ?? null,
+      }));
+  }
+
+  /** Marks the moment a job was offered to one other reviewer; the offer itself was recorded before it was sent. */
+  markRereviewJobOffered(jobId: string): void {
+    this.db.run("UPDATE rereview_jobs SET offered_at = ? WHERE job_id = ? AND finished = 0", [this.now(), jobId]);
+  }
+
+  /** The escalation for this job is over: claimed, told to the owner, or unreadable. */
+  finishRereviewJob(jobId: string): void {
+    this.db.run("UPDATE rereview_jobs SET finished = 1 WHERE job_id = ?", [jobId]);
   }
 
   listEvents(workId: string): WorkEvent[] {

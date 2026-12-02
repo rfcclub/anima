@@ -10,6 +10,7 @@
 
 import { HIGH_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
+import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, notifyStandingReviewers, pickResendReviewer, rereviewNoticeKey, type RereviewNotify } from "./rereview";
 import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGreen, decideAcceptance, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
@@ -52,6 +53,12 @@ export interface ReconcilerConfig {
    */
   authorActorByAgent: Record<string, string>;
   reviewers: Array<{ agent: string; meshId: string; login: string }>;
+  /** The mesh ID told once when a review job stayed unclaimed past both deadlines; unset means log it instead. */
+  ownerMeshId?: string;
+  /** How long a lane review job may sit unclaimed before one other reviewer is offered it. */
+  rereviewFirstDeadlineMs?: number;
+  /** How long the offer may sit unclaimed before the owner is told once. */
+  rereviewSecondDeadlineMs?: number;
   /** Outside reviewers whose standing change request starts a revise; never counted as approvals. */
   externalReviewers?: string[];
   retryBackoffMs: number;
@@ -61,6 +68,8 @@ export interface ReconcilerDeps {
   store: WorkStore;
   github: WorkGitHub;
   mesh: MeshEnqueuer;
+  /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notices are sent. */
+  notify?: RereviewNotify;
   config: ReconcilerConfig;
   now?: () => number;
   log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
@@ -118,6 +127,7 @@ export class Reconciler {
       }
     }
     await this.runOutbox();
+    await this.escalateUnclaimedReviews();
   }
 
   private async observe(work: WorkRecord): Promise<void> {
@@ -131,6 +141,8 @@ export class Reconciler {
       store.recordPullRequest(work.workId, { number: pr.number, head: pr.headSha, url: pr.url });
       store.setState(work.workId, "in-review");
       this.queueReview(work, pr.number, pr.headSha);
+      // The review slot stays as it was; only the notification is new (rfcclub/anima#730).
+      if (pr.draft !== true) await this.notifyHeadChange(work, pr);
       return;
     }
     if (work.state !== "in-review") return;
@@ -260,11 +272,13 @@ export class Reconciler {
     const expiresAt = this.now() + DAY_MS;
     if (entry.purpose === "review") {
       const high = await this.highPriority(payload.repo, payload.number);
-      await mesh.enqueue({
+      const job = await mesh.enqueue({
         type: "review", target, slots: Math.min(2, config.reviewers.length), eligible: config.reviewers.map((r) => r.meshId),
         excluded: config.authorMeshIds, ...(high ? { priority: HIGH_PRIORITY } : {}),
         expiresAt, idempotencyKey: `review:work:${work.workId}:${payload.number}@${payload.head}`,
       });
+      // The entry is done once the job is handed over; the job itself is watched until a reviewer claims it.
+      store.recordRereviewJob({ jobId: job.id, repo: payload.repo, number: payload.number, head: payload.head });
     } else if (entry.purpose === "revise") {
       const pinned = config.authorMeshIdByAgent?.[work.author];
       if (config.authorMeshIdByAgent && !pinned) throw new Error("revise refused: the work's author has no mesh ID");
@@ -339,6 +353,77 @@ export class Reconciler {
     } catch (error) {
       this.log("error", "high-priority label unreadable; default priority used", { repo, number, error: errorText(error) });
       return false;
+    }
+  }
+
+  /**
+   * Tells the reviewers who hold a standing review on an earlier head that this head needs one (rfcclub/anima#730).
+   * One notice per reviewer per head, recorded in the store before it is sent. A failure here never blocks the work.
+   */
+  private async notifyHeadChange(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
+    const authorActor = this.authorActorFor(work);
+    if (!authorActor) return;
+    try {
+      await notifyStandingReviewers({
+        store: this.deps.store,
+        github: this.deps.github,
+        reviewers: this.deps.config.reviewers,
+        ...(this.deps.notify ? { notify: this.deps.notify } : {}),
+        log: (level, message, fields) => this.log(level, message, fields),
+        pr: { repo: work.repo, number: pr.number, url: pr.url, head: pr.headSha, authorActor },
+      });
+    } catch (error) {
+      this.log("error", "re-review check failed", { workId: work.workId, number: pr.number, head: pr.headSha, error: errorText(error) });
+    }
+  }
+
+  /**
+   * Closes gap 1 of rfcclub/anima#730: a review job handed to the mesh is watched until a reviewer claims it. Past
+   * the first deadline one other eligible reviewer is offered it; past the second the owner is told once.
+   */
+  private async escalateUnclaimedReviews(): Promise<void> {
+    const { store, mesh, config } = this.deps;
+    const firstDeadline = config.rereviewFirstDeadlineMs ?? DEFAULT_REREVIEW_FIRST_DEADLINE_MS;
+    const secondDeadline = config.rereviewSecondDeadlineMs ?? DEFAULT_REREVIEW_SECOND_DEADLINE_MS;
+    if (!mesh.getJob) return;
+    for (const job of store.dueRereviewJobs()) {
+      try {
+        const details = await mesh.getJob(job.jobId);
+        if (details.claims.some((claim) => claim.state === "active" || claim.state === "reported")) {
+          store.finishRereviewJob(job.jobId);
+          continue;
+        }
+        if (job.offeredAt === null) {
+          if (this.now() - job.enqueuedAt < firstDeadline) continue;
+          const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
+          const reviewer = pickResendReviewer(config.reviewers, { asked, authorMeshIds: config.authorMeshIds });
+          const key = reviewer && rereviewNoticeKey({ ...job, kind: "offer", login: reviewer.login });
+          if (!reviewer || !key || !store.recordRereviewNotice({ ...job, kind: "offer", login: reviewer.login })) {
+            store.finishRereviewJob(job.jobId);
+            continue;
+          }
+          await this.deps.notify?.({
+            target: reviewer.meshId,
+            text: buildOfferNotice({ repo: job.repo, number: job.number, url: `https://github.com/${job.repo}/pull/${job.number}`, head: job.head }),
+          });
+          store.markRereviewJobOffered(job.jobId);
+          continue;
+        }
+        if (this.now() - job.offeredAt < secondDeadline) continue;
+        const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
+        store.finishRereviewJob(job.jobId);
+        if (!config.ownerMeshId) {
+          this.log("error", "a review job stayed unclaimed and there is no owner to tell", { repo: job.repo, number: job.number, head: job.head });
+          continue;
+        }
+        if (!store.recordRereviewNotice({ ...job, kind: "owner", login: config.ownerMeshId })) continue;
+        await this.deps.notify?.({
+          target: config.ownerMeshId,
+          text: buildExhaustedNotice({ repo: job.repo, number: job.number, head: job.head, asked }),
+        });
+      } catch (error) {
+        this.log("error", "unclaimed review check failed; will retry", { jobId: job.jobId, error: errorText(error) });
+      }
     }
   }
 
