@@ -12,6 +12,7 @@ import { loadWorkConfig } from "./config";
 import { authorActorFor, authorActorsByAgent, readReviews, type WorkGitHub } from "./evidence";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
+import type { RereviewNotify } from "./rereview";
 import type { StopRecord, WorkRecord, WorkStore } from "./store";
 import { checkContinuation, createStopRecorder, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "./stops";
 
@@ -30,6 +31,8 @@ export interface WorkRuntimeDeps {
   onTrustedStop?: (work: WorkRecord, stop: StopRecord) => void;
   /** Host checkpoint commit of a dirty limit stop (rfcclub/anima#682); absent keeps the old behavior. */
   checkpointCommit?: HostCheckpointCommit;
+  /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice is sent. */
+  notify?: RereviewNotify;
   /** Host-side publish safety net; absent keeps the old behavior. */
   publishFallback?: (input: {
     work: WorkRecord;
@@ -78,8 +81,12 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       } : {}),
       reviewers: config.reviewers,
       externalReviewers: config.externalReviewers,
+      ...(config.ownerMeshId ? { ownerMeshId: config.ownerMeshId } : {}),
+      ...(config.rereviewFirstDeadlineMs !== undefined ? { rereviewFirstDeadlineMs: config.rereviewFirstDeadlineMs } : {}),
+      ...(config.rereviewSecondDeadlineMs !== undefined ? { rereviewSecondDeadlineMs: config.rereviewSecondDeadlineMs } : {}),
       retryBackoffMs: config.releaseBackoffMs * 2,
     },
+    ...(deps.notify ? { notify: deps.notify } : {}),
     now: deps.now,
     log: deps.log,
   });

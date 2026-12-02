@@ -21,6 +21,7 @@ import { LIMIT_BLOCK_REASON, WorkStore, type WorkRecord, type WorkState } from "
 import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
 import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
+import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
 
 const DAY_MS = 24 * 3_600_000;
@@ -777,14 +778,22 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
     const store = options.store ?? WorkStore.open();
     const mesh = new MeshJobsClient(gatewayUrl, () => presence.inbox(work.enqueuer)?.capability ?? null);
     const gh = options.gh ?? spawnGh();
+    // The same port the reconciler uses: a reviewer's mesh ID is the target and the text is the message. Without a
+    // presence that can send, pull requests outside the lane get no re-review notice (rfcclub/anima#730).
+    const notify = meshRereviewNotify({
+      presence,
+      reviewers: work.reviewers,
+      ...(work.ownerMeshId ? { ownerMeshId: work.ownerMeshId } : {}),
+      from: work.enqueuer,
+    });
     let running = false;
 
     const tick = async (): Promise<void> => {
       if (running) return;
       running = true;
       try {
-        const deps = { config, work, store, mesh, gh, log, now: options.now };
-        await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps)]);
+        const deps = { config, work, store, mesh, gh, log, now: options.now, ...(notify ? { notify } : {}) };
+        await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps), notifyRereviews(deps)]);
       } catch (error) {
         log("error", "issue dispatch tick failed", { error: errorText(error) });
       } finally {
