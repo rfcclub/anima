@@ -842,9 +842,6 @@ describe("intent review dispatch", () => {
 describe("re-review notices outside the lane", () => {
   const HEAD = "c".repeat(40);
   const HEAD0 = "d".repeat(40);
-  function listRow(number: number, over: Record<string, unknown> = {}) {
-    return { number, headRefOid: HEAD, isDraft: false, createdAt: "2026-11-01T20:30:00Z", author: { login: "rfcclub" }, ...over };
-  }
   /**
    * A review exactly as the GitHub reviews API returns it (snake_case). `notifyRereviews` reads pull requests
    * through `ghWorkGitHub`, which translates `commit_id`/`user`/`html_url`/`submitted_at` into the camelCase
@@ -865,14 +862,33 @@ describe("re-review notices outside the lane", () => {
       body: "", user: { login: "rfcclub" }, ...over,
     };
   }
+  /** One open pull request exactly as GitHub's REST pull list returns it, for the paginated list read. */
+  function restListRow(number: number, over: Record<string, unknown> = {}) {
+    return {
+      number, draft: false, created_at: "2026-11-01T20:30:00Z", user: { login: "rfcclub" },
+      head: { sha: HEAD, ref: "aria/730-rereview" }, ...over,
+    };
+  }
+  /** The list call is `gh api --paginate --jq '.[]'`, so one page is a JSON line per pull request. */
+  function listPages(...pages: unknown[][]): string {
+    return pages.map((page) => page.map((row) => JSON.stringify(row)).join("\n")).join("\n");
+  }
+  /** True for the paginated open-pull-request list read. */
+  function isListCall(args: string[]): boolean {
+    return args[0] === "api" && String(args[1]).includes("pulls?state=open");
+  }
+  /** True for a single pull request read (the notice path's fresh state and head read). */
+  function isPullRead(args: string[]): boolean {
+    return args[0] === "api" && /\/pulls\/\d+$/.test(String(args[1]));
+  }
   /**
-   * `gh pr list` answers the list call, the REST pull read answers the notice path's fresh state read, and the
-   * reviews API answers every other call.
+   * The paginated list read answers with the given pages (one open pull request by default), the REST pull read
+   * answers the notice path's fresh state and head read, and the reviews API answers every other call.
    */
-  function ghOf(reviews: unknown[], pull: Record<string, unknown> = {}): (args: string[]) => Promise<string> {
+  function ghOf(reviews: unknown[], pull: Record<string, unknown> = {}, pages: unknown[][] = [[restListRow(230)]]): (args: string[]) => Promise<string> {
     return async (args: string[]) => {
-      if (args[0] === "pr") return JSON.stringify([listRow(230)]);
-      if (!args.includes("--paginate")) return JSON.stringify(pullRow(pull));
+      if (isListCall(args)) return listPages(...pages);
+      if (isPullRead(args)) return JSON.stringify(pullRow(pull));
       return JSON.stringify(reviews);
     };
   }
@@ -916,9 +932,9 @@ describe("re-review notices outside the lane", () => {
         rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
       } as never,
       mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
-      gh: async (args: string[]) => (args[0] === "pr"
-        ? JSON.stringify([listRow(230, { author: undefined }), listRow(231, { author: null })])
-        : JSON.stringify([reviewRow()])),
+      gh: ghOf([reviewRow()], {}, [
+        [restListRow(230, { user: undefined }), restListRow(231, { user: null })],
+      ]),
       notify: async (input) => { sent.push(input); },
       log: () => {},
     });
@@ -935,9 +951,9 @@ describe("re-review notices outside the lane", () => {
         rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
       } as never,
       mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
-      gh: async (args: string[]) => (args[0] === "pr"
-        ? JSON.stringify([listRow(230, { isDraft: true }), listRow(231)])
-        : JSON.stringify([reviewRow()])),
+      gh: ghOf([reviewRow()], {}, [
+        [restListRow(230, { draft: true }), restListRow(231)],
+      ]),
       notify: async (input) => { sent.push(input); },
       log: () => {},
     });
@@ -961,24 +977,60 @@ describe("re-review notices outside the lane", () => {
           rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
         } as never,
         mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
-        gh: async (args: string[]) => {
-          if (args[0] === "pr") return JSON.stringify([listRow(230)]);
-          if (args[0] === "api" && !String(args[1]).includes("/reviews")) {
-            return JSON.stringify({
-              number: 230, html_url: "https://github.com/rfcclub/anima/pull/230",
-              state: fresh.state, merged_at: fresh.merged ? "2026-11-01T21:00:00Z" : null, draft: fresh.draft,
-              head: { sha: HEAD, ref: "aria/730-rereview" }, base: { ref: "master", repo: { full_name: "rfcclub/anima" } },
-              body: "", user: { login: "rfcclub" },
-            });
-          }
-          return JSON.stringify([reviewRow()]);
-        },
+        gh: ghOf([reviewRow()], {
+          state: fresh.state, merged_at: fresh.merged ? "2026-11-01T21:00:00Z" : null, draft: fresh.draft,
+        }),
         notify: async (input) => { sent.push(input); },
         log: () => {},
       });
       expect(count).toBe(0);
       expect(sent).toHaveLength(0);
     }
+  });
+
+  test("a head that moved after the list is named as it is now, never the obsolete head", async () => {
+    // A push can land between the paginated list read and the fresh read of the pull request. The notice must name
+    // the head that is current then: telling a reviewer about a head that is already gone asks for nothing
+    // (rfcclub/anima#730), and the notice key carries the head, so a stale one would also break the dedupe.
+    const NEWER = "e".repeat(40);
+    const sent: Array<{ target: string; text: string }> = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      // The list says HEAD, the fresh read says NEWER, and the standing review is on the older HEAD0.
+      gh: ghOf([reviewRow()], { head: { sha: NEWER, ref: "aria/730-rereview" } }),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.text).toContain(NEWER);
+    expect(sent[0]!.text).not.toContain(HEAD);
+  });
+
+  test("a pull request on a later page of the list is notified too", async () => {
+    // `gh api --paginate` returns every open pull request, so a standing reviewer on one beyond the first page is
+    // told as well; a single truncated list would leave those pull requests waiting (rfcclub/anima#730).
+    const sent: Array<{ target: string; text: string }> = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: ghOf([reviewRow()], {}, [[restListRow(230)], [restListRow(240)]]),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(2);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]!.text).toContain("rfcclub/anima#230");
+    expect(sent[1]!.text).toContain("rfcclub/anima#240");
   });
 
   test("a lane pull request is never notified outside the lane, recorded by the store or not", async () => {
@@ -993,15 +1045,13 @@ describe("re-review notices outside the lane", () => {
         rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
       } as never,
       mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
-      gh: async (args: string[]) => {
-        if (args[0] === "pr") return JSON.stringify([
-          listRow(230, { headRefName: "work/730-w9bda1769d5" }),
-          listRow(231, { headRefName: "aria/714-per-author-actor" }),
-        ]);
-        // The notice path re-reads the pull request it is about to name; 231 is still open and not a draft.
-        if (!args.includes("--paginate")) return JSON.stringify(pullRow({ number: 231 }));
-        return JSON.stringify([reviewRow()]);
-      },
+      // 230 sits on a work-lane branch, so the work reconciler owns it; 231 is outside the lane and is notified.
+      gh: ghOf([reviewRow()], { number: 231 }, [
+        [
+          restListRow(230, { head: { sha: HEAD, ref: "work/730-w9bda1769d5" } }),
+          restListRow(231, { head: { sha: HEAD, ref: "aria/714-per-author-actor" } }),
+        ],
+      ]),
       notify: async (input) => { sent.push(input); },
       log: () => {},
     });

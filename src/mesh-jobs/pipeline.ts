@@ -627,6 +627,46 @@ interface GitHubPullRequest {
   labels?: Array<{ name?: string }>;
 }
 
+/** The fields of GitHub's REST pull object the open-pull list is read for. */
+interface GitHubRestPull {
+  number?: unknown;
+  draft?: unknown;
+  created_at?: unknown;
+  user?: { login?: unknown } | null;
+  head?: { sha?: unknown; ref?: unknown } | null;
+}
+
+/** `gh api --paginate --jq '.[]'` prints no lines, one JSON object, or one JSON object per line. */
+function parsePullList(text: string): unknown[] {
+  const lines = text.split("\n").filter((line) => line.trim());
+  if (lines.length === 0) return [];
+  try {
+    const items = lines.map((line) => JSON.parse(line));
+    return items.length === 1 && Array.isArray(items[0]) ? items[0] as unknown[] : items;
+  } catch {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  }
+}
+
+/**
+ * One REST pull object as the list row the poll reasons about, or null when it is not a pull request at all. Fields
+ * are carried through as they are, so a row without a head SHA or with an unusable number is dropped by the caller's
+ * filter rather than guessed at.
+ */
+function toListRow(raw: unknown): GitHubPullRequest | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const pull = raw as GitHubRestPull;
+  return {
+    number: Number(pull.number),
+    ...(typeof pull.head?.sha === "string" ? { headRefOid: pull.head.sha } : {}),
+    ...(typeof pull.head?.ref === "string" ? { headRefName: pull.head.ref } : {}),
+    isDraft: pull.draft === true,
+    ...(typeof pull.created_at === "string" ? { createdAt: pull.created_at } : {}),
+    ...(typeof pull.user?.login === "string" ? { author: { login: pull.user.login } } : {}),
+  };
+}
+
 /**
  * A work-lane branch, `work/<issue>-w<workId>` (src/work/store.ts). A pull request on one belongs to the work
  * reconciler, which watches its head and its review job; the outside-lane poll must never notify it as well.
@@ -661,9 +701,11 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
     if (backoff && now() < backoff.retryAt) continue;
     let raw: string;
     try {
+      // Every open pull request, not the first page of them: a truncated list would silently leave standing
+      // reviewers on the pull requests beyond it waiting (rfcclub/anima#730). `--paginate` with `--jq '.[]'` prints
+      // one REST pull object per line.
       raw = await gh([
-        "pr", "list", "--repo", repo, "--state", "open",
-        "--json", "number,headRefOid,headRefName,isDraft,author,createdAt", "--limit", "100",
+        "api", `repos/${repo}/pulls?state=open&per_page=100`, "--paginate", "--jq", ".[]",
       ]);
     } catch (error) {
       // The first retry waits half a poll interval, each further failure doubles it, and the delay never exceeds one
@@ -680,8 +722,8 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
 
     let prs: GitHubPullRequest[];
     try {
-      prs = (JSON.parse(raw) as GitHubPullRequest[]).filter((pr) =>
-        Number.isInteger(pr?.number) && pr.number > 0
+      prs = parsePullList(raw).map(toListRow).filter((pr): pr is GitHubPullRequest => pr !== null).filter((pr) =>
+        pr.number > 0
         && pr.isDraft !== true
         && typeof pr.headRefOid === "string" && /^[0-9a-f]{40}$/i.test(pr.headRefOid)
         // A lane pull request belongs to the work reconciler even when the store has no row for it.
@@ -711,9 +753,11 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
           },
           // The list was read a moment ago; a pull request that closed, merged or became a draft since then must
           // never be notified, so the notice path asks GitHub again before it tells anybody (rfcclub/anima#730).
+          // The fresh head is handed over too: a push that landed since the list must be what the notice names and
+          // what its once-per-head key carries, never the head the list saw (rfcclub/anima#730).
           refresh: async () => {
             const fresh = await github.pullRequest(repo, pr.number);
-            return { state: fresh.state, merged: fresh.merged, draft: fresh.draft === true };
+            return { state: fresh.state, merged: fresh.merged, draft: fresh.draft === true, head: fresh.headSha };
           },
         })).length;
       } catch (error) {

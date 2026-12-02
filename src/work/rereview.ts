@@ -163,7 +163,7 @@ export async function notifyStandingReviewers(deps: {
    * earlier list: a pull request can close, merge or become a draft between that read and this notice, and no
    * notice may ever name one of those (rfcclub/anima#730). Absent means the caller's state is current.
    */
-  refresh?: () => Promise<{ state?: string; merged?: boolean; draft?: boolean }>;
+  refresh?: () => Promise<{ state?: string; merged?: boolean; draft?: boolean; head?: string }>;
   /**
    * The review list the caller already reads on the same observation, shared so a caller that watches a head does not
    * read the reviews twice per tick (rfcclub/anima#730). It is only called when this path would read them anyway;
@@ -176,29 +176,42 @@ export async function notifyStandingReviewers(deps: {
   // A draft, closed or merged pull request needs no review, so nobody is told about it here (rfcclub/anima#730).
   // The caller's state is checked first so a stale list never even costs a fetch.
   if (!isNotifiablePullRequest(pr)) return [];
-  const standing = standingOnEarlierHeads(await (loadReviews ? loadReviews() : github.reviews(pr.repo, pr.number)), {
-    head: pr.head, authorActor: pr.authorActor, reviewerLogins: reviewers.map((reviewer) => reviewer.login),
-  });
-  // Only the reviewers who would actually be told are considered, so the fresh read below costs nothing on the
-  // routine observation of a head where every notice already went out.
-  const notifiable = standing.flatMap((review) => {
+  const reviews = await (loadReviews ? loadReviews() : github.reviews(pr.repo, pr.number));
+  // Everything below is computed from one head: a notice names it and its key carries it, so the head a notice is
+  // built for is never mixed with the head the pull request had a moment ago.
+  const notifiableFor = (head: string) => standingOnEarlierHeads(reviews, {
+    head, authorActor: pr.authorActor, reviewerLogins: reviewers.map((reviewer) => reviewer.login),
+  }).flatMap((review) => {
     const reviewer = reviewers.find((entry) => entry.login.toLowerCase() === review.login.toLowerCase());
     if (!reviewer) return [];
-    const notice = { repo: pr.repo, number: pr.number, head: pr.head, kind: "review" as const, login: reviewer.login };
+    const notice = { repo: pr.repo, number: pr.number, head, kind: "review" as const, login: reviewer.login };
     // A notice the mesh already took is never sent again, whatever a later tick observes: the sent flag is the
     // authority, so a previously accepted send cannot be delivered twice (rfcclub/anima#730).
     if (store.rereviewNoticeSent(notice)) return [];
     return [{ review, reviewer, notice }];
   });
+  let head = pr.head;
+  let notifiable = notifiableFor(head);
+  // Only the reviewers who would actually be told are considered, so the fresh read below costs nothing on the
+  // routine observation of a head where every notice already went out.
   if (notifiable.length === 0) return [];
   // A list read a moment ago can already be stale: the pull request may have closed, merged or become a draft
   // since. Nobody is told about one of those, so the caller hands over a fresh read and it decides
   // (rfcclub/anima#730); a caller with no `refresh` states that its own state is current.
-  if (refresh && !isNotifiablePullRequest({ state: "open", merged: false, ...(await refresh()) })) {
+  const fresh = refresh ? await refresh() : undefined;
+  if (fresh && !isNotifiablePullRequest({ state: "open", merged: false, ...fresh })) {
     log?.("info", "re-review notice skipped: pull request is no longer reviewable", {
       repo: pr.repo, number: pr.number, head: pr.head,
     });
     return [];
+  }
+  // A push can land between the list and the fresh read. The notice must name the head that is current then, and so
+  // must the standing reviews and the notice key: a reviewer told about a head that is already gone is asked for
+  // nothing, and a stale head would make the once-per-head dedupe key wrong (rfcclub/anima#730).
+  if (fresh?.head && fresh.head.toLowerCase() !== head.toLowerCase()) {
+    head = fresh.head;
+    notifiable = notifiableFor(head);
+    if (notifiable.length === 0) return [];
   }
   const told: string[] = [];
   for (const { review, reviewer, notice } of notifiable) {
@@ -208,18 +221,18 @@ export async function notifyStandingReviewers(deps: {
     try {
       await notify({
         target: reviewer.meshId,
-        text: buildRereviewNotice({ ...pr, standing: review }),
+        text: buildRereviewNotice({ ...pr, head, standing: review }),
         messageId: rereviewMessageId(rereviewNoticeKey(notice)),
       });
       store.markRereviewNoticeSent(notice);
       told.push(reviewer.login);
     } catch (error) {
       log?.("error", "re-review notice could not be sent", {
-        repo: pr.repo, number: pr.number, head: pr.head, reviewer: reviewer.agent, error: errorText(error),
+        repo: pr.repo, number: pr.number, head, reviewer: reviewer.agent, error: errorText(error),
       });
     }
   }
-  if (told.length > 0) log?.("info", "re-review notices sent", { repo: pr.repo, number: pr.number, head: pr.head, reviewers: told });
+  if (told.length > 0) log?.("info", "re-review notices sent", { repo: pr.repo, number: pr.number, head, reviewers: told });
   return told;
 }
 
