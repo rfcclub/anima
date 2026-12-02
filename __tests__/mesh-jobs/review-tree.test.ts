@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { reviewPoster, reviewTreePreparer } from "../../src/mesh-jobs/review-tree";
+import { gitPrivileges, reviewPoster, reviewTreePreparer } from "../../src/mesh-jobs/review-tree";
 
 let dir: string;
 let source: string;
@@ -28,6 +28,22 @@ beforeAll(() => {
   head = git(source, ["rev-parse", "HEAD"]);
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+describe("gitPrivileges (#725)", () => {
+  // The Git child of the review checkout never inherits an implicit identity. A root host would otherwise let both
+  // the fetch and the checkout write anywhere, which voids the read-only guarantee of the tree handed to the turn.
+  test("a root host runs Git as nobody, never as root", () => {
+    expect(gitPrivileges(0, 0)).toEqual({ uid: 65534, gid: 65534, drop: true });
+  });
+
+  test("a host that is not root runs Git as itself", () => {
+    expect(gitPrivileges()).toEqual({
+      ...(process.getuid ? { uid: process.getuid() } : {}),
+      ...(process.getgid ? { gid: process.getgid() } : {}),
+      drop: false,
+    });
+  });
+});
 
 describe("reviewTreePreparer (#725)", () => {
   test("checks out exactly the reviewed head from the clone source and disposes it", async () => {

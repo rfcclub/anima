@@ -5,7 +5,7 @@
  * Both use only mechanisms the agent already has: git against the same clone source a work uses, and the review
  * action of the agent's own GitHub App, so authorship and the evidence check are unchanged.
  */
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chownSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleGithubTool } from "../tools/github-app";
@@ -23,10 +23,31 @@ function gitEnv(home: string): Record<string, string> {
   };
 }
 
+/** The unprivileged identity the Git child drops to when the host runs as root: `nobody`. */
+const NOBODY = { uid: 65534, gid: 65534 } as const;
+
+/**
+ * The identity the Git child runs as (#725). Never implicit: the spawn names it explicitly, so a Git child cannot
+ * inherit more privilege than the checkout needs. A host that is not root runs Git as itself, which is the same
+ * identity that owns the tree; a root host drops to `nobody`, so the fetch and the checkout can write only inside
+ * the tree handed to them and not `/tmp`, `/` or the host's own files.
+ *
+ * Parameterised on the host id so the decision is testable without a root account.
+ */
+export function gitPrivileges(getuid = process.getuid?.(), getgid = process.getgid?.()): { uid?: number; gid?: number; drop: boolean } {
+  if (getuid === 0) return { ...NOBODY, drop: true };
+  return {
+    ...(getuid === undefined ? {} : { uid: getuid }),
+    ...(getgid === undefined ? {} : { gid: getgid }),
+    drop: false,
+  };
+}
+
 /** Git off the event loop: a fetch is network I/O, and the claim's heartbeats must keep running during it. */
 async function git(cwd: string, home: string, args: string[], signal?: AbortSignal): Promise<{ ok: boolean; out: string }> {
+  const { drop: _drop, ...privileges } = gitPrivileges();
   const proc = Bun.spawn(["git", ...NEUTRAL, ...args], {
-    cwd, env: gitEnv(home), stdin: "ignore", stdout: "pipe", stderr: "pipe", signal,
+    cwd, env: gitEnv(home), stdin: "ignore", stdout: "pipe", stderr: "pipe", signal, ...privileges,
   });
   const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
   return { ok: code === 0, out: out.trim() };
@@ -63,6 +84,11 @@ export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: 
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       mkdirSync(home, { recursive: true, mode: 0o700 });
+      // A root host runs Git as `nobody`: the tree, the home and the temporary root are that identity's, so the
+      // child can still write its own clone — and nothing outside it (#725).
+      if (gitPrivileges().drop) {
+        for (const owned of [root, dir, home]) chownSync(owned, NOBODY.uid, NOBODY.gid);
+      }
       const url = cloneUrl(repo);
       if (!(await git(dir, home, ["init", "-q", "--template="], signal)).ok) return giveUp();
       // A server that allows fetching a commit by id needs one round trip; otherwise take the branches and pick
