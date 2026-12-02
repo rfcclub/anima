@@ -308,7 +308,6 @@ async function recoverQueuedWork(
   }
 }
 
-/** Confirm a blocked issue is still approved, not parked, and has no merged closing PR. Any incomplete response fails closed. */
 /** Whether the issue's current labels leave it to the lane: readable, and not given directly to an agent. */
 async function issueIsLaneEligible(gh: GhRunner, repo: string, issue: number): Promise<boolean> {
   try {
@@ -320,6 +319,7 @@ async function issueIsLaneEligible(gh: GhRunner, repo: string, issue: number): P
   }
 }
 
+/** Confirm a blocked issue is still approved, not parked, and has no merged closing PR. Any incomplete response fails closed. */
 async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, digest: string, label: string): Promise<boolean> {
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){state body labels(first:100){nodes{name} pageInfo{hasNextPage}} closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
