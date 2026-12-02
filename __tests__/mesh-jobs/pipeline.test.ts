@@ -857,9 +857,24 @@ describe("re-review notices outside the lane", () => {
       html_url: "", submitted_at: "2026-11-01T20:00:00Z", body: "", ...over,
     };
   }
-  /** `gh pr list` answers the first call, the reviews API every later one. */
-  function ghOf(reviews: unknown[]): (args: string[]) => Promise<string> {
-    return async (args: string[]) => (args[0] === "pr" ? JSON.stringify([listRow(230)]) : JSON.stringify(reviews));
+  /** One pull request as GitHub's REST pull object returns it, for the notice path's fresh state read. */
+  function pullRow(over: Record<string, unknown> = {}) {
+    return {
+      number: 230, html_url: "https://github.com/rfcclub/anima/pull/230", state: "open", merged_at: null, draft: false,
+      head: { sha: HEAD, ref: "aria/730-rereview" }, base: { ref: "master", repo: { full_name: "rfcclub/anima" } },
+      body: "", user: { login: "rfcclub" }, ...over,
+    };
+  }
+  /**
+   * `gh pr list` answers the list call, the REST pull read answers the notice path's fresh state read, and the
+   * reviews API answers every other call.
+   */
+  function ghOf(reviews: unknown[], pull: Record<string, unknown> = {}): (args: string[]) => Promise<string> {
+    return async (args: string[]) => {
+      if (args[0] === "pr") return JSON.stringify([listRow(230)]);
+      if (!args.includes("--paginate")) return JSON.stringify(pullRow(pull));
+      return JSON.stringify(reviews);
+    };
   }
 
   test("a reviewer with a standing review on an earlier head is told once, and only them", async () => {
@@ -930,6 +945,42 @@ describe("re-review notices outside the lane", () => {
     expect(sent).toHaveLength(0);
   });
 
+  test("a pull request that closed, merged or became a draft after the list is never notified", async () => {
+    // The list said open and not a draft, but the pull request can move between that read and the reviews read
+    // (rfcclub/anima#730). The notice path re-reads the pull request itself and refuses every stale state.
+    for (const fresh of [
+      { state: "closed", merged: false, draft: false },
+      { state: "closed", merged: true, draft: false },
+      { state: "open", merged: false, draft: true },
+    ]) {
+      const sent: Array<{ target: string; text: string }> = [];
+      const count = await notifyRereviews({
+        config: CONFIG, work: WORK,
+        store: {
+          listWorks: () => [], recordRereviewNotice: () => true,
+          rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+        } as never,
+        mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+        gh: async (args: string[]) => {
+          if (args[0] === "pr") return JSON.stringify([listRow(230)]);
+          if (args[0] === "api" && !String(args[1]).includes("/reviews")) {
+            return JSON.stringify({
+              number: 230, html_url: "https://github.com/rfcclub/anima/pull/230",
+              state: fresh.state, merged_at: fresh.merged ? "2026-11-01T21:00:00Z" : null, draft: fresh.draft,
+              head: { sha: HEAD, ref: "aria/730-rereview" }, base: { ref: "master", repo: { full_name: "rfcclub/anima" } },
+              body: "", user: { login: "rfcclub" },
+            });
+          }
+          return JSON.stringify([reviewRow()]);
+        },
+        notify: async (input) => { sent.push(input); },
+        log: () => {},
+      });
+      expect(count).toBe(0);
+      expect(sent).toHaveLength(0);
+    }
+  });
+
   test("a lane pull request is never notified outside the lane, recorded by the store or not", async () => {
     // A work-lane branch (`work/<issue>-w<workId>`, see src/work/store.ts) means the work reconciler owns the head
     // change. A pull request of that shape must not also be notified here, even when the store has no work row for
@@ -942,12 +993,15 @@ describe("re-review notices outside the lane", () => {
         rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
       } as never,
       mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
-      gh: async (args: string[]) => (args[0] === "pr"
-        ? JSON.stringify([
+      gh: async (args: string[]) => {
+        if (args[0] === "pr") return JSON.stringify([
           listRow(230, { headRefName: "work/730-w9bda1769d5" }),
           listRow(231, { headRefName: "aria/714-per-author-actor" }),
-        ])
-        : JSON.stringify([reviewRow()])),
+        ]);
+        // The notice path re-reads the pull request it is about to name; 231 is still open and not a draft.
+        if (!args.includes("--paginate")) return JSON.stringify(pullRow({ number: 231 }));
+        return JSON.stringify([reviewRow()]);
+      },
       notify: async (input) => { sent.push(input); },
       log: () => {},
     });

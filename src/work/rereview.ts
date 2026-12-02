@@ -158,11 +158,24 @@ export async function notifyStandingReviewers(deps: {
   notify?: RereviewNotify;
   log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
   pr: { repo: string; number: number; url: string; head: string; authorActor: string; state?: string; merged?: boolean; draft?: boolean };
+  /**
+   * Re-reads the pull request just before anyone is told, for a caller whose `pr.state`/`pr.draft` come from an
+   * earlier list: a pull request can close, merge or become a draft between that read and this notice, and no
+   * notice may ever name one of those (rfcclub/anima#730). Absent means the caller's state is current.
+   */
+  refresh?: () => Promise<{ state?: string; merged?: boolean; draft?: boolean }>;
 }): Promise<string[]> {
-  const { store, github, reviewers, notify, log, pr } = deps;
+  const { store, github, reviewers, notify, log, pr, refresh } = deps;
   if (!notify || reviewers.length === 0) return [];
   // A draft, closed or merged pull request needs no review, so nobody is told about it here (rfcclub/anima#730).
+  // The caller's state is checked first so a stale list never even costs a fetch, then the fresh read decides.
   if (!isNotifiablePullRequest(pr)) return [];
+  if (refresh && !isNotifiablePullRequest({ state: "open", merged: false, ...(await refresh()) })) {
+    log?.("info", "re-review notice skipped: pull request is no longer reviewable", {
+      repo: pr.repo, number: pr.number, head: pr.head,
+    });
+    return [];
+  }
   const standing = standingOnEarlierHeads(await github.reviews(pr.repo, pr.number), {
     head: pr.head, authorActor: pr.authorActor, reviewerLogins: reviewers.map((reviewer) => reviewer.login),
   });

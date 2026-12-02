@@ -705,8 +705,15 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
             repo, number: pr.number, url: `https://github.com/${repo}/pull/${pr.number}`,
             head: pr.headRefOid!, authorActor,
             // The poll lists open pull requests only, but the notice path is told the state it saw, so a draft
-            // written between the list and the reviews read is still refused (rfcclub/anima#730).
+            // written between the list and the reviews read is still refused (rfcclub/anima#730). The list is
+            // stale by now in the general case, so the notice path re-reads the pull request below.
             state: "open", merged: false, draft: pr.isDraft === true,
+          },
+          // The list was read a moment ago; a pull request that closed, merged or became a draft since then must
+          // never be notified, so the notice path asks GitHub again before it tells anybody (rfcclub/anima#730).
+          refresh: async () => {
+            const fresh = await github.pullRequest(repo, pr.number);
+            return { state: fresh.state, merged: fresh.merged, draft: fresh.draft === true };
           },
         })).length;
       } catch (error) {
