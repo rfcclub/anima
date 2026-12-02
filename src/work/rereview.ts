@@ -141,7 +141,7 @@ export function pickResendReviewer<T extends RereviewReviewer>(
  * that failed is retried; `reviewers` is the configured pool, so an outside account is never notified.
  */
 export async function notifyStandingReviewers(deps: {
-  store: Pick<WorkStore, "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent">;
+  store: Pick<WorkStore, "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent">;
   github: Pick<WorkGitHub, "reviews">;
   reviewers: RereviewReviewer[];
   notify?: RereviewNotify;
@@ -158,6 +158,9 @@ export async function notifyStandingReviewers(deps: {
     const reviewer = reviewers.find((entry) => entry.login.toLowerCase() === review.login.toLowerCase());
     if (!reviewer) continue;
     const notice = { repo: pr.repo, number: pr.number, head: pr.head, kind: "review" as const, login: reviewer.login };
+    // A notice the mesh already took is never sent again, whatever a later tick observes: the sent flag is the
+    // authority, so a previously accepted send cannot be delivered twice (rfcclub/anima#730).
+    if (store.rereviewNoticeSent(notice)) continue;
     // Recorded before it is sent and marked delivered only once the mesh took it: a send that failed is retried on
     // the next tick with the same message ID instead of being lost (rfcclub/anima#730).
     if (!store.rereviewNoticePending(notice) && !store.recordRereviewNotice(notice)) continue;

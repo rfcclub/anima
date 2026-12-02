@@ -107,8 +107,9 @@ export class Reconciler {
     store.recordPullRequest(workId, { number: pr.number, head: pr.headSha, url: pr.url });
     this.queueReview(work, pr.number, pr.headSha);
     // A revision session's push is a head change too: the reviewers who asked on the earlier head are told here,
-    // because the reconciler may never observe this head as a change (rfcclub/anima#730).
-    if (pr.draft !== true) await this.notifyHeadChange(work, pr);
+    // because the reconciler may never observe this head as a change (rfcclub/anima#730). A draft, closed or merged
+    // pull request is never notified, even though `verifyPullRequest` accepts a merged one for settling.
+    if (pr.state === "open" && pr.merged !== true && pr.draft !== true) await this.notifyHeadChange(work, pr);
     return { ok: true, url: pr.url };
   }
 
@@ -411,6 +412,12 @@ export class Reconciler {
           store.finishRereviewJob(job.jobId);
           continue;
         }
+        // The head moved on: this job reviews a head nobody will merge, so offering or escalating it would ask for
+        // the wrong review. The new head has its own job (rfcclub/anima#730).
+        if (pr.headSha.toLowerCase() !== job.head.toLowerCase()) {
+          store.finishRereviewJob(job.jobId);
+          continue;
+        }
         if (job.offeredAt === null) {
           if (this.now() - job.enqueuedAt < firstDeadline) continue;
           const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
@@ -426,6 +433,12 @@ export class Reconciler {
             continue;
           }
           const notice = { ...job, kind: "offer" as const, login: reviewer.login };
+          // An offer the mesh already took is never sent a second time, even if this job row lost its offer mark:
+          // the sent flag is the authority (rfcclub/anima#730).
+          if (store.rereviewNoticeSent(notice)) {
+            store.markRereviewJobOffered(job.jobId);
+            continue;
+          }
           if (!this.deps.notify) {
             store.markRereviewJobNoAlternate(job.jobId);
             continue;
@@ -454,6 +467,11 @@ export class Reconciler {
           continue;
         }
         const notice = { ...job, kind: "owner" as const, login: config.ownerMeshId };
+        // The owner was already told once for this head: a later tick must not tell them again (rfcclub/anima#730).
+        if (store.rereviewNoticeSent(notice)) {
+          store.finishRereviewJob(job.jobId);
+          continue;
+        }
         if (!this.deps.notify) {
           store.finishRereviewJob(job.jobId);
           continue;

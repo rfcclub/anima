@@ -870,6 +870,7 @@ describe("re-review notices outside the lane", () => {
       // One notice per reviewer per head, recorded before the send and delivered only once the mesh took it.
       recordRereviewNotice: (input: { login: string }) => !delivered.has(input.login),
       rereviewNoticePending: (input: { login: string }) => !delivered.has(input.login),
+      rereviewNoticeSent: (input: { login: string }) => delivered.has(input.login),
       markRereviewNoticeSent: (input: { login: string }) => { delivered.add(input.login); },
       rereviewNoticeLogins: () => [],
     };
@@ -897,7 +898,7 @@ describe("re-review notices outside the lane", () => {
       config: CONFIG, work: WORK,
       store: {
         listWorks: () => [], recordRereviewNotice: () => true,
-        rereviewNoticePending: () => false, markRereviewNoticeSent: () => {},
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
       } as never,
       mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
       gh: async (args: string[]) => (args[0] === "pr"
@@ -916,7 +917,7 @@ describe("re-review notices outside the lane", () => {
       config: CONFIG, work: WORK,
       store: {
         listWorks: () => [workRecord({ issue: 231, prNumber: 231 })], recordRereviewNotice: () => true,
-        rereviewNoticePending: () => false, markRereviewNoticeSent: () => {},
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
       } as never,
       mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
       gh: async (args: string[]) => (args[0] === "pr"
@@ -938,7 +939,7 @@ describe("re-review notices outside the lane", () => {
       config: CONFIG, work: WORK,
       store: {
         listWorks: () => [], recordRereviewNotice: () => true,
-        rereviewNoticePending: () => false, markRereviewNoticeSent: () => {},
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
       } as never,
       mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
       gh: async (args: string[]) => (args[0] === "pr"
@@ -964,7 +965,7 @@ describe("re-review notices outside the lane", () => {
       config: { ...CONFIG, intervalMs: 300_000 }, work: WORK,
       store: {
         listWorks: () => [], recordRereviewNotice: () => true,
-        rereviewNoticePending: () => false, markRereviewNoticeSent: () => {},
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
       } as never,
       mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
       gh: async () => { calls += 1; if (failing) throw new Error("gh is down"); return "[]"; },
@@ -987,6 +988,28 @@ describe("re-review notices outside the lane", () => {
     expect(pollBackoff.size).toBe(0);
   });
 
+  test("a notice already delivered is never sent again, even when the store still calls it pending", async () => {
+    // The sent flag is consulted before every send: a store view that still reports the notice pending (a stale
+    // read, a second process, a retry after the mesh already took it) must not deliver it twice.
+    const sent: Array<{ target: string }> = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [],
+        recordRereviewNotice: () => true,
+        rereviewNoticePending: () => true,
+        rereviewNoticeSent: () => true,
+        markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: ghOf([reviewRow()]),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(0);
+    expect(sent).toHaveLength(0);
+  });
+
   test("an outside account and the author are never notified, and a repeated observation sends nothing new", async () => {
     const sent: Array<{ target: string }> = [];
     const seen = new Set<string>();
@@ -995,6 +1018,7 @@ describe("re-review notices outside the lane", () => {
       listWorks: () => [],
       recordRereviewNotice: (input: { login: string }) => (seen.has(input.login) ? false : (seen.add(input.login), true)),
       rereviewNoticePending: (input: { login: string }) => seen.has(input.login) && !delivered.has(input.login),
+      rereviewNoticeSent: (input: { login: string }) => delivered.has(input.login),
       markRereviewNoticeSent: (input: { login: string }) => { delivered.add(input.login); },
     };
     const gh = ghOf([

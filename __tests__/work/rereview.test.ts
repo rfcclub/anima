@@ -399,6 +399,19 @@ describe("escalation survives every reviewer already asked, a failed send and a 
     expect(sent[1]!.text).toContain(HEAD3);
   });
 
+  test("a revision session never notifies on a closed or merged pull request", async () => {
+    // `verifyPullRequest` accepts a merged pull request (settling needs it), but the notice rule does not: a draft,
+    // closed or merged pull request is never notified (rfcclub/anima#730).
+    for (const state of [{ state: "closed", merged: true }, { state: "closed", merged: false }, { draft: true }] as const) {
+      const { github, reconciler, sent } = make();
+      store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+      github.current = pr({ headSha: HEAD2, ...state });
+      github.reviewList = [review()];
+      await reconciler.collectEvidence(workId, { revise: true });
+      expect(sent).toHaveLength(0);
+    }
+  });
+
   test("a revision session's new head tells the reviewer who asked on the earlier head", async () => {
     const { github, reconciler, sent } = make();
     store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
@@ -408,6 +421,24 @@ describe("escalation survives every reviewer already asked, a failed send and a 
     expect(r).toEqual({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" });
     expect(sent.map((notice) => notice.target)).toEqual(["cleo@anima"]);
     expect(sent[0]!.text).toContain(HEAD2);
+  });
+});
+
+describe("a review job for a head that is no longer current is never escalated", () => {
+  test("an unclaimed job for an older head is dropped instead of offered or told to the owner", async () => {
+    const { github, reconciler, sent } = make();
+    // A job handed to the mesh for HEAD1 that nobody claimed, and the pull request has moved on to HEAD2.
+    store.recordRereviewJob({ jobId: "job-old", repo: "rfcclub/anima", number: 12, head: HEAD1, authorLogin: "finn-gotako[bot]" });
+    store.recordPullRequest(workId, { number: 12, head: HEAD2, url: pr().url });
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    clock += config.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    clock += config.rereviewSecondDeadlineMs!;
+    await reconciler.tick();
+    // Nothing names the stale head: its offer and its owner notice would point at a head nobody reviews any more.
+    expect(sent.filter((notice) => notice.text.includes(HEAD1))).toHaveLength(0);
+    expect(store.dueRereviewJobs().map((job) => job.jobId)).not.toContain("job-old");
   });
 });
 

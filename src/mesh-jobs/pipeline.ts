@@ -215,7 +215,7 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
 export interface IssueDispatchDeps {
   config: PipelineConfig;
   work: MeshJobsWorkConfig;
-  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins">>;
+  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins">>;
   mesh: Pick<MeshJobsClient, "enqueue"> & Partial<Pick<MeshJobsClient, "getJob">>;
   gh: GhRunner;
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice outside the lane. */
@@ -644,8 +644,9 @@ const REREVIEW_POLL_BACKOFF_BASE_MS = 60_000;
  */
 export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> {
   const { config, work, gh, log, notify } = deps;
-  if (!notify || work.reviewers.length === 0 || !deps.store.recordRereviewNotice
-    || !deps.store.rereviewNoticePending || !deps.store.markRereviewNoticeSent) return 0;
+  if (!notify || work.reviewers.length === 0 || !deps.store.rereviewNoticeSent
+    || !deps.store.recordRereviewNotice || !deps.store.rereviewNoticePending
+    || !deps.store.markRereviewNoticeSent) return 0;
   const workPrs = new Set(deps.store.listWorks()
     .filter((record) => record.prNumber !== null)
     .map((record) => `${record.repo.toLowerCase()}#${record.prNumber}`));
@@ -698,7 +699,7 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
       if (!authorActor) continue;
       try {
         told += (await notifyStandingReviewers({
-          store: deps.store as Pick<WorkStore, "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent">,
+          store: deps.store as Pick<WorkStore, "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent">,
           github, reviewers: work.reviewers, notify, log,
           pr: {
             repo, number: pr.number, url: `https://github.com/${repo}/pull/${pr.number}`,
