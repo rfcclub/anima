@@ -845,6 +845,12 @@ describe("re-review notices outside the lane", () => {
   function listRow(number: number, over: Record<string, unknown> = {}) {
     return { number, headRefOid: HEAD, isDraft: false, createdAt: "2026-11-01T20:30:00Z", author: { login: "rfcclub" }, ...over };
   }
+  /**
+   * A review exactly as the GitHub reviews API returns it (snake_case). `notifyRereviews` reads pull requests
+   * through `ghWorkGitHub`, which translates `commit_id`/`user`/`html_url`/`submitted_at` into the camelCase
+   * `ReviewInfo` the notice is built from; the assertions below pin that translation, so a fixture that stopped
+   * matching the adapter would fail rather than silently skip the notice.
+   */
   function reviewRow(over: Record<string, unknown> = {}) {
     return {
       id: 1, state: "CHANGES_REQUESTED", commit_id: HEAD0, user: { login: "cleo-gotako[bot]", type: "Bot" },
@@ -880,6 +886,9 @@ describe("re-review notices outside the lane", () => {
     expect(sent[0]!.text).toContain("rfcclub/anima#230");
     expect(sent[0]!.text).toContain(HEAD);
     expect(sent[0]!.text).toContain("you asked for changes");
+    // HEAD0 only exists in the fixture's snake_case `commit_id`: seeing it here proves `ghWorkGitHub` translated
+    // the review into `ReviewInfo` instead of the notice path reading the raw GitHub row.
+    expect(sent[0]!.text).toContain(HEAD0);
   });
 
   test("a pull request row without an author sends nothing", async () => {
