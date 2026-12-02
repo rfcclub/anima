@@ -615,6 +615,23 @@ describe("MeshJobConsumer: review tree (#725)", () => {
     expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
   });
 
+  test("a review turn that throws still disposes the tree of the reviewed head", async () => {
+    const jobs = new FakeJobs();
+    let disposed = false;
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: github(),
+      // The turn fails before it can post anything: the checkout must not survive the failure (#725).
+      runTurn: async () => { throw new Error("anima talk exited 1"); },
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000, now: () => CLAIM_AT,
+      prepareReviewTree: async () => ({ dir: "/tmp/review-tree", dispose: () => { disposed = true; } }),
+      log: () => {},
+    });
+    await c.tick();
+    expect(disposed).toBe(true);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+  });
+
   test("a tree that cannot be prepared does not stop the review", async () => {
     const jobs = new FakeJobs();
     const { c } = consumer(jobs, github([review()]), turn());

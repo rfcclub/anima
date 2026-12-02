@@ -99,7 +99,7 @@ export interface MeshJobConsumerOptions {
    * Prepares a read-only checkout of `repo` at `headSha` for one review turn (#725). Null means the turn gets no
    * tree and must review from the diff alone. The checkout is disposed by the consumer when the turn ends.
    */
-  prepareReviewTree?(input: { repo: string; headSha: string; signal?: AbortSignal }): Promise<{ dir: string; dispose(): void } | null>;
+  prepareReviewTree?(input: { repo: string; headSha: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
   /** How long a worker leaves the queue alone after handing a claim back, so a released job is not re-claimed in a loop. Default 30 s. */
   releaseBackoffMs?: number;
   now?: () => number;
@@ -114,6 +114,12 @@ interface TurnOutcome {
   timedOut: boolean;
   error?: unknown;
   finalText: string;
+}
+
+/** A read-only checkout of the reviewed head that one review turn owns and must dispose (#725). */
+export interface ReviewTreeHandle {
+  dir: string;
+  dispose(): void;
 }
 
 /** One claim's live lease (#725): the aborted-when-lost signal, the turn under it, and a liveness re-check. */
@@ -251,7 +257,7 @@ export class MeshJobConsumer {
     // One bounded lifecycle covers the checkout, the diff read, the turn, the evidence lookup and the host-side
     // write, so the checkout is disposed on every exit and every failure is logged with its reason (#725).
     const lease = this.leaseWatch(worker, claim);
-    let tree: { dir: string; dispose(): void } | null = null;
+    let tree: ReviewTreeHandle | null = null;
     let turn: TurnOutcome = { leaseLost: false, timedOut: false, finalText: "" };
     try {
       try {
@@ -281,11 +287,15 @@ export class MeshJobConsumer {
           intent: await this.linkedIntent(repo, pr.body),
           readable: Boolean(tree),
         });
-        turn = await lease.run((signal) => this.options.runTurn({
-          agent: worker.agent, message, signal, profile: "review", repo, pr: number, headSha,
-          ...(tree ? { reviewTree: tree.dir } : {}),
-          ...(worker.provider && worker.model ? { provider: worker.provider, model: worker.model } : {}),
-        }));
+        // Ownership of the checkout passes to the helper, which removes it whichever way the turn ends; a tree left
+        // unclaimed by an earlier return is removed by this block's own cleanup (#725).
+        const checkout = tree;
+        tree = null;
+        turn = await this.runTurnUnderLease(
+          worker, claim, message,
+          { profile: "review", repo, pr: number, headSha, ...(checkout ? { reviewTree: checkout.dir } : {}) },
+          { lease, tree: checkout },
+        );
       } finally {
         try {
           tree?.dispose();
@@ -421,8 +431,16 @@ export class MeshJobConsumer {
    * Runs the turn with heartbeats and a timeout. The turn's own failure decides nothing (the evidence check on
    * GitHub does), but it is reported back so a failed review can record why (#725).
    */
-  private async runTurnUnderLease(worker: Worker, claim: MeshClaim, message: string, extra?: { intent: IntentTarget }): Promise<TurnOutcome> {
-    const lease = this.leaseWatch(worker, claim);
+  private async runTurnUnderLease(
+    worker: Worker,
+    claim: MeshClaim,
+    message: string,
+    extra?: Omit<Parameters<TurnRunner>[0], "agent" | "message" | "signal" | "provider" | "model">,
+    lifecycle?: { lease: LeaseWatch; tree: ReviewTreeHandle | null },
+  ): Promise<TurnOutcome> {
+    // A caller that already holds a lease (a review's whole checkout-to-write lifecycle) hands it over: the lease
+    // is then stopped once, by that caller, and only the checkout is cleaned up here (#725).
+    const lease = lifecycle?.lease ?? this.leaseWatch(worker, claim);
     try {
       return await lease.run((signal) => this.options.runTurn({
         agent: worker.agent, message, signal,
@@ -430,7 +448,16 @@ export class MeshJobConsumer {
         ...(worker.provider && worker.model ? { provider: worker.provider, model: worker.model } : {}),
       }));
     } finally {
-      lease.stop();
+      // The checkout of the reviewed head is created for this turn and removed on every exit, thrown turns included
+      // (#725).
+      try {
+        lifecycle?.tree?.dispose();
+      } catch (error) {
+        this.log("error", "mesh job review tree cleanup failed", {
+          agent: worker.agent, claimId: claim.id, error: redactSecrets(errorText(error)),
+        });
+      }
+      if (!lifecycle) lease.stop();
     }
   }
 
