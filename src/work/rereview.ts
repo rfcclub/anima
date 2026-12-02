@@ -168,25 +168,34 @@ export async function notifyStandingReviewers(deps: {
   const { store, github, reviewers, notify, log, pr, refresh } = deps;
   if (!notify || reviewers.length === 0) return [];
   // A draft, closed or merged pull request needs no review, so nobody is told about it here (rfcclub/anima#730).
-  // The caller's state is checked first so a stale list never even costs a fetch, then the fresh read decides.
+  // The caller's state is checked first so a stale list never even costs a fetch.
   if (!isNotifiablePullRequest(pr)) return [];
+  const standing = standingOnEarlierHeads(await github.reviews(pr.repo, pr.number), {
+    head: pr.head, authorActor: pr.authorActor, reviewerLogins: reviewers.map((reviewer) => reviewer.login),
+  });
+  // Only the reviewers who would actually be told are considered, so the fresh read below costs nothing on the
+  // routine observation of a head where every notice already went out.
+  const notifiable = standing.flatMap((review) => {
+    const reviewer = reviewers.find((entry) => entry.login.toLowerCase() === review.login.toLowerCase());
+    if (!reviewer) return [];
+    const notice = { repo: pr.repo, number: pr.number, head: pr.head, kind: "review" as const, login: reviewer.login };
+    // A notice the mesh already took is never sent again, whatever a later tick observes: the sent flag is the
+    // authority, so a previously accepted send cannot be delivered twice (rfcclub/anima#730).
+    if (store.rereviewNoticeSent(notice)) return [];
+    return [{ review, reviewer, notice }];
+  });
+  if (notifiable.length === 0) return [];
+  // A list read a moment ago can already be stale: the pull request may have closed, merged or become a draft
+  // since. Nobody is told about one of those, so the caller hands over a fresh read and it decides
+  // (rfcclub/anima#730); a caller with no `refresh` states that its own state is current.
   if (refresh && !isNotifiablePullRequest({ state: "open", merged: false, ...(await refresh()) })) {
     log?.("info", "re-review notice skipped: pull request is no longer reviewable", {
       repo: pr.repo, number: pr.number, head: pr.head,
     });
     return [];
   }
-  const standing = standingOnEarlierHeads(await github.reviews(pr.repo, pr.number), {
-    head: pr.head, authorActor: pr.authorActor, reviewerLogins: reviewers.map((reviewer) => reviewer.login),
-  });
   const told: string[] = [];
-  for (const review of standing) {
-    const reviewer = reviewers.find((entry) => entry.login.toLowerCase() === review.login.toLowerCase());
-    if (!reviewer) continue;
-    const notice = { repo: pr.repo, number: pr.number, head: pr.head, kind: "review" as const, login: reviewer.login };
-    // A notice the mesh already took is never sent again, whatever a later tick observes: the sent flag is the
-    // authority, so a previously accepted send cannot be delivered twice (rfcclub/anima#730).
-    if (store.rereviewNoticeSent(notice)) continue;
+  for (const { review, reviewer, notice } of notifiable) {
     // Recorded before it is sent and marked delivered only once the mesh took it: a send that failed is retried on
     // the next tick with the same message ID instead of being lost (rfcclub/anima#730).
     if (!store.rereviewNoticePending(notice) && !store.recordRereviewNotice(notice)) continue;
