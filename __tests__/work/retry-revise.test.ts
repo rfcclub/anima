@@ -140,6 +140,20 @@ describe("operator retry of a recovered revision", () => {
     expect(sent[0]!.idempotencyKey).toBe(`revise-retry:${workId}@${HEAD}:recovery:23`);
   });
 
+  test("a work paused during the last pull request read is not retried", async () => {
+    enqueueRetry();
+    const sent: Record<string, unknown>[] = [];
+    const mesh = { getJob: async () => priorJob(), enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; }, confirm: async () => {} };
+    // An operator blocks the work while the second pull request read is in flight. Nothing may be enqueued after
+    // the final state check, so that check has to come after every remote read, the priority label included.
+    let reads = 0;
+    const slow = { ...github(), pullRequest: async () => { reads += 1; if (reads === 2) store.setState(workId, "blocked", "operator pause"); return pr; } };
+    await new Reconciler({ store, github: slow, mesh, config, now: () => 1_000_000 }).tick();
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(sent).toHaveLength(0);
+    expect(store.listOutbox(workId)[0]!.status).toBe("pending");
+  });
+
   test.each(["active", "reported", "weird", "queued", "", null] as const)(
     "a prior job with a failed claim and a %s claim cannot be retried", async (state) => {
     enqueueRetry();
