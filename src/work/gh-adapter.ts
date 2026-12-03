@@ -51,6 +51,9 @@ function toPr(raw: any, repo: string): PullRequestInfo {
     authorLogin: String(raw.user?.login ?? ""),
     ...(typeof raw.draft === "boolean" ? { draft: raw.draft } : {}),
     ...((typeof raw.mergeable === "boolean" || raw.mergeable === null) ? { mergeable: raw.mergeable } : {}),
+    ...(Array.isArray(raw.labels)
+      ? { labels: raw.labels.map((label: any) => String(label?.name ?? "")).filter(Boolean) }
+      : {}),
   };
 }
 

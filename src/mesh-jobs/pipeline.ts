@@ -18,6 +18,7 @@ import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
 import { LIMIT_BLOCK_REASON, WorkStore, type WorkRecord, type WorkState } from "../work/store";
+import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
 import { acquireWorkLock } from "../work/supervisor";
 
 const DAY_MS = 24 * 3_600_000;
@@ -149,6 +150,8 @@ export interface StartWorkJobInput {
   attempt?: number;
   /** A continuation or operator-recovery event scopes replacement keys to that allowance. */
   continuation?: number;
+  /** Queue priority; defaults to -10. An issue labelled orca:high-priority passes HIGH_PRIORITY. */
+  priority?: number;
 }
 
 /** Same shape `mesh work` posts to the gateway, including the work reference the work runtime parses. */
@@ -158,7 +161,7 @@ export function buildStartWorkJob(input: StartWorkJobInput): Record<string, unkn
     target: { repo: input.repo, kind: "issue", number: input.issue },
     slots: 1,
     eligible: [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
-    priority: -10,
+    priority: input.priority ?? -10,
     workRef: `${input.workId ?? `w${randomBytes(5).toString("hex")}`}.${input.digest}`,
     expiresAt: input.now + DAY_MS,
     idempotencyKey: `work:${input.repo}#${input.issue}:${input.digest}${input.continuation ? `:c${input.continuation}` : ""}${input.attempt ? `:r${input.attempt}` : ""}`,
@@ -174,6 +177,8 @@ export interface IntentReviewJobInput {
   /** Mesh IDs that may not claim the job; defaults to the work author. */
   excludedMeshIds?: string[];
   now: number;
+  /** Queue priority; defaults to 0. An intent labelled orca:high-priority passes HIGH_PRIORITY. */
+  priority?: number;
 }
 
 /** One intent-review job per intent revision, claimable by the independent reviewers only. */
@@ -184,7 +189,7 @@ export function buildIntentReviewJob(input: IntentReviewJobInput): Record<string
     slots: 1,
     eligible: input.reviewerMeshIds,
     excluded: input.excludedMeshIds ?? [input.authorMeshId],
-    priority: 0,
+    priority: input.priority ?? 0,
     expiresAt: input.now + DAY_MS,
     idempotencyKey: `intent:${input.repo}#${input.issue}@${input.revision}`,
   };
@@ -197,6 +202,11 @@ interface GitHubIssue {
   createdAt?: string;
   labels: Array<{ name?: string }>;
   author?: { login?: string };
+}
+
+/** Items labelled orca:high-priority first, each group in its original order. */
+function labelledFirst<T extends { labels?: Array<{ name?: string }> }>(items: T[]): T[] {
+  return [...items.filter((item) => hasHighPriority(item.labels)), ...items.filter((item) => !hasHighPriority(item.labels))];
 }
 
 export interface IssueDispatchDeps {
@@ -250,6 +260,7 @@ const REDISPATCH_EVENT = "start-job-redispatched";
  */
 async function recoverQueuedWork(
   deps: IssueDispatchDeps, repo: string, issue: number, digest: string, record: WorkRecord, now: () => number,
+  priority?: number,
 ): Promise<boolean> {
   const { config, work, store, mesh, log } = deps;
   const { listEvents, appendEvent, setState } = store;
@@ -266,7 +277,7 @@ async function recoverQueuedWork(
     log("error", "start job recovery skipped: work author has no mesh ID", { repo, issue, workId: record.workId });
     return false;
   }
-  const input = { repo, issue, digest, authorMeshId, now: now(), workId: record.workId };
+  const input = { repo, issue, digest, authorMeshId, now: now(), workId: record.workId, ...(priority === undefined ? {} : { priority }) };
   try {
     // A replay of the current attempt's key returns the existing job, so its state tells whether it can still run.
     const current = await mesh.enqueue(buildStartWorkJob({ ...input, attempt: attempts }));
@@ -340,6 +351,7 @@ function mayContinue(store: IssueDispatchDeps["store"], record: WorkRecord): boo
 /** Recover an existing checkpoint without guessing about the original job or racing a local supervisor. */
 async function recoverCheckpointedWork(
   deps: IssueDispatchDeps, repo: string, issue: number, digest: string, record: WorkRecord, now: () => number,
+  priority?: number,
 ): Promise<boolean> {
   const { store, mesh, config, work, log } = deps;
   if (!store.listEvents || !store.appendEvent || !store.setState || !store.latestEndedSession || !mesh.getJob ||
@@ -391,7 +403,8 @@ async function recoverCheckpointedWork(
         return continued;
       }
       const next = await mesh.enqueue(buildStartWorkJob({ repo, issue, digest, authorMeshId,
-        now: now(), workId: record.workId, attempt: attempts + 1, ...(reset ? { continuation: reset.seq } : {}) }));
+        now: now(), workId: record.workId, attempt: attempts + 1, ...(reset ? { continuation: reset.seq } : {}),
+        ...(priority === undefined ? {} : { priority }) }));
       const after = fresh();
       if (!after || after.state !== "checkpointed" || after.generation !== record.generation || after.root !== record.root) return continued;
       store.appendEvent(record.workId, REDISPATCH_EVENT, { attempt: attempts + 1, expiredJob: current.id, jobId: next.id });
@@ -433,6 +446,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
         && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
         && (config.notBefore === undefined
           || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore)));
+      issues = labelledFirst(issues);
     } catch {
       log("error", "issue dispatch poll returned invalid JSON", { repo });
       continue;
@@ -440,6 +454,8 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
 
     for (const issue of issues) {
       if (dispatched >= config.maxPerPoll) break;
+      const high = hasHighPriority(issue.labels);
+      const priority = high ? HIGH_PRIORITY : undefined;
       const digest = issueDigest(issue.body);
       const records = store.listWorks().filter((record) =>
         record.repo.toLowerCase() === repo.toLowerCase() && record.issue === issue.number);
@@ -455,9 +471,9 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
         const orphan = open.find((r) => r.state === "queued" && r.sessionsUsed === 0 && r.approvedDigest.toLowerCase() === digest);
         const checkpoint = open.find((r) => r.state === "checkpointed" && r.sessionsUsed > 0 && r.prNumber === null && r.approvedDigest.toLowerCase() === digest);
         if (orphan && open.length === 1) {
-          if (await recoverQueuedWork(deps, repo, issue.number, digest, orphan, now)) dispatched += 1;
+          if (await recoverQueuedWork(deps, repo, issue.number, digest, orphan, now, priority)) dispatched += 1;
         } else if (checkpoint && open.length === 1) {
-          if (await recoverCheckpointedWork(deps, repo, issue.number, digest, checkpoint, now)) dispatched += 1;
+          if (await recoverCheckpointedWork(deps, repo, issue.number, digest, checkpoint, now, priority)) dispatched += 1;
         } else log("info", "issue dispatch skipped: work already active", { repo, issue: issue.number });
         continue;
       }
@@ -467,11 +483,11 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
         // Drain the blocked backlog slowly: a start job expires a day after it is queued, so flooding the queue
         // behind one author would only expire the jobs and block the works again.
         const inFlight = store.listWorks().filter((record) => holdsSlot(store, record, now())).length;
-        if (inFlight >= BACKLOG_IN_FLIGHT_LIMIT) {
+        if (inFlight >= BACKLOG_IN_FLIGHT_LIMIT && !high) {
           log("info", "blocked work continuation deferred: other works are in flight", { repo, issue: issue.number, inFlight });
           continue;
         }
-        if (await recoverCheckpointedWork(deps, repo, issue.number, digest, latest, now)) dispatched += 1;
+        if (await recoverCheckpointedWork(deps, repo, issue.number, digest, latest, now, priority)) dispatched += 1;
         continue;
       }
       // Any terminal work for the same approval digest is final: accepted, blocked, or otherwise. An edited
@@ -484,6 +500,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
         const base = {
           repo, issue: issue.number, digest, authorMeshId: work.authorMeshId,
           extraAuthorMeshIds: (work.extraAuthors ?? []).map((extra) => extra.meshId), now: now(),
+          ...(priority === undefined ? {} : { priority }),
         };
         let job = await mesh.enqueue(buildStartWorkJob(base));
         // A replay of an approval whose job expired unclaimed (no work exists yet to recover): try the next attempt
@@ -543,6 +560,7 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
           && (config.notBefore === undefined
             || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore));
       });
+      issues = labelledFirst(issues);
     } catch {
       log("error", "intent dispatch poll returned invalid JSON", { repo });
       continue;
@@ -561,6 +579,7 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
         const job = await mesh.enqueue(buildIntentReviewJob({
           repo, issue: issue.number, revision, reviewerMeshIds,
           authorMeshId: work.authorMeshId, excludedMeshIds: excluded, now: now(),
+          ...(hasHighPriority(issue.labels) ? { priority: HIGH_PRIORITY } : {}),
         }));
         if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt)) dispatched += 1;
         log("info", "intent review dispatched", { repo, issue: issue.number, jobId: job.id, revision });
@@ -579,6 +598,7 @@ interface GitHubPullRequest {
   isDraft?: boolean;
   createdAt?: string;
   author?: { login?: string };
+  labels?: Array<{ name?: string }>;
 }
 
 /**
@@ -601,7 +621,7 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
     try {
       raw = await gh([
         "pr", "list", "--repo", repo, "--state", "open",
-        "--json", "number,headRefOid,isDraft,author,createdAt", "--limit", "100",
+        "--json", "number,headRefOid,isDraft,author,createdAt,labels", "--limit", "100",
       ]);
     } catch (error) {
       log("error", "PR review dispatch poll failed", { repo, error: errorText(error) });
@@ -617,6 +637,7 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
         && (config.notBefore === undefined
           || (typeof pr.createdAt === "string" && Date.parse(pr.createdAt) >= config.notBefore))
         && !workPrs.has(`${repo.toLowerCase()}#${pr.number}`));
+      prs = labelledFirst(prs);
     } catch {
       log("error", "PR review dispatch poll returned invalid JSON", { repo });
       continue;
@@ -637,6 +658,7 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
           slots: Math.min(2, reviewerMeshIds.length),
           eligible: reviewerMeshIds,
           excluded,
+          ...(hasHighPriority(pr.labels) ? { priority: HIGH_PRIORITY } : {}),
           expiresAt: now() + DAY_MS,
           idempotencyKey: `review:${repo}#${pr.number}@${pr.headRefOid}`,
         });
