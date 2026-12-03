@@ -486,7 +486,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       // Drain the blocked backlog slowly: a start job expires a day after it is queued, so flooding the queue
       // behind one author would only expire the jobs and block the works again.
       const inFlight = store.listWorks().filter((record) => holdsSlot(store, record, now())).length;
-      if (inFlight >= BACKLOG_IN_FLIGHT_LIMIT && !high) {
+      if (inFlight >= BACKLOG_IN_FLIGHT_LIMIT) {
         log("info", "blocked work continuation deferred: other works are in flight", { repo, issue: issue.number, inFlight });
         continue;
       }
