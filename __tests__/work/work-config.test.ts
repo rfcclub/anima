@@ -118,3 +118,42 @@ describe("work.hostPublish", () => {
     }
   });
 });
+
+describe("work.providedClaimers and work.providedCaps", () => {
+  const withWorkers = (over: Record<string, unknown> = {}) =>
+    ({ gatewayUrl: "http://127.0.0.1:1526", workers: [{ agent: "finn" }, { agent: "jade" }], work: workBlock(over) });
+
+  test("absent means no provided claimer and the default caps", () => {
+    write(withWorkers());
+    const w = loadMeshJobsConfig(path)!.work!;
+    expect(w.providedClaimers).toEqual([]);
+    expect(w.providedCaps).toEqual({ checkpointEveryMs: 600_000, maxSilentMs: 1_800_000, maxSessionsPerWork: 6 });
+  });
+
+  test("a listed worker is accepted as a provided claimer and the caps are read", () => {
+    write(withWorkers({
+      providedClaimers: ["jade"],
+      providedCaps: { checkpointEveryMs: 120_000, maxSilentMs: 300_000, maxSessionsPerWork: 3 },
+    }));
+    const w = loadMeshJobsConfig(path)!.work!;
+    expect(w.providedClaimers).toEqual(["jade"]);
+    expect(w.providedCaps).toEqual({ checkpointEveryMs: 120_000, maxSilentMs: 300_000, maxSessionsPerWork: 3 });
+  });
+
+  test.each([
+    ["providedClaimers", "jade"],
+    ["providedClaimers", ["someone"]],
+    ["providedClaimers", ["Jade"]],
+    // The author and a reviewer cannot also be provided claimers: one agent has one lane kind.
+    ["providedClaimers", ["finn"]],
+    ["providedClaimers", ["cleo"]],
+    ["providedClaimers", ["jade", "jade"]],
+    ["providedCaps", { checkpointEveryMs: 0, maxSilentMs: 300_000, maxSessionsPerWork: 3 }],
+    ["providedCaps", { checkpointEveryMs: 120_000, maxSilentMs: 1.5, maxSessionsPerWork: 3 }],
+    ["providedCaps", { checkpointEveryMs: 120_000, maxSilentMs: 300_000, maxSessionsPerWork: 3, extra: 1 }],
+    ["providedCaps", "often"],
+  ])("%s = %p is refused, naming the field", (field, value) => {
+    write(withWorkers({ [field]: value }));
+    expect(errorOf(() => loadMeshJobsConfig(path))).toContain(`work.${field}`);
+  });
+});

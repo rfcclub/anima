@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { loadWorkConfig, type WorkCaps } from "../work/config";
+import { DEFAULT_PROVIDED_CAPS, parseProvidedCaps, type ProvidedCaps } from "../work/lane";
 
 /** One ANIMA agent. It works as its mesh ID, with the credential of its current enrollment (rfcclub/anima#103). */
 export interface MeshJobsWorker {
@@ -63,6 +64,14 @@ export interface MeshJobsWorkConfig {
   releaseBackoffMs: number;
   reconcileIntervalMs: number;
   perToolCallMs: number;
+  /**
+   * Listed workers that may carry a `provided` work (anima #741): they run their own session with their own tokens
+   * and get only the broker capability, never a GitHub credential. Never the author or a reviewer. Absent or empty:
+   * no provided claimer, and every work is an `anima` work, as before.
+   */
+  providedClaimers: string[];
+  /** Caps of provided sessions; separate from the in-process caps. */
+  providedCaps: ProvidedCaps;
   /**
    * Where a work clones from; `{repo}` is replaced by owner/name. Either an https URL or an absolute path on this
    * machine (a checkout kept up to date by the operator), which needs no network and no credential.
@@ -152,7 +161,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "providedClaimers", "providedCaps"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -229,6 +238,25 @@ function parseExtraAuthors(
     agents.add(agent);
     meshIds.add(meshId.toLowerCase());
     out.push({ agent, meshId, ...(typeof actor === "string" ? { actor } : {}) });
+  }
+  return out;
+}
+
+/**
+ * `work.providedClaimers`: listed workers that may carry a `provided` work (anima #741). Each must be a listed worker
+ * and may not be an author or a reviewer, since one agent has one lane kind. No repeats. Absent or empty: no provided
+ * claimer. Never names the offending value, only the field.
+ */
+function parseProvidedClaimers(value: unknown, workers: MeshJobsWorker[], animaLane: Set<string>): string[] {
+  const fail = (): never => { throw new Error("mesh jobs config: invalid work.providedClaimers"); };
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 20) return fail();
+  const out: string[] = [];
+  for (const agent of value as unknown[]) {
+    if (typeof agent !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(agent)) return fail();
+    if (!workers.some((worker) => worker.agent === agent)) return fail();
+    if (animaLane.has(agent) || out.includes(agent)) return fail();
+    out.push(agent);
   }
   return out;
 }
@@ -318,6 +346,19 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
     }
   }
 
+  // A provided claimer is never an in-process author or a reviewer: one agent has one lane kind.
+  const providedClaimers = parseProvidedClaimers(raw.providedClaimers, workers, new Set([
+    author, ...extraAuthors.map((extra) => extra.agent), ...reviewers.map((r) => r.agent),
+  ]));
+  let providedCaps: ProvidedCaps = DEFAULT_PROVIDED_CAPS as ProvidedCaps;
+  if (raw.providedCaps !== undefined) {
+    try {
+      providedCaps = parseProvidedCaps(raw.providedCaps as Partial<ProvidedCaps>);
+    } catch {
+      fail("providedCaps");
+    }
+  }
+
   const cloneUrl = raw.cloneUrl === undefined ? "https://github.com/{repo}.git" : text("cloneUrl");
   const localPath = cloneUrl.startsWith("/") && !cloneUrl.split("/").includes("..") && !/["\\\n\r\0]/.test(cloneUrl);
   if (!(cloneUrl.startsWith("https://") || localPath) || !cloneUrl.includes("{repo}")) fail("cloneUrl");
@@ -325,6 +366,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   return {
     author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean,
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl,
+    providedClaimers, providedCaps,
     releaseBackoffMs: ms("releaseBackoffMs", 30_000, 5_000),
     reconcileIntervalMs: ms("reconcileIntervalMs", 60_000, 10_000),
     perToolCallMs: ms("perToolCallMs", 120_000, 1_000, 600_000),

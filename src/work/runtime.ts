@@ -7,7 +7,7 @@ import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import type { WorkJobHandler } from "../mesh-jobs/consumer";
 import type { GitHubReader } from "../mesh-jobs/consumer";
 import type { ConsumerLog } from "../mesh-jobs/consumer";
-import { createWorkHandler, type SessionExecutor, type StopCause } from "./consumer";
+import { createWorkHandler, type ProvidedCapabilityIssuer, type ProvidedSessionRunner, type SessionExecutor, type StopCause } from "./consumer";
 import { loadWorkConfig } from "./config";
 import { authorActorFor, authorActorsByAgent, readReviews, type WorkGitHub } from "./evidence";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
@@ -35,6 +35,10 @@ export interface WorkRuntimeDeps {
     guard?: () => void;
     settledGuard?: () => Promise<void>;
   }) => Promise<{ published: boolean; reason?: string }>;
+  /** The host side of a provided session (anima #741); absent leaves provided works to a host that has it. */
+  providedSession?: ProvidedSessionRunner;
+  /** Issues the narrow broker capability a provided session gets instead of a GitHub credential. */
+  providedCapability?: ProvidedCapabilityIssuer;
   log: ConsumerLog;
   now?: () => number;
 }
@@ -93,6 +97,10 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     } } : {}),
     ...(deps.treeRead ? { continuation: (work: WorkRecord) => checkContinuation(deps.store, work, deps.treeRead!) } : {}),
     authors: (config.extraAuthors ?? []).map((extra) => extra.agent),
+    providedClaimers: config.providedClaimers,
+    providedCaps: config.providedCaps,
+    ...(deps.providedSession ? { providedSession: deps.providedSession } : {}),
+    ...(deps.providedCapability ? { providedCapability: deps.providedCapability } : {}),
     maxConcurrentWorks: config.maxConcurrentWorks,
     config: loadWorkConfig({
       author: config.author,

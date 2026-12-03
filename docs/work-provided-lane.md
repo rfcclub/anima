@@ -1,0 +1,75 @@
+# Work lane kinds: the provided lane
+
+A work belongs to one lane kind, recorded on the work and named in its events:
+
+- `anima` — the work runs as a session ANIMA starts and controls, on a provider profile. This is what every work did
+  before the lane existed, so a work without a lane value is an `anima` work.
+- `provided` — an external agent joins as a mesh job claimer, runs the session with its own tokens, and holds only the
+  host's narrow broker capability. It never holds a GitHub credential.
+
+The source of this behaviour is `src/work/lane.ts`, the lane column and the provided-session operations in
+`src/work/store.ts`, and the provided branch of the claim handler in `src/work/consumer.ts`.
+
+## Allowing provided agents
+
+Provided claimers are an explicit operator list in the work block of `mesh-jobs.json`:
+
+```json
+{
+  "work": {
+    "enabled": true,
+    "author": "…",
+    "providedClaimers": ["…"],
+    "providedCaps": { "checkpointEveryMs": 600000, "maxSilentMs": 1800000, "maxSessionsPerWork": 6 }
+  }
+}
+```
+
+Each entry must be a listed worker and may not be an author or a reviewer: one agent has one lane kind. A work is
+claimed only by a claimer of its own lane kind — an `anima` claimer releases a `provided` work and the reverse — so a
+work is never half-run by both lanes.
+
+## What a provided session gets
+
+Nothing but a capability for the existing broker allow-list: `push` (its work branch), `pr.open`,
+`pr.update-body`, `comment`. The capability is fenced by the claim id and the work's current generation, exactly as
+an in-process session's is, so a session that lost the work cannot publish. Merge, review approval, labelling, issue
+edits, force pushes and unknown operations are refused by the broker without reaching the writer. The host still
+commits and pushes: the agent edits the host's tree through the narrow surface the host exposes (`providedSession`
+in `src/work/consumer.ts`), so there is one writer and the credentials stay on the host.
+
+## Checkpoints
+
+A provided session must checkpoint: push the work branch with a short handoff note (done, next step, blockers,
+commands run). The cadence is `checkpointEveryMs`. The host records each checkpoint — head and note — as a
+`provided-checkpoint` event, and the last checkpoint of a session is the only state the next claimer inherits.
+
+If the session stops without a further checkpoint — a lease that expired, or an agent that went away — the host treats
+the last checkpoint as its end state: the work returns to the queue at that head with that note attached
+(`provided-handoff`) and the next claimer, of the work's lane, continues from it. Work done after the last checkpoint
+is lost by design; `checkpointEveryMs` bounds that loss.
+
+## Stopping
+
+A provided agent hands the work back explicitly with a stop cause and a final note:
+
+- `done` — the work is finished. The host still collects pull-request evidence itself; only that moves a work to
+  review.
+- `out_of_budget` — the agent's tokens are nearly gone. The work returns to the queue at its last checkpoint.
+- `blocked` — the agent cannot proceed. The work is blocked with its note as the reason.
+
+A session that records no sign of life for `maxSilentMs` is ended by the host and handed back at its last checkpoint,
+as an `out_of_budget` stop is. `maxSessionsPerWork` bounds how many provided sessions one work may have before it is
+blocked.
+
+## Caps
+
+A provided session never counts against the in-process caps: it spends neither the work's wall time nor its session
+allowance, and never counts against `maxConcurrentWorks`. Its own bounds are `checkpointEveryMs`, `maxSilentMs` and
+`maxSessionsPerWork`.
+
+## A host without the provided seam
+
+A host that has no provided-session runner releases a provided job instead of failing it, so the work waits for a host
+that can run it rather than ending. Absent `providedClaimers`, no work is ever a `provided` work and every work
+behaves as it did before this lane existed.
