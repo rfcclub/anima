@@ -278,6 +278,8 @@ export class Reconciler {
         throw new Error("retry refused: the producer identity is missing");
       }
       const port = session ?? mesh;
+      // Read before the validation below: its final state check must stay the last remote read before the enqueue.
+      const high = await this.highPriority(payload.repo, payload.number);
       if (retry) {
         if (work.state !== "checkpointed" || work.repo !== payload.repo || work.prNumber !== payload.number ||
             !work.prHead || work.prHead.toLowerCase() !== payload.head.toLowerCase()) {
@@ -322,7 +324,6 @@ export class Reconciler {
           throw new Error("retry refused: work changed during validation");
         }
       }
-      const high = await this.highPriority(payload.repo, payload.number);
       await port.enqueue({
         type: "revise", target, slots: 1, eligible: reviseEligible, priority: high ? HIGH_PRIORITY : REVISE_PRIORITY, expiresAt,
         workRef: `${work.workId}.${work.approvedDigest.slice(0, 12)}`,

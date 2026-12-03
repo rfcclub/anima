@@ -762,6 +762,45 @@ describe("orca:high-priority", () => {
     expect(enqueued[0]).toMatchObject({ type: "start-work", target: { number: 8 }, priority: HIGH_PRIORITY });
   });
 
+  test("the shared per-poll cap goes to a labelled issue even when it sits in a later repository", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const count = await dispatchApprovedIssues({
+      config: { ...CONFIG, repos: ["rfcclub/anima", "rfcclub/other"], maxPerPoll: 1 }, work: WORK,
+      store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async (args) => JSON.stringify(args.includes("rfcclub/other")
+        ? [issue(9, "fast", ["orca:intent", "orca:approved", HIGH])]
+        : [issue(7, "plain")]),
+      log: () => {}, now: () => 1_000,
+    });
+    expect(count).toBe(1);
+    expect(enqueued[0]).toMatchObject({ target: { repo: "rfcclub/other", number: 9 }, priority: HIGH_PRIORITY });
+  });
+
+  test("the shared per-poll cap goes to a labelled intent and a labelled PR in a later repository", async () => {
+    const intents: Array<Record<string, any>> = [];
+    await dispatchIntentReviews({
+      config: { ...CONFIG, repos: ["rfcclub/anima", "rfcclub/other"], maxIntentPerPoll: 1 }, work: WORK,
+      store: { listWorks: () => [] }, mesh: sink(intents),
+      gh: async (args) => JSON.stringify(args.includes("rfcclub/other")
+        ? [issue(9, "fast", ["orca:intent", HIGH])] : [issue(7, "plain", ["orca:intent"])]),
+      log: () => {},
+    });
+    expect(intents[0]).toMatchObject({ target: { repo: "rfcclub/other", number: 9 }, priority: HIGH_PRIORITY });
+
+    const reviews: Array<Record<string, any>> = [];
+    const pr = (number: number, labels: string[]) => ({
+      number, headRefOid: HEAD, isDraft: false, createdAt: "2026-11-01T20:30:00Z",
+      author: { login: "rfcclub" }, labels: labels.map((name) => ({ name })),
+    });
+    await dispatchPrReviews({
+      config: { ...CONFIG, reviewRepos: ["rfcclub/anima", "rfcclub/other"], maxReviewPerPoll: 1 }, work: WORK,
+      store: { listWorks: () => [] }, mesh: sink(reviews),
+      gh: async (args) => JSON.stringify(args.includes("rfcclub/other") ? [pr(9, [HIGH])] : [pr(7, [])]),
+      log: () => {},
+    });
+    expect(reviews[0]).toMatchObject({ target: { repo: "rfcclub/other", number: 9 }, priority: HIGH_PRIORITY });
+  });
+
   test("an approved issue without the label keeps priority -10", async () => {
     const enqueued: Array<Record<string, any>> = [];
     await dispatchApprovedIssues({
