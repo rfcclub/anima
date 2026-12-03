@@ -8,6 +8,7 @@
  * review job per head and one revise job per head.
  */
 
+import { HIGH_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
 import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGreen, decideAcceptance, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
 import type { MeshJobDetails } from "../mesh-jobs/client";
@@ -258,9 +259,11 @@ export class Reconciler {
     const target = { repo: payload.repo, kind: "pr", number: payload.number, headSha: payload.head };
     const expiresAt = this.now() + DAY_MS;
     if (entry.purpose === "review") {
+      const high = await this.highPriority(payload.repo, payload.number);
       await mesh.enqueue({
         type: "review", target, slots: Math.min(2, config.reviewers.length), eligible: config.reviewers.map((r) => r.meshId),
-        excluded: config.authorMeshIds, expiresAt, idempotencyKey: `review:work:${work.workId}:${payload.number}@${payload.head}`,
+        excluded: config.authorMeshIds, ...(high ? { priority: HIGH_PRIORITY } : {}),
+        expiresAt, idempotencyKey: `review:work:${work.workId}:${payload.number}@${payload.head}`,
       });
     } else if (entry.purpose === "revise") {
       const pinned = config.authorMeshIdByAgent?.[work.author];
@@ -275,6 +278,8 @@ export class Reconciler {
         throw new Error("retry refused: the producer identity is missing");
       }
       const port = session ?? mesh;
+      // Read before the validation below: its final state check must stay the last remote read before the enqueue.
+      const high = await this.highPriority(payload.repo, payload.number);
       if (retry) {
         if (work.state !== "checkpointed" || work.repo !== payload.repo || work.prNumber !== payload.number ||
             !work.prHead || work.prHead.toLowerCase() !== payload.head.toLowerCase()) {
@@ -320,10 +325,20 @@ export class Reconciler {
         }
       }
       await port.enqueue({
-        type: "revise", target, slots: 1, eligible: reviseEligible, priority: REVISE_PRIORITY, expiresAt,
+        type: "revise", target, slots: 1, eligible: reviseEligible, priority: high ? HIGH_PRIORITY : REVISE_PRIORITY, expiresAt,
         workRef: `${work.workId}.${work.approvedDigest.slice(0, 12)}`,
         idempotencyKey: retry ? entry.key : `revise:work:${work.workId}@${payload.head}`,
       });
+    }
+  }
+
+  /** Whether the pull request carries orca:high-priority. A label that cannot be read never holds a job back. */
+  private async highPriority(repo: string, number: number): Promise<boolean> {
+    try {
+      return hasHighPriority((await this.deps.github.pullRequest(repo, number)).labels);
+    } catch (error) {
+      this.log("error", "high-priority label unreadable; default priority used", { repo, number, error: errorText(error) });
+      return false;
     }
   }
 
