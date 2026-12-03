@@ -801,6 +801,30 @@ describe("orca:high-priority", () => {
     expect(reviews[0]).toMatchObject({ target: { repo: "rfcclub/other", number: 9 }, priority: HIGH_PRIORITY });
   });
 
+  test("a labelled blocked work is still deferred while other works hold the backlog slots", async () => {
+    const body = "blocked and fast";
+    const logs = logLines();
+    const enqueued: Array<Record<string, any>> = [];
+    await dispatchApprovedIssues({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [
+          workRecord({ workId: "wblocked0001", issue: 7, state: "blocked", approvedDigest: issueDigest(body),
+            sessionsUsed: 2, root: dir, blockedReason: "execution time limit reached",
+            caps: { maxContinuations: 3 } as WorkRecord["caps"] }),
+          workRecord({ workId: "wrunning0001", issue: 21, state: "running", approvedDigest: "111111111111" }),
+          workRecord({ workId: "wrunning0002", issue: 22, state: "running", approvedDigest: "222222222222" }),
+        ],
+      },
+      mesh: sink(enqueued),
+      gh: async () => JSON.stringify([issue(7, body, ["orca:intent", "orca:approved", HIGH])]),
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((line) => line.message === "blocked work continuation deferred: other works are in flight")).toBe(true);
+  });
+
   test("an approved issue without the label keeps priority -10", async () => {
     const enqueued: Array<Record<string, any>> = [];
     await dispatchApprovedIssues({
