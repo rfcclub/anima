@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkStore } from "../../src/work/store";
+import { HIGH_PRIORITY } from "../../src/work/priority";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
@@ -159,6 +160,49 @@ describe("pull request evidence", () => {
     expect(job.eligible.sort()).toEqual(["cleo@anima", "pia@anima"]);
     expect(job.excluded).toEqual(["finn@anima"]);
     expect(job.target).toEqual({ repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD1 });
+  });
+});
+
+describe("orca:high-priority on a work's pull request", () => {
+  const HIGH = "orca:high-priority";
+
+  async function reviewJobFor(labels: string[]) {
+    const ctx = make();
+    ctx.github.prByBranch = pr({ labels });
+    ctx.github.current = pr({ labels });
+    await ctx.reconciler.collectEvidence(workId);
+    await ctx.reconciler.tick();
+    return ctx.mesh.jobs("review")[0]!.input;
+  }
+
+  test("a labelled pull request gets a high-priority review job", async () => {
+    expect((await reviewJobFor([HIGH])).priority).toBe(HIGH_PRIORITY);
+  });
+
+  test("an unlabelled pull request keeps the default review priority", async () => {
+    expect((await reviewJobFor([])).priority ?? 0).toBe(0);
+  });
+
+  test("a labelled pull request gets a high-priority revise job", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    github.current = pr({ labels: [HIGH] });
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(mesh.jobs("revise")[0]!.input.priority).toBe(HIGH_PRIORITY);
+  });
+
+  test("a label that cannot be read does not stop the job", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    github.pullRequest = async () => { throw new Error("github down"); };
+    await reconciler.tick();
+    expect(mesh.jobs("review").length).toBe(1);
+    expect(mesh.jobs("review")[0]!.input.priority ?? 0).toBe(0);
   });
 });
 

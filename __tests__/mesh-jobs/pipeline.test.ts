@@ -18,6 +18,7 @@ import {
 } from "../../src/mesh-jobs/pipeline";
 import { issueDigest12 } from "../../src/work/approval";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { HIGH_PRIORITY, HIGH_PRIORITY_LABEL, hasHighPriority } from "../../src/work/priority";
 import type { WorkRecord } from "../../src/work/store";
 
 let dir: string;
@@ -726,5 +727,85 @@ describe("pull request review dispatch", () => {
     });
     expect(count).toBe(2);
     expect(enqueued).toHaveLength(2);
+  });
+});
+
+describe("orca:high-priority", () => {
+  const HEAD = "d".repeat(40);
+  const HIGH = "orca:high-priority";
+  const sink = (enqueued: Array<Record<string, any>>) => ({
+    enqueue: async (input: Record<string, unknown>) => { enqueued.push(input); return { id: "job-h", state: "queued", createdAt: Date.now() } as never; },
+  });
+
+  test("the label and its priority are exported", () => {
+    expect(HIGH_PRIORITY_LABEL).toBe(HIGH);
+    expect(HIGH_PRIORITY).toBeGreaterThan(0);
+    expect(hasHighPriority([{ name: "x" }, { name: HIGH }])).toBe(true);
+    expect(hasHighPriority([{ name: "x" }])).toBe(false);
+    expect(hasHighPriority(undefined)).toBe(false);
+  });
+
+  test("buildStartWorkJob takes an explicit priority and defaults to -10", () => {
+    const base = { repo: "rfcclub/anima", issue: 7, digest: "abcdef123456", authorMeshId: WORK.authorMeshId, now: 1_000 };
+    expect(buildStartWorkJob(base).priority).toBe(-10);
+    expect(buildStartWorkJob({ ...base, priority: HIGH_PRIORITY }).priority).toBe(HIGH_PRIORITY);
+  });
+
+  test("an approved issue with the label is dispatched first, with the high priority", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const count = await dispatchApprovedIssues({
+      config: { ...CONFIG, maxPerPoll: 1 }, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async () => JSON.stringify([issue(7, "plain"), issue(8, "fast", ["orca:intent", "orca:approved", HIGH])]),
+      log: () => {}, now: () => 1_000,
+    });
+    expect(count).toBe(1);
+    expect(enqueued[0]).toMatchObject({ type: "start-work", target: { number: 8 }, priority: HIGH_PRIORITY });
+  });
+
+  test("an approved issue without the label keeps priority -10", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    await dispatchApprovedIssues({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async () => JSON.stringify([issue(7, "plain")]), log: () => {}, now: () => 1_000,
+    });
+    expect(enqueued[0]!.priority).toBe(-10);
+  });
+
+  test("an unapproved intent with the label is reviewed first, with the high priority", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const count = await dispatchIntentReviews({
+      config: { ...CONFIG, maxIntentPerPoll: 1 }, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async () => JSON.stringify([issue(7, "plain", ["orca:intent"]), issue(8, "fast", ["orca:intent", HIGH])]),
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(enqueued[0]).toMatchObject({ type: "review-intent", target: { number: 8 }, priority: HIGH_PRIORITY });
+  });
+
+  test("an open PR with the label is reviewed first, with the high priority", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const calls: string[][] = [];
+    const pr = (number: number, labels: string[]) => ({
+      number, headRefOid: HEAD, isDraft: false, createdAt: "2026-11-01T20:30:00Z",
+      author: { login: "rfcclub" }, labels: labels.map((name) => ({ name })),
+    });
+    const count = await dispatchPrReviews({
+      config: { ...CONFIG, maxReviewPerPoll: 1 }, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async (args) => { calls.push(args); return JSON.stringify([pr(1, []), pr(2, [HIGH])]); },
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(calls[0]!.join(" ")).toContain("labels");
+    expect(enqueued[0]).toMatchObject({ type: "review", target: { number: 2 }, priority: HIGH_PRIORITY });
+  });
+
+  test("a PR without the label keeps the default review priority", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    await dispatchPrReviews({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async () => JSON.stringify([{ number: 1, headRefOid: HEAD, isDraft: false, createdAt: "2026-11-01T20:30:00Z", author: { login: "rfcclub" }, labels: [] }]),
+      log: () => {},
+    });
+    expect(enqueued[0]!.priority ?? 0).toBe(0);
   });
 });

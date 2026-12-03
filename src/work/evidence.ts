@@ -20,6 +20,8 @@ export interface PullRequestInfo {
   draft?: boolean;
   /** GitHub's mergeable flag; absent or null means unknown. */
   mergeable?: boolean | null;
+  /** Label names on the pull request; absent means the adapter does not report them. */
+  labels?: string[];
 }
 
 export interface CheckInfo {
