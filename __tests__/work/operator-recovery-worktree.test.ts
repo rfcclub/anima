@@ -145,7 +145,7 @@ seatbeltTest.each(["clean", "generated", "worktree", "gitdir", "filter", "filter
         for (const path of generated) expect([path, existsSync(join(ws.tree, path))]).toEqual([path, false]);
         const recovery = store.listEvents(work.workId).filter((event) => event.kind === "operator-recovery").at(-1)!;
         // The audit event names what it removed; Git may also report a generated directory instead of its files.
-        for (const path of generated) expect((recovery.detail as { removed: string[] }).removed).toContain(path);
+        for (const path of generated) expect((recovery.detail as { removedGenerated: string[] }).removedGenerated).toContain(path);
         return;
       }
       expect(p.exitCode).not.toBe(0);
