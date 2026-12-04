@@ -97,6 +97,31 @@ describe("assignment at creation", () => {
     expect(s.listWorks()).toEqual([]);
   });
 
+  test("an unknown profile label leaves the work blocked with the named reason, not a generic failure", async () => {
+    const store = open();
+    const handler = createWorkHandler({
+      store,
+      executor: { ready: () => ({ ok: true as const }), async runSession() { throw new Error("unused"); } },
+      github: {
+        async issue() { return { title: "t", body: "approved intent", labels: ["profile:nonexistent"] }; },
+        async pullRequest() { throw new Error("unused"); }, async diff() { throw new Error("unused"); }, async reviews() { return []; },
+      } as never,
+      heartbeatMs: 10_000, config: configWithProfiles(),
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+    });
+    const workId = "w0123456789." + issueDigest12("approved intent");
+    const outcome = await handler.run({
+      worker: "finn", claim: { id: "claim-1", jobId: "job-1" } as never,
+      job: { id: "job-1", type: "start-work", target: { repo: "example/repo", kind: "issue", number: 1 }, workRef: workId } as never,
+      jobs: { release: async () => ({}) } as never,
+    });
+    expect(outcome.kind).toBe("report");
+    const work = store.listWorks()[0]!;
+    expect({ state: work.state, reason: work.blockedReason }).toEqual({
+      state: "blocked", reason: "unknown profile label: profile:nonexistent",
+    });
+  });
+
   test("with no profiles the stored row is exactly today's pair and carries no profile", () => {
     const s = open();
     const w = s.createWork({ repo: "example/repo", issue: 2, approvedDigest: "b".repeat(12), config: loadWorkConfig({}) }).work;
