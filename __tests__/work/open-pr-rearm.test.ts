@@ -13,6 +13,7 @@ import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/
 import { WorkStore } from "../../src/work/store";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
 import type { TreeRead } from "../../src/work/stops";
+import type { MeshJobDetails } from "../../src/mesh-jobs/client";
 
 const HEAD1 = "a".repeat(40);
 const HEAD2 = "b".repeat(40);
@@ -83,13 +84,41 @@ class FakeGitHub implements WorkGitHub {
 
 class FakeMesh implements MeshEnqueuer {
   byKey = new Map<string, { id: string; input: Record<string, any> }>();
+  details = new Map<string, MeshJobDetails>();
+  enqueuer: string | undefined = "queue@anima";
   async enqueue(input: Record<string, any>) {
     let job = this.byKey.get(input.idempotencyKey);
     if (!job) { job = { id: `job-${this.byKey.size + 1}`, input }; this.byKey.set(input.idempotencyKey, job); }
     return { id: job.id };
   }
   async confirm() {}
+  async getJob(id: string): Promise<MeshJobDetails> {
+    const job = this.details.get(id);
+    if (!job) throw new Error("job is unavailable");
+    return job;
+  }
+  retrySession() {
+    return { enqueuer: this.enqueuer, getJob: this.getJob.bind(this), enqueue: this.enqueue.bind(this) };
+  }
   jobs(type: string) { return [...this.byKey.values()].filter((job) => job.input.type === type); }
+}
+
+function seedPrior(mesh: FakeMesh, changes: Partial<MeshJobDetails> = {}): MeshJobDetails {
+  const oldKey = `revise:work:${workId}@${HEAD1}`;
+  const prior: MeshJobDetails = {
+    id: "terminal-job", enqueuer: "queue@anima", type: "revise", state: "expired",
+    target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD1 },
+    slots: 1, eligible: ["finn@anima"], excluded: [], workRef: `${workId}.d1d1d1d1d1d1`,
+    createdAt: clock - 1000, expiresAt: clock - 1,
+    claims: [{ id: "old-claim", jobId: "terminal-job", worker: "finn@anima", state: "failed", leaseExpiresAt: clock - 1, evidenceRef: null }],
+    ...changes,
+  };
+  mesh.byKey.set(oldKey, { id: prior.id, input: { type: "revise", idempotencyKey: oldKey } });
+  mesh.details.set(prior.id, prior);
+  store.enqueueOutbox({ key: `revise:${workId}@${HEAD1}`, workId, purpose: "revise", payload: { head: HEAD1 } });
+  store.completeOutbox(`revise:${workId}@${HEAD1}`);
+  store.appendEvent(workId, "revise-dispatched", { jobId: prior.id, head: HEAD1, number: 12 });
+  return prior;
 }
 
 function make(read?: TreeRead) {
@@ -111,12 +140,14 @@ function make(read?: TreeRead) {
 function blockedWork(
   reason = "sessions exhausted (2 of 2 used)", head = HEAD1,
   stop: "trusted" | "untrusted" | "missing" = "trusted",
+  knownStart = true,
 ): void {
   const work = store.getWork(workId)!;
   mkdirSync(work.root, { recursive: true, mode: 0o700 });
   store.setState(workId, "checkpointed");
   const reserved = store.reserveSession(workId, { jobId: "job-limit", claimId: "claim-limit" });
   if (!reserved.ok) throw new Error(`reserve refused: ${reserved.reason}`);
+  if (knownStart) store.setStartJob(workId, "job-limit");
   store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "max_reached" });
   if (stop !== "missing") {
     store.recordStop({
@@ -173,16 +204,166 @@ describe("a blocked work with a recorded pull request", () => {
     expect(store.listEvents(workId).filter((event) => event.kind === "not-accepted").length).toBe(1);
   });
 
-  test("is re-armed although the normal revise for this head was already delivered", async () => {
-    // The round that hit the limit had its own revise row, and `enqueueOutbox` is INSERT OR IGNORE (#712).
+  test("does not guess the job ID of an old delivered revision", async () => {
     blockedWork();
     store.enqueueOutbox({ key: `revise:${workId}@${HEAD1}`, workId, purpose: "revise", payload: {} });
     store.completeOutbox(`revise:${workId}@${HEAD1}`);
     const { github, mesh, reconciler } = make();
     github.reviewList = [review()];
     await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise").length).toBe(0);
+  });
+
+  test("does not guess the type or head of an unbound previous session job", async () => {
+    blockedWork(undefined, HEAD1, "trusted", false);
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toHaveLength(0);
+    expect(store.listOutbox(workId).some((entry) => entry.purpose === "revise")).toBe(false);
+  });
+
+  test("a terminal earlier revise is replaced, rather than replayed by the old Mesh key", async () => {
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    const oldKey = `revise:work:${workId}@${HEAD1}`;
+    seedPrior(mesh);
+
+    await reconciler.tick();
+
+    const jobs = mesh.jobs("revise");
+    expect(jobs).toHaveLength(2);
+    expect(jobs[1]!.id).not.toBe("terminal-job");
+    expect(jobs[1]!.input.idempotencyKey).not.toBe(oldKey);
+    expect(jobs[1]!.input.idempotencyKey).toContain("terminal-job");
+  });
+
+  test.each(["active", "reported"] as const)("any %s prior claim prevents a retry", async (state) => {
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    seedPrior(mesh, { claims: [{ id: "other", jobId: "terminal-job", worker: "other@anima", state,
+      leaseExpiresAt: clock + 5000, evidenceRef: null }] });
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toHaveLength(1);
+    expect(store.listOutbox(workId).filter((entry) => entry.key.startsWith("revise-rearm:"))).toHaveLength(0);
+  });
+
+  test.each(["unreadable", "producer missing", "producer changed"] as const)(
+    "%s prior evidence prevents a retry", async (failure) => {
+      blockedWork();
+      const { github, mesh, reconciler } = make();
+      github.reviewList = [review()];
+      seedPrior(mesh);
+      if (failure === "unreadable") mesh.details.clear();
+      if (failure === "producer missing") mesh.enqueuer = undefined;
+      if (failure === "producer changed") mesh.enqueuer = "other@anima";
+      await reconciler.tick();
+      expect(store.getWork(workId)!.state).toBe("blocked");
+      expect(mesh.jobs("revise")).toHaveLength(1);
+      expect(store.listOutbox(workId).filter((entry) => entry.key.startsWith("revise-rearm:"))).toHaveLength(0);
+    },
+  );
+
+  test("reuses a prior queued and claimable revision without enqueueing another", async () => {
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    seedPrior(mesh, { state: "queued", expiresAt: clock + 10_000, claims: [] });
+    await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("revising");
-    expect(mesh.jobs("revise").length).toBe(1);
+    expect(mesh.jobs("revise")).toHaveLength(1);
+    expect(store.listOutbox(workId).filter((entry) => entry.key.startsWith("revise-rearm:"))).toHaveLength(0);
+  });
+
+  test("checks every prior job, including an older active claim outside the eligible list", async () => {
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    const first = seedPrior(mesh);
+    mesh.details.set("another-old-job", { ...first, id: "another-old-job", claims: [
+      { id: "other-claim", jobId: "another-old-job", worker: "outsider@anima", state: "active",
+        leaseExpiresAt: clock + 5000, evidenceRef: null },
+    ] });
+    store.appendEvent(workId, "revise-dispatched", { jobId: "another-old-job", head: HEAD1, number: 12 });
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toHaveLength(1);
+    expect(store.listOutbox(workId).filter((entry) => entry.key.startsWith("revise-rearm:"))).toHaveLength(0);
+  });
+
+  test("reads old jobs before recording a retry and refuses a changed work", async () => {
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    seedPrior(mesh);
+    const getJob = mesh.getJob.bind(mesh);
+    mesh.getJob = async (id) => {
+      expect(store.listOutbox(workId).some((entry) => entry.key.startsWith("revise-rearm:"))).toBe(false);
+      const job = await getJob(id);
+      store.setState(workId, "checkpointed");
+      return job;
+    };
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("checkpointed");
+    expect(store.listOutbox(workId).some((entry) => entry.key.startsWith("revise-rearm:"))).toBe(false);
+    expect(mesh.jobs("revise")).toHaveLength(1);
+  });
+
+  test("does not send a recorded retry if an old job gains an active claim", async () => {
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    seedPrior(mesh);
+    const getJob = mesh.getJob.bind(mesh);
+    let reads = 0;
+    mesh.getJob = async (id) => {
+      const job = await getJob(id);
+      reads++;
+      if (reads === 1) return job;
+      return { ...job, claims: [{ id: "late", jobId: id, worker: "outsider@anima", state: "active",
+        leaseExpiresAt: clock + 5000, evidenceRef: null }] };
+    };
+    await reconciler.tick();
+    expect(reads).toBe(2);
+    expect(mesh.jobs("revise")).toHaveLength(1);
+    expect(store.listOutbox(workId).find((entry) => entry.key.startsWith("revise-rearm:"))?.status).toBe("pending");
+  });
+
+  test("a lost response reuses its producer and key across restart, and a changed producer defers", async () => {
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    seedPrior(mesh);
+    const enqueue = mesh.enqueue.bind(mesh);
+    let sends = 0;
+    mesh.enqueue = async (input: Record<string, any>) => {
+      const result = await enqueue(input);
+      sends++;
+      if (sends === 1) throw new Error("response lost after accepted enqueue");
+      return result;
+    };
+    await reconciler.tick();
+    expect(mesh.jobs("revise")).toHaveLength(2);
+    expect(sends).toBe(1);
+
+    const again = () => new Reconciler({ store, github, mesh, config, now: () => clock,
+      read: treeRead(HEAD1, store.getWork(workId)!.branch) });
+    mesh.enqueuer = "other@anima";
+    clock += config.retryBackoffMs + 1;
+    await again().tick();
+    expect(sends).toBe(1);
+    expect(mesh.jobs("revise")).toHaveLength(2);
+    mesh.enqueuer = "queue@anima";
+    clock += config.retryBackoffMs + 1;
+    await again().tick();
+    expect(sends).toBe(2);
+    expect(mesh.jobs("revise")).toHaveLength(2);
+    expect(store.listOutbox(workId).find((entry) => entry.key.startsWith("revise-rearm:"))?.status).toBe("done");
   });
 
   test("stays blocked when the limit session has no stop record at all", async () => {

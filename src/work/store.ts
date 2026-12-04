@@ -1004,6 +1004,28 @@ export class WorkStore {
     return r.changes > 0;
   }
 
+  /** Commit a re-arm only if the evidence read before remote calls still describes the same blocked work. */
+  rearmRevision(input: {
+    workId: string; generation: number; number: number; head: string; blockedReason: string | null;
+    eventSeq: number; outboxSnapshot: string; reviews: number[];
+    operation?: { key: string; payload: unknown };
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "blocked" || work.generation !== input.generation ||
+          work.prNumber !== input.number || work.prHead?.toLowerCase() !== input.head.toLowerCase() ||
+          work.blockedReason !== input.blockedReason ||
+          (this.listEvents(input.workId).at(-1)?.seq ?? 0) !== input.eventSeq ||
+          JSON.stringify(this.listOutbox(input.workId)) !== input.outboxSnapshot) return false;
+      if (input.operation && !this.enqueueOutbox({
+        key: input.operation.key, workId: input.workId, purpose: "revise", payload: input.operation.payload,
+      })) return false;
+      this.setState(input.workId, "revising");
+      this.writeEvent(input.workId, "re-armed", { head: input.head, reviews: input.reviews, previousReason: input.blockedReason });
+      return true;
+    }).immediate();
+  }
+
   dueOutbox(nowMs: number): OutboxEntry[] {
     return (this.db.query("SELECT * FROM work_outbox WHERE status = 'pending' AND retry_at <= ? ORDER BY created_at, rowid").all(nowMs) as Row[]).map(toOutbox);
   }

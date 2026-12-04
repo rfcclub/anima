@@ -37,6 +37,15 @@ export interface MeshEnqueuer {
   };
 }
 
+type PinnedMesh = NonNullable<ReturnType<NonNullable<MeshEnqueuer["retrySession"]>>>;
+interface RearmBinding {
+  version: 1;
+  producer: string;
+  priorJobIds: string[];
+  meshKey: string;
+  generation: number;
+}
+
 export interface ReconcilerConfig {
   /** The base branch expected when the repository has no entry in `repoBases`. */
   base: string;
@@ -562,7 +571,6 @@ export class Reconciler {
     const standing = readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins }).standingChanges;
     if (standing.length === 0) return;
     if (!read || !this.limitCheckpoint(work)) return;
-    const ids = standing.map((r) => r.id);
     // The tree check reads Git; the lock keeps a supervisor from starting on the same work meanwhile. Absent lock or
     // read: nothing is proven, so nothing is re-armed.
     let lock: ReturnType<typeof acquireWorkLock>;
@@ -586,19 +594,109 @@ export class Reconciler {
         store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
         return;
       }
-      // A key of its own: the normal revise for this head may already be a delivered (done) outbox row, and
-      // INSERT OR IGNORE would silently refuse the re-arm. Mesh still sees `revise:work:<id>@<head>`, so at most one
-      // revise job exists per head.
-      const inserted = store.enqueueOutbox({
-        key: `revise-rearm:${work.workId}@${pr.headSha}`, workId: work.workId, purpose: "revise",
-        payload: { repo: work.repo, number: pr.number, head: pr.headSha, reviews: ids },
-      });
-      if (!inserted) return;
-      store.setState(work.workId, "revising");
-      store.appendEvent(work.workId, "re-armed", { head: pr.headSha, reviews: ids, previousReason: work.blockedReason });
+      const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
+      const outboxSnapshot = JSON.stringify(store.listOutbox(work.workId));
+      const session = this.pinnedRearmSession();
+      const previous = this.priorRearmJobs(current, pr.headSha);
+      const states = await Promise.all(previous.map((jobId) => this.rearmJobState(session, current, pr.headSha, jobId)));
+      const runnable = states.filter((state) => state === "runnable").length;
+      if (runnable > 1) throw new Error("multiple prior revisions remain runnable");
+
+      // Remote checks can take time: re-read GitHub and the local checkpoint before recording any operation.
+      const latestPr = await github.pullRequest(current.repo, pr.number);
+      const verified = verifyPullRequest(current, latestPr, { base: baseForRepo(config.repoBases, config.base, current.repo), authorActor });
+      if (!verified.ok || latestPr.state !== "open" || latestPr.merged || latestPr.headSha.toLowerCase() !== pr.headSha.toLowerCase()) {
+        throw new Error("pull request or head changed during re-arm");
+      }
+      const latestReviews = await github.reviews(current.repo, pr.number);
+      const latestStanding = readReviews(latestReviews, { head: pr.headSha, authorActor, reviewerLogins }).standingChanges;
+      if (latestStanding.length === 0 || !this.limitCheckpoint(current) || !checkRecoveryCheckpoint({ store, read }, current, null).ok) {
+        throw new Error("review or checkpoint changed during re-arm");
+      }
+      const reviewsNow = latestStanding.map((review) => review.id);
+      let operation: { key: string; payload: unknown } | undefined;
+      if (runnable === 0) {
+        const oldJobId = previous.at(-1);
+        const key = oldJobId ? `revise-rearm:${current.workId}@${pr.headSha}:${oldJobId}` : `revise:${current.workId}@${pr.headSha}`;
+        const meshKey = oldJobId ? key : `revise:work:${current.workId}@${pr.headSha}`;
+        if (meshKey.length > 200) throw new Error("retry key exceeds the Mesh limit");
+        const rearm: RearmBinding = { version: 1, producer: session.enqueuer!, priorJobIds: previous, meshKey, generation: current.generation };
+        operation = { key, payload: { repo: current.repo, number: pr.number, head: pr.headSha, reviews: reviewsNow, rearm } };
+      }
+      store.rearmRevision({ workId: current.workId, generation: current.generation, number: pr.number, head: pr.headSha,
+        blockedReason: current.blockedReason, eventSeq, outboxSnapshot, reviews: reviewsNow, operation });
+    } catch (error) {
+      this.log("error", "blocked work re-arm deferred", { workId: work.workId, error: errorText(error) });
     } finally {
       lock.release();
     }
+  }
+
+  private pinnedRearmSession(): PinnedMesh {
+    const session = this.deps.mesh.retrySession?.();
+    if (!session || typeof session.enqueuer !== "string" || !session.enqueuer || session.enqueuer.trim() !== session.enqueuer) {
+      throw new Error("re-arm producer cannot be pinned");
+    }
+    return session;
+  }
+
+  /** Legacy sends without a durable job ID cannot be guessed across producer identities. */
+  private priorRearmJobs(work: WorkRecord, head: string): string[] {
+    const events = this.deps.store.listEvents(work.workId).filter((event) => event.kind === "revise-dispatched");
+    const ids: string[] = [];
+    const knownJobs = new Set<string>();
+    for (const event of events) {
+      const detail = event.detail as { head?: unknown; jobId?: unknown };
+      if (typeof detail.head !== "string") throw new Error("prior revision has no head binding");
+      if (typeof detail.jobId === "string" && detail.jobId) knownJobs.add(detail.jobId);
+      if (detail.head.toLowerCase() !== head.toLowerCase()) continue;
+      if (typeof detail.jobId !== "string" || !detail.jobId) throw new Error("prior revision has no job ID");
+      if (!ids.includes(detail.jobId)) ids.push(detail.jobId);
+    }
+    for (const session of this.deps.store.listSessions(work.workId)) {
+      if (!session.jobId || (session.jobId !== work.startJobId && !knownJobs.has(session.jobId))) {
+        throw new Error(`session ${session.sessionId} has no job type and head binding`);
+      }
+    }
+    const normalKey = `revise:${work.workId}@${head}`;
+    const rows = this.deps.store.listOutbox(work.workId).filter((entry) => {
+      if (entry.purpose !== "revise") return false;
+      const payload = entry.payload as { head?: unknown };
+      return entry.key === normalKey || (typeof payload.head === "string" && payload.head.toLowerCase() === head.toLowerCase());
+    });
+    if (rows.some((entry) => entry.status !== "done") || rows.length > ids.length ||
+        (ids.length > 0 && !rows.some((entry) => entry.key === normalKey && entry.status === "done"))) {
+      throw new Error("a previous revision send has no complete job binding");
+    }
+    return ids;
+  }
+
+  private async rearmJobState(session: PinnedMesh, work: WorkRecord, head: string, jobId: string): Promise<"runnable" | "terminal"> {
+    const job = await session.getJob(jobId);
+    const author = this.deps.config.authorMeshIdByAgent?.[work.author];
+    const eligible = author ? [author] : this.deps.config.authorMeshIds;
+    if ((this.deps.config.authorMeshIdByAgent && !author) || eligible.length !== 1 || !eligible[0] ||
+        job.id !== jobId || job.enqueuer !== session.enqueuer || job.type !== "revise" || job.slots !== 1 ||
+        job.target?.repo?.toLowerCase() !== work.repo.toLowerCase() || job.target.kind !== "pr" ||
+        job.target.number !== work.prNumber || job.target.headSha?.toLowerCase() !== head.toLowerCase() ||
+        job.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` || !Array.isArray(job.eligible) ||
+        job.eligible.length !== 1 || job.eligible[0]?.toLowerCase() !== eligible[0].toLowerCase() ||
+        !Array.isArray(job.excluded) || job.excluded.some((id) => id.toLowerCase() === eligible[0]!.toLowerCase()) ||
+        !Array.isArray(job.claims)) throw new Error(`prior job ${jobId} does not match this revision`);
+    for (const claim of job.claims) {
+      if (claim.state === "active" || claim.state === "reported") {
+        throw new Error(`prior job ${jobId} has ${claim.state} claim from ${claim.worker}`);
+      }
+      if (!["failed", "lost", "released"].includes(claim.state) || typeof claim.worker !== "string" ||
+          !claim.worker || claim.jobId !== jobId) {
+        throw new Error(`prior job ${jobId} has an unknown claim`);
+      }
+    }
+    if (job.state === "expired" || job.state === "completed") return "terminal";
+    if (job.state !== "queued" || !Number.isFinite(job.expiresAt)) throw new Error(`prior job ${jobId} has an uncertain state`);
+    if (job.claims.some((claim) => claim.state === "failed" && claim.worker.toLowerCase() === eligible[0]!.toLowerCase())) return "terminal";
+    if (job.expiresAt <= this.now()) throw new Error(`prior job ${jobId} may have expired; wait for Mesh state`);
+    return "runnable";
   }
 
   /** Whether the work's latest session ended in a stop that proves where its tree stands (AC-8, AC-10). */
@@ -675,7 +773,7 @@ export class Reconciler {
       await this.executeOwnerNotice(entry);
       return;
     }
-    const payload = entry.payload as { repo: string; number: number; head: string; failedJobId?: string; reviewers?: string[] };
+    const payload = entry.payload as { repo: string; number: number; head: string; failedJobId?: string; reviewers?: string[]; rearm?: RearmBinding };
     const target = { repo: payload.repo, kind: "pr", number: payload.number, headSha: payload.head };
     const expiresAt = this.now() + DAY_MS;
     if (entry.purpose === "review") {
@@ -696,7 +794,8 @@ export class Reconciler {
       if (config.authorMeshIdByAgent && !pinned) throw new Error("revise refused: the work's author has no mesh ID");
       const reviseEligible = pinned ? [pinned] : config.authorMeshIds;
       const retry = entry.key.startsWith("revise-retry:");
-      const session = retry ? mesh.retrySession?.() : undefined;
+      const isRearm = Object.hasOwn(payload, "rearm");
+      const session = retry || isRearm ? mesh.retrySession?.() : undefined;
       if (retry && config.authorMeshIdByAgent && !session) {
         throw new Error("retry refused: the producer identity cannot be pinned");
       }
@@ -706,6 +805,52 @@ export class Reconciler {
       const port = session ?? mesh;
       // Read before the validation below: its final state check must stay the last remote read before the enqueue.
       const high = await this.highPriority(payload.repo, payload.number);
+      if (isRearm) {
+        const binding = payload.rearm;
+        if (!binding || binding.version !== 1 || typeof binding.producer !== "string" || !binding.producer ||
+            !Array.isArray(binding.priorJobIds) || binding.priorJobIds.some((id) => typeof id !== "string" || !id) ||
+            new Set(binding.priorJobIds).size !== binding.priorJobIds.length || !Number.isSafeInteger(binding.generation) ||
+            typeof binding.meshKey !== "string" || binding.meshKey.length > 200 || !session ||
+            session.enqueuer !== binding.producer) throw new Error("re-arm refused: producer or durable binding changed");
+        const lastJob = binding.priorJobIds.at(-1);
+        const expectedEntry = lastJob ? `revise-rearm:${work.workId}@${payload.head}:${lastJob}` : `revise:${work.workId}@${payload.head}`;
+        const expectedMesh = lastJob ? expectedEntry : `revise:work:${work.workId}@${payload.head}`;
+        if (entry.key !== expectedEntry || binding.meshKey !== expectedMesh || work.repo !== payload.repo ||
+            work.prNumber !== payload.number || work.prHead?.toLowerCase() !== payload.head.toLowerCase()) {
+          throw new Error("re-arm refused: recorded work or retry key changed");
+        }
+        const pr = await this.deps.github.pullRequest(work.repo, payload.number);
+        const authorActor = this.requireAuthorActor(work, "re-arm refused");
+        const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
+        if (!verdict.ok || pr.state !== "open" || pr.merged || pr.headSha.toLowerCase() !== payload.head.toLowerCase()) {
+          throw new Error("re-arm refused: the verified pull request or its head changed");
+        }
+        const reviews = await this.deps.github.reviews(work.repo, payload.number);
+        const reviewerLogins = [...config.reviewers.map((reviewer) => reviewer.login), ...(config.externalReviewers ?? [])];
+        if (readReviews(reviews, { head: payload.head, authorActor, reviewerLogins }).standingChanges.length === 0) {
+          throw new Error("re-arm refused: no review still stands on this head");
+        }
+        const states = await Promise.all(binding.priorJobIds.map((id) => this.rearmJobState(session, work, payload.head, id)));
+        if (states.some((state) => state !== "terminal")) throw new Error("re-arm refused: a prior revision is runnable");
+        const current = store.getWork(work.workId);
+        if (!current || current.state !== "revising" || current.generation !== binding.generation ||
+            current.repo !== payload.repo || current.prNumber !== payload.number ||
+            current.prHead?.toLowerCase() !== payload.head.toLowerCase() || !this.limitCheckpoint(current) ||
+            !this.deps.read || !checkRecoveryCheckpoint({ store, read: this.deps.read }, current, null).ok) {
+          throw new Error("re-arm refused: work or checkpoint changed during validation");
+        }
+        for (const event of store.listEvents(work.workId)) {
+          if (event.kind !== "revise-dispatched") continue;
+          const detail = event.detail as { head?: unknown; jobId?: unknown; outboxKey?: unknown; producer?: unknown };
+          if (typeof detail.head !== "string") throw new Error("re-arm refused: revision has no head binding");
+          if (detail.head.toLowerCase() !== payload.head.toLowerCase()) continue;
+          if (typeof detail.jobId !== "string" || !detail.jobId ||
+              (!binding.priorJobIds.includes(detail.jobId) &&
+               (detail.outboxKey !== entry.key || detail.producer !== binding.producer))) {
+            throw new Error("re-arm refused: another revision appeared during validation");
+          }
+        }
+      }
       if (retry) {
         if (work.state !== "checkpointed" || work.repo !== payload.repo || work.prNumber !== payload.number ||
             !work.prHead || work.prHead.toLowerCase() !== payload.head.toLowerCase()) {
@@ -753,10 +898,11 @@ export class Reconciler {
       const job = await port.enqueue({
         type: "revise", target, slots: 1, eligible: reviseEligible, priority: high ? HIGH_PRIORITY : REVISE_PRIORITY, expiresAt,
         workRef: `${work.workId}.${work.approvedDigest.slice(0, 12)}`,
-        idempotencyKey: retry ? entry.key : `revise:work:${work.workId}@${payload.head}`,
+        idempotencyKey: isRearm ? payload.rearm!.meshKey : retry ? entry.key : `revise:work:${work.workId}@${payload.head}`,
       });
       // The job's own lifecycle, not the outbox row, says whether the author is still working on this head.
-      store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head: payload.head, number: payload.number });
+      store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head: payload.head, number: payload.number,
+        ...(isRearm ? { outboxKey: entry.key, producer: payload.rearm!.producer } : {}) });
     }
   }
 
