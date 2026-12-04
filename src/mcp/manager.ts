@@ -7,6 +7,8 @@ export interface McpClientLike {
   listTools(): Promise<ProviderTool[]>;
   callTool(name: string, input: Record<string, unknown>): Promise<unknown>;
   stop(): Promise<void>;
+  /** Whether the server process is alive; lets an aborted start stop a client whose start finished after the abort. */
+  isRunning?(): boolean;
 }
 
 type ToolRoute = {
@@ -49,6 +51,18 @@ export class McpManager {
         signal?.throwIfAborted();
         this.clients.push(client);
         const started = await client.start();
+        // An abort that raced this start already spliced the client list and stopped the client while its start was
+        // pending, so the catch below no longer sees it. If the start nevertheless finished with the client running, it
+        // would stay running untracked: stop it again here (review finding on #680). A client that cannot report its
+        // state is trusted to have honoured the first stop, which keeps the SC-11 exactly-once stop intact.
+        if (signal?.aborted && client.isRunning?.() === true) {
+          try {
+            await client.stop();
+          } catch {
+            // The abort path is already failing; a failing stop here must not replace that error.
+          }
+          signal.throwIfAborted();
+        }
         if (!started) {
           const index = this.clients.indexOf(client);
           if (index >= 0) this.clients.splice(index, 1);

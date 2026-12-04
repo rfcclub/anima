@@ -87,3 +87,32 @@ test("an abort stops each started client exactly once, however the cleanup paths
   await manager.stop();
   expect(stopped).toEqual(["first"]);
 });
+
+
+test("a client whose startup completes after an abort is stopped, not leaked (rfcclub/anima#680 review)", async () => {
+  const controller = new AbortController();
+  let entered = () => {};
+  let release = () => {};
+  const waiting = new Promise<void>((resolve) => { entered = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const stopped: string[] = [];
+  // Models the leak: the abort's stop lands while start is pending, then start finishes and the process is up.
+  let running = false;
+  const manager = new McpManager([{ name: "slow", command: "unused", args: [] }], {
+    clientFactory: ({ name }) => ({
+      async start() { entered(); await gate; running = true; return true; },
+      async listTools() { return []; },
+      async stop() { stopped.push(name); running = false; },
+      async callTool() { return {}; },
+      isRunning: () => running,
+    }),
+  });
+  const attempt = manager.start(controller.signal);
+  await waiting;
+  controller.abort();
+  release();
+  await expect(attempt).rejects.toThrow();
+  // Once by the abort while start was pending, once more after start finished: nothing is left running.
+  expect(stopped).toEqual(["slow", "slow"]);
+  expect(running).toBe(false);
+});
