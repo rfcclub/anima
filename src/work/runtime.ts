@@ -10,9 +10,11 @@ import type { ConsumerLog } from "../mesh-jobs/consumer";
 import { createWorkHandler, type SessionExecutor, type StopCause } from "./consumer";
 import { loadWorkConfig } from "./config";
 import { authorActorFor, authorActorsByAgent, readReviews, type WorkGitHub } from "./evidence";
+import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
+import type { RereviewNotify } from "./rereview";
 import type { StopRecord, WorkRecord, WorkStore } from "./store";
-import { checkContinuation, createStopRecorder, recordInterruptedStops, type TreeRead } from "./stops";
+import { checkContinuation, createStopRecorder, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "./stops";
 
 export interface WorkRuntimeDeps {
   store: WorkStore;
@@ -27,6 +29,21 @@ export interface WorkRuntimeDeps {
    */
   treeRead?: TreeRead;
   onTrustedStop?: (work: WorkRecord, stop: StopRecord) => void;
+  /** Host checkpoint commit of a dirty limit stop (rfcclub/anima#682); absent keeps the old behavior. */
+  checkpointCommit?: HostCheckpointCommit;
+  /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice is sent. */
+  notify?: RereviewNotify;
+  /**
+   * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
+   * to look again, and once more to tell the owner. Absent: nothing can be delivered, so no change request is ever
+   * waived (issue 731).
+   */
+  contact?: (input: { meshId: string; content: string; messageId: string }) => Promise<void>;
+  /**
+   * The mesh ID that receives the owner's notices (issue 731): the work loop's own inbox, which the operator reads.
+   * Absent: no owner notice can be delivered, so no change request is ever waived. A function is read at each notice.
+   */
+  ownerMeshId?: string | (() => string | null | undefined);
   /** Host-side publish safety net; absent keeps the old behavior. */
   publishFallback?: (input: {
     work: WorkRecord;
@@ -51,6 +68,11 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
   if (deps.treeRead) {
     const interrupted = recordInterruptedStops(deps.store);
     if (interrupted.length > 0) deps.log("info", "interrupted sessions recorded after a restart", { sessions: interrupted.length });
+    // A host that died between the checkpoint commit and its record left a moved tree: finish or refuse it now.
+    const reconciled = reconcileLimitCheckpoints(deps.store, deps.treeRead);
+    if (reconciled.adopted.length + reconciled.refused.length > 0) {
+      deps.log("info", "limit checkpoint adoption reconciled after a restart", reconciled);
+    }
   }
 
   const reconciler = new Reconciler({
@@ -70,11 +92,19 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       } : {}),
       reviewers: config.reviewers,
       externalReviewers: config.externalReviewers,
+      ...(config.ownerMeshId ? { ownerMeshId: config.ownerMeshId } : {}),
+      ...(config.rereviewFirstDeadlineMs !== undefined ? { rereviewFirstDeadlineMs: config.rereviewFirstDeadlineMs } : {}),
+      ...(config.rereviewSecondDeadlineMs !== undefined ? { rereviewSecondDeadlineMs: config.rereviewSecondDeadlineMs } : {}),
+      staleChangeRequestMs: config.staleChangeRequestMs,
       retryBackoffMs: config.releaseBackoffMs * 2,
     },
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
+    ...(deps.notify ? { notify: deps.notify } : {}),
     now: deps.now,
     log: deps.log,
+    // Both belong to the one `ReconcilerDeps` object: a second constructor argument is silently dropped.
+    ...(deps.contact ? { contact: deps.contact } : {}),
+    ...(deps.ownerMeshId ? { ownerMeshId: deps.ownerMeshId } : {}),
   });
 
   const recordStop = deps.treeRead ? createStopRecorder({ store: deps.store, read: deps.treeRead }) : undefined;
@@ -87,6 +117,13 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     findPublishedPr: async (repo, branch) => (await deps.workGithub.findPullRequest(repo, branch)) !== null,
     validateRevision: validateRevisionFeedback(deps.workGithub, config, deps.store),
     ...(deps.publishFallback ? { publishFallback: deps.publishFallback } : {}),
+    ...(deps.checkpointCommit ? { checkpointCommit: deps.checkpointCommit } : {}),
+    ...(deps.treeRead ? {
+      reconcileCheckpoint: (workId: string) => {
+        const result = reconcileLimitCheckpoints(deps.store, deps.treeRead!, workId);
+        return result.adopted.includes(workId) ? "adopted" as const : "refused" as const;
+      },
+    } : {}),
     ...(recordStop ? { recordStop: (input) => {
       const stop = recordStop(input);
       if (stop.trusted) deps.onTrustedStop?.(input.work, stop);

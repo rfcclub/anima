@@ -9,6 +9,11 @@ import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../too
 export interface MeshJobsPresence {
   meshId(agent: string): string | null;
   inbox(agent: string): { address: string; capability: string } | null;
+  /**
+   * A direct message to another agent's mesh ID (rfcclub/anima#730, #731). Optional: a presence without it still runs
+   * the work loop, but no notice can be delivered, so nothing is waived and no change request stops blocking.
+   */
+  send?(agent: string, input: { target: string; content: string; messageId?: string }): Promise<{ status: number; body?: unknown }>;
 }
 
 export interface StartMeshJobConsumerOptions {
