@@ -539,46 +539,54 @@ export class WorkStore {
     claim: { jobId: string; claimId: string },
     adapter?: string,
     graceMs = 0,
-    switchTo?: { profile: string; provider: string; model: string; reason: string },
+    /** A switch always carries the alternate's caps, so the work record never keeps the old profile's limits. */
+    switchTo?: { profile: string; provider: string; model: string; reason: string; caps: WorkCaps },
     profileCap?: number,
     providerCap?: number,
+    /** The profile and provider the session is about to reserve. A work created before profiles existed has no
+     * `profile`, so it is counted against the profile the caller resolved for it (the default), never against
+     * nothing and never against the wrong provider's plan (issue #740). */
+    target: { profile?: string | null; provider?: string } = {},
   ): ReserveResult {
     return this.db.transaction((): ReserveResult => {
       const w = this.getWork(workId);
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
       // A full profile never blocks the work: it stays queued and spends no session (issue #740).
-      const profile = switchTo?.profile ?? w.profile;
+      const profile = switchTo?.profile ?? target.profile ?? w.profile;
       if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile) >= profileCap) {
         return { ok: false, reason: "profile" };
       }
       // The provider plan is shared by every profile that names it (issue #740): two profiles on one one-request
-      // plan cannot each reserve the one slot.
-      const provider = switchTo?.provider ?? w.provider;
+      // plan cannot each reserve the one slot. The cap belongs to the plan the session will call, not to the
+      // pair stored on a work created before profiles existed.
+      const provider = switchTo?.provider ?? target.provider ?? w.provider;
       if (providerCap !== undefined && this.openSessionsOnProvider(provider) >= providerCap) {
         return { ok: false, reason: "provider" };
       }
-      if (w.sessionsUsed >= w.caps.maxSessions) {
-        this.blockIfOpen(workId, `sessions exhausted (${w.caps.maxSessions} of ${w.caps.maxSessions} used)`);
+      // A switch runs the session under the alternate's caps, and the work keeps them from the same transaction.
+      const caps = switchTo?.caps ?? w.caps;
+      if (w.sessionsUsed >= caps.maxSessions) {
+        this.blockIfOpen(workId, `sessions exhausted (${caps.maxSessions} of ${caps.maxSessions} used)`);
         return { ok: false, reason: "sessions" };
       }
       // A work that has recorded a pull request is in review or revising. Its revise sessions are bounded by
       // sessionWallMs and maxSessions, not by the running total workWallMs, which bounds the start-work sessions
       // before the first publish. (#379: the wall was spent by review rounds and stranded the PR.)
-      const remaining = w.prNumber !== null ? w.caps.sessionWallMs : w.caps.workWallMs - w.execMsUsed;
+      const remaining = w.prNumber !== null ? caps.sessionWallMs : caps.workWallMs - w.execMsUsed;
       if (remaining <= 0) {
         this.blockIfOpen(workId, "execution time limit reached");
         return { ok: false, reason: "time" };
       }
-      const deadlineMs = Math.min(w.caps.sessionWallMs, remaining);
+      const deadlineMs = Math.min(caps.sessionWallMs, remaining);
       const no = w.sessionsUsed + 1;
       const sessionId = id("s");
       // The switch is recorded with the reservation, so a crash can never leave the work moved to the alternate
       // without the event (or the event without the move).
       if (switchTo) {
         this.db.run(
-          "UPDATE works SET profile = ?, provider = ?, model = ?, updated_at = ? WHERE work_id = ?",
-          [switchTo.profile, switchTo.provider, switchTo.model, this.stamp(), workId],
+          "UPDATE works SET profile = ?, provider = ?, model = ?, caps_json = ?, updated_at = ? WHERE work_id = ?",
+          [switchTo.profile, switchTo.provider, switchTo.model, JSON.stringify(caps), this.stamp(), workId],
         );
         this.writeEvent(workId, "profile-switch", {
           from: w.profile, to: switchTo.profile, provider: switchTo.provider, model: switchTo.model, reason: switchTo.reason,
@@ -595,7 +603,7 @@ export class WorkStore {
         [no, w.generation + 1, this.stamp(), workId],
       );
       this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, ...(sessionProfile ? { profile: sessionProfile } : {}) });
-      return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
+      return { ok: true, session: this.mustSession(sessionId), maxIterations: caps.maxIterationsPerSession, deadlineMs };
     })();
   }
 

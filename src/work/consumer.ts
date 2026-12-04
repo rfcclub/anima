@@ -352,12 +352,21 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         target = pinned; // a configured alternate is validated at load; a broken one never moves the work
       }
       if (target.name !== pinned.name) {
-        switchTo = { profile: target.name, provider: target.provider, model: target.model,
+        // The session that starts on the alternate runs, and keeps, the alternate's caps (issue #740): the work
+        // record carries them from the same transaction, so nothing later reads the old profile's limits.
+        switchTo = { profile: target.name, provider: target.provider, model: target.model, caps: target.caps,
           reason: `${pinned.alternateAfter} consecutive provider_error sessions` };
       }
     }
+    // The caps the reservation checks belong to the plan the session will actually call. A work created before
+    // profiles existed has no profile of its own: it is counted against the profile resolved for it (the default),
+    // but against the provider pinned on the work, which may differ from the default profile's provider.
+    const sessionProvider = switchTo?.provider ?? work.provider;
+    const providerCap = config.providerCaps?.[sessionProvider]?.maxConcurrentSessions;
     const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter, executor.handoffGraceMs ?? 0,
-      switchTo, target.maxConcurrentSessions, target.providerMaxConcurrentSessions);
+      // With no profiles configured there is nothing to count the session against: the stored session row keeps
+      // the null profile it has always had (issue #740 backward compatibility).
+      switchTo, target.maxConcurrentSessions, providerCap, { profile: config.profiles ? target.name : null, provider: sessionProvider });
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
       // A full profile or provider plan is not a failure: the work stays queued and the claim goes back, spending

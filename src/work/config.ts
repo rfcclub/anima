@@ -210,29 +210,22 @@ export function profileFor(config: WorkConfig, name?: string | null): {
   alternate?: string;
   alternateAfter: number;
   maxConcurrentSessions?: number;
-  /** The cap of the provider plan this profile runs on, shared with every profile naming the same provider. */
-  providerMaxConcurrentSessions?: number;
 } {
-  const providerPool = (provider: string): number | undefined => config.providerCaps?.[provider]?.maxConcurrentSessions;
   if (!config.profiles) {
     if (name) throw new RangeError(`unknown work profile ${name}`);
-    const pool = providerPool(config.provider);
     return {
       name: "default", provider: config.provider, model: config.model, caps: config.caps, alternateAfter: 0,
-      ...(pool !== undefined ? { providerMaxConcurrentSessions: pool } : {}),
     };
   }
   const wanted = name ?? config.profiles.defaultProfile;
   const profile = config.profiles.profiles[wanted];
   if (!profile) throw new RangeError(`unknown work profile ${wanted}`);
-  const pool = providerPool(profile.provider);
   return {
     name: wanted, provider: profile.provider, model: profile.model,
     caps: resolveCaps(config.caps, profile.caps),
     ...(profile.alternate !== undefined ? { alternate: profile.alternate } : {}),
     alternateAfter: profile.alternateAfter ?? 2,
     ...(profile.maxConcurrentSessions !== undefined ? { maxConcurrentSessions: profile.maxConcurrentSessions } : {}),
-    ...(pool !== undefined ? { providerMaxConcurrentSessions: pool } : {}),
   };
 }
 

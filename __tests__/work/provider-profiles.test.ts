@@ -339,6 +339,100 @@ describe("review follow-ups (issue #740)", () => {
     expect(legacyFallback({ fallback: { provider: "x", model: "y" }, profiles: PROFILES } as never)).toBeUndefined();
   });
 
+  test("a switch to an alternate updates the work's caps_json to the new profile's caps (issue #740)", () => {
+    const s = open();
+    const w = base(s, { issue: 20, profile: "quick" }).work;
+    // quick has maxSessions=5, workWallMs=90_000; steady has maxSessions=3, workWallMs=180_000
+    expect(w.caps.maxSessions).toBe(5);
+    expect(w.caps.workWallMs).toBe(90_000);
+    // the consumer switches with the alternate's resolved caps; the store keeps them in the same transaction
+    const steadyCaps = profileFor(configWithProfiles(), "steady").caps;
+    const r = s.reserveSession(w.workId, { jobId: "j1", claimId: "c1" }, undefined, 0,
+      { profile: "steady", provider: "alpha", model: "alpha-1", caps: steadyCaps, reason: "2 consecutive provider_error sessions" });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const after = s.getWork(w.workId)!;
+    expect(after.profile).toBe("steady");
+    expect(after.caps.maxSessions).toBe(3);
+    expect(after.caps.workWallMs).toBe(180_000);
+    expect(r.maxIterations).toBe(steadyCaps.maxIterationsPerSession);
+  });
+
+  test("legacy works wait for their pinned provider's pool, not the default profile's provider (issue #740)", async () => {
+    const s = open();
+    const body = "approved intent";
+    const digest = issueDigest12(body);
+    // profiles configured, but the legacy row was pinned before profiles existed: its pair is beta, on its own.
+    const config = loadWorkConfig({
+      providerCaps: { beta: { maxConcurrentSessions: 1 } },
+      profiles: { defaultProfile: "steady", profiles: {
+        steady: { provider: "alpha", model: "alpha-1" },
+        quick: { provider: "beta", model: "beta-2" },
+      } },
+    });
+    const legacyId = "w0000000001";
+    s.createWork({ repo: "example/repo", issue: 70, approvedDigest: digest, config: loadWorkConfig({ provider: "beta", model: "beta-2" }), workId: legacyId });
+    const other = s.createWork({ repo: "example/repo", issue: 71, approvedDigest: digest, config, profile: "quick", workId: "w0000000002" }).work;
+    expect(s.reserveSession(other.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, undefined, undefined, 1).ok).toBe(true);
+    const started: string[] = [];
+    let released = 0;
+    const handler = createWorkHandler({
+      store: s,
+      executor: { ready: () => ({ ok: true as const }), async runSession(input: { work: { provider: string } }) {
+        started.push(input.work.provider); return { stopCause: "max_reached" as const, iterations: 1, execMs: 1, cessation: "proven" as const };
+      } },
+      github: { async issue() { return { title: "t", body, labels: [] }; }, async pullRequest() { throw new Error("unused"); },
+        async diff() { throw new Error("unused"); }, async reviews() { return []; } } as never,
+      heartbeatMs: 10_000, config,
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+    });
+    const outcome = await handler.run({
+      worker: "finn", claim: { id: "claim-1", jobId: "job-1" } as never,
+      job: { id: "job-1", type: "start-work", target: { repo: "example/repo", kind: "issue", number: 70 }, workRef: `${legacyId}.${digest}` } as never,
+      jobs: { release: async () => { released += 1; return {}; } } as never,
+    });
+    // the legacy session would run on beta, whose one-request plan is taken: it stays queued, unfailed, unwritten
+    expect(outcome).toEqual({ kind: "release" });
+    expect(released).toBe(0); // runOne releases through its outcome, not the jobs port
+    expect(started).toEqual([]);
+    expect(s.getWork(legacyId)!.sessionsUsed).toBe(0);
+    expect(s.getWork(legacyId)!.state).toBe("queued");
+  });
+
+  test("legacy works count against the default profile's concurrency cap (issue #740)", async () => {
+    const s = open();
+    const body = "approved intent";
+    const digest = issueDigest12(body);
+    const config = loadWorkConfig({
+      profiles: { defaultProfile: "steady", profiles: {
+        steady: { provider: "alpha", model: "alpha-1", maxConcurrentSessions: 1 },
+      } },
+    });
+    const legacyId = "w0000000003";
+    s.createWork({ repo: "example/repo", issue: 72, approvedDigest: digest, config: loadWorkConfig({ provider: "alpha", model: "alpha-1" }), workId: legacyId });
+    const busy = s.createWork({ repo: "example/repo", issue: 73, approvedDigest: digest, config, workId: "w0000000004" }).work;
+    expect(s.reserveSession(busy.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, undefined, 1).ok).toBe(true);
+    const started: string[] = [];
+    const handler = createWorkHandler({
+      store: s,
+      executor: { ready: () => ({ ok: true as const }), async runSession(input: { work: { provider: string } }) {
+        started.push(input.work.provider); return { stopCause: "max_reached" as const, iterations: 1, execMs: 1, cessation: "proven" as const };
+      } },
+      github: { async issue() { return { title: "t", body, labels: [] }; }, async pullRequest() { throw new Error("unused"); },
+        async diff() { throw new Error("unused"); }, async reviews() { return []; } } as never,
+      heartbeatMs: 10_000, config,
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+    });
+    const outcome = await handler.run({
+      worker: "finn", claim: { id: "claim-1", jobId: "job-1" } as never,
+      job: { id: "job-1", type: "start-work", target: { repo: "example/repo", kind: "issue", number: 72 }, workRef: `${legacyId}.${digest}` } as never,
+      jobs: { release: async () => ({}) } as never,
+    });
+    expect(outcome).toEqual({ kind: "release" });
+    expect(started).toEqual([]);
+    expect(s.getWork(legacyId)!.sessionsUsed).toBe(0);
+  });
+
   test("a label read that was unavailable is retried before the default is pinned", async () => {
     const store = open();
     let lookup = 0;

@@ -176,6 +176,16 @@ describe("loadMeshJobsConfig", () => {
       expect(loadMeshJobsConfig(path)!.work!.providerCaps).toEqual({ kourier: { maxConcurrentSessions: 1 } });
     });
 
+    test("a bad pool is named providerCaps even when profiles are present (issue #740)", () => {
+      // Both maps present and only the pool bad: the report must name the pool, not the profiles.
+      write(work({
+        defaultProfile: "steady",
+        profiles: { steady: { provider: "kourier", model: "m" } },
+        providerCaps: { kourier: { maxConcurrentSessions: 0 } },
+      }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.providerCaps/);
+    });
+
     test("a pool is validated with the profiles it belongs to", () => {
       write(work({ providerCaps: { kourier: { maxConcurrentSessions: 0 } } }));
       expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.providerCaps/);

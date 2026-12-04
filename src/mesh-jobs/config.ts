@@ -284,18 +284,23 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   // Named profiles (issue #740): the same validation the work config uses, so a bad profile is refused here.
   let profiles: WorkProfiles | undefined;
   let providerCaps: Record<string, WorkProviderCaps> | undefined;
-  if (raw.profiles !== undefined || raw.defaultProfile !== undefined || raw.providerCaps !== undefined) {
+  // Each map is validated on its own, so a bad profile is reported as `profiles` and a bad pool as `providerCaps`
+  // even when both are present (issue #740).
+  if (raw.profiles !== undefined || raw.defaultProfile !== undefined) {
     try {
-      const loaded = loadWorkConfig({
+      profiles = loadWorkConfig({
         ...(caps !== undefined ? { caps } : {}),
-        ...(raw.profiles !== undefined || raw.defaultProfile !== undefined
-          ? { profiles: { defaultProfile: raw.defaultProfile, profiles: raw.profiles } as unknown as WorkProfiles } : {}),
-        ...(raw.providerCaps !== undefined ? { providerCaps: raw.providerCaps as Record<string, WorkProviderCaps> } : {}),
-      });
-      profiles = loaded.profiles;
-      providerCaps = loaded.providerCaps;
+        profiles: { defaultProfile: raw.defaultProfile, profiles: raw.profiles } as unknown as WorkProfiles,
+      }).profiles;
     } catch {
-      fail(raw.profiles !== undefined || raw.defaultProfile !== undefined ? "profiles" : "providerCaps");
+      fail("profiles");
+    }
+  }
+  if (raw.providerCaps !== undefined) {
+    try {
+      providerCaps = loadWorkConfig({ providerCaps: raw.providerCaps as Record<string, WorkProviderCaps> }).providerCaps;
+    } catch {
+      fail("providerCaps");
     }
   }
   const authorActor = text("authorActor");
