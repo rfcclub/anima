@@ -8,10 +8,11 @@ import type { WorkJobHandler } from "../mesh-jobs/consumer";
 import type { GitHubReader } from "../mesh-jobs/consumer";
 import type { ConsumerLog } from "../mesh-jobs/consumer";
 import { createWorkHandler, type SessionExecutor, type StopCause } from "./consumer";
+import { createSessionTelemetryRecorder, sessionCostReader, type SessionCost, type SessionTelemetryInput } from "./telemetry";
 import { loadWorkConfig } from "./config";
 import { authorActorFor, authorActorsByAgent, readReviews, type WorkGitHub } from "./evidence";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
-import type { StopRecord, WorkRecord, WorkStore } from "./store";
+import type { SessionTelemetry, StopRecord, WorkRecord, WorkStore } from "./store";
 import { checkContinuation, createStopRecorder, recordInterruptedStops, type TreeRead } from "./stops";
 
 export interface WorkRuntimeDeps {
@@ -28,6 +29,13 @@ export interface WorkRuntimeDeps {
   treeRead?: TreeRead;
   onTrustedStop?: (work: WorkRecord, stop: StopRecord) => void;
   /** Host-side publish safety net; absent keeps the old behavior. */
+  /**
+   * The commit a work branched from, for the commits and files its sessions added (production: `hostBaseSha`). With it
+   * every ended session also gets a telemetry record (rfcclub/anima#715); absent, sessions record no tree facts.
+   */
+  baseSha?: (work: WorkRecord) => string | null;
+  /** Reads one session's cost-ledger rows. Defaults to the local cost database; a test injects a fake. */
+  readSessionCost?: (workId: string, sessionNo: number) => SessionCost | null;
   publishFallback?: (input: {
     work: WorkRecord;
     kind: "start-work" | "revise";
@@ -44,13 +52,53 @@ export interface WorkRuntime {
   reconciler: Reconciler;
 }
 
+/** Records telemetry for a session a restart closed, so crash recovery leaves a record too. */
+function recordRecoveredTelemetry(
+  store: WorkStore,
+  record: (input: SessionTelemetryInput) => SessionTelemetry | null,
+  sessions: Array<{ workId: string; sessionId: string; no: number }>,
+  done: Set<string>,
+): void {
+  for (const session of sessions) {
+    if (done.has(session.sessionId)) continue;
+    const work = store.getWork(session.workId);
+    const closed = store.getSession(session.sessionId);
+    if (!work || !closed || !closed.endedAt) continue;
+    // An interrupted session is recorded as what it was: the adapter it ran, the kind it was reserved for, and a
+    // stop cause of `unknown`. The kind lives in the session ledger, so a revise recovered after a crash stays a revise.
+    record({
+      work, session: closed, adapter: store.sessionAdapter(session.sessionId) ?? "loop",
+      kind: closed.kind, model: work.model,
+    });
+  }
+}
+
 export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDeps): WorkRuntime {
+  // Every ended session leaves one local telemetry record (rfcclub/anima#715). Recording rides inside the handler:
+  // a failure is logged and the session's own result is untouched. Built first so recovery records its sessions too.
+  const recordTelemetry = createSessionTelemetryRecorder({
+    store: deps.store,
+    readCost: deps.readSessionCost ?? sessionCostReader(),
+    ...(deps.treeRead ? { read: deps.treeRead } : {}),
+    ...(deps.baseSha ? { baseSha: deps.baseSha } : {}),
+    log: deps.log,
+  });
+  const recoveredSessions: Array<{ workId: string; sessionId: string; no: number }> = [];
   // A process that died mid-session leaves it open. Charge it in full before anything new can start.
   const recovered = deps.store.recoverOpenSessions();
   if (recovered.length > 0) deps.log("info", "work sessions left open by a restart were charged in full", { sessions: recovered.length });
+  recoveredSessions.push(...recovered);
   if (deps.treeRead) {
+    // Read before the interrupted records are written: these are the sessions the restart closed without one, and
+    // they carry no telemetry record either.
+    recoveredSessions.push(...deps.store.unrecordedEndedSessions());
     const interrupted = recordInterruptedStops(deps.store);
     if (interrupted.length > 0) deps.log("info", "interrupted sessions recorded after a restart", { sessions: interrupted.length });
+  }
+  try {
+    recordRecoveredTelemetry(deps.store, recordTelemetry, recoveredSessions, new Set());
+  } catch (error) {
+    deps.log("error", "recovered session telemetry failed", { error: error instanceof Error ? error.message : String(error) });
   }
 
   const reconciler = new Reconciler({
@@ -86,6 +134,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     findPublishedPr: async (repo, branch) => (await deps.workGithub.findPullRequest(repo, branch)) !== null,
     validateRevision: validateRevisionFeedback(deps.workGithub, config, deps.store),
     ...(deps.publishFallback ? { publishFallback: deps.publishFallback } : {}),
+    recordSessionTelemetry: (input: SessionTelemetryInput) => recordTelemetry(input),
     ...(recordStop ? { recordStop: (input) => {
       const stop = recordStop(input);
       if (stop.trusted) deps.onTrustedStop?.(input.work, stop);

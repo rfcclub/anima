@@ -114,6 +114,8 @@ describe("reconciler acceptance", () => {
     const w = store.getWork(workId)!;
     expect(w.state).toBe("blocked");
     expect(w.blockedReason).toContain("reconcil");
+    // A merge without an approval is a recoverable block, not a closed work.
+    expect(store.getOutcomeTelemetry(workId)!.state).toBe("blocked");
     expect(mesh.confirmed).toEqual([]);
   });
 
@@ -123,6 +125,10 @@ describe("reconciler acceptance", () => {
     await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("blocked");
     expect(store.getWork(workId)!.blockedReason).toContain("closed without merge");
+    // The work is over: one outcome record, marked closed rather than a recoverable blocked snapshot.
+    expect(store.getOutcomeTelemetry(workId)).toMatchObject({
+      state: "closed", reason: "pull request #12 closed without merge",
+    });
   });
 
   test("an open pull request stays in review whatever else happens; the model saying done does not accept it", async () => {

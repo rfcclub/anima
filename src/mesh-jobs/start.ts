@@ -1,9 +1,13 @@
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { MeshJobsClient } from "./client";
 import { loadMeshJobsConfig } from "./config";
 import { MeshJobConsumer, type ConsumerLog, type TurnRunner, type WorkJobHandler } from "./consumer";
 import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
+
+/** How often the scheduled lane report checks its wall-clock slot; it fires at most once a day. */
+const LANE_REPORT_POLL_MS = 5 * 60_000;
 
 /** The part of the server's mesh presence the workers need (rfcclub/anima#103). */
 export interface MeshJobsPresence {
@@ -30,7 +34,7 @@ export function intentReviewEnv(intent?: IntentTarget): Record<string, string | 
  * The reviewer path used by request-review.sh: `anima talk --permission auto`
  * in a child process, killed when the consumer aborts the turn.
  */
-export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", "dist", "cli.js"), log?: ConsumerLog): TurnRunner {
+export function cliTurnRunner(cliPath = join(homedir(), ".anima", "dist", "cli.js"), log?: ConsumerLog): TurnRunner {
   return async ({ agent, message, signal, provider, model, profile, repo, intent }) => {
     // The message goes through stdin: a long diff would exceed Linux's per-argument limit.
     const reviewModel = provider && model ? ["--provider", provider, "--model", model] : [];
@@ -142,6 +146,17 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     // parts cannot be built the consumer still starts for reviews and hands work jobs back untouched.
     const work = config.work;
     const timers: Array<ReturnType<typeof setInterval>> = [];
+    // homedir(), not process.env.HOME: an unset HOME must not write the marker into a literal "~" directory.
+    const markerPath = join(homedir(), ".anima", "staging", ".work-lane-report.json");
+    const sendLaneReport = async (text: string): Promise<void> => {
+      if (!work.ownerMeshId) {
+        log("info", "work lane telemetry report", { report: text });
+        return;
+      }
+      const { runMeshTool } = await import("../mesh-a2a/agent-tools");
+      const answer = await runMeshTool("mesh_send", { to: work.ownerMeshId, content: text }, work.enqueuer);
+      if (answer.startsWith("Error")) throw new Error(answer.slice(0, 200));
+    };
     let stopped = false;
     let stopPipeline: (() => void) | null = null;
     let approvalLabel = "orca:approved";
@@ -173,6 +188,18 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           void reconcile!().catch((error) => log("error", "work reconcile failed", { error: error instanceof Error ? error.message : String(error) })).finally(() => { running = false; });
         }, work.reconcileIntervalMs));
       }
+      // The lane report (rfcclub/anima#715): the same windowed report the CLI and the API serve, sent to the owner
+      // once a day on the fleet's wall-clock gate. A missing ownerMeshId writes it to the log; a failure is logged
+      // and never affects the lane.
+      timers.push(setInterval(() => {
+        void (async () => {
+          const { runLaneReportIfDue } = await import("../work/lane-report-job");
+          const { resolveWorkDbPath } = await import("../work/store");
+          await runLaneReportIfDue({
+            dbPath: resolveWorkDbPath(), markerPath, log, send: sendLaneReport,
+          });
+        })().catch((error) => log("error", "work lane report failed", { error: error instanceof Error ? error.message : String(error) }));
+      }, LANE_REPORT_POLL_MS));
       if (handler) {
         try {
           const { defaultPipelineConfigPath, startPipeline } = await import("./pipeline");

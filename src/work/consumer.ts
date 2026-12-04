@@ -17,6 +17,7 @@ import { loadWorkConfig, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
 import type { SessionRecord, WorkRecord, WorkStore } from "./store";
 import type { StopInput } from "./stops";
+import type { SessionTelemetryInput } from "./telemetry";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 
 /** A heartbeat request got no answer within its timeout. */
@@ -109,6 +110,11 @@ export interface WorkHandlerDeps {
   }>;
   /** Writes the session's stop record (rfcclub/anima#238 AC-8). Absent keeps the old behavior. */
   recordStop?: (input: StopInput) => unknown;
+  /**
+   * Writes the session's telemetry record (rfcclub/anima#715). Called once per ended session; it must never throw
+   * and never change the outcome, so a failure only shows up in the log.
+   */
+  recordSessionTelemetry?: (input: SessionTelemetryInput) => unknown;
   /** External workers may continue only from a trusted checkpoint. */
   continuation?: (work: WorkRecord) => { ok: true } | { ok: false; reason: string };
   now?: () => number;
@@ -285,7 +291,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       const continuation = deps.continuation?.(work) ?? { ok: false as const, reason: "continuation check unavailable" };
       if (!continuation.ok) return blockWork(work.workId, continuation.reason);
     }
-    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter, executor.handoffGraceMs ?? 0);
+    const kind = job.type === "revise" ? "revise" : "start-work";
+    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, kind }, adapter, executor.handoffGraceMs ?? 0);
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
       return failed;
@@ -305,6 +312,19 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         log("error", "work stop record failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
         blockWork(work.workId, "stop record could not be written");
         return false;
+      }
+    };
+
+    // Telemetry never blocks the session: the recorder logs and swallows its own failures.
+    const writeTelemetry = (): void => {
+      if (!deps.recordSessionTelemetry) return;
+      const closed = store.getSession(reserved.session.sessionId) ?? reserved.session;
+      try {
+        deps.recordSessionTelemetry({
+          work, session: closed, adapter, kind, model: work.model,
+        });
+      } catch (error) {
+        log("error", "work session telemetry failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
       }
     };
 
@@ -358,6 +378,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       clearTimeout(deadline);
       await settle();
       store.closeSession(reserved.session.sessionId, { iterations: work.caps.maxIterationsPerSession, execMs: reserved.deadlineMs, stopCause: "executor-error" });
+      writeTelemetry();
       const recorded = writeStop({ stopCause: "executor-error", cessation: "unproven", cessationCheck: "executor-error" });
       // Cessation is unknown, so the work stays blocked here whatever else happened; but when the lease is gone
       // (the abort may be why the executor failed) the claim is no longer ours to report on.
@@ -376,6 +397,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       result = { ...result, stopCause: "deadline" };
     }
     store.closeSession(reserved.session.sessionId, { iterations: result.iterations, execMs: result.execMs, stopCause: result.stopCause });
+    writeTelemetry();
     const closedWork = store.getWork(work.workId);
     const limitTerminal = job.type === "start-work" &&
       (result.stopCause === "deadline" || result.stopCause === "max_reached") && Boolean(closedWork) &&

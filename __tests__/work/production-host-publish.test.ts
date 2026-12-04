@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildHostPublish, hostBaseSha } from "../../src/work/production";
+import { buildHostPublish, hostBaseSha, optionalBaseSha } from "../../src/work/production";
 import type { Publisher } from "../../src/work/publish";
 import type { WorkRecord } from "../../src/work/store";
 
@@ -34,5 +34,21 @@ describe("hostBaseSha", () => {
     for (const bad of ["master", "abc123", `${"g".repeat(40)}`, `${"a".repeat(41)}`, ""]) {
       expect(() => hostBaseSha(() => bad)(work)).toThrow("not a commit id");
     }
+  });
+});
+
+describe("optionalBaseSha", () => {
+  test("passes the host's recorded base through, so production records tree facts", () => {
+    const read = optionalBaseSha(hostBaseSha(() => `${"a".repeat(40)}\n`));
+    expect(read(work)).toBe("a".repeat(40));
+  });
+
+  test("a work without a trusted base yields null instead of throwing", () => {
+    const read = optionalBaseSha(hostBaseSha(() => { throw new Error("ENOENT"); }));
+    expect(read(work)).toBeNull();
+  });
+
+  test("a recorded value that is not a commit id yields null, never a guess", () => {
+    expect(optionalBaseSha(hostBaseSha(() => "master"))(work)).toBeNull();
   });
 });
