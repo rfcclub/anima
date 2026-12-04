@@ -62,3 +62,28 @@ test("abort inside the client factory does not start the new client", async () =
   const outcome = await manager.start(controller.signal).then(() => "resolved", (error) => error.name);
   expect({ outcome, started }).toEqual({ outcome: "AbortError", started: [] });
 });
+
+test("an abort stops each started client exactly once, however the cleanup paths interleave (rfcclub/anima#680 review)", async () => {
+  const controller = new AbortController();
+  let entered = () => {};
+  const waiting = new Promise<void>((resolve) => { entered = resolve; });
+  const stopped: string[] = [];
+  const manager = new McpManager([
+    { name: "first", command: "unused", args: [] },
+    { name: "second", command: "unused", args: [] },
+  ], {
+    clientFactory: ({ name }) => ({
+      async start() { if (name === "first") { entered(); controller.abort(); } return true; },
+      async listTools() { return []; },
+      async stop() { stopped.push(name); },
+      async callTool() { return {}; },
+    }),
+  });
+  const attempt = manager.start(controller.signal);
+  await waiting;
+  await expect(attempt).rejects.toThrow();
+  expect(stopped).toEqual(["first"]);
+  // An explicit stop after the aborted start stays a no-op: the cleanup is single-flight.
+  await manager.stop();
+  expect(stopped).toEqual(["first"]);
+});

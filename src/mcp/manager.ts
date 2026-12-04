@@ -90,10 +90,20 @@ export class McpManager {
     return route.client.callTool(name, input);
   }
 
+  /** Set while a stop is running: an abort listener and the catch path both call stop, and both must observe one
+   *  cleanup (rfcclub/anima#680 review) — the second caller awaits the first instead of stopping clients twice. */
+  private stopping: Promise<void> | null = null;
+
   async stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
     const clients = this.clients.splice(0);
     this.tools.splice(0);
     this.routes.clear();
-    await Promise.all(clients.map((client) => client.stop()));
+    this.stopping = Promise.all(clients.map((client) => client.stop())).then(() => undefined, (error) => {
+      this.stopping = null;
+      throw error;
+    });
+    await this.stopping;
+    this.stopping = null;
   }
 }
