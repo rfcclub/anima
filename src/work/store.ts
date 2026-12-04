@@ -993,6 +993,17 @@ export class WorkStore {
   }
 
   /**
+   * Whether the work has a provided session that is still open (anima #741). A checkpoint returns the work to
+   * `checkpointed`, which is reservable, so the state alone does not say the work is free: this does.
+   */
+  openProvidedSession(workId: string): boolean {
+    const row = this.db.query(
+      "SELECT COUNT(*) AS n FROM work_sessions WHERE work_id = ? AND adapter = 'provided' AND ended_at IS NULL",
+    ).get(workId) as { n: number };
+    return row.n > 0;
+  }
+
+  /**
    * Reserves a provided session: it is fenced by the claim and the work's current generation, counted against the
    * provided caps only (`maxSessionsPerWork`), and never against the work's session or wall allowance. A work
    * without a lane value is an `anima` work and refuses a provided session.
@@ -1006,6 +1017,10 @@ export class WorkStore {
       if (!w) return { ok: false, reason: "no-work" };
       if (w.lane !== "provided") return { ok: false, reason: "state" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
+      // A provided session that is still open owns the work. A checkpoint returns the work to `checkpointed`, which is
+      // reservable, so the state alone would let a second claimer start a parallel provided session on the same work;
+      // recovery closes the row it ended, and this check fences any open one either way (anima #741).
+      if (this.openProvidedSession(workId)) return { ok: false, reason: "state" };
       const used = this.providedSessionsUsed(workId);
       if (used >= caps.maxSessionsPerWork) {
         this.blockIfOpen(workId, `provided sessions exhausted (${used} of ${caps.maxSessionsPerWork} used)`);

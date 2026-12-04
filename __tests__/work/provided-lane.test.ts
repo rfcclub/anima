@@ -374,6 +374,49 @@ describe("a provided session the host lost", () => {
     const handoff = store.listEvents(work.workId).find((event) => event.kind === "provided-handoff")!;
     expect(handoff.detail).toMatchObject({ head: HEAD_1, note: "done: parser. next: tests." });
   });
+
+  test("a recovered provided session reserves nothing after the crash: it is closed and still counts", () => {
+    const work = providedWork();
+    const caps = parseProvidedCaps({ maxSilentMs: 60_000, maxSessionsPerWork: 2 });
+    const reserved = store.reserveProvidedSession(work.workId, { jobId: "job-1", claimId: "c1" }, caps);
+    if (!reserved.ok) throw new Error("session not reserved");
+    store.recoverOpenSessions();
+
+    // Recovery ends the row, so the work may be claimed again, and the recovered session still counts against the cap.
+    expect(store.listSessions(work.workId).every((session) => session.endedAt !== null)).toBe(true);
+    expect(store.providedSessionsUsed(work.workId)).toBe(1);
+    const next = store.reserveProvidedSession(work.workId, { jobId: "job-2", claimId: "c2" }, caps);
+    expect(next.ok).toBe(true);
+  });
+});
+
+describe("one provided session at a time", () => {
+  test("a work whose provided session is still open is not reserved for a second claimer", () => {
+    const work = providedWork();
+    const caps = parseProvidedCaps({ maxSilentMs: 60_000, maxSessionsPerWork: 3 });
+    const first = store.reserveProvidedSession(work.workId, { jobId: "job-1", claimId: "c1" }, caps);
+    if (!first.ok) throw new Error("session not reserved");
+    // A checkpoint returns the work to `checkpointed`, which is reservable: the open session must still fence it.
+    expect(store.recordCheckpoint({
+      workId: work.workId, sessionId: first.session.sessionId, generation: first.session.generation,
+      head: HEAD_1, note: "still working",
+    })).not.toBeNull();
+
+    const second = store.reserveProvidedSession(work.workId, { jobId: "job-2", claimId: "c2" }, caps);
+    expect(second).toEqual({ ok: false, reason: "state" });
+    expect(store.listSessions(work.workId)).toHaveLength(1);
+  });
+
+  test("the fence still lets a claimer continue once the open session ended", () => {
+    const work = providedWork();
+    const caps = parseProvidedCaps({ maxSilentMs: 60_000, maxSessionsPerWork: 3 });
+    const first = store.reserveProvidedSession(work.workId, { jobId: "job-1", claimId: "c1" }, caps);
+    if (!first.ok) throw new Error("session not reserved");
+    store.closeSession(first.session.sessionId, { iterations: 0, execMs: 0, stopCause: "out_of_budget" });
+
+    const next = store.reserveProvidedSession(work.workId, { jobId: "job-2", claimId: "c2" }, caps);
+    expect(next.ok).toBe(true);
+  });
 });
 
 describe("lane boundaries", () => {
