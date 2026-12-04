@@ -50,7 +50,7 @@ export interface WorkRecord {
 export interface OutboxEntry {
   key: string;
   workId: string;
-  purpose: "review" | "revise" | "confirm";
+  purpose: "review" | "revise" | "confirm" | "contact" | "owner-notice";
   payload: unknown;
   status: "pending" | "done";
   attempts: number;

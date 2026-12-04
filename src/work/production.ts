@@ -293,5 +293,42 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     publishFallback, treeRead: gitInTree, checkpointCommit,
     ...(notify ? { notify } : {}),
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),
+    // The work loop's own inbox, which the operator reads; without it the owner is never told and nothing is waived.
+    // Read at each notice, not once at startup: the presence may register the loop's inbox after the runtime is built
+    // (rfcclub/anima#734 review). Until it has, no owner notice is delivered and nothing is waived.
+    ownerMeshId: () => input.presence.meshId(config.enqueuer),
+    contact: async ({ meshId, content, messageId }) => {
+      // Sent as the enqueuer agent, the identity that holds the work loop's Mesh registration (issue 731). A presence
+      // without a sender cannot deliver anything: that must fail closed and be retried, never count as a notice.
+      const send = input.presence.send;
+      if (!send) throw new Error("mesh contact was not delivered: the presence has no sender");
+      const reply = await send.call(input.presence, config.enqueuer, { target: meshId, content, messageId });
+      if (reply && typeof reply === "object" && "status" in reply && Number(reply.status) >= 400) {
+        throw new Error(`mesh contact was not delivered (${String((reply as { status: unknown }).status)})`);
+      }
+      const status = meshSendTargetStatus(reply, meshId);
+      if (status !== "accepted") {
+        throw new Error(`mesh contact was not delivered (${status ?? "no per-target result"})`);
+      }
+    },
   });
+}
+
+/**
+ * The per-target status a Mesh send reply carries for `meshId` (rfcclub/anima#734 review). HTTP success only means the
+ * gateway took the request; `unavailable` (offline or unknown) is not a notice. `accepted` is the strongest delivery
+ * evidence the Mesh send protocol gives, so the caller treats anything else, or a missing result, as not delivered.
+ */
+export function meshSendTargetStatus(reply: unknown, meshId: string): string | null {
+  const body = reply && typeof reply === "object" ? (reply as { body?: unknown }).body : undefined;
+  const results = body && typeof body === "object" ? (body as { results?: unknown }).results : undefined;
+  if (!results || typeof results !== "object") return null;
+  const table = results as Record<string, unknown>;
+  // Mesh IDs are compared without case: the gateway may key the result in a different case from the target it was
+  // sent (rfcclub/anima#734 review), and a missed match would retry an accepted contact forever.
+  const wanted = meshId.toLowerCase();
+  const key = meshId in table ? meshId : Object.keys(table).find((candidate) => candidate.toLowerCase() === wanted);
+  const entry = key === undefined ? undefined : table[key];
+  const status = entry && typeof entry === "object" ? (entry as { status?: unknown }).status : undefined;
+  return typeof status === "string" ? status : null;
 }

@@ -7,7 +7,7 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { WorkStore } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
-import { decideAcceptance, type PullRequestInfo, type ReviewInfo, type WorkGitHub } from "../../src/work/evidence";
+import { anyCurrentChangeRequest, decideAcceptance, readReviews, type PullRequestInfo, type ReviewInfo, type WorkGitHub } from "../../src/work/evidence";
 
 const HEAD = "a".repeat(40);
 const OLD = "9".repeat(40);
@@ -182,5 +182,57 @@ describe("reconciler acceptance", () => {
     await reconciler.tick();
     await reconciler.tick();
     expect(mesh.confirmed.length).toBe(2);
+  });
+});
+
+describe("anyCurrentChangeRequest", () => {
+  test.each([
+    ["newest first", (list: ReviewInfo[]) => list],
+    ["oldest first", (list: ReviewInfo[]) => [...list].reverse()],
+  ])("the newest review per reviewer decides whatever the order GitHub returned (%s)", async (_name, order) => {
+    const reviews = order([
+      rev({ id: 1, state: "APPROVED" }),
+      rev({ id: 2, state: "CHANGES_REQUESTED" }),
+    ]);
+    expect(anyCurrentChangeRequest(reviews, CTX)?.id).toBe(2);
+    expect(anyCurrentChangeRequest(order([rev({ id: 1 }), rev({ id: 2, state: "APPROVED" })]), CTX)).toBeNull();
+  });
+
+  test("a change request on an older head is not a current one", () => {
+    expect(anyCurrentChangeRequest([rev({ state: "CHANGES_REQUESTED", commitId: OLD })], CTX)).toBeNull();
+    // the older head never shadows the newer review either, whatever order it arrives in
+    expect(anyCurrentChangeRequest([
+      rev({ id: 3, state: "CHANGES_REQUESTED", commitId: OLD }),
+      rev({ id: 1, state: "APPROVED" }),
+    ], CTX)).toBeNull();
+  });
+
+  test("a review of a head that only shares a prefix belongs to history, never to this head", () => {
+    // Same length and the same leading characters as HEAD, but another commit: a prefix match would make it "current".
+    const near = `${"a".repeat(39)}b`;
+    const reading = readReviews([rev({ commitId: near })], CTX);
+    expect(reading.approvals).toEqual([]);
+    expect(reading.stale.map((r) => r.id)).toEqual([1]);
+    // Its change request is history as well, so it neither blocks this head nor can it be waived for it.
+    expect(anyCurrentChangeRequest([rev({ state: "CHANGES_REQUESTED", commitId: near })], CTX)).toBeNull();
+    // A shortened head is not this head either: only the full SHA identifies it.
+    expect(readReviews([rev({ commitId: HEAD.slice(0, 7) })], CTX).approvals).toEqual([]);
+  });
+
+  test("the author's own review and an ignored reviewer never block", () => {
+    expect(anyCurrentChangeRequest([rev({ authorLogin: "finn-gotako[bot]", state: "CHANGES_REQUESTED" })], CTX)).toBeNull();
+    expect(anyCurrentChangeRequest([rev({ state: "CHANGES_REQUESTED" })], { ...CTX, ignored: ["Cleo-Gotako[bot]"] })).toBeNull();
+  });
+
+  test("readReviews reads the same head and the same newest review per reviewer", () => {
+    const reading = readReviews([
+      rev({ id: 5, state: "APPROVED", authorLogin: "pia-gotako[bot]" }),
+      rev({ id: 7, state: "CHANGES_REQUESTED", commitId: OLD }),
+      rev({ id: 2, state: "CHANGES_REQUESTED" }),
+      rev({ id: 4, state: "APPROVED" }),
+    ], CTX);
+    expect(reading.standingChanges).toEqual([]);
+    expect(reading.approvals.map((r) => r.id).sort()).toEqual([4, 5]);
+    expect(reading.stale.map((r) => r.id)).toEqual([7]);
   });
 });

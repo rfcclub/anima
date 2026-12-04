@@ -11,10 +11,10 @@
 import { HIGH_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
 import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
-import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGreen, decideAcceptance, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGreen, decideAcceptance, readReviews, staleChangeRequests, verifyPullRequest, type WorkGitHub } from "./evidence";
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
-import type { PullRequestInfo, ReviewInfo } from "./evidence";
+import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
 import type { OutboxEntry, WorkRecord, WorkStore } from "./store";
 
 /** Above start-work jobs (-10): a pull request that is waiting for its author is finished before new work starts. */
@@ -61,6 +61,13 @@ export interface ReconcilerConfig {
   rereviewSecondDeadlineMs?: number;
   /** Outside reviewers whose standing change request starts a revise; never counted as approvals. */
   externalReviewers?: string[];
+  /**
+   * How long a reviewer may stay silent about the current head after a contact about that head was confirmed
+   * delivered before its standing change request stops blocking the merge (rfcclub/anima#731). Default two hours. A
+   * change request from a login outside `reviewers` is never ignored, and one with no confirmed contact is never
+   * waived.
+   */
+  staleChangeRequestMs?: number;
   retryBackoffMs: number;
 }
 
@@ -73,9 +80,23 @@ export interface ReconcilerDeps {
   config: ReconcilerConfig;
   now?: () => number;
   log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
+  /**
+   * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
+   * to look again, and once more to tell the owner a request is being treated as unanswered. Absent: nothing can be
+   * delivered, so no change request is ever waived and the standing one keeps blocking (fail closed).
+   */
+  contact?: (input: { meshId: string; content: string; messageId: string }) => Promise<void>;
+  /**
+   * The mesh ID that receives the owner's notices (issue 731): the work loop's own inbox, which the operator reads.
+   * Absent: no owner notice can be delivered, so no change request is ever waived. A function is read at each notice,
+   * so an inbox that was not registered yet when the runtime was built is used once it is (rfcclub/anima#734 review).
+   */
+  ownerMeshId?: string | (() => string | null | undefined);
 }
 
 const DAY_MS = 24 * 3_600_000;
+/** Two hours, the default the spec confirms for issue 731. */
+const DEFAULT_STALE_CHANGE_REQUEST_MS = 7_200_000;
 
 export class Reconciler {
   private readonly now: () => number;
@@ -135,7 +156,7 @@ export class Reconciler {
   }
 
   private async observe(work: WorkRecord): Promise<void> {
-    const { store, github, config } = this.deps;
+    const { store, github } = this.deps;
     const pr = await github.pullRequest(work.repo, work.prNumber!);
     if (pr.merged || pr.state !== "open") {
       await this.settle(work, pr);
@@ -162,35 +183,245 @@ export class Reconciler {
     // includes the head, so this is idempotent and a send that failed is retried on the next tick (rfcclub/anima#730).
     if (isNotifiablePullRequest(pr)) await this.notifyHeadChange(work, pr, loadReviews);
     if (work.prHead && pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) return;
-    if (work.state !== "in-review") return;
+    // A work stays in `revising` while its author has not answered a live change request. An unanswered one that
+    // stopped blocking (issue 731) still lets the merge gate below run on the head nobody touched.
+    if (work.state !== "in-review" && work.state !== "revising") return;
     const authorActor = this.requireAuthorActor(work);
     const reviews = await loadReviews();
-    const reviewerLogins = config.reviewers.map((r) => r.login);
-    const reading = readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins });
-    // A listed outside reviewer can ask for changes (it starts a revise) but never approves for the merge.
-    const standingChanges = (config.externalReviewers?.length ?? 0) > 0
-      ? readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins: [...reviewerLogins, ...config.externalReviewers!] }).standingChanges
-      : reading.standingChanges;
-    if (standingChanges.length > 0) {
+    const { reading, allStanding } = this.readHead(reviews, pr.headSha, authorActor);
+    const before = this.waivable(work.workId, pr.headSha, allStanding);
+    // A standing request from a configured reviewer is put to that reviewer directly, once per head, through the
+    // durable outbox. Only a confirmed delivery starts the clock, so this is an ask, not yet evidence of a notice.
+    // A request this pass already treats as unanswered was asked once: asking again on every tick is pure churn.
+    const alreadyIgnored = new Set(before.ignored.map((review) => review.authorLogin.toLowerCase()));
+    this.askReviewers(work, pr, allStanding.filter((review) => !alreadyIgnored.has(review.authorLogin.toLowerCase())));
+    // The owner is told once per reviewer and head that the request is being treated as unanswered; the waiver waits
+    // for that notice to be confirmed delivered, so a pull request never merges on a notice nobody received.
+    if (before.due.length > 0) this.noticeOwner(work, pr, before.due);
+    // Dispatch the notices now, before deciding: a send that returns is a confirmed delivery the waiver may use in
+    // this same pass, while a failed one is left to retry and never counts (fail closed).
+    await this.deliverNotices();
+    const { ignored, live, due } = this.waivable(work.workId, pr.headSha, allStanding);
+    if (live.length > 0) {
       const key = `revise:${work.workId}@${pr.headSha}`;
       const inserted = store.enqueueOutbox({
         key, workId: work.workId, purpose: "revise",
-        payload: { repo: work.repo, number: pr.number, head: pr.headSha, reviews: standingChanges.map((r) => r.id) },
+        payload: { repo: work.repo, number: pr.number, head: pr.headSha, reviews: live.map((r) => r.id) },
       });
       if (inserted) {
         store.setState(work.workId, "revising");
-        store.appendEvent(work.workId, "changes-requested", { head: pr.headSha, reviews: standingChanges.map((r) => r.id) });
+        store.appendEvent(work.workId, "changes-requested", { head: pr.headSha, reviews: live.map((r) => r.id) });
       }
       return;
     }
-    const externalChange = anyCurrentChangeRequest(reviews, { head: pr.headSha, authorActor });
+    if (ignored.length < due.length) {
+      // A contact or owner notice for this head is still pending or failed: the request keeps blocking this tick, and
+      // the outbox at the end of it is what lets a later tick decide. An absent sender never waives anything.
+      this.log("info", "work merge waits for the unanswered change request to be noticed", {
+        workId: work.workId, number: pr.number, head: pr.headSha,
+      });
+      return;
+    }
+    const ignoredLogins = ignored.map((review) => review.authorLogin);
+    const externalChange = anyCurrentChangeRequest(reviews, { head: pr.headSha, authorActor, ignored: ignoredLogins });
     if (externalChange) {
       this.log("info", "work merge blocked by a standing change request", {
         workId: work.workId, number: pr.number, reviewer: externalChange.authorLogin,
       });
       return;
     }
+    // Never merge while a revise job for this work is still waiting to be enqueued: the author may be about to work.
+    // Only a revise for this very head counts: one left pending for an older head is history, and the change request
+    // it answered may well have stopped blocking this head (issue 731).
+    if (this.pendingRevise(work.workId, pr.headSha)) return;
+    // A revise outbox row is completed as soon as its job is enqueued, not when the author is done. The job itself is
+    // read: while it is still queued (unclaimed, or claimed and running), merging would race the author on the branch.
+    // An unreadable job fails closed (rfcclub/anima#734 review).
+    if (await this.liveRevise(work.workId, pr.headSha)) {
+      this.log("info", "work merge waits for the outstanding revise job", { workId: work.workId, number: pr.number, head: pr.headSha });
+      return;
+    }
     await this.maybeMerge(work, pr, reading.approvals);
+  }
+
+  /** Whether the revise job dispatched for this work and head is still live (queued, claimed or running). */
+  private async liveRevise(workId: string, head: string): Promise<boolean> {
+    const dispatched = this.deps.store.listEvents(workId)
+      .filter((event) => event.kind === "revise-dispatched")
+      .map((event) => event.detail as { jobId?: unknown; head?: unknown })
+      .filter((detail) => typeof detail.jobId === "string" && typeof detail.head === "string" &&
+        detail.head.toLowerCase() === head.toLowerCase())
+      .at(-1);
+    if (!dispatched) return false;
+    if (!this.deps.mesh.getJob) return true;
+    try {
+      const job = await this.deps.mesh.getJob(dispatched.jobId as string);
+      return job.state === "queued";
+    } catch (error) {
+      this.log("error", "revise job unreadable; the merge waits", { workId, jobId: dispatched.jobId, error: errorText(error) });
+      return true;
+    }
+  }
+
+  /** Whether a revise job for this work and head is still waiting to be enqueued. */
+  private pendingRevise(workId: string, head: string): boolean {
+    return this.deps.store.listOutbox(workId).some((entry) => {
+      if (entry.purpose !== "revise" || entry.status !== "pending") return false;
+      const payload = entry.payload as { head?: unknown };
+      return typeof payload.head === "string" && payload.head.toLowerCase() === head.toLowerCase();
+    });
+  }
+
+  /**
+   * The reviews of one head, read the way the merge gate reads them: the independent reading that decides approvals,
+   * and the standing change requests including listed outside reviewers (which start a revise but never approve).
+   */
+  private readHead(reviews: ReviewInfo[], head: string, authorActor: string): { reading: ReviewReading; allStanding: ReviewInfo[] } {
+    const { config } = this.deps;
+    const reviewerLogins = config.reviewers.map((r) => r.login);
+    const reading = readReviews(reviews, { head, authorActor, reviewerLogins });
+    const allStanding = (config.externalReviewers?.length ?? 0) > 0
+      ? readReviews(reviews, { head, authorActor, reviewerLogins: [...reviewerLogins, ...config.externalReviewers!] }).standingChanges
+      : reading.standingChanges;
+    return { reading, allStanding };
+  }
+
+  /**
+   * The time a contact about this head was confirmed delivered to each reviewer (issue 731), lower-cased login to ms,
+   * from the durable `contact-delivered` receipt. Written only after the mesh send returned, so an enqueued job, an
+   * attempted send or a dedupe reservation never starts the clock. A reviewer with no receipt keeps its request live.
+   */
+  private contactedAt(workId: string, head: string): Map<string, number> {
+    return this.receipts(workId, "contact-delivered", head);
+  }
+
+  /** Lower-cased logins the owner was told about this head, from a confirmed `owner-notified` receipt (issue 731). */
+  private ownerNotified(workId: string, head: string): Set<string> {
+    return new Set(this.receipts(workId, "owner-notified", head).keys());
+  }
+
+  private receipts(workId: string, kind: "contact-delivered" | "owner-notified", head: string): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const event of this.deps.store.listEvents(workId)) {
+      if (event.kind !== kind) continue;
+      const detail = event.detail as { head?: unknown; login?: unknown; at?: unknown };
+      if (typeof detail.head !== "string" || detail.head.toLowerCase() !== head.toLowerCase()) continue;
+      if (typeof detail.login !== "string" || typeof detail.at !== "number" || !Number.isInteger(detail.at)) continue;
+      out.set(detail.login.toLowerCase(), detail.at);
+    }
+    return out;
+  }
+
+  /** The configured reviewer behind a review, or undefined for a login outside the pool (never contacted or ignored). */
+  private reviewerFor(review: ReviewInfo): { agent: string; meshId: string; login: string } | undefined {
+    const login = review.authorLogin.toLowerCase();
+    return this.deps.config.reviewers.find((reviewer) => reviewer.login.toLowerCase() === login);
+  }
+
+  /**
+   * The standing change requests of this head that stopped blocking (issue 731), and the ones that still do. A request
+   * is waived only when the reviewer is in the configured pool, a contact about the head was confirmed delivered, the
+   * deadline since that delivery passed with no newer review by the reviewer, and the owner was actually told. Only
+   * `live` starts a revise; `due` are past the deadline but still missing a confirmed notice.
+   */
+  private waivable(workId: string, head: string, standing: ReviewInfo[]): { ignored: ReviewInfo[]; live: ReviewInfo[]; due: ReviewInfo[] } {
+    const { ignored: due, live } = staleChangeRequests({
+      standingChanges: standing,
+      contactedAt: this.contactedAt(workId, head),
+      now: this.now(),
+      deadlineMs: this.deps.config.staleChangeRequestMs ?? DEFAULT_STALE_CHANGE_REQUEST_MS,
+    });
+    const notified = this.ownerNotified(workId, head);
+    const ignored = due.filter((review) => this.reviewerFor(review) !== undefined && notified.has(review.authorLogin.toLowerCase()));
+    return { ignored, live, due };
+  }
+
+  /**
+   * Put each standing change request to its reviewer directly, once per reviewer and head, through the durable outbox
+   * (issue 731). The ask is queued whatever the deadline is: the clock starts when a send is confirmed delivered, so
+   * until then nothing is waived. Nothing on GitHub is edited or dismissed.
+   */
+  private askReviewers(work: WorkRecord, pr: PullRequestInfo, standing: ReviewInfo[]): void {
+    const { store } = this.deps;
+    for (const review of standing) {
+      const reviewer = this.reviewerFor(review);
+      if (!reviewer) continue; // never contact a login outside the configured pool
+      store.enqueueOutbox({
+        key: `contact:${work.workId}:${pr.number}@${pr.headSha}:${reviewer.meshId}`,
+        workId: work.workId, purpose: "contact",
+        payload: { repo: work.repo, number: pr.number, head: pr.headSha, meshId: reviewer.meshId, login: review.authorLogin },
+      });
+    }
+  }
+
+  /** Tell the owner once per reviewer and head that a request is being treated as unanswered (issue 731). */
+  private noticeOwner(work: WorkRecord, pr: PullRequestInfo, due: ReviewInfo[]): void {
+    const { store, config } = this.deps;
+    const deadlineMs = config.staleChangeRequestMs ?? DEFAULT_STALE_CHANGE_REQUEST_MS;
+    for (const review of due) {
+      const reviewer = this.reviewerFor(review);
+      if (!reviewer) continue; // a login outside the configured pool is never ignored, so it is never reported either
+      store.enqueueOutbox({
+        key: `owner-notice:${work.workId}:${pr.number}@${pr.headSha}:${reviewer.login.toLowerCase()}`,
+        workId: work.workId, purpose: "owner-notice",
+        payload: {
+          repo: work.repo, number: pr.number, head: pr.headSha, login: review.authorLogin,
+          reviewId: review.id, deadlineMs,
+        },
+      });
+    }
+  }
+
+  /**
+   * One mesh message asking a silent reviewer to look again on a head; no secrets and no deployment details. A missing
+   * sender is a refusal, not a silent success: nothing is ever recorded as delivered without a send that returned.
+   */
+  private async executeContact(entry: OutboxEntry): Promise<void> {
+    const payload = entry.payload as { repo: string; number: number; head: string; meshId: string; login: string };
+    const contact = this.deps.contact;
+    // The receipt is written right after the send returns; a crash before the entry is completed leaves it pending with
+    // the receipt in place. Executing it again must finish it, not send a second message and write a second receipt.
+    if (this.contactedAt(entry.workId, payload.head).has(payload.login.toLowerCase())) return;
+    if (!contact) throw new Error("no mesh contact sender is configured: the reviewer cannot be asked again");
+    await contact({
+      meshId: payload.meshId,
+      content: [
+        `Your change request on ${payload.repo} pull request #${payload.number} is still open on head ${payload.head}.`,
+        `Please review that head again: reply with a review if you still ask for changes, or approve it.`,
+        `Without a newer review within the deadline, the standing change request is treated as unanswered and no longer blocks the merge.`,
+      ].join(" "),
+      messageId: entry.key,
+    });
+    this.deps.store.appendEvent(entry.workId, "contact-delivered", {
+      repo: payload.repo, number: payload.number, head: payload.head, login: payload.login, at: this.now(),
+    });
+  }
+
+  /** Tell the owner over the mesh that a change request is being treated as unanswered, once per reviewer and head. */
+  private async executeOwnerNotice(entry: OutboxEntry): Promise<void> {
+    const payload = entry.payload as {
+      repo: string; number: number; head: string; login: string; reviewId: number; deadlineMs: number;
+    };
+    const contact = this.deps.contact;
+    const owner = this.deps.ownerMeshId;
+    const ownerMeshId = typeof owner === "function" ? owner() : owner;
+    // Same as the reviewer contact: a receipt left behind by a crash before completion finishes the entry instead of
+    // telling the owner a second time.
+    if (this.ownerNotified(entry.workId, payload.head).has(payload.login.toLowerCase())) return;
+    if (!contact || !ownerMeshId) throw new Error("no owner inbox is configured: the owner cannot be told");
+    await contact({
+      meshId: ownerMeshId,
+      content: [
+        `The change request by ${payload.login} on ${payload.repo} pull request #${payload.number} head ${payload.head}`,
+        `has had no newer review ${Math.round(payload.deadlineMs / 60_000)} minutes after the reviewer was asked to look again,`,
+        `so it no longer blocks the merge. The merge still needs an independent approval, green checks, no open thread`,
+        `and a mergeable, non-draft pull request; nothing on GitHub was edited or dismissed.`,
+      ].join(" "),
+      messageId: entry.key,
+    });
+    this.deps.store.appendEvent(entry.workId, "owner-notified", {
+      repo: payload.repo, number: payload.number, head: payload.head, login: payload.login, at: this.now(),
+    });
   }
 
   /**
@@ -212,11 +443,25 @@ export class Reconciler {
     if (!checksGreen(checks)) return;
     const threads = await github.unresolvedThreads(work.repo, pr.number);
     if (threads > 0) return;
+    // GitHub answered asynchronously: a reviewer may have posted a review on this same head meanwhile, which the head
+    // pin cannot detect. Re-read every decision here, and let the server-side ruleset own anything that happens after
+    // this read. The waiver is recomputed from the durable receipts and the fresh standing requests, so a reviewer who
+    // replaced the change request with a newer review decides by that review.
+    const authorActor = this.requireAuthorActor(work);
+    const current = await github.reviews(work.repo, pr.number);
+    const { reading, allStanding } = this.readHead(current, pr.headSha, authorActor);
+    const { ignored: waivedNow, live } = this.waivable(work.workId, pr.headSha, allStanding);
+    // Any live change request, any withdrawn approval, or any other independent change request stops the merge here.
+    if (live.length > 0 || reading.approvals.length === 0) return;
+    if (anyCurrentChangeRequest(current, {
+      head: pr.headSha, authorActor, ignored: waivedNow.map((review) => review.authorLogin),
+    })) return;
     this.mergeRetry.set(key, this.now() + 5 * 60_000);
     try {
       await github.merge(work.repo, pr.number, pr.headSha);
       store.appendEvent(work.workId, "merge-requested", {
-        number: pr.number, head: pr.headSha, approvals: approvals.map((r) => r.id),
+        number: pr.number, head: pr.headSha, approvals: reading.approvals.map((r) => r.id),
+        ...(waivedNow.length > 0 ? { ignoredChangeRequests: waivedNow.map((review) => review.authorLogin) } : {}),
       });
       this.log("info", "work pull request merge requested", { workId: work.workId, number: pr.number, head: pr.headSha });
     } catch (error) {
@@ -228,8 +473,16 @@ export class Reconciler {
   private async settle(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
     const { store, github, config } = this.deps;
     const reviews = pr.merged ? await github.reviews(work.repo, work.prNumber!) : [];
+    const authorActor = this.requireAuthorActor(work);
+    const reviewerLogins = config.reviewers.map((r) => r.login);
+    // Only a reviewer that was contacted about this head, with that contact confirmed delivered, and stayed silent
+    // past the deadline is ignored; one that renewed its change request still stands (issue 731).
+    const standing = pr.merged ? readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins }).standingChanges : [];
+    const { ignored } = this.waivable(work.workId, pr.headSha, standing);
     const decision = decideAcceptance(pr, reviews, {
-      head: pr.headSha, authorActor: this.requireAuthorActor(work), reviewerLogins: config.reviewers.map((r) => r.login),
+      head: pr.headSha, authorActor, reviewerLogins,
+      // A merge that relied on an unanswered change request is accepted, not flagged for reconciliation (#731).
+      ignored: ignored.map((review) => review.authorLogin),
     });
     if (decision.kind === "blocked") {
       store.setState(work.workId, "blocked", decision.reason);
@@ -248,6 +501,24 @@ export class Reconciler {
 
   private queueReview(work: WorkRecord, number: number, head: string): void {
     this.deps.store.enqueueOutbox({ ...reviewOperation(work, number, head), workId: work.workId, purpose: "review" });
+  }
+
+  /**
+   * Deliver the pending reviewer contacts and owner notices for this pass, so a receipt lands before the merge gate
+   * reads it. A failed send is retried like any other outbox operation and never writes a receipt.
+   */
+  private async deliverNotices(): Promise<void> {
+    const { store } = this.deps;
+    for (const entry of store.dueOutbox(this.now())) {
+      if (entry.purpose !== "contact" && entry.purpose !== "owner-notice") continue;
+      try {
+        await this.execute(entry);
+        store.completeOutbox(entry.key);
+      } catch (error) {
+        store.retryOutbox(entry.key, this.now() + this.deps.config.retryBackoffMs, errorText(error));
+        this.log("error", "notice delivery failed; will retry", { key: entry.key, error: errorText(error) });
+      }
+    }
   }
 
   private async runOutbox(): Promise<void> {
@@ -282,6 +553,14 @@ export class Reconciler {
         }
       }
       if (leftToEnqueuer.length > 0) store.appendEvent(work.workId, "confirm-left-to-enqueuer", { jobIds: leftToEnqueuer });
+      return;
+    }
+    if (entry.purpose === "contact") {
+      await this.executeContact(entry);
+      return;
+    }
+    if (entry.purpose === "owner-notice") {
+      await this.executeOwnerNotice(entry);
       return;
     }
     const payload = entry.payload as { repo: string; number: number; head: string; failedJobId?: string; reviewers?: string[] };
@@ -359,11 +638,13 @@ export class Reconciler {
           throw new Error("retry refused: work changed during validation");
         }
       }
-      await port.enqueue({
+      const job = await port.enqueue({
         type: "revise", target, slots: 1, eligible: reviseEligible, priority: high ? HIGH_PRIORITY : REVISE_PRIORITY, expiresAt,
         workRef: `${work.workId}.${work.approvedDigest.slice(0, 12)}`,
         idempotencyKey: retry ? entry.key : `revise:work:${work.workId}@${payload.head}`,
       });
+      // The job's own lifecycle, not the outbox row, says whether the author is still working on this head.
+      store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head: payload.head, number: payload.number });
     }
   }
 
