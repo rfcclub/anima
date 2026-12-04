@@ -48,9 +48,12 @@ in `src/work/consumer.ts`), so there is one writer and the credentials stay on t
 
 ## Checkpoints
 
-A provided session must checkpoint: push the work branch with a short handoff note (done, next step, blockers,
-commands run). The cadence is `checkpointEveryMs`. The host records each checkpoint — head and note — as a
-`provided-checkpoint` event, and the last checkpoint of a session is the only state the next claimer inherits.
+A provided session must checkpoint with a short handoff note (done, next step, blockers, commands run). The cadence
+is `checkpointEveryMs`. The agent names no commit: the host commits and pushes the work branch through
+`providedCheckpoint`, then proves the branch on the remote is at that commit, and only then records the checkpoint —
+head and note — as a `provided-checkpoint` event. A checkpoint the host cannot prove is not acknowledged and the
+earlier accepted checkpoint stands, so no work is ever handed on at a head the host cannot open. The last accepted
+checkpoint of a session is the only state the next claimer inherits.
 
 If the session stops without a further checkpoint — a lease that expired, or an agent that went away — the host treats
 the last checkpoint as its end state: the work returns to the queue at that head with that note attached
@@ -67,8 +70,11 @@ A provided agent hands the work back explicitly with a stop cause and a final no
 - `blocked` — the agent cannot proceed. The work is blocked with its note as the reason.
 
 A session that records no sign of life for `maxSilentMs` is ended by the host and handed back at its last checkpoint,
-as an `out_of_budget` stop is. `maxSessionsPerWork` bounds how many provided sessions one work may have before it is
-blocked.
+as an `out_of_budget` stop is. The host stops waiting on its own clock (`providedStopGraceMs`, 10s by default) after it
+aborts a session, so a driver that never settles — a disconnected transport, a harness that lost the session — cannot
+hold the work: the session is closed and the work returns to the queue at the last accepted checkpoint.
+`maxSessionsPerWork` bounds how many provided sessions one work may have before it is blocked. A restart that finds an
+open provided session ends it the same way and charges nothing to the in-process counters.
 
 ## Caps
 
