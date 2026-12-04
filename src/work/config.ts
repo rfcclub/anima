@@ -17,12 +17,39 @@ export interface WorkCaps {
   workWallMs: number;
 }
 
+/**
+ * A named provider profile (issue #740): a provider and model, its own concurrency and session caps, and at most
+ * one alternate. A profile never carries a key, token, base URL or account; those stay in the secret store and are
+ * referenced by the provider name only.
+ */
+export interface WorkProfile {
+  provider: string;
+  model: string;
+  /** Maximum simultaneous sessions on this profile; absent means only the host-wide cap applies. */
+  maxConcurrentSessions?: number;
+  /** Session caps for a work pinned to this profile; absent keys keep the host defaults. */
+  caps?: Partial<WorkCaps>;
+  /** The profile a work switches to after repeated `provider_error` sessions. */
+  alternate?: string;
+  /** Consecutive `provider_error` sessions before the switch. Defaults to 2. */
+  alternateAfter?: number;
+}
+
+export interface WorkProfiles {
+  defaultProfile: string;
+  profiles: Record<string, WorkProfile>;
+}
+
 export interface WorkConfig {
   author: string;
   provider: string;
   model: string;
   externalAdapter: "off" | "low";
   caps: WorkCaps;
+  /** The name of the profile a work is pinned to; absent when no profiles are configured. */
+  profile?: string;
+  /** Every configured profile; absent when none are configured (the single host-wide pair is the default). */
+  profiles?: WorkProfiles;
 }
 
 export const DEFAULT_CAPS: Readonly<WorkCaps> = Object.freeze({
@@ -70,6 +97,92 @@ export interface WorkConfigInput {
   model?: string;
   externalAdapter?: "off" | "low";
   caps?: Partial<WorkCaps>;
+  /** Named provider profiles; absent means the single configured pair is the default and nothing else. */
+  profiles?: WorkProfiles;
+}
+
+/** The issue label that names a profile at creation time: `profile:<name>`. */
+export const PROFILE_LABEL = /^profile:([a-z0-9][a-z0-9_-]*)$/;
+
+/** The profile name an issue's labels request, or null when no label names one. An unknown name is the caller's to refuse. */
+export function profileNameFromLabels(labels: readonly string[] | null | undefined): string | null {
+  if (!Array.isArray(labels)) return null;
+  for (const label of labels) {
+    const match = typeof label === "string" ? PROFILE_LABEL.exec(label) : null;
+    if (match) return match[1]!;
+  }
+  return null;
+}
+
+function checkProfiles(value: unknown): WorkProfiles {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new RangeError("work profiles must be an object");
+  const raw = value as Record<string, unknown>;
+  const defaultProfile = checkName("defaultProfile", raw.defaultProfile);
+  const map = raw.profiles;
+  if (typeof map !== "object" || map === null || Array.isArray(map)) throw new RangeError("work profiles must hold a profiles object");
+  const profiles: Record<string, WorkProfile> = {};
+  for (const [name, entry] of Object.entries(map as Record<string, unknown>)) {
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(name)) throw new RangeError(`work profile ${JSON.stringify(name)} is not a plain name`);
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new RangeError(`work profile ${name} must be an object`);
+    const profile = entry as Record<string, unknown>;
+    for (const key of Object.keys(profile)) {
+      if (!["provider", "model", "maxConcurrentSessions", "caps", "alternate", "alternateAfter"].includes(key)) {
+        throw new RangeError(`unknown field work profile ${name}.${key}`);
+      }
+    }
+    const out: WorkProfile = {
+      provider: checkName("profile provider", profile.provider),
+      model: checkName("profile model", profile.model),
+    };
+    if (profile.maxConcurrentSessions !== undefined) {
+      out.maxConcurrentSessions = checkCap("maxConcurrentSessions", profile.maxConcurrentSessions);
+    }
+    if (profile.caps !== undefined) out.caps = checkCaps({ ...DEFAULT_CAPS, ...(profile.caps as Partial<WorkCaps>) });
+    if (profile.alternate !== undefined) {
+      if (typeof profile.alternate !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(profile.alternate)) {
+        throw new RangeError(`work profile ${name} alternate is not a plain name`);
+      }
+      out.alternate = profile.alternate;
+    }
+    if (profile.alternateAfter !== undefined) out.alternateAfter = checkCap("alternateAfter", profile.alternateAfter);
+    profiles[name] = out;
+  }
+  if (!(defaultProfile in profiles)) throw new RangeError(`work defaultProfile ${defaultProfile} is not a configured profile`);
+  for (const [name, profile] of Object.entries(profiles)) {
+    if (profile.alternate !== undefined && !(profile.alternate in profiles)) {
+      throw new RangeError(`work profile ${name} alternate ${profile.alternate} is not a configured profile`);
+    }
+  }
+  return { defaultProfile, profiles };
+}
+
+/**
+ * The profile a work is pinned to. With no profiles configured the host-wide pair is the default and every work
+ * keeps today's behaviour. An unknown label name is refused, never silently replaced by the default.
+ */
+export function profileFor(config: WorkConfig, name?: string | null): {
+  name: string;
+  provider: string;
+  model: string;
+  caps: WorkCaps;
+  alternate?: string;
+  alternateAfter: number;
+  maxConcurrentSessions?: number;
+} {
+  if (!config.profiles) {
+    if (name) throw new RangeError(`unknown work profile ${name}`);
+    return { name: "default", provider: config.provider, model: config.model, caps: config.caps, alternateAfter: 0 };
+  }
+  const wanted = name ?? config.profiles.defaultProfile;
+  const profile = config.profiles.profiles[wanted];
+  if (!profile) throw new RangeError(`unknown work profile ${wanted}`);
+  return {
+    name: wanted, provider: profile.provider, model: profile.model,
+    caps: profile.caps ?? config.caps,
+    ...(profile.alternate !== undefined ? { alternate: profile.alternate } : {}),
+    alternateAfter: profile.alternateAfter ?? 2,
+    ...(profile.maxConcurrentSessions !== undefined ? { maxConcurrentSessions: profile.maxConcurrentSessions } : {}),
+  };
 }
 
 /** Builds a complete, validated config. Omitted fields take the defaults; supplied ones must be valid. */
@@ -81,12 +194,14 @@ export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
   const caps = checkCaps({ ...DEFAULT_CAPS, ...given });
   const externalAdapter = input.externalAdapter === undefined ? "off" : input.externalAdapter;
   if (externalAdapter !== "off" && externalAdapter !== "low") throw new RangeError("work externalAdapter must be off or low");
+  const profiles = input.profiles === undefined ? undefined : checkProfiles(input.profiles);
   return {
     author: checkName("author", input.author ?? DEFAULT_AUTHOR.author),
     provider: checkName("provider", input.provider ?? DEFAULT_AUTHOR.provider),
     model: checkName("model", input.model ?? DEFAULT_AUTHOR.model),
     externalAdapter,
     caps,
+    ...(profiles ? { profiles } : {}),
   };
 }
 

@@ -14,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from "./config";
+import { loadWorkConfig, parseStoredCaps, profileFor, type WorkCaps, type WorkConfig } from "./config";
 import { isCleanStopStatus } from "./generated-excludes";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
@@ -27,6 +27,8 @@ export interface WorkRecord {
   author: string;
   provider: string;
   model: string;
+  /** The provider profile the work is pinned to (issue #740); null for a work created before profiles existed. */
+  profile: string | null;
   state: WorkState;
   generation: number;
   branch: string;
@@ -65,6 +67,8 @@ export interface SessionRecord {
   claimId: string;
   generation: number;
   deadlineMs: number;
+  /** The profile the session actually ran on; the counter of running sessions per profile is derived from it. */
+  profile: string | null;
   /** Extra time past the deadline for the handoff task (0 when the adapter has none). */
   graceMs: number;
   startedAt: string;
@@ -120,6 +124,8 @@ export interface CreateWorkInput {
   /** Content digest of the approved issue (hex), carried in the job's work reference. */
   approvedDigest: string;
   config: WorkConfig;
+  /** The profile named by the approved issue's label; absent means the configured default profile. */
+  profile?: string | null;
   /** The id from the job's work reference; generated when absent. */
   workId?: string;
 }
@@ -133,7 +139,7 @@ export interface CreateWorkResult {
 
 export type ReserveResult =
   | { ok: true; session: SessionRecord; maxIterations: number; deadlineMs: number }
-  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" };
+  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" | "profile" };
 
 export interface StoreOptions {
   /** Base of the per-work roots; defaults to `ANIMA_WORK_ROOT` or `~/.anima/work`. */
@@ -176,6 +182,7 @@ function toWork(r: Row): WorkRecord {
     author: r.author as string,
     provider: r.provider as string,
     model: r.model as string,
+    profile: (r.profile as string | null) ?? null,
     state: r.state as WorkState,
     generation: r.generation as number,
     branch: r.branch as string,
@@ -203,6 +210,7 @@ function toSession(r: Row): SessionRecord {
     claimId: r.claim_id as string,
     generation: r.generation as number,
     deadlineMs: r.deadline_ms as number,
+    profile: (r.profile as string | null) ?? null,
     graceMs: (r.grace_ms as number | null) ?? 0,
     startedAt: r.started_at as string,
     endedAt: (r.ended_at as string | null) ?? null,
@@ -322,7 +330,7 @@ export class WorkStore {
     this.db.run("CREATE INDEX IF NOT EXISTS idx_work_events_work ON work_events(work_id, seq)");
     // Columns added after the first schema: nullable, added on open when missing.
     const workColumns = (this.db.query("PRAGMA table_info(works)").all() as Array<{ name: string }>).map((c) => c.name);
-    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT"]) {
+    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT", "profile TEXT"]) {
       if (!workColumns.includes(column.split(" ")[0]!)) this.db.run(`ALTER TABLE works ADD COLUMN ${column}`);
     }
     // Operations that reach outside (enqueue a review, enqueue a revise, confirm a job). The key makes each one
@@ -377,6 +385,8 @@ export class WorkStore {
     if (!sessionColumns.includes("adapter")) this.db.run("ALTER TABLE work_sessions ADD COLUMN adapter TEXT");
     // Extra time past the deadline the executor may use for the handoff task; charged in full if the host crashes.
     if (!sessionColumns.includes("grace_ms")) this.db.run("ALTER TABLE work_sessions ADD COLUMN grace_ms INTEGER NOT NULL DEFAULT 0");
+    // The profile a session ran on (issue #740); read back to count the running sessions of a profile.
+    if (!sessionColumns.includes("profile")) this.db.run("ALTER TABLE work_sessions ADD COLUMN profile TEXT");
   }
 
   private stamp(): string {
@@ -416,18 +426,25 @@ export class WorkStore {
       if (this.db.query("SELECT 1 FROM works WHERE work_id = ?").get(workId)) {
         throw new RangeError(`work id ${workId} already exists`);
       }
+      // The profile decides the pinned pair and the caps (issue #740). An unknown label is refused here, before a row
+      // exists, so a mistaken label can never quietly fall back to the default.
+      const profile = profileFor(input.config, input.profile ?? null);
       const at = this.stamp();
       this.db.run(
-        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, state, branch, root, caps_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
+        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, profile, state, branch, root, caps_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
         [
           workId, input.repo, input.issue, input.approvedDigest.toLowerCase(),
-          input.config.author, input.config.provider, input.config.model,
+          input.config.author, profile.provider, profile.model, input.config.profiles ? profile.name : null,
           `work/${input.issue}-${workId}`, join(this.rootBase, input.repo, workId),
-          JSON.stringify(input.config.caps), at, at,
+          JSON.stringify(profile.caps), at, at,
         ],
       );
       this.writeEvent(workId, "created", { repo: input.repo, issue: input.issue, author: input.config.author });
+      if (input.config.profiles) {
+        this.writeEvent(workId, "profile-pinned", { profile: profile.name, provider: profile.provider, model: profile.model,
+          ...(input.profile ? { source: "issue-label" } : { source: "default" }) });
+      }
       return { created: true, work: this.mustGet(workId) };
     })();
   }
@@ -478,8 +495,39 @@ export class WorkStore {
     return work.prNumber === null && wallMs <= work.execMsUsed;
   }
 
-  /** Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent. */
-  reserveSession(workId: string, claim: { jobId: string; claimId: string }, adapter?: string, graceMs = 0): ReserveResult {
+  /**
+   * Open sessions on a profile, derived from the session rows (issue #740): a crash can leave a row open but can
+   * never leave a separate counter that disagrees with them.
+   */
+  openSessionsOnProfile(profile: string): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS n FROM work_sessions WHERE profile = ? AND ended_at IS NULL")
+      .get(profile) as { n: number };
+    return row.n;
+  }
+
+  /** Sessions at the end of the work's ledger that ended with `stopCause`, counted back from the latest. */
+  trailingStopCause(workId: string, stopCause: string): number {
+    let n = 0;
+    for (const session of [...this.listSessions(workId)].reverse()) {
+      if (session.endedAt === null || session.stopCause !== stopCause) break;
+      n += 1;
+    }
+    return n;
+  }
+
+  /**
+   * Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent. `switchTo`
+   * moves the work's pinned pair to its declared alternate in the same transaction, so the switch is recorded
+   * exactly once and the session that is about to start already runs on it (issue #740).
+   */
+  reserveSession(
+    workId: string,
+    claim: { jobId: string; claimId: string },
+    adapter?: string,
+    graceMs = 0,
+    switchTo?: { profile: string; provider: string; model: string; reason: string },
+  ): ReserveResult {
     return this.db.transaction((): ReserveResult => {
       const w = this.getWork(workId);
       if (!w) return { ok: false, reason: "no-work" };
@@ -499,16 +547,28 @@ export class WorkStore {
       const deadlineMs = Math.min(w.caps.sessionWallMs, remaining);
       const no = w.sessionsUsed + 1;
       const sessionId = id("s");
+      // The switch is recorded with the reservation, so a crash can never leave the work moved to the alternate
+      // without the event (or the event without the move).
+      if (switchTo) {
+        this.db.run(
+          "UPDATE works SET profile = ?, provider = ?, model = ?, updated_at = ? WHERE work_id = ?",
+          [switchTo.profile, switchTo.provider, switchTo.model, this.stamp(), workId],
+        );
+        this.writeEvent(workId, "profile-switch", {
+          from: w.profile, to: switchTo.profile, provider: switchTo.provider, model: switchTo.model, reason: switchTo.reason,
+        });
+      }
+      const profile = switchTo?.profile ?? w.profile;
       this.db.run(
-        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, Math.max(0, Math.floor(graceMs))],
+        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms, profile)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, Math.max(0, Math.floor(graceMs)), profile],
       );
       this.db.run(
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [no, w.generation + 1, this.stamp(), workId],
       );
-      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs });
+      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, ...(profile ? { profile } : {}) });
       return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
     })();
   }
