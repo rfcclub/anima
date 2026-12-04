@@ -13,9 +13,11 @@ import { mkdirSync } from "node:fs";
 import { LeaseLostError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
 import { issueDigest12, parseWorkRef } from "./approval";
+import { DEFAULT_PROVIDED_CAPS, isProvidedStopCause, laneMismatch, type LaneKind, type ProvidedCaps, type ProvidedStopCause } from "./lane";
 import { loadWorkConfig, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
 import type { SessionRecord, WorkRecord, WorkStore } from "./store";
+import { HANDOFF_MAX_CHARS } from "./work-order";
 import type { StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 
@@ -64,6 +66,73 @@ export interface SessionExecutor {
 
 export type Evidence = { ok: true; url: string } | { ok: false; reason: string };
 
+/** The narrow capability a provided agent gets instead of a GitHub credential (anima #741). */
+export interface ProvidedCapability {
+  /** The broker socket the agent talks to; only the allow-listed operations are accepted there. */
+  socketPath: string;
+  /** The session's capability token; compared in constant time by the broker. */
+  token: string;
+  close(): Promise<void>;
+}
+
+/** What a provided session did, as its driver reports it. */
+export interface ProvidedSessionEnd {
+  /** `silent` is the host's verdict after the maximum silent time; the agent said nothing. */
+  cause: ProvidedStopCause | "silent";
+  /** The agent's handoff note at the stop; a checkpoint already records its own note. */
+  finalNote?: string;
+  /** Checkpoints the agent recorded through the callback. */
+  checkpoints?: number;
+}
+
+/** The host's answer to a checkpoint: the head it verified on the work branch, or why it would not take one. */
+export type ProvidedCheckpointResult = { ok: true; head: string } | { ok: false; reason: string };
+
+export interface ProvidedSessionInput {
+  work: WorkRecord;
+  session: SessionRecord;
+  claim: { id: string; jobId: string };
+  /** Aborted when the lease is lost or the maximum silent time is reached. */
+  signal: AbortSignal;
+  /**
+   * Checkpoints the session with a handoff note (done, next step, blockers, commands run). The agent names no head: the
+   * host commits and pushes the work branch and acknowledges only the commit it verified there, under this session's
+   * generation. A refusal leaves the previous accepted checkpoint in place.
+   */
+  checkpoint: (note: string) => Promise<ProvidedCheckpointResult>;
+  /** How often the agent should checkpoint. */
+  checkpointEveryMs: number;
+  /** Host-issued capability: the only publishing route the agent has. */
+  capability: ProvidedCapability;
+  /** The last checkpoint of an earlier provided session, when the work continues from one. */
+  resume?: { head: string; note: string };
+}
+
+/**
+ * Runs the host's side of a provided session (anima #741). The external agent does the work with its own tokens;
+ * the host records its checkpoints, keeps the lease and decides what its end means. Nothing here runs a model.
+ */
+export type ProvidedSessionRunner = (input: ProvidedSessionInput) => Promise<ProvidedSessionEnd>;
+
+/**
+ * The host side of one checkpoint (anima #741): commit and push the work branch, then prove the work branch on the
+ * remote is at that commit. Only a `head` returned here is recorded, so a checkpoint a next claimer is told to resume
+ * at is one the host can open. A failure returns no head and the earlier checkpoint stands.
+ */
+export type ProvidedCheckpointPublisher = (input: {
+  work: WorkRecord;
+  session: SessionRecord;
+  claim: { id: string; jobId: string };
+  generation: number;
+  note: string;
+  signal: AbortSignal;
+}) => Promise<ProvidedCheckpointResult>;
+
+/** Issues one session's capability: the broker socket and token, fenced to the claim. */
+export type ProvidedCapabilityIssuer = (
+  input: { work: WorkRecord; session: SessionRecord; claim: { id: string; jobId: string } },
+) => Promise<ProvidedCapability>;
+
 export interface WorkHandlerDeps {
   store: WorkStore;
   executor: SessionExecutor;
@@ -111,6 +180,28 @@ export interface WorkHandlerDeps {
   recordStop?: (input: StopInput) => unknown;
   /** External workers may continue only from a trusted checkpoint. */
   continuation?: (work: WorkRecord) => { ok: true } | { ok: false; reason: string };
+  /**
+   * Agents allowed to carry `provided` works (anima #741). They are not authors: they run their own session with
+   * their own tokens and never count against the in-process caps.
+   */
+  providedClaimers?: string[];
+  /** Caps of provided sessions; defaults to `DEFAULT_PROVIDED_CAPS`. */
+  providedCaps?: ProvidedCaps;
+  /** The host side of a provided session. Without it a provided work cannot run and is left for a host that has it. */
+  providedSession?: ProvidedSessionRunner;
+  /** Issues the narrow broker capability for one provided session. */
+  providedCapability?: ProvidedCapabilityIssuer;
+  /**
+   * The host side of a checkpoint. Without it a provided session cannot checkpoint, so every checkpoint is refused
+   * and the work can only be handed back at the checkpoint it already had.
+   */
+  providedCheckpoint?: ProvidedCheckpointPublisher;
+  /**
+   * How long the host waits for the provided driver to settle after it aborted the session (lease lost, the maximum
+   * silent time, or the cap). The host then ends the session at its last accepted checkpoint whether or not the remote
+   * side ever answers, so a disconnected driver cannot hold the work. Defaults to 10s.
+   */
+  providedStopGraceMs?: number;
   now?: () => number;
   log?: ConsumerLog;
 }
@@ -129,6 +220,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   const config = deps.config ?? loadWorkConfig({});
   const log: ConsumerLog = deps.log ?? (() => {});
   const authors = new Set([config.author, ...(deps.authors ?? [])]);
+  // Provided claimers are an explicit list; they never count as authors and never spend the in-process caps.
+  const providedClaimers = new Set(deps.providedClaimers ?? []);
+  const providedCaps = deps.providedCaps ?? DEFAULT_PROVIDED_CAPS;
   const maxConcurrentWorks = deps.maxConcurrentWorks ?? authors.size;
   let activeWorks = 0;
 
@@ -148,14 +242,21 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         log("error", "work job has no readable work reference", { claimId: claim.id });
         return failed;
       }
-      if (!authors.has(worker)) {
+      const claimerLane: LaneKind | null = providedClaimers.has(worker) ? "provided" : authors.has(worker) ? "anima" : null;
+      if (claimerLane === null) {
         log("info", "work job is not for this worker", { agent: worker, author: config.author, claimId: claim.id });
         return failed;
       }
 
       const existing = store.getWork(ref.workId);
-      // Another listed author owns this work: leave the job for it. Failing it would end a live work.
-      if (existing && existing.author !== worker && authors.has(existing.author)) {
+      // A work belongs to one lane kind: a claimer of the other kind leaves the job for a claimer of the work's kind.
+      if (existing && laneMismatch(existing.lane, claimerLane)) {
+        log("info", "work job is for another lane kind", { agent: worker, workId: existing.workId, lane: existing.lane, claimer: claimerLane, claimId: claim.id });
+        return { kind: "release" };
+      }
+      // Another listed author owns this anima work: leave the job for it. Failing it would end a live work. A
+      // provided work is not pinned to one claimer: any agent on the provided allow-list may continue it.
+      if (existing && existing.lane === "anima" && existing.author !== worker && authors.has(existing.author)) {
         log("info", "work job is pinned to another author", { agent: worker, workId: existing.workId, claimId: claim.id });
         return { kind: "release" };
       }
@@ -168,7 +269,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           return failed;
         }
         const created = store.createWork({
-          repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
+          repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker },
+          workId: ref.workId, lane: claimerLane,
         });
         if (created.refused) {
           log("info", "work refused", { reason: created.refused, workId: created.work.workId });
@@ -176,7 +278,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         }
         work = created.work;
       }
-      if (work.author !== worker) return failed;
+      // An `anima` work is pinned to the author that first claimed it; any allowed `provided` claimer may continue
+      // a provided work, since its lane rule is the claim list, not one agent.
+      if (work.lane === "anima" && work.author !== worker) return failed;
       const matchesRevision = (current: WorkRecord): boolean =>
         job.target.kind === "pr" && job.target.repo.toLowerCase() === current.repo.toLowerCase() &&
         job.target.number === current.prNumber && typeof job.target.headSha === "string" &&
@@ -221,6 +325,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         log("info", "work refused", { workId: work.workId, state: "blocked", reason: blocked?.blockedReason ?? null });
         return failed;
       }
+
+      if (work.lane === "provided") return runProvided(work, claim, job, jobs, block);
 
       const ready = await executor.ready();
       if (!ready.ok) return block(work.workId, ready.reason);
@@ -274,6 +380,218 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
     },
   };
+
+  /**
+   * The host side of a provided work (anima #741). An external agent holds the claim and runs its own session with
+   * its own tokens; the host records its checkpoints, keeps the lease this handler already tracks and decides what
+   * a stop means. It never spends the work's session or wall allowance, and never runs a model here.
+   *
+   * A `done` stop still needs host-collected pull-request evidence. Every other stop hands the work back: the work
+   * returns to the queue at the last recorded checkpoint (its head and note), and the loss between that checkpoint
+   * and the stop is bounded by the configured cadence. A work done after the last checkpoint is lost by design.
+   */
+  async function runProvided(
+    work: WorkRecord, claim: MeshClaim, job: MeshJob, jobs: JobsPort,
+    blockWork: (workId: string, reason: string) => WorkOutcome,
+  ): Promise<WorkOutcome> {
+    const runner = deps.providedSession;
+    const issueCapability = deps.providedCapability;
+    if (!runner || !issueCapability) {
+      // This host does not run provided sessions: leave the job for one that does, rather than fail a live work.
+      log("info", "provided work left for a host that runs provided sessions", { workId: work.workId, claimId: claim.id });
+      return { kind: "release" };
+    }
+    // Read before any return narrows `job.type`: a provided work never takes a revise job.
+    const revise = job.type === "revise";
+    if (revise) return blockWork(work.workId, "a provided work does not take a revise job");
+
+    const reserved = store.reserveProvidedSession(work.workId, { jobId: job.id, claimId: claim.id }, providedCaps);
+    if (!reserved.ok) {
+      log("info", "no provided session reserved", { workId: work.workId, reason: reserved.reason });
+      return failed;
+    }
+    const session = reserved.session;
+    const generation = session.generation;
+
+    // The heartbeat is the lease, exactly as for an in-process session: a lost or unanswered one aborts the session
+    // so the agent stops writing before the host decides anything about the work.
+    const controller = new AbortController();
+    let leaseLost = false;
+    let inflight: Promise<void> | null = null;
+    const heartbeatTimeoutMs = deps.heartbeatTimeoutMs ?? Math.max(deps.heartbeatMs, 10_000);
+    const heartbeat = setInterval(() => {
+      if (inflight) return;
+      const request = jobs.heartbeat(claim.id);
+      request.catch(() => {});
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const unanswered = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new HeartbeatUnanswered()), heartbeatTimeoutMs);
+      });
+      inflight = Promise.race([request, unanswered]).then(() => { inflight = null; }, (error) => {
+        inflight = null;
+        if (error instanceof LeaseLostError || error instanceof HeartbeatUnanswered) {
+          leaseLost = true;
+          controller.abort();
+          if (error instanceof HeartbeatUnanswered) {
+            log("error", "provided heartbeat unanswered; treating the lease as lost", { claimId: claim.id, timeoutMs: heartbeatTimeoutMs });
+          }
+        } else {
+          log("error", "provided heartbeat failed", { claimId: claim.id, error: error instanceof Error ? error.message : String(error) });
+        }
+      }).finally(() => clearTimeout(timer));
+    }, deps.heartbeatMs);
+    const settle = async () => { while (inflight) await inflight; };
+
+    // The maximum silent time: every checkpoint is a sign of life and restarts the window. When it runs out the
+    // session is over whether or not the agent is still there, and whatever it did since the last checkpoint is lost.
+    let silent = false;
+    let silence: ReturnType<typeof setTimeout> | undefined;
+    const restartSilence = () => {
+      if (silence) clearTimeout(silence);
+      silence = setTimeout(() => {
+        if (!controller.signal.aborted) {
+          silent = true;
+          controller.abort();
+        }
+      }, providedCaps.maxSilentMs);
+    };
+
+    let capability: ProvidedCapability;
+    try {
+      capability = await issueCapability({ work, session, claim: { id: claim.id, jobId: job.id } });
+    } catch (error) {
+      clearInterval(heartbeat);
+      store.closeSession(session.sessionId, { iterations: 0, execMs: 0, stopCause: "capability-error" });
+      return blockWork(work.workId, `provided capability could not be issued: ${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    // A checkpoint names no head: the host commits and pushes the work branch and acknowledges the commit it verified
+    // there, under this session's generation. Only an acknowledged head is recorded, so every head a next claimer is
+    // told to resume at is one the host can open. When the acknowledgement fails the earlier checkpoint stands.
+    let ended = false;
+    const checkpoint = async (note: string): Promise<ProvidedCheckpointResult> => {
+      if (ended || controller.signal.aborted) return { ok: false, reason: "session is over" };
+      const publisher = deps.providedCheckpoint;
+      if (!publisher) return { ok: false, reason: "this host cannot publish a checkpoint" };
+      let published: ProvidedCheckpointResult;
+      try {
+        published = await publisher({ work, session, claim: { id: claim.id, jobId: job.id }, generation, note, signal: controller.signal });
+      } catch (error) {
+        published = { ok: false, reason: error instanceof Error ? error.message : String(error) };
+      }
+      if (!published.ok) {
+        log("info", "provided checkpoint not published", { workId: work.workId, sessionId: session.sessionId, reason: published.reason });
+        return published;
+      }
+      // The session may have been fenced off while the push was in flight: a head the host can no longer own is not
+      // acknowledged, and the earlier checkpoint stands.
+      if (ended || controller.signal.aborted) return { ok: false, reason: "session is over" };
+      const recorded = store.recordCheckpoint({
+        workId: work.workId, sessionId: session.sessionId, generation, head: published.head, note,
+      });
+      if (!recorded) {
+        log("info", "provided checkpoint refused by the fence", { workId: work.workId, sessionId: session.sessionId });
+        return { ok: false, reason: "the fence refused this checkpoint" };
+      }
+      restartSilence();
+      return { ok: true, head: recorded.head };
+    };
+
+    // A provided session continues from the last recorded checkpoint of an earlier one, if there is one. A provided
+    // session never spends the work's session counters, so the checkpoint, not `sessionsUsed`, says what to resume at.
+    const previous = store.lastCheckpoint(work.workId);
+
+    // The host stops waiting on its own clock. A driver that never settles after the abort (a disconnected transport,
+    // a harness that lost the session) must not hold the work: the lease, the capability and the newest checkpoint are
+    // all the host needs to end the session and hand it back.
+    const stopGraceMs = Math.max(0, deps.providedStopGraceMs ?? 10_000);
+    restartSilence();
+    const driver = runner({
+      work, session, claim: { id: claim.id, jobId: job.id }, signal: controller.signal,
+      checkpoint, checkpointEveryMs: providedCaps.checkpointEveryMs, capability,
+      ...(previous ? { resume: { head: previous.head, note: previous.note } } : {}),
+    });
+    // A late failure is not this handler's: it is reported by the race below or dropped after the host stopped waiting.
+    driver.catch(() => {});
+    const endedByHost = new Promise<"stopped">((resolve) => {
+      const stop = () => {
+        // Let the process exit while the host waits: the wait is bounded by the timer either way.
+        const timer = setTimeout(() => resolve("stopped"), stopGraceMs) as unknown as { unref?: () => void };
+        timer.unref?.();
+      };
+      if (controller.signal.aborted) stop();
+      else controller.signal.addEventListener("abort", stop, { once: true });
+    });
+    let end: ProvidedSessionEnd;
+    let hostStopped = false;
+    try {
+      const settled = await Promise.race([
+        driver.then((result) => ({ result }), (error) => ({
+          result: { cause: "blocked", finalNote: `provided session failed: ${error instanceof Error ? error.message : String(error)}` } as ProvidedSessionEnd,
+        })),
+        endedByHost.then(() => ({ stopped: true as const })),
+      ]);
+      if ("stopped" in settled) {
+        // The host gave up waiting: the last accepted checkpoint is the session's end state, as a silent stop is.
+        hostStopped = true;
+        end = { cause: "silent" };
+        if (!silent) silent = true;
+      } else {
+        end = settled.result;
+      }
+    } finally {
+      // Fenced off before anything is decided: a straggler that wakes up later cannot push or record another checkpoint.
+      ended = true;
+      if (silence) clearTimeout(silence);
+      clearInterval(heartbeat);
+      await capability.close().catch(() => {});
+      await settle();
+    }
+    if (hostStopped) {
+      log("info", "provided session did not settle after the host stopped it", {
+        workId: work.workId, sessionId: session.sessionId, stopGraceMs,
+      });
+    }
+
+    const cause: ProvidedStopCause | "silent" = silent ? "silent" : isProvidedStopCause(end.cause) ? end.cause : "blocked";
+    const checkpointed = store.lastCheckpoint(work.workId);
+    const finalNote = typeof end.finalNote === "string" && end.finalNote.trim() !== "" ? end.finalNote.trim().slice(0, HANDOFF_MAX_CHARS) : undefined;
+    store.closeSession(session.sessionId, { iterations: 0, execMs: 0, stopCause: cause === "silent" ? "interrupted" : cause });
+
+    if (leaseLost) return { kind: "lease-lost" };
+    if (store.getWork(work.workId)?.generation !== generation) return failed;
+
+    if (cause === "done") {
+      try {
+        const evidence = await deps.collectEvidence(work.workId, { revise });
+        if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
+        store.setState(work.workId, "in-review");
+        store.appendEvent(work.workId, "job-reported", { jobId: job.id, type: job.type, lane: "provided" });
+        if (!revise) store.setStartJob(work.workId, job.id);
+        return { kind: "report", report: { outcome: "done", evidenceRef: evidence.url } };
+      } catch (error) {
+        if (error instanceof LeaseLostError) return { kind: "lease-lost" };
+        throw error;
+      }
+    }
+
+    if (cause === "blocked") {
+      return blockWork(work.workId, `provided agent reported blocked: ${finalNote ?? "unspecified blocker"}`);
+    }
+
+    // out_of_budget or silent: the work returns to the queue at the last checkpoint, with its note for the next
+    // claimer. The provided session cap is what eventually stops a work whose sessions never checkpoint.
+    store.appendEvent(work.workId, "provided-handoff", {
+      sessionId: session.sessionId,
+      cause,
+      ...(checkpointed ? { head: checkpointed.head, note: checkpointed.note, seq: checkpointed.seq } : {}),
+      ...(finalNote ? { finalNote } : {}),
+    });
+    log("info", "provided work handed back at its last checkpoint", {
+      workId: work.workId, cause, ...(checkpointed ? { head: checkpointed.head } : {}),
+    });
+    return { kind: "release" };
+  }
 
   async function runOne(
     work: WorkRecord, claim: MeshClaim, job: MeshJob, jobs: JobsPort,

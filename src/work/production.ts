@@ -263,6 +263,16 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
           excludeGenerated: config.externalAdapter === "low",
         }, fallbackInput);
 
+  // The provided lane has no transport on this host yet (anima #741): no provided session runner, capability issuer
+  // or checkpoint publisher is wired here, and dispatch never routes a new work to it. A provided work therefore
+  // cannot run in production; the lane is disabled groundwork, and a configured allow-list says so plainly rather
+  // than leaving an operator to wonder why nothing happens.
+  if (config.providedClaimers.length > 0) {
+    log("error", "work.providedClaimers is configured but this host has no provided lane transport; provided works will not run", {
+      claimers: config.providedClaimers.length,
+    });
+  }
+
   log("info", "work loop enabled", { author: config.author, base: config.base, ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,

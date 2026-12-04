@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { loadWorkConfig, type WorkCaps } from "../work/config";
+import { DEFAULT_PROVIDED_CAPS, parseProvidedCaps, type ProvidedCaps } from "../work/lane";
 
 /** One ANIMA agent. It works as its mesh ID, with the credential of its current enrollment (rfcclub/anima#103). */
 export interface MeshJobsWorker {
@@ -63,6 +64,14 @@ export interface MeshJobsWorkConfig {
   releaseBackoffMs: number;
   reconcileIntervalMs: number;
   perToolCallMs: number;
+  /**
+   * Listed workers that may carry a `provided` work (anima #741): they run their own session with their own tokens
+   * and get only the broker capability, never a GitHub credential. Never the author or a reviewer. Absent or empty:
+   * no provided claimer, and every work is an `anima` work, as before.
+   */
+  providedClaimers: string[];
+  /** Caps of provided sessions; separate from the in-process caps. */
+  providedCaps: ProvidedCaps;
   /**
    * Where a work clones from; `{repo}` is replaced by owner/name. Either an https URL or an absolute path on this
    * machine (a checkout kept up to date by the operator), which needs no network and no credential.
@@ -136,12 +145,19 @@ function parseMs(value: unknown, field: string, fallback: number, min: number): 
   return value;
 }
 
+/**
+ * A worker's logical agent name. It is the identity every agent-shaped field is written in and the one a claim
+ * carries (`worker.agent`), which is why the provided allow-list uses it too: an entry written in any other shape
+ * (a mesh ID, a login) could never match a claimant. Defined once so the worker list and the allow-list cannot drift.
+ */
+const AGENT_NAME = /^[a-z0-9][a-z0-9_-]*$/;
+
 function parseWorker(value: unknown, index: number): MeshJobsWorker {
   const worker = (value ?? {}) as Record<string, unknown>;
   const fail = (field: string): never => {
     throw new Error(`mesh jobs worker ${index}: invalid ${field}`);
   };
-  const agent = typeof worker.agent === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(worker.agent) ? worker.agent : fail("agent");
+  const agent = typeof worker.agent === "string" && AGENT_NAME.test(worker.agent) ? worker.agent : fail("agent");
   for (const field of ["address", "capability"]) {
     if (field in worker) throw new Error(`mesh jobs worker ${index}: remove ${field}; the worker uses the agent's mesh ID and enrollment`);
   }
@@ -152,7 +168,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "providedClaimers", "providedCaps"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -216,7 +232,7 @@ function parseExtraAuthors(
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return fail();
     const { agent, meshId, actor, ...rest } = entry as Record<string, unknown>;
     if (Object.keys(rest).length > 0) return fail();
-    if (typeof agent !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(agent)) return fail();
+    if (typeof agent !== "string" || !AGENT_NAME.test(agent)) return fail();
     if (typeof meshId !== "string" || !MESH_ID.test(meshId)) return fail();
     if (actor !== undefined && (typeof actor !== "string" || !LOGIN.test(actor))) return fail();
     if (!workers.some((worker) => worker.agent === agent)) return fail();
@@ -233,6 +249,28 @@ function parseExtraAuthors(
   return out;
 }
 
+/**
+ * `work.providedClaimers`: listed workers that may carry a `provided` work (anima #741). An entry names a worker by its
+ * logical agent name — the same identity `workers[].agent` and a claim's `worker` field use, validated by the same
+ * `AGENT_NAME` — so any accepted entry is one the claim check can actually match. A mesh ID or a GitHub login is not
+ * that identity and is refused rather than stored as an allow-list entry that could never match a claimant.
+ * Each must be a listed worker and may not be an author or a reviewer, since one agent has one lane kind. No repeats.
+ * Absent or empty: no provided claimer. Never names the offending value, only the field.
+ */
+function parseProvidedClaimers(value: unknown, workers: MeshJobsWorker[], animaLane: Set<string>): string[] {
+  const fail = (): never => { throw new Error("mesh jobs config: invalid work.providedClaimers"); };
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 20) return fail();
+  const out: string[] = [];
+  for (const agent of value as unknown[]) {
+    if (typeof agent !== "string" || !AGENT_NAME.test(agent)) return fail();
+    if (!workers.some((worker) => worker.agent === agent)) return fail();
+    if (animaLane.has(agent) || out.includes(agent)) return fail();
+    out.push(agent);
+  }
+  return out;
+}
+
 /** Null when absent or disabled. Every other problem is an error naming `work.<field>`. */
 function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfig | null {
   if (value === undefined || value === null) return null;
@@ -243,7 +281,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
 
   const fail = (field: string): never => { throw new Error(`mesh jobs config: invalid work.${field}`); };
   const text = (field: string): string => (typeof raw[field] === "string" && (raw[field] as string).trim() !== "" ? (raw[field] as string) : fail(field));
-  const name = (field: string): string => { const v = text(field); return /^[a-z0-9][a-z0-9_-]*$/.test(v) ? v : fail(field); };
+  const name = (field: string): string => { const v = text(field); return AGENT_NAME.test(v) ? v : fail(field); };
   const meshId = (field: string): string => { const v = text(field); return MESH_ID.test(v) ? v : fail(field); };
   const ms = (field: string, fallback: number, min: number, max = 3_600_000): number => {
     if (raw[field] === undefined) return fallback;
@@ -297,7 +335,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   if (!Array.isArray(raw.reviewers) || raw.reviewers.length === 0) fail("reviewers");
   const reviewers: WorkReviewer[] = (raw.reviewers as unknown[]).map((entry) => {
     const r = (entry ?? {}) as Record<string, unknown>;
-    const ok = typeof r.agent === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(r.agent)
+    const ok = typeof r.agent === "string" && AGENT_NAME.test(r.agent)
       && typeof r.meshId === "string" && MESH_ID.test(r.meshId)
       && typeof r.login === "string" && r.login.trim() !== "";
     if (!ok) return fail("reviewers");
@@ -318,6 +356,19 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
     }
   }
 
+  // A provided claimer is never an in-process author or a reviewer: one agent has one lane kind.
+  const providedClaimers = parseProvidedClaimers(raw.providedClaimers, workers, new Set([
+    author, ...extraAuthors.map((extra) => extra.agent), ...reviewers.map((r) => r.agent),
+  ]));
+  let providedCaps: ProvidedCaps = DEFAULT_PROVIDED_CAPS as ProvidedCaps;
+  if (raw.providedCaps !== undefined) {
+    try {
+      providedCaps = parseProvidedCaps(raw.providedCaps as Partial<ProvidedCaps>);
+    } catch {
+      fail("providedCaps");
+    }
+  }
+
   const cloneUrl = raw.cloneUrl === undefined ? "https://github.com/{repo}.git" : text("cloneUrl");
   const localPath = cloneUrl.startsWith("/") && !cloneUrl.split("/").includes("..") && !/["\\\n\r\0]/.test(cloneUrl);
   if (!(cloneUrl.startsWith("https://") || localPath) || !cloneUrl.includes("{repo}")) fail("cloneUrl");
@@ -325,6 +376,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   return {
     author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean,
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl,
+    providedClaimers, providedCaps,
     releaseBackoffMs: ms("releaseBackoffMs", 30_000, 5_000),
     reconcileIntervalMs: ms("reconcileIntervalMs", 60_000, 10_000),
     perToolCallMs: ms("perToolCallMs", 120_000, 1_000, 600_000),

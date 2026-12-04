@@ -1,0 +1,489 @@
+/**
+ * work-provided-lane (anima #741): a work belongs to one lane kind.
+ *
+ * A fake external claimer runs a provided session with its own tokens through the host's provided-session seam; the
+ * host records its checkpoints, keeps the lease and hands the work back at the last checkpoint. Nothing here runs a
+ * model, reads GitHub or touches the network.
+ */
+
+import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { mkdtempSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MeshJobConsumer, type GitHubReader, type JobsPort } from "../../src/mesh-jobs/consumer";
+import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
+import { WorkStore } from "../../src/work/store";
+import {
+  createWorkHandler,
+  type ProvidedCapability,
+  type ProvidedSessionEnd,
+  type ProvidedCheckpointResult,
+  type ProvidedSessionInput,
+  type SessionExecutor,
+} from "../../src/work/consumer";
+import { issueDigest12 } from "../../src/work/approval";
+import { loadWorkConfig } from "../../src/work/config";
+import { laneMismatch, parseProvidedCaps } from "../../src/work/lane";
+
+const BODY = "Provided lane intent";
+const DIGEST = issueDigest12(BODY);
+const REF = `wabc1234ef0.${DIGEST}`;
+const HEAD_1 = "1".repeat(40);
+const HEAD_2 = "2".repeat(40);
+
+let root: string;
+let store: WorkStore;
+let clock: number;
+
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "work-provided-")));
+  store = WorkStore.open(":memory:", { rootBase: root });
+  clock = 1_000_000;
+});
+afterEach(() => store.close());
+
+function workJob(over: Partial<MeshJob> = {}): MeshJob {
+  return {
+    id: "job-1", enqueuer: "owner@mesh", type: "start-work", target: { repo: "rfcclub/anima", kind: "issue", number: 7 },
+    slots: 1, expiresAt: clock + 86_400_000, state: "queued", createdAt: clock, workRef: REF, ...over,
+  } as MeshJob;
+}
+
+class FakeJobs implements JobsPort {
+  queued: MeshJob[] = [];
+  claimsMade: MeshClaim[] = [];
+  released: string[] = [];
+  reports: Array<{ claimId: string; report: MeshJobReport }> = [];
+  heartbeats = 0;
+  heartbeatError: Error | null = null;
+  jobsById = new Map<string, MeshJob>();
+  async pending() { return this.queued.length; }
+  async claim() {
+    const job = this.queued.shift();
+    if (!job) return null;
+    this.jobsById.set(job.id, job);
+    const claim = { id: `c-${job.id}-${this.claimsMade.length + 1}`, jobId: job.id, worker: "x", state: "active" as const, leaseExpiresAt: clock + 1000, evidenceRef: null };
+    this.claimsMade.push(claim);
+    return claim;
+  }
+  async getJob(jobId: string) { return this.jobsById.get(jobId)!; }
+  async heartbeat(claimId: string) {
+    this.heartbeats += 1;
+    if (this.heartbeatError) throw this.heartbeatError;
+    return { id: claimId } as MeshClaim;
+  }
+  async report(claimId: string, report: MeshJobReport) { this.reports.push({ claimId, report }); return { id: claimId } as MeshClaim; }
+  async release(claimId: string) { this.released.push(claimId); return { id: claimId } as MeshClaim; }
+}
+
+const github: GitHubReader = {
+  async pullRequest() { return { headSha: HEAD_2, state: "open", merged: false, title: "PR", body: "", author: "author" }; },
+  async diff() { throw new Error("not used"); },
+  async issue() { return { title: "t", body: BODY }; },
+  async reviews() { return []; },
+};
+
+/** An in-process executor that must never run: a provided work never starts one. */
+class UnusedExecutor implements SessionExecutor {
+  runs = 0;
+  ready() { return { ok: true as const }; }
+  async runSession(): Promise<never> { this.runs += 1; throw new Error("a provided work must not run an in-process session"); }
+}
+
+function capability(): ProvidedCapability {
+  return { socketPath: join(root, "broker.sock"), token: "capability-token", close: async () => {} };
+}
+
+/**
+ * A fake external claimer: it checkpoints twice, then ends with the given cause. On the second visit (another
+ * claimer continuing the work) it sees the previous checkpoint and finishes.
+ */
+function fakeClaimer(script: Array<Partial<ProvidedSessionEnd>>): { runner: (input: ProvidedSessionInput) => Promise<ProvidedSessionEnd>; inputs: ProvidedSessionInput[] } {
+  const inputs: ProvidedSessionInput[] = [];
+  return {
+    inputs,
+    async runner(input) {
+      inputs.push(input);
+      const step = script.shift();
+      if (!step) return { cause: "done" };
+      return step as ProvidedSessionEnd;
+    },
+  };
+}
+
+function build(over: {
+  agent?: string;
+  jobs?: FakeJobs;
+  runner?: (input: ProvidedSessionInput) => Promise<ProvidedSessionEnd>;
+  evidence?: () => Promise<{ ok: true; url: string } | { ok: false; reason: string }>;
+  providedClaimers?: string[];
+  caps?: { maxSilentMs?: number; maxSessionsPerWork?: number };
+  executor?: UnusedExecutor;
+  /** The host-side checkpoint: returns the head it pushed and verified, or refuses. Defaults to a verified push. */
+  publish?: (note: string) => Promise<ProvidedCheckpointResult>;
+  stopGraceMs?: number;
+} = {}) {
+  const jobs = over.jobs ?? new FakeJobs();
+  const executor = over.executor ?? new UnusedExecutor();
+  let pushed = 0;
+  const publish = over.publish ?? (async (note: string) => {
+    pushed += 1;
+    return { ok: true as const, head: (pushed === 1 ? HEAD_1 : HEAD_2) };
+  });
+  const handler = createWorkHandler({
+    store, executor, github, heartbeatMs: 10, now: () => clock, heartbeatTimeoutMs: 30,
+    providedClaimers: over.providedClaimers ?? ["guest"],
+    providedCaps: parseProvidedCaps({
+      checkpointEveryMs: 1000, maxSilentMs: over.caps?.maxSilentMs ?? 60_000,
+      maxSessionsPerWork: over.caps?.maxSessionsPerWork ?? 3,
+    }),
+    providedSession: over.runner ?? fakeClaimer([]).runner,
+    providedCapability: async () => capability(),
+    providedCheckpoint: async (input) => publish(input.note),
+    providedStopGraceMs: over.stopGraceMs ?? 60,
+    collectEvidence: over.evidence ?? (async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" })),
+    config: loadWorkConfig({}),
+  });
+  const consumer = new MeshJobConsumer({
+    workers: [{ agent: over.agent ?? "guest", jobs }], github,
+    heartbeatMs: 10, turnTimeoutMs: 1000, now: () => clock, work: handler, releaseBackoffMs: 0,
+    runTurn: async () => { throw new Error("review path not used"); },
+  });
+  return { jobs, consumer, executor };
+}
+
+function providedWork(over: { workId?: string; state?: "queued" | "blocked" } = {}) {
+  const created = store.createWork({
+    repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}),
+    workId: over.workId ?? "wabc1234ef0", lane: "provided",
+  });
+  if (over.state === "blocked") store.setState(created.work.workId, "blocked", "test");
+  return created.work;
+}
+
+describe("lane kind on the record", () => {
+  test("a work without a lane value is an anima work; a provided work keeps its kind and names it in its events", () => {
+    const anima = store.createWork({ repo: "rfcclub/anima", issue: 1, approvedDigest: DIGEST, config: loadWorkConfig({}) }).work;
+    expect(anima.lane).toBe("anima");
+    const provided = store.createWork({
+      repo: "rfcclub/anima", issue: 2, approvedDigest: DIGEST, config: loadWorkConfig({}), lane: "provided",
+    }).work;
+    expect(provided.lane).toBe("provided");
+    expect(store.getWork(provided.workId)!.lane).toBe("provided");
+    const created = store.listEvents(provided.workId).find((event) => event.kind === "created");
+    expect(created?.detail).toMatchObject({ lane: "provided" });
+  });
+
+  test("a claimer's lane kind must match the work's", () => {
+    expect(laneMismatch("anima", "provided")).not.toBeNull();
+    expect(laneMismatch("provided", "anima")).not.toBeNull();
+    expect(laneMismatch(undefined, "anima")).toBeNull();
+    expect(laneMismatch("provided", "provided")).toBeNull();
+  });
+});
+
+describe("a provided claimer carries the work", () => {
+  test("two checkpoints and a done report: the events carry both checkpoints with their notes and the PR is verified", async () => {
+    providedWork();
+    const claimer = fakeClaimer([{ cause: "done", checkpoints: 2 }]);
+    const { jobs, consumer, executor } = build({
+      runner: async (input) => {
+        expect((await input.checkpoint("done: parser. next: tests. blocked: none.")).ok).toBe(true);
+        expect((await input.checkpoint("done: tests. next: publish. blocked: none.")).ok).toBe(true);
+        expect(input.capability.token).toBe("capability-token");
+        return claimer.runner(input);
+      },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(executor.runs).toBe(0);
+    const checkpoints = store.listEvents("wabc1234ef0").filter((event) => event.kind === "provided-checkpoint");
+    expect(checkpoints.map((event) => event.detail)).toEqual([
+      { sessionId: expect.any(String), seq: 1, head: HEAD_1, note: "done: parser. next: tests. blocked: none." },
+      { sessionId: expect.any(String), seq: 2, head: HEAD_2, note: "done: tests. next: publish. blocked: none." },
+    ]);
+    expect(jobs.reports.map((r) => r.report)).toEqual([
+      { outcome: "done", evidenceRef: "https://github.com/rfcclub/anima/pull/12" },
+    ]);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("in-review");
+  });
+
+  test("an out_of_budget stop returns the work to the queue at the last checkpoint, and the next claimer continues from it", async () => {
+    providedWork();
+    const first = build({
+      runner: async (input) => {
+        await input.checkpoint("first checkpoint");
+        await input.checkpoint("second checkpoint");
+        return { cause: "out_of_budget", finalNote: "tokens spent" };
+      },
+    });
+    first.jobs.queued.push(workJob());
+    await first.consumer.tick();
+
+    // The work is back in the queue at the second checkpoint, no in-process session was charged.
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("checkpointed");
+    expect(work.sessionsUsed).toBe(0);
+    expect(work.execMsUsed).toBe(0);
+    const handoff = store.listEvents(work.workId).find((event) => event.kind === "provided-handoff")!;
+    expect(handoff.detail).toMatchObject({ cause: "out_of_budget", head: HEAD_2, note: "second checkpoint" });
+    expect(first.jobs.released.length).toBe(1);
+    expect(first.executor.runs).toBe(0);
+
+    // A second claimer (the same provided lane) continues from that head and note.
+    const second = build({ runner: async (input) => {
+      expect(input.resume).toEqual({ head: HEAD_2, note: "second checkpoint" });
+      return { cause: "done" };
+    } });
+    second.jobs.queued.push(workJob({ id: "job-2" }));
+    await second.consumer.tick();
+    expect(store.getWork(work.workId)!.state).toBe("in-review");
+  });
+
+  test("a silent session is ended by the host and hands the work back at its last checkpoint", async () => {
+    providedWork();
+    const { jobs, consumer } = build({
+      caps: { maxSilentMs: 40 },
+      runner: async (input) => {
+        await input.checkpoint("only checkpoint");
+        await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
+        return { cause: "blocked" };
+      },
+    });
+    jobs.queued.push(workJob());
+    const tick = consumer.tick();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    // Drive the maximum silent time: the host's own timer aborts the session.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await tick;
+    const handoff = store.listEvents("wabc1234ef0").find((event) => event.kind === "provided-handoff");
+    expect(handoff?.detail).toMatchObject({ head: HEAD_1, note: "only checkpoint" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("checkpointed");
+  });
+
+  test("a checkpoint the host cannot verify is not acknowledged, and the earlier accepted checkpoint stands", async () => {
+    providedWork();
+    let second: ProvidedCheckpointResult | null = null;
+    const { jobs, consumer } = build({
+      publish: async (note) => note === "first checkpoint"
+        ? { ok: true as const, head: HEAD_1 }
+        : { ok: false as const, reason: "push not proven on the remote" },
+      runner: async (input) => {
+        expect((await input.checkpoint("first checkpoint")).ok).toBe(true);
+        second = await input.checkpoint("second checkpoint");
+        return { cause: "out_of_budget" };
+      },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(second).toEqual({ ok: false, reason: "push not proven on the remote" });
+    // Only the verified checkpoint is recorded: the acknowledged head is one the host pushed and proved.
+    expect(store.listCheckpoints("wabc1234ef0").map((c) => c.head)).toEqual([HEAD_1]);
+    const handoff = store.listEvents("wabc1234ef0").find((event) => event.kind === "provided-handoff")!;
+    expect(handoff.detail).toMatchObject({ head: HEAD_1, note: "first checkpoint" });
+  });
+
+  test("a driver that never settles after the host stops it does not hold the work", async () => {
+    providedWork();
+    const { jobs, consumer } = build({
+      caps: { maxSilentMs: 40 },
+      stopGraceMs: 20,
+      runner: async (input) => {
+        input.signal.addEventListener("abort", () => {}, { once: true });
+        await input.checkpoint("only checkpoint");
+        // A disconnected driver: it never resolves, even after the host aborted the session.
+        return new Promise<ProvidedSessionEnd>(() => {});
+      },
+    });
+    jobs.queued.push(workJob());
+    const tick = consumer.tick();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    // The host returned at its last accepted checkpoint without any answer from the remote side.
+    await tick;
+    const handoff = store.listEvents("wabc1234ef0").find((event) => event.kind === "provided-handoff")!;
+    expect(handoff.detail).toMatchObject({ head: HEAD_1, note: "only checkpoint" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("checkpointed");
+    // The session the host ended is closed so a restart charges nothing more.
+    expect(store.latestEndedSession("wabc1234ef0")?.endedAt).not.toBeNull();
+  });
+
+  test("a host with no provided transport leaves a provided work untouched", async () => {
+    // The production host builds no provided session yet (the lane is groundwork): the job is released, never run and
+    // never failed, so the work is still queued for a host that does run provided sessions.
+    providedWork();
+    const jobs = new FakeJobs();
+    const handler = createWorkHandler({
+      store, executor: new UnusedExecutor(), github, heartbeatMs: 10, now: () => clock,
+      providedClaimers: ["guest"],
+      collectEvidence: async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" }),
+      config: loadWorkConfig({}),
+    });
+    const consumer = new MeshJobConsumer({
+      workers: [{ agent: "guest", jobs }], github, heartbeatMs: 10, turnTimeoutMs: 1000,
+      now: () => clock, work: handler, releaseBackoffMs: 0,
+      runTurn: async () => { throw new Error("review path not used"); },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(jobs.released.length).toBe(1);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("queued");
+    expect(store.listCheckpoints("wabc1234ef0")).toEqual([]);
+    expect(jobs.reports).toEqual([]);
+  });
+
+  test("a checkpoint after the fence moved is refused", async () => {
+    providedWork();
+    let refused: boolean | null = null;
+    const { jobs, consumer } = build({
+      runner: async (input) => {
+        // Another writer takes the work: the generation moves and the old claim may no longer checkpoint.
+        (store as unknown as { db: { run: (sql: string, params: unknown[]) => void } }).db.run(
+          "UPDATE works SET generation = generation + 1 WHERE work_id = ?", ["wabc1234ef0"],
+        );
+        refused = (await input.checkpoint("too late")).ok;
+        return { cause: "out_of_budget" };
+      },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(refused).toBe(false);
+    expect(store.listCheckpoints("wabc1234ef0")).toEqual([]);
+  });
+});
+
+describe("a provided session the host lost", () => {
+  test("a restart ends an open provided session at its last checkpoint and charges nothing in-process", () => {
+    const work = providedWork();
+    const reserved = store.reserveProvidedSession(work.workId, { jobId: "job-1", claimId: "c1" }, parseProvidedCaps({ maxSilentMs: 60_000 }));
+    if (!reserved.ok) throw new Error("session not reserved");
+    // Fenced to this session's generation, the checkpoint the host accepted before the process died.
+    expect(store.recordCheckpoint({
+      workId: work.workId, sessionId: reserved.session.sessionId, generation: reserved.session.generation,
+      head: HEAD_1, note: "done: parser. next: tests.",
+    })).not.toBeNull();
+
+    const recovered = store.recoverOpenSessions();
+    expect(recovered.map((session) => session.sessionId)).toEqual([reserved.session.sessionId]);
+    const after = store.getWork(work.workId)!;
+    expect(after.sessionsUsed).toBe(0);
+    expect(after.execMsUsed).toBe(0);
+    expect(after.iterationsUsed).toBe(0);
+    expect(after.state).toBe("checkpointed");
+    const handoff = store.listEvents(work.workId).find((event) => event.kind === "provided-handoff")!;
+    expect(handoff.detail).toMatchObject({ head: HEAD_1, note: "done: parser. next: tests." });
+  });
+
+  test("a recovered provided session reserves nothing after the crash: it is closed and still counts", () => {
+    const work = providedWork();
+    const caps = parseProvidedCaps({ maxSilentMs: 60_000, maxSessionsPerWork: 2 });
+    const reserved = store.reserveProvidedSession(work.workId, { jobId: "job-1", claimId: "c1" }, caps);
+    if (!reserved.ok) throw new Error("session not reserved");
+    store.recoverOpenSessions();
+
+    // Recovery ends the row, so the work may be claimed again, and the recovered session still counts against the cap.
+    expect(store.listSessions(work.workId).every((session) => session.endedAt !== null)).toBe(true);
+    expect(store.providedSessionsUsed(work.workId)).toBe(1);
+    const next = store.reserveProvidedSession(work.workId, { jobId: "job-2", claimId: "c2" }, caps);
+    expect(next.ok).toBe(true);
+  });
+});
+
+describe("one provided session at a time", () => {
+  test("a work whose provided session is still open is not reserved for a second claimer", () => {
+    const work = providedWork();
+    const caps = parseProvidedCaps({ maxSilentMs: 60_000, maxSessionsPerWork: 3 });
+    const first = store.reserveProvidedSession(work.workId, { jobId: "job-1", claimId: "c1" }, caps);
+    if (!first.ok) throw new Error("session not reserved");
+    // A checkpoint returns the work to `checkpointed`, which is reservable: the open session must still fence it.
+    expect(store.recordCheckpoint({
+      workId: work.workId, sessionId: first.session.sessionId, generation: first.session.generation,
+      head: HEAD_1, note: "still working",
+    })).not.toBeNull();
+
+    const second = store.reserveProvidedSession(work.workId, { jobId: "job-2", claimId: "c2" }, caps);
+    expect(second).toEqual({ ok: false, reason: "state" });
+    expect(store.listSessions(work.workId)).toHaveLength(1);
+  });
+
+  test("the fence still lets a claimer continue once the open session ended", () => {
+    const work = providedWork();
+    const caps = parseProvidedCaps({ maxSilentMs: 60_000, maxSessionsPerWork: 3 });
+    const first = store.reserveProvidedSession(work.workId, { jobId: "job-1", claimId: "c1" }, caps);
+    if (!first.ok) throw new Error("session not reserved");
+    store.closeSession(first.session.sessionId, { iterations: 0, execMs: 0, stopCause: "out_of_budget" });
+
+    const next = store.reserveProvidedSession(work.workId, { jobId: "job-2", claimId: "c2" }, caps);
+    expect(next.ok).toBe(true);
+  });
+});
+
+describe("lane boundaries", () => {
+  test("an anima claimer cannot claim a provided work, and a provided claimer cannot claim an anima work", async () => {
+    // Provided work, anima claimer: released, never run.
+    providedWork();
+    const anima = build({ agent: "finn", providedClaimers: ["guest"] });
+    anima.jobs.queued.push(workJob());
+    await anima.consumer.tick();
+    expect(anima.executor.runs).toBe(0);
+    expect(anima.jobs.released.length).toBe(1);
+    expect(anima.jobs.reports).toEqual([]);
+
+    // Anima work, provided claimer: released, never run.
+    const animaWork = store.createWork({
+      repo: "rfcclub/anima", issue: 8, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: "wbbbb1234ef",
+    }).work;
+    expect(animaWork.lane).toBe("anima");
+    const provided = build({ agent: "guest" });
+    provided.jobs.queued.push(workJob({
+      id: "job-8", target: { repo: "rfcclub/anima", kind: "issue", number: 8 }, workRef: `wbbbb1234ef.${DIGEST}`,
+    }));
+    await provided.consumer.tick();
+    expect(provided.executor.runs).toBe(0);
+    expect(provided.jobs.released.length).toBe(1);
+    expect(provided.jobs.reports).toEqual([]);
+  });
+
+  test("a provided session never counts against the in-process caps and is bounded by its own", async () => {
+    const work = providedWork();
+    const { jobs, consumer } = build({ caps: { maxSessionsPerWork: 3 }, runner: async () => ({ cause: "out_of_budget" }) });
+    for (let i = 0; i < 4; i++) {
+      jobs.queued.push(workJob({ id: `job-${i}` }));
+      await consumer.tick();
+    }
+    expect(store.getWork(work.workId)!.state).toBe("blocked");
+    expect(store.getWork(work.workId)!.blockedReason).toContain("provided sessions exhausted");
+  });
+
+  test("a provided agent is refused when it is not on the allow-list", async () => {
+    providedWork();
+    const { jobs, consumer } = build({ agent: "stranger", providedClaimers: ["guest"] });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(jobs.reports.map((r) => r.report.outcome)).toEqual(["failed"]);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("queued");
+  });
+});
+
+describe("the provided lease", () => {
+  test("a lost lease ends the session without a handoff, leaving the work to its new owner", async () => {
+    providedWork();
+    const jobs = new FakeJobs();
+    jobs.heartbeatError = new LeaseLostError(409, "lease lost");
+    const { consumer } = build({
+      jobs,
+      runner: async (input) => {
+        await input.checkpoint("before the loss");
+        await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
+        return { cause: "done" };
+      },
+    });
+    jobs.queued.push(workJob());
+    const tick = consumer.tick();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await tick;
+    expect(jobs.reports).toEqual([]);
+    expect(jobs.released).toEqual([]);
+  });
+});
