@@ -252,6 +252,10 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     publish: publisher,
     denyReadRoots: defaultDenyReadRoots(),
     perToolCallMs: config.perToolCallMs,
+    progressGuardEnforce: config.progressGuardEnforce ?? false,
+    progressObservationBudgetMs: config.progressObservationBudgetMs,
+    progressPollingReadPaths: config.progressPollingReadPaths ?? [],
+    progressPollingCommands: config.progressPollingCommands ?? [],
     parentEnv: process.env,
     ...(adapter ? { adapter: {
       kind: adapter.kind,

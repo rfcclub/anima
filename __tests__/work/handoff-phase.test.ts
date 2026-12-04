@@ -22,6 +22,7 @@ import { createWorkHandler, type SessionExecutor, type SessionResult } from "../
 import { createLoopHost } from "../../src/work/runner";
 import { createStopRecorder } from "../../src/work/stops";
 import { WorkStore } from "../../src/work/store";
+import { createProgressGuard } from "../../src/work/progress-guard";
 
 let dir: string;
 let workStore: WorkStore;
@@ -79,6 +80,28 @@ const run = (p: Provider, extra: Partial<LoopRunOptions>) =>
   runLoopMode(agent(), "goal", p, manager, sessions, { host: host(), maxIterations: 20, ...extra });
 
 describe("the loop's handoff task", () => {
+  test("review-handoff: repeated handoff attempts cannot trigger ordinary work-loop enforcement", async () => {
+    const session = workStore.getSession(workSessionId)!;
+    const guard = createProgressGuard({
+      store: workStore, workId, sessionId: workSessionId, claimId: session.claimId, generation: session.generation,
+      signal: new AbortController().signal, state: async () => "a".repeat(64), enforce: true,
+    });
+    const observed: string[] = [];
+    const workHost = { ...host(), observeTool: async (entry: Parameters<typeof guard.observe>[0]) => {
+      observed.push(entry.call.name);
+      const sample = await guard.observe(entry);
+      return { ...(sample.action === "warn" ? { warning: "reconsider" } : {}), ...(sample.action === "stop" ? { stop: true } : {}) };
+    } };
+    const writes: string[] = [];
+    const result = await runLoopMode(agent(), "goal", provider(() => ({ content: "note", calls: [call("write", { content: "x" })] }), []), manager, sessions, {
+      host: workHost, maxIterations: 20,
+      handoff: { due: () => true, turns: 5, prompt: "HANDOFF-TASK", tools: handoffTools(writes), check: () => "note needs revision" },
+    });
+    expect(result.exitReason).toBe("deadline");
+    expect(writes).toHaveLength(5);
+    expect(observed).toEqual([]);
+  });
+
   test("once the time is up the next turn asks only for the handoff, with only the handoff tools, and ends as a deadline", async () => {
     const seen: Seen[] = [];
     const writes: string[] = [];
