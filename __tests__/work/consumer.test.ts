@@ -444,6 +444,33 @@ describe("who may run it", () => {
     expect(first.executor.inputs.length).toBe(before);
   });
 
+  // anima#716: the pin alone decides who may run a work, so an author no longer in the pool still owns it (samus's
+  // review). Skipping that claim must not cost the free author its tick: it reaches the next job meant for it.
+  test("a work pinned to an author no longer in the pool is skipped, not run, and the tick moves on", async () => {
+    store.createWork({
+      repo: "rfcclub/anima", issue: 9, approvedDigest: DIGEST, config: loadWorkConfig({ author: "europa" }), workId: "w0000000009",
+    });
+    const jobs = new QueueJobs("jade@anima");
+    jobs.queue.push(workJob({ id: "gone-author-job", workRef: `w0000000009.${DIGEST}`, target: { repo: "rfcclub/anima", kind: "issue", number: 9 } }));
+    jobs.queue.push(workJob({ id: "new-issue-job", workRef: `w0000000007.${DIGEST}` }));
+    jobs.eligible.set("gone-author-job", ["jade@anima"]);
+    const executor = new FakeExecutor();
+    const handler = createWorkHandler({
+      store, executor, github, heartbeatMs: 10, authors: ["jade"], now: () => clock,
+      collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
+    });
+    const consumer = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github, runTurn: async () => { throw new Error("review path not used"); },
+      heartbeatMs: 10, turnTimeoutMs: 1000, now: () => clock, work: handler, releaseBackoffMs: 30_000,
+    });
+    await consumer.tick();
+    // The gone author's work is never run by jade, and jade still gets to the job meant for it in the same tick.
+    expect(executor.inputs.map((input) => input.workId)).toEqual(["w0000000007"]);
+    expect(jobs.claims.map((claim) => claim.jobId)).toEqual(["gone-author-job", "new-issue-job"]);
+    expect(store.getWork("w0000000009")!.author).toBe("europa");
+    expect(store.getWork("w0000000009")!.state).toBe("queued");
+  });
+
   // anima#716: a claim on a work pinned to another author must not cost the free author its tick, and the released
   // or failed job must not come back to it on the next tick (the gateway orders by priority and creation order).
   test("a pinned-work claim does not stop a free author claiming the next job meant for it", async () => {

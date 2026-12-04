@@ -325,7 +325,9 @@ export class Reconciler {
             // skipped it (anima#716), while an active or reported claim there still means another holds the job.
             !Array.isArray(old.claims) ||
             old.claims.some((claim) => !["failed", "lost", "released"].includes(claim.state)) ||
-            !old.claims.some((claim) => matchesAuthor(claim.worker) && claim.state === "failed")) {
+            // With no claim at all nobody holds the job, so an operator retry of a legacy prior job is allowed: the
+            // pinned author's finished failed claim is required only once the job has a claim history.
+            (old.claims.length > 0 && !old.claims.some((claim) => matchesAuthor(claim.worker) && claim.state === "failed"))) {
           throw new Error("retry refused: prior job is not the failed, single-author revision");
         }
         // An operator or another supervisor can change the work while the remote checks are in flight.

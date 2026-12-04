@@ -154,9 +154,10 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
 
       const existing = store.getWork(ref.workId);
-      // Another listed author owns this work: leave the job for it, and do not spend this worker's tick on it.
-      // Failing it would end a live work.
-      if (existing && existing.author !== worker && authors.has(existing.author)) {
+      // A work is pinned to its author: no other worker runs it, whether or not that author is still in the pool.
+      // The claim is reported failed for this worker alone, so the tick moves on to a job this worker may run
+      // (anima#716) and a live work is not ended.
+      if (existing && existing.author !== worker) {
         log("info", "work job is pinned to another author", { agent: worker, workId: existing.workId, claimId: claim.id });
         return { kind: "not-eligible" };
       }

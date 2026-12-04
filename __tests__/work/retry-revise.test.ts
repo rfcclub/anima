@@ -206,7 +206,7 @@ describe("operator retry of a recovered revision", () => {
     expect(sent).toHaveLength(1);
   });
 
-  test.each(["wrong-work", "wrong-head", "wrong-repo", "wrong-author", "wrong-enqueuer", "another-eligible", "no-failed-claim"] as const)(
+  test.each(["wrong-work", "wrong-head", "wrong-repo", "wrong-author", "wrong-enqueuer", "another-eligible"] as const)(
     "a %s prior job cannot be retried",
     async (problem) => {
       enqueueRetry();
@@ -217,7 +217,6 @@ describe("operator retry of a recovered revision", () => {
       if (problem === "wrong-author") old.claims[0].worker = "another@anima";
       if (problem === "wrong-enqueuer") old.enqueuer = "another@anima";
       if (problem === "another-eligible") old.eligible.push("another@anima");
-      if (problem === "no-failed-claim") old.claims = [];
       const sent: Record<string, unknown>[] = [];
       const mesh = retryMesh({
         getJob: async () => old,
@@ -235,6 +234,22 @@ describe("operator retry of a recovered revision", () => {
     enqueueRetry();
     const old: any = priorJob();
     old.claims.push({ id: "other", jobId: JOB, worker: "another@anima", state: "failed" });
+    const sent: Record<string, unknown>[] = [];
+    const mesh = retryMesh({
+      getJob: async () => old,
+      enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; },
+    });
+    await new Reconciler({ store, github: github(), mesh, config, now: () => 1_000_000 }).tick();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ eligible: ["finn@anima"] });
+  });
+
+  // A legacy recovered revision whose prior job carries no claim at all: nobody holds it, so an operator retry is
+  // allowed rather than refused for a missing failed claim (miriam's review of anima#716).
+  test("a claimless legacy prior job can still be retried", async () => {
+    enqueueRetry();
+    const old: any = priorJob();
+    old.claims = [];
     const sent: Record<string, unknown>[] = [];
     const mesh = retryMesh({
       getJob: async () => old,
