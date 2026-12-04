@@ -20,7 +20,8 @@ const fakes = (store: WorkStore, logs: string[] = []) => ({
   executor: { ready: () => ({ ok: true as const }), runSession: async () => { throw new Error("not used"); } },
   github: { pullRequest: async () => { throw new Error("x"); }, diff: async () => "", issue: async () => ({ title: "t", body: "b" }), reviews: async () => [] },
   workGithub: { findPullRequest: async () => null, pullRequest: async () => { throw new Error("x"); }, reviews: async () => [] },
-  enqueuer: { enqueue: async () => ({ id: "j" }), confirm: async () => {} },
+  // The revise job the reconciler reads back before a merge: finished (its author reported) unless a test says otherwise.
+  enqueuer: { enqueue: async () => ({ id: "j" }), confirm: async () => {}, getJob: async (id: string) => ({ id, state: "reported", claims: [] }) },
   heartbeatMs: 1000,
   log: (_l: string, message: string) => { logs.push(message); },
 });
@@ -144,5 +145,60 @@ test("a work pinned to an extra author since removed from the config resolves no
     const { reconciler } = buildWorkRuntime(removed, { ...fakes(store), workGithub } as never);
     expect(await reconciler.collectEvidence(w.workId)).toEqual({ ok: false, reason: "the work's author jade has no GitHub actor" });
   }
+  store.close();
+});
+
+test("through the runtime, the configured deadline applies and the silent reviewer is contacted once (#731)", async () => {
+  const store = WorkStore.open(":memory:", { rootBase: "/w" });
+  const head = "a".repeat(40);
+  const w = store.createWork({ repo: "a/x", issue: 2, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({ author: "finn" }) }).work;
+  store.setState(w.workId, "running");
+  const pr = {
+    repo: "a/x", number: 12, url: "u", state: "open" as const, merged: false, headSha: head,
+    headRef: w.branch, baseRef: "master", body: "Closes #2", authorLogin: "finn-gotako[bot]", mergeable: true,
+  };
+  const merges: string[] = [];
+  const workGithub = {
+    findPullRequest: async () => pr,
+    pullRequest: async () => pr,
+    reviews: async () => [
+      { id: 1, state: "CHANGES_REQUESTED" as const, commitId: head, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "1970-01-01T00:00:00Z" },
+      { id: 2, state: "APPROVED" as const, commitId: head, authorLogin: "pia-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "1970-01-01T00:00:00Z" },
+    ],
+    checks: async () => [{ name: "ci", state: "SUCCESS" }],
+    unresolvedThreads: async () => 0,
+    merge: async (_repo: string, _number: number, merged: string) => { merges.push(merged); },
+  };
+  let clock = 1_000_000;
+  const contacts: string[] = [];
+  const configured: MeshJobsWorkConfig = {
+    ...config,
+    reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-1@mac", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-1@mac", login: "pia-gotako[bot]" },
+    ],
+    staleChangeRequestMs: 60_000,
+  };
+  const { reconciler } = buildWorkRuntime(configured, {
+    ...fakes(store), workGithub, now: () => clock, ownerMeshId: "loop-anima-1@mac",
+    contact: async ({ meshId }) => { contacts.push(meshId); },
+  } as never);
+  expect((await reconciler.collectEvidence(w.workId)).ok).toBe(true);
+  store.setState(w.workId, "in-review");
+  // The standing request is put to its reviewer directly; only that confirmed delivery starts the clock.
+  await reconciler.tick();
+  expect(merges).toEqual([]);
+  expect(contacts).toEqual(["cleo-anima-1@mac"]);
+  // Before the deadline nothing is waived, whatever the age of the review.
+  await reconciler.tick();
+  expect(merges).toEqual([]);
+  clock += 60_000;
+  await reconciler.tick();
+  // The deadline has passed since the delivery: the owner is told once, then the waiver lets the gate merge.
+  expect(contacts).toEqual(["cleo-anima-1@mac", "loop-anima-1@mac"]);
+  expect(merges).toEqual([head]);
+  clock += 10 * 60_000;
+  await reconciler.tick();
+  expect(contacts).toEqual(["cleo-anima-1@mac", "loop-anima-1@mac"]);
   store.close();
 });
