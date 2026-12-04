@@ -13,7 +13,7 @@ import { mkdirSync } from "node:fs";
 import { LeaseLostError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
 import { issueDigest12, parseWorkRef } from "./approval";
-import { loadWorkConfig, profileFor, profileNameFromLabels, type WorkConfig } from "./config";
+import { loadWorkConfig, profileFor, profileNameFromLabels, type WorkCaps, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
 import type { SessionRecord, WorkRecord, WorkStore } from "./store";
 import type { StopInput } from "./stops";
@@ -341,7 +341,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     }
     // A declared alternate replaces the pinned pair after N consecutive `provider_error` sessions. Only that cause
     // switches, only once per work, and the switch is an event (recorded with the reservation below).
-    let switchTo: { profile: string; provider: string; model: string; reason: string } | undefined;
+    let switchTo: { profile: string; provider: string; model: string; reason: string; caps: WorkCaps } | undefined;
     let target = pinned;
     if (config.profiles && pinned.alternate !== undefined && pinned.alternateAfter > 0 &&
         store.trailingStopCause(work.workId, "provider_error") >= pinned.alternateAfter &&
