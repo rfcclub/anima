@@ -659,10 +659,14 @@ export class Reconciler {
       }
     }
     const normalKey = `revise:${work.workId}@${head}`;
-    const rows = this.deps.store.listOutbox(work.workId).filter((entry) => {
-      if (entry.purpose !== "revise") return false;
-      const payload = entry.payload as { head?: unknown };
-      return entry.key === normalKey || (typeof payload.head === "string" && payload.head.toLowerCase() === head.toLowerCase());
+    const revisions = this.deps.store.listOutbox(work.workId).filter((entry) => entry.purpose === "revise");
+    for (const entry of revisions) {
+      const payload = entry.payload as { head?: unknown } | null;
+      if (typeof payload?.head !== "string" || !payload.head) throw new Error("a previous revision has no outbox head binding");
+    }
+    const rows = revisions.filter((entry) => {
+      const payload = entry.payload as { head: string };
+      return entry.key === normalKey || payload.head.toLowerCase() === head.toLowerCase();
     });
     if (rows.some((entry) => entry.status !== "done") || rows.length > ids.length ||
         (ids.length > 0 && !rows.some((entry) => entry.key === normalKey && entry.status === "done"))) {

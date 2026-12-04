@@ -225,6 +225,19 @@ describe("a blocked work with a recorded pull request", () => {
     expect(store.listOutbox(workId).some((entry) => entry.purpose === "revise")).toBe(false);
   });
 
+  test("does not ignore a previous revise outbox row without a head binding", async () => {
+    blockedWork();
+    const oldKey = `revise-rearm:${workId}@${HEAD1}`;
+    store.enqueueOutbox({ key: oldKey, workId, purpose: "revise", payload: {} });
+    store.completeOutbox(oldKey);
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toHaveLength(0);
+    expect(store.listOutbox(workId)).toHaveLength(1);
+  });
+
   test("a terminal earlier revise is replaced, rather than replayed by the old Mesh key", async () => {
     blockedWork();
     const { github, mesh, reconciler } = make();
