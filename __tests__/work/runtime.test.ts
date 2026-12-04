@@ -9,7 +9,6 @@ import { buildWorkRuntime, reviewFeedback, validateRevisionFeedback } from "../.
 import { authorActorFor, authorActorsByAgent } from "../../src/work/evidence";
 import { Reconciler } from "../../src/work/reconciler";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
-import type { ReconcilerConfig } from "../../src/work/reconciler";
 
 const config: MeshJobsWorkConfig = {
   author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn-anima-1@mac", enqueuer: "bruno", base: "master",
