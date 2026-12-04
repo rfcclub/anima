@@ -145,12 +145,19 @@ function parseMs(value: unknown, field: string, fallback: number, min: number): 
   return value;
 }
 
+/**
+ * A worker's logical agent name. It is the identity every agent-shaped field is written in and the one a claim
+ * carries (`worker.agent`), which is why the provided allow-list uses it too: an entry written in any other shape
+ * (a mesh ID, a login) could never match a claimant. Defined once so the worker list and the allow-list cannot drift.
+ */
+const AGENT_NAME = /^[a-z0-9][a-z0-9_-]*$/;
+
 function parseWorker(value: unknown, index: number): MeshJobsWorker {
   const worker = (value ?? {}) as Record<string, unknown>;
   const fail = (field: string): never => {
     throw new Error(`mesh jobs worker ${index}: invalid ${field}`);
   };
-  const agent = typeof worker.agent === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(worker.agent) ? worker.agent : fail("agent");
+  const agent = typeof worker.agent === "string" && AGENT_NAME.test(worker.agent) ? worker.agent : fail("agent");
   for (const field of ["address", "capability"]) {
     if (field in worker) throw new Error(`mesh jobs worker ${index}: remove ${field}; the worker uses the agent's mesh ID and enrollment`);
   }
@@ -225,7 +232,7 @@ function parseExtraAuthors(
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return fail();
     const { agent, meshId, actor, ...rest } = entry as Record<string, unknown>;
     if (Object.keys(rest).length > 0) return fail();
-    if (typeof agent !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(agent)) return fail();
+    if (typeof agent !== "string" || !AGENT_NAME.test(agent)) return fail();
     if (typeof meshId !== "string" || !MESH_ID.test(meshId)) return fail();
     if (actor !== undefined && (typeof actor !== "string" || !LOGIN.test(actor))) return fail();
     if (!workers.some((worker) => worker.agent === agent)) return fail();
@@ -243,9 +250,12 @@ function parseExtraAuthors(
 }
 
 /**
- * `work.providedClaimers`: listed workers that may carry a `provided` work (anima #741). Each must be a listed worker
- * and may not be an author or a reviewer, since one agent has one lane kind. No repeats. Absent or empty: no provided
- * claimer. Never names the offending value, only the field.
+ * `work.providedClaimers`: listed workers that may carry a `provided` work (anima #741). An entry names a worker by its
+ * logical agent name — the same identity `workers[].agent` and a claim's `worker` field use, validated by the same
+ * `AGENT_NAME` — so any accepted entry is one the claim check can actually match. A mesh ID or a GitHub login is not
+ * that identity and is refused rather than stored as an allow-list entry that could never match a claimant.
+ * Each must be a listed worker and may not be an author or a reviewer, since one agent has one lane kind. No repeats.
+ * Absent or empty: no provided claimer. Never names the offending value, only the field.
  */
 function parseProvidedClaimers(value: unknown, workers: MeshJobsWorker[], animaLane: Set<string>): string[] {
   const fail = (): never => { throw new Error("mesh jobs config: invalid work.providedClaimers"); };
@@ -253,7 +263,7 @@ function parseProvidedClaimers(value: unknown, workers: MeshJobsWorker[], animaL
   if (!Array.isArray(value) || value.length > 20) return fail();
   const out: string[] = [];
   for (const agent of value as unknown[]) {
-    if (typeof agent !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(agent)) return fail();
+    if (typeof agent !== "string" || !AGENT_NAME.test(agent)) return fail();
     if (!workers.some((worker) => worker.agent === agent)) return fail();
     if (animaLane.has(agent) || out.includes(agent)) return fail();
     out.push(agent);
@@ -271,7 +281,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
 
   const fail = (field: string): never => { throw new Error(`mesh jobs config: invalid work.${field}`); };
   const text = (field: string): string => (typeof raw[field] === "string" && (raw[field] as string).trim() !== "" ? (raw[field] as string) : fail(field));
-  const name = (field: string): string => { const v = text(field); return /^[a-z0-9][a-z0-9_-]*$/.test(v) ? v : fail(field); };
+  const name = (field: string): string => { const v = text(field); return AGENT_NAME.test(v) ? v : fail(field); };
   const meshId = (field: string): string => { const v = text(field); return MESH_ID.test(v) ? v : fail(field); };
   const ms = (field: string, fallback: number, min: number, max = 3_600_000): number => {
     if (raw[field] === undefined) return fallback;
@@ -325,7 +335,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   if (!Array.isArray(raw.reviewers) || raw.reviewers.length === 0) fail("reviewers");
   const reviewers: WorkReviewer[] = (raw.reviewers as unknown[]).map((entry) => {
     const r = (entry ?? {}) as Record<string, unknown>;
-    const ok = typeof r.agent === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(r.agent)
+    const ok = typeof r.agent === "string" && AGENT_NAME.test(r.agent)
       && typeof r.meshId === "string" && MESH_ID.test(r.meshId)
       && typeof r.login === "string" && r.login.trim() !== "";
     if (!ok) return fail("reviewers");

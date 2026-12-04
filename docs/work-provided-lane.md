@@ -33,6 +33,13 @@ Provided claimers are an explicit operator list in the work block of `mesh-jobs.
 }
 ```
 
+An entry names a configured worker by its **logical agent name** — the `agent` field of that entry in `workers`, such as
+`jade` — because that is the identity a mesh claim carries and the one the claim check compares against. A mesh ID
+(`jade-anima-1@mac`) or a GitHub login (`jade-gotako[bot]`) is a different identity: the host refuses such an entry when
+it reads the config instead of storing a rule that could never match a claimant. The worker list and the allow-list
+share one validator (`AGENT_NAME` in `src/mesh-jobs/config.ts`), so an accepted entry is always one the claim check can
+match.
+
 Each entry must be a listed worker and may not be an author or a reviewer: one agent has one lane kind. A work is
 claimed only by a claimer of its own lane kind — an `anima` claimer releases a `provided` work and the reverse — so a
 work is never half-run by both lanes.

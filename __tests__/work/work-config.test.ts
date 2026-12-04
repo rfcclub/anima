@@ -140,6 +140,20 @@ describe("work.providedClaimers and work.providedCaps", () => {
     expect(w.providedCaps).toEqual({ checkpointEveryMs: 120_000, maxSilentMs: 300_000, maxSessionsPerWork: 3 });
   });
 
+  test("the allow-list names a configured worker by its agent name, never by mesh ID or login", () => {
+    // A claim carries the worker's agent name (`worker.agent`), which is the identity the allow-list is matched
+    // against. An entry in any other shape could never match a claimant: it is refused here rather than accepted and
+    // silently never running a provided work. Guards the two validators against drifting apart (anima #741 review).
+    write(withWorkers({ providedClaimers: ["jade"] }));
+    const config = loadMeshJobsConfig(path)!;
+    expect(config.work!.providedClaimers).toEqual(["jade"]);
+    expect(config.workers.map((worker) => worker.agent)).toContain("jade");
+    for (const entry of ["jade-anima-1@mac", "jade.gotako", "jade-gotako[bot]"]) {
+      write(withWorkers({ providedClaimers: [entry] }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toContain("work.providedClaimers");
+    }
+  });
+
   test.each([
     ["providedClaimers", "jade"],
     ["providedClaimers", ["someone"]],
