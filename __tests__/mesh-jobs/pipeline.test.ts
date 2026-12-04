@@ -809,6 +809,9 @@ describe("orca:high-priority", () => {
   const sink = (enqueued: Array<Record<string, any>>) => ({
     enqueue: async (input: Record<string, unknown>) => { enqueued.push(input); return { id: "job-h", state: "queued", createdAt: Date.now() } as never; },
   });
+  // The dispatcher re-reads an issue's labels right before the first enqueue (an owner may have assigned it since
+  // the poll); the api read answers "no labels" unless a test wants otherwise.
+  const ghIssues = (list: unknown, api = "[]") => async (args: string[]) => (args[0] === "api" ? api : JSON.stringify(list));
 
   test("the label and its priority are exported", () => {
     expect(HIGH_PRIORITY_LABEL).toBe(HIGH);
@@ -828,7 +831,7 @@ describe("orca:high-priority", () => {
     const enqueued: Array<Record<string, any>> = [];
     const count = await dispatchApprovedIssues({
       config: { ...CONFIG, maxPerPoll: 1 }, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
-      gh: async () => JSON.stringify([issue(7, "plain"), issue(8, "fast", ["orca:intent", "orca:approved", HIGH])]),
+      gh: ghIssues([issue(7, "plain"), issue(8, "fast", ["orca:intent", "orca:approved", HIGH])]),
       log: () => {}, now: () => 1_000,
     });
     expect(count).toBe(1);
@@ -840,9 +843,9 @@ describe("orca:high-priority", () => {
     const count = await dispatchApprovedIssues({
       config: { ...CONFIG, repos: ["rfcclub/anima", "rfcclub/other"], maxPerPoll: 1 }, work: WORK,
       store: { listWorks: () => [] }, mesh: sink(enqueued),
-      gh: async (args) => JSON.stringify(args.includes("rfcclub/other")
+      gh: async (args) => (args[0] === "api" ? "[]" : JSON.stringify(args.includes("rfcclub/other")
         ? [issue(9, "fast", ["orca:intent", "orca:approved", HIGH])]
-        : [issue(7, "plain")]),
+        : [issue(7, "plain")])),
       log: () => {}, now: () => 1_000,
     });
     expect(count).toBe(1);
@@ -902,7 +905,7 @@ describe("orca:high-priority", () => {
     const enqueued: Array<Record<string, any>> = [];
     await dispatchApprovedIssues({
       config: CONFIG, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
-      gh: async () => JSON.stringify([issue(7, "plain")]), log: () => {}, now: () => 1_000,
+      gh: ghIssues([issue(7, "plain")]), log: () => {}, now: () => 1_000,
     });
     expect(enqueued[0]!.priority).toBe(-10);
   });
