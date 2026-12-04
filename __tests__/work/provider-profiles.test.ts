@@ -489,6 +489,28 @@ describe("review follow-ups (issue #740)", () => {
     expect(store.listEvents(pinned.workId).find((e) => e.kind === "profile-pinned")!.detail).toMatchObject({ profile: "quick", source: "issue-label" });
   });
 
+  test("a deleted issue blocks the work at creation, never as a queued row", async () => {
+    const store = open();
+    const handler = createWorkHandler({
+      store,
+      executor: { ready: () => ({ ok: true as const }), async runSession() { throw new Error("unused"); } },
+      github: {
+        async issue() { throw new Error("gh issue view exited 1: could not resolve to an issue or pull request with the number 1"); },
+        async pullRequest() { throw new Error("unused"); }, async diff() { throw new Error("unused"); }, async reviews() { return []; },
+      } as never,
+      heartbeatMs: 10_000, config: configWithProfiles(),
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+    });
+    const workId = "w0123456789." + issueDigest12("approved intent");
+    await handler.run({
+      worker: "finn", claim: { id: "claim-1", jobId: "job-1" } as never,
+      job: { id: "job-1", type: "start-work", target: { repo: "example/repo", kind: "issue", number: 1 }, workRef: workId } as never,
+      jobs: { release: async () => ({}) } as never,
+    });
+    const work = store.listWorks()[0]!;
+    expect({ state: work.state, reason: work.blockedReason }).toEqual({ state: "blocked", reason: "issue no longer exists" });
+  });
+
   test("with no profiles configured a profile label is ignored instead of blocking the work", async () => {
     const store = open();
     const started: Array<{ provider: string; model: string; profile: string | null }> = [];

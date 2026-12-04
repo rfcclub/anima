@@ -194,8 +194,11 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             // yet, and the claim goes back so the same job is retried until the read succeeds, exactly like the
             // approval lookup below. A deletion is still final.
             if (ISSUE_GONE.test(text)) {
+              // The row is inserted already blocked: a deletion is final, and a window where it reads as queued
+              // would let a projection or a concurrent claim act on an issue that does not exist.
               const record = store.getWork(ref.workId) ?? store.createWork({
                 repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
+                blockedReason: "issue no longer exists",
               }).work;
               return block(record.workId, "issue no longer exists");
             }

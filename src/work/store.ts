@@ -130,6 +130,8 @@ export interface CreateWorkInput {
   profile?: string | null;
   /** The id from the job's work reference; generated when absent. */
   workId?: string;
+  /** A final block known before the row exists (a deleted issue): the row is inserted blocked, never visible as queued. */
+  blockedReason?: string;
 }
 
 export interface CreateWorkResult {
@@ -436,11 +438,12 @@ export class WorkStore {
       const profile = profileFor(input.config, input.profile ?? null);
       const at = this.stamp();
       this.db.run(
-        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, profile, state, branch, root, caps_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
+        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, profile, state, blocked_reason, branch, root, caps_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           workId, input.repo, input.issue, input.approvedDigest.toLowerCase(),
           input.config.author, profile.provider, profile.model, input.config.profiles ? profile.name : null,
+          input.blockedReason ? "blocked" : "queued", input.blockedReason ?? null,
           `work/${input.issue}-${workId}`, join(this.rootBase, input.repo, workId),
           JSON.stringify(profile.caps), at, at,
         ],
