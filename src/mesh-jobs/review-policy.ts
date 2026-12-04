@@ -33,9 +33,12 @@ export function readReviewTree(value: string | boolean | undefined): string | un
  * `bash` stays out of the tree on purpose: it would let the turn write through a shell.
  */
 export function reviewTurnPolicy(policy: ToolPolicy, reviewTree: string | undefined): ToolPolicy {
+  const tools = headlessReviewTools(policy.allowedTools ?? []);
   return {
     ...policy,
-    allowedTools: headlessReviewTools(policy.allowedTools ?? []),
+    // With a checkout, `bash` is withheld outright: a shell can reach the tree through any allowed root that contains
+    // it (or a `cd`), and pattern checks are not a sandbox. Reads go through read/grep/glob (rfcclub/anima#729 review).
+    allowedTools: reviewTree ? tools.filter((tool) => tool !== "bash") : tools,
     ...(reviewTree ? {
       readOnlyRoots: [...(policy.readOnlyRoots ?? []), reviewTree],
       enforce: "block" as const,

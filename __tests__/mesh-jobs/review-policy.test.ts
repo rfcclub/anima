@@ -77,12 +77,28 @@ describe("reviewTurnPolicy (#725)", () => {
 
   test("bash is not granted the checkout, so a review cannot write through a shell", async () => {
     const out = await executeTool(call("bash", { command: "echo x > src/work.ts" }), quiet());
-    expect(out).toContain("cwd-outside-roots");
+    // Refused either because the checkout is outside every allowed root or because it is a read-only root.
+    expect(out).toMatch(/cwd-outside-roots|read-only-root/);
   });
 
   test("without a checkout the review keeps its configured policy and claims no root", () => {
     const plain = reviewTurnPolicy({ allowedRoots: [room], allowedTools: ["anima_github", "read"] }, undefined);
     expect(plain.readOnlyRoots ?? []).toEqual([]);
     expect(plain.allowedTools).toEqual(["anima_github", "read"]);
+  });
+});
+
+describe("a checkout nested inside an allowed root (rfcclub/anima#729 review)", () => {
+  test("the review turn never gets bash when it has a checkout", () => {
+    const policy = reviewTurnPolicy({ allowedTools: ["bash", "read", "grep", "glob"], allowedRoots: [root] }, tree);
+    expect(policy.allowedTools).not.toContain("bash");
+    expect(policy.allowedTools).toContain("read");
+  });
+
+  test("a write into the checkout is refused even though an allowed root contains it", async () => {
+    const policy = reviewTurnPolicy({ allowedTools: ["write", "read"], allowedRoots: [root] }, tree);
+    const { checkPolicy } = await import("../../src/tools/policy-enforcer");
+    expect(checkPolicy({ tool: "write", args: { path: join(tree, "src", "x.ts"), content: "CHANGED" }, policy }).allowed).toBe(false);
+    expect(checkPolicy({ tool: "bash", args: { command: "printf CHANGED > src/x.ts" }, policy, cwd: tree }).allowed).toBe(false);
   });
 });

@@ -304,6 +304,9 @@ async function talk(args: ParsedArgs): Promise<void> {
     sessionManager.appendTurn(sessionId, "user", message);
 
     const conversation = buildSessionMessagesFromTurns(turns, message, mailContext);
+    // The last model response that completed in this turn: if a later tool execution throws, the review keeps the
+    // text the model wrote last, not only the first response (rfcclub/anima#729 review).
+    let lastResponse: ProviderResponse = providerResult;
     const queryWith = async (messages: ProviderMessage[]): Promise<ProviderResponse> => {
       const { full: sys2, staticPrefix: sp2, staticHash: sh2 } = prompt();
       const next = await provider.query({
@@ -323,6 +326,7 @@ async function talk(args: ParsedArgs): Promise<void> {
       if (isAsyncGenerator(next)) {
         throw new Error("streaming not supported by talk");
       }
+      lastResponse = next;
       return next;
     };
     // Execute tools and send their results back as tool messages (rfcclub/anima#97).
@@ -346,7 +350,7 @@ async function talk(args: ParsedArgs): Promise<void> {
     const first = headlessReview
       ? await reviewRound(
         () => runRounds(providerResult, conversation),
-        { result: providerResult, toolOutputs: [], toolCalls: [] },
+        () => ({ result: lastResponse, toolOutputs: [], toolCalls: [] }),
         onReviewRoundError,
       )
       : await runRounds(providerResult, conversation);

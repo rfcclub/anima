@@ -100,3 +100,10 @@ describe("reviewRound (#725)", () => {
     expect(await reviewRound(async () => round1, { text: "", toolOutputs: [], toolCalls: [] })).toBe(round1);
   });
 });
+
+
+test("a failed review call falls back to the last completed response, read after the failure (rfcclub/anima#729 review)", async () => {
+  let last = "first";
+  const result = await reviewRound(async () => { last = "later round"; throw new Error("tool threw"); }, () => last);
+  expect(result).toBe("later round");
+});

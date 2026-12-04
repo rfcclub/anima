@@ -261,7 +261,7 @@ export class MeshJobConsumer {
     let turn: TurnOutcome = { leaseLost: false, timedOut: false, finalText: "" };
     try {
       try {
-        const pr = await this.options.github.pullRequest(repo, number);
+        const pr = await untilAborted(lease.signal, this.options.github.pullRequest(repo, number));
         if (!sameHead(pr.headSha, headSha)) {
           this.log("info", "mesh job head is stale", { agent: worker.agent, claimId: claim.id, jobHead: headSha, prHead: pr.headSha });
           return failed("stale-head", { jobHead: headSha, prHead: pr.headSha });
@@ -272,11 +272,13 @@ export class MeshJobConsumer {
         } catch (error) {
           this.log("error", "mesh job review tree unavailable", { agent: worker.agent, claimId: claim.id, repo, error: redactSecrets(errorText(error)) });
         }
-        const diff = await this.options.github.diff(repo, number);
+        // Every read in the lifecycle is bounded by the same deadline as the turn: a stalled GitHub call must not keep
+        // the claim heartbeating past it (rfcclub/anima#729 review).
+        const diff = await untilAborted(lease.signal, this.options.github.diff(repo, number));
         // The diff, the checkout and the prompt name one revision: if the pull request moved while the diff was
         // fetched, this job's head is stale and a review written now would describe code that is no longer there
         // (#725).
-        const atDiff = await this.options.github.pullRequest(repo, number);
+        const atDiff = await untilAborted(lease.signal, this.options.github.pullRequest(repo, number));
         if (!sameHead(atDiff.headSha, headSha)) {
           this.log("info", "mesh job head is stale", { agent: worker.agent, claimId: claim.id, jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
           return failed("stale-head", { jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
@@ -284,7 +286,7 @@ export class MeshJobConsumer {
         const message = buildReviewMessage({
           agent: worker.agent, repo, pr: number, headSha, title: pr.title, author: pr.author,
           diff,
-          intent: await this.linkedIntent(repo, pr.body),
+          intent: await untilAborted(lease.signal, this.linkedIntent(repo, pr.body)),
           readable: Boolean(tree),
         });
         // Ownership of the checkout passes to the helper, which removes it whichever way the turn ends; a tree left
@@ -569,4 +571,21 @@ export function findReview(reviews: PullRequestReview[], agent: string, headSha:
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Resolve with `promise`, or reject as soon as `signal` aborts (rfcclub/anima#729 review): the lifecycle deadline bounds
+ * reads that do not take a signal themselves. The abandoned promise's eventual result is ignored, so nothing it returns
+ * can cause a late write.
+ */
+function untilAborted<T>(signal: AbortSignal, promise: Promise<T>): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error("review lifecycle ended before the read finished"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error("review lifecycle ended before the read finished"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
 }

@@ -87,13 +87,15 @@ export async function reviewThread(input: ReviewThreadInput): Promise<ReviewRoun
  */
 export async function reviewRound<T>(
   run: () => Promise<T>,
-  fallback: T,
+  fallback: T | (() => T),
   onError?: (error: unknown) => void,
 ): Promise<T> {
   try {
     return await run();
   } catch (error) {
     onError?.(error);
-    return fallback;
+    // A function is read only now, after the failure: the caller can hand back the last model response that
+    // completed inside the failed call instead of the one it started with (rfcclub/anima#729 review).
+    return typeof fallback === "function" ? (fallback as () => T)() : fallback;
   }
 }

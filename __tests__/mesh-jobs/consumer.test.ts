@@ -150,6 +150,27 @@ describe("MeshJobConsumer: job filtering", () => {
   });
 });
 
+describe("MeshJobConsumer: the review deadline bounds every read (rfcclub/anima#729 review)", () => {
+  test("a stalled diff read ends at the deadline instead of holding the claim", async () => {
+    const jobs = new FakeJobs();
+    let release: () => void = () => {};
+    const stalled = new Promise<string>((resolve) => { release = () => resolve("diff"); });
+    let turnRan = false;
+    const gh = { ...github([review()]), diff: () => stalled };
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github: gh,
+      runTurn: async () => { turnRan = true; },
+      heartbeatMs: 60_000, turnTimeoutMs: 10, now: () => CLAIM_AT,
+    });
+    const started = Date.now();
+    await c.tick();
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(turnRan).toBe(false);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    release();
+  });
+});
+
 describe("MeshJobConsumer: evidence", () => {
   test("PR review jobs choose the headless review profile and retain the repository target", async () => {
     const jobs = new FakeJobs();
