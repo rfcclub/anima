@@ -32,7 +32,7 @@ describe("resetIdleSessions", () => {
       log: (level, msg) => { if (level === "warn") warnings.push(msg); },
     });
     expect(result.reset).toEqual([]);
-    expect(result.skipped).toEqual(["bruno"]);
+    expect(result.skipped.map((entry) => entry.agent)).toEqual(["bruno"]);
     expect(handoffRan).toBe(false);
     expect(warnings).toContain("stale foreground turn marker keeps session open");
     expect(resetStore.getSession(session.id)?.ended).toBeNull();
@@ -42,7 +42,7 @@ describe("resetIdleSessions", () => {
     expect(stillBlocked.reset).toEqual([]);
     foregroundStore.finishForegroundTurn(other.token);
     const next = await resetIdleSessions({ store: resetStore, agents: ["bruno"], now: LATER });
-    expect(next.reset).toEqual(["bruno"]);
+    expect(next.reset.map((entry) => entry.agent)).toEqual(["bruno"]);
     resetStore.close();
     foregroundStore.close();
   });
@@ -64,7 +64,7 @@ describe("resetIdleSessions", () => {
       onEnd: async () => { summarized = true; },
     });
     expect(result.reset).toEqual([]);
-    expect(result.skipped).toEqual(["bruno"]);
+    expect(result.skipped.map((entry) => entry.agent)).toEqual(["bruno"]);
     expect(summarized).toBe(false);
     expect(store.getSession(session.id)?.ended).toBeNull();
     store.close();
@@ -95,7 +95,7 @@ describe("resetIdleSessions", () => {
       onEnd: async () => { summarized = true; },
     });
     expect(result.reset).toEqual([]);
-    expect(result.skipped).toEqual(["bruno"]);
+    expect(result.skipped.map((entry) => entry.agent)).toEqual(["bruno"]);
     expect(summarized).toBe(false);
     expect(store.getSession(session.id)?.ended).toBeNull();
     store.close();
@@ -112,7 +112,7 @@ describe("resetIdleSessions", () => {
       onEnd: async () => { store.appendTurn(session.id, "user", "new activity"); },
     });
     expect(result.reset).toEqual([]);
-    expect(result.skipped).toEqual(["bruno"]);
+    expect(result.skipped.map((entry) => entry.agent)).toEqual(["bruno"]);
     expect(store.getSession(session.id)?.ended).toBeNull();
     store.close();
   });
@@ -137,7 +137,7 @@ describe("resetIdleSessions", () => {
 
     expect(calls.length).toBe(1);
     expect(calls[0]?.sort()).toEqual([talk.id, ui.id].sort());
-    expect(result.reset).toEqual(["bruno", "bruno"]);
+    expect(result.reset.map((entry) => entry.agent)).toEqual(["bruno", "bruno"]);
     expect(store.getSession(talk.id)?.ended).toBeTruthy();
     expect(store.getSession(ui.id)?.ended).toBeTruthy();
   });
@@ -157,7 +157,7 @@ describe("resetIdleSessions", () => {
     });
 
     expect(calls).toEqual([`handoff:bruno:${session.id}`, `end:${session.id}`]);
-    expect(result.reset).toEqual(["bruno"]);
+    expect(result.reset.map((entry) => entry.agent)).toEqual(["bruno"]);
     expect(store.getSession(session.id)?.ended).toBeTruthy();
   });
 
@@ -177,7 +177,7 @@ describe("resetIdleSessions", () => {
     });
 
     expect(result.handoffMissing).toEqual(["bruno"]);
-    expect(result.reset).toEqual(["bruno"]);
+    expect(result.reset.map((entry) => entry.agent)).toEqual(["bruno"]);
     expect(store.getSession(session.id)?.ended).toBeTruthy();
     expect(warnings.some((w) => w.startsWith("warn:"))).toBe(true);
   });
@@ -195,7 +195,7 @@ describe("resetIdleSessions", () => {
       onEnd: async () => {},
     });
 
-    expect(result.skipped).toEqual(["bruno"]);
+    expect(result.skipped.map((entry) => entry.agent)).toEqual(["bruno"]);
     expect(result.reset).toEqual([]);
     expect(handoffRan).toBe(false);
     expect(store.getSession(session.id)?.ended).toBeFalsy();
@@ -237,7 +237,7 @@ describe("resetIdleSessions", () => {
     });
 
     expect(ended).toEqual(["eli"]);
-    expect(result.reset.sort()).toEqual(["bruno", "eli"]);
+    expect(result.reset.map((entry) => entry.agent).sort()).toEqual(["bruno", "eli"]);
     expect(store.getSession(bruno.id)?.ended).toBeTruthy();
     expect(store.getSession(eli.id)?.ended).toBeTruthy();
   });

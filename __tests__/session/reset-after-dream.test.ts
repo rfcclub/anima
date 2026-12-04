@@ -80,7 +80,7 @@ describe("resetAfterDream", () => {
     expect(sources).toContainEqual({ id: talk.id, store: cli });
     expect(ended).toContainEqual({ id: ui.id, store: town });
     expect(ended).toContainEqual({ id: talk.id, store: cli });
-    expect(result.reset).toEqual(["bruno", "bruno"]);
+    expect(result.reset.map((entry) => entry.agent)).toEqual(["bruno", "bruno"]);
     expect(town.getSession(ui.id)?.ended).toBeTruthy();
     expect(cli.getSession(talk.id)?.ended).toBeTruthy();
     town.close();
@@ -102,7 +102,7 @@ describe("resetAfterDream", () => {
       now: LATER,
       onEnd: async () => { ends += 1; },
     });
-    expect(result.reset).toEqual(["bruno"]);
+    expect(result.reset.map((entry) => entry.agent)).toEqual(["bruno"]);
     expect(ends).toBe(1);
     town.close();
     cli.close();
@@ -121,7 +121,7 @@ describe("resetAfterDream", () => {
       onEnd: async () => {},
     });
 
-    expect(result.reset).toEqual(["bruno"]);
+    expect(result.reset.map((entry) => entry.agent)).toEqual(["bruno"]);
     expect(store.getSession(session.id)?.ended).toBeTruthy();
   });
 
@@ -159,7 +159,7 @@ describe("resetAfterDream", () => {
       onEnd: async () => {},
     });
 
-    expect(result.reset).toEqual(["eli"]);
+    expect(result.reset.map((entry) => entry.agent)).toEqual(["eli"]);
     expect(store.getSession(idle.id)?.ended).toBeFalsy();
     expect(store.getSession(recent.id)?.ended).toBeTruthy();
   });
@@ -181,6 +181,6 @@ describe("resetAfterDream", () => {
     });
 
     expect(result.failed).toEqual([{ agent: "bruno", error: "bad yaml" }]);
-    expect(result.reset).toEqual(["eli"]);
+    expect(result.reset.map((entry) => entry.agent)).toEqual(["eli"]);
   });
 });

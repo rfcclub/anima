@@ -26,11 +26,16 @@ export interface ResetIdleSessionsOptions {
   log?: (level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
 
+export interface SessionResetOutcome {
+  agent: string;
+  sessionId: string;
+}
+
 export interface ResetIdleSessionsResult {
-  /** Sessions ended, by agent. */
-  reset: string[];
-  /** Open sessions left alone because a turn is newer than the idle threshold. */
-  skipped: string[];
+  /** One record per session ended. */
+  reset: SessionResetOutcome[];
+  /** One record per session left open because it is active or changed. */
+  skipped: SessionResetOutcome[];
   /** Per-agent failures; the other agents are still reset. */
   failed: Array<{ agent: string; error: string }>;
   /** Agents whose handoff turn failed or wrote nothing; the session was still ended. */
@@ -78,11 +83,11 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
             if (oldest && now() - Date.parse(oldest) >= idleMs) {
               log("warn", "stale foreground turn marker keeps session open", { agent, sessionId: session.id, startedAt: oldest });
             }
-            result.skipped.push(agent);
+            result.skipped.push({ agent, sessionId: session.id });
             continue;
           }
           if (now() - Date.parse(activity.lastVisibleTs ?? session.started) < idleMs) {
-            result.skipped.push(agent);
+            result.skipped.push({ agent, sessionId: session.id });
             continue;
           }
           eligible.push({ session, store: currentStore, lastTurnId: activity.lastTurnId, foregroundVersion: activity.foregroundVersion });
@@ -106,7 +111,7 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
       try {
         const activity = currentStore.sessionActivity(session.id);
         if (currentStore.getSession(session.id)?.ended || activity.lastTurnId !== lastTurnId || activity.foregroundVersion !== foregroundVersion || activity.foregroundCount > 0) {
-          result.skipped.push(agent);
+          result.skipped.push({ agent, sessionId: session.id });
           continue;
         }
         if (onEnd) {
@@ -118,10 +123,10 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
           }
         }
         if (!currentStore.endSessionIfUnchanged(session.id, lastTurnId, foregroundVersion)) {
-          result.skipped.push(agent);
+          result.skipped.push({ agent, sessionId: session.id });
           continue;
         }
-        result.reset.push(agent);
+        result.reset.push({ agent, sessionId: session.id });
         log("info", "idle session reset after consolidation", { agent, sessionId: session.id, channel: session.channel });
       } catch (err) {
         result.failed.push({ agent, error: errorMessage(err) });
