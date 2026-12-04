@@ -14,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from "./config";
+import { loadWorkConfig, parseStoredCaps, profileFor, type WorkCaps, type WorkConfig } from "./config";
 import { isCleanStopStatus } from "./generated-excludes";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
@@ -27,6 +27,8 @@ export interface WorkRecord {
   author: string;
   provider: string;
   model: string;
+  /** The provider profile the work is pinned to (issue #740); null for a work created before profiles existed. */
+  profile: string | null;
   state: WorkState;
   generation: number;
   branch: string;
@@ -65,6 +67,10 @@ export interface SessionRecord {
   claimId: string;
   generation: number;
   deadlineMs: number;
+  /** The profile the session actually ran on; the counter of running sessions per profile is derived from it. */
+  profile: string | null;
+  /** The provider plan the session ran on; the counter of running sessions per provider is derived from it. */
+  provider: string | null;
   /** Extra time past the deadline for the handoff task (0 when the adapter has none). */
   graceMs: number;
   startedAt: string;
@@ -120,8 +126,12 @@ export interface CreateWorkInput {
   /** Content digest of the approved issue (hex), carried in the job's work reference. */
   approvedDigest: string;
   config: WorkConfig;
+  /** The profile named by the approved issue's label; absent means the configured default profile. */
+  profile?: string | null;
   /** The id from the job's work reference; generated when absent. */
   workId?: string;
+  /** A final block known before the row exists (a deleted issue): the row is inserted blocked, never visible as queued. */
+  blockedReason?: string;
 }
 
 export interface CreateWorkResult {
@@ -133,7 +143,7 @@ export interface CreateWorkResult {
 
 export type ReserveResult =
   | { ok: true; session: SessionRecord; maxIterations: number; deadlineMs: number }
-  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" };
+  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" | "profile" | "provider" };
 
 export interface StoreOptions {
   /** Base of the per-work roots; defaults to `ANIMA_WORK_ROOT` or `~/.anima/work`. */
@@ -176,6 +186,7 @@ function toWork(r: Row): WorkRecord {
     author: r.author as string,
     provider: r.provider as string,
     model: r.model as string,
+    profile: (r.profile as string | null) ?? null,
     state: r.state as WorkState,
     generation: r.generation as number,
     branch: r.branch as string,
@@ -203,6 +214,8 @@ function toSession(r: Row): SessionRecord {
     claimId: r.claim_id as string,
     generation: r.generation as number,
     deadlineMs: r.deadline_ms as number,
+    profile: (r.profile as string | null) ?? null,
+    provider: (r.provider as string | null) ?? null,
     graceMs: (r.grace_ms as number | null) ?? 0,
     startedAt: r.started_at as string,
     endedAt: (r.ended_at as string | null) ?? null,
@@ -322,7 +335,7 @@ export class WorkStore {
     this.db.run("CREATE INDEX IF NOT EXISTS idx_work_events_work ON work_events(work_id, seq)");
     // Columns added after the first schema: nullable, added on open when missing.
     const workColumns = (this.db.query("PRAGMA table_info(works)").all() as Array<{ name: string }>).map((c) => c.name);
-    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT"]) {
+    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT", "profile TEXT"]) {
       if (!workColumns.includes(column.split(" ")[0]!)) this.db.run(`ALTER TABLE works ADD COLUMN ${column}`);
     }
     // Operations that reach outside (enqueue a review, enqueue a revise, confirm a job). The key makes each one
@@ -377,6 +390,10 @@ export class WorkStore {
     if (!sessionColumns.includes("adapter")) this.db.run("ALTER TABLE work_sessions ADD COLUMN adapter TEXT");
     // Extra time past the deadline the executor may use for the handoff task; charged in full if the host crashes.
     if (!sessionColumns.includes("grace_ms")) this.db.run("ALTER TABLE work_sessions ADD COLUMN grace_ms INTEGER NOT NULL DEFAULT 0");
+    // The profile a session ran on (issue #740); read back to count the running sessions of a profile.
+    if (!sessionColumns.includes("profile")) this.db.run("ALTER TABLE work_sessions ADD COLUMN profile TEXT");
+    // The provider plan a session ran on (issue #740): two profiles on one plan share its concurrency pool.
+    if (!sessionColumns.includes("provider")) this.db.run("ALTER TABLE work_sessions ADD COLUMN provider TEXT");
   }
 
   private stamp(): string {
@@ -416,18 +433,26 @@ export class WorkStore {
       if (this.db.query("SELECT 1 FROM works WHERE work_id = ?").get(workId)) {
         throw new RangeError(`work id ${workId} already exists`);
       }
+      // The profile decides the pinned pair and the caps (issue #740). An unknown label is refused here, before a row
+      // exists, so a mistaken label can never quietly fall back to the default.
+      const profile = profileFor(input.config, input.profile ?? null);
       const at = this.stamp();
       this.db.run(
-        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, state, branch, root, caps_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
+        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, profile, state, blocked_reason, branch, root, caps_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           workId, input.repo, input.issue, input.approvedDigest.toLowerCase(),
-          input.config.author, input.config.provider, input.config.model,
+          input.config.author, profile.provider, profile.model, input.config.profiles ? profile.name : null,
+          input.blockedReason ? "blocked" : "queued", input.blockedReason ?? null,
           `work/${input.issue}-${workId}`, join(this.rootBase, input.repo, workId),
-          JSON.stringify(input.config.caps), at, at,
+          JSON.stringify(profile.caps), at, at,
         ],
       );
       this.writeEvent(workId, "created", { repo: input.repo, issue: input.issue, author: input.config.author });
+      if (input.config.profiles) {
+        this.writeEvent(workId, "profile-pinned", { profile: profile.name, provider: profile.provider, model: profile.model,
+          ...(input.profile ? { source: "issue-label" } : { source: "default" }) });
+      }
       return { created: true, work: this.mustGet(workId) };
     })();
   }
@@ -478,38 +503,119 @@ export class WorkStore {
     return work.prNumber === null && wallMs <= work.execMsUsed;
   }
 
-  /** Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent. */
-  reserveSession(workId: string, claim: { jobId: string; claimId: string }, adapter?: string, graceMs = 0): ReserveResult {
+  /**
+   * Open sessions on a profile, derived from the session rows (issue #740): a crash can leave a row open but can
+   * never leave a separate counter that disagrees with them.
+   */
+  openSessionsOnProfile(profile: string): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS n FROM work_sessions WHERE profile = ? AND ended_at IS NULL")
+      .get(profile) as { n: number };
+    return row.n;
+  }
+
+  /** Open sessions on a provider plan, whatever profile they belong to (issue #740). */
+  openSessionsOnProvider(provider: string): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS n FROM work_sessions WHERE provider = ? AND ended_at IS NULL")
+      .get(provider) as { n: number };
+    return row.n;
+  }
+
+  /** Sessions at the end of the work's ledger that ended with `stopCause`, counted back from the latest. */
+  trailingStopCause(workId: string, stopCause: string): number {
+    let n = 0;
+    for (const session of [...this.listSessions(workId)].reverse()) {
+      if (session.endedAt === null || session.stopCause !== stopCause) break;
+      n += 1;
+    }
+    return n;
+  }
+
+  /**
+   * Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent. `switchTo`
+   * moves the work's pinned pair to its declared alternate in the same transaction, so the switch is recorded
+   * exactly once and the session that is about to start already runs on it (issue #740).
+   */
+  reserveSession(
+    workId: string,
+    claim: { jobId: string; claimId: string },
+    adapter?: string,
+    graceMs = 0,
+    /** A switch always carries the alternate's caps, so the work record never keeps the old profile's limits. */
+    switchToInput?: { profile: string; provider: string; model: string; reason: string; caps: WorkCaps },
+    profileCap?: number,
+    providerCap?: number,
+    /** The profile and provider the session is about to reserve. A work created before profiles existed has no
+     * `profile`, so it is counted against the profile the caller resolved for it (the default), never against
+     * nothing and never against the wrong provider's plan (issue #740). */
+    target: { profile?: string | null; provider?: string } = {},
+  ): ReserveResult {
     return this.db.transaction((): ReserveResult => {
       const w = this.getWork(workId);
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
-      if (w.sessionsUsed >= w.caps.maxSessions) {
-        this.blockIfOpen(workId, `sessions exhausted (${w.caps.maxSessions} of ${w.caps.maxSessions} used)`);
+      let switchTo = switchToInput;
+      // The caller decides the switch outside this transaction; two claims can both read "no switch yet" and
+      // both pass one here. The switch is once per work, so it is re-checked where the write happens: a work
+      // that already switched keeps the pair it moved to, whatever this caller computed.
+      if (switchTo && this.db
+        .query("SELECT 1 AS one FROM work_events WHERE work_id = ? AND kind = 'profile-switch' LIMIT 1")
+        .get(workId)) {
+        switchTo = undefined;
+      }
+      // A full profile never blocks the work: it stays queued and spends no session (issue #740).
+      const profile = switchTo?.profile ?? target.profile ?? w.profile;
+      if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile) >= profileCap) {
+        return { ok: false, reason: "profile" };
+      }
+      // The provider plan is shared by every profile that names it (issue #740): two profiles on one one-request
+      // plan cannot each reserve the one slot. The cap belongs to the plan the session will call, not to the
+      // pair stored on a work created before profiles existed.
+      const provider = switchTo?.provider ?? target.provider ?? w.provider;
+      if (providerCap !== undefined && this.openSessionsOnProvider(provider) >= providerCap) {
+        return { ok: false, reason: "provider" };
+      }
+      // A switch runs the session under the alternate's caps, and the work keeps them from the same transaction.
+      const caps = switchTo?.caps ?? w.caps;
+      if (w.sessionsUsed >= caps.maxSessions) {
+        this.blockIfOpen(workId, `sessions exhausted (${caps.maxSessions} of ${caps.maxSessions} used)`);
         return { ok: false, reason: "sessions" };
       }
       // A work that has recorded a pull request is in review or revising. Its revise sessions are bounded by
       // sessionWallMs and maxSessions, not by the running total workWallMs, which bounds the start-work sessions
       // before the first publish. (#379: the wall was spent by review rounds and stranded the PR.)
-      const remaining = w.prNumber !== null ? w.caps.sessionWallMs : w.caps.workWallMs - w.execMsUsed;
+      const remaining = w.prNumber !== null ? caps.sessionWallMs : caps.workWallMs - w.execMsUsed;
       if (remaining <= 0) {
         this.blockIfOpen(workId, "execution time limit reached");
         return { ok: false, reason: "time" };
       }
-      const deadlineMs = Math.min(w.caps.sessionWallMs, remaining);
+      const deadlineMs = Math.min(caps.sessionWallMs, remaining);
       const no = w.sessionsUsed + 1;
       const sessionId = id("s");
+      // The switch is recorded with the reservation, so a crash can never leave the work moved to the alternate
+      // without the event (or the event without the move).
+      if (switchTo) {
+        this.db.run(
+          "UPDATE works SET profile = ?, provider = ?, model = ?, caps_json = ?, updated_at = ? WHERE work_id = ?",
+          [switchTo.profile, switchTo.provider, switchTo.model, JSON.stringify(caps), this.stamp(), workId],
+        );
+        this.writeEvent(workId, "profile-switch", {
+          from: w.profile, to: switchTo.profile, provider: switchTo.provider, model: switchTo.model, reason: switchTo.reason,
+        });
+      }
+      const sessionProfile = profile;
       this.db.run(
-        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, Math.max(0, Math.floor(graceMs))],
+        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms, profile, provider)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, Math.max(0, Math.floor(graceMs)), sessionProfile, provider],
       );
       this.db.run(
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [no, w.generation + 1, this.stamp(), workId],
       );
-      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs });
-      return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
+      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, ...(sessionProfile ? { profile: sessionProfile } : {}) });
+      return { ok: true, session: this.mustSession(sessionId), maxIterations: caps.maxIterationsPerSession, deadlineMs };
     })();
   }
 

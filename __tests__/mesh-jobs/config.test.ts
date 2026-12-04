@@ -161,6 +161,49 @@ describe("loadMeshJobsConfig", () => {
     });
   });
 
+  describe("work.providerCaps", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn",
+        base: "master", reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }],
+        provider: "kourier", model: "deepseek-v4.1-flash", ...extra,
+      },
+    });
+
+    test("a provider's session pool is kept", () => {
+      write(work({ providerCaps: { kourier: { maxConcurrentSessions: 1 } } }));
+      expect(loadMeshJobsConfig(path)!.work!.providerCaps).toEqual({ kourier: { maxConcurrentSessions: 1 } });
+    });
+
+    test("a bad pool is named providerCaps even when profiles are present (issue #740)", () => {
+      // Both maps present and only the pool bad: the report must name the pool, not the profiles.
+      write(work({
+        defaultProfile: "steady",
+        profiles: { steady: { provider: "kourier", model: "m" } },
+        providerCaps: { kourier: { maxConcurrentSessions: 0 } },
+      }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.providerCaps/);
+    });
+
+    test("a pool is validated with the profiles it belongs to", () => {
+      write(work({ providerCaps: { kourier: { maxConcurrentSessions: 0 } } }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.providerCaps/);
+      write(work({ providerCaps: { kourier: { maxConcurrentSessions: 1, key: "x" } } }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.providerCaps/);
+    });
+
+    test("a partial profile cap inherits the host's work caps, not the built-in defaults", () => {
+      write(work({
+        caps: { sessionWallMs: 120_000, workWallMs: 600_000 },
+        defaultProfile: "steady",
+        profiles: { steady: { provider: "kourier", model: "m", caps: { maxSessions: 6 } } },
+      }));
+      const profiles = loadMeshJobsConfig(path)!.work!.profiles!;
+      expect(profiles.profiles.steady!.caps).toMatchObject({ maxSessions: 6, sessionWallMs: 120_000, workWallMs: 600_000 });
+    });
+  });
+
   describe("work.extraAuthors", () => {
     const work = (extra: Record<string, unknown> = {}) => valid({
       workers: [{ agent: "finn" }, { agent: "jade" }, { agent: "cleo" }, { agent: "kai" }],

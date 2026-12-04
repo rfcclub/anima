@@ -7,6 +7,7 @@ export interface WorkDescription {
   stateLabel: string;
   capsLine: string;
   progressLine: string;
+  profileLine: string | null;
   blockedLine: string | null;
   prLink: { label: string; url: string } | null;
 }
@@ -25,6 +26,7 @@ export function describeWork(work: ProjectedWork): WorkDescription {
     title: `${work.repo}#${work.issue}`,
     stateLabel: work.state,
     capsLine: `sessions ${c.sessionsUsed}/${c.maxSessions} · time ${duration(c.execMsUsed)} of ${duration(c.workWallMs)}`,
+    profileLine: work.profile ? `profile ${work.profile} · ${work.provider}/${work.model}` : null,
     progressLine: work.lastProgress ? `last: ${work.lastProgress.kind} at ${work.lastProgress.at}` : "no progress yet",
     blockedLine: work.blockedReason ? `Blocked: ${work.blockedReason}` : null,
     prLink: work.pr && work.pr.url ? { label: `PR #${work.pr.number}`, url: work.pr.url } : null,
