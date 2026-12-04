@@ -18,6 +18,8 @@ import { join } from "node:path";
 import { createHostCheckpoint } from "../../src/work/publish-checkpoint-host";
 import { spawnGitSync } from "../../src/work/publish-host";
 import type { WorkRecord } from "../../src/work/store";
+import type { WorkStore } from "../../src/work/store";
+import { checkContinuation, isExcludedStatusLine, type TreeRead } from "../../src/work/stops";
 
 const GIT_ENV = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", PATH: process.env.PATH ?? "" };
 const run = (cwd: string, args: string[]): string => spawnGitSync(args, { cwd, env: GIT_ENV });
@@ -56,7 +58,8 @@ afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
 const checkpoint = () => createHostCheckpoint({ baseSha: () => base, denyReadRoots: [], wrap: (argv) => argv,
   stagingWrap: (argv) => argv });
-const input = (guard: () => Promise<void> = async () => {}) => ({ work, stopCause: "deadline" as const, guard });
+const input = (guard: () => Promise<void> = async () => {}) => ({ work, stopCause: "deadline" as const,
+  expectedHead: run(tree, ["rev-parse", "HEAD"]).trim(), guard });
 
 function writeChange(): void {
   mkdirSync(join(tree, "src"), { recursive: true });
@@ -141,6 +144,177 @@ describe("createHostCheckpoint (real Git)", () => {
     expect(run(tree, ["merge-base", "--is-ancestor", base, second.sha]).trim()).toBe("");
   });
 
+  test("#722 generated untracked tsbuildinfo stays outside the checkpoint", async () => {
+    writeChange();
+    writeFileSync(join(tree, "tsconfig.tsbuildinfo"), "build cache\n");
+    const result = await checkpoint()(input());
+    expect(result.checked).toBe(true);
+    if (!result.checked) throw new Error("expected a checkpoint");
+    const files = run(tree, ["ls-tree", "-r", "--name-only", result.sha]).trim().split("\n");
+    expect(files).not.toContain("tsconfig.tsbuildinfo");
+    expect(readFileSync(join(tree, "tsconfig.tsbuildinfo"), "utf8")).toBe("build cache\n");
+  });
+
+  test.each(["other-branch", "detached"])('#722 checkpoint refuses %s HEAD before changing the work branch or index', async (kind) => {
+    if (kind === "other-branch") run(tree, ["checkout", "-q", "-b", "other"]);
+    else run(tree, ["checkout", "-q", "--detach", base]);
+    writeChange();
+    const beforeHead = run(tree, ["rev-parse", "HEAD"]).trim();
+    const beforeBranch = run(tree, ["rev-parse", `refs/heads/${work.branch}`]).trim();
+    const beforeIndex = run(tree, ["ls-files", "--stage", "-z"]);
+    const beforeStatus = run(tree, ["status", "--porcelain", "--untracked-files=all"]);
+    const result = await checkpoint()(input());
+    expect(result.checked).toBe(false);
+    expect(run(tree, ["rev-parse", "HEAD"]).trim()).toBe(beforeHead);
+    expect(run(tree, ["rev-parse", `refs/heads/${work.branch}`]).trim()).toBe(beforeBranch);
+    expect(run(tree, ["ls-files", "--stage", "-z"])).toBe(beforeIndex);
+    expect(run(tree, ["status", "--porcelain", "--untracked-files=all"])).toBe(beforeStatus);
+    expect(readFileSync(join(tree, "src", "x.ts"), "utf8")).toBe("export const x = 1;\n");
+  });
+
+  test("#722 a branch changed since the trusted stop is refused before ref or index changes", async () => {
+    writeFileSync(join(tree, "other-commit.txt"), "an intervening commit\n");
+    run(tree, ["add", "other-commit.txt"]);
+    run(tree, [...COMMITTER, "commit", "-q", "-m", "intervening"]);
+    const current = run(tree, ["rev-parse", "HEAD"]).trim();
+    expect(current).not.toBe(base);
+    writeChange();
+    const index = run(tree, ["ls-files", "--stage", "-z"]);
+    const status = run(tree, ["status", "--porcelain", "--untracked-files=all"]);
+    const result = await checkpoint()({ ...input(), expectedHead: base });
+    expect(result.checked).toBe(false);
+    if (!result.checked) expect(result.reason).toBe("work-head-changed");
+    expect(run(tree, ["rev-parse", "HEAD"]).trim()).toBe(current);
+    expect(run(tree, ["ls-files", "--stage", "-z"])).toBe(index);
+    expect(run(tree, ["status", "--porcelain", "--untracked-files=all"])).toBe(status);
+  });
+
+  test("#722 generated untracked node_modules does not refuse the checkpoint", async () => {
+    writeChange();
+    mkdirSync(join(tree, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(tree, "node_modules", "pkg", "index.js"), "cached\n");
+    const result = await checkpoint()(input());
+    expect(result.checked).toBe(true);
+    if (!result.checked) throw new Error("expected a checkpoint");
+    const files = run(tree, ["ls-tree", "-r", "--name-only", result.sha]).trim().split("\n");
+    expect(files).not.toContain("node_modules/pkg/index.js");
+    expect(readFileSync(join(tree, "node_modules", "pkg", "index.js"), "utf8")).toBe("cached\n");
+  });
+
+  test("#722 generated-looking file tracked by the worker remains in the checkpoint", async () => {
+    writeFileSync(join(tree, "tsconfig.tsbuildinfo"), "worker version\n");
+    run(tree, ["add", "tsconfig.tsbuildinfo"]);
+    run(tree, [...COMMITTER, "commit", "-q", "-m", "worker tracked file"]);
+    const worker = run(tree, ["rev-parse", "HEAD"]).trim();
+    writeFileSync(join(tree, "tsconfig.tsbuildinfo"), "worker update\n");
+    writeChange();
+    const result = await checkpoint()(input());
+    expect(result.checked).toBe(true);
+    if (!result.checked) throw new Error("expected a checkpoint");
+    expect(run(tree, ["show", `${result.sha}:tsconfig.tsbuildinfo`])).toBe("worker update\n");
+    expect(run(tree, ["merge-base", "--is-ancestor", worker, result.sha])).toBe("");
+  });
+
+  test("#722 generated-looking file explicitly staged by the worker is kept or refused without moving refs", async () => {
+    writeFileSync(join(tree, "tsconfig.tsbuildinfo"), "explicit worker content\n");
+    run(tree, ["add", "tsconfig.tsbuildinfo"]);
+    writeChange();
+    const index = run(tree, ["ls-files", "--stage", "-z"]);
+    const result = await checkpoint()(input());
+    if (!result.checked) {
+      expect(run(tree, ["rev-parse", "HEAD"]).trim()).toBe(base);
+      expect(run(tree, ["ls-files", "--stage", "-z"])).toBe(index);
+      expect(readFileSync(join(tree, "tsconfig.tsbuildinfo"), "utf8")).toBe("explicit worker content\n");
+    } else {
+      expect(run(tree, ["show", `${result.sha}:tsconfig.tsbuildinfo`])).toBe("explicit worker content\n");
+    }
+  });
+
+  test.each(["staged-new-deleted", "staged-version-differs"])('#722 %s preserves the staged blob and leaves branch and index unchanged', async (kind) => {
+    const path = kind === "staged-new-deleted" ? "staged-new.txt" : "base.txt";
+    const staged = "valuable staged content\n";
+    writeFileSync(join(tree, path), staged);
+    run(tree, ["add", "--", path]);
+    if (kind === "staged-new-deleted") rmSync(join(tree, path));
+    else writeFileSync(join(tree, path), "a different working copy\n");
+    writeChange();
+    const beforeIndex = run(tree, ["ls-files", "--stage", "-z"]);
+    const beforeRef = run(tree, ["rev-parse", `refs/heads/${work.branch}`]).trim();
+    expect(run(tree, ["show", `:${path}`])).toBe(staged);
+    const result = await checkpoint()(input());
+    expect(result.checked).toBe(false);
+    if (!result.checked) expect(result.reason).toBe("staged-changes");
+    expect(run(tree, ["rev-parse", `refs/heads/${work.branch}`]).trim()).toBe(beforeRef);
+    expect(run(tree, ["ls-files", "--stage", "-z"])).toBe(beforeIndex);
+    expect(run(tree, ["show", `:${path}`])).toBe(staged);
+  });
+
+  test("#722 a staged change matching the working tree is checkpointed", async () => {
+    writeFileSync(join(tree, "staged.txt"), "same staged and working bytes\n");
+    run(tree, ["add", "staged.txt"]);
+    const result = await checkpoint()(input());
+    expect(result.checked).toBe(true);
+    if (!result.checked) throw new Error("expected a checkpoint");
+    expect(run(tree, ["show", `${result.sha}:staged.txt`])).toBe("same staged and working bytes\n");
+  });
+
+  test.each(["staged-mode", "staged-deletion"])('#722 %s preserves the staged index when the working tree differs', async (kind) => {
+    const path = "base.txt";
+    if (kind === "staged-mode") run(tree, ["update-index", "--chmod=+x", path]);
+    else run(tree, ["rm", "--cached", "--", path]);
+    writeChange();
+    const beforeIndex = run(tree, ["ls-files", "--stage", "-z"]);
+    const beforeRef = run(tree, ["rev-parse", `refs/heads/${work.branch}`]).trim();
+    if (kind === "staged-mode") expect(beforeIndex).toContain("100755 ");
+    else expect(beforeIndex).not.toContain("base.txt");
+    const result = await checkpoint()(input());
+    expect(result.checked).toBe(false);
+    if (!result.checked) expect(result.reason).toBe("staged-changes");
+    expect(run(tree, ["rev-parse", `refs/heads/${work.branch}`]).trim()).toBe(beforeRef);
+    expect(run(tree, ["ls-files", "--stage", "-z"])).toBe(beforeIndex);
+    expect(readFileSync(join(tree, path), "utf8")).toBe("base\n");
+  });
+
+  test("#722 generated-looking file deleted by the worker stays deleted", async () => {
+    writeFileSync(join(tree, "tsconfig.tsbuildinfo"), "worker version\n");
+    run(tree, ["add", "tsconfig.tsbuildinfo"]);
+    run(tree, [...COMMITTER, "commit", "-q", "-m", "worker tracked file"]);
+    const worker = run(tree, ["rev-parse", "HEAD"]).trim();
+    rmSync(join(tree, "tsconfig.tsbuildinfo"));
+    writeChange();
+    const result = await checkpoint()(input());
+    expect(result.checked).toBe(true);
+    if (!result.checked) throw new Error("expected a checkpoint");
+    expect(run(tree, ["ls-tree", "-r", "--name-only", result.sha])).not.toContain("tsconfig.tsbuildinfo");
+    expect(run(tree, ["merge-base", "--is-ancestor", worker, result.sha])).toBe("");
+  });
+
+  test("#722 generated present at stop is excluded, permits continuation, and a later new one blocks", async () => {
+    writeChange();
+    writeFileSync(join(tree, "tsconfig.tsbuildinfo"), "old cache\n");
+    const read: TreeRead = (_tree, args) => run(tree, args);
+    const before = read(tree, ["status", "--porcelain", "--untracked-files=all", "--ignored"]);
+    expect(before).toContain("?? tsconfig.tsbuildinfo");
+    const result = await checkpoint()(input());
+    expect(result.checked).toBe(true);
+    if (!result.checked) throw new Error("expected a checkpoint");
+    const after = read(tree, ["status", "--porcelain", "--untracked-files=all", "--ignored"]);
+    expect(after).toContain("?? tsconfig.tsbuildinfo");
+    const statusActuallyRead = read(tree, ["status", "--porcelain", "--untracked-files=all"]);
+    expect(statusActuallyRead.split("\n").filter((line) => line.trim() && isExcludedStatusLine(line)))
+      .toEqual(before.split("\n").filter((line) => line.trim() && isExcludedStatusLine(line)));
+    expect(run(tree, ["ls-tree", "-r", "--name-only", result.sha])).not.toContain("tsconfig.tsbuildinfo");
+    const store = {
+      latestEndedSession: () => ({ sessionId: "s1", no: 1 }),
+      getStop: () => ({ sessionId: "s1", trusted: true, head: base, status: before }),
+      listEvents: () => [{ kind: "limit-checkpoint", detail: { sessionId: "s1", sha: result.sha } }],
+    } as unknown as WorkStore;
+    expect(checkContinuation(store, work, read)).toEqual({ ok: true });
+    writeFileSync(join(tree, "later.tsbuildinfo"), "new cache\n");
+    expect(read(tree, ["status", "--porcelain", "--untracked-files=all", "--ignored"])).toContain("?? later.tsbuildinfo");
+    expect(checkContinuation(store, work, read).ok).toBe(false);
+  });
+
   test("a branch moved under the commit is not overwritten: the adoption refuses", async () => {
     writeChange();
     let moved = false;
@@ -214,7 +388,7 @@ describe("createHostCheckpoint (real Git)", () => {
     expect(run(tree, ["merge-base", "--is-ancestor", recorded[0]!, "refs/heads/work/7-w0123456"]).trim()).toBe("");
   });
 
-  test("the adoption is recorded once the branch holds the commit, before the tree is reset", async () => {
+  test("#722 the adoption is recorded after the branch holds the commit and the index is reset", async () => {
     writeChange();
     const observed: Array<{ sha: string; branchHead: string; reset: boolean }> = [];
     let resets = 0;
@@ -224,17 +398,26 @@ describe("createHostCheckpoint (real Git)", () => {
     };
     const result = await createHostCheckpoint({ baseSha: () => base, denyReadRoots: [], wrap,
       stagingWrap: (argv) => argv })({ ...input(), onAdopted: (sha: string) => {
-      // The record the next session reads is written while the branch already holds the checkpoint and before the
-      // work tree is reset to it: a host that dies right here leaves the adoption recognisable.
+      // Completion is recorded only after the reset has returned successfully.
       observed.push({ sha, branchHead: run(tree, ["rev-parse", "refs/heads/work/7-w0123456"]).trim(), reset: resets > 0 });
     } });
 
     expect(result).toMatchObject({ checked: true });
     if (!result.checked) throw new Error("expected a checkpoint");
-    expect(observed).toEqual([{ sha: result.sha, branchHead: result.sha, reset: false }]);
+    expect(observed).toEqual([{ sha: result.sha, branchHead: result.sha, reset: true }]);
   });
 
-  test("a failure in the tree reset still records the adoption before it", async () => {
+  test("#722 an audit error after update-ref is reported as an uncertain adoption", async () => {
+    writeChange();
+    let committed = "";
+    const result = await checkpoint()({ ...input(), onCommitted: (sha) => { committed = sha; },
+      onAdopted: () => { throw new Error("audit unavailable"); } });
+    expect(committed).not.toBe("");
+    expect(run(tree, ["rev-parse", "refs/heads/work/7-w0123456"]).trim()).toBe(committed);
+    expect(result).toMatchObject({ checked: false, reason: "error", adoptionUncertain: true });
+  });
+
+  test("#722 a failed tree reset does not record completed adoption", async () => {
     writeChange();
     const recorded: string[] = [];
     let failed = false;
@@ -249,8 +432,8 @@ describe("createHostCheckpoint (real Git)", () => {
       stagingWrap: (argv) => argv })({ ...input(), onAdopted: (sha: string) => { recorded.push(sha); } });
 
     expect(result).toMatchObject({ checked: false });
-    expect(recorded).toHaveLength(1);
-    expect(run(tree, ["rev-parse", "refs/heads/work/7-w0123456"]).trim()).toBe(recorded[0]!);
+    expect(recorded).toHaveLength(0);
+    expect(run(tree, ["rev-parse", "refs/heads/work/7-w0123456"]).trim()).not.toBe(base);
   });
 
   test("the staging commands do not run under the work-root-only profile", async () => {
@@ -280,6 +463,24 @@ describe("createHostCheckpoint (real Git)", () => {
     if (result.checked) throw new Error("expected a refusal");
     expect(result.reason).toBe("secret-found");
     expect(run(tree, ["rev-parse", "HEAD"]).trim()).toBe(base);
+  });
+
+  test("a forbidden path cannot alter the work branch or the author's index", async () => {
+    writeFileSync(join(tree, "base.txt"), "staged change\n");
+    run(tree, ["add", "base.txt"]);
+    mkdirSync(join(tree, ".github", "workflows"), { recursive: true });
+    const forbidden = join(tree, ".github", "workflows", "ci.yml");
+    writeFileSync(forbidden, "on: push\n");
+    const index = run(tree, ["ls-files", "--stage", "-z"]);
+    const status = run(tree, ["status", "--porcelain", "--untracked-files=all"]);
+
+    const result = await checkpoint()(input());
+
+    expect(result).toEqual({ checked: false, reason: "denied-path", pushed: false });
+    expect(run(tree, ["rev-parse", "HEAD"]).trim()).toBe(base);
+    expect(run(tree, ["ls-files", "--stage", "-z"])).toBe(index);
+    expect(run(tree, ["status", "--porcelain", "--untracked-files=all"])).toBe(status);
+    expect(readFileSync(forbidden, "utf8")).toBe("on: push\n");
   });
 
   test("a binary change is refused with the check name", async () => {

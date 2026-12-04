@@ -515,21 +515,24 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       log("info", "limit checkpoint preflight refused", { workId: work.workId });
       clearInterval(heartbeat);
       return blockWork(work.workId, limitReason(store, work.workId));
-    } else if (deps.checkpointCommit && dirtyLimitStop) {
+    } else if (deps.checkpointCommit && dirtyLimitStop && (result.stopCause === "deadline" || result.stopCause === "max_reached")) {
       const stop = store.getStop(reserved.session.sessionId);
+      if (!stop?.trusted || !/^[0-9a-f]{40}$/.test(stop.head)) {
+        clearInterval(heartbeat);
+        return blockWork(work.workId, "limit checkpoint refused: trusted stop head unavailable");
+      }
       try {
         await settledGuard();
         // Durable intent before the branch moves: a host that dies inside the adoption leaves a record that
         // `reconcileLimitCheckpoints` can finish or refuse at the next startup.
         store.appendEvent(work.workId, LIMIT_CHECKPOINT_PENDING, {
-          sessionId: reserved.session.sessionId, expectedOldHead: stop?.head ?? "unknown", stopCause: result.stopCause,
+          sessionId: reserved.session.sessionId, expectedOldHead: stop.head, stopCause: result.stopCause,
         });
-        // Set once the work branch holds the checkpoint: the host records it from inside the adoption, before it
-        // resets the tree, so a crash in the rest of the adoption leaves the event the next session needs (#682).
+        // The host records completion only after moving the work branch and successfully resetting the index (#682).
         let recordedSha: string | undefined;
-        const checkpoint = await deps.checkpointCommit({ work, stopCause: result.stopCause, guard: settledGuard,
+        const checkpoint = await deps.checkpointCommit({ work, stopCause: result.stopCause, expectedHead: stop.head, guard: settledGuard,
           // Durable proof that the commit exists, before the branch moves: a crash inside the adoption is then
-          // reconcilable even when the branch no longer shows the checkpoint head.
+          // reconcilable only when the checked-out work branch still names that exact checkpoint commit.
           onCommitted: (sha) => store.appendEvent(work.workId, LIMIT_CHECKPOINT_COMMITTING, {
             sha, sessionId: reserved.session.sessionId, stopCause: result.stopCause,
           }),
@@ -548,6 +551,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         // nothing is recorded as one: a reconciliation must not read the untouched branch as a lost adoption.
         recordedSha ??= checkpointedBy(store, work.workId, reserved.session.sessionId);
         if (!checkpoint.checked) {
+          if (checkpoint.adoptionUncertain) throw new Error("checkpoint adoption uncertain");
           if (recordedSha === undefined) {
             store.appendEvent(work.workId, LIMIT_CHECKPOINT_REFUSED, {
               sessionId: reserved.session.sessionId, reason: checkpoint.reason, stopCause: result.stopCause,
@@ -575,6 +579,10 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           return outcome;
         }
         log("error", "limit checkpoint commit failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
+        if (checkpointedBy(store, work.workId, reserved.session.sessionId) !== undefined) {
+          clearInterval(heartbeat);
+          return blockWork(work.workId, "limit checkpoint adoption unrecorded: completion recorded; continuation requires reconciliation");
+        }
         // The tree may already hold the checkpoint commit: the ordinary publish fallback must not run on a partial
         // adoption. Reconcile it now when the host can read the tree, else leave the promise for the next startup.
         clearInterval(heartbeat);

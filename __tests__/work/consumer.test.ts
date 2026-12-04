@@ -17,6 +17,7 @@ import { captureLimitHandoff, shouldContinueAfterLimit } from "../../src/work/pr
 import { publishCommittedWork } from "../../src/work/publish-fallback";
 import { createSessionExecutor } from "../../src/work/executor";
 import { createStopRecorder, reconcileLimitCheckpoints } from "../../src/work/stops";
+import { runHostCheckpoint, type HostCheckpointCommit } from "../../src/work/publish-checkpoint";
 import { readTreeGit } from "../../src/work/workspace";
 
 const BODY = "Intent body v1";
@@ -118,7 +119,7 @@ class FakeExecutor implements SessionExecutor {
   }
 }
 
-function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (workId: string) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; recordStop?: (input: import("../../src/work/stops").StopInput) => unknown; checkpointCommit?: (input: { work: unknown; stopCause: "deadline" | "max_reached"; guard: () => Promise<void> }) => Promise<{ checked: true; sha: string; files: unknown[] } | { checked: false; reason: string; pushed: false }>; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string }> } = {}) {
+function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (workId: string) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; recordStop?: (input: import("../../src/work/stops").StopInput) => unknown; checkpointCommit?: HostCheckpointCommit; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string }> } = {}) {
   const jobs = over.jobs ?? new FakeJobs();
   const executor = over.executor ?? new FakeExecutor();
   const logs: string[] = [];
@@ -1638,6 +1639,28 @@ describe("limit checkpoint and continuation (#682)", () => {
     return { executor, recordStop };
   }
 
+  test("an unauthorized worker cannot checkpoint or continue another author's work", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    const before = store.getWork("wabc1234ef0");
+    const events = store.listEvents("wabc1234ef0");
+    let checkpoints = 0;
+    const { jobs, consumer } = build({ agent: "cleo", executor, recordStop,
+      checkpointCommit: async () => {
+        checkpoints++;
+        return { checked: true as const, sha: CHECKPOINT, files: [] };
+      },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(executor.inputs).toEqual([]);
+    expect(checkpoints).toBe(0);
+    expect(store.getWork("wabc1234ef0")).toEqual(before);
+    expect(store.listEvents("wabc1234ef0")).toEqual(events);
+    expect(store.listSessions("wabc1234ef0")).toEqual([]);
+    expect(jobs.reports.map((entry) => entry.report.outcome)).toEqual(["failed"]);
+  });
+
   test("a dirty trusted limit stop is committed on the work branch and continued", async () => {
     const { executor, recordStop } = dirtyLimit();
     const calls: Array<{ workId: string; stopCause: string }> = [];
@@ -1803,5 +1826,115 @@ describe("limit checkpoint adoption is durable (#682 revision)", () => {
     expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("secret-found");
     expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-checkpoint")).toBe(false);
     expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-continuation")).toBe(false);
+  });
+
+  test.each(["after-move", "cas-failed"])("#722 an uncertain adoption %s keeps pending until branch proof", async (outcome) => {
+    const { executor, recordStop } = dirtyLimit();
+    let branch = HEAD;
+    let fallbackCalls = 0;
+    const append = store.appendEvent.bind(store);
+    let failAudit = outcome === "after-move";
+    (store as unknown as { appendEvent: (workId: string, kind: string, detail?: unknown) => void }).appendEvent =
+      (workId, kind, detail) => {
+        if (kind === "limit-checkpoint" && failAudit) { failAudit = false; throw new Error("audit failed after move"); }
+        append(workId, kind, detail);
+      };
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async (input) => runHostCheckpoint({
+        guard: input.guard, fetchBase: () => {},
+        judge: () => ({ ok: true, treeHash: "tree", files: [] }),
+        commit: () => CHECKPOINT, onCommitted: input.onCommitted, onAdopted: input.onAdopted,
+        adopt: (sha, record) => {
+          if (outcome === "cas-failed") throw new Error("update-ref CAS failed");
+          branch = sha;
+          record(sha);
+        },
+      }),
+      publishFallback: async () => { fallbackCalls++; return { published: false }; },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    const before = store.listEvents("wabc1234ef0");
+    expect(branch).toBe(outcome === "after-move" ? CHECKPOINT : HEAD);
+    expect(before.some((event) => event.kind === "limit-checkpoint-committing")).toBe(true);
+    expect(before.some((event) => event.kind === "limit-checkpoint-refused")).toBe(false);
+    expect(before.some((event) => event.kind === "limit-checkpoint")).toBe(false);
+    expect(fallbackCalls).toBe(0);
+    const read = (_tree: string, args: string[]) => {
+      if (args[0] === "symbolic-ref") return `refs/heads/${store.getWork("wabc1234ef0")!.branch}\n`;
+      if (args[0] === "rev-parse") return `${branch}\n`;
+      if (args[0] === "merge-base") throw new Error("not an ancestor");
+      return "";
+    };
+    const result = reconcileLimitCheckpoints(store, read);
+    expect(result).toEqual(outcome === "after-move"
+      ? { adopted: ["wabc1234ef0"], refused: [] }
+      : { adopted: [], refused: ["wabc1234ef0"] });
+    const after = store.listEvents("wabc1234ef0");
+    expect(after.some((event) => event.kind === "limit-checkpoint")).toBe(outcome === "after-move");
+    expect(after.some((event) => event.kind === "limit-continuation")).toBe(outcome === "after-move");
+  });
+
+  test("#722 recorded adoption followed by reset failure remains blocked during reconciliation", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    let branch = HEAD;
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async (input) => runHostCheckpoint({
+        guard: input.guard, fetchBase: () => {},
+        judge: () => ({ ok: true, treeHash: "tree", files: [] }),
+        commit: () => CHECKPOINT, onCommitted: input.onCommitted, onAdopted: input.onAdopted,
+        adopt: (sha) => { branch = sha; throw new Error("reset failed"); },
+      }),
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(branch).toBe(CHECKPOINT);
+    const before = store.listEvents("wabc1234ef0");
+    expect(before.some((event) => event.kind === "limit-checkpoint")).toBe(false);
+    expect(before.some((event) => event.kind === "limit-checkpoint-refused")).toBe(false);
+    expect(before.some((event) => event.kind === "limit-continuation")).toBe(false);
+    const read = (_tree: string, args: string[]) => args[0] === "symbolic-ref"
+      ? `refs/heads/${store.getWork("wabc1234ef0")!.branch}\n` : args[0] === "status" ? " M src/a.ts\n" : `${branch}\n`;
+    expect(reconcileLimitCheckpoints(store, read)).toEqual({ adopted: [], refused: ["wabc1234ef0"] });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+    expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("index or worktree not verified");
+    expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("manual intervention required");
+  });
+
+  test.each(["before-grant", "after-grant"])('#722 a transient continuation error %s is reconciled once', async (phase) => {
+    const { executor, recordStop } = dirtyLimit();
+    const original = store.continueAfterLimit.bind(store);
+    store.continueAfterLimit = (input) => {
+      if (phase === "after-grant") original(input);
+      throw new Error("transient continuation error");
+    };
+    const { jobs, consumer } = build({ executor, recordStop, checkpointCommit: async (input) => {
+      input.onCommitted?.(CHECKPOINT);
+      input.onAdopted?.(CHECKPOINT);
+      return { checked: true as const, sha: CHECKPOINT, files: [] };
+    } });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+    expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("continuation requires reconciliation");
+    store.continueAfterLimit = original;
+    const read = (_tree: string, args: string[]) => args[0] === "symbolic-ref"
+      ? `refs/heads/${store.getWork("wabc1234ef0")!.branch}\n` : args[0] === "status" ? "" : `${CHECKPOINT}\n`;
+    expect(reconcileLimitCheckpoints(store, read)).toEqual({ adopted: ["wabc1234ef0"], refused: [] });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("checkpointed");
+    expect(store.listEvents("wabc1234ef0").filter((event) => event.kind === "limit-continuation")).toHaveLength(1);
+    expect(reconcileLimitCheckpoints(store, read)).toEqual({ adopted: [], refused: [] });
+  });
+
+  test("#722 passes the trusted stop head to the checkpoint host", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    let receivedHead: string | undefined;
+    const { jobs, consumer } = build({ executor, recordStop, checkpointCommit: async (input) => {
+      receivedHead = (input as typeof input & { expectedHead?: string }).expectedHead;
+      return { checked: false as const, reason: "error", pushed: false as const };
+    } });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(receivedHead).toBe(HEAD);
   });
 });

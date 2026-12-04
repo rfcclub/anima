@@ -10,6 +10,7 @@
  */
 
 import { join } from "node:path";
+import { isHostGeneratedStatusPath } from "./generated-excludes";
 import { isGeneratedPath } from "./publish-checks";
 import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
 
@@ -33,10 +34,10 @@ const NO_EVIDENCE = "unavailable";
 
 const HEAD_ARGS = ["rev-parse", "HEAD"];
 /**
- * The status a stop record keeps: every untracked file listed one by one, and ignored ones too, so a stop whose only
- * change is an ignored file is not mistaken for lost work.
+ * The raw status a stop record keeps, matching the normal-continuation contract on master. Git does not report
+ * ignored files here; no assertion is made about ignored files appearing or changing between stops.
  */
-const STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all", "--ignored"];
+const STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all"];
 
 const treeOf = (work: WorkRecord) => join(work.root, "tree");
 
@@ -122,9 +123,11 @@ export function checkContinuation(store: WorkStore, work: WorkRecord, read: Tree
   // when the head actually moved off the stop record's head: a checkpoint always commits on the branch tip, so a
   // record naming the head the stop already holds adopted nothing. Accepting it would let a tree that lost its change
   // pass as checkpointed and would let the same session be checkpointed twice (rfcclub/anima#682).
-  // The checkpoint never commits generated or ignored files, so they stay untracked after it: they are not lost work.
-  if (head !== latest.head && cleanExceptExcluded(status) && checkpointedHead(store, work, latest.sessionId) === head) {
-    return { ok: true };
+  // Only unchanged, untracked generated entries may be left behind by this checkpoint. Tracked paths remain work.
+  if (head !== latest.head && cleanExceptExcluded(status) &&
+      excludedStatus(status) === excludedStatus(latest.status) && checkpointedHead(store, work, latest.sessionId) === head) {
+    if (checkedOutWorkHead(read, work, head)) return { ok: true };
+    return { ok: false, reason: "recovery needed: the checkpoint is not the checked-out work branch head" };
   }
   if (head !== latest.head) return { ok: false, reason: `recovery needed: the tree head ${head} does not match the checkpoint ${latest.head}` };
   if (status !== latest.status) {
@@ -134,15 +137,21 @@ export function checkContinuation(store: WorkStore, work: WorkRecord, read: Tree
 }
 
 /**
- * Whether one porcelain status line is not lost work: blank, an ignored path (`!! `, which a checkpoint never commits
- * and which belongs to the author's own setup) or an untracked generated file (`.orca-verify.json`, which the host
- * tools rewrite on every run and never commit). Everything else is a change the checkpoint has to keep.
+ * Whether one porcelain status line may be left behind: blank, an ignored path in an older stop, or an untracked
+ * host-generated path. Tracked entries remain work even when their names look generated.
  */
 export function isExcludedStatusLine(line: string): boolean {
   const text = line.trim();
   if (text === "") return true;
   if (text.startsWith("!! ")) return true;
-  return text.startsWith("?? ") && isGeneratedPath(text.slice(3).trim());
+  if (!text.startsWith("?? ")) return false;
+  const path = text.slice(3).trim();
+  return isGeneratedPath(path) || isHostGeneratedStatusPath(path);
+}
+
+/** Preserve the raw excluded entries from the stop, including order and spelling. */
+function excludedStatus(status: string): string {
+  return status.split("\n").filter((line) => line.trim() !== "" && isExcludedStatusLine(line)).join("\n");
 }
 
 /**
@@ -155,7 +164,7 @@ export function cleanExceptExcluded(status: string): boolean {
 
 /** Written before the host checkpoint moves the branch, so an interrupted adoption can be reconciled or refused. */
 export const LIMIT_CHECKPOINT_PENDING = "limit-checkpoint-pending";
-/** Written once the checkpoint commit is on the work branch; the continuation check reads it back. */
+/** Written after checkpoint adoption and index reset; legacy events may have been written before the reset. */
 export const LIMIT_CHECKPOINT = "limit-checkpoint";
 /**
  * Written when the host refused the checkpoint before it committed anything (a secret, a denied path, a broken tree):
@@ -164,7 +173,7 @@ export const LIMIT_CHECKPOINT = "limit-checkpoint";
 export const LIMIT_CHECKPOINT_REFUSED = "limit-checkpoint-refused";
 /**
  * Written once the checkpoint commit exists and before the work branch is moved to it: durable proof that the commit
- * was created, so a reconciliation can finish an adoption whose head is no longer distinguishable (rfcclub/anima#682).
+ * was created. Reconciliation still requires that exact commit as the current checked-out work branch head.
  */
 export const LIMIT_CHECKPOINT_COMMITTING = "limit-checkpoint-committing";
 
@@ -175,17 +184,15 @@ function lastEvent(store: WorkStore, workId: string, kind: string) {
 
 /** The block a consumer writes when the checkpoint commit could not be recorded. Reconcilable, never an operator block. */
 export const LIMIT_UNRECORDED_BLOCK = "limit checkpoint adoption unrecorded: the checkpoint could not be recorded";
-/** A block written for the unrecorded-adoption gap; reconciliation may lift it once the adoption is proven. */
-const UNRECORDED_ADOPTION = /^limit checkpoint adoption unrecorded: /;
+/** Blocks written by this checkpoint path can be lifted only after branch and index/worktree proof. */
+const CHECKPOINT_RECOVERY_BLOCK = /^limit checkpoint adoption (?:unrecorded|incomplete): /;
 
 /**
  * Finish or refuse an adoption a previous host process could not record (rfcclub/anima#682).
  *
- * The checkpoint commit writes the branch before the `limit-checkpoint` event is durable; a stop in between leaves a
- * moved tree nothing later recognises. For every work with a pending record and no later `limit-checkpoint`, the tree
- * head decides: a head that moved off the recorded old head is the adopted checkpoint, recorded now so the work can
- * continue; an unchanged head adopted nothing, so a work that is still open is blocked with that reason. A work the
- * consumer already blocked keeps its own reason. Runs at startup, before any session starts.
+ * The checked-out work branch must still point at the matching committing SHA, and current status must match the
+ * post-reset shape. Legacy completion events may precede reset, so they are not trusted without this check. A
+ * continuation already granted for the same session is final and is not granted again.
  */
 export function reconcileLimitCheckpoints(store: WorkStore, read: TreeRead, only?: string): {
   adopted: string[]; refused: string[];
@@ -196,7 +203,6 @@ export function reconcileLimitCheckpoints(store: WorkStore, read: TreeRead, only
     const pending = lastEvent(store, work.workId, LIMIT_CHECKPOINT_PENDING);
     if (!pending) continue;
     const recorded = lastEvent(store, work.workId, LIMIT_CHECKPOINT);
-    if (recorded && recorded.seq > pending.seq) continue;
     // A refusal the consumer already recorded is final: nothing was committed, so there is no adoption to finish and
     // the work keeps the refusal's own block reason (rfcclub/anima#682).
     const refusal = lastEvent(store, work.workId, LIMIT_CHECKPOINT_REFUSED);
@@ -211,9 +217,16 @@ export function reconcileLimitCheckpoints(store: WorkStore, read: TreeRead, only
       refused.push(work.workId);
       continue;
     }
+    const completed = recorded && recorded.seq > pending.seq ? recorded : undefined;
+    const alreadyContinued = store.listEvents(work.workId).some((event) => event.kind === "limit-continuation" &&
+      event.seq > pending.seq && (event.detail as { sessionId?: unknown } | null)?.sessionId === sessionId);
+    if (completed && alreadyContinued && (work.state !== "blocked" || !CHECKPOINT_RECOVERY_BLOCK.test(work.blockedReason ?? ""))) continue;
     let head: string;
     try {
       head = read(treeOf(work), HEAD_ARGS).trim();
+      if (!checkedOutWorkHead(read, work, head)) {
+        throw new Error("work branch not checked out");
+      }
     } catch {
       if (work.state !== "blocked") {
         store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (the work tree cannot be read)`);
@@ -221,54 +234,79 @@ export function reconcileLimitCheckpoints(store: WorkStore, read: TreeRead, only
       refused.push(work.workId);
       continue;
     }
-    // A moved branch is the adoption. An unmoved one still is when the host recorded the commit it made before moving
-    // it: the commit exists, so the checkpoint is not lost, and the branch may have been rewound to the old head by
-    // another actor. Only a pending record with neither proof adopted nothing.
+    // COMMITTING means the object exists, not that update-ref happened. It counts only when that exact commit is
+    // still the checked-out work branch HEAD. A descendant could itself have removed checkpointed work.
     const committing = lastEvent(store, work.workId, LIMIT_CHECKPOINT_COMMITTING);
     const committingDetail = committing && committing.seq > pending.seq
       ? committing.detail as { sha?: unknown; sessionId?: unknown } | null : null;
     const committedSha = committingDetail?.sessionId === sessionId && typeof committingDetail.sha === "string"
       ? committingDetail.sha : undefined;
-    if (head === expectedOldHead && !committedSha) {
-      // Nothing was adopted: the consumer's own refusal reason, when it wrote one, is the better one.
+    if (!committedSha || committedSha === expectedOldHead) {
       if (work.state !== "blocked") {
-        store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (the work branch did not move)`);
+        const reason = head === expectedOldHead ? "the work branch did not move" : "matching checkpoint proof is unavailable";
+        store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (${reason})`);
       }
       refused.push(work.workId);
       continue;
     }
-    const sha = head === expectedOldHead && committedSha ? committedSha : head;
-    // The recorded head must be on the branch the continuation will read. A branch rewound after the commit leaves a
-    // commit that is no longer reachable: recording it would name a head the tree does not have, and the continuation
-    // would then read a tree that lost its work. Refuse instead of guessing (rfcclub/anima#682).
-    if (sha !== head && !isAncestor(read, treeOf(work), sha, head)) {
+    // A different tip, even a descendant, may have discarded the checkpoint's contents. Do not infer its safety.
+    if (committedSha !== head) {
       if (work.state !== "blocked") {
-        store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (the recorded commit is not on the work branch)`);
+        store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (the recorded commit is not the current work branch head)`);
       }
       refused.push(work.workId);
       continue;
     }
-    store.appendEvent(work.workId, LIMIT_CHECKPOINT, { sha, sessionId, stopCause });
+    const stop = store.getStop(sessionId);
+    const completedDetail = completed?.detail as { sha?: unknown; sessionId?: unknown } | null | undefined;
+    if (!stop?.trusted || stop.workId !== work.workId || stop.head !== expectedOldHead ||
+        (completed && (completedDetail?.sha !== head || completedDetail?.sessionId !== sessionId))) {
+      if (work.state !== "blocked") store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (the stop or completion proof does not match)`);
+      refused.push(work.workId);
+      continue;
+    }
+    try {
+      const status = read(treeOf(work), STATUS_ARGS);
+      if (!cleanExceptExcluded(status) || excludedStatus(status) !== excludedStatus(stop.status)) throw new Error("index or worktree differs");
+    } catch {
+      if (work.state !== "blocked" || CHECKPOINT_RECOVERY_BLOCK.test(work.blockedReason ?? "")) {
+        store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (index or worktree not verified; manual intervention required)`);
+      }
+      refused.push(work.workId);
+      continue;
+    }
+    if (work.state === "blocked" && !CHECKPOINT_RECOVERY_BLOCK.test(work.blockedReason ?? "")) {
+      refused.push(work.workId);
+      continue;
+    }
+    if (alreadyContinued && !completed) {
+      if (work.state !== "blocked") store.setState(work.workId, "blocked", `${LIMIT_UNRECORDED_BLOCK} (continuation lacks completion proof)`);
+      refused.push(work.workId);
+      continue;
+    }
+    if (!completed) store.appendEvent(work.workId, LIMIT_CHECKPOINT, { sha: head, sessionId, stopCause });
     // The work is now continued exactly as the consumer would have: the checkpoint names its own head, so the
     // continuation predicate sees a clean tree at a head the stop record predates. A block written for this very
     // gap (the consumer could not record the adoption) is lifted first; any other block keeps its reason.
-    if (work.state === "blocked" && UNRECORDED_ADOPTION.test(work.blockedReason ?? "")) store.setState(work.workId, "checkpointed");
-    if (!store.continueAfterLimit({ workId: work.workId, root: work.root, generation: work.generation,
+    if (work.state === "blocked") store.setState(work.workId, "checkpointed");
+    if (!alreadyContinued && !store.continueAfterLimit({ workId: work.workId, root: work.root, generation: work.generation,
       sessionId, jobType: "start-work", state: "checkpointed" })) {
       // The work keeps the checkpoint; recovery or the dispatcher's blocked path owns it from here.
       if (store.getWork(work.workId)?.state !== "blocked") store.setState(work.workId, "blocked", LIMIT_UNRECORDED_BLOCK);
+      refused.push(work.workId);
+      continue;
     }
     adopted.push(work.workId);
   }
   return { adopted, refused };
 }
 
-/** Whether `sha` is reachable from `head` in the work tree; a git failure is not proof, so it reads as false. */
-function isAncestor(read: TreeRead, tree: string, sha: string, head: string): boolean {
-  if (sha === head) return true;
+/** A detached HEAD or another branch at the same commit is not the work branch. */
+function checkedOutWorkHead(read: TreeRead, work: WorkRecord, head: string): boolean {
   try {
-    read(tree, ["merge-base", "--is-ancestor", sha, head]);
-    return true;
+    const name = `refs/heads/${work.branch}`;
+    return read(treeOf(work), ["symbolic-ref", "--quiet", "HEAD"]).trim() === name &&
+      read(treeOf(work), ["rev-parse", "--verify", `${name}^{commit}`]).trim() === head;
   } catch {
     return false;
   }

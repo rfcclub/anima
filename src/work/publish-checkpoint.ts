@@ -19,7 +19,7 @@ export interface CheckpointJudgeDeps {
   readText: (path: string) => string | undefined;
 }
 
-export type CheckpointFailure = CheckName;
+export type CheckpointFailure = CheckName | "staged-changes";
 
 export type CheckpointOutcome =
   | { ok: true; treeHash: string; files: ChangedFile[] }
@@ -50,8 +50,7 @@ export interface HostCheckpointDeps {
   /**
    * Puts the commit on the work branch in the author's tree and leaves that tree clean at it. Runs last, so a
    * writer that lost the lease leaves no half state: a throw is a failed checkpoint, never a lost lease. It calls
-   * `record` as soon as the branch holds the commit and before the work tree is reset to it, so the durable record
-   * exists whenever the branch has moved (rfcclub/anima#682).
+   * `record` only once the branch holds the commit and the index reset has succeeded (rfcclub/anima#682).
    */
   adopt: (sha: string, record: (sha: string) => void) => void;
   /**
@@ -59,6 +58,8 @@ export interface HostCheckpointDeps {
    * (rfcclub/anima#682). A throw is a failed checkpoint, never a lost lease.
    */
   onCommitted?: (sha: string) => void;
+  /** Called after branch adoption and index reset; a throw leaves adoption uncertain. */
+  onAdopted?: (sha: string) => void;
   /** The lease/generation guard. A throw means this writer lost the work: it is NOT caught here. */
   guard: () => Promise<void>;
 }
@@ -66,19 +67,20 @@ export interface HostCheckpointDeps {
 export type CheckpointResult =
   | { checked: true; sha: string; files: ChangedFile[] }
   /** The checkpoint was refused or could not be made; `reason` is a check name or `error`. */
-  | { checked: false; reason: string; pushed: false };
+  | { checked: false; reason: string; pushed: false; adoptionUncertain?: true };
 
 /** What a host checkpoint is given: the work whose tree is committed, the stop cause and its lease/generation guard. */
 export interface HostCheckpointInput {
   work: WorkRecord;
   stopCause: "deadline" | "max_reached";
+  /** The branch head recorded by the trusted stop; a different current tip must not be checkpointed. */
+  expectedHead: string;
   /** Throws when this writer lost the lease or the generation. A throw propagates: it is not a refusal. */
   guard: () => Promise<void>;
   /** Receives the checkpoint sha before it is adopted, so the caller can record it durably (#682). */
   onCommitted?: (sha: string) => void;
   /**
-   * Receives the checkpoint sha once the work branch holds it and before the work tree is reset to it: the record
-   * then exists whenever the branch has moved, so a crash in the adoption leaves the event the next session needs.
+   * Receives the checkpoint sha only after the branch holds it and index reset has completed.
    */
   onAdopted?: (sha: string) => void;
 }
@@ -106,12 +108,18 @@ export async function runHostCheckpoint(deps: HostCheckpointDeps): Promise<Check
 
   await deps.guard();
 
+  let sha: string;
   try {
-    const sha = deps.commit(outcome.treeHash);
+    sha = deps.commit(outcome.treeHash);
     deps.onCommitted?.(sha);
+  } catch {
+    return { checked: false, reason: "error", pushed: false };
+  }
+  try {
     deps.adopt(sha, (adopted) => deps.onAdopted?.(adopted));
     return { checked: true, sha, files: outcome.files };
   } catch {
-    return { checked: false, reason: "error", pushed: false };
+    // Adoption may already have moved the ref. Preserve the pending event until branch proof resolves it.
+    return { checked: false, reason: "error", pushed: false, adoptionUncertain: true };
   }
 }

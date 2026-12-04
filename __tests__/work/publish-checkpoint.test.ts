@@ -133,19 +133,17 @@ describe("runHostCheckpoint", () => {
     expect(commitFails.adopted).toEqual([]);
   });
 
-  test("#682 the adoption reports the recorded commit before the tree is reset", async () => {
+  test("#682 the adoption reports the recorded commit after the tree is reset", async () => {
     const order: string[] = [];
     const { deps } = fakes({ adopt: (record) => {
       order.push("branch-moved");
-      record(COMMIT);
       order.push("tree-reset");
+      record(COMMIT);
     } });
     const result = await runHostCheckpoint({ ...deps, onAdopted: (sha) => { order.push(`recorded:${sha}`); } });
 
     expect(result).toMatchObject({ checked: true, sha: COMMIT });
-    // The durable record exists while the branch holds the commit and before the tree moves to it, so a host that
-    // dies in the reset left the event the next session recognises (rfcclub/anima#682).
-    expect(order).toEqual(["branch-moved", `recorded:${COMMIT}`, "tree-reset"]);
+    expect(order).toEqual(["branch-moved", "tree-reset", `recorded:${COMMIT}`]);
   });
 
   test("#682 a guard throw propagates (a lost lease is not a refusal)", async () => {

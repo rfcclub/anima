@@ -13,12 +13,14 @@
  * adoption into the author's tree runs under the narrower profile: the work root alone.
  */
 
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHostCommit } from "./publish-commit";
+import { HOST_GENERATED_EXCLUDES, isHostGeneratedPath } from "./generated-excludes";
+import { isGeneratedPath } from "./publish-checks";
 import { judgeCheckpointTree, runHostCheckpoint, type CheckpointResult, type HostCheckpointCommit } from "./publish-checkpoint";
 import { fetchBase, fetchCommit, recordHostBranch, type GitRun } from "./publish-stage";
-import { GENERATED_EXCLUDES, isolatedGit, snapshotChange, type IsolatedGit } from "./publish-snapshot";
+import { GENERATED_EXCLUDES, isolatedGit, parseNameStatusZ, snapshotChange, type IsolatedGit } from "./publish-snapshot";
 import { spawnGitSync } from "./publish-host";
 import { sandboxCommand } from "./sandbox";
 import type { WorkRecord } from "./store";
@@ -28,6 +30,23 @@ const MAX_READ_BYTES = 2_000_000;
 const TIP_ATTEMPTS = 3;
 /** Options that stop the author's repository configuration from naming a program for Git to run. */
 const NEUTRAL = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"];
+
+function nulRecords(output: string): string[] {
+  if (!output) return [];
+  if (!output.endsWith("\0")) throw new Error("truncated Git output");
+  return output.slice(0, -1).split("\0");
+}
+
+/** File mode and object id for each resolved index entry, preserving path bytes represented by Git's -z output. */
+function indexEntries(output: string): Map<string, string> {
+  const entries = new Map<string, string>();
+  for (const entry of nulRecords(output)) {
+    const match = /^([0-7]{6}) ([0-9a-f]{40}) 0\t([\s\S]+)$/.exec(entry);
+    if (!match || entries.has(match[3]!)) throw new Error("author index is not a resolved stage-zero index");
+    entries.set(match[3]!, `${match[1]} ${match[2]}`);
+  }
+  return entries;
+}
 
 export interface HostCheckpointDeps {
   /**
@@ -85,11 +104,25 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
     // The wrapped argv already names the binary, so it goes to the raw runner: `spawn` adds `git` itself.
     const inTree = (args: string[]): string => spawnArgv(wrap(["git", ...NEUTRAL, ...args]), args, { cwd: tree, env: plainEnv });
 
+    // reset --mixed acts on the checked-out HEAD, not the ref passed to update-ref. Never touch either unless this is
+    // the work's branch and both names resolve to the same commit. Recheck immediately before each adoption step.
+    const checkedOutTip = (): string => {
+      const symbolic = inTree(["symbolic-ref", "--quiet", "HEAD"]).trim();
+      if (symbolic !== `refs/heads/${work.branch}`) throw new Error("work branch not checked out");
+      const head = inTree(["rev-parse", "--verify", "HEAD^{commit}"]).trim();
+      const branch = inTree(["rev-parse", "--verify", `${symbolic}^{commit}`]).trim();
+      if (head !== branch) throw new Error("work branch differs from HEAD");
+      return branch;
+    };
+
     let base = "";
     /** The branch tip the checkpoint is parented on and that adoption may still see when it moves the branch. */
     let tip = "";
     let iso: IsolatedGit | undefined;
     let scannedTree = "";
+    let authorIndex = "";
+    let authorEntries = new Map<string, string>();
+    let stagedPaths: string[] = [];
     const run = (isolated: IsolatedGit, args: string[]): string =>
       spawn([...isolated.args, ...args], { cwd: tree, env: { ...isolated.env, ...baseEnv } });
 
@@ -105,6 +138,26 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
         base = deps.baseSha(work);
         fetchBase(plain, { bare, authorGitDir, base });
         iso = isolatedGit({ gitDir: bare, indexFile: join(bare, "host-index"), tree, emptyHooksDir: emptyHooks });
+        const excludeFile = join(bare, "host-generated-excludes");
+        writeFileSync(excludeFile, HOST_GENERATED_EXCLUDES, { mode: 0o600 });
+        iso.args.push("-c", `core.excludesFile=${excludeFile}`);
+        // Pin and fetch the tip before creating the snapshot, so TIP-tracked files stay tracked even when they look
+        // generated. A later branch move causes the adoption's compare-and-swap to refuse the stale snapshot.
+        for (let attempt = 1; ; attempt += 1) {
+          try {
+            tip = checkedOutTip();
+            if (tip !== input.expectedHead) return { checked: false, reason: "work-head-changed", pushed: false };
+            fetchCommit(plain, { bare, authorGitDir, sha: tip, name: "tip" });
+            break;
+          } catch (error) {
+            if (attempt >= TIP_ATTEMPTS) throw error;
+          }
+        }
+        authorIndex = inTree(["ls-files", "--stage", "-z"]);
+        authorEntries = indexEntries(authorIndex);
+        stagedPaths = nulRecords(inTree(["diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff", tip]));
+        // The legacy .orca exclude applies even to tracked entries. Do not risk dropping one from a work checkpoint.
+        if ([...authorEntries.keys()].some(isGeneratedPath)) return { checked: false, reason: "staged-changes", pushed: false };
       } catch {
         return { checked: false, reason: "error", pushed: false };
       }
@@ -115,40 +168,40 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
         ...(input.onCommitted ? { onCommitted: input.onCommitted } : {}),
         ...(input.onAdopted ? { onAdopted: input.onAdopted } : {}),
         fetchBase: () => {},
-        judge: () => judgeCheckpointTree({
-          snapshot: () => {
-            const kept = snapshotChange(run, iso!, base, { exclude: GENERATED_EXCLUDES });
-            // The scan reads the tree object the commit will hold, never the host index again.
-            scannedTree = kept.treeHash;
-            return kept;
-          },
-          readText: (path) => {
-            try {
-              if (!scannedTree) return undefined;
-              const size = Number(run(iso!, ["cat-file", "-s", `${scannedTree}:${path}`]).trim());
-              if (!Number.isSafeInteger(size) || size > MAX_READ_BYTES) return undefined;
-              return run(iso!, ["cat-file", "blob", `${scannedTree}:${path}`]);
-            } catch {
-              return undefined;
-            }
-          },
-        }),
+        judge: () => {
+          const kept = snapshotChange(run, iso!, base, { exclude: GENERATED_EXCLUDES, indexBase: tip });
+          const stagedSnapshot = indexEntries(run(iso!, ["ls-files", "--stage", "-z"]));
+          // A commit of the worktree must retain every staged blob and mode, including deletions. When an author
+          // staged B but left C on disk (or staged a new file then removed it), reset --mixed would erase B.
+          if (stagedPaths.some((path) => stagedSnapshot.get(path) !== authorEntries.get(path))) {
+            return { ok: false, check: "staged-changes", detail: "staged content differs from the checkpoint snapshot" };
+          }
+          // Repo-local gitignore negations can override core.excludesFile. Do not commit a generated untracked
+          // path in that case: refuse instead of silently staging it or changing the repository's ignore rules.
+          const added = parseNameStatusZ(run(iso!, ["diff", "--cached", "--name-status", "-z", "--no-renames", tip]));
+          if (added.some((entry) => entry.status === "A" && isHostGeneratedPath(entry.path, "file") && !authorEntries.has(entry.path))) {
+            throw new Error("generated untracked path bypassed host excludes");
+          }
+          // The scan reads the tree object the commit will hold, never the host index again.
+          scannedTree = kept.treeHash;
+          return judgeCheckpointTree({
+            snapshot: () => kept,
+            readText: (path) => {
+              try {
+                if (!scannedTree) return undefined;
+                const size = Number(run(iso!, ["cat-file", "-s", `${scannedTree}:${path}`]).trim());
+                if (!Number.isSafeInteger(size) || size > MAX_READ_BYTES) return undefined;
+                return run(iso!, ["cat-file", "blob", `${scannedTree}:${path}`]);
+              } catch {
+                return undefined;
+              }
+            },
+          });
+        },
         commit: (treeHash) => {
           // The parent is the branch tip, not the clone base: an earlier worker commit or checkpoint must stay an
           // ancestor of the work branch. `base` stays the diff baseline the snapshot and the checks are taken against.
-          // The tip is read here, before the commit exists, so adoption can require the branch to still be at it.
-          // The read and the staging are two commands: the branch may be moved or deleted between them by another
-          // writer, which is a transient race, not a reason to block the work. A bounded retry re-reads the tip.
-          for (let attempt = 1; ; attempt += 1) {
-            try {
-              tip = inTree(["rev-parse", "--verify", `refs/heads/${work.branch}^{commit}`]).trim();
-              fetchCommit(plain, { bare, authorGitDir, sha: tip, name: "tip" });
-              break;
-            } catch (error) {
-              // Only the last attempt is terminal: an absent branch after the retries is a refused checkpoint.
-              if (attempt >= TIP_ATTEMPTS) throw error;
-            }
-          }
+          // `tip` was pinned before snapshotting. Never combine a stale snapshot with a newly read parent.
           sha = createHostCommit(run, { iso: iso!, treeHash, base: tip, issue: work.issue, workId: work.workId });
           return sha;
         },
@@ -156,17 +209,20 @@ export function createHostCheckpoint(deps: HostCheckpointDeps): HostCheckpointCo
           // The head is recorded in the staging repository, then the object is fetched back into the author's Git
           // directory under a host ref (a fetch may not update the branch it has checked out), and only then are the
           // work branch and the work tree moved to it. No push: the remote never sees this commit.
+          if (checkedOutTip() !== tip) throw new Error("work branch moved after snapshot");
+          if (inTree(["ls-files", "--stage", "-z"]) !== authorIndex) throw new Error("author index changed after snapshot");
           recordHostBranch(plain, { bare, branch: work.branch, sha: commit });
           inTree(["-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags", "--no-write-fetch-head", bare,
             `+refs/heads/${work.branch}:refs/host/checkpoint`]);
           // Compare and swap: a branch that moved under the commit is not overwritten (the caller blocks the work).
           inTree(["update-ref", `refs/heads/${work.branch}`, commit, tip]);
-          // The branch holds the commit from here on: record it durably before the tree is reset, so a host that
-          // dies in the rest of the adoption leaves the event the next session recognises (rfcclub/anima#682).
-          record(commit);
+          if (checkedOutTip() !== commit) throw new Error("work branch changed before index reset");
           inTree(["reset", "-q", "--mixed", commit]);
           const head = inTree(["rev-parse", "HEAD"]).trim();
           if (head !== commit) throw new Error("checkpoint not adopted");
+          // Completion is durable only after the reset succeeds. Before then the earlier committing event remains
+          // available for reconciliation, which verifies both branch identity and the current index/worktree.
+          record(commit);
         },
       });
     };
