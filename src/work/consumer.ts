@@ -390,11 +390,14 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     round.sessionId = reserved.session.sessionId;
     round.generation = reserved.session.generation;
 
+    // Held as a boolean: the `if (job.type === "revise")` branches below return, which would otherwise narrow
+    // `job.type` and make the later revise tests compare non-overlapping types.
+    const isRevise = job.type === "revise";
     let result: SessionResult;
     try {
       result = await executor.runSession({
         work, session: reserved.session, maxIterations: reserved.maxIterations, deadlineMs: reserved.deadlineMs,
-        signal: controller.signal, claim: { id: claim.id, jobId: job.id }, kind: job.type === "revise" ? "revise" : "start-work",
+        signal: controller.signal, claim: { id: claim.id, jobId: job.id }, kind: isRevise ? "revise" : "start-work",
       });
     } catch (error) {
       // The session ended in a way nobody can describe: charge it in full, keep the work, and stay blocked.
@@ -501,7 +504,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       try {
         const fallback = await deps.publishFallback({
           work,
-          kind: job.type === "revise" ? "revise" : "start-work",
+          kind: isRevise ? "revise" : "start-work",
           stopCause: result.stopCause,
           limitTerminal,
           guard,
@@ -510,7 +513,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         await settle();
         if (leaseLost) return { kind: "lease-lost" };
         if (fallback.published) {
-          const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
+          const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });
           // The answer may have come after the lease or generation went: neither a block nor a report is ours then.
           await settledGuard();
           if (!evidence.ok) {
@@ -557,7 +560,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             }
           }
           if (hasPublishedPr === true) {
-            const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
+            const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });
             await settledGuard();
             if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
             store.setState(work.workId, "in-review");
@@ -586,7 +589,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             await settledGuard();
             const continued = store.continueAfterLimit({ workId: work.workId, root: work.root,
               generation: reserved.session.generation, sessionId: reserved.session.sessionId,
-              jobType: job.type === "revise" ? "revise" : "start-work", state: "checkpointed" });
+              jobType: isRevise ? "revise" : "start-work", state: "checkpointed" });
             if (continued) return { kind: "release" };
             return blockWork(work.workId, `${limit}; publish fallback declined: ${reason}`);
           }
@@ -629,7 +632,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       case "done": {
         try {
           await settledGuard();
-          const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
+          const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });
           await settledGuard(); // the answer may have come after the lease or generation went
           if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
           store.setState(work.workId, "in-review");

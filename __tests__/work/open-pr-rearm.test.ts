@@ -37,7 +37,7 @@ function treeRead(head: string, branch: string): TreeRead {
 
 const config: ReconcilerConfig = {
   base: "master",
-  authorActor: "finn-gotako[bot]",
+  authorActorByAgent: { finn: "finn-gotako[bot]" },
   authorMeshIds: ["finn@anima"],
   reviewers: [
     { agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" },

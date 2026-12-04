@@ -108,17 +108,19 @@ export class Reconciler {
   /** Watches open pull requests and runs the outbox. Safe to run again at any time. */
   async tick(): Promise<void> {
     for (const work of this.deps.store.listWorks()) {
-      if ((work.state === "in-review" || work.state === "revising" || work.state === "blocked") && work.prNumber !== null) {
-        try {
-          await this.observe(work);
-        } catch (error) {
-          this.log("error", "work observation failed", { workId: work.workId, error: errorText(error) });
-        }
-      } else if (work.state === "blocked" && isActorMismatchBlock(work.blockedReason)) {
+      if (work.state === "blocked" && isActorMismatchBlock(work.blockedReason)) {
+        // An actor-mismatch block is lifted only by re-verifying the pull request against the pinned author's own
+        // actor; the observation path below would hold the block, so this one wins when it applies.
         try {
           await this.recheckActorMismatch(work);
         } catch (error) {
           this.log("error", "work actor re-check failed", { workId: work.workId, error: errorText(error) });
+        }
+      } else if ((work.state === "in-review" || work.state === "revising" || work.state === "blocked") && work.prNumber !== null) {
+        try {
+          await this.observe(work);
+        } catch (error) {
+          this.log("error", "work observation failed", { workId: work.workId, error: errorText(error) });
         }
       }
     }
@@ -271,9 +273,11 @@ export class Reconciler {
     const { store, github, config, read } = this.deps;
     if (!LIMIT_BLOCK_REASON.test(work.blockedReason ?? "")) return;
     if (!work.prHead || work.prHead.toLowerCase() !== pr.headSha.toLowerCase()) return;
+    const authorActor = this.authorActorFor(work);
+    if (!authorActor) return;
     const reviews = await github.reviews(work.repo, pr.number);
     const reviewerLogins = [...config.reviewers.map((r) => r.login), ...(config.externalReviewers ?? [])];
-    const standing = readReviews(reviews, { head: pr.headSha, authorActor: config.authorActor, reviewerLogins }).standingChanges;
+    const standing = readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins }).standingChanges;
     if (standing.length === 0) return;
     if (!read || !this.limitCheckpoint(work)) return;
     const ids = standing.map((r) => r.id);
