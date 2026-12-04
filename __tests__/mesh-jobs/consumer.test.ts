@@ -444,6 +444,25 @@ describe("MeshJobConsumer: a job pinned to another author", () => {
     expect(jobs.calls).toContain("release:claim-1");
     expect(jobs.calls.some((call) => call === "report:claim-1")).toBe(false);
   });
+
+  test("the skipped claim is released before the next job runs, not after it", async () => {
+    const jobs = new QueueJobs();
+    let releasedWhileRunning: string[] | null = null;
+    const t = turn();
+    const work = { async run(): Promise<{ kind: "not-eligible" }> { return { kind: "not-eligible" }; } };
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github: github([review()]),
+      runTurn: async (input) => {
+        // The long-running next job: record what the skipped author could already claim at this moment.
+        releasedWhileRunning = [...jobs.released];
+        return t.run(input);
+      },
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000, work, now: () => CLAIM_AT,
+    });
+    await c.tick();
+    expect(releasedWhileRunning).toEqual(["claim-1"]);
+    expect(jobs.released).toEqual(["claim-1"]);
+  });
 });
 
 describe("MeshJobConsumer: a queue of jobs pinned to other authors", () => {

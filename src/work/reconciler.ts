@@ -276,6 +276,12 @@ export class Reconciler {
         this.log("error", "revise refused: the work's author has no mesh ID", { workId: work.workId, author: work.author });
         throw new Error("revise refused: the work's author has no mesh ID");
       }
+      // The pinned mesh ID must also be one the consumer serves: a mapping that drifted from the configured author
+      // pool would enqueue a job nobody can ever claim (rfcclub/anima#723 review).
+      if (!config.authorMeshIds.some((id) => id.toLowerCase() === pinned.toLowerCase())) {
+        this.log("error", "revise refused: the pinned author is not a configured worker", { workId: work.workId, author: work.author, meshId: pinned });
+        throw new Error("revise refused: the pinned author is not a configured worker");
+      }
       const reviseEligible = [pinned];
       const retry = entry.key.startsWith("revise-retry:");
       const session = retry ? mesh.retrySession?.() : undefined;
@@ -325,9 +331,10 @@ export class Reconciler {
             // skipped it (anima#716), while an active or reported claim there still means another holds the job.
             !Array.isArray(old.claims) ||
             old.claims.some((claim) => !["failed", "lost", "released"].includes(claim.state)) ||
-            // With no claim at all nobody holds the job, so an operator retry of a legacy prior job is allowed: the
-            // pinned author's finished failed claim is required only once the job has a claim history.
-            (old.claims.length > 0 && !old.claims.some((claim) => matchesAuthor(claim.worker) && claim.state === "failed"))) {
+            // With a claim history the pinned author must be among the claimants, in any finished state: a legacy job
+            // whose author's claim was released or lost (never "failed") is retried as well (rfcclub/anima#723
+            // review), while a job only ever claimed by another worker is not this author's revision.
+            (old.claims.length > 0 && !old.claims.some((claim) => matchesAuthor(claim.worker)))) {
           throw new Error("retry refused: prior job is not the failed, single-author revision");
         }
         // An operator or another supervisor can change the work while the remote checks are in flight.

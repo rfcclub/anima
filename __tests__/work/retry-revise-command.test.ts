@@ -126,6 +126,8 @@ esac
         claims: [{ id: "claim", jobId: JOB, worker: "finn@anima", state: "failed", leaseExpiresAt: 0, evidenceRef: null }] }),
       enqueue: async (job: Record<string, unknown>) => { sent.push(job); return { id: "new-job" }; },
       confirm: async () => {},
+      // The production adapter pins the producer for an operator retry; the fixture mirrors that session.
+      retrySession() { return { enqueuer: "finn@anima", getJob: mesh.getJob, enqueue: mesh.enqueue }; },
     };
     await new Reconciler({ store, github, mesh: mesh as any,
       config: { base: "master", authorActorByAgent: { [config.author]: config.authorActor }, authorMeshIds: [config.authorMeshId], authorMeshIdByAgent: { [config.author]: config.authorMeshId },

@@ -509,9 +509,9 @@ describe("who may run it", () => {
     expect(executor.inputs.map((input) => input.workId)).toEqual(["w0000000007"]);
     // The pinned job is never reported failed: a failed claim recorded on it could cost jade the work.
     expect(jobs.reports).toEqual([]);
-    // Both claims are handed back: the job that ran (its session hit the iteration cap), then the skipped pinned job,
-    // which the tick holds until it is finished so no work is ended by a failed claim.
-    expect(jobs.released).toEqual(["claim-2", "claim-1"]);
+    // Both claims are handed back: the skipped pinned job first, before the next job runs, so jade can claim it while
+    // finn works (rfcclub/anima#723 review); then the job that ran (its session hit the iteration cap).
+    expect(jobs.released).toEqual(["claim-1", "claim-2"]);
     expect(jobs.claims.map((claim) => claim.jobId)).toEqual(["pinned-job", "new-issue-job"]);
     expect(store.getWork(pinned.workId)!.author).toBe("jade");
     expect(store.getWork(pinned.workId)!.state).toBe("queued");
@@ -541,7 +541,8 @@ describe("who may run it", () => {
     // The broad job was not run and not removed: it is still queued for the author it is pinned to, once. It is
     // released without a failed claim, so jade can still claim and run it.
     expect(jobs.reports).toEqual([]);
-    expect(jobs.released).toEqual(["claim-2", "claim-1"]);
+    // The skipped broad job goes back before the next job runs (rfcclub/anima#723 review).
+    expect(jobs.released).toEqual(["claim-1", "claim-2"]);
     // No duplicate was created for the pinned work: one job per work and head, still the same one.
     expect(jobs.queue.filter((job) => job.id === "broad-job")).toHaveLength(1);
     expect(new Set(jobs.queue.map((job) => job.id)).size).toBe(jobs.queue.length);

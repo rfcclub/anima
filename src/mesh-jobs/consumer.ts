@@ -133,6 +133,10 @@ export class MeshJobConsumer {
           const claim = await worker.jobs.claim();
           if (!claim) return;
           if (skipped.has(claim.jobId)) { held.push(claim); return; }
+          // A new job is about to run, possibly for a whole session: the claims skipped so far go back now, not when
+          // that job ends, so their pinned author can claim them within its own next tick. The skipped set still
+          // stops this worker from re-claiming them in this tick (rfcclub/anima#723 review).
+          while (held.length > 0) await this.handBack(worker, held.shift()!, { backoff: false });
           const claimedAt = this.now();
           this.log("info", "mesh job claimed", { agent: worker.agent, jobId: claim.jobId, claimId: claim.id });
           if ((await this.runClaim(worker, claim, claimedAt)) === "handled") return;
