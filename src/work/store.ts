@@ -527,11 +527,17 @@ export class WorkStore {
     adapter?: string,
     graceMs = 0,
     switchTo?: { profile: string; provider: string; model: string; reason: string },
+    profileCap?: number,
   ): ReserveResult {
     return this.db.transaction((): ReserveResult => {
       const w = this.getWork(workId);
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
+      // A full profile never blocks the work: it stays queued and spends no session (issue #740).
+      const profile = switchTo?.profile ?? w.profile;
+      if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile) >= profileCap) {
+        return { ok: false, reason: "profile" };
+      }
       if (w.sessionsUsed >= w.caps.maxSessions) {
         this.blockIfOpen(workId, `sessions exhausted (${w.caps.maxSessions} of ${w.caps.maxSessions} used)`);
         return { ok: false, reason: "sessions" };
@@ -558,17 +564,17 @@ export class WorkStore {
           from: w.profile, to: switchTo.profile, provider: switchTo.provider, model: switchTo.model, reason: switchTo.reason,
         });
       }
-      const profile = switchTo?.profile ?? w.profile;
+      const sessionProfile = profile;
       this.db.run(
         `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms, profile)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, Math.max(0, Math.floor(graceMs)), profile],
+        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, Math.max(0, Math.floor(graceMs)), sessionProfile],
       );
       this.db.run(
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [no, w.generation + 1, this.stamp(), workId],
       );
-      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, ...(profile ? { profile } : {}) });
+      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, ...(sessionProfile ? { profile: sessionProfile } : {}) });
       return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
     })();
   }

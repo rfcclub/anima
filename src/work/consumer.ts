@@ -13,7 +13,7 @@ import { mkdirSync } from "node:fs";
 import { LeaseLostError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
 import { issueDigest12, parseWorkRef } from "./approval";
-import { loadWorkConfig, type WorkConfig } from "./config";
+import { loadWorkConfig, profileFor, profileNameFromLabels, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
 import type { SessionRecord, WorkRecord, WorkStore } from "./store";
 import type { StopInput } from "./stops";
@@ -160,6 +160,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         return { kind: "release" };
       }
       let work: WorkRecord;
+      let preloadedIssue: Awaited<ReturnType<typeof deps.github.issue>> | null = null;
       if (existing) {
         work = existing;
       } else {
@@ -167,9 +168,34 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           log("info", "revision refused: work does not exist", { workId: ref.workId });
           return failed;
         }
-        const created = store.createWork({
-          repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
-        });
+        // The profile a work is pinned to comes from the approved issue's label (issue #740). The issue is read
+        // before the row exists, so the pair is pinned at creation and an unknown label blocks instead of falling
+        // back to the default. A lookup that fails here is not a verdict: the work is created without a label and
+        // the ordinary failure handling below accounts for the retries.
+        let requested: string | null = null;
+        try {
+          preloadedIssue = await deps.github.issue(job.target.repo, job.target.number);
+          requested = profileNameFromLabels(preloadedIssue.labels);
+        } catch {
+          requested = null;
+        }
+        let created: ReturnType<WorkStore["createWork"]>;
+        try {
+          created = store.createWork({
+            repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
+            profile: requested,
+          });
+        } catch (error) {
+          if (!(error instanceof RangeError) || !/^unknown work profile /.test(error.message)) throw error;
+          // The label names no configured profile: the work is created anyway, then blocked with a named reason,
+          // so an operator sees the mistake instead of a silent default.
+          created = store.createWork({
+            repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
+          });
+          if (created.created) store.setState(created.work.workId, "blocked", `unknown profile label: profile:${requested}`);
+          log("info", "work blocked: unknown profile label", { workId: ref.workId, profile: requested });
+          return failed;
+        }
         if (created.refused) {
           log("info", "work refused", { reason: created.refused, workId: created.work.workId });
           return failed;
@@ -192,8 +218,11 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
 
       // The approval check is against the approved ISSUE, not the job target: a revise job targets the PR number.
-      let issue: Awaited<ReturnType<typeof deps.github.issue>>;
-      try {
+      // A new work already read the issue to resolve its profile label; it is not read twice.
+      let issue: Awaited<ReturnType<typeof deps.github.issue>> | null = preloadedIssue;
+      if (issue) {
+        // already read
+      } else try {
         issue = await deps.github.issue(work.repo, work.issue);
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error);
@@ -285,11 +314,43 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       const continuation = deps.continuation?.(work) ?? { ok: false as const, reason: "continuation check unavailable" };
       if (!continuation.ok) return blockWork(work.workId, continuation.reason);
     }
-    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter, executor.handoffGraceMs ?? 0);
+    // The profile the work is pinned to (issue #740) decides the pair and the per-profile cap. A profile removed
+    // from the configuration leaves the work unable to run: it is blocked with a named reason, never guessed.
+    let pinned: ReturnType<typeof profileFor>;
+    try {
+      pinned = work.profile === null ? profileFor(config) : profileFor(config, work.profile);
+    } catch (error) {
+      return blockWork(work.workId, `pinned profile is not configured: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // A declared alternate replaces the pinned pair after N consecutive `provider_error` sessions. Only that cause
+    // switches, only once per work, and the switch is an event (recorded with the reservation below).
+    let switchTo: { profile: string; provider: string; model: string; reason: string } | undefined;
+    let target = pinned;
+    if (config.profiles && pinned.alternate !== undefined && pinned.alternateAfter > 0 &&
+        store.trailingStopCause(work.workId, "provider_error") >= pinned.alternateAfter &&
+        !store.listEvents(work.workId).some((event) => event.kind === "profile-switch")) {
+      try {
+        target = profileFor(config, pinned.alternate);
+      } catch {
+        target = pinned; // a configured alternate is validated at load; a broken one never moves the work
+      }
+      if (target.name !== pinned.name) {
+        switchTo = { profile: target.name, provider: target.provider, model: target.model,
+          reason: `${pinned.alternateAfter} consecutive provider_error sessions` };
+      }
+    }
+    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter, executor.handoffGraceMs ?? 0,
+      switchTo, target.maxConcurrentSessions);
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
+      // A full profile is not a failure: the work stays queued and the claim goes back, spending no session.
+      if (reserved.reason === "profile") return { kind: "release" };
       return failed;
     }
+
+    // A recorded switch moved the work to its alternate in the same transaction: the session runs on the pair
+    // pinned on the work record now, never on the stale copy read before the reservation.
+    work = store.getWork(work.workId) ?? work;
 
     // The stop record (AC-8) for every session end. A record that cannot be written blocks the work; the caller
     // must then stop (false), so nothing later moves the work on.

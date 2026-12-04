@@ -99,6 +99,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       externalAdapter: config.externalAdapter,
       ...(config.provider && config.model ? { provider: config.provider, model: config.model } : {}),
       ...(config.caps !== undefined ? { caps: config.caps } : {}),
+      ...(config.profiles ? { profiles: config.profiles } : {}),
     }),
     now: deps.now,
     log: deps.log,
