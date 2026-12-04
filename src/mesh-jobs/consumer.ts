@@ -80,8 +80,11 @@ export interface MeshJobConsumerOptions {
 
 type Worker = MeshJobConsumerOptions["workers"][number];
 
-/** How many claims one worker makes in one tick: only a job it may not run makes it claim again. */
-const MAX_CLAIMS_PER_TICK = 4;
+/**
+ * How many claims one worker makes in one tick beyond the jobs the queue reported: only a job it may not run makes it
+ * claim again, so a queue full of jobs pinned to other authors must not starve it (anima#716, miriam's review).
+ */
+const CLAIM_ATTEMPT_SLACK = 1;
 
 /** `handled`: the claim was run or reported done/failed; `not-eligible`: this worker may not run it. */
 type ClaimResult = "handled" | "not-eligible";
@@ -119,12 +122,14 @@ export class MeshJobConsumer {
       // recorded on the job could cost the pinned author the work. Holding it lets the tick claim the next job meant
       // for this worker in the same tick, because an active claim is not offered again; every held claim is handed
       // back at the end of the tick, so the pinned author gets it on its next tick (anima#716). A gateway that offers
-      // an already-skipped job again ends the tick, and the attempts are bounded so it cannot spin.
+      // an already-skipped job again ends the tick. The attempt budget follows the queue's own count: a queue full of
+      // jobs pinned to other authors skips them all and still reaches the one meant for this worker (miriam's review).
+      const pending = await worker.jobs.pending();
+      if (pending <= 0) return;
       const skipped = new Set<string>();
       const held: MeshClaim[] = [];
       try {
-        for (let attempt = 0; attempt < MAX_CLAIMS_PER_TICK; attempt++) {
-          if ((await worker.jobs.pending()) <= 0) return;
+        for (let attempt = 0; attempt < pending + CLAIM_ATTEMPT_SLACK; attempt++) {
           const claim = await worker.jobs.claim();
           if (!claim) return;
           if (skipped.has(claim.jobId)) { held.push(claim); return; }

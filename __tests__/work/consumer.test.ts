@@ -100,6 +100,8 @@ class QueueJobs implements JobsPort {
   reports: Array<{ claimId: string; report: MeshJobReport; worker: string }> = [];
   released: string[] = [];
   private readonly inFlight = new Map<string, MeshClaim>();
+  /** claimId → the position the claimed job had in `queue`, so `release` can put it back there. */
+  private readonly claimedAt = new Map<string, number>();
   private readonly skipped = new Map<string, Set<string>>();
   private readonly jobsById = new Map<string, MeshJob>();
   private n = 0;
@@ -109,16 +111,19 @@ class QueueJobs implements JobsPort {
   async pending() { return this.queue.length; }
 
   async claim(): Promise<MeshClaim | null> {
-    const job = this.queue.find((candidate) => {
+    const index = this.queue.findIndex((candidate) => {
       const allowed = this.eligible.get(candidate.id);
       return !this.inFlight.has(candidate.id) && (allowed === undefined || allowed.includes(this.worker))
         && !this.skipped.get(this.worker)?.has(candidate.id);
     });
-    if (!job) return null;
+    if (index === -1) return null;
+    const job = this.queue[index]!;
+    this.queue = [...this.queue.slice(0, index), ...this.queue.slice(index + 1)];
     this.jobsById.set(job.id, job);
     const claim = { id: `claim-${++this.n}`, jobId: job.id, worker: this.worker, state: "active",
       leaseExpiresAt: clock + 300_000, evidenceRef: null } as MeshClaim;
     this.inFlight.set(job.id, claim);
+    this.claimedAt.set(claim.id, index);
     this.claims.push(claim);
     return claim;
   }
@@ -144,8 +149,10 @@ class QueueJobs implements JobsPort {
   async release(claimId: string) {
     const claim = this.claims.find((candidate) => candidate.id === claimId)!;
     this.released.push(claimId);
-    // Back where it was, not at the tail: release leaves the job's position and eligibility alone.
     this.inFlight.delete(claim.jobId);
+    // Back where it was, not at the tail: release changes neither the job's position nor its eligibility.
+    const index = Math.min(this.claimedAt.get(claimId) ?? this.queue.length, this.queue.length);
+    this.queue = [...this.queue.slice(0, index), this.jobsById.get(claim.jobId)!, ...this.queue.slice(index)];
     return { id: claimId } as MeshClaim;
   }
 }

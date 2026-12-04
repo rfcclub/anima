@@ -445,3 +445,46 @@ describe("MeshJobConsumer: a job pinned to another author", () => {
     expect(jobs.calls.some((call) => call === "report:claim-1")).toBe(false);
   });
 });
+
+describe("MeshJobConsumer: a queue of jobs pinned to other authors", () => {
+  /** A queue whose head is full of jobs this worker may not run, then one review job meant for it. */
+  class PinnedAheadJobs implements JobsPort {
+    readonly released: string[] = [];
+    readonly reports: Array<{ claimId: string; report: MeshJobReport }> = [];
+    private readonly queued: Array<{ job: MeshJob; claim: MeshClaim }>;
+    constructor(pinned: number) {
+      this.queued = [
+        ...Array.from({ length: pinned }, (_, i) => ({
+          job: job({ id: `pinned-${i}`, type: "start-work" as const, workRef: `w000000${i}.abc1234` }),
+          claim: { ...CLAIM, id: `claim-p${i}`, jobId: `pinned-${i}` },
+        })),
+        { job: job({ id: "next-job" }), claim: { ...CLAIM, id: "claim-next", jobId: "next-job" } },
+      ];
+    }
+    async pending() { return this.queued.length; }
+    async claim() { return this.queued.shift()?.claim ?? null; }
+    async getJob(id: string) {
+      return job({ id, ...(id.startsWith("pinned-") ? { type: "start-work" as const, workRef: "w0000000009.abc1234" } : {}) });
+    }
+    async heartbeat() { return CLAIM; }
+    async report(claimId: string, report: MeshJobReport) { this.reports.push({ claimId, report }); return CLAIM; }
+    async release(claimId: string) { this.released.push(claimId); return CLAIM; }
+  }
+
+  const pinnedWork = { async run(): Promise<{ kind: "not-eligible" }> { return { kind: "not-eligible" }; } };
+
+  // anima#716 (miriam's review): a fixed claim budget starves a worker when more ineligible jobs than that are queued
+  // ahead of the one meant for it. The budget must follow the queue, so the worker reaches its job in one tick.
+  test("a worker skips more ineligible jobs than any fixed budget and still runs the job meant for it", async () => {
+    const jobs = new PinnedAheadJobs(8);
+    const t = turn();
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github: github([review()]), runTurn: t.run,
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000, work: pinnedWork, now: () => CLAIM_AT,
+    });
+    await c.tick();
+    expect(jobs.reports).toEqual([{ claimId: "claim-next", report: { outcome: "done", evidenceRef: review().url } }]);
+    // Every skipped claim is handed back, none reported failed, so the pinned authors can still run their jobs.
+    expect(jobs.released).toHaveLength(8);
+  });
+});
