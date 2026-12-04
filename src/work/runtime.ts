@@ -52,6 +52,14 @@ export interface WorkRuntimeDeps {
     guard?: () => void;
     settledGuard?: () => Promise<void>;
   }) => Promise<{ published: boolean; reason?: string }>;
+  /**
+   * The agents the process records as working right now (a claim being run, a session open). It is the reconciler's
+   * readiness signal (rfcclub/anima#736): a busy reviewer is skipped, and a busy change-request holder keeps a
+   * reserved slot. Absent — or throwing — means nobody is busy, which is the behaviour before this existed.
+   */
+  busyAgents?: () => Iterable<string> | Promise<Iterable<string>>;
+  /** Source of the random pick among free reviewers; a fixed one makes the assignment reproducible. */
+  random?: () => number;
   log: ConsumerLog;
   now?: () => number;
 }
@@ -100,6 +108,8 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     },
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
     ...(deps.notify ? { notify: deps.notify } : {}),
+    ...(deps.busyAgents ? { busyReviewers: busyReviewerMeshIds(config, deps.busyAgents) } : {}),
+    ...(deps.random ? { random: deps.random } : {}),
     now: deps.now,
     log: deps.log,
     // Both belong to the one `ReconcilerDeps` object: a second constructor argument is silently dropped.
@@ -144,6 +154,31 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
   });
 
   return { handler, reconciler };
+}
+
+/**
+ * Turn the agents the process records as working into the reviewers' Mesh IDs (rfcclub/anima#736). The consumer
+ * names agents, the reconciler compares Mesh IDs, so the mapping goes through the configured reviewer set. A provider
+ * that throws, or an agent that is not a reviewer, contributes nothing: absence means nobody is busy.
+ */
+export function busyReviewerMeshIds(
+  config: Pick<MeshJobsWorkConfig, "reviewers">,
+  busyAgents: () => Iterable<string> | Promise<Iterable<string>>,
+): () => Promise<string[]> {
+  return async () => {
+    let busy: Iterable<string>;
+    try {
+      busy = await busyAgents();
+    } catch {
+      return [];
+    }
+    const names = new Set<string>();
+    for (const agent of busy) names.add(agent.toLowerCase());
+    // A provider may already report Mesh IDs; both forms are accepted so the mapping never depends on which one it is.
+    return config.reviewers
+      .filter((reviewer) => names.has(reviewer.agent.toLowerCase()) || names.has(reviewer.meshId.toLowerCase()))
+      .map((reviewer) => reviewer.meshId);
+  };
 }
 
 function authorizedExtraReviewers(

@@ -11,7 +11,8 @@
 import { HIGH_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
 import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
-import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGreen, decideAcceptance, readReviews, staleChangeRequests, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGreen, decideAcceptance, readReviews, staleChangeRequests, standingChangeRequestLogins, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { chooseReviewers, type ReviewerAssignment, type ReviewerChoice } from "./review-assignees";
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
@@ -93,6 +94,10 @@ export interface ReconcilerDeps {
   /** Read-only git on a work tree, for the checkpoint check before a blocked work is re-armed. Absent fails closed. */
   read?: TreeRead;
   now?: () => number;
+  /** Mesh IDs the system records as busy right now (active claims, open sessions). Never self-reported; absent means nobody is busy. */
+  busyReviewers?: () => Iterable<string> | Promise<Iterable<string>>;
+  /** Source of the random pick among free reviewers; a fixed one makes the assignment reproducible. */
+  random?: () => number;
   log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
   /**
    * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
@@ -162,6 +167,7 @@ export class Reconciler {
       } else if ((work.state === "in-review" || work.state === "revising" || work.state === "blocked") && work.prNumber !== null) {
         try {
           await this.observe(work);
+          await this.backfillReview(this.deps.store.getWork(work.workId) ?? work);
         } catch (error) {
           this.log("error", "work observation failed", { workId: work.workId, error: errorText(error) });
         }
@@ -777,22 +783,60 @@ export class Reconciler {
       await this.executeOwnerNotice(entry);
       return;
     }
-    const payload = entry.payload as { repo: string; number: number; head: string; failedJobId?: string; reviewers?: string[]; rearm?: RearmBinding };
+    const payload = entry.payload as {
+      repo: string; number: number; head: string; failedJobId?: string; reviewers?: string[]; rearm?: RearmBinding;
+      assignment?: ReviewerAssignment[]; skipped?: ReviewerAssignment[];
+      /** A replacement job (an earlier eligible reviewer's claim died): who to leave out, and why. */
+      exclude?: string[]; excludeReasons?: Record<string, string>;
+      /** Bound when the operation was queued; absent means the plain review key derived from work, number and head. */
+      idempotencyKey?: string;
+      /** How many reviewers this operation needs; absent means the two of a first review job. */
+      slots?: number;
+    };
     const target = { repo: payload.repo, kind: "pr", number: payload.number, headSha: payload.head };
     const expiresAt = this.now() + DAY_MS;
     if (entry.purpose === "review") {
+      // The reviewers to ask are chosen by readiness, not left to a claim race over every configured reviewer
+      // (rfcclub/anima#736). Nobody free means no job: the pending entry is retried on the next slide.
+      const slots = payload.slots ?? Math.min(2, config.reviewers.length);
+      // The choice is bound to this operation before Mesh is asked: the idempotency key is the same on every
+      // attempt, so a retry must send the list the first attempt may already have delivered, never a fresh one.
+      const persisted = payload.assignment ?? [];
+      const choice: ReviewerChoice = persisted.length > 0
+        ? { chosen: persisted, skipped: payload.skipped ?? [] }
+        : await this.chooseReviewers(work, payload, payload.exclude ?? [], payload.excludeReasons ?? {});
+      const chosen = choice.chosen.map((assignment) => assignment.meshId);
+      if (chosen.length === 0) throw new Error("no reviewer is free to review this head yet");
+      if (persisted.length === 0) {
+        store.setOutboxPayload(entry.key, { ...payload, assignment: choice.chosen, skipped: choice.skipped });
+      }
       const high = await this.highPriority(payload.repo, payload.number);
-      const job = await mesh.enqueue({
-        type: "review", target, slots: Math.min(2, config.reviewers.length), eligible: config.reviewers.map((r) => r.meshId),
+      const receipt = await mesh.enqueue({
+        // A slot nobody eligible can fill would keep the job open forever (rfcclub/anima#737 review): fewer free
+        // reviewers than slots means a smaller job, and a later slide's backfill adds the rest when someone frees up.
+        type: "review", target, slots: Math.min(slots, chosen.length), eligible: chosen,
         excluded: config.authorMeshIds, ...(high ? { priority: HIGH_PRIORITY } : {}),
-        expiresAt, idempotencyKey: `review:work:${work.workId}:${payload.number}@${payload.head}`,
+        expiresAt,
+        idempotencyKey: payload.idempotencyKey ?? `review:work:${work.workId}:${payload.number}@${payload.head}`,
       });
-      // The entry is done once the job is handed over; the job itself is watched until a reviewer claims it.
+      // The audit records what was actually handed to Mesh, so it is written only once the receipt is in — and only
+      // once per operation, since a retry after a lost response re-enqueues under the same key. The job ID and the
+      // key go into the record so a later slide can tell whether that job's claims are still alive.
+      const recorded = store.listEvents(work.workId)
+        .some((event) => event.kind === "review-assignment" && (event.detail as { key?: string } | null)?.key === entry.key);
+      // The entry is done once the job is handed over; the job itself is watched until a reviewer claims it
+      // (rfcclub/anima#730).
       store.recordRereviewJob({
-        jobId: job.id, repo: payload.repo, number: payload.number, head: payload.head,
+        jobId: receipt.id, repo: payload.repo, number: payload.number, head: payload.head,
         authorMeshId: config.authorMeshIdByAgent?.[work.author] ?? config.authorMeshIds[0] ?? null,
         authorLogin: this.authorActorFor(work),
       });
+      if (!recorded) {
+        store.appendEvent(work.workId, "review-assignment", {
+          head: payload.head, number: payload.number, chosen: choice.chosen, skipped: choice.skipped,
+          key: entry.key, jobId: receipt.id,
+        });
+      }
     } else if (entry.purpose === "revise") {
       const pinned = config.authorMeshIdByAgent?.[work.author];
       if (config.authorMeshIdByAgent && !pinned) throw new Error("revise refused: the work's author has no mesh ID");
@@ -1061,6 +1105,137 @@ export class Reconciler {
         this.log("error", "unclaimed review check failed; will retry", { jobId: job.jobId, error: errorText(error) });
       }
     }
+  }
+
+  /**
+   * The reviewers to offer this head's review job (rfcclub/anima#736). Only the chosen ones are eligible, and the
+   * choice explains every other configured reviewer: a holder of a standing change request first (keeping a
+   * reserved slot while they are busy), then a random free reviewer, while busy reviewers wait for a later slide.
+   */
+  private async chooseReviewers(
+    work: WorkRecord,
+    payload: { number: number; slots?: number },
+    exclude: Iterable<string> = [],
+    excludeReasons: Record<string, string> = {},
+  ): Promise<ReviewerChoice> {
+    const { github, config } = this.deps;
+    const authorActor = this.requireAuthorActor(work);
+    const reviews = await github.reviews(work.repo, payload.number);
+    return chooseReviewers({
+      reviewers: config.reviewers,
+      slots: Math.min(payload.slots ?? 2, config.reviewers.length),
+      authorMeshIds: config.authorMeshIds,
+      authorActor,
+      standingChangeLogins: standingChangeRequestLogins(reviews, {
+        authorActor, reviewerLogins: config.reviewers.map((reviewer) => reviewer.login),
+      }),
+      busy: (await this.deps.busyReviewers?.()) ?? [],
+      exclude,
+      excludeReasons,
+      ...(this.deps.random ? { random: this.deps.random } : {}),
+    });
+  }
+
+  /**
+   * A reviewer that was chosen for the live job on this head but whose claim died (Mesh records it failed, lost or
+   * released) is replaced on a later slide: one job for the gap asks another free reviewer, under an operation of its
+   * own so the queued job's list is untouched. A reserved change-request slot is never reassigned this way — their
+   * slot waits on the queued job, and only an unreserved, dead claim is replaced. The replacement's key names the
+   * dead reviewer, so a repeated slide is a no-op and a second death is still replaced.
+   */
+  private async backfillReview(work: WorkRecord): Promise<void> {
+    const { store, mesh } = this.deps;
+    // Read after observe: a pull request that this same slide merged or closed is no longer under review, so a dead
+    // claim on its job needs no replacement (rfcclub/anima#737 review).
+    if (work.state !== "in-review" && work.state !== "revising") return;
+    if (work.prHead === null || work.prNumber === null || !mesh.getJob) return;
+    // Every job asked for this head is watched, not only the latest one: claims die at different times, so a slot that
+    // died late on an earlier job has no later job of its own to be noticed by (rfcclub/anima#737 review).
+    const assignments = store.listEvents(work.workId)
+      .filter((event) => event.kind === "review-assignment")
+      .filter((event) => {
+        const detail = event.detail as { head?: string; jobId?: string } | null;
+        return detail?.head?.toLowerCase() === work.prHead!.toLowerCase() && typeof detail.jobId === "string";
+      });
+    if (assignments.length === 0) return;
+    // Everyone already asked on any job for this head, so a replacement never asks a reviewer twice for one head.
+    const alreadyAsked = new Map<string, ReviewerAssignment>();
+    for (const event of assignments) {
+      for (const assignment of (event.detail as { chosen?: ReviewerAssignment[] }).chosen ?? []) {
+        alreadyAsked.set(assignment.meshId.toLowerCase(), assignment);
+      }
+    }
+    const first = assignments[0]!.detail as { head: string; number: number };
+    // A reviewer already replaced for this head in an earlier backfill is not replaced again: a later job covers them.
+    const alreadyReplaced = new Set(
+      store.listEvents(work.workId)
+        .filter((event) => event.kind === "review-backfill")
+        .filter((event) => {
+          const detail = event.detail as { head?: string } | null;
+          return detail?.head?.toLowerCase() === work.prHead!.toLowerCase();
+        })
+        .flatMap((event) => (event.detail as { replaced?: string[] }).replaced ?? [])
+        .map((meshId) => meshId.toLowerCase()),
+    );
+    const replaceable: ReviewerAssignment[] = [];
+    const deadJobIds: string[] = [];
+    for (const event of assignments) {
+      const detail = event.detail as { jobId: string; chosen?: ReviewerAssignment[] };
+      let job: Awaited<ReturnType<NonNullable<typeof mesh.getJob>>>;
+      try {
+        job = await mesh.getJob(detail.jobId);
+      } catch (error) {
+        // Unreadable: this slide cannot tell what is dead, so it replaces nothing rather than guessing.
+        this.log("error", "a review job could not be read; no backfill this slide", { workId: work.workId, jobId: detail.jobId, error: errorText(error) });
+        return;
+      }
+      // A queued job and a reported one (a claim is held) are both live: either can hold a dead claim whose slot has
+      // to be replaced. Only a completed or expired job is final, so there is nothing left to replace there.
+      if (job.state !== "queued" && job.state !== "reported") continue;
+      const dead = new Set(job.claims
+        .filter((claim) => ["failed", "lost", "released"].includes(claim.state))
+        .map((claim) => claim.worker.toLowerCase()));
+      // Only a reviewer whose slot was not reserved can be replaced: a change-request holder keeps theirs.
+      for (const assignment of detail.chosen ?? []) {
+        if (assignment.reserved === true) continue;
+        if (!dead.has(assignment.meshId.toLowerCase())) continue;
+        if (alreadyReplaced.has(assignment.meshId.toLowerCase())) continue;
+        if (replaceable.some((candidate) => candidate.meshId.toLowerCase() === assignment.meshId.toLowerCase())) continue;
+        replaceable.push(assignment);
+        deadJobIds.push(detail.jobId);
+      }
+    }
+    if (replaceable.length === 0) return;
+    const replacementKey = `review-backfill:${work.workId}:${first.number}@${first.head}:${replaceable.map((a) => a.meshId).join(",")}`;
+    if (store.listOutbox(work.workId).some((entry) => entry.key === replacementKey)) return;
+    // Everyone already offered any job for this head is left out of the replacement, so no reviewer is asked twice
+    // for one head and a reserved holder stays reserved on the job that already holds their slot.
+    const excludeReasons: Record<string, string> = {};
+    for (const [meshId, assignment] of alreadyAsked) {
+      excludeReasons[meshId] = assignment.reserved === true
+        ? "their change-request slot is already held on a job for this head"
+        : replaceable.some((candidate) => candidate.meshId.toLowerCase() === meshId)
+          ? "their claim on an earlier job for this head failed"
+          : "already asked on a job for this head";
+    }
+    const exclude = [...alreadyAsked.values()].map((assignment) => assignment.meshId);
+    store.enqueueOutbox({
+      key: replacementKey,
+      workId: work.workId,
+      purpose: "review",
+      payload: {
+        repo: work.repo, number: first.number, head: first.head, slots: replaceable.length,
+        exclude, excludeReasons, idempotencyKey: replacementKey,
+      },
+    });
+    store.appendEvent(work.workId, "review-backfill", {
+      head: first.head, number: first.number, jobId: deadJobIds[0], key: replacementKey,
+      replaced: replaceable.map((assignment) => assignment.meshId),
+      reasons: replaceable.map((assignment) => excludeReasons[assignment.meshId.toLowerCase()]),
+    });
+    this.log("info", "a chosen reviewer's claim died; another is being asked for the same head", {
+      workId: work.workId, number: first.number, reviewers: replaceable.map((assignment) => assignment.meshId),
+    });
   }
 
   /** The GitHub actor of the agent the work is pinned to, or null when there is no mapping for it. */

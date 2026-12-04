@@ -162,9 +162,15 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     void (async () => {
       let handler: WorkJobHandler | undefined;
       let reconcile: (() => Promise<void>) | undefined;
+      // The consumer is built after the runtime (it needs the handler), but the reconciler needs the consumer's busy
+      // set. The closure is only read on a reconcile tick, long after both exist, so the reference is safe.
+      let consumerRef: MeshJobConsumer | null = null;
       try {
         const { createProductionWorkRuntime } = await import("../work/production");
-        const runtime = await createProductionWorkRuntime({ config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log });
+        const runtime = await createProductionWorkRuntime({
+          config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log,
+          busyAgents: () => consumerRef?.busyAgents() ?? [],
+        });
         handler = runtime.handler;
         reconcile = singleFlightReconcile(() => runtime.reconciler.tick());
       } catch (error) {
@@ -178,6 +184,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         // The pipeline start below reports a bad config; the consumer keeps the default label.
       }
       const consumer = makeConsumer(handler);
+      consumerRef = consumer;
       timers.push(setInterval(() => { void consumer.tick(); }, config.intervalMs));
       if (reconcile) {
         let running = false;

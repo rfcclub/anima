@@ -452,7 +452,9 @@ describe("a blocked work with a recorded pull request", () => {
     const work = store.getWork(workId)!;
     expect([work.state, work.prHead]).toEqual(["in-review", HEAD2]);
     const review = store.listOutbox(workId).filter((entry) => entry.purpose === "review");
-    expect(review.map((entry) => entry.payload)).toEqual([{ repo: "rfcclub/anima", number: 12, head: HEAD2 }]);
+    expect(review.map((entry) => entry.payload)).toEqual([
+      expect.objectContaining({ repo: "rfcclub/anima", number: 12, head: HEAD2, assignment: expect.any(Array) }),
+    ]);
     expect(mesh.jobs("revise")).toEqual([]);
   });
 

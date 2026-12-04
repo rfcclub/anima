@@ -189,6 +189,27 @@ function sameHead(full: string, other: string): boolean {
 }
 
 /**
+ * The independent reviewers whose latest review of the pull request, on any head, still asks for changes
+ * (rfcclub/anima#736). Such a reviewer is the most useful one to ask for a new head, because their standing request
+ * is exactly what the new head has to answer; only their own later review ends it. Read from GitHub's review state
+ * alone: nothing else is taken as evidence that a reviewer has asked for changes.
+ */
+export function standingChangeRequestLogins(
+  reviews: ReviewInfo[], ctx: { authorActor: string; reviewerLogins: string[] },
+): string[] {
+  const allowed = new Set(ctx.reviewerLogins.map((login) => login.toLowerCase()));
+  const author = ctx.authorActor.toLowerCase();
+  const latest = new Map<string, ReviewInfo>();
+  for (const review of [...reviews].sort((a, b) => a.id - b.id)) {
+    const login = review.authorLogin.toLowerCase();
+    if (login === author || !allowed.has(login)) continue;
+    if (review.state === "COMMENTED" || review.state === "PENDING") continue;
+    latest.set(login, review);
+  }
+  return [...latest.values()].filter((review) => review.state === "CHANGES_REQUESTED").map((review) => review.authorLogin);
+}
+
+/**
  * Any non-author review on the current head whose latest state is CHANGES_REQUESTED, including reviewers outside
  * the configured reviewer set (an external review bot or a human). Such a standing request blocks a merge even
  * when an independent configured reviewer approved.
