@@ -40,6 +40,7 @@ import { runMeshTool } from "./mesh-a2a/agent-tools";
 import { rotateBearerToken } from "./services/abel-mem";
 import { appendBeamEntries, type BeamEntry } from "./dream/light-nap";
 import { meterProvider } from "./cost/meter";
+import { createReviewSessionCloser } from "./session/review-session-close";
 
 interface ParsedArgs {
   positional: string[];
@@ -202,12 +203,13 @@ async function talk(args: ParsedArgs): Promise<void> {
 
   const session = headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk");
   const sessionId = session.id;
-  let reviewClosed = false;
-  const closeReviewSession = () => {
-    if (!headlessReview || reviewClosed) return;
-    sessionStore.endSession(sessionId);
-    reviewClosed = true;
-  };
+  // One-shot close (rfcclub/anima#679 review): a throwing endSession marks the close as attempted and is reported,
+  // so the exit path cannot close twice or replace an error already being thrown.
+  const { close: closeReviewSession } = createReviewSessionCloser({
+    enabled: headlessReview === true,
+    onError: () => process.stderr.write("Headless review session could not be closed cleanly.\n"),
+    close: () => sessionStore.endSession(sessionId),
+  });
   const onReviewTerm = () => {
     try {
       closeReviewSession();
