@@ -632,12 +632,40 @@ export class WorkStore {
     return (this.db.query("SELECT * FROM work_sessions WHERE work_id = ? ORDER BY no").all(workId) as Row[]).map(toSession);
   }
 
+  /**
+   * Read-only preflight of the continuation predicate (rfcclub/anima#682): the same decision the granting write makes,
+   * so the host can refuse a checkpoint before it moves the branch. Nothing is written.
+   */
+  canContinueAfterLimit(input: {
+    workId: string; root: string; generation: number; sessionId: string;
+    jobType: "start-work" | "revise"; state: "checkpointed" | "blocked";
+  }): boolean {
+    return this.continuationDecision(input) !== null;
+  }
+
   /** Grant one original allowance after the current trusted terminal limit stop. The caller holds the work lock. */
   continueAfterLimit(input: {
     workId: string; root: string; generation: number; sessionId: string;
     jobType: "start-work" | "revise"; state: "checkpointed" | "blocked";
   }): WorkRecord | null {
     return this.db.transaction(() => {
+      const decision = this.continuationDecision(input);
+      if (!decision) return null;
+      const { work, latest, caps, continuations } = decision;
+      this.db.run("UPDATE works SET state = 'checkpointed', blocked_reason = NULL, caps_json = ?, updated_at = ? WHERE work_id = ?",
+        [JSON.stringify(caps), this.stamp(), work.workId]);
+      this.writeEvent(work.workId, "limit-continuation", { n: continuations.length + 1, stopCause: latest.stopCause,
+        sessionId: latest.sessionId, baseCaps: decision.baseCaps, previousCaps: work.caps, caps });
+      return this.mustGet(work.workId);
+    }).immediate();
+  }
+
+  /** The continuation predicate: everything a grant needs, or null when the work may not continue. Writes nothing. */
+  private continuationDecision(input: {
+    workId: string; root: string; generation: number; sessionId: string;
+    jobType: "start-work" | "revise"; state: "checkpointed" | "blocked";
+  }): { work: WorkRecord; latest: SessionRecord; caps: WorkCaps; baseCaps: WorkCaps; continuations: WorkEvent[] } | null {
+    {
       const work = this.getWork(input.workId);
       if (!work || input.jobType !== "start-work" || work.prNumber !== null || work.state !== input.state ||
           work.root !== input.root || work.generation !== input.generation) return null;
@@ -666,12 +694,8 @@ export class WorkStore {
         workWallMs: work.caps.workWallMs + baseCaps.workWallMs };
       if (!Number.isSafeInteger(caps.maxSessions) || !Number.isSafeInteger(caps.workWallMs) ||
           caps.maxSessions <= work.sessionsUsed || this.wallSpent(work, caps.workWallMs)) return null;
-      this.db.run("UPDATE works SET state = 'checkpointed', blocked_reason = NULL, caps_json = ?, updated_at = ? WHERE work_id = ?",
-        [JSON.stringify(caps), this.stamp(), work.workId]);
-      this.writeEvent(work.workId, "limit-continuation", { n: continuations.length + 1, stopCause: latest.stopCause,
-        sessionId: latest.sessionId, baseCaps, previousCaps: work.caps, caps });
-      return this.mustGet(work.workId);
-    }).immediate();
+      return { work, latest, caps, baseCaps, continuations };
+    }
   }
 
   /**
