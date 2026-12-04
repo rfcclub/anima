@@ -538,6 +538,9 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
   const startedAt = now();
   const reviewerMeshIds = work.reviewers.map((reviewer) => reviewer.meshId);
   let dispatched = 0;
+  let eligible = 0;
+  const logged = new Set<string>();
+  const polledRepos: string[] = [];
 
   const polled: Array<{ repo: string; issue: GitHubIssue }> = [];
   for (const repo of config.repos) {
@@ -566,6 +569,8 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
       log("error", "intent dispatch poll returned invalid JSON", { repo });
       continue;
     }
+    polledRepos.push(repo);
+    eligible += issues.length;
     for (const issue of issues) polled.push({ repo, issue });
   }
 
@@ -585,11 +590,20 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
         ...(hasHighPriority(issue.labels) ? { priority: HIGH_PRIORITY } : {}),
       }));
       if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt)) dispatched += 1;
-      log("info", "intent review dispatched", { repo, issue: issue.number, jobId: job.id, revision });
+      // This is the same timestamp heuristic used for the cap, not proof of creation: a rapid restart or clock
+      // skew may classify a replay as fresh. An authoritative distinction requires a gateway response field.
+      if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt) && !logged.has(job.id)) {
+        logged.add(job.id);
+        log("info", "intent review dispatch observed (approximate)", {
+          repo, issue: issue.number, jobId: job.id, revision, createdAt: job.createdAt, freshness: "approximate",
+        });
+      }
     } catch (error) {
       log("error", "intent review enqueue failed", { repo, issue: issue.number, error: errorText(error) });
     }
   }
+  // One heartbeat per poll so an operator can see that the poll ran and which intents are waiting for review.
+  log("info", "intent review poll", { repos: polledRepos, eligible, dispatched, freshness: "approximate" });
   return dispatched;
 }
 
@@ -727,7 +741,7 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** A replayed enqueue returns the existing job with its original createdAt; only a fresh job spends the cap. */
+/** Approximate freshness for the cap; a replay within the window or clock skew can count as fresh. */
 export function freshJob(job: { createdAt?: number }, startedAt: number): boolean {
   return typeof job.createdAt === "number" && job.createdAt >= startedAt - 5_000;
 }
