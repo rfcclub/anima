@@ -10,7 +10,6 @@ import { loadWorkConfig, profileFor, profileNameFromLabels, type WorkProfiles } 
 import { WorkStore } from "../../src/work/store";
 import { issueDigest12 } from "../../src/work/approval";
 import { createWorkHandler } from "../../src/work/consumer";
-import { createWorkHandler } from "../../src/work/consumer";
 
 const stores: WorkStore[] = [];
 function open(): WorkStore {

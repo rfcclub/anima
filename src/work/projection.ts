@@ -22,6 +22,7 @@ export interface ProjectedWork {
   repo: string;
   issue: number;
   author: string;
+  profile: string | null;
   provider: string;
   model: string;
   state: WorkState;
@@ -45,6 +46,7 @@ export interface ProjectionOptions {
 const DETAIL_KEYS = new Set([
   "state", "reason", "no", "stopCause", "iterations", "execMs", "number", "head", "steps", "stale", "type",
   "approvals", "repo", "issue", "author", "jobId", "jobIds", "deadlineMs", "chargedMs", "outcome", "reviews",
+  "profile", "provider", "model", "source",
 ]);
 const MAX_TEXT = 300;
 const MAX_ARRAY = 20;
@@ -90,6 +92,7 @@ export function readWorkProjection(dbPath: string = resolveWorkDbPath(), options
         repo: r.repo as string,
         issue: r.issue as number,
         author: r.author as string,
+        profile: (r.profile as string | null) ?? null,
         provider: r.provider as string,
         model: r.model as string,
         state: r.state as WorkState,

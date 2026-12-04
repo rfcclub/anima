@@ -54,6 +54,10 @@ The worker calls only the pair pinned on the work. A work keeps its profile for 
 through the recorded alternate switch below. Operator recovery of a blocked work keeps the pinned profile;
 only creation reads the label.
 
+The pinned profile is visible: the work row carries it (`works.profile`), the castle's work projection and
+its plain-language summary name it (`profile <name> · <provider>/<model>`), and the `profile-pinned` and
+`profile-switch` events carry the profile, provider and model.
+
 ## Per-profile concurrency
 
 `maxConcurrentSessions` caps the sessions that may run at once on a profile. The running count is derived
