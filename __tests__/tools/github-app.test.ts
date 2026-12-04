@@ -584,6 +584,27 @@ describe("review bound to a head (#725)", () => {
     }
   });
 
+  test("a commit_id that differs from the bound head is refused and not posted", async () => {
+    process.env.ANIMA_REVIEW_HEAD = `rfcclub/anima#5@${HEAD}`;
+    try {
+      const out = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE", commit_id: "0".repeat(40) });
+      expect(out).toContain("not the head under review");
+      expect(reviews().length).toBe(0);
+    } finally {
+      delete process.env.ANIMA_REVIEW_HEAD;
+    }
+  });
+
+  test("a commit_id equal to the bound head is still posted", async () => {
+    process.env.ANIMA_REVIEW_HEAD = `rfcclub/anima#5@${HEAD}`;
+    try {
+      expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "COMMENT", body: "b", commit_id: HEAD })).toContain("ok");
+      expect(reviews()[0]!.body).toEqual({ event: "COMMENT", body: "b", commit_id: HEAD });
+    } finally {
+      delete process.env.ANIMA_REVIEW_HEAD;
+    }
+  });
+
   test("another pull request's head is not applied to this review", async () => {
     process.env.ANIMA_REVIEW_HEAD = `rfcclub/anima#6@${HEAD}`;
     try {
