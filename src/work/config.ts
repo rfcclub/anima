@@ -173,9 +173,9 @@ function checkProfiles(value: unknown, hostCaps: WorkCaps): WorkProfiles {
     if (profile.alternateAfter !== undefined) out.alternateAfter = checkCap("alternateAfter", profile.alternateAfter);
     profiles[name] = out;
   }
-  if (!(defaultProfile in profiles)) throw new RangeError(`work defaultProfile ${defaultProfile} is not a configured profile`);
+  if (!Object.hasOwn(profiles, defaultProfile)) throw new RangeError(`work defaultProfile ${defaultProfile} is not a configured profile`);
   for (const [name, profile] of Object.entries(profiles)) {
-    if (profile.alternate !== undefined && !(profile.alternate in profiles)) {
+    if (profile.alternate !== undefined && !Object.hasOwn(profiles, profile.alternate)) {
       throw new RangeError(`work profile ${name} alternate ${profile.alternate} is not a configured profile`);
     }
   }
@@ -218,7 +218,9 @@ export function profileFor(config: WorkConfig, name?: string | null): {
     };
   }
   const wanted = name ?? config.profiles.defaultProfile;
-  const profile = config.profiles.profiles[wanted];
+  // An own-property lookup: a label or alternate named `constructor`, `toString` or `hasOwnProperty` would
+  // otherwise read a member of Object.prototype and be accepted as a configured profile.
+  const profile = Object.hasOwn(config.profiles.profiles, wanted) ? config.profiles.profiles[wanted] : undefined;
   if (!profile) throw new RangeError(`unknown work profile ${wanted}`);
   return {
     name: wanted, provider: profile.provider, model: profile.model,

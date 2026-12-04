@@ -215,9 +215,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         } catch (error) {
           if (!(error instanceof RangeError) || !/^unknown work profile /.test(error.message)) throw error;
           // The label names no configured profile: the work is created anyway, then blocked with a named reason,
-          // so an operator sees the mistake instead of a silent default.
+          // so an operator sees the mistake instead of a silent default. The row is inserted blocked for the same
+          // reason the deleted-issue path is: an interrupt between creation and the block would otherwise leave a
+          // queued work that the next claim happily runs on the default provider.
           created = store.createWork({
             repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
+            blockedReason: `unknown profile label: profile:${requested}`,
           });
           if (created.created) store.setState(created.work.workId, "blocked", `unknown profile label: profile:${requested}`);
           log("info", "work blocked: unknown profile label", { workId: ref.workId, profile: requested });

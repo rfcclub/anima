@@ -97,6 +97,26 @@ describe("assignment at creation", () => {
     expect(s.listWorks()).toEqual([]);
   });
 
+  test("a label naming an Object.prototype key is not a configured profile", () => {
+    for (const name of ["constructor", "toString", "hasOwnProperty"]) {
+      expect(() => profileFor(configWithProfiles(), name)).toThrow(/unknown work profile/);
+    }
+    // The configured lookup itself stays reachable for a real profile of the same spelling risk: names are
+    // validated at load, so only own properties are ever accepted.
+    expect(profileFor(configWithProfiles(), "quick").name).toBe("quick");
+  });
+
+  test("createWork with blockedReason never exposes a queued row", () => {
+    const s = open();
+    const w = s.createWork({
+      repo: "example/repo", issue: 90, approvedDigest: "a".repeat(12), config: configWithProfiles(),
+      blockedReason: "unknown profile label: profile:nonexistent",
+    }).work;
+    expect({ state: w.state, reason: w.blockedReason }).toEqual({
+      state: "blocked", reason: "unknown profile label: profile:nonexistent",
+    });
+  });
+
   test("an unknown profile label leaves the work blocked with the named reason, not a generic failure", async () => {
     const store = open();
     const handler = createWorkHandler({
