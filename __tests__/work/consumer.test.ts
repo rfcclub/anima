@@ -87,6 +87,76 @@ class FakeJobs implements JobsPort {
   async release(claimId: string) { this.released.push(claimId); const claim = this.claimsMade.find((c) => c.id === claimId)!; this.queued.push(this.jobsById.get(claim.jobId)!); return { id: claimId } as MeshClaim; }
 }
 
+/**
+ * A Mesh queue with the gateway's ordering: `claim` takes the first queued job the worker may run, in queue order;
+ * `release` puts the job back where it was (release changes neither priority nor creation order) and a claim reported
+ * `failed` is never offered to that worker again, while the job stays queued for the others (anima#716).
+ */
+class QueueJobs implements JobsPort {
+  queue: MeshJob[] = [];
+  /** jobId → mesh IDs allowed to claim it; missing means every worker. */
+  eligible = new Map<string, string[]>();
+  claims: MeshClaim[] = [];
+  reports: Array<{ claimId: string; report: MeshJobReport; worker: string }> = [];
+  released: string[] = [];
+  private readonly inFlight = new Map<string, MeshClaim>();
+  /** claimId → the position the claimed job had in `queue`, so `release` can put it back there. */
+  private readonly claimedAt = new Map<string, number>();
+  private readonly skipped = new Map<string, Set<string>>();
+  private readonly jobsById = new Map<string, MeshJob>();
+  private n = 0;
+
+  constructor(readonly worker: string) {}
+
+  async pending() { return this.queue.length; }
+
+  async claim(): Promise<MeshClaim | null> {
+    const index = this.queue.findIndex((candidate) => {
+      const allowed = this.eligible.get(candidate.id);
+      return !this.inFlight.has(candidate.id) && (allowed === undefined || allowed.includes(this.worker))
+        && !this.skipped.get(this.worker)?.has(candidate.id);
+    });
+    if (index === -1) return null;
+    const job = this.queue[index]!;
+    this.queue = [...this.queue.slice(0, index), ...this.queue.slice(index + 1)];
+    this.jobsById.set(job.id, job);
+    const claim = { id: `claim-${++this.n}`, jobId: job.id, worker: this.worker, state: "active",
+      leaseExpiresAt: clock + 300_000, evidenceRef: null } as MeshClaim;
+    this.inFlight.set(job.id, claim);
+    this.claimedAt.set(claim.id, index);
+    this.claims.push(claim);
+    return claim;
+  }
+
+  async getJob(id: string) { return this.jobsById.get(id)!; }
+  async heartbeat(claimId: string) { return { id: claimId } as MeshClaim; }
+
+  async report(claimId: string, report: MeshJobReport) {
+    const claim = this.claims.find((candidate) => candidate.id === claimId)!;
+    this.reports.push({ claimId, report, worker: claim.worker });
+    this.inFlight.delete(claim.jobId);
+    if (report.outcome === "failed") {
+      // Per worker: the gateway never offers that job to that worker again, and it stays queued for the others.
+      const set = this.skipped.get(claim.worker) ?? new Set<string>();
+      set.add(claim.jobId);
+      this.skipped.set(claim.worker, set);
+    } else {
+      this.queue = this.queue.filter((job) => job.id !== claim.jobId);
+    }
+    return { id: claimId } as MeshClaim;
+  }
+
+  async release(claimId: string) {
+    const claim = this.claims.find((candidate) => candidate.id === claimId)!;
+    this.released.push(claimId);
+    this.inFlight.delete(claim.jobId);
+    // Back where it was, not at the tail: release changes neither the job's position nor its eligibility.
+    const index = Math.min(this.claimedAt.get(claimId) ?? this.queue.length, this.queue.length);
+    this.queue = [...this.queue.slice(0, index), this.jobsById.get(claim.jobId)!, ...this.queue.slice(index)];
+    return { id: claimId } as MeshClaim;
+  }
+}
+
 const github: GitHubReader = {
   async pullRequest() { return { headSha: "a".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }; },
   async diff() { throw new Error("not used"); },
@@ -363,7 +433,9 @@ describe("who may run it", () => {
     expect(store.listWorks().length).toBe(0);
   });
 
-  test("a work pinned to one author is handed back, not failed, when another listed author claims it", async () => {
+  // anima#716: a wrong-author claim is released, never reported failed, so no failed claim is recorded on a job the
+  // pinned author must still run (miriam's review).
+  test("a work pinned to one author is released, not reported failed, for another listed author", async () => {
     const first = build({ agent: "finn", authors: ["jade"] });
     first.jobs.queued.push(workJob());
     await first.consumer.tick();
@@ -374,10 +446,110 @@ describe("who may run it", () => {
     second.jobs.queued.push(workJob());
     await second.consumer.tick();
     expect(second.executor.inputs.length).toBe(0);
+    // No failed claim is recorded on the job: the pinned author must still be able to claim and run it.
     expect(second.jobs.reports).toEqual([]);
-    expect(second.jobs.released.length).toBe(1);
+    expect(second.jobs.released).toEqual(["claim-1"]);
+    // Released without the backoff, so the pinned author's next tick can claim it.
+    expect(second.jobs.queued.map((job) => job.id)).toEqual(["job-1"]);
     expect(store.listWorks().map((w) => w.author)).toEqual(["finn"]);
     expect(first.executor.inputs.length).toBe(before);
+  });
+
+  // anima#716: the pin alone decides who may run a work, so an author no longer in the pool still owns it (samus's
+  // review). Skipping that claim must not cost the free author its tick: it reaches the next job meant for it.
+  test("a work pinned to an author no longer in the pool is skipped, not run, and the tick moves on", async () => {
+    store.createWork({
+      repo: "rfcclub/anima", issue: 9, approvedDigest: DIGEST, config: loadWorkConfig({ author: "europa" }), workId: "w0000000009",
+    });
+    const jobs = new QueueJobs("jade@anima");
+    jobs.queue.push(workJob({ id: "gone-author-job", workRef: `w0000000009.${DIGEST}`, target: { repo: "rfcclub/anima", kind: "issue", number: 9 } }));
+    jobs.queue.push(workJob({ id: "new-issue-job", workRef: `w0000000007.${DIGEST}` }));
+    jobs.eligible.set("gone-author-job", ["jade@anima"]);
+    const executor = new FakeExecutor();
+    const handler = createWorkHandler({
+      store, executor, github, heartbeatMs: 10, authors: ["jade"], now: () => clock,
+      collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
+    });
+    const consumer = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github, runTurn: async () => { throw new Error("review path not used"); },
+      heartbeatMs: 10, turnTimeoutMs: 1000, now: () => clock, work: handler, releaseBackoffMs: 30_000,
+    });
+    await consumer.tick();
+    // The gone author's work is never run by jade, and jade still gets to the job meant for it in the same tick.
+    expect(executor.inputs.map((input) => input.workId)).toEqual(["w0000000007"]);
+    expect(jobs.claims.map((claim) => claim.jobId)).toEqual(["gone-author-job", "new-issue-job"]);
+    expect(store.getWork("w0000000009")!.author).toBe("europa");
+    expect(store.getWork("w0000000009")!.state).toBe("queued");
+  });
+
+  // anima#716: a claim on a work pinned to another author must not cost the free author its tick, and the released
+  // or failed job must not come back to it on the next tick (the gateway orders by priority and creation order).
+  test("a pinned-work claim does not stop a free author claiming the next job meant for it", async () => {
+    const pinned = store.createWork({
+      repo: "rfcclub/anima", issue: 9, approvedDigest: DIGEST, config: loadWorkConfig({ author: "jade" }), workId: "w0000000009",
+    }).work;
+    const jobs = new QueueJobs("jade@anima");
+    jobs.queue.push(workJob({ id: "pinned-job", workRef: `w0000000009.${DIGEST}`, target: { repo: "rfcclub/anima", kind: "issue", number: 9 } }));
+    jobs.queue.push(workJob({ id: "new-issue-job", workRef: `w0000000007.${DIGEST}` }));
+    jobs.eligible.set("pinned-job", ["jade@anima"]);
+    jobs.eligible.set("new-issue-job", ["jade@anima", "finn@anima"]);
+    const executor = new FakeExecutor();
+    const handler = createWorkHandler({
+      store, executor, github, heartbeatMs: 10, authors: ["jade"], now: () => clock,
+      collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
+    });
+    const consumer = new MeshJobConsumer({
+      workers: [{ agent: "finn", jobs }], github, runTurn: async () => { throw new Error("review path not used"); },
+      heartbeatMs: 10, turnTimeoutMs: 1000, now: () => clock, work: handler, releaseBackoffMs: 30_000,
+    });
+
+    // The pinned job is the head of the queue, so a wrong-eligibility claim takes it first; the claim is then released
+    // without a failed report and the same tick claims the job that is meant for this worker.
+    for (let i = 0; i < 3; i++) await consumer.tick();
+    expect(executor.inputs.map((input) => input.workId)).toEqual(["w0000000007"]);
+    // The pinned job is never reported failed: a failed claim recorded on it could cost jade the work.
+    expect(jobs.reports).toEqual([]);
+    // Both claims are handed back: the skipped pinned job first, before the next job runs, so jade can claim it while
+    // finn works (rfcclub/anima#723 review); then the job that ran (its session hit the iteration cap).
+    expect(jobs.released).toEqual(["claim-1", "claim-2"]);
+    expect(jobs.claims.map((claim) => claim.jobId)).toEqual(["pinned-job", "new-issue-job"]);
+    expect(store.getWork(pinned.workId)!.author).toBe("jade");
+    expect(store.getWork(pinned.workId)!.state).toBe("queued");
+  });
+
+  // The rollout case the review asks for: a broad attempt-0 start job was already queued for a work that is pinned.
+  test("an already-queued broad job for a pinned work is skipped by the wrong author and duplicated nowhere", async () => {
+    const pinned = store.createWork({
+      repo: "rfcclub/anima", issue: 9, approvedDigest: DIGEST, config: loadWorkConfig({ author: "jade" }), workId: "w0000000009",
+    }).work;
+    const jobs = new QueueJobs("finn@anima");
+    jobs.queue.push(workJob({ id: "broad-job", workRef: `w0000000009.${DIGEST}`, target: { repo: "rfcclub/anima", kind: "issue", number: 9 } }));
+    jobs.queue.push(workJob({ id: "new-issue-job", workRef: `w0000000007.${DIGEST}` }));
+    // A legacy job: every author may still claim it, including this one.
+    jobs.eligible.set("broad-job", ["finn@anima", "jade@anima"]);
+    const executor = new FakeExecutor();
+    const handler = createWorkHandler({
+      store, executor, github, heartbeatMs: 10, authors: ["jade"], now: () => clock,
+      collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
+    });
+    const consumer = new MeshJobConsumer({
+      workers: [{ agent: "finn", jobs }], github, runTurn: async () => { throw new Error("review path not used"); },
+      heartbeatMs: 10, turnTimeoutMs: 1000, now: () => clock, work: handler, releaseBackoffMs: 30_000,
+    });
+    for (let i = 0; i < 3; i++) await consumer.tick();
+    expect(executor.inputs.map((input) => input.workId)).toEqual(["w0000000007"]);
+    // The broad job was not run and not removed: it is still queued for the author it is pinned to, once. It is
+    // released without a failed claim, so jade can still claim and run it.
+    expect(jobs.reports).toEqual([]);
+    // The skipped broad job goes back before the next job runs (rfcclub/anima#723 review).
+    expect(jobs.released).toEqual(["claim-1", "claim-2"]);
+    // No duplicate was created for the pinned work: one job per work and head, still the same one.
+    expect(jobs.queue.filter((job) => job.id === "broad-job")).toHaveLength(1);
+    expect(new Set(jobs.queue.map((job) => job.id)).size).toBe(jobs.queue.length);
+    expect(jobs.claims.map((claim) => claim.jobId)).toEqual(["broad-job", "new-issue-job"]);
+    expect(store.getWork(pinned.workId)!.author).toBe("jade");
+    expect(store.getWork(pinned.workId)!.state).toBe("queued");
+    expect(store.listWorks().length).toBe(2);
   });
 
   test("a job without a readable work reference is not run", async () => {

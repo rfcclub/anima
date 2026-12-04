@@ -160,7 +160,9 @@ export function buildStartWorkJob(input: StartWorkJobInput): Record<string, unkn
     type: "start-work",
     target: { repo: input.repo, kind: "issue", number: input.issue },
     slots: 1,
-    eligible: [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
+    // A job for a work that already exists is pinned to that work's author: no other author may run it. Only the
+    // first job for a new approval may be offered to the other authors, which is how a new issue picks its author.
+    eligible: input.workId ? [input.authorMeshId] : [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
     priority: input.priority ?? -10,
     workRef: `${input.workId ?? `w${randomBytes(5).toString("hex")}`}.${input.digest}`,
     expiresAt: input.now + DAY_MS,
@@ -251,6 +253,27 @@ async function startJobIsDead(
     details.claims.some((claim) => claim.worker === worker && (claim.state === "failed" || claim.state === "reported")));
 }
 
+/**
+ * A job queued before a work was pinned may still be eligible for every author. Mesh returns the existing row for a
+ * replayed idempotency key without updating `eligible`, and a second job would duplicate the work (anima#716), so the
+ * wide job is left in place: a wrong author releases its claim without a failed report, reaches the next job in the
+ * same tick, and the pinned author can still claim it (anima#716).
+ */
+async function warnIfWideEligibility(
+  mesh: IssueDispatchDeps["mesh"], job: { id: string }, pinnedAuthor: string,
+  fields: { repo: string; issue: number; workId: string }, log: ConsumerLog,
+): Promise<void> {
+  if (!mesh.getJob) return;
+  try {
+    const { eligible } = await mesh.getJob(job.id);
+    if (!eligible || eligible.length <= 1) return;
+    if (!eligible.some((worker) => worker.toLowerCase() === pinnedAuthor.toLowerCase())) return;
+    log("info", "start job already queued with a wider eligibility; left in place", { ...fields, jobId: job.id, eligible });
+  } catch {
+    // An unreadable job is not a reason to change anything here.
+  }
+}
+
 const REDISPATCH_EVENT = "start-job-redispatched";
 
 /**
@@ -281,6 +304,7 @@ async function recoverQueuedWork(
   try {
     // A replay of the current attempt's key returns the existing job, so its state tells whether it can still run.
     const current = await mesh.enqueue(buildStartWorkJob({ ...input, attempt: attempts }));
+    await warnIfWideEligibility(mesh, current, authorMeshId, { repo, issue, workId: record.workId }, log);
     if (!(await startJobIsDead(mesh, current, authorMeshId))) {
       log("info", "issue dispatch skipped: work already active", { repo, issue });
       return false;
@@ -382,6 +406,7 @@ async function recoverCheckpointedWork(
       const dispatchedId = (latestDispatch?.detail as { jobId?: unknown } | undefined)?.jobId;
       const currentId = typeof dispatchedId === "string" ? dispatchedId : session.jobId;
       const current = await mesh.getJob(currentId);
+      await warnIfWideEligibility(mesh, current, authorMeshId, { repo, issue, workId: record.workId }, log);
       if (current.id !== currentId || !(await startJobIsDead(mesh, current, authorMeshId))) return false;
       // Every replacement enqueue rechecks the issue, including a retry after an allowance was already granted.
       if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel))) return false;
@@ -500,6 +525,9 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       continue;
     }
     try {
+      // No work record exists for this approval yet (the checks above returned for every active, continuable or
+      // terminal record of this digest), so there is no author to pin to and no `workId` to pass: the other authors
+      // stay eligible on purpose, which is how a new issue picks the author that creates and is pinned to its work.
       const base = {
         repo, issue: issue.number, digest, authorMeshId: work.authorMeshId,
         extraAuthorMeshIds: (work.extraAuthors ?? []).map((extra) => extra.meshId), now: now(),

@@ -7,6 +7,7 @@ import { WorkStore } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
 import { buildWorkRuntime, reviewFeedback, validateRevisionFeedback } from "../../src/work/runtime";
 import { authorActorFor, authorActorsByAgent } from "../../src/work/evidence";
+import { Reconciler } from "../../src/work/reconciler";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 
 const config: MeshJobsWorkConfig = {
@@ -42,6 +43,45 @@ test("a runtime from a config pins the author, and a missing evidence source is 
   const w = store.createWork({ repo: "a/x", issue: 2, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({ author: "finn" }) }).work;
   expect(w.author).toBe("finn");
   expect(await reconciler.collectEvidence(w.workId)).toEqual({ ok: false, reason: expect.stringContaining("no pull request") });
+  store.close();
+});
+
+test("a runtime built without extra authors still pins a work's revise job to its recorded author", async () => {
+  // The reviewer's case: the author -> mesh ID map is the only proof a work's author still owns its revise job, so it
+  // must carry the primary author even when no extra author is configured. Otherwise a lone configured mesh ID would
+  // be taken for the owner and the work would be revised by whichever author is left (anima#716).
+  const store = WorkStore.open(":memory:", { rootBase: "/w" });
+  const head = "a".repeat(40);
+  const enqueued: Array<Record<string, unknown>> = [];
+  // Fields included: the refusal names the author only there.
+  const logs: string[] = [];
+  const pr = { repo: "a/x", number: 12, url: "u", state: "open" as const, merged: false, headSha: head,
+    headRef: "work/7-wx", baseRef: "master", body: "Closes #7", authorLogin: config.authorActor };
+  const changes = [{ id: 1, state: "CHANGES_REQUESTED", commitId: head, authorLogin: "cleo-gotako[bot]",
+    authorType: "Bot", url: "u", submittedAt: "t", body: "please fix" }];
+  const { reconciler } = buildWorkRuntime(config, {
+    ...fakes(store, logs),
+    log: (_level: string, message: string, fields?: unknown) => { logs.push(`${message} ${JSON.stringify(fields ?? {})}`); },
+    workGithub: { findPullRequest: async () => pr, pullRequest: async () => pr, reviews: async () => changes },
+    enqueuer: { enqueue: async (input: Record<string, unknown>) => { enqueued.push(input); return { id: "j" }; },
+      confirm: async () => {} },
+  } as never);
+
+  // The map is populated for the primary author even though this config lists no extra authors.
+  const runtimeConfig = (reconciler as unknown as { deps: { config: ReconcilerConfig } }).deps.config;
+  expect(runtimeConfig.authorMeshIdByAgent).toEqual({ finn: config.authorMeshId });
+
+  // A work pinned to an author the pool no longer names gets no revise job at all: it is never offered to finn.
+  // Since #714/#721 such an author has no actor either, so the work is refused one gate earlier than the mesh-ID
+  // lookup — the observable promise is the same: no job, and nothing offered to the author that is left.
+  const w = store.createWork({ repo: "a/x", issue: 7, approvedDigest: "d1d1d1d1d1d1",
+    config: loadWorkConfig({ author: "jade" }) }).work;
+  store.recordPullRequest(w.workId, { number: 12, head, url: "u" });
+  store.setState(w.workId, "in-review");
+  await reconciler.tick();
+  expect(enqueued.filter((input) => input.type === "revise")).toEqual([]);
+  expect(store.listOutbox(w.workId).filter((entry) => entry.purpose === "revise")).toEqual([]);
+  expect(logs.join(" ")).toContain("jade has no GitHub actor");
   store.close();
 });
 

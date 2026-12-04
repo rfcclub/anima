@@ -62,12 +62,12 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       ...(config.repoBases ? { repoBases: config.repoBases } : {}),
       authorActorByAgent: authorActorsByAgent(config),
       authorMeshIds: [config.authorMeshId, ...(config.extraAuthors ?? []).map((extra) => extra.meshId)],
-      ...((config.extraAuthors ?? []).length > 0 ? {
-        authorMeshIdByAgent: {
-          [config.author]: config.authorMeshId,
-          ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
-        },
-      } : {}),
+      // Always explicit, also for a lone author: the map is the only proof of who owns a work, so an author that was
+      // removed from the pool must not inherit its work's revise job through a singleton fallback (anima#716).
+      authorMeshIdByAgent: {
+        [config.author]: config.authorMeshId,
+        ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
+      },
       reviewers: config.reviewers,
       externalReviewers: config.externalReviewers,
       retryBackoffMs: config.releaseBackoffMs * 2,

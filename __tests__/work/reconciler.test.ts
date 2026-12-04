@@ -24,6 +24,7 @@ const config: ReconcilerConfig = {
   base: "master",
   authorActorByAgent: { finn: "finn-gotako[bot]" },
   authorMeshIds: ["finn@anima"],
+  authorMeshIdByAgent: { finn: "finn@anima" },
   reviewers: [
     { agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" },
     { agent: "pia", meshId: "pia@anima", login: "pia-gotako[bot]" },
@@ -533,6 +534,51 @@ describe("revise cycle", () => {
       const revise = mesh.jobs("revise")[0]!.input;
       expect(revise.eligible).toEqual(["jade@anima"]);
       expect(revise.priority).toBeGreaterThan(-10);
+    });
+
+    test("a revise job for an author with no mesh ID is not enqueued for anyone else", async () => {
+      const { github, mesh, reconciler } = await poolInReview();
+      // The map knows finn only, and the work is pinned to jade: there is no mesh ID to pin its revise job to.
+      const partial: ReconcilerConfig = { ...pool, authorMeshIdByAgent: { finn: "finn@anima" } };
+      const fresh = new Reconciler({ store, github, mesh, config: partial, now: () => clock });
+      github.reviewList = [review()];
+      await fresh.tick();
+      expect(mesh.jobs("revise")).toEqual([]);
+      const reviseEntry = store.listOutbox(workId).find((entry) => entry.purpose === "revise")!;
+      expect(reviseEntry.status).toBe("pending");
+      expect(reviseEntry.lastError).toContain("no mesh ID");
+      // a reconciler that can pin it enqueues the job once the refused operation is due again; a job for the wrong
+      // author was never created in the meantime
+      clock += pool.retryBackoffMs + 1;
+      await reconciler.tick();
+      expect(mesh.jobs("revise")[0]!.input.eligible).toEqual(["jade@anima"]);
+    });
+
+    test("a work pinned to an author removed from the pool gets no revise job for the remaining author", async () => {
+      // The reviewer's rollout case: the last extra author (jade) was removed, so the pool is finn alone. The work is
+      // still pinned to jade, and a lone configured mesh ID is no proof of ownership (anima#716).
+      const { github, mesh } = await poolInReview();
+      github.reviewList = [review()];
+      const alone: ReconcilerConfig = { ...pool, authorMeshIds: ["finn@anima"], authorMeshIdByAgent: { finn: "finn@anima" } };
+      const fresh = new Reconciler({ store, github, mesh, config: alone, now: () => clock });
+      await fresh.tick();
+      expect(mesh.jobs("revise")).toEqual([]);
+      const reviseEntry = store.listOutbox(workId).find((entry) => entry.purpose === "revise")!;
+      expect(reviseEntry.status).toBe("pending");
+      expect(reviseEntry.lastError).toContain("no mesh ID");
+    });
+
+    test("a revise job is never offered to every author when the pin cannot be resolved", async () => {
+      // No author -> mesh ID map: the pinned author of this work cannot be named, so no revise job may be enqueued.
+      // Spread `pool`, not `config`: since #714/#721 the work pinned to jade also needs jade's actor, and this test is
+      // about the mesh-ID refusal alone.
+      const unmapped: ReconcilerConfig = { ...pool, authorMeshIdByAgent: undefined };
+      const { github, mesh } = await poolInReview();
+      github.reviewList = [review()];
+      const scoped = new Reconciler({ store, github, mesh, config: unmapped, now: () => clock });
+      await scoped.tick();
+      expect(mesh.jobs("revise")).toEqual([]);
+      expect(store.listOutbox(workId).find((entry) => entry.purpose === "revise")!.status).toBe("pending");
     });
   });
 

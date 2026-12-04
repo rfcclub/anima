@@ -126,9 +126,11 @@ esac
         claims: [{ id: "claim", jobId: JOB, worker: "finn@anima", state: "failed", leaseExpiresAt: 0, evidenceRef: null }] }),
       enqueue: async (job: Record<string, unknown>) => { sent.push(job); return { id: "new-job" }; },
       confirm: async () => {},
+      // The production adapter pins the producer for an operator retry; the fixture mirrors that session.
+      retrySession() { return { enqueuer: "finn@anima", getJob: mesh.getJob, enqueue: mesh.enqueue }; },
     };
     await new Reconciler({ store, github, mesh: mesh as any,
-      config: { base: "master", authorActorByAgent: { [config.author]: config.authorActor }, authorMeshIds: [config.authorMeshId],
+      config: { base: "master", authorActorByAgent: { [config.author]: config.authorActor }, authorMeshIds: [config.authorMeshId], authorMeshIdByAgent: { [config.author]: config.authorMeshId },
         reviewers: config.reviewers, retryBackoffMs: 60_000 } }).tick();
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head },

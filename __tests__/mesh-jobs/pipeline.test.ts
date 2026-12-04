@@ -184,6 +184,16 @@ describe("buildStartWorkJob", () => {
     });
     expect(job.eligible).toEqual([WORK.authorMeshId, "jade@anima", "kai@anima"]);
   });
+
+  // anima#716: a work that already exists is pinned to its author, however many authors the pool has.
+  test("a re-dispatch of an existing work is eligible only for the author it is pinned to", () => {
+    const job = buildStartWorkJob({
+      repo: "rfcclub/anima", issue: 7, digest: "abcdef123456", authorMeshId: WORK.authorMeshId,
+      extraAuthorMeshIds: ["jade@anima", "kai@anima"], workId: "w13873f3ae3", attempt: 1, now: 1_000,
+    });
+    expect(job.eligible).toEqual([WORK.authorMeshId]);
+    expect(job.workRef).toBe("w13873f3ae3.abcdef123456");
+  });
 });
 
 describe("dispatchApprovedIssues", () => {
@@ -448,6 +458,51 @@ describe("dispatchApprovedIssues", () => {
       });
       expect(keys).toEqual([`work:rfcclub/anima#7:${digest}`, `work:rfcclub/anima#7:${digest}:r1`]);
       expect(recorded).toHaveLength(1);
+    });
+
+    test("the replacement job for a queued work is eligible only for the pinned author", async () => {
+      const eligible: unknown[] = [];
+      const { store } = fakeStore([queuedWork()]);
+      await dispatchApprovedIssues({
+        config: CONFIG, work: { ...WORK, extraAuthors: [{ agent: "jade", meshId: "jade@anima" }] }, store,
+        mesh: { getJob: async () => ({ claims: [] }) as never, enqueue: async (input: Record<string, unknown>) => {
+          if (String(input.idempotencyKey).endsWith(":r1")) eligible.push(input.eligible);
+          return (String(input.idempotencyKey).endsWith(":r1")
+            ? { id: "new-job", state: "queued", createdAt: 1_000 }
+            : { id: "old-job", state: "expired", createdAt: 0 }) as never;
+        } },
+        gh: async () => JSON.stringify([issue(7, body)]),
+        log: () => {}, now: () => 1_000,
+      });
+      expect(eligible).toEqual([[WORK.authorMeshId]]);
+    });
+
+    test("a live job already queued with every author eligible is left in place and reported (#716)", async () => {
+      // Rollout: a broad attempt-0 job was queued before the fix. The replay returns that same row, and Mesh does not
+      // narrow the eligibility of an existing job, so no second job may be created for the work.
+      const keys: string[] = [];
+      const lines: Array<{ level: string; message: string; fields?: Record<string, unknown> }> = [];
+      const { store, recorded, states } = fakeStore([queuedWork()]);
+      await dispatchApprovedIssues({
+        config: CONFIG, work: { ...WORK, extraAuthors: [{ agent: "jade", meshId: "jade-anima@host-1" }] }, store,
+        mesh: {
+          getJob: async () => ({ id: "broad-job", state: "queued", claims: [],
+            eligible: [WORK.authorMeshId, "jade-anima@host-1"] }) as never,
+          enqueue: async (input: Record<string, unknown>) => {
+            keys.push(String(input.idempotencyKey));
+            return { id: "broad-job", state: "queued", createdAt: 0 } as never;
+          },
+        },
+        gh: async () => JSON.stringify([issue(7, body)]),
+        log: (level: string, message: string, fields?: Record<string, unknown>) => { lines.push({ level, message, ...(fields ? { fields } : {}) }); },
+        now: () => 1_000,
+      });
+      // One job per work and head: only the replay ran, and no replacement was enqueued.
+      expect(keys).toEqual([`work:rfcclub/anima#7:${digest}`]);
+      expect(recorded).toEqual([]);
+      expect(states).toEqual([]);
+      const warning = lines.find((line) => line.message === "start job already queued with a wider eligibility; left in place");
+      expect(warning?.fields).toMatchObject({ issue: 7, workId: "w1111111111", jobId: "broad-job", eligible: [WORK.authorMeshId, "jade-anima@host-1"] });
     });
 
     test("a queued job nobody has claimed yet is alive and left alone", async () => {

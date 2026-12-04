@@ -41,8 +41,9 @@ export interface ReconcilerConfig {
   /** Mesh IDs of the author; excluded from review jobs and the only ones eligible for revise jobs. */
   authorMeshIds: string[];
   /**
-   * The mesh ID of each author agent. With several authors a revise job is eligible only for the author the work is
-   * pinned to. Absent: every `authorMeshIds` entry is eligible, as with a single author.
+   * The mesh ID of each author agent, including the primary author. A revise job is eligible only for the author the
+   * work is pinned to and must be built from this map: a work whose author has no entry here gets no revise job at
+   * all, never one offered to another author.
    */
   authorMeshIdByAgent?: Record<string, string>;
   /**
@@ -266,9 +267,22 @@ export class Reconciler {
         expiresAt, idempotencyKey: `review:work:${work.workId}:${payload.number}@${payload.head}`,
       });
     } else if (entry.purpose === "revise") {
+      // A revise job is never offered to an author the work is not pinned to: with no resolvable mesh ID for that
+      // author the job is not enqueued at all (the outbox keeps it and logs why), instead of falling back to everyone.
+      // Exactly the recorded author, never a fallback: a lone configured mesh ID proves nothing about a work pinned
+      // to an author that has since left the pool.
       const pinned = config.authorMeshIdByAgent?.[work.author];
-      if (config.authorMeshIdByAgent && !pinned) throw new Error("revise refused: the work's author has no mesh ID");
-      const reviseEligible = pinned ? [pinned] : config.authorMeshIds;
+      if (!pinned) {
+        this.log("error", "revise refused: the work's author has no mesh ID", { workId: work.workId, author: work.author });
+        throw new Error("revise refused: the work's author has no mesh ID");
+      }
+      // The pinned mesh ID must also be one the consumer serves: a mapping that drifted from the configured author
+      // pool would enqueue a job nobody can ever claim (rfcclub/anima#723 review).
+      if (!config.authorMeshIds.some((id) => id.toLowerCase() === pinned.toLowerCase())) {
+        this.log("error", "revise refused: the pinned author is not a configured worker", { workId: work.workId, author: work.author, meshId: pinned });
+        throw new Error("revise refused: the pinned author is not a configured worker");
+      }
+      const reviseEligible = [pinned];
       const retry = entry.key.startsWith("revise-retry:");
       const session = retry ? mesh.retrySession?.() : undefined;
       if (retry && config.authorMeshIdByAgent && !session) {
@@ -312,9 +326,15 @@ export class Reconciler {
             old.target.number !== payload.number || old.target.headSha?.toLowerCase() !== payload.head.toLowerCase() ||
             old.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` ||
             !Array.isArray(old.eligible) || old.eligible.length !== 1 || !matchesAuthor(old.eligible[0]!) ||
-            !Array.isArray(old.claims) || old.claims.some((claim) => !matchesAuthor(claim.worker) ||
-              !["failed", "lost", "released"].includes(claim.state)) ||
-            !old.claims.some((claim) => matchesAuthor(claim.worker) && claim.state === "failed")) {
+            // Every claim must be finished. A claim by a worker the job was not pinned to is tolerated only in a
+            // finished state: a legacy job whose eligibility was too wide carries such a claim after the wrong worker
+            // skipped it (anima#716), while an active or reported claim there still means another holds the job.
+            !Array.isArray(old.claims) ||
+            old.claims.some((claim) => !["failed", "lost", "released"].includes(claim.state)) ||
+            // With a claim history the pinned author must be among the claimants, in any finished state: a legacy job
+            // whose author's claim was released or lost (never "failed") is retried as well (rfcclub/anima#723
+            // review), while a job only ever claimed by another worker is not this author's revision.
+            (old.claims.length > 0 && !old.claims.some((claim) => matchesAuthor(claim.worker)))) {
           throw new Error("retry refused: prior job is not the failed, single-author revision");
         }
         // An operator or another supervisor can change the work while the remote checks are in flight.
