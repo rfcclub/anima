@@ -418,6 +418,54 @@ describe("DedicatedEpisodicStore preserves what it stores", () => {
     expect(migrated.scope).toBe("private");
   });
 
+  test("legacy rows are filtered by the scope they are reported with", async () => {
+    // Rows written before the scope column existed carry only a memory type.
+    // A scoped query must select exactly the rows whose reported scope is the
+    // requested one: a legacy `behavior` row reports scope `behavior`, so a
+    // `private` query must neither return it nor report it as `private`.
+    const db = new Database(dbPath);
+    const insertLegacy = db.prepare(
+      `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, created_at, updated_at)
+       VALUES (?, ?, 0.8, '[]', 'legacy', 'direct', ?, ?)`,
+    );
+    insertLegacy.run(
+      "behavior",
+      "legacy behavior marker",
+      "2026-10-01T00:00:00.000Z",
+      "2026-10-01T00:00:00.000Z",
+    );
+    insertLegacy.run(
+      "reflection",
+      "legacy reflection marker",
+      "2026-10-01T00:00:00.000Z",
+      "2026-10-01T00:00:00.000Z",
+    );
+    db.close();
+
+    const priv = await store.recall("legacy", { scopes: ["private"], topK: 10 });
+    expect(priv.map((entry) => entry.content)).toEqual([]);
+
+    const behavior = await store.recall("legacy", { scopes: ["behavior"], topK: 10 });
+    expect(behavior.map((entry) => entry.content)).toEqual(["legacy behavior marker"]);
+    expect(behavior[0]!.scope).toBe("behavior");
+
+    // A legacy reflection reports scope `observation`, so it must be found by
+    // an `observation` query — and not by an `episode` one.
+    const observation = await store.recall("legacy", { scopes: ["observation"], topK: 10 });
+    expect(observation.map((entry) => entry.content)).toEqual(["legacy reflection marker"]);
+    const episode = await store.recall("legacy", { scopes: ["episode"], topK: 10 });
+    expect(episode.map((entry) => entry.content)).toEqual([]);
+
+    // listAll must agree with recall.
+    const listed = store.listAll("behavior") as Array<{ content: string; scope: string }>;
+    expect(listed.map((row) => row.content)).toEqual(["legacy behavior marker"]);
+    expect(listed[0]!.scope).toBe("behavior");
+    const listedPrivate = store.listAll("private") as Array<{ content: string }>;
+    expect(listedPrivate).toEqual([]);
+    const listedObservation = store.listAll("observation", 10) as Array<{ content: string }>;
+    expect(listedObservation.map((row) => row.content)).toEqual(["legacy reflection marker"]);
+  });
+
   test("forget leaves no active row and content dedupe ignores inactive rows", async () => {
     const written = await store.remember(makeEntry({ content: "forgotten fact" }));
     await store.forget(written.id);

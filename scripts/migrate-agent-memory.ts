@@ -443,6 +443,32 @@ function retireSource(args: {
       return `refused: ${missing.length} source neuron(s) missing from the dedicated backend in the final snapshot`;
     }
 
+    // Edges can land in the source between the first read and this snapshot.
+    // Their neurons are already in the destination, so reconcile the graph now
+    // instead of retiring an active store that lost the relationship.
+    const contentById = new Map<string, string>();
+    for (const neuron of final.neurons) {
+      if (neuron.id !== null) contentById.set(neuron.id, neuron.content);
+    }
+    store.transaction(() => {
+      for (const synapse of final.synapses) {
+        const fromContent = contentById.get(synapse.sourceId);
+        const toContent = contentById.get(synapse.targetId);
+        if (fromContent === undefined || toContent === undefined) continue;
+        const fromId = store.findIdByContent(fromContent);
+        const toId = store.findIdByContent(toContent);
+        if (fromId === undefined || toId === undefined) continue;
+        if (store.synapseExists(fromId, toId, synapse.type)) continue;
+        store.insertSynapse({
+          sourceId: fromId,
+          targetId: toId,
+          type: synapse.type,
+          weight: synapse.weight,
+          metadata: synapse.metadata,
+        });
+      }
+    });
+
     // Nothing may commit between this snapshot and the rename: the fence is
     // still held, so a writer here is refused rather than lost.
     args.duringFence?.();

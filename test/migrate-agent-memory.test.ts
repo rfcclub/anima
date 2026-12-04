@@ -395,6 +395,42 @@ describe("migrate-agent-memory safety fences", () => {
     expect(existsSync(fromPath)).toBe(true);
   });
 
+  test("retire reconciles an edge written between the first read and the final snapshot", () => {
+    makeSource(2);
+
+    const report = migrateAgentMemory({
+      from: fromPath,
+      to: toPath,
+      agent: "fixture-agent",
+      apply: true,
+      retire: true,
+      now: "2026-11-30T00:00:00.000Z",
+      // A writer commits an edge between two already migrated neurons after the
+      // first snapshot and before the final verification.
+      beforeVerify: () => {
+        const db = new Database(fromPath);
+        db.prepare(
+          "INSERT INTO synapses (id, source_id, target_id, type, weight, metadata) VALUES (?, ?, ?, ?, ?, ?)",
+        ).run("syn-late", "source-0", "source-1", "reinforced_by", 0.9, JSON.stringify({ at: "late" }));
+        db.close();
+      },
+    });
+
+    // Retirement must not silently drop the edge: it is copied first.
+    expect(report.retireRefused).toBeUndefined();
+    expect(existsSync(fromPath)).toBe(false);
+    const db = new Database(toPath, { readonly: true });
+    try {
+      const rows = db
+        .prepare("SELECT type, weight FROM synapses ORDER BY type")
+        .all() as Array<{ type: string; weight: number }>;
+      expect(rows.map((row) => row.type)).toEqual(["reinforced_by", "relates_to"]);
+      expect(rows.find((row) => row.type === "reinforced_by")!.weight).toBe(0.9);
+    } finally {
+      db.close();
+    }
+  });
+
   test("the cutover fence refuses a write that lands between the snapshot and the retire", () => {
     makeSource(2);
     let writerError: unknown;

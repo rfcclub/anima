@@ -438,6 +438,14 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return result.changes > 0;
   }
 
+  /** True when this exact edge already exists in the dedicated graph. */
+  synapseExists(sourceId: number, targetId: number, type: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 as present FROM synapses WHERE source_id = ? AND target_id = ? AND type = ? LIMIT 1")
+      .get(sourceId, targetId, type) as { present: number } | null;
+    return row !== null;
+  }
+
   /**
    * Map of source -> memory id for every record whose source starts with the
    * prefix (used by the Hindsight sync to recognise what it already imported).
@@ -557,13 +565,16 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
               "SELECT * FROM memories WHERE is_active = 1 ORDER BY created_at DESC LIMIT ? OFFSET ?",
             )
             .all(limit, offset)
-        : this.db
-            .prepare(
-              `SELECT * FROM memories WHERE is_active = 1
-               AND (scope = ? OR (scope IS NULL AND memory_type = ?))
-               ORDER BY created_at DESC LIMIT ? OFFSET ?`,
-            )
-            .all(scope, scopeToMemoryType(scope), limit, offset)
+        : (() => {
+            const filter = scopeFilterSql([scope]);
+            return this.db
+              .prepare(
+                `SELECT * FROM memories WHERE is_active = 1
+                 AND (${filter.sql})
+                 ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+              )
+              .all(...filter.params, limit, offset);
+          })()
     ) as MemoryRow[];
     return rows.map((row) => ({
       id: String(row.id),
@@ -704,14 +715,9 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
       params.push(...words.map((word) => `%${word}%`));
     }
     if (page.scopes && page.scopes.length > 0) {
-      // Rows written before the scope column existed fall back to their legacy
-      // memory type, so both spellings must match.
-      const legacyTypes = [...new Set(page.scopes.map((scope) => scopeToMemoryType(scope)))];
-      where.push(
-        `(scope IN (${page.scopes.map(() => "?").join(", ")})
-          OR (scope IS NULL AND memory_type IN (${legacyTypes.map(() => "?").join(", ")})))`,
-      );
-      params.push(...page.scopes, ...legacyTypes);
+      const filter = scopeFilterSql(page.scopes);
+      where.push(`(${filter.sql})`);
+      params.push(...filter.params);
     }
     if (page.minConfidence !== undefined) {
       where.push("confidence >= ?");
@@ -806,6 +812,34 @@ export function scopeToMemoryType(scope: string): string {
 
 export function memoryTypeToScope(memoryType: string): MemoryScope {
   return TYPE_TO_SCOPE[memoryType] ?? "observation";
+}
+
+/**
+ * SQL predicate selecting rows whose *reported* scope is one of `scopes`.
+ *
+ * A row carries its scope explicitly when the writer supplied one; otherwise it
+ * reports the scope `rowScope` derives from its legacy memory type. The CASE
+ * below restates that same rule, so a scoped query selects exactly the rows it
+ * reports as being in scope. Rewriting the filter through `scopeToMemoryType`
+ * would instead select rows that are reported under a *different* scope (a
+ * legacy `behavior` row leaking into a `private` page) or omit rows whose
+ * derived scope was requested (a legacy `reflection` row reported as
+ * `observation`).
+ */
+function scopeFilterSql(scopes: readonly string[]): {
+  sql: string;
+  params: string[];
+} {
+  const known = [...MEMORY_SCOPES];
+  const legacyMappings = Object.entries(TYPE_TO_SCOPE);
+  const legacyCase = legacyMappings.map(() => "WHEN ? THEN ?").join(" ");
+  const reportedScope = `(CASE WHEN scope IN (${known.map(() => "?").join(", ")})
+      THEN scope
+      ELSE CASE memory_type ${legacyCase} ELSE 'observation' END END)`;
+  return {
+    sql: `${reportedScope} IN (${scopes.map(() => "?").join(", ")})`,
+    params: [...known, ...legacyMappings.flat(), ...scopes],
+  };
 }
 
 function errorMessage(error: unknown): string {
