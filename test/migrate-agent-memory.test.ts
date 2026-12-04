@@ -620,6 +620,104 @@ describe("migrate-agent-memory safety fences", () => {
     });
   }
 
+  test("does not copy an initially non-numeric source edge weight and refuses retirement", () => {
+    makeSource(2);
+    const source = new Database(fromPath);
+    source.prepare("UPDATE synapses SET weight = ? WHERE id = ?").run("not-a-number", "syn-1");
+    source.close();
+    const report = migrateAgentMemory({ from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true });
+    expect(report.retireRefused).toContain("weight");
+    expect(report.skippedSynapses).toBe(1);
+    expect(existsSync(fromPath)).toBe(true);
+    const kept = new Database(fromPath, { readonly: true });
+    try { expect(kept.prepare("SELECT weight FROM synapses WHERE id = ?").get("syn-1")).toEqual({ weight: "not-a-number" }); }
+    finally { kept.close(); }
+    const target = new Database(toPath, { readonly: true });
+    try { expect(target.prepare("SELECT COUNT(*) AS n FROM synapses").get()).toEqual({ n: 0 }); }
+    finally { target.close(); }
+  });
+
+  test("retire refuses a late non-numeric source weight even when the old value was one", () => {
+    makeSource(2);
+    const source = new Database(fromPath);
+    source.prepare("UPDATE synapses SET weight = 1 WHERE id = ?").run("syn-1");
+    source.close();
+    const report = migrateAgentMemory({ from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true,
+      beforeVerify: () => {
+        const writer = new Database(fromPath);
+        writer.prepare("UPDATE synapses SET weight = ? WHERE id = ?").run("not-a-number", "syn-1");
+        writer.close();
+      },
+    });
+    expect(report.retireRefused).toContain("weight");
+    expect(existsSync(fromPath)).toBe(true);
+    const kept = new Database(fromPath, { readonly: true });
+    try { expect(kept.prepare("SELECT weight FROM synapses WHERE id = ?").get("syn-1")).toEqual({ weight: "not-a-number" }); }
+    finally { kept.close(); }
+    const target = new Database(toPath, { readonly: true });
+    try { expect(target.prepare("SELECT weight FROM synapses").get()).toEqual({ weight: 1 }); }
+    finally { target.close(); }
+  });
+
+  test("does not retire an edge whose integer weight cannot be represented exactly in JavaScript", () => {
+    const source = new Database(fromPath);
+    source.exec(`CREATE TABLE neurons (id TEXT PRIMARY KEY, content TEXT NOT NULL);
+      CREATE TABLE synapses (id TEXT PRIMARY KEY, source_id TEXT, target_id TEXT, type TEXT, weight INTEGER, metadata TEXT);
+      INSERT INTO neurons VALUES ('a', 'alpha'), ('b', 'beta');
+      INSERT INTO synapses VALUES ('edge', 'a', 'b', 'related', 9007199254740993, '{}');`);
+    source.close();
+    const report = migrateAgentMemory({ from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true });
+    expect(report.retireRefused).toContain("weight");
+    expect(report.skippedSynapses).toBe(1);
+    expect(existsSync(fromPath)).toBe(true);
+    const kept = new Database(fromPath, { readonly: true });
+    try { expect(kept.prepare("SELECT CAST(weight AS TEXT) AS weight FROM synapses").get()).toEqual({ weight: "9007199254740993" }); }
+    finally { kept.close(); }
+  });
+
+  test("does not retire or copy a non-finite source edge weight", () => {
+    makeSource(2);
+    const source = new Database(fromPath);
+    source.exec("UPDATE synapses SET weight = 1e999 WHERE id = 'syn-1'");
+    source.close();
+    const report = migrateAgentMemory({ from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true });
+    expect(report.retireRefused).toContain("weight");
+    expect(report.skippedSynapses).toBe(1);
+    expect(existsSync(fromPath)).toBe(true);
+  });
+
+  test("does not copy an initially unreadable source metadata payload even without retirement", () => {
+    makeSource(2);
+    const source = new Database(fromPath);
+    source.prepare("UPDATE synapses SET metadata = ? WHERE id = ?").run("invalid-payload", "syn-1");
+    source.close();
+    const report = migrateAgentMemory({ from: fromPath, to: toPath, agent: "fixture-agent", apply: true });
+    expect(report.skippedSynapses).toBe(1);
+    expect(existsSync(fromPath)).toBe(true);
+    const target = new Database(toPath, { readonly: true });
+    try { expect(target.prepare("SELECT COUNT(*) AS n FROM synapses").get()).toEqual({ n: 0 }); }
+    finally { target.close(); }
+  });
+
+  for (const payload of ['{"large":9007199254740993}', '{"huge":1e400}']) {
+    test(`does not copy or retire metadata that cannot round-trip: ${payload}`, () => {
+      makeSource(2);
+      const source = new Database(fromPath);
+      source.prepare("UPDATE synapses SET metadata = ? WHERE id = ?").run(payload, "syn-1");
+      source.close();
+      const report = migrateAgentMemory({ from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true });
+      expect(report.retireRefused).toContain("metadata");
+      expect(report.skippedSynapses).toBe(1);
+      expect(existsSync(fromPath)).toBe(true);
+      const kept = new Database(fromPath, { readonly: true });
+      try { expect(kept.prepare("SELECT metadata FROM synapses WHERE id = ?").get("syn-1")).toEqual({ metadata: payload }); }
+      finally { kept.close(); }
+      const target = new Database(toPath, { readonly: true });
+      try { expect(target.prepare("SELECT COUNT(*) AS n FROM synapses").get()).toEqual({ n: 0 }); }
+      finally { target.close(); }
+    });
+  }
+
   test("retire refuses an existing destination edge with unreadable metadata", () => {
     makeSource(2);
     const source = new Database(fromPath);
@@ -694,7 +792,7 @@ describe("migrate-agent-memory safety fences", () => {
   test("retire accepts matching metadata regardless of object key order", () => {
     makeSource(2);
     const source = new Database(fromPath);
-    source.prepare("UPDATE synapses SET metadata = ? WHERE id = ?").run('{"b":2,"a":1}', "syn-1");
+    source.prepare("UPDATE synapses SET metadata = ? WHERE id = ?").run('{ "b" : 2, "a" : 1 }', "syn-1");
     source.close();
     const store = new DedicatedEpisodicStore({ dbPath: toPath, agentName: "fixture-agent" });
     const fromId = store.insertRecord({ memoryType: "reflection", content: "memory number 0", source: "fixture", tags: [], confidence: 0.8, createdAt: "2026-01-01" });

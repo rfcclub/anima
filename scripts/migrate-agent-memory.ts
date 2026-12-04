@@ -71,7 +71,7 @@ export interface MigrationReport {
   skipped: number;
   /** Synapses now present in the dedicated backend (0 on a dry run). */
   synapses: number;
-  /** Synapses whose endpoints were not both migrated. */
+  /** Synapses whose endpoints or payload could not be faithfully migrated. */
   skippedSynapses?: number;
   applied: boolean;
   /** "semantic" when the backend has embeddings, otherwise "keyword-only". */
@@ -190,6 +190,7 @@ interface SourceSynapse {
   targetId: string | null;
   type: string;
   weight: number;
+  weightComparable: boolean;
   metadata: Record<string, unknown>;
   metadataComparable: boolean;
 }
@@ -198,6 +199,7 @@ interface SourceSynapse {
 class SynapseConflictError extends Error {}
 class SynapseEndpointError extends Error {}
 class SynapseMetadataError extends Error {}
+class SynapseWeightError extends Error {}
 
 function tableExists(db: Database, name: string): boolean {
   const row = db
@@ -213,12 +215,13 @@ export function readSourceSynapses(db: Database): SourceSynapse[] {
     .prepare(`SELECT
       CASE WHEN typeof(source_id) IN ('text', 'integer') THEN CAST(source_id AS TEXT) ELSE NULL END AS source_id,
       CASE WHEN typeof(target_id) IN ('text', 'integer') THEN CAST(target_id AS TEXT) ELSE NULL END AS target_id,
-      type, weight, metadata FROM synapses`)
+      type, weight, typeof(weight) AS weight_type, metadata FROM synapses`)
     .all() as Array<{
     source_id: string | null;
     target_id: string | null;
     type: string;
     weight: number | null;
+    weight_type: string;
     metadata: string | null;
   }>;
   return rows.map((row) => {
@@ -228,6 +231,8 @@ export function readSourceSynapses(db: Database): SourceSynapse[] {
       targetId: row.target_id,
       type: row.type,
       weight: typeof row.weight === "number" ? row.weight : 1,
+      weightComparable: typeof row.weight === "number" && Number.isFinite(row.weight) &&
+        (row.weight_type !== "integer" || Number.isSafeInteger(row.weight)),
       metadata: metadata ?? {},
       metadataComparable: metadata !== undefined,
     };
@@ -382,6 +387,10 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
         report.inserted++;
       }
       for (const synapse of synapses) {
+        if (!synapse.weightComparable || !synapse.metadataComparable) {
+          skippedSynapses++;
+          continue;
+        }
         const fromId = synapse.sourceId === null ? undefined : idBySourceId.get(synapse.sourceId);
         const toId = synapse.targetId === null ? undefined : idBySourceId.get(synapse.targetId);
         if (fromId === undefined || toId === undefined) {
@@ -486,6 +495,9 @@ function retireSource(args: {
     try {
       store.transaction(() => {
         for (const synapse of final.synapses) {
+          if (!synapse.weightComparable) {
+            throw new SynapseWeightError(JSON.stringify([synapse.sourceId, synapse.targetId, synapse.type]));
+          }
           if (!synapse.metadataComparable) {
             throw new SynapseMetadataError(JSON.stringify([synapse.sourceId, synapse.targetId, synapse.type]));
           }
@@ -529,6 +541,9 @@ function retireSource(args: {
       }
       if (error instanceof SynapseMetadataError) {
         return `refused: source or destination synapse metadata cannot be compared for key ${error.message}`;
+      }
+      if (error instanceof SynapseWeightError) {
+        return `refused: source synapse weight cannot be compared for key ${error.message}`;
       }
       throw error;
     }

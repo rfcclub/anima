@@ -853,12 +853,32 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** A malformed or scalar value cannot be compared without discarding data. */
+/** A value must survive JSON parsing and serialization without losing data. */
 export function parseComparableSynapseMetadata(raw: unknown): Record<string, unknown> | undefined {
   if (typeof raw !== "string") return undefined;
   try {
     const parsed: unknown = JSON.parse(raw);
-    return parsed !== null && typeof parsed === "object" ? parsed as Record<string, unknown> : undefined;
+    if (parsed === null || typeof parsed !== "object") return undefined;
+
+    // Ignore only insignificant whitespace. Any other mismatch is uncertain:
+    // this also conservatively refuses some equivalent JSON spellings.
+    let compact = "";
+    let quoted = false;
+    let escaped = false;
+    for (const char of raw) {
+      if (quoted) {
+        compact += char;
+        if (escaped) escaped = false;
+        else if (char === "\\") escaped = true;
+        else if (char === '"') quoted = false;
+      } else if (char === '"') {
+        quoted = true;
+        compact += char;
+      } else if (!" \t\r\n".includes(char)) {
+        compact += char;
+      }
+    }
+    return JSON.stringify(parsed) === compact ? parsed as Record<string, unknown> : undefined;
   } catch {
     return undefined;
   }
