@@ -405,3 +405,43 @@ describe("MeshJobConsumer: intent review budget", () => {
     expect(t.calls[0]!.intent).toBeUndefined();
   });
 });
+
+describe("MeshJobConsumer: a job pinned to another author", () => {
+  /** Offers a start-work job pinned to another author, then a review job meant for this worker. */
+  class QueueJobs implements JobsPort {
+    readonly calls: string[] = [];
+    readonly released: string[] = [];
+    readonly reports: Array<{ claimId: string; report: MeshJobReport }> = [];
+    private readonly queued: Array<{ job: MeshJob; claim: MeshClaim }>;
+    constructor() {
+      this.queued = [
+        { job: job({ id: "pinned-job", type: "start-work", workRef: "w0000000009.abc1234" }), claim: { ...CLAIM, id: "claim-1", jobId: "pinned-job" } },
+        { job: job({ id: "next-job" }), claim: { ...CLAIM, id: "claim-2", jobId: "next-job" } },
+      ];
+    }
+    async pending() { this.calls.push("pending"); return this.queued.length; }
+    async claim() { this.calls.push("claim"); return this.queued.shift()?.claim ?? null; }
+    async getJob(id: string) { this.calls.push(`getJob:${id}`); return job({ id, ...(id === "pinned-job" ? { type: "start-work" as const, workRef: "w0000000009.abc1234" } : {}) }); }
+    async heartbeat(id: string) { this.calls.push(`heartbeat:${id}`); return CLAIM; }
+    async report(claimId: string, report: MeshJobReport) { this.calls.push(`report:${claimId}`); this.reports.push({ claimId, report }); return CLAIM; }
+    async release(claimId: string) { this.calls.push(`release:${claimId}`); this.released.push(claimId); return CLAIM; }
+  }
+
+  const pinnedWork = { async run(): Promise<{ kind: "not-eligible" }> { return { kind: "not-eligible" }; } };
+
+  test("the claim is handed back through the worker's port, never reported failed, and the tick claims the next job", async () => {
+    const jobs = new QueueJobs();
+    const t = turn();
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github: github([review()]), runTurn: t.run,
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000, work: pinnedWork, now: () => CLAIM_AT,
+    });
+    await c.tick();
+    // The wrong-author claim is released through this worker's port: the pinned author can still run it.
+    expect(jobs.released).toEqual(["claim-1"]);
+    expect(jobs.reports).toEqual([{ claimId: "claim-2", report: { outcome: "done", evidenceRef: review().url } }]);
+    // The free worker loses nothing but the claim: the same tick reaches the job meant for it.
+    expect(jobs.calls).toContain("release:claim-1");
+    expect(jobs.calls.some((call) => call === "report:claim-1")).toBe(false);
+  });
+});
