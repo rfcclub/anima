@@ -33,6 +33,17 @@ export interface WorkRuntimeDeps {
   checkpointCommit?: HostCheckpointCommit;
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice is sent. */
   notify?: RereviewNotify;
+  /**
+   * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
+   * to look again, and once more to tell the owner. Absent: nothing can be delivered, so no change request is ever
+   * waived (issue 731).
+   */
+  contact?: (input: { meshId: string; content: string; messageId: string }) => Promise<void>;
+  /**
+   * The mesh ID that receives the owner's notices (issue 731): the work loop's own inbox, which the operator reads.
+   * Absent: no owner notice can be delivered, so no change request is ever waived. A function is read at each notice.
+   */
+  ownerMeshId?: string | (() => string | null | undefined);
   /** Host-side publish safety net; absent keeps the old behavior. */
   publishFallback?: (input: {
     work: WorkRecord;
@@ -84,11 +95,15 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       ...(config.ownerMeshId ? { ownerMeshId: config.ownerMeshId } : {}),
       ...(config.rereviewFirstDeadlineMs !== undefined ? { rereviewFirstDeadlineMs: config.rereviewFirstDeadlineMs } : {}),
       ...(config.rereviewSecondDeadlineMs !== undefined ? { rereviewSecondDeadlineMs: config.rereviewSecondDeadlineMs } : {}),
+      staleChangeRequestMs: config.staleChangeRequestMs,
       retryBackoffMs: config.releaseBackoffMs * 2,
     },
     ...(deps.notify ? { notify: deps.notify } : {}),
     now: deps.now,
     log: deps.log,
+    // Both belong to the one `ReconcilerDeps` object: a second constructor argument is silently dropped.
+    ...(deps.contact ? { contact: deps.contact } : {}),
+    ...(deps.ownerMeshId ? { ownerMeshId: deps.ownerMeshId } : {}),
   });
 
   const recordStop = deps.treeRead ? createStopRecorder({ store: deps.store, read: deps.treeRead }) : undefined;
