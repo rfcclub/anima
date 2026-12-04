@@ -423,8 +423,9 @@ export class Reconciler {
           store.finishRereviewJob(job.jobId);
           continue;
         }
-        if (details.claims.some((claim) => claim.state === "reported")) continue;
-        // A pull request that closed, merged or became a draft no longer needs a review; nothing is sent.
+        // A pull request that closed, merged or became a draft no longer needs a review; nothing is sent. This is
+        // checked before the reported-claim wait: a reported claim on a closed pull request would otherwise keep the
+        // job due and polled on every tick (rfcclub/anima#730).
         const pr = await github.pullRequest(job.repo, job.number);
         if (pr.merged || pr.state !== "open" || pr.draft === true) {
           store.finishRereviewJob(job.jobId);
@@ -436,7 +437,13 @@ export class Reconciler {
           store.finishRereviewJob(job.jobId);
           continue;
         }
+        // A reported claim on the current head that later fails or expires resumes the escalation then.
+        if (details.claims.some((claim) => claim.state === "reported")) continue;
         if (job.offeredAt === null) {
+          // The owner escalation runs from the enqueue, not from the offer: an offer that can never be delivered
+          // (unreachable alternate) must not suppress it. Past the second deadline the offer is skipped and the
+          // owner path below runs (rfcclub/anima#730).
+          if (this.now() - job.enqueuedAt < secondDeadline) {
           if (this.now() - job.enqueuedAt < firstDeadline) continue;
           const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
           const authorMeshIds = job.authorMeshId ? [...config.authorMeshIds, job.authorMeshId] : config.authorMeshIds;
@@ -476,8 +483,8 @@ export class Reconciler {
           store.markRereviewNoticeSent(notice);
           store.markRereviewJobOffered(job.jobId);
           continue;
-        }
-        if (this.now() - job.offeredAt < secondDeadline) continue;
+          }
+        } else if (this.now() - job.offeredAt < secondDeadline) continue;
         const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
         if (!config.ownerMeshId) {
           store.finishRereviewJob(job.jobId);

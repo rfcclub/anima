@@ -375,6 +375,41 @@ describe("escalation survives every reviewer already asked, a failed send and a 
     expect(sent).toHaveLength(1);
   });
 
+  test("an undeliverable offer never suppresses the owner escalation", async () => {
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const sent: Array<{ target: string }> = [];
+    const notify = async (input: { target: string }) => {
+      // The alternate's mesh ID never resolves; the owner's does.
+      if (input.target === OWNER) { sent.push({ target: input.target }); return; }
+      throw new Error("unavailable");
+    };
+    const reconciler = new Reconciler({ store, github, mesh, notify, config, now: () => clock });
+    queueReview(HEAD2, github);
+    await reconciler.tick();
+    clock += config.rereviewFirstDeadlineMs!;
+    await reconciler.tick();
+    expect(sent).toHaveLength(0);
+    // Every tick in between retries the pending offer and fails; past the second deadline the owner still hears it.
+    clock += config.rereviewSecondDeadlineMs!;
+    await reconciler.tick();
+    expect(sent.map((notice) => notice.target)).toEqual([OWNER]);
+  });
+
+  test("a reported claim on a closed pull request stops being polled", async () => {
+    const { github, mesh, reconciler } = make();
+    queueReview(HEAD2, github);
+    await reconciler.tick();
+    const jobId = [...mesh.byKey.values()][0]!.id;
+    mesh.claims = [{ jobId, worker: "cleo@anima", state: "reported" }];
+    clock += config.rereviewFirstDeadlineMs! + config.rereviewSecondDeadlineMs!;
+    await reconciler.tick();
+    // The pull request then closes: the job must end instead of staying due forever.
+    github.current = pr({ headSha: HEAD2, state: "closed" });
+    await reconciler.tick();
+    expect(store.dueRereviewJobs().map((job) => job.jobId)).not.toContain(jobId);
+  });
+
   test("a pull request closed before the first deadline is never offered and never told to the owner", async () => {
     const { github, reconciler, sent } = make();
     queueReview(HEAD2, github);
