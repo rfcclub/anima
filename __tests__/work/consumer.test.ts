@@ -426,7 +426,9 @@ describe("who may run it", () => {
     expect(store.listWorks().length).toBe(0);
   });
 
-  test("a work pinned to one author is reported failed for another listed author, not handed back", async () => {
+  // anima#716: a wrong-author claim is released, never reported failed, so no failed claim is recorded on a job the
+  // pinned author must still run (miriam's review).
+  test("a work pinned to one author is released, not reported failed, for another listed author", async () => {
     const first = build({ agent: "finn", authors: ["jade"] });
     first.jobs.queued.push(workJob());
     await first.consumer.tick();
@@ -437,9 +439,11 @@ describe("who may run it", () => {
     second.jobs.queued.push(workJob());
     await second.consumer.tick();
     expect(second.executor.inputs.length).toBe(0);
-    // A failed claim is per worker, so the gateway never offers this job to jade again (anima#716).
-    expect(second.jobs.reports.map((r) => r.report.outcome)).toEqual(["failed"]);
-    expect(second.jobs.released).toEqual([]);
+    // No failed claim is recorded on the job: the pinned author must still be able to claim and run it.
+    expect(second.jobs.reports).toEqual([]);
+    expect(second.jobs.released).toEqual(["claim-1"]);
+    // Released without the backoff, so the pinned author's next tick can claim it.
+    expect(second.jobs.queued.map((job) => job.id)).toEqual(["job-1"]);
     expect(store.listWorks().map((w) => w.author)).toEqual(["finn"]);
     expect(first.executor.inputs.length).toBe(before);
   });
@@ -492,13 +496,15 @@ describe("who may run it", () => {
       heartbeatMs: 10, turnTimeoutMs: 1000, now: () => clock, work: handler, releaseBackoffMs: 30_000,
     });
 
-    // The pinned job is the head of the queue, so a wrong-eligibility claim takes it first; it is reported failed for
-    // this worker and the very next tick claims the job that is meant for it, without any cooldown.
+    // The pinned job is the head of the queue, so a wrong-eligibility claim takes it first; the claim is then released
+    // without a failed report and the same tick claims the job that is meant for this worker.
     for (let i = 0; i < 3; i++) await consumer.tick();
     expect(executor.inputs.map((input) => input.workId)).toEqual(["w0000000007"]);
-    expect(jobs.reports.map(({ report, worker }) => [worker, report.outcome])).toEqual([["jade@anima", "failed"]]);
-    // Only the job that ran is handed back (its session hit the iteration cap); the pinned job never is.
-    expect(jobs.released).toEqual(["claim-2"]);
+    // The pinned job is never reported failed: a failed claim recorded on it could cost jade the work.
+    expect(jobs.reports).toEqual([]);
+    // Both claims are handed back: the job that ran (its session hit the iteration cap), then the skipped pinned job,
+    // which the tick holds until it is finished so no work is ended by a failed claim.
+    expect(jobs.released).toEqual(["claim-2", "claim-1"]);
     expect(jobs.claims.map((claim) => claim.jobId)).toEqual(["pinned-job", "new-issue-job"]);
     expect(store.getWork(pinned.workId)!.author).toBe("jade");
     expect(store.getWork(pinned.workId)!.state).toBe("queued");
@@ -525,8 +531,10 @@ describe("who may run it", () => {
     });
     for (let i = 0; i < 3; i++) await consumer.tick();
     expect(executor.inputs.map((input) => input.workId)).toEqual(["w0000000007"]);
-    // The broad job was not run and not removed: it is still queued for the author it is pinned to, once.
-    expect(jobs.reports.map(({ report, worker }) => [worker, report.outcome])).toEqual([["finn@anima", "failed"]]);
+    // The broad job was not run and not removed: it is still queued for the author it is pinned to, once. It is
+    // released without a failed claim, so jade can still claim and run it.
+    expect(jobs.reports).toEqual([]);
+    expect(jobs.released).toEqual(["claim-2", "claim-1"]);
     // No duplicate was created for the pinned work: one job per work and head, still the same one.
     expect(jobs.queue.filter((job) => job.id === "broad-job")).toHaveLength(1);
     expect(new Set(jobs.queue.map((job) => job.id)).size).toBe(jobs.queue.length);

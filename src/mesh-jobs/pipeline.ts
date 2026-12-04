@@ -256,8 +256,8 @@ async function startJobIsDead(
 /**
  * A job queued before a work was pinned may still be eligible for every author. Mesh returns the existing row for a
  * replayed idempotency key without updating `eligible`, and a second job would duplicate the work (anima#716), so the
- * wide job is left in place: the wrong authors report it failed for themselves once and reach the next job, and the
- * pinned author can still claim it.
+ * wide job is left in place: a wrong author releases its claim without a failed report, reaches the next job in the
+ * same tick, and the pinned author can still claim it (anima#716).
  */
 async function warnIfWideEligibility(
   mesh: IssueDispatchDeps["mesh"], job: { id: string }, pinnedAuthor: string,
@@ -525,6 +525,9 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       continue;
     }
     try {
+      // No work record exists for this approval yet (the checks above returned for every active, continuable or
+      // terminal record of this digest), so there is no author to pin to and no `workId` to pass: the other authors
+      // stay eligible on purpose, which is how a new issue picks the author that creates and is pinned to its work.
       const base = {
         repo, issue: issue.number, digest, authorMeshId: work.authorMeshId,
         extraAuthorMeshIds: (work.extraAuthors ?? []).map((extra) => extra.meshId), now: now(),
