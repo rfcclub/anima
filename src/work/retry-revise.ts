@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import { issueDigest12 } from "./approval";
 import { baseForRepo } from "./config";
-import { readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { authorActorFor, authorActorsByAgent, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { isCleanStopStatus } from "./generated-excludes";
 import { verifyRecoveryTree } from "./recovery-tree";
 import type { WorkStore } from "./store";
 import type { TreeRead } from "./stops";
@@ -25,7 +26,7 @@ export async function requestRevisionRetry(deps: {
   read: TreeRead;
   github: WorkGitHub;
   issue: (repo: string, number: number) => Promise<{ title: string; body: string }>;
-  config: Pick<MeshJobsWorkConfig, "author" | "authorActor" | "authorMeshId" | "base" | "repoBases" | "reviewers">;
+  config: Pick<MeshJobsWorkConfig, "author" | "extraAuthors" | "authorActor" | "authorMeshId" | "base" | "repoBases" | "reviewers">;
 }, input: RetryRevisionInput): Promise<{ key: string; inserted: boolean }> {
   if (!FULL_SHA.test(input.head)) throw new Error("retry requires the full PR head SHA");
   if (!UUID.test(input.failedJobId)) throw new Error("retry requires the failed Mesh job UUID");
@@ -37,7 +38,7 @@ export async function requestRevisionRetry(deps: {
   if (reviewers.length !== input.reviewers.length) throw new Error("retry reviewer was specified more than once");
   const initial = deps.store.getWork(input.workId);
   if (!initial) throw new Error(`work ${input.workId} not found`);
-  if (initial.state !== "checkpointed" || initial.author !== deps.config.author || initial.prNumber === null ||
+  if (initial.state !== "checkpointed" || ![deps.config.author, ...(deps.config.extraAuthors ?? []).map((extra) => extra.agent)].includes(initial.author) || initial.prNumber === null ||
       initial.prHead?.toLowerCase() !== head) {
     throw new Error("retry refused: recovered work, author or recorded PR head does not match");
   }
@@ -52,7 +53,7 @@ export async function requestRevisionRetry(deps: {
     const session = deps.store.latestEndedSession(work.workId);
     const stop = session && deps.store.getStop(session.sessionId);
     if (!session || !stop || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
-        stop.head.toLowerCase() !== head || stop.status.trim() !== "") {
+        stop.head.toLowerCase() !== head || !isCleanStopStatus(stop.status)) {
       throw new Error("retry refused: no matching trusted stopped checkpoint");
     }
     const tree = join(work.root, "tree");
@@ -72,12 +73,14 @@ export async function requestRevisionRetry(deps: {
       throw new Error("retry refused: issue approval digest changed");
     }
     const pr = await deps.github.pullRequest(work.repo, work.prNumber!);
-    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(deps.config.repoBases, deps.config.base, work.repo), authorActor: deps.config.authorActor });
+    const authorActor = authorActorFor(authorActorsByAgent(deps.config), work.author);
+    if (!authorActor) throw new Error(`retry refused: the work's author ${work.author} has no GitHub actor`);
+    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(deps.config.repoBases, deps.config.base, work.repo), authorActor });
     if (!verdict.ok || pr.number !== work.prNumber || pr.state !== "open" || pr.merged || pr.headSha.toLowerCase() !== head) {
       throw new Error("retry refused: pull request provenance or head changed");
     }
     const reading = readReviews(await deps.github.reviews(work.repo, pr.number), {
-      head, authorActor: deps.config.authorActor,
+      head, authorActor,
       reviewerLogins: [...deps.config.reviewers.map((reviewer) => reviewer.login), ...reviewers],
     });
     const standing = new Set(reading.standingChanges.map((review) => review.authorLogin.toLowerCase()));

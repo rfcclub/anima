@@ -13,6 +13,7 @@ import { WorkStore } from "../../src/work/store";
 import { createWorkHandler, type SessionExecutor, type SessionResult } from "../../src/work/consumer";
 import { issueDigest12 } from "../../src/work/approval";
 import { loadWorkConfig } from "../../src/work/config";
+import { captureLimitHandoff, shouldContinueAfterLimit } from "../../src/work/production";
 import { publishCommittedWork } from "../../src/work/publish-fallback";
 import { createSessionExecutor } from "../../src/work/executor";
 import { createStopRecorder } from "../../src/work/stops";
@@ -117,12 +118,13 @@ class FakeExecutor implements SessionExecutor {
   }
 }
 
-function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (workId: string) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string }> } = {}) {
+function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (workId: string) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string }> } = {}) {
   const jobs = over.jobs ?? new FakeJobs();
   const executor = over.executor ?? new FakeExecutor();
   const logs: string[] = [];
   const handler = createWorkHandler({
     store, executor, github, heartbeatMs: 10, now: () => clock,
+    ...(over.authors ? { authors: over.authors } : {}),
     collectEvidence: over.evidence ?? (async () => ({ ok: false, reason: "no pull request" })),
     findPublishedPr: over.findPublishedPr ?? (async () => false),
       heartbeatTimeoutMs: 30,
@@ -136,6 +138,47 @@ function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (wor
   });
   return { jobs, executor, consumer, logs };
 }
+
+test("work-pool-lane-limit: four lanes run six queued works without duplicate writers", async () => {
+  const agents = ["finn", "writer-a", "writer-b", "writer-c", "writer-d", "writer-e"];
+  const jobs = new FakeJobs();
+  const started: Array<{ issue: number; author: string }> = [];
+  const barrier = Promise.withResolvers<void>();
+  const executor: SessionExecutor = {
+    ready: async () => ({ ok: true }),
+    async runSession({ work }) {
+      started.push({ issue: work.issue, author: work.author });
+      await barrier.promise;
+      return { stopCause: "max_reached", iterations: 1, execMs: 1000, cessation: "proven" };
+    },
+  };
+  const handler = createWorkHandler({
+    store, executor, github: { ...github, issue: async () => ({ title: "Work", body: BODY }) },
+    heartbeatMs: 1000, authors: agents.slice(1), ...{ maxConcurrentWorks: 4 },
+    collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
+  });
+  const consumer = new MeshJobConsumer({
+    workers: agents.map((agent) => ({ agent, jobs })), github, work: handler,
+    heartbeatMs: 1000, now: () => clock, turnTimeoutMs: 1000,
+    runTurn: async () => { throw new Error("review path not used"); },
+  });
+  jobs.queued.push(...agents.map((_, index) => workJob({
+    id: `pool-${index}`, target: { repo: "rfcclub/anima", kind: "issue", number: 20 + index },
+    workRef: `w${(1000 + index).toString(16).padStart(10, "0")}.${DIGEST}`,
+  })));
+  const tick = consumer.tick();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const overlapped = started.length;
+  const persisted = store.listWorks().length;
+  const returned = jobs.queued.map((job) => job.id).sort();
+  barrier.resolve();
+  await tick;
+
+  expect({ overlapped, persisted, returned }).toEqual({ overlapped: 4, persisted: 4, returned: ["pool-4", "pool-5"] });
+  expect(jobs.reports).toEqual([]);
+  expect(new Set(started.map(({ author }) => author)).size).toBe(4);
+  expect(new Set(started.map(({ issue }) => issue)).size).toBe(4);
+});
 
 describe("a bounded session and release", () => {
   test("a start-work claim creates the work, runs session 1 with the caps, and a stop on the iteration cap releases the claim without a report", async () => {
@@ -178,6 +221,71 @@ describe("a bounded session and release", () => {
     jobs.queued.push(workJob());
     await consumer.tick();
     expect(jobs.heartbeats).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("a failing issue lookup (#643)", () => {
+  function handlerWith(lookup: () => Promise<{ title: string; body: string }>) {
+    const executor = new FakeExecutor();
+    const logs: string[] = [];
+    const gh: GitHubReader = { ...github, issue: lookup as never };
+    const handler = createWorkHandler({
+      store, executor, github: gh, heartbeatMs: 10,
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+      log: (_level, message) => logs.push(message),
+    });
+    return { handler, executor, logs };
+  }
+  const claim = { id: "claim-1", jobId: "job-1" } as MeshClaim;
+
+  test("an issue that no longer exists blocks the work with the cause and reports failed once", async () => {
+    const { handler, executor } = handlerWith(async () => {
+      throw new Error("gh issue view exited 1: GraphQL: Could not resolve to an issue or pull request with the number of 7. (repository.issue)");
+    });
+    const result = await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "report", report: { outcome: "failed" } });
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toBe("issue no longer exists");
+    expect(executor.inputs).toEqual([]);
+  });
+
+  test("a vague 404 or a DNS failure is not proof the issue is gone: the claim is released and the work stays open", async () => {
+    for (const message of ["gh issue view exited 1: HTTP 404: Not Found", "gh issue view exited 1: getaddrinfo: host not found", "gh: command not found"]) {
+      const { handler } = handlerWith(async () => { throw new Error(message); });
+      const result = await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() });
+      expect(result).toEqual({ kind: "release" });
+      expect(store.getWork("wabc1234ef0")!.state).toBe("queued");
+    }
+  });
+
+  test("a temporary failure releases the claim; the count lives in the work events, so a new handler continues it, and after the bound the work is blocked with the cause", async () => {
+    const outcomes: Array<{ kind: string }> = [];
+    let executorUsed = false;
+    for (let i = 0; i < 241; i++) {
+      // a new handler every time: the bound must not depend on process memory
+      const { handler, executor } = handlerWith(async () => { throw new Error("gh issue view exited 1: HTTP 502 Bad Gateway"); });
+      outcomes.push(await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() }) as never);
+      if (executor.inputs.length) executorUsed = true;
+    }
+    expect(outcomes.slice(0, 240).every((o) => o.kind === "release")).toBe(true);
+    expect(outcomes[240]).toEqual({ kind: "report", report: { outcome: "failed" } });
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toBe("issue lookup kept failing");
+    expect(executorUsed).toBe(false);
+  });
+
+  test("a successful lookup resets the count", async () => {
+    let fail = true;
+    const { handler } = handlerWith(async () => { if (fail) throw new Error("gh issue view exited 1: timeout"); return { title: "t", body: BODY }; });
+    expect((await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() })).kind).toBe("release");
+    fail = false;
+    await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() });
+    fail = true;
+    const outcomes = [];
+    for (let i = 0; i < 5; i++) outcomes.push((await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() })).kind);
+    expect(outcomes).toEqual(Array(5).fill("release"));
   });
 });
 
@@ -236,6 +344,40 @@ describe("who may run it", () => {
     await consumer.tick();
     expect(executor.inputs.length).toBe(0);
     expect(jobs.reports.map((r) => r.report.outcome)).toEqual(["failed"]);
+  });
+
+  test("a listed extra author may start a new work, and the work is pinned to it", async () => {
+    const { jobs, executor, consumer } = build({ agent: "jade", authors: ["jade"] });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs.length).toBe(1);
+    expect(store.listWorks().map((w) => w.author)).toEqual(["jade"]);
+  });
+
+  test("an agent that is neither the author nor a listed extra author is still refused", async () => {
+    const { jobs, executor, consumer } = build({ agent: "kai", authors: ["jade"] });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs.length).toBe(0);
+    expect(jobs.reports.map((r) => r.report.outcome)).toEqual(["failed"]);
+    expect(store.listWorks().length).toBe(0);
+  });
+
+  test("a work pinned to one author is handed back, not failed, when another listed author claims it", async () => {
+    const first = build({ agent: "finn", authors: ["jade"] });
+    first.jobs.queued.push(workJob());
+    await first.consumer.tick();
+    expect(store.listWorks().map((w) => w.author)).toEqual(["finn"]);
+    const before = first.executor.inputs.length;
+
+    const second = build({ agent: "jade", authors: ["jade"] });
+    second.jobs.queued.push(workJob());
+    await second.consumer.tick();
+    expect(second.executor.inputs.length).toBe(0);
+    expect(second.jobs.reports).toEqual([]);
+    expect(second.jobs.released.length).toBe(1);
+    expect(store.listWorks().map((w) => w.author)).toEqual(["finn"]);
+    expect(first.executor.inputs.length).toBe(before);
   });
 
   test("a job without a readable work reference is not run", async () => {
@@ -764,6 +906,49 @@ describe("host publish fallback", () => {
       await consumer.tick();
     }
     expect(fallbackCalls).toBe(0);
+  });
+
+  test.each([
+    { maxSessions: 3, expectedPushes: 0, expectedOutcome: { kind: "release" } },
+    { maxSessions: 1, expectedPushes: 1, expectedOutcome: { kind: "report", report: { outcome: "done", evidenceRef: "https://github.com/example/repo/pull/12" } } },
+  ])("a covered Low revision respects its session allowance ($maxSessions)", async ({ maxSessions, expectedPushes, expectedOutcome }) => {
+    const config = loadWorkConfig({ externalAdapter: "low", caps: { maxSessions, workWallMs: 60_000, sessionWallMs: 60_000 } });
+    const { work } = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    const head = "a".repeat(40);
+    const url = "https://github.com/example/repo/pull/12";
+    store.recordPullRequest(work.workId, { number: 12, head, url });
+    store.setState(work.workId, "revising");
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? head : "" });
+    let pushes = 0;
+    const handler = createWorkHandler({
+      store, config, github, heartbeatMs: 10,
+      executor: {
+        adapterKind: "low",
+        ready: () => ({ ok: true }),
+        async runSession({ session }) {
+          const scratch = join(work.root, "tmp");
+          mkdirSync(scratch, { recursive: true });
+          writeFileSync(join(scratch, `AGENT_HANDOFF_${session.sessionId}.md`), "Next: verify the revision.");
+          return { stopCause: "max_reached", iterations: 1, execMs: 60_000, cessation: "proven" };
+        },
+      },
+      continuation: () => ({ ok: true }),
+      recordStop: (input) => captureLimitHandoff(store, input.work, recordStop(input)),
+      collectEvidence: async () => ({ ok: true, url }),
+      publishFallback: async (input) => {
+        if (shouldContinueAfterLimit(store, input)) return { published: false };
+        pushes++;
+        return { published: true };
+      },
+    });
+    const jobs = new FakeJobs();
+    const job = workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } });
+    jobs.queued.push(job);
+    const claim = (await jobs.claim())!;
+    const outcome = await handler.run({ worker: config.author, claim, job, jobs });
+    expect(pushes).toBe(expectedPushes);
+    expect(outcome).toEqual(expectedOutcome);
+    expect(store.getWork(work.workId)?.state).toBe(expectedPushes ? "in-review" : "checkpointed");
   });
 
   test("SC-005 a revise session ending in deadline does not run the fallback", async () => {
@@ -1324,7 +1509,7 @@ describe("host-observed deadline recovery", () => {
     expect(session.stopCause).toBe("deadline");
     expect(stop).toMatchObject({ stopCause: "deadline", cessation: "proven", trusted: true });
     store.setState(work.workId, "blocked", "operator review");
-    const recovered = store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {}, check: () => ({ ok: true }) });
+    const recovered = store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {}, plan: () => ({ ok: true, removed: [] }), apply: () => ({ ok: true, removedGenerated: [] }) });
     expect(recovered.state).toBe("checkpointed");
   });
 
@@ -1332,7 +1517,7 @@ describe("host-observed deadline recovery", () => {
     const { work, session, stop } = await runDeadline({ cessation: "unproven" });
     expect(session.stopCause).toBe("interrupted");
     expect(stop.trusted).toBe(false);
-    expect(() => store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {}, check: () => ({ ok: true }) })).toThrow();
+    expect(() => store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {}, plan: () => ({ ok: true, removed: [] }), apply: () => ({ ok: true, removedGenerated: [] }) })).toThrow();
   });
 
   test("heartbeat lease loss settling after deadline does not yield a trusted deadline", async () => {
@@ -1363,5 +1548,71 @@ describe("host-observed deadline recovery", () => {
   test.each(["sigint", "unknown"] as const)("an independent or unknown %s interruption stays interrupted even if the timer fired", async (source) => {
     const { session } = await runDeadline({ source });
     expect(session.stopCause).toBe("interrupted");
+  });
+});
+
+describe("Slice 1 terminal limit continuation", () => {
+  test("Slice 1 a trusted proven terminal start-work releases with a fresh allowance", async () => {
+    const config = loadWorkConfig({ caps: { maxSessions: 1, sessionWallMs: 500, workWallMs: 500 } });
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config }).work;
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
+    const jobs = new FakeJobs();
+    const job = workJob();
+    jobs.queued.push(job);
+    const claim = (await jobs.claim())!;
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? "a".repeat(40) : "" });
+    const handler = createWorkHandler({ store, config, executor, github, heartbeatMs: 10, recordStop,
+      collectEvidence: async () => ({ ok: false, reason: "unused" }), findPublishedPr: async () => false,
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
+    expect(await handler.run({ worker: config.author, claim, job, jobs })).toEqual({ kind: "release" });
+    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed", caps: { maxSessions: 2, workWallMs: 1000 } });
+    expect(store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation")).toHaveLength(1);
+  });
+});
+
+describe("Slice 1 continuation bounds", () => {
+  test("Slice 1 repeated terminal stops get exactly two fresh allowances, then block", async () => {
+    const config = loadWorkConfig({ caps: { maxSessions: 1, sessionWallMs: 500, workWallMs: 500 } });
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config }).work;
+    const executor = new FakeExecutor();
+    for (let i = 0; i < 3; i++) executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
+    const jobs = new FakeJobs();
+    const job = workJob();
+    let fallbackCalls = 0;
+    const handler = createWorkHandler({ store, config, executor, github, heartbeatMs: 10,
+      recordStop: createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? "a".repeat(40) : "" }),
+      collectEvidence: async () => ({ ok: false, reason: "unused" }), findPublishedPr: async () => false,
+      publishFallback: async () => { fallbackCalls++; return { published: false, reason: "no commit ahead" }; } });
+    const outcomes = [];
+    for (let i = 0; i < 3; i++) {
+      jobs.queued.push(job);
+      const claim = (await jobs.claim())!;
+      outcomes.push(await handler.run({ worker: config.author, claim, job, jobs }));
+    }
+    expect(outcomes.map((result) => result.kind)).toEqual(["release", "release", "report"]);
+    expect(fallbackCalls).toBe(3);
+    expect(store.getWork(work.workId)).toMatchObject({ state: "blocked", caps: { maxSessions: 3, workWallMs: 1500 } });
+    expect(store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation")).toHaveLength(2);
+  });
+
+  test("Slice 1 lease loss during the PR check writes no continuation or block", async () => {
+    const config = loadWorkConfig({ caps: { maxSessions: 1, sessionWallMs: 500, workWallMs: 500 } });
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config }).work;
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
+    const jobs = new FakeJobs();
+    jobs.heartbeatError = new LeaseLostError(409, "lost");
+    const job = workJob();
+    jobs.queued.push(job);
+    const claim = (await jobs.claim())!;
+    const handler = createWorkHandler({ store, config, executor, github, heartbeatMs: 10,
+      recordStop: createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? "a".repeat(40) : "" }),
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+      findPublishedPr: async () => { await new Promise((resolve) => setTimeout(resolve, 35)); return false; },
+      publishFallback: async () => ({ published: false, reason: "no commit ahead" }) });
+    expect(await handler.run({ worker: config.author, claim, job, jobs })).toEqual({ kind: "lease-lost" });
+    expect(store.getWork(work.workId)?.state).toBe("checkpointed");
+    expect(store.listEvents(work.workId).some((event) => event.kind === "limit-continuation" || event.kind === "limit-terminal-declined")).toBe(false);
   });
 });
