@@ -861,6 +861,40 @@ describe("a fallback push is verified against the commit it pushed (rfcclub/anim
     expect(store.getWork(workId)!.prHead).toBeNull();
   });
 
+  test("a slow read that returns the pushed head after the bound is not accepted as evidence", async () => {
+    const { github, mesh, reconciler } = make();
+    // The read itself outlives the whole bound: even though it would return the pushed commit, it cannot be evidence.
+    github.findPullRequest = async () => { clock += 9_000; return pr({ headSha: PUSHED }); };
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(store.listOutbox(workId)).toEqual([]);
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a hung lookup is abandoned at the bound instead of outliving it", async () => {
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    // A GitHub that never answers: without a deadline around the read itself this test would never finish.
+    github.findPullRequest = () => new Promise<PullRequestInfo>(() => {});
+    const reconciler = new Reconciler({
+      store, github, mesh, config, now: () => clock, headDeadlineMs: 25,
+      sleep: async () => {},
+    });
+    const started = Date.now();
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.reason).toContain(PUSHED);
+      expect(isFallbackHeadBlock(`${PUBLISH_FALLBACK_NO_PR_PREFIX}${r.reason}`)).toBe(true);
+    }
+    // A read the bound abandoned is never evidence: nothing recorded, nothing queued.
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(store.listOutbox(workId)).toEqual([]);
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
   test("a lookup that fails once is retried inside the bound, and a later success is evidence", async () => {
     const { github, mesh, reconciler } = make();
     let reads = 0;

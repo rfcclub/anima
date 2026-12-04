@@ -65,6 +65,8 @@ export interface ReconcilerDeps {
   log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
   /** How the bounded re-read of a fallback push waits between reads; tests replace it so they need no real waiting. */
   sleep?: (ms: number) => Promise<void>;
+  /** Overrides the fallback head-read bound; tests use a short one so a hung read ends quickly. */
+  headDeadlineMs?: number;
 }
 
 const DAY_MS = 24 * 3_600_000;
@@ -103,15 +105,23 @@ export class Reconciler {
     const work = store.getWork(workId);
     if (!work) return { ok: false, reason: "unknown work" };
     const expectHead = options.expectHead?.toLowerCase();
-    const deadline = this.now() + FALLBACK_HEAD_DEADLINE_MS;
+    const deadline = this.now() + (this.deps.headDeadlineMs ?? FALLBACK_HEAD_DEADLINE_MS);
     let pr: PullRequestInfo | null = null;
     /** The last head any read returned, and whether a read failed: both only ever shape a block reason. */
     let lastHead: string | null = null;
     let readFailed = false;
     const read = async (): Promise<void> => {
       try {
-        pr = await github.findPullRequest(work.repo, work.branch);
-        if (pr) lastHead = pr.headSha;
+        // Every read of a fallback push is bounded by the deadline itself, not just the waits between reads: a read
+        // still pending when the bound is spent is abandoned and can never become this push's evidence.
+        const lookup = async (): Promise<PullRequestInfo | null> => {
+          const found = await github.findPullRequest(work.repo, work.branch);
+          // The last head is kept even when the read came back too late, so a block can still name what GitHub said.
+          if (found) lastHead = found.headSha;
+          if (expectHead && this.now() > deadline) throw new Error("GitHub read exceeded the fallback deadline");
+          return found;
+        };
+        pr = expectHead ? await this.boundedRead(lookup(), deadline) : await lookup();
         readFailed = false;
       } catch (error) {
         // Without a fallback push a failed read is still an error, as before; with one it says nothing about the
@@ -136,7 +146,7 @@ export class Reconciler {
     }
     // A fallback push that has not shown up yet still names the commit it pushed, so the block can be recognised and
     // recovered later; the work's normal "no pull request" reason stays for a session that made no fallback push.
-    if (!pr && expectHead) return { ok: false, reason: fallbackHeadNotVisible(expectHead, readFailed ? "a failed lookup" : lastHead ?? "no pull request yet") };
+    if (!pr && expectHead) return { ok: false, reason: fallbackHeadNotVisible(expectHead, lastHead ?? (readFailed ? "a failed lookup" : "no pull request yet")) };
     if (!pr) return { ok: false, reason: `no pull request from branch ${work.branch}` };
     const authorActor = this.authorActorFor(work);
     if (!authorActor) return { ok: false, reason: `the work's author ${work.author} has no GitHub actor` };
@@ -450,6 +460,30 @@ export class Reconciler {
       review: reviewOperation(work, pr.number, pr.headSha),
     });
     if (!recovered) this.log("info", "work changed during the fallback head re-check; left as it is", { workId: work.workId });
+  }
+
+  /**
+   * One GitHub read of a fallback push, bounded by the part of the fallback deadline it has left (rfcclub/anima#726).
+   * A read still pending at the deadline is abandoned: it can neither extend the bound nor become the push's evidence,
+   * so the whole check stays inside it however slow - or hung - GitHub is.
+   */
+  private boundedRead<T>(read: Promise<T>, deadline: number): Promise<T> {
+    const remaining = deadline - this.now();
+    // A read the bound cannot cover is never started; the push is decided without it.
+    if (remaining <= 0) {
+      read.catch(() => {});
+      return Promise.reject(new Error("GitHub read exceeded the fallback deadline"));
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("GitHub read exceeded the fallback deadline")), remaining);
+      // A deadline that only guards a read must never hold the process open.
+      (timer as { unref?: () => void }).unref?.();
+    });
+    // The losing arm is dropped: a read that resolves after the bound is not evidence, and its rejection is not this
+    // check's error. Attaching the handler here keeps a late rejection from surfacing as unhandled.
+    read.catch(() => {});
+    return Promise.race([read, bound]).finally(() => clearTimeout(timer));
   }
 
   private sleep(ms: number): Promise<void> {
