@@ -201,7 +201,10 @@ describe("operator retry of a recovered revision", () => {
     enqueueRetry();
     pr.headSha = "b".repeat(40);
     const sent: Record<string, unknown>[] = [];
-    const mesh = { getJob: async () => priorJob(), enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; }, confirm: async () => {} };
+    const enqueue = async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; };
+    const getJob = async () => priorJob();
+    const mesh = { getJob, enqueue, confirm: async () => {},
+      retrySession: () => ({ enqueuer: "finn@anima", getJob, enqueue }) };
     await new Reconciler({ store, github: github(), mesh, config, now: () => 1_000_000 }).tick();
     expect(sent).toEqual([expect.objectContaining({
       type: "review", target: expect.objectContaining({ headSha: pr.headSha }),

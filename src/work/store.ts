@@ -57,6 +57,14 @@ export interface OutboxEntry {
   lastError: string | null;
 }
 
+/** One Mesh deduplication namespace, durably pinned before a dispatch. */
+export interface DispatchBinding {
+  version: 1;
+  producer: string;
+  key: string;
+  jobId?: string;
+}
+
 export interface SessionRecord {
   sessionId: string;
   workId: string;
@@ -877,15 +885,23 @@ export class WorkStore {
       if (!previous) {
         this.enqueueOutbox({
           key: `review:${work.workId}:${pr.number}@${head}`, workId: work.workId, purpose: "review",
-          payload: { repo: work.repo, number: pr.number, head },
+          payload: { repo: work.repo, number: pr.number, head, bindingVersion: 1 },
         });
       } else if (moved || previous.status === "superseded") {
-        const payload = previous.payload as { dispatchKey?: string; previousDispatchKey?: string };
+        const payload = previous.payload as {
+          bindingVersion?: number; dispatchBinding?: DispatchBinding; previousBinding?: DispatchBinding;
+          previousUnknown?: boolean; previousUnsent?: boolean; dispatchKey?: string; previousDispatchKey?: string;
+        };
+        const previousBinding = payload.dispatchBinding ?? payload.previousBinding;
+        const previousUnknown = payload.bindingVersion !== 1 || payload.previousUnknown === true;
         this.enqueueOutbox({
           key: `review:${work.workId}:${pr.number}@${head}:return:${randomBytes(12).toString("hex")}`,
           workId: work.workId, purpose: "review",
-          payload: { repo: work.repo, number: pr.number, head,
-            previousDispatchKey: payload.dispatchKey ?? payload.previousDispatchKey ?? legacyKey },
+          payload: { repo: work.repo, number: pr.number, head, bindingVersion: 1,
+            previousDispatchKey: payload.dispatchKey ?? payload.previousDispatchKey ?? legacyKey,
+            ...(previousBinding ? { previousBinding } : {}),
+            ...(previousUnknown ? { previousUnknown: true } : !previousBinding ? { previousUnsent: true } : {}),
+          },
         });
       }
       return true;
@@ -901,7 +917,13 @@ export class WorkStore {
     const r = this.db.run(
       `INSERT INTO work_outbox (key, work_id, purpose, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)
        ON CONFLICT(key) DO UPDATE SET status = 'pending', attempts = 0, retry_at = 0, last_error = NULL, done_at = NULL,
-         payload_json = excluded.payload_json
+         payload_json = CASE WHEN work_outbox.purpose = excluded.purpose AND work_outbox.purpose IN ('review', 'revise')
+           THEN json_set(json_patch(work_outbox.payload_json,
+             json_remove(excluded.payload_json, '$.bindingVersion', '$.dispatchBinding', '$.previousBinding',
+               '$.previousDispatchKey', '$.previousUnknown', '$.previousUnsent')),
+             '$.previousDispatchKey', COALESCE(json_extract(work_outbox.payload_json, '$.previousDispatchKey'),
+               CASE WHEN work_outbox.purpose = 'review' THEN json_extract(work_outbox.payload_json, '$.dispatchBinding.key') END))
+           ELSE excluded.payload_json END
        WHERE work_outbox.status = 'superseded'`,
       [entry.key, entry.workId, entry.purpose, JSON.stringify(redact(entry.payload)), this.stamp()],
     );
@@ -914,6 +936,18 @@ export class WorkStore {
 
   listOutbox(workId: string): OutboxEntry[] {
     return (this.db.query("SELECT * FROM work_outbox WHERE work_id = ? ORDER BY created_at, rowid").all(workId) as Row[]).map(toOutbox);
+  }
+
+  /** Compare-and-swap a dispatch binding without losing a concurrent head transition. */
+  setDispatchBinding(key: string, expected: DispatchBinding | undefined, binding: DispatchBinding, allowSuperseded = false): boolean {
+    const row = this.db.query("SELECT * FROM work_outbox WHERE key = ? AND purpose IN ('review', 'revise')").get(key) as Row | null;
+    if (!row || (row.status !== 'pending' && !(allowSuperseded && row.status === 'superseded'))) return false;
+    const payload = toOutbox(row).payload as Record<string, unknown>;
+    if (payload.bindingVersion !== 1 || JSON.stringify(payload.dispatchBinding ?? undefined) !== JSON.stringify(expected)) return false;
+    return this.db.run(
+      "UPDATE work_outbox SET payload_json = ? WHERE key = ? AND status = ? AND payload_json = ?",
+      [JSON.stringify(redact({ ...payload, dispatchBinding: binding })), key, row.status as string, row.payload_json as string],
+    ).changes > 0;
   }
 
   /** Save the effective Mesh key only if no competing sender has advanced this pending row. */
