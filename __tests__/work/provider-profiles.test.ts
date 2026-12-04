@@ -463,4 +463,35 @@ describe("review follow-ups (issue #740)", () => {
     expect({ profile: pinned.profile, provider: pinned.provider, model: pinned.model }).toEqual({ profile: "quick", provider: "beta", model: "beta-2" });
     expect(store.listEvents(pinned.workId).find((e) => e.kind === "profile-pinned")!.detail).toMatchObject({ profile: "quick", source: "issue-label" });
   });
+
+  test("with no profiles configured a profile label is ignored instead of blocking the work", async () => {
+    const store = open();
+    const started: Array<{ provider: string; model: string; profile: string | null }> = [];
+    const handler = createWorkHandler({
+      store,
+      executor: {
+        ready: () => ({ ok: true as const }),
+        async runSession(input: { work: { provider: string; model: string; profile: string | null } }) {
+          started.push({ provider: input.work.provider, model: input.work.model, profile: input.work.profile });
+          return { stopCause: "max_reached" as const, iterations: 1, execMs: 1, cessation: "proven" as const };
+        },
+      },
+      github: {
+        async issue() { return { title: "t", body: "approved intent", labels: ["profile:quick"] }; },
+        async pullRequest() { throw new Error("unused"); }, async diff() { throw new Error("unused"); }, async reviews() { return []; },
+      } as never,
+      heartbeatMs: 10_000, config: loadWorkConfig({}),
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+    });
+    const workId = "w0123456789." + issueDigest12("approved intent");
+    await handler.run({
+      worker: "finn", claim: { id: "claim-1", jobId: "job-1" } as never,
+      job: { id: "job-1", type: "start-work", target: { repo: "example/repo", kind: "issue", number: 1 }, workRef: workId } as never,
+      jobs: { release: async () => ({}) } as never,
+    });
+    const work = store.listWorks()[0]!;
+    expect(work.profile).toBeNull();
+    expect(work.state).not.toBe("blocked");
+    expect(started).toHaveLength(1);
+  });
 });

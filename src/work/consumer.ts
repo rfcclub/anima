@@ -176,7 +176,14 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         let requested: string | null = null;
         try {
           preloadedIssue = await deps.github.issue(job.target.repo, job.target.number);
-          requested = profileNameFromLabels(preloadedIssue.labels);
+          const labeled = profileNameFromLabels(preloadedIssue.labels);
+          // A host with no profiles configured cannot honour the label, and must not block the work over one:
+          // the single configured pair is already what the work would run, so an issue carrying profile:* behaves
+          // exactly as it did before profiles existed (issue #740).
+          if (!config.profiles && labeled !== null) {
+            log("info", "profile label ignored: no profiles configured", { workId: ref.workId, profile: labeled });
+          }
+          requested = config.profiles ? labeled : null;
         } catch (error) {
           const text = error instanceof Error ? error.message : String(error);
           if (!config.profiles) {
