@@ -4,11 +4,16 @@
  */
 
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { WorkStore } from "../../src/work/store";
+import { HIGH_PRIORITY } from "../../src/work/priority";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
 import type { MeshJobDetails } from "../../src/mesh-jobs/client";
+import { isActorMismatchBlock, NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX, verifyPullRequest } from "../../src/work/evidence";
 
 const HEAD1 = "a".repeat(40);
 const HEAD2 = "b".repeat(40);
@@ -18,7 +23,7 @@ let workId: string;
 
 const config: ReconcilerConfig = {
   base: "master",
-  authorActor: "finn-gotako[bot]",
+  authorActorByAgent: { finn: "finn-gotako[bot]" },
   authorMeshIds: ["finn@anima"],
   reviewers: [
     { agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" },
@@ -105,10 +110,10 @@ class FakeMesh implements MeshEnqueuer {
   jobs(type: string) { return [...this.byKey.values()].filter((j) => j.input.type === type); }
 }
 
-function make() {
+function make(cfg: ReconcilerConfig = config) {
   const github = new FakeGitHub();
   const mesh = new FakeMesh();
-  const make = () => new Reconciler({ store, github, mesh, config, now: () => clock });
+  const make = () => new Reconciler({ store, github, mesh, config: cfg, now: () => clock });
   return { github, mesh, reconciler: make(), restart: make };
 }
 
@@ -242,6 +247,53 @@ describe("pull request evidence", () => {
   });
 });
 
+describe("orca:high-priority on a work's pull request", () => {
+  const HIGH = "orca:high-priority";
+
+  async function reviewJobFor(labels: string[]) {
+    const ctx = make();
+    ctx.github.prByBranch = pr({ labels });
+    ctx.github.current = pr({ labels });
+    await ctx.reconciler.collectEvidence(workId);
+    await ctx.reconciler.tick();
+    return ctx.mesh.jobs("review")[0]!.input;
+  }
+
+  test("a labelled pull request gets a high-priority review job", async () => {
+    expect((await reviewJobFor([HIGH])).priority).toBe(HIGH_PRIORITY);
+  });
+
+  test("an unlabelled pull request keeps the default review priority", async () => {
+    expect((await reviewJobFor([])).priority ?? 0).toBe(0);
+  });
+
+  test("a labelled pull request gets a high-priority revise job", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    github.current = pr({ labels: [HIGH] });
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(mesh.jobs("revise")[0]!.input.priority).toBe(HIGH_PRIORITY);
+  });
+
+  test("a label that cannot be read does not stop the job", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    let reads = 0;
+    github.pullRequest = async () => {
+      if (++reads === 2) throw new Error("label read unavailable");
+      return github.current;
+    };
+    await reconciler.tick();
+    expect(mesh.jobs("review").length).toBe(1);
+    expect(mesh.jobs("review")[0]!.input.priority ?? 0).toBe(0);
+  });
+});
+
 describe("crashes around the review enqueue", () => {
   test("a restart after the pull request was recorded and before anything was enqueued yields one review job", async () => {
     const { github, mesh, reconciler, restart } = make();
@@ -291,6 +343,287 @@ describe("revise cycle", () => {
     return ctx;
   }
 
+  describe("with several authors", () => {
+    const jadePr = (over: Partial<PullRequestInfo> = {}) => pr({ authorLogin: "jade-gotako[bot]", ...over });
+    const pool: ReconcilerConfig = {
+      ...config,
+      authorMeshIds: ["finn@anima", "jade@anima"],
+      authorMeshIdByAgent: { finn: "finn@anima", jade: "jade@anima" },
+      authorActorByAgent: { finn: "finn-gotako[bot]", jade: "jade-gotako[bot]" },
+    };
+
+    function pinnedTo(author: string) {
+      store.close();
+      store = WorkStore.open(":memory:", { rootBase: "/w" });
+      workId = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({ author }) }).work.workId;
+      store.setState(workId, "running");
+    }
+
+    async function poolInReview() {
+      pinnedTo("jade");
+      const ctx = make(pool);
+      ctx.github.prByBranch = jadePr();
+      await ctx.reconciler.collectEvidence(workId);
+      store.setState(workId, "in-review");
+      await ctx.reconciler.tick();
+      return ctx;
+    }
+
+    test("a work carried by an extra author is verified against that author's own GitHub actor", async () => {
+      const { github } = await poolInReview();
+      expect(store.getWork(workId)!.prNumber).toBe(12);
+      expect(github.prByBranch!.authorLogin).toBe("jade-gotako[bot]");
+    });
+
+    test("a pull request opened by another author's actor is still not evidence", async () => {
+      pinnedTo("jade");
+      const { github, reconciler } = make(pool);
+      github.prByBranch = pr({ authorLogin: "finn-gotako[bot]" });
+      expect(await reconciler.collectEvidence(workId)).toEqual({
+        ok: false, reason: "pull request author is finn-gotako[bot], expected jade-gotako[bot]",
+      });
+      expect(store.getWork(workId)!.prNumber).toBeNull();
+    });
+
+    test("the pinned author's own change request is not an independent review", async () => {
+      const { github, mesh, reconciler } = await pooled();
+      github.reviewList = [review({ authorLogin: "jade-gotako[bot]" })];
+      await reconciler.tick();
+      expect(mesh.jobs("revise").length).toBe(0);
+      expect(store.getWork(workId)!.state).toBe("in-review");
+    });
+
+    test("the other author's change request is still a reviewer's review", async () => {
+      const { github, mesh, reconciler } = await pooled();
+      github.reviewList = [review({ authorLogin: "finn-gotako[bot]" })];
+      await reconciler.tick();
+      expect(mesh.jobs("revise").length).toBe(0); // finn is not a listed reviewer either
+      github.reviewList = [review()]; // cleo, a listed reviewer
+      await reconciler.tick();
+      expect(mesh.jobs("revise").length).toBe(1);
+    });
+
+    /** A work pinned to jade, in review, with the given pull request open on GitHub. */
+    async function pooled(open: () => PullRequestInfo = () => jadePr()) {
+      pinnedTo("jade");
+      const ctx = make(pool);
+      // The branch carries the work ID, so the pull request is built only after the work exists.
+      ctx.github.prByBranch = open();
+      await ctx.reconciler.collectEvidence(workId);
+      store.setState(workId, "in-review");
+      await ctx.reconciler.tick();
+      return ctx;
+    }
+
+    test("a work whose pinned author has no GitHub actor fails closed", async () => {
+      pinnedTo("jade");
+      const { github, reconciler } = make({ ...pool, authorActorByAgent: { finn: "finn-gotako[bot]" } });
+      github.prByBranch = jadePr();
+      const r = await reconciler.collectEvidence(workId);
+      expect(r.ok).toBe(false);
+      expect((r as { reason: string }).reason).toContain("no GitHub actor");
+      expect(store.getWork(workId)!.prNumber).toBeNull();
+    });
+
+    test("a work blocked only by the author mismatch is verified on the next pass without an operator", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      github.prByBranch = jadePr();
+      store.setState(workId, "blocked", "no verified pull request: pull request author is jade-gotako[bot], expected finn-gotako[bot]");
+      await reconciler.tick();
+      const w = store.getWork(workId)!;
+      expect([w.state, w.prNumber, w.prHead]).toEqual(["in-review", 12, HEAD1]);
+      expect(mesh.jobs("review").length).toBe(1);
+      expect(store.listEvents(workId).some((event) => event.kind === "actor-mismatch-recovered")).toBe(true);
+    });
+
+    test("a work blocked by the publish fallback with the author mismatch also recovers", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      github.prByBranch = jadePr();
+      const mismatch = verifyPullRequest(store.getWork(workId)!, jadePr()!, { base: "master", authorActor: "finn-gotako[bot]" });
+      expect(mismatch.ok).toBe(false);
+      store.setState(workId, "blocked", `${PUBLISH_FALLBACK_NO_PR_PREFIX}${(mismatch as { reason: string }).reason}`);
+      await reconciler.tick();
+      expect(store.getWork(workId)!.state).toBe("in-review");
+      expect(mesh.jobs("review").length).toBe(1);
+    });
+
+    test("the recovery recognises exactly the reasons the consumer writes for an author mismatch", () => {
+      const reason = "pull request author is jade-gotako[bot], expected finn-gotako[bot]";
+      expect(isActorMismatchBlock(`${NO_VERIFIED_PR_PREFIX}${reason}`)).toBe(true);
+      expect(isActorMismatchBlock(`${PUBLISH_FALLBACK_NO_PR_PREFIX}${reason}`)).toBe(true);
+      expect(isActorMismatchBlock(`${NO_VERIFIED_PR_PREFIX}pull request base is dev, expected master`)).toBe(false);
+      expect(isActorMismatchBlock(reason)).toBe(false);
+      expect(isActorMismatchBlock(null)).toBe(false);
+    });
+
+    test("a blocked work whose pull request is by a third actor stays blocked", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      github.prByBranch = jadePr({ authorLogin: "someone-else" });
+      const reason = "no verified pull request: pull request author is jade-gotako[bot], expected finn-gotako[bot]";
+      store.setState(workId, "blocked", reason);
+      await reconciler.tick();
+      expect(store.getWork(workId)!.state).toBe("blocked");
+      expect(store.getWork(workId)!.blockedReason).toBe(reason);
+      expect(mesh.jobs("review").length).toBe(0);
+    });
+
+    const MISMATCH = "no verified pull request: pull request author is jade-gotako[bot], expected finn-gotako[bot]";
+
+    test("a newer block written while GitHub answers is left untouched by the recovery", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      store.setState(workId, "blocked", MISMATCH);
+      github.findPullRequest = async () => {
+        store.setState(workId, "blocked", "approval changed"); // decided while the lookup was in flight
+        return jadePr();
+      };
+      await reconciler.tick();
+      const w = store.getWork(workId)!;
+      expect([w.state, w.blockedReason, w.prNumber]).toEqual(["blocked", "approval changed", null]);
+      expect(store.listOutbox(workId)).toEqual([]);
+      expect(mesh.jobs("review").length).toBe(0);
+      expect(store.listEvents(workId).some((event) => event.kind === "actor-mismatch-recovered")).toBe(false);
+    });
+
+    test("a work that ran another session while GitHub answers is left for the next pass, even if blocked the same way", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      store.setState(workId, "blocked", MISMATCH);
+      const generation = store.getWork(workId)!.generation;
+      github.findPullRequest = async () => {
+        // A newer session started and ended blocked with the same reason: same state and reason, a new generation.
+        store.setState(workId, "queued");
+        const reserved = store.reserveSession(workId, { jobId: "job-x", claimId: "claim-x" });
+        if (!reserved.ok) throw new Error("reserve failed");
+        store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
+        store.setState(workId, "blocked", MISMATCH);
+        return jadePr();
+      };
+      await reconciler.tick();
+      const w = store.getWork(workId)!;
+      expect(w.generation).toBe(generation + 1);
+      expect([w.state, w.blockedReason, w.prNumber]).toEqual(["blocked", MISMATCH, null]);
+      expect(store.listOutbox(workId)).toEqual([]);
+      github.findPullRequest = async () => jadePr();
+      await reconciler.tick(); // read afresh on the next pass, it recovers
+      expect(store.getWork(workId)!.state).toBe("in-review");
+      expect(mesh.jobs("review").length).toBe(1);
+    });
+
+    test("a pull request whose head differs from the work's recorded head does not recover it", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      store.recordPullRequest(workId, { number: 12, head: HEAD2, url: "https://github.com/rfcclub/anima/pull/12" });
+      store.setState(workId, "blocked", MISMATCH);
+      github.prByBranch = jadePr(); // the branch moved on to HEAD1 after the work was blocked
+      await reconciler.tick();
+      const w = store.getWork(workId)!;
+      expect([w.state, w.blockedReason, w.prHead]).toEqual(["blocked", MISMATCH, HEAD2]);
+      expect(store.listOutbox(workId)).toEqual([]);
+      expect(mesh.jobs("review").length).toBe(0);
+    });
+
+    test("a pull request on the work's recorded head recovers it", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      store.recordPullRequest(workId, { number: 12, head: HEAD1.toUpperCase(), url: "https://github.com/rfcclub/anima/pull/12" });
+      store.setState(workId, "blocked", MISMATCH);
+      github.prByBranch = jadePr();
+      await reconciler.tick();
+      expect(store.getWork(workId)!.state).toBe("in-review");
+      expect(mesh.jobs("review").length).toBe(1);
+    });
+
+    test("a merged pull request does not recover a blocked work", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      github.prByBranch = jadePr({ state: "closed", merged: true });
+      store.setState(workId, "blocked", MISMATCH);
+      await reconciler.tick();
+      const w = store.getWork(workId)!;
+      expect([w.state, w.blockedReason, w.prNumber]).toEqual(["blocked", MISMATCH, null]);
+      expect(store.listOutbox(workId)).toEqual([]);
+      expect(mesh.jobs("review").length).toBe(0);
+    });
+
+    test("the recovery and its review operation are committed together: a failed enqueue leaves the work blocked", async () => {
+      pinnedTo("jade");
+      const { github, mesh, reconciler } = make(pool);
+      github.prByBranch = jadePr();
+      store.setState(workId, "blocked", MISMATCH);
+      const enqueue = store.enqueueOutbox.bind(store);
+      let failing = true;
+      store.enqueueOutbox = (entry) => {
+        if (failing) { failing = false; throw new Error("disk I/O error"); }
+        return enqueue(entry);
+      };
+      await reconciler.tick();
+      const blocked = store.getWork(workId)!;
+      expect([blocked.state, blocked.blockedReason, blocked.prNumber]).toEqual(["blocked", MISMATCH, null]);
+      expect(store.listOutbox(workId)).toEqual([]);
+      await reconciler.tick(); // the next pass recovers it whole
+      expect(store.getWork(workId)!.state).toBe("in-review");
+      expect(mesh.jobs("review").length).toBe(1);
+    });
+
+    test("a recovered review is in the durable outbox and survives a restart before the gateway takes it", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "work-reconciler-"));
+      const file = join(dir, "work.db");
+      try {
+        store.close();
+        store = WorkStore.open(file, { rootBase: "/w" });
+        workId = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({ author: "jade" }) }).work.workId;
+        store.setState(workId, "blocked", MISMATCH);
+        const first = make(pool);
+        first.github.prByBranch = jadePr();
+        first.mesh.failNext = "before"; // the gateway is down when the recovery runs
+        await first.reconciler.tick();
+        expect(first.mesh.byKey.size).toBe(0);
+        expect(store.listOutbox(workId).map((o) => [o.key, o.purpose, o.status]))
+          .toEqual([[`review:${workId}:12@${HEAD1}`, "review", "pending"]]);
+
+        // the process restarts: a new store on the same file, a new reconciler
+        store.close();
+        store = WorkStore.open(file, { rootBase: "/w" });
+        const second = make(pool);
+        second.github.current = jadePr();
+        clock += 61_000; // past the retry time
+        await second.reconciler.tick();
+        expect(second.mesh.jobs("review").map((job) => job.input.idempotencyKey)).toEqual([`review:work:${workId}:12@${HEAD1}`]);
+        expect(store.listOutbox(workId).map((o) => o.status)).toEqual(["done"]);
+        expect(store.getWork(workId)!.state).toBe("in-review");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("a work blocked for another reason is not retried by the reconciler", async () => {
+      pinnedTo("jade");
+      const { github, reconciler } = make(pool);
+      github.prByBranch = jadePr();
+      store.setState(workId, "blocked", "approval changed");
+      await reconciler.tick();
+      expect(store.getWork(workId)!.state).toBe("blocked");
+    });
+
+    test("the review job excludes every author", async () => {
+      const { mesh } = await poolInReview();
+      expect(mesh.jobs("review")[0]!.input.excluded).toEqual(["finn@anima", "jade@anima"]);
+    });
+
+    test("a revise job is eligible only for the author the work is pinned to", async () => {
+      const { github, mesh, reconciler } = await poolInReview();
+      github.reviewList = [review()];
+      await reconciler.tick();
+      const revise = mesh.jobs("revise")[0]!.input;
+      expect(revise.eligible).toEqual(["jade@anima"]);
+      expect(revise.priority).toBeGreaterThan(-10);
+    });
+  });
+
   test("a changes-requested review on the current head yields one author-only revise job, however often it is seen", async () => {
     const { github, mesh, reconciler } = await inReview();
     github.reviewList = [review()];
@@ -298,6 +631,8 @@ describe("revise cycle", () => {
     const revise = mesh.jobs("revise");
     expect(revise.length).toBe(1);
     expect(revise[0]!.input.eligible).toEqual(["finn@anima"]);
+    // a pull request that is waiting for its author outranks new work (start-work jobs use -10), so a begun change is finished first
+    expect(revise[0]!.input.priority).toBeGreaterThan(-10);
     expect(revise[0]!.input.workRef).toBe(`${workId}.d1d1d1d1d1d1`);
     expect(revise[0]!.input.target).toEqual({ repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD1 });
     expect(store.getWork(workId)!.state).toBe("revising");
