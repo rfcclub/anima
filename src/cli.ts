@@ -1032,7 +1032,7 @@ function usage(): never {
     '  anima beam <agent> --content "<text>" [--source <source>] [--keywords a,b] [--session <id>]',
     '  anima mode [chatting|programming|image|private|philosophy|creative]',
     '  anima status',
-    '  anima work recover <workId> --base <full SHA> [--caps key=value ...]',
+    '  anima work recover <workId> --base <full SHA> [--caps key=value ...] [--quarantine <path> ...]',
     '  anima work retry-revise <workId> --job <failed-job-id> --head <full-sha> [--reviewer <login> ...]',
     '  anima seed <agent> <path>',
     '  anima restart [--dev-only]',
