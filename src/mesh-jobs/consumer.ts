@@ -91,6 +91,15 @@ export class MeshJobConsumer {
     this.log = options.log ?? (() => {});
   }
 
+  /**
+   * The agents this process records as working right now: a worker is in here from the moment its tick starts until
+   * the claimed job finishes (rfcclub/anima#736). Never self-reported, so the reconciler can tell a busy reviewer
+   * from a free one.
+   */
+  busyAgents(): string[] {
+    return [...this.busy];
+  }
+
   /** Resolves when every job started by this tick has finished. */
   async tick(): Promise<void> {
     await Promise.all(this.options.workers.map((worker) => this.tickWorker(worker)));

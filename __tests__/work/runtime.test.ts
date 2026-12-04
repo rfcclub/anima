@@ -202,3 +202,62 @@ test("through the runtime, the configured deadline applies and the silent review
   expect(contacts).toEqual(["cleo-anima-1@mac", "loop-anima-1@mac"]);
   store.close();
 });
+
+test("the runtime hands the process's busy agents to the reconciler, so a review job names the ready reviewers (rfcclub/anima#736)", async () => {
+  const reviewers = [
+    { agent: "cleo", meshId: "cleo-anima-1@mac", login: "cleo-gotako[bot]" },
+    { agent: "pia", meshId: "pia-anima-1@mac", login: "pia-gotako[bot]" },
+    { agent: "rio", meshId: "rio-anima-1@mac", login: "rio-gotako[bot]" },
+  ];
+  const multi: MeshJobsWorkConfig = { ...config, reviewers };
+  const oldHead = "a".repeat(40);
+  const newHead = "b".repeat(40);
+  const run = async (busyAgents: string[]) => {
+    const store = WorkStore.open(":memory:", { rootBase: "/w" });
+    const w = store.createWork({ repo: "a/x", issue: 4, approvedDigest: "d9d9d9d9d9d9", config: loadWorkConfig({ author: "finn" }) }).work;
+    store.recordPullRequest(w.workId, { number: 12, head: oldHead, url: "u" });
+    store.setState(w.workId, "in-review");
+    const jobs: Array<Record<string, never>> = [];
+    const deps = {
+      ...fakes(store),
+      workGithub: {
+        findPullRequest: async () => null,
+        pullRequest: async () => ({
+          repo: "a/x", number: 12, url: "u", state: "open" as const, merged: false, headSha: newHead,
+          headRef: w.branch, baseRef: "master", body: "Closes #4", authorLogin: "finn-gotako[bot]", mergeable: true,
+        }),
+        // cleo holds a standing change request on this pull request
+        reviews: async () => [
+          { id: 1, state: "CHANGES_REQUESTED", commitId: oldHead, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "t", body: "fix it" },
+        ],
+      },
+      // The consumer's own busy set names agents, not Mesh IDs: the mapping goes through the configured reviewers.
+      enqueuer: { enqueue: async (input: Record<string, never>) => { jobs.push(input); return { id: "j" }; }, confirm: async () => {} },
+      busyAgents: () => busyAgents,
+    };
+    const { reconciler } = buildWorkRuntime(multi, deps as never);
+    await reconciler.tick();
+    const event = store.listEvents(w.workId).filter((e) => e.kind === "review-assignment").at(-1)!;
+    const detail = event.detail as {
+      chosen: Array<{ meshId: string; level: number; reserved?: true }>;
+      skipped: Array<{ meshId: string; level: number }>;
+    };
+    const result = { job: jobs.at(-1) as Record<string, never> | undefined, detail };
+    store.close();
+    return result;
+  };
+
+  // A busy change-request holder keeps a reserved slot; a busy ordinary reviewer is level 3; the free
+  // independent reviewer takes the other slot.
+  const { job, detail } = await run(["cleo", "pia"]);
+  expect(job!.eligible).toEqual(["cleo-anima-1@mac", "rio-anima-1@mac"]);
+  expect(detail.chosen.find((c) => c.meshId === "cleo-anima-1@mac")).toMatchObject({ level: 1, reserved: true });
+  expect(detail.chosen.find((c) => c.meshId === "rio-anima-1@mac")).toMatchObject({ level: 2 });
+  expect(detail.skipped.find((s) => s.meshId === "pia-anima-1@mac")).toMatchObject({ level: 3 });
+
+  // With nobody busy from the process record the holder is free, so it is asked first with no reserved slot.
+  const free = await run([]);
+  expect(free.job!.eligible[0]).toBe("cleo-anima-1@mac");
+  expect(free.detail.chosen.find((c) => c.meshId === "cleo-anima-1@mac")).toMatchObject({ level: 1 });
+  expect(free.detail.chosen.find((c) => c.meshId === "cleo-anima-1@mac")!.reserved).toBeUndefined();
+});
