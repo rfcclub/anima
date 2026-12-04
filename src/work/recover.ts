@@ -1,6 +1,7 @@
 import { lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkCaps } from "./config";
+import { planGeneratedCleanup, removePlannedGeneratedPaths } from "./generated-excludes";
 import { RecoveryTreeError, verifyRecoveryTree } from "./recovery-tree";
 import type { WorkRecord, WorkStore } from "./store";
 import type { TreeRead } from "./stops";
@@ -22,57 +23,110 @@ export async function recoverWork(
   const lock = acquireWorkLock(work.root);
   if (!lock) throw new Error("recovery refused: another supervisor holds the work lock");
   try {
-    return deps.store.recoverBlockedWork({
-      workId: work.workId, root: work.root, caps: input.caps, base,
-      check: (current) => {
-        try {
-          const session = deps.store.latestEndedSession(current.workId);
-          const stop = session && deps.store.getStop(session.sessionId);
-          if (!stop) throw new Error("checkpoint is unavailable");
-          const tree = join(current.root, "tree");
-          const head = deps.read(tree, ["rev-parse", "HEAD"]).trim().toLowerCase();
-          if (head !== stop.head.toLowerCase()) throw new RecoveryTreeError("tree head differs from the checkpoint");
-          if (head !== base) {
-            // A work-writable graft can make unrelated commits appear to be descendants.
-            try {
-              lstatSync(join(current.root, "git", "info", "grafts"));
-              throw new RecoveryTreeError("Git grafts prevent verifying the original base");
-            } catch (error) {
-              if (error instanceof RecoveryTreeError) throw error;
-              if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-                throw new RecoveryTreeError("Git history cannot be verified");
+    // The plan runs read-only; it records what it inspected so `apply` removes exactly that, after every check.
+    let inspected: { tree: string; head: string } | null = null;
+    // Set once `apply` has removed bytes. If the surrounding transaction then rolls back (a failed audit event,
+    // say), the work stays blocked but the deletion stands: SQLite cannot undo it, so the thrown error carries the
+    // receipt the rolled-back event cannot, and a retried recovery finds the tree already cleaned.
+    let cleaned: string[] | null = null;
+    // Read through a function so the compiler does not narrow the variable to `null`: it is assigned in `apply`.
+    const removedSoFar = (): string[] | null => cleaned;
+    try {
+      return deps.store.recoverBlockedWork({
+        workId: work.workId, root: work.root, caps: input.caps, base,
+        plan: (current) => {
+          try {
+            const session = deps.store.latestEndedSession(current.workId);
+            const stop = session && deps.store.getStop(session.sessionId);
+            if (!stop) throw new RecoveryTreeError("checkpoint is unavailable");
+            const tree = join(current.root, "tree");
+            const head = deps.read(tree, ["rev-parse", "HEAD"]).trim().toLowerCase();
+            if (head !== stop.head.toLowerCase()) throw new RecoveryTreeError("tree head differs from the checkpoint");
+            if (head !== base) {
+              // A work-writable graft can make unrelated commits appear to be descendants.
+              try {
+                lstatSync(join(current.root, "git", "info", "grafts"));
+                throw new RecoveryTreeError("Git grafts prevent verifying the original base");
+              } catch (error) {
+                if (error instanceof RecoveryTreeError) throw error;
+                if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+                  throw new RecoveryTreeError("Git history cannot be verified");
+                }
+              }
+              try {
+                deps.read(tree, ["merge-base", "--is-ancestor", base, head]);
+              } catch {
+                throw new RecoveryTreeError("the operator-supplied base is not an ancestor of the checkpoint, or history cannot be verified");
+              }
+              if (typeof current.prNumber !== "number" || !Number.isSafeInteger(current.prNumber) ||
+                  current.prNumber < 1 || !current.prHead || current.prHead.toLowerCase() !== head) {
+                throw new RecoveryTreeError("recorded PR head is missing or differs from the checkpoint");
+              }
+              const branch = `refs/heads/${current.branch}`;
+              let actualBranch: string;
+              let branchHead: string;
+              try {
+                actualBranch = deps.read(tree, ["symbolic-ref", "--quiet", "HEAD"]).trim();
+                branchHead = deps.read(tree, ["rev-parse", "--verify", `${branch}^{commit}`]).trim().toLowerCase();
+              } catch {
+                throw new RecoveryTreeError("work branch head cannot be verified");
+              }
+              if (actualBranch !== branch || branchHead !== head) {
+                throw new RecoveryTreeError("checkpoint is not the current work branch head");
               }
             }
-            try {
-              deps.read(tree, ["merge-base", "--is-ancestor", base, head]);
-            } catch {
-              throw new RecoveryTreeError("the operator-supplied base is not an ancestor of the checkpoint, or history cannot be verified");
-            }
-            if (typeof current.prNumber !== "number" || !Number.isSafeInteger(current.prNumber) ||
-                current.prNumber < 1 || !current.prHead || current.prHead.toLowerCase() !== head) {
-              throw new RecoveryTreeError("recorded PR head is missing or differs from the checkpoint");
-            }
-            const branch = `refs/heads/${current.branch}`;
-            let actualBranch: string;
-            let branchHead: string;
-            try {
-              actualBranch = deps.read(tree, ["symbolic-ref", "--quiet", "HEAD"]).trim();
-              branchHead = deps.read(tree, ["rev-parse", "--verify", `${branch}^{commit}`]).trim().toLowerCase();
-            } catch {
-              throw new RecoveryTreeError("work branch head cannot be verified");
-            }
-            if (actualBranch !== branch || branchHead !== head) {
-              throw new RecoveryTreeError("checkpoint is not the current work branch head");
-            }
+            // Read-only: plan which untracked host-generated paths recovery would remove, and validate the whole
+            // tree as it will look afterwards. Only the planned paths are hidden from the untracked check; every
+            // other check (index flags, attributes, hashes) still runs for real. Nothing is written yet.
+            const removed = planGeneratedCleanup(tree, deps.read);
+            const planned = new Set(removed);
+            const filtered: TreeRead = (at, args) => {
+              const output = deps.read(at, args);
+              return args[0] === "ls-files" && args.includes("--others")
+                ? output.split("\0").filter((path) => !planned.has(path)).join("\0")
+                : output;
+            };
+            verifyRecoveryTree(tree, head, filtered);
+            inspected = { tree, head };
+            return { ok: true as const, removed };
+          } catch (error) {
+            if (error instanceof RecoveryTreeError) return { ok: false as const, reason: `recovery refused: ${error.message}` };
+            return { ok: false as const, reason: "recovery refused: work tree, Git index, or checkpoint contents cannot be verified" };
           }
-          verifyRecoveryTree(tree, head, deps.read);
-        } catch (error) {
-          if (error instanceof RecoveryTreeError) return { ok: false, reason: `recovery refused: ${error.message}` };
-          return { ok: false, reason: "recovery refused: work tree, Git index, or checkpoint contents cannot be verified" };
-        }
-        return { ok: true };
-      },
-    });
+        },
+        apply: (removed) => {
+          // The plan proved the tree differs from the checkpoint only by these paths, so the removal below is the
+          // step that makes the unchanged check pass. If it still refuses, the paths already removed are named in
+          // the refusal: SQLite cannot undo a deletion, so the operator gets the receipt no event could carry.
+          let removedHere: string[] = [];
+          try {
+            if (!inspected) throw new RecoveryTreeError("the tree was not inspected before cleanup");
+            const { tree, head } = inspected;
+            removedHere = removePlannedGeneratedPaths(tree, removed);
+            // Recorded before the checks below, and before the surrounding transaction can roll back.
+            cleaned = removedHere;
+            verifyRecoveryTree(tree, head, deps.read);
+            return { ok: true as const, removedGenerated: removedHere };
+          } catch (error) {
+            const detail = error instanceof RecoveryTreeError
+              ? error.message : "work tree generated files cannot be removed";
+            const receipt = removedHere.length
+              ? ` (removed generated paths: ${removedHere.slice(0, 20).join(", ")}${removedHere.length > 20 ? ", ..." : ""})`
+              : " (nothing was removed)";
+            return { ok: false as const, reason: `recovery refused: ${detail}${receipt}` };
+          }
+        },
+      });
+    } catch (error) {
+      // A rollback after a successful cleanup leaves no event: the error must carry the receipt instead.
+      const removedList = removedSoFar();
+      if (removedList?.length) {
+        const listed = removedList.slice(0, 20).join(", ") + (removedList.length > 20 ? ", ..." : "");
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error(`${detail} (removed generated paths: ${listed}; the work stays blocked and a retried recovery finds them gone)`);
+      }
+      throw error;
+    }
   } finally {
     lock.release();
   }

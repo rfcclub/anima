@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import { issueDigest12 } from "./approval";
 import { baseForRepo } from "./config";
-import { readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { authorActorFor, authorActorsByAgent, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { isCleanStopStatus } from "./generated-excludes";
 import { verifyRecoveryTree } from "./recovery-tree";
 import type { WorkStore } from "./store";
 import type { TreeRead } from "./stops";
@@ -52,7 +53,7 @@ export async function requestRevisionRetry(deps: {
     const session = deps.store.latestEndedSession(work.workId);
     const stop = session && deps.store.getStop(session.sessionId);
     if (!session || !stop || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
-        stop.head.toLowerCase() !== head || stop.status.trim() !== "") {
+        stop.head.toLowerCase() !== head || !isCleanStopStatus(stop.status)) {
       throw new Error("retry refused: no matching trusted stopped checkpoint");
     }
     const tree = join(work.root, "tree");
@@ -72,12 +73,14 @@ export async function requestRevisionRetry(deps: {
       throw new Error("retry refused: issue approval digest changed");
     }
     const pr = await deps.github.pullRequest(work.repo, work.prNumber!);
-    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(deps.config.repoBases, deps.config.base, work.repo), authorActor: deps.config.authorActor });
+    const authorActor = authorActorFor(authorActorsByAgent(deps.config), work.author);
+    if (!authorActor) throw new Error(`retry refused: the work's author ${work.author} has no GitHub actor`);
+    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(deps.config.repoBases, deps.config.base, work.repo), authorActor });
     if (!verdict.ok || pr.number !== work.prNumber || pr.state !== "open" || pr.merged || pr.headSha.toLowerCase() !== head) {
       throw new Error("retry refused: pull request provenance or head changed");
     }
     const reading = readReviews(await deps.github.reviews(work.repo, pr.number), {
-      head, authorActor: deps.config.authorActor,
+      head, authorActor,
       reviewerLogins: [...deps.config.reviewers.map((reviewer) => reviewer.login), ...reviewers],
     });
     const standing = new Set(reading.standingChanges.map((review) => review.authorLogin.toLowerCase()));

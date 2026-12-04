@@ -200,6 +200,27 @@ describe("stop records (cartridge-worker-dispatch S5)", () => {
     expect([unreadable.trusted, unreadable.head, unreadable.status]).toEqual([false, "unavailable", "unavailable"]);
   });
 
+  test("generated-files-raw-checkpoint: a stop records the raw status, so a later generated file still refuses continuation (anima#711)", () => {
+    const config = loadWorkConfig({ caps: { maxSessions: 10, workWallMs: 120 * 60_000 } });
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config, workId: WORK }).work;
+    const r = store.reserveSession(WORK, { jobId: "j", claimId: "c1" });
+    if (!r.ok) throw new Error(r.reason);
+    store.closeSession(r.session.sessionId, { iterations: 1, execMs: 1, stopCause: "max_reached" });
+    const read = tree(HEAD, "?? node_modules/x/i.js\n?? tsconfig.tsbuildinfo\n M a.ts\n");
+    const stop = createStopRecorder({ store, read })({
+      work, session: store.getSession(r.session.sessionId)!, adapter: "loop", stopCause: "max_reached",
+      cessation: "proven", leaseHeld: true, generationCurrent: true,
+    });
+    // The checkpoint is the raw status: nothing is dropped from it, so continuation stays as strict as before.
+    expect([stop.trusted, stop.status]).toEqual([true, "?? node_modules/x/i.js\n?? tsconfig.tsbuildinfo\n M a.ts\n"]);
+    expect(checkContinuation(store, work, read)).toEqual({ ok: true });
+    // A generated path written after the stop is a tree change like any other: it refuses continuation, and only
+    // explicit operator recovery may drop it.
+    const later = checkContinuation(store, work, tree(HEAD, "?? node_modules/x/i.js\n?? tsconfig.tsbuildinfo\n?? a.pyc\n M a.ts\n"));
+    expect(later.ok).toBe(false);
+    if (!later.ok) expect(later.reason).toContain("does not match");
+  });
+
   test("interrupted-after-crash: a recovered session gets one interrupted record; an external-adapter session blocks its work", () => {
     store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
     const r = store.reserveSession(WORK, { jobId: "j", claimId: "c1" });

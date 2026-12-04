@@ -14,6 +14,7 @@ import { LeaseLostError, type MeshClaim, type MeshJob } from "../mesh-jobs/clien
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
 import { issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
+import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
 import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, type StopInput } from "./stops";
@@ -605,7 +606,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           // The answer may have come after the lease or generation went: neither a block nor a report is ours then.
           await settledGuard();
           if (!evidence.ok) {
-            return blockWork(work.workId, `publish fallback produced no verified pull request: ${evidence.reason}`);
+            return blockWork(work.workId, `${PUBLISH_FALLBACK_NO_PR_PREFIX}${evidence.reason}`);
           }
           if (fallback.host) {
             // SC-028: the pull request exists; failing to note who published it must not undo that.
@@ -642,7 +643,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           if (hasPublishedPr === true) {
             const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
             await settledGuard();
-            if (!evidence.ok) return blockWork(work.workId, `no verified pull request: ${evidence.reason}`);
+            if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
             store.setState(work.workId, "in-review");
             store.appendEvent(work.workId, "job-reported", { jobId: job.id, type: job.type });
             if (job.type === "start-work") store.setStartJob(work.workId, job.id);
@@ -714,7 +715,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           await settledGuard();
           const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
           await settledGuard(); // the answer may have come after the lease or generation went
-          if (!evidence.ok) return blockWork(work.workId, `no verified pull request: ${evidence.reason}`);
+          if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
           store.setState(work.workId, "in-review");
           store.appendEvent(work.workId, "job-reported", { jobId: job.id, type: job.type });
           if (job.type === "start-work") store.setStartJob(work.workId, job.id);

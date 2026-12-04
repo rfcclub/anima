@@ -1511,7 +1511,7 @@ describe("host-observed deadline recovery", () => {
     expect(session.stopCause).toBe("deadline");
     expect(stop).toMatchObject({ stopCause: "deadline", cessation: "proven", trusted: true });
     store.setState(work.workId, "blocked", "operator review");
-    const recovered = store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {}, check: () => ({ ok: true }) });
+    const recovered = store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {}, plan: () => ({ ok: true, removed: [] }), apply: () => ({ ok: true, removedGenerated: [] }) });
     expect(recovered.state).toBe("checkpointed");
   });
 
@@ -1519,7 +1519,7 @@ describe("host-observed deadline recovery", () => {
     const { work, session, stop } = await runDeadline({ cessation: "unproven" });
     expect(session.stopCause).toBe("interrupted");
     expect(stop.trusted).toBe(false);
-    expect(() => store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {}, check: () => ({ ok: true }) })).toThrow();
+    expect(() => store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {}, plan: () => ({ ok: true, removed: [] }), apply: () => ({ ok: true, removedGenerated: [] }) })).toThrow();
   });
 
   test("heartbeat lease loss settling after deadline does not yield a trusted deadline", async () => {

@@ -8,8 +8,9 @@
  * review job per head and one revise job per head.
  */
 
+import { HIGH_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
-import { anyCurrentChangeRequest, checksGreen, decideAcceptance, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGreen, decideAcceptance, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo } from "./evidence";
@@ -37,8 +38,6 @@ export interface ReconcilerConfig {
   base: string;
   /** Per-repository base branches (anima #372); a repository without an entry uses `base`. */
   repoBases?: Record<string, string>;
-  /** GitHub login the author's pull requests and reviews carry (from the trusted authors map). */
-  authorActor: string;
   /** Mesh IDs of the author; excluded from review jobs and the only ones eligible for revise jobs. */
   authorMeshIds: string[];
   /**
@@ -46,6 +45,12 @@ export interface ReconcilerConfig {
    * pinned to. Absent: every `authorMeshIds` entry is eligible, as with a single author.
    */
   authorMeshIdByAgent?: Record<string, string>;
+  /**
+   * The GitHub actor of each author agent (`authorActorsByAgent`): the login its pull requests and reviews carry. A
+   * work is verified, and its author's own reviews are told apart from reviewers', against the actor of the author it is
+   * pinned to. A pinned author missing from the map fails closed.
+   */
+  authorActorByAgent: Record<string, string>;
   reviewers: Array<{ agent: string; meshId: string; login: string }>;
   /** Outside reviewers whose standing change request starts a revise; never counted as approvals. */
   externalReviewers?: string[];
@@ -81,7 +86,9 @@ export class Reconciler {
     // A writer whose lease or generation went while GitHub answered must not record the PR or queue a review.
     await options.guard?.();
     if (!pr) return { ok: false, reason: `no pull request from branch ${work.branch}` };
-    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor: config.authorActor });
+    const authorActor = this.authorActorFor(work);
+    if (!authorActor) return { ok: false, reason: `the work's author ${work.author} has no GitHub actor` };
+    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
     if (!verdict.ok) return { ok: false, reason: verdict.reason };
     // Decided by the kind of session that ran, not by the work's state: closing the session has already moved
     // the state on from `revising` by the time the evidence is collected.
@@ -102,6 +109,12 @@ export class Reconciler {
         } catch (error) {
           this.log("error", "work observation failed", { workId: work.workId, error: errorText(error) });
         }
+      } else if (work.state === "blocked" && isActorMismatchBlock(work.blockedReason)) {
+        try {
+          await this.recheckActorMismatch(work);
+        } catch (error) {
+          this.log("error", "work actor re-check failed", { workId: work.workId, error: errorText(error) });
+        }
       }
     }
     await this.runOutbox();
@@ -121,12 +134,13 @@ export class Reconciler {
       return;
     }
     if (work.state !== "in-review") return;
+    const authorActor = this.requireAuthorActor(work);
     const reviews = await github.reviews(work.repo, work.prNumber!);
     const reviewerLogins = config.reviewers.map((r) => r.login);
-    const reading = readReviews(reviews, { head: pr.headSha, authorActor: config.authorActor, reviewerLogins });
+    const reading = readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins });
     // A listed outside reviewer can ask for changes (it starts a revise) but never approves for the merge.
     const standingChanges = (config.externalReviewers?.length ?? 0) > 0
-      ? readReviews(reviews, { head: pr.headSha, authorActor: config.authorActor, reviewerLogins: [...reviewerLogins, ...config.externalReviewers!] }).standingChanges
+      ? readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins: [...reviewerLogins, ...config.externalReviewers!] }).standingChanges
       : reading.standingChanges;
     if (standingChanges.length > 0) {
       const key = `revise:${work.workId}@${pr.headSha}`;
@@ -140,7 +154,7 @@ export class Reconciler {
       }
       return;
     }
-    const externalChange = anyCurrentChangeRequest(reviews, { head: pr.headSha, authorActor: config.authorActor });
+    const externalChange = anyCurrentChangeRequest(reviews, { head: pr.headSha, authorActor });
     if (externalChange) {
       this.log("info", "work merge blocked by a standing change request", {
         workId: work.workId, number: pr.number, reviewer: externalChange.authorLogin,
@@ -186,7 +200,7 @@ export class Reconciler {
     const { store, github, config } = this.deps;
     const reviews = pr.merged ? await github.reviews(work.repo, work.prNumber!) : [];
     const decision = decideAcceptance(pr, reviews, {
-      head: pr.headSha, authorActor: config.authorActor, reviewerLogins: config.reviewers.map((r) => r.login),
+      head: pr.headSha, authorActor: this.requireAuthorActor(work), reviewerLogins: config.reviewers.map((r) => r.login),
     });
     if (decision.kind === "blocked") {
       store.setState(work.workId, "blocked", decision.reason);
@@ -204,9 +218,7 @@ export class Reconciler {
   }
 
   private queueReview(work: WorkRecord, number: number, head: string): void {
-    this.deps.store.enqueueOutbox({
-      key: `review:${work.workId}:${number}@${head}`, workId: work.workId, purpose: "review", payload: { repo: work.repo, number, head },
-    });
+    this.deps.store.enqueueOutbox({ ...reviewOperation(work, number, head), workId: work.workId, purpose: "review" });
   }
 
   private async runOutbox(): Promise<void> {
@@ -247,9 +259,11 @@ export class Reconciler {
     const target = { repo: payload.repo, kind: "pr", number: payload.number, headSha: payload.head };
     const expiresAt = this.now() + DAY_MS;
     if (entry.purpose === "review") {
+      const high = await this.highPriority(payload.repo, payload.number);
       await mesh.enqueue({
         type: "review", target, slots: Math.min(2, config.reviewers.length), eligible: config.reviewers.map((r) => r.meshId),
-        excluded: config.authorMeshIds, expiresAt, idempotencyKey: `review:work:${work.workId}:${payload.number}@${payload.head}`,
+        excluded: config.authorMeshIds, ...(high ? { priority: HIGH_PRIORITY } : {}),
+        expiresAt, idempotencyKey: `review:work:${work.workId}:${payload.number}@${payload.head}`,
       });
     } else if (entry.purpose === "revise") {
       const pinned = config.authorMeshIdByAgent?.[work.author];
@@ -264,19 +278,22 @@ export class Reconciler {
         throw new Error("retry refused: the producer identity is missing");
       }
       const port = session ?? mesh;
+      // Read before the validation below: its final state check must stay the last remote read before the enqueue.
+      const high = await this.highPriority(payload.repo, payload.number);
       if (retry) {
         if (work.state !== "checkpointed" || work.repo !== payload.repo || work.prNumber !== payload.number ||
             !work.prHead || work.prHead.toLowerCase() !== payload.head.toLowerCase()) {
           throw new Error("retry refused: work state or recorded PR head changed");
         }
         const pr = await this.deps.github.pullRequest(work.repo, payload.number);
-        const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor: config.authorActor });
+        const authorActor = this.requireAuthorActor(work, "retry refused");
+        const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
         if (!verdict.ok || pr.state !== "open" || pr.merged || pr.headSha.toLowerCase() !== payload.head.toLowerCase()) {
           throw new Error("retry refused: the verified pull request or its head changed");
         }
         const extra = payload.reviewers ?? [];
         const reading = readReviews(await this.deps.github.reviews(work.repo, payload.number), {
-          head: payload.head, authorActor: config.authorActor,
+          head: payload.head, authorActor,
           reviewerLogins: [...config.reviewers.map((reviewer) => reviewer.login), ...extra],
         });
         const standing = new Set(reading.standingChanges.map((review) => review.authorLogin.toLowerCase()));
@@ -308,16 +325,67 @@ export class Reconciler {
         }
       }
       await port.enqueue({
-        type: "revise", target, slots: 1, eligible: reviseEligible, priority: REVISE_PRIORITY, expiresAt,
+        type: "revise", target, slots: 1, eligible: reviseEligible, priority: high ? HIGH_PRIORITY : REVISE_PRIORITY, expiresAt,
         workRef: `${work.workId}.${work.approvedDigest.slice(0, 12)}`,
         idempotencyKey: retry ? entry.key : `revise:work:${work.workId}@${payload.head}`,
       });
     }
   }
 
+  /** Whether the pull request carries orca:high-priority. A label that cannot be read never holds a job back. */
+  private async highPriority(repo: string, number: number): Promise<boolean> {
+    try {
+      return hasHighPriority((await this.deps.github.pullRequest(repo, number)).labels);
+    } catch (error) {
+      this.log("error", "high-priority label unreadable; default priority used", { repo, number, error: errorText(error) });
+      return false;
+    }
+  }
+
+  /** The GitHub actor of the agent the work is pinned to, or null when there is no mapping for it. */
+  private authorActorFor(work: WorkRecord): string | null {
+    return authorActorFor(this.deps.config.authorActorByAgent, work.author);
+  }
+
+  private requireAuthorActor(work: WorkRecord, refusal = "the work's author has no GitHub actor"): string {
+    const actor = this.authorActorFor(work);
+    if (!actor) throw new Error(`${refusal}: ${work.author} has no GitHub actor`);
+    return actor;
+  }
+
+  /**
+   * A work blocked only because its pull request carried a different actor than expected: re-read the pull request
+   * and verify it against the pinned author's own actor. Only an open, unmerged one that verifies moves the work back
+   * to review, with its review queued in the outbox in the same transaction; and only if the work did not change while
+   * GitHub answered. Anything else leaves the work blocked, with no repeated churn.
+   */
+  private async recheckActorMismatch(work: WorkRecord): Promise<void> {
+    const { store, github, config } = this.deps;
+    const authorActor = this.authorActorFor(work);
+    if (!authorActor) return;
+    const pr = await github.findPullRequest(work.repo, work.branch);
+    // The state, the merge flag and the head come from this one GitHub read, taken before the transaction below; GitHub
+    // cannot be read inside it. A pull request closed or merged after this read is handled by the normal in-review
+    // reconciliation (`observe` settles it).
+    if (!pr || pr.state !== "open" || pr.merged) return;
+    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
+    if (!verdict.ok) return;
+    const recovered = store.recoverActorMismatch({
+      expected: work,
+      pr: { number: pr.number, head: pr.headSha, url: pr.url },
+      review: reviewOperation(work, pr.number, pr.headSha),
+    });
+    if (!recovered) this.log("info", "work changed during the actor re-check; left as it is", { workId: work.workId });
+  }
+
   private log(level: "info" | "error", message: string, fields?: Record<string, unknown>): void {
     this.deps.log?.(level, message, fields);
   }
+}
+
+/** The outbox key and payload of the review operation for one head of a work's pull request. */
+function reviewOperation(work: WorkRecord, number: number, head: string): { key: string; payload: { repo: string; number: number; head: string } } {
+  return { key: `review:${work.workId}:${number}@${head}`, payload: { repo: work.repo, number, head } };
 }
 
 function errorText(error: unknown): string {

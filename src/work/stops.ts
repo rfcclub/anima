@@ -60,6 +60,8 @@ export function createStopRecorder(deps: { store: WorkStore; read: TreeRead }): 
     let status: string;
     try {
       head = deps.read(treeOf(input.work), HEAD_ARGS).trim();
+      // The raw status is the checkpoint (anima#711): host-generated paths are filtered only on the explicit
+      // operator paths (recovery and retry), never in the normal continuation gate.
       status = deps.read(treeOf(input.work), STATUS_ARGS);
     } catch {
       return deps.store.recordStop({ ...base, head: "unavailable", status: "unavailable", trusted: false });
@@ -125,7 +127,9 @@ export function checkContinuation(store: WorkStore, work: WorkRecord, read: Tree
     return { ok: true };
   }
   if (head !== latest.head) return { ok: false, reason: `recovery needed: the tree head ${head} does not match the checkpoint ${latest.head}` };
-  if (status !== latest.status) return { ok: false, reason: "recovery needed: the tree status does not match the checkpoint" };
+  if (status !== latest.status) {
+    return { ok: false, reason: "recovery needed: the tree status does not match the checkpoint" };
+  }
   return { ok: true };
 }
 
