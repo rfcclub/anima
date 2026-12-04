@@ -543,7 +543,7 @@ export class WorkStore {
     adapter?: string,
     graceMs = 0,
     /** A switch always carries the alternate's caps, so the work record never keeps the old profile's limits. */
-    switchTo?: { profile: string; provider: string; model: string; reason: string; caps: WorkCaps },
+    switchToInput?: { profile: string; provider: string; model: string; reason: string; caps: WorkCaps },
     profileCap?: number,
     providerCap?: number,
     /** The profile and provider the session is about to reserve. A work created before profiles existed has no
@@ -555,6 +555,15 @@ export class WorkStore {
       const w = this.getWork(workId);
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
+      let switchTo = switchToInput;
+      // The caller decides the switch outside this transaction; two claims can both read "no switch yet" and
+      // both pass one here. The switch is once per work, so it is re-checked where the write happens: a work
+      // that already switched keeps the pair it moved to, whatever this caller computed.
+      if (switchTo && this.db
+        .query("SELECT 1 AS one FROM work_events WHERE work_id = ? AND kind = 'profile-switch' LIMIT 1")
+        .get(workId)) {
+        switchTo = undefined;
+      }
       // A full profile never blocks the work: it stays queued and spends no session (issue #740).
       const profile = switchTo?.profile ?? target.profile ?? w.profile;
       if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile) >= profileCap) {

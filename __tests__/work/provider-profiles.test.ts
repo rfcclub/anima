@@ -334,6 +334,29 @@ describe("review follow-ups (issue #740)", () => {
     expect(s.reserveSession(c.workId, { jobId: "j3", claimId: "c3" }, undefined, 0, undefined, undefined, 1).ok).toBe(true);
   });
 
+  test("a second claim cannot switch a work that already switched", () => {
+    const s = open();
+    const config = loadWorkConfig({
+      profiles: { defaultProfile: "steady", profiles: {
+        steady: { provider: "alpha", model: "alpha-1" },
+        quick: { provider: "beta", model: "beta-2", alternate: "steady" },
+      } },
+    });
+    const w = s.createWork({ repo: "example/repo", issue: 70, approvedDigest: "f".repeat(12), config, profile: "quick" }).work;
+    const alt = { profile: "steady", provider: "alpha", model: "alpha-1", reason: "2 consecutive provider_error sessions",
+      caps: s.getWork(w.workId)!.caps };
+    // First claim switches and runs.
+    const first = s.reserveSession(w.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, alt);
+    expect(first.ok).toBe(true);
+    s.closeSession(first.session!.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
+    // A stale second claim computed the same switch from a read taken before the first one: it must not add a
+    // second profile-switch event, and it must not move the work back.
+    const second = s.reserveSession(w.workId, { jobId: "j2", claimId: "c2" }, undefined, 0, alt);
+    expect(second.ok).toBe(true);
+    expect(s.listEvents(w.workId).filter((e) => e.kind === "profile-switch")).toHaveLength(1);
+    expect(s.getWork(w.workId)!.profile).toBe("steady");
+  });
+
   test("an alternate that names a provider whose pool is full waits instead of switching", () => {
     const s = open();
     const config = loadWorkConfig({
