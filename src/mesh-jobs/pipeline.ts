@@ -540,6 +540,7 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
   let dispatched = 0;
   let eligible = 0;
   const logged = new Set<string>();
+  const polledRepos: string[] = [];
 
   const polled: Array<{ repo: string; issue: GitHubIssue }> = [];
   for (const repo of config.repos) {
@@ -568,6 +569,7 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
       log("error", "intent dispatch poll returned invalid JSON", { repo });
       continue;
     }
+    polledRepos.push(repo);
     eligible += issues.length;
     for (const issue of issues) polled.push({ repo, issue });
   }
@@ -588,14 +590,12 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
         ...(hasHighPriority(issue.labels) ? { priority: HIGH_PRIORITY } : {}),
       }));
       if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt)) dispatched += 1;
-      // A replay returns the job from its first poll with that poll's original createdAt, which is always before
-      // this poll started, so a restarted dispatcher cannot report an old job as a new dispatch. The in-poll set
-      // also stops a gateway that hands back the same job twice from producing two lines. A job created while the
-      // gateway clock lags silently loses its line: no line is better than a line that claims nothing happened.
-      if ((job.state === "queued" || job.state === "reported") && createdInThisPoll(job, startedAt) && !logged.has(job.id)) {
+      // This is the same timestamp heuristic used for the cap, not proof of creation: a rapid restart or clock
+      // skew may classify a replay as fresh. An authoritative distinction requires a gateway response field.
+      if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt) && !logged.has(job.id)) {
         logged.add(job.id);
-        log("info", "intent review dispatched", {
-          repo, issue: issue.number, jobId: job.id, revision, createdAt: job.createdAt,
+        log("info", "intent review dispatch observed (approximate)", {
+          repo, issue: issue.number, jobId: job.id, revision, createdAt: job.createdAt, freshness: "approximate",
         });
       }
     } catch (error) {
@@ -603,7 +603,7 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
     }
   }
   // One heartbeat per poll so an operator can see that the poll ran and which intents are waiting for review.
-  log("info", "intent review poll", { repos: config.repos, eligible, dispatched });
+  log("info", "intent review poll", { repos: polledRepos, eligible, dispatched, freshness: "approximate" });
   return dispatched;
 }
 
@@ -741,15 +741,7 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** A replayed enqueue returns the existing job with its original createdAt; only a fresh job spends the cap. */
+/** Approximate freshness for the cap; a replay within the window or clock skew can count as fresh. */
 export function freshJob(job: { createdAt?: number }, startedAt: number): boolean {
   return typeof job.createdAt === "number" && job.createdAt >= startedAt - 5_000;
-}
-
-/**
- * True when the job cannot predate this poll, so this poll is the call that created it. A replay always carries the
- * createdAt of the poll that first enqueued it, which is earlier than every later poll start.
- */
-function createdInThisPoll(job: { createdAt?: number }, startedAt: number): boolean {
-  return typeof job.createdAt === "number" && job.createdAt >= startedAt;
 }

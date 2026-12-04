@@ -679,7 +679,7 @@ describe("intent review dispatch", () => {
     };
   }
 
-  test("two polls over the same revision log the dispatch once", async () => {
+  test("two well-separated polls over the same revision log one approximate observation", async () => {
     const logs = logLines();
     const queue = fakeQueue();
     const deps = {
@@ -693,10 +693,10 @@ describe("intent review dispatch", () => {
     expect(await dispatchIntentReviews(deps)).toBe(1);
     expect(await dispatchIntentReviews(deps)).toBe(0);
     expect(queue.jobs.size).toBe(1);
-    expect(logs.filter((line) => line.message === "intent review dispatched")).toHaveLength(1);
+    expect(logs.filter((line) => line.message === "intent review dispatch observed (approximate)")).toHaveLength(1);
   });
 
-  test("a changed revision logs one new dispatch line", async () => {
+  test("a changed revision logs an approximate observation for each revision", async () => {
     const logs = logLines();
     const queue = fakeQueue();
     let body = "body";
@@ -711,16 +711,15 @@ describe("intent review dispatch", () => {
     await dispatchIntentReviews(deps);
     body = "body edited";
     await dispatchIntentReviews(deps);
-    const dispatched = logs.filter((line) => line.message === "intent review dispatched");
+    const dispatched = logs.filter((line) => line.message === "intent review dispatch observed (approximate)");
     expect(dispatched).toHaveLength(2);
     expect(dispatched.map((line) => line.fields?.revision)).toEqual([
       intentRevision("issue 7", "body"), intentRevision("issue 7", "body edited"),
     ]);
   });
 
-  // The gateway replays the job from the earlier poll with its original createdAt, and that instant is always
-  // before this poll started, so a restart cannot make a replay look like a dispatch even seconds later.
-  test("a restart seconds later does not log the replayed job again", async () => {
+  // This deliberately records a limitation: a restart within the five-second window cannot distinguish a replay.
+  test("a rapid restart can log the same replay twice, explicitly as approximate", async () => {
     const logs = logLines();
     const queue = fakeQueue();
     // Each poll starts three seconds after the previous one; the replay keeps the job's first createdAt.
@@ -734,12 +733,34 @@ describe("intent review dispatch", () => {
 
     await dispatchIntentReviews(deps);
     await dispatchIntentReviews(deps);
-    await dispatchIntentReviews(deps);
     expect(queue.jobs.size).toBe(1);
-    expect(logs.filter((line) => line.message === "intent review dispatched")).toHaveLength(1);
+    const observations = logs.filter((line) => line.message === "intent review dispatch observed (approximate)");
+    expect(observations).toHaveLength(2);
+    expect(observations.map((line) => line.fields?.jobId)).toEqual(["job-1", "job-1"]);
+    expect(observations.every((line) => line.fields?.freshness === "approximate" && line.fields?.createdAt === 6_000)).toBe(true);
   });
 
-  test("the dispatch line carries no approximate-freshness claim", async () => {
+  test("a gateway clock five seconds fast can make replay appear fresh, without claiming exact creation", async () => {
+    const logs = logLines();
+    let clock = 100_000;
+    const job = { id: "job-skew", state: "queued", createdAt: 105_000 };
+    const deps = {
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async () => job as never },
+      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
+      now: () => clock,
+    };
+    await dispatchIntentReviews(deps);
+    clock += 3_000;
+    await dispatchIntentReviews(deps);
+    const observations = logs.filter((line) => line.message === "intent review dispatch observed (approximate)");
+    expect(observations).toHaveLength(2);
+    expect(observations.every((line) => line.fields?.jobId === "job-skew" && line.fields?.createdAt === 105_000
+      && line.fields?.freshness === "approximate")).toBe(true);
+  });
+
+  test("the observation line identifies its approximate freshness and gateway timestamp", async () => {
     const logs = logLines();
     const queue = fakeQueue();
     await dispatchIntentReviews({
@@ -750,10 +771,11 @@ describe("intent review dispatch", () => {
       now: () => queue.advance(300_000),
     });
 
-    const [line] = logs.filter((entry) => entry.message === "intent review dispatched");
-    expect(line!.fields).toEqual({
+    const [line] = logs.filter((entry) => entry.message === "intent review dispatch observed (approximate)");
+    expect(line).toBeDefined();
+    expect(line?.fields).toEqual({
       repo: "rfcclub/anima", issue: 7, jobId: "job-1",
-      revision: intentRevision("issue 7", "body"), createdAt: 600_000,
+      revision: intentRevision("issue 7", "body"), createdAt: 600_000, freshness: "approximate",
     });
   });
 
@@ -773,9 +795,29 @@ describe("intent review dispatch", () => {
     const summary = logs.filter((line) => line.message === "intent review poll");
     expect(summary).toHaveLength(2);
     expect(summary.map((line) => line.fields)).toEqual([
-      { repos: CONFIG.repos, eligible: 2, dispatched: 2 },
-      { repos: CONFIG.repos, eligible: 2, dispatched: 0 },
+      { repos: CONFIG.repos, eligible: 2, dispatched: 2, freshness: "approximate" },
+      { repos: CONFIG.repos, eligible: 2, dispatched: 0, freshness: "approximate" },
     ]);
+  });
+
+  test("summary includes only repos whose issues were listed and parsed", async () => {
+    const logs = logLines();
+    await dispatchIntentReviews({
+      config: { ...CONFIG, repos: ["example/good", "example/fail", "example/invalid"] },
+      work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async () => ({ id: "j", state: "queued", createdAt: 100_000 } as never) },
+      gh: async (args) => {
+        const repo = args[args.indexOf("--repo") + 1];
+        if (repo === "example/fail") throw new Error("unavailable");
+        return repo === "example/invalid" ? "not json" : JSON.stringify([issue(7, "body", ["orca:intent"])]);
+      },
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 100_000,
+    });
+    const [summary] = logs.filter((line) => line.message === "intent review poll");
+    expect(summary!.fields).toEqual({ repos: ["example/good"], eligible: 1, dispatched: 1, freshness: "approximate" });
+    expect(logs.some((line) => line.message === "intent dispatch poll failed")).toBe(true);
+    expect(logs.some((line) => line.message === "intent dispatch poll returned invalid JSON")).toBe(true);
   });
 
   test("a failing enqueue is logged as an error on every poll", async () => {
@@ -792,7 +834,7 @@ describe("intent review dispatch", () => {
     await dispatchIntentReviews(deps);
     await dispatchIntentReviews(deps);
     expect(logs.filter((line) => line.message === "intent review enqueue failed")).toHaveLength(2);
-    expect(logs.some((line) => line.message === "intent review dispatched")).toBe(false);
+    expect(logs.some((line) => line.message === "intent review dispatch observed (approximate)")).toBe(false);
   });
 });
 
