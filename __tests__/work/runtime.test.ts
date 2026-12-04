@@ -53,6 +53,7 @@ test("a runtime built without extra authors still pins a work's revise job to it
   const store = WorkStore.open(":memory:", { rootBase: "/w" });
   const head = "a".repeat(40);
   const enqueued: Array<Record<string, unknown>> = [];
+  // Fields included: the refusal names the author only there.
   const logs: string[] = [];
   const pr = { repo: "a/x", number: 12, url: "u", state: "open" as const, merged: false, headSha: head,
     headRef: "work/7-wx", baseRef: "master", body: "Closes #7", authorLogin: config.authorActor };
@@ -60,6 +61,7 @@ test("a runtime built without extra authors still pins a work's revise job to it
     authorType: "Bot", url: "u", submittedAt: "t", body: "please fix" }];
   const { reconciler } = buildWorkRuntime(config, {
     ...fakes(store, logs),
+    log: (_level: string, message: string, fields?: unknown) => { logs.push(`${message} ${JSON.stringify(fields ?? {})}`); },
     workGithub: { findPullRequest: async () => pr, pullRequest: async () => pr, reviews: async () => changes },
     enqueuer: { enqueue: async (input: Record<string, unknown>) => { enqueued.push(input); return { id: "j" }; },
       confirm: async () => {} },
@@ -70,14 +72,16 @@ test("a runtime built without extra authors still pins a work's revise job to it
   expect(runtimeConfig.authorMeshIdByAgent).toEqual({ finn: config.authorMeshId });
 
   // A work pinned to an author the pool no longer names gets no revise job at all: it is never offered to finn.
+  // Since #714/#721 such an author has no actor either, so the work is refused one gate earlier than the mesh-ID
+  // lookup — the observable promise is the same: no job, and nothing offered to the author that is left.
   const w = store.createWork({ repo: "a/x", issue: 7, approvedDigest: "d1d1d1d1d1d1",
     config: loadWorkConfig({ author: "jade" }) }).work;
   store.recordPullRequest(w.workId, { number: 12, head, url: "u" });
   store.setState(w.workId, "in-review");
   await reconciler.tick();
   expect(enqueued.filter((input) => input.type === "revise")).toEqual([]);
-  expect(store.listOutbox(w.workId).find((entry) => entry.purpose === "revise")!.status).toBe("pending");
-  expect(logs.join(" ")).toContain("no mesh ID");
+  expect(store.listOutbox(w.workId).filter((entry) => entry.purpose === "revise")).toEqual([]);
+  expect(logs.join(" ")).toContain("jade has no GitHub actor");
   store.close();
 });
 

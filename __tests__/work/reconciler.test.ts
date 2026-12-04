@@ -570,7 +570,9 @@ describe("revise cycle", () => {
 
     test("a revise job is never offered to every author when the pin cannot be resolved", async () => {
       // No author -> mesh ID map: the pinned author of this work cannot be named, so no revise job may be enqueued.
-      const unmapped: ReconcilerConfig = { ...config, authorMeshIds: ["finn@anima", "jade@anima"] };
+      // Spread `pool`, not `config`: since #714/#721 the work pinned to jade also needs jade's actor, and this test is
+      // about the mesh-ID refusal alone.
+      const unmapped: ReconcilerConfig = { ...pool, authorMeshIdByAgent: undefined };
       const { github, mesh } = await poolInReview();
       github.reviewList = [review()];
       const scoped = new Reconciler({ store, github, mesh, config: unmapped, now: () => clock });

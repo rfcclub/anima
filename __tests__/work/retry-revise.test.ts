@@ -169,7 +169,9 @@ describe("operator retry of a recovered revision", () => {
   test("a work paused during the last pull request read is not retried", async () => {
     enqueueRetry();
     const sent: Record<string, unknown>[] = [];
-    const mesh = { getJob: async () => priorJob(), enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; }, confirm: async () => {} };
+    // The retry rides the pinned producer's capability (#716): a mesh without one is refused before any remote read,
+    // which is why this fixture supplies it.
+    const mesh = retryMesh({ getJob: async () => priorJob(), enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; } });
     // An operator blocks the work while the second pull request read is in flight. Nothing may be enqueued after
     // the final state check, so that check has to come after every remote read, the priority label included.
     let reads = 0;
