@@ -73,7 +73,8 @@ class FakeGitHub implements WorkGitHub {
 }
 
 class FakeMesh implements MeshEnqueuer {
-  byKey = new Map<string, { id: string; input: Record<string, any> }>();
+  byKey = new Map<string, { id: string; input: Record<string, any>; producer: string }>();
+  producer = "enqueuer";
   failNext: "before" | "after" | null = null;
   failNewAfter = false;
   readError: Error | null = null;
@@ -86,7 +87,7 @@ class FakeMesh implements MeshEnqueuer {
     if (this.failNext === "before") { this.failNext = null; throw new Error("gateway down"); }
     let job = this.byKey.get(input.idempotencyKey);
     if (!job) {
-      job = { id: `job-${this.byKey.size + 1}`, input };
+      job = { id: `job-${this.byKey.size + 1}`, input, producer: this.producer };
       this.byKey.set(input.idempotencyKey, job);
       if (this.failNewAfter) { this.failNewAfter = false; throw new Error("new job response lost"); }
     }
@@ -100,13 +101,17 @@ class FakeMesh implements MeshEnqueuer {
     const job = [...this.byKey.values()].find((item) => item.id === id);
     if (!job) throw new Error("job not found");
     return {
-      id, enqueuer: "enqueuer", type: job.input.type, target: job.input.target,
+      id, enqueuer: job.producer, type: job.input.type, target: job.input.target,
       slots: job.input.slots, eligible: job.input.eligible, excluded: job.input.excluded,
-      state: "queued", expiresAt: job.input.expiresAt, createdAt: clock, claims: [],
+      state: "queued", expiresAt: job.input.expiresAt, createdAt: clock, claims: [], workRef: job.input.workRef,
       ...this.jobOverrides.get(id),
     };
   }
   async confirm(jobId: string) { if (this.confirmFails) throw new Error("gateway down"); this.confirmed.push(jobId); }
+  retrySession() {
+    const enqueuer = this.producer;
+    return { enqueuer, getJob: (id: string) => this.getJob(id), enqueue: (input: Record<string, unknown>) => this.enqueue(input) };
+  }
   jobs(type: string) { return [...this.byKey.values()].filter((j) => j.input.type === type); }
 }
 
@@ -313,10 +318,15 @@ describe("crashes around the review enqueue", () => {
     mesh.failNext = "after";
     await reconciler.tick();
     expect(store.listOutbox(workId)[0]!.status).toBe("pending");
+    expect(store.listOutbox(workId)[0]!.payload).toMatchObject({
+      dispatchBinding: { version: 1, producer: "enqueuer", key: expect.any(String) },
+    });
+    expect((store.listOutbox(workId)[0]!.payload as any).dispatchBinding.jobId).toBeUndefined();
     clock += 61_000; // past the retry time
     await reconciler.tick();
     expect(mesh.jobs("review").length).toBe(1);
     expect(store.listOutbox(workId)[0]!.status).toBe("done");
+    expect((store.listOutbox(workId)[0]!.payload as any).dispatchBinding.jobId).toBe(mesh.jobs("review")[0]!.id);
   });
 
   test("a gateway that is down is retried later, not hammered", async () => {
@@ -692,6 +702,154 @@ describe("revise cycle", () => {
 });
 
 describe("current-head reconciliation", () => {
+  test("actor-mismatch recovery preserves an earlier review's producer binding", async () => {
+    const { github, mesh, reconciler } = make();
+    const target = { repo: pr().repo, kind: "pr", number: 12, headSha: HEAD1 };
+    const dispatchKey = `review:work:${workId}:12@${HEAD1}`;
+    const prior = await mesh.enqueue({ type: "review", target, slots: 2, eligible: config.reviewers.map((r) => r.meshId),
+      excluded: config.authorMeshIds, expiresAt: clock + 60_000, idempotencyKey: dispatchKey });
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    const key = `review:${workId}:12@${HEAD1}`;
+    store.enqueueOutbox({ key, workId, purpose: "review", payload: {
+      repo: pr().repo, number: 12, head: HEAD1, bindingVersion: 1,
+      dispatchBinding: { version: 1, producer: "enqueuer", key: dispatchKey, jobId: prior.id },
+    } });
+    store.completeOutbox(key, "superseded");
+    store.setState(workId, "blocked", `${NO_VERIFIED_PR_PREFIX}pull request author is finn-gotako[bot], expected someone-else`);
+    github.prByBranch = pr();
+    const otherProducer = new FakeMesh();
+    (mesh as MeshEnqueuer).retrySession = () => ({
+      enqueuer: "other@mesh", getJob: (id) => otherProducer.getJob(id), enqueue: (input) => otherProducer.enqueue(input),
+    });
+    await reconciler.tick();
+    expect(otherProducer.jobs("review")).toHaveLength(0);
+    expect(store.listOutbox(workId)[0]!.payload).toMatchObject({ dispatchBinding: { producer: "enqueuer", jobId: prior.id } });
+    expect(store.listOutbox(workId)[0]!.status).toBe("pending");
+  });
+
+  test.each(["blocked", "accepted"] as const)(
+    "a terminal local state %s prevents pending review and revise dispatch",
+    async (state) => {
+      const { mesh, reconciler } = make();
+      store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+      for (const purpose of ["review", "revise"] as const) {
+        store.enqueueOutbox({
+          key: `${purpose}:${workId}:12@${HEAD1}:terminal`,
+          workId, purpose, payload: { repo: pr().repo, number: 12, head: HEAD1 },
+        });
+      }
+      store.setState(workId, state);
+      await reconciler.tick();
+      expect(mesh.jobs("review")).toHaveLength(0);
+      expect(mesh.jobs("revise")).toHaveLength(0);
+    },
+  );
+
+  test.each(["review", "revise"] as const)(
+    "a head that moves during priority lookup cannot dispatch a stale %s",
+    async (purpose) => {
+      const { github, mesh, reconciler } = make();
+      store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+      store.enqueueOutbox({
+        key: `${purpose}:${workId}:12@${HEAD1}:priority-race`,
+        workId, purpose, payload: { repo: pr().repo, number: 12, head: HEAD1 },
+      });
+      let reads = 0;
+      github.pullRequest = async () => {
+        if (++reads === 2) github.current = pr({ headSha: HEAD2, labels: ["orca:high-priority"] });
+        return github.current;
+      };
+      await reconciler.tick();
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(mesh.jobs(purpose)).toHaveLength(0);
+      expect(store.listOutbox(workId).at(-1)!.status).toBe("superseded");
+    },
+  );
+
+  test.each(["review", "revise"] as const)("an unreadable final head leaves %s dispatch pending", async (purpose) => {
+    const { github, mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    store.enqueueOutbox({
+      key: `${purpose}:${workId}:12@${HEAD1}:final-read`,
+      workId, purpose, payload: { repo: pr().repo, number: 12, head: HEAD1 },
+    });
+    let reads = 0;
+    github.pullRequest = async () => {
+      if (++reads === 3) throw new Error("final head unavailable");
+      return github.current;
+    };
+    await reconciler.tick();
+    expect(mesh.jobs(purpose)).toHaveLength(0);
+    expect(store.listOutbox(workId).at(-1)).toMatchObject({ status: "pending", lastError: "final head unavailable" });
+  });
+
+  test.each([
+    ["review", { merged: undefined }], ["revise", { merged: undefined }],
+    ["review", { state: undefined }], ["revise", { state: undefined }],
+    ["review", { state: "open", merged: true }], ["revise", { state: "open", merged: true }],
+  ] as const)("malformed final pull-request state leaves %s dispatch pending", async (purpose, bad) => {
+    const { github, mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    store.enqueueOutbox({
+      key: `${purpose}:${workId}:12@${HEAD1}:malformed-final`,
+      workId, purpose, payload: { repo: pr().repo, number: 12, head: HEAD1 },
+    });
+    let reads = 0;
+    github.pullRequest = async () => ++reads === 3
+      ? { ...github.current, ...bad } as unknown as PullRequestInfo : github.current;
+    await reconciler.tick();
+    expect(mesh.jobs(purpose)).toHaveLength(0);
+    expect(store.listOutbox(workId).at(-1)!.status).toBe("pending");
+  });
+
+  test("an open but merged pull-request snapshot cannot accept work", async () => {
+    const { github, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    store.setState(workId, "in-review");
+    github.current = pr({ merged: true });
+    github.reviewList = [review({ state: "APPROVED" })];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("in-review");
+  });
+
+  test.each(["review", "revise"] as const)("a local work change during priority lookup prevents %s dispatch", async (purpose) => {
+    const { github, mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    store.enqueueOutbox({
+      key: `${purpose}:${workId}:12@${HEAD1}:local-race`,
+      workId, purpose, payload: { repo: pr().repo, number: 12, head: HEAD1 },
+    });
+    let reads = 0;
+    github.pullRequest = async () => {
+      if (++reads === 2) store.setState(workId, "blocked", "changed during lookup");
+      return github.current;
+    };
+    await reconciler.tick();
+    expect(mesh.jobs(purpose)).toHaveLength(0);
+    expect(store.listOutbox(workId).at(-1)!.status).toBe("pending");
+  });
+
+  test.each(["review", "revise"] as const)("work blocked during priority lookup resumes %s once", async (purpose) => {
+    const { github, mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    store.enqueueOutbox({
+      key: `${purpose}:${workId}:12@${HEAD1}:block-and-resume`,
+      workId, purpose, payload: { repo: pr().repo, number: 12, head: HEAD1, bindingVersion: 1 },
+    });
+    let reads = 0;
+    github.pullRequest = async () => {
+      if (++reads === 2) store.setState(workId, "blocked", "paused during lookup");
+      return github.current;
+    };
+    await reconciler.tick();
+    expect(mesh.jobs(purpose)).toHaveLength(0);
+    expect(store.listOutbox(workId).at(-1)!.status).toBe("pending");
+    store.setState(workId, "running");
+    await reconciler.tick();
+    await reconciler.tick();
+    expect(mesh.jobs(purpose)).toHaveLength(1);
+  });
+
   test("a checkpointed revision gets exactly one review for a moved head", async () => {
     const { github, mesh, reconciler } = make();
     store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
@@ -752,6 +910,254 @@ describe("current-head reconciliation", () => {
     expect(new Set(jobs.map((job) => job.input.idempotencyKey)).size).toBe(3);
   });
 
+  test("a returned expired review waits for an active claim, then replaces it once", async () => {
+    const { github, mesh, reconciler, restart } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    const earlier = mesh.jobs("review")[0]!;
+    const claim = {
+      id: "active-claim", jobId: earlier.id, worker: config.reviewers[0]!.meshId,
+      state: "active" as const, leaseExpiresAt: clock + 120_000, evidenceRef: null,
+    };
+    mesh.jobOverrides.set(earlier.id, { state: "expired", expiresAt: clock - 1, claims: [claim] });
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    github.current = pr();
+    await reconciler.tick();
+    expect(mesh.jobs("review").map((job) => job.input.target.headSha)).toEqual([HEAD1, HEAD2]);
+    expect(store.listOutbox(workId).at(-1)!.status).toBe("pending");
+    expect(store.listOutbox(workId).at(-1)!.lastError).toContain(config.reviewers[0]!.meshId);
+    expect(store.listOutbox(workId).at(-1)!.lastError).toContain("active");
+
+    mesh.jobOverrides.set(earlier.id, {
+      state: "expired", expiresAt: clock - 1, claims: [{ ...claim, state: "lost" }],
+    });
+    clock += config.retryBackoffMs;
+    await restart().tick();
+    await restart().tick();
+    expect(mesh.jobs("review").map((job) => job.input.target.headSha)).toEqual([HEAD1, HEAD2, HEAD1]);
+    expect(store.listOutbox(workId).at(-1)!.status).toBe("done");
+  });
+
+  test("a returned review with an inconsistent active claimant remains pending", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    const earlier = mesh.jobs("review")[0]!;
+    mesh.jobOverrides.set(earlier.id, {
+      claims: [
+        ...config.reviewers.map((reviewer, index) => ({
+          id: `failed-${index}`, jobId: earlier.id, worker: reviewer.meshId,
+          state: "failed" as const, leaseExpiresAt: clock - 1, evidenceRef: null,
+        })),
+        { id: "unexpected-active", jobId: earlier.id, worker: "other@anima",
+          state: "active" as const, leaseExpiresAt: clock + 120_000, evidenceRef: null },
+      ],
+    });
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    github.current = pr();
+    await reconciler.tick();
+    expect(mesh.jobs("review")).toHaveLength(2);
+    const pending = store.listOutbox(workId).filter((entry) => entry.status === "pending");
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.lastError).toContain("active claim");
+    expect(pending[0]!.lastError).toContain("other@anima");
+    expect(pending[0]!.lastError).toContain("active");
+  });
+
+  test("a returned review whose prior claim ended gets one replacement", async () => {
+    const { github, mesh, reconciler, restart } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    const earlier = mesh.jobs("review")[0]!;
+    const claim = {
+      id: "finished-claim", jobId: earlier.id, worker: config.reviewers[0]!.meshId,
+      state: "active" as const, leaseExpiresAt: clock + 120_000, evidenceRef: null,
+    };
+    mesh.jobOverrides.set(earlier.id, { state: "expired", expiresAt: clock - 1, claims: [claim] });
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    mesh.jobOverrides.set(earlier.id, {
+      state: "expired", expiresAt: clock - 1, claims: [{ ...claim, state: "lost" }],
+    });
+    github.current = pr();
+    await reconciler.tick();
+    await restart().tick();
+    expect(mesh.jobs("review").map((job) => job.input.target.headSha)).toEqual([HEAD1, HEAD2, HEAD1]);
+    expect(store.listOutbox(workId).at(-1)!.status).toBe("done");
+  });
+
+  test("a returned reported job has an active claim and does not start a replacement", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    const earlier = mesh.jobs("review")[0]!;
+    mesh.jobOverrides.set(earlier.id, {
+      state: "reported",
+      claims: [{
+        id: "active-claim", jobId: earlier.id, worker: config.reviewers[0]!.meshId,
+        state: "active", leaseExpiresAt: clock + 120_000, evidenceRef: null,
+      }],
+    });
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    github.current = pr();
+    await reconciler.tick();
+    expect(mesh.jobs("review").map((job) => job.input.target.headSha)).toEqual([HEAD1, HEAD2]);
+    expect(store.listOutbox(workId).at(-1)!.status).toBe("pending");
+  });
+
+  test("a changed Mesh producer cannot duplicate a returned active review", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    const earlier = mesh.jobs("review")[0]!;
+    mesh.jobOverrides.set(earlier.id, { claims: [{
+      id: "active-claim", jobId: earlier.id, worker: config.reviewers[0]!.meshId,
+      state: "active", leaseExpiresAt: clock + 120_000, evidenceRef: null,
+    }] });
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    const otherProducer = new FakeMesh();
+    (mesh as MeshEnqueuer).retrySession = () => ({
+      enqueuer: "other@mesh",
+      enqueue: (input) => otherProducer.enqueue(input),
+      getJob: (id) => otherProducer.getJob(id),
+    });
+    github.current = pr();
+    await reconciler.tick();
+    expect(otherProducer.jobs("review")).toHaveLength(0);
+  });
+
+  test("a changed Mesh producer cannot duplicate a returned active revision", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    github.reviewList = [review()];
+    mesh.failNext = "after"; // The revision was enqueued but the response was lost.
+    await reconciler.tick();
+    const earlier = mesh.jobs("revise")[0]!;
+    expect(earlier).toBeDefined();
+    mesh.jobOverrides.set(earlier.id, { claims: [{
+      id: "active-claim", jobId: earlier.id, worker: config.authorMeshIds[0]!,
+      state: "active", leaseExpiresAt: clock + 120_000, evidenceRef: null,
+    }] });
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    github.current = pr();
+    await reconciler.tick();
+    const otherProducer = new FakeMesh();
+    mesh.producer = "other@mesh";
+    mesh.enqueue = (input) => otherProducer.enqueue(input);
+    await reconciler.tick();
+    expect(otherProducer.jobs("revise")).toHaveLength(0);
+    const pending = store.listOutbox(workId).find((entry) => entry.purpose === "revise" && entry.status === "pending");
+    expect(pending?.lastError).toMatch(/producer/i);
+  });
+
+  test("a recorded revision is read by ID instead of submitted again", async () => {
+    const { mesh, reconciler } = make();
+    const target = { repo: pr().repo, kind: "pr", number: 12, headSha: HEAD1 };
+    const workRef = `${workId}.${store.getWork(workId)!.approvedDigest.slice(0, 12)}`;
+    const dispatchKey = `revise:work:${workId}@${HEAD1}`;
+    const prior = await mesh.enqueue({ type: "revise", target, slots: 1, eligible: config.authorMeshIds,
+      workRef, expiresAt: clock + 60_000, idempotencyKey: dispatchKey });
+    mesh.jobOverrides.set(prior.id, { claims: [{ id: "active", jobId: prior.id, worker: config.authorMeshIds[0]!,
+      state: "active", leaseExpiresAt: clock + 60_000, evidenceRef: null }] });
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    store.enqueueOutbox({ key: `revise:${workId}@${HEAD1}`, workId, purpose: "revise", payload: {
+      repo: pr().repo, number: 12, head: HEAD1, bindingVersion: 1,
+      dispatchBinding: { version: 1, producer: "enqueuer", key: dispatchKey, jobId: prior.id },
+    } });
+    await reconciler.tick();
+    expect(mesh.readJobIds).toContain(prior.id);
+    expect(mesh.jobs("revise")).toHaveLength(1);
+    expect(store.listOutbox(workId)[0]!.status).toBe("done");
+  });
+
+  test("a lost revision response is recovered only within the recorded producer namespace", async () => {
+    const { github, mesh, reconciler, restart } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    github.reviewList = [review()];
+    mesh.failNext = "after";
+    await reconciler.tick();
+    const prior = mesh.jobs("revise")[0]!;
+    const pending = store.listOutbox(workId).find((entry) => entry.purpose === "revise")!;
+    expect(pending.status).toBe("pending");
+    expect(pending.payload).toMatchObject({ dispatchBinding: {
+      version: 1, producer: "enqueuer", key: prior.input.idempotencyKey,
+    } });
+    expect((pending.payload as any).dispatchBinding.jobId).toBeUndefined();
+    clock += config.retryBackoffMs;
+    await restart().tick();
+    expect(mesh.jobs("revise")).toHaveLength(1);
+    const completed = store.listOutbox(workId).find((entry) => entry.purpose === "revise")!;
+    expect(completed.status).toBe("done");
+    expect((completed.payload as any).dispatchBinding.jobId).toBe(prior.id);
+  });
+
+  test("a superseded legacy revision remains unbound and pending on reactivation", async () => {
+    const { mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    const key = `revise:${workId}@${HEAD1}`;
+    store.enqueueOutbox({ key, workId, purpose: "revise", payload: { repo: pr().repo, number: 12, head: HEAD1 } });
+    store.completeOutbox(key, "superseded");
+    store.enqueueOutbox({ key, workId, purpose: "revise", payload: { repo: pr().repo, number: 12, head: HEAD1, bindingVersion: 1 } });
+    await reconciler.tick();
+    expect(mesh.jobs("revise")).toHaveLength(0);
+    expect(store.listOutbox(workId)[0]).toMatchObject({ status: "pending", lastError: expect.stringMatching(/origin|binding/i) });
+  });
+
+  test("a returned legacy review without producer provenance stays pending with a diagnostic", async () => {
+    const { github, mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    store.setState(workId, "in-review");
+    const legacyKey = `review:${workId}:12@${HEAD1}`;
+    store.enqueueOutbox({
+      key: legacyKey, workId, purpose: "review",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD1 },
+    });
+    store.completeOutbox(legacyKey);
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    github.current = pr();
+    await reconciler.tick();
+    expect(mesh.jobs("review").filter((job) => job.input.target.headSha === HEAD1)).toHaveLength(0);
+    const pending = store.listOutbox(workId).find((entry) => entry.status === "pending");
+    expect(pending?.lastError).toMatch(/origin|provenance|binding/i);
+  });
+
+  test("a producer change after a lost review response never submits the key to the new producer", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    mesh.failNext = "after";
+    await reconciler.tick();
+    const otherProducer = new FakeMesh();
+    mesh.producer = "other@mesh";
+    mesh.enqueue = (input) => otherProducer.enqueue(input);
+    clock += config.retryBackoffMs;
+    await reconciler.tick();
+    expect(otherProducer.jobs("review")).toHaveLength(0);
+    expect(store.listOutbox(workId)[0]!.lastError).toMatch(/producer/i);
+  });
+
   test("a returned head reuses a review that can still run", async () => {
     const { github, mesh, reconciler } = make();
     github.prByBranch = pr();
@@ -767,6 +1173,51 @@ describe("current-head reconciliation", () => {
     expect(mesh.readJobIds).toContain(earlier.id);
     expect(mesh.jobs("review").map((job) => job.input.target.headSha)).toEqual([HEAD1, HEAD2]);
     expect(store.listOutbox(workId).every((entry) => entry.status === "done")).toBe(true);
+  });
+
+  test("a returned head replacement preserves high priority", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    mesh.jobOverrides.set(mesh.jobs("review")[0]!.id, { state: "expired", expiresAt: clock - 1 });
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    github.current = pr({ labels: ["orca:high-priority"] });
+    await reconciler.tick();
+    const replacement = mesh.jobs("review").at(-1)!;
+    expect(replacement.input.target.headSha).toBe(HEAD1);
+    expect(replacement.input.priority).toBe(HIGH_PRIORITY);
+  });
+
+  test("a returned head does not treat its mapped author's review as an independent verdict", async () => {
+    store.close();
+    store = WorkStore.open(":memory:", { rootBase: "/w" });
+    workId = store.createWork({
+      repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1",
+      config: loadWorkConfig({ author: "jade" }),
+    }).work.workId;
+    store.setState(workId, "running");
+    const pool: ReconcilerConfig = {
+      ...config, authorMeshIds: ["finn@anima", "jade@anima"],
+      authorMeshIdByAgent: { finn: "finn@anima", jade: "jade@anima" },
+      authorActorByAgent: { finn: "finn-gotako[bot]", jade: "jade-gotako[bot]" },
+    };
+    const { github, mesh, reconciler } = make(pool);
+    github.prByBranch = pr({ authorLogin: "jade-gotako[bot]" });
+    github.current = pr({ authorLogin: "jade-gotako[bot]" });
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    const earlier = mesh.jobs("review")[0]!;
+    mesh.jobOverrides.set(earlier.id, { state: "reported" });
+    github.current = pr({ headSha: HEAD2, authorLogin: "jade-gotako[bot]" });
+    await reconciler.tick();
+    github.current = pr({ authorLogin: "jade-gotako[bot]" });
+    github.reviewList = [review({ state: "APPROVED", authorLogin: "jade-gotako[bot]" })];
+    await reconciler.tick();
+    expect(mesh.jobs("review").map((job) => job.input.target.headSha)).toEqual([HEAD1, HEAD2, HEAD1]);
   });
 
   test.each(["active", "reported", "completed"] as const)(
@@ -1115,7 +1566,7 @@ describe("current-head reconciliation", () => {
     store.setState(workId, "revising");
     store.enqueueOutbox({
       key: `revise:${workId}@${HEAD1}`, workId, purpose: "revise",
-      payload: { repo: pr().repo, number: 12, head: HEAD1 },
+      payload: { repo: pr().repo, number: 12, head: HEAD1, bindingVersion: 1 },
     });
     const pullRequest = github.pullRequest.bind(github);
     github.pullRequest = async () => { throw new Error("head lookup unavailable"); };
