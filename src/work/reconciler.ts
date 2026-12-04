@@ -887,56 +887,92 @@ export class Reconciler {
     // claim on its job needs no replacement (rfcclub/anima#737 review).
     if (work.state !== "in-review" && work.state !== "revising") return;
     if (work.prHead === null || work.prNumber === null || !mesh.getJob) return;
-    const recorded = store.listEvents(work.workId)
+    // Every job asked for this head is watched, not only the latest one: claims die at different times, so a slot that
+    // died late on an earlier job has no later job of its own to be noticed by (rfcclub/anima#737 review).
+    const assignments = store.listEvents(work.workId)
       .filter((event) => event.kind === "review-assignment")
       .filter((event) => {
         const detail = event.detail as { head?: string; jobId?: string } | null;
         return detail?.head?.toLowerCase() === work.prHead!.toLowerCase() && typeof detail.jobId === "string";
-      })
-      .at(-1);
-    if (!recorded) return;
-    const detail = recorded.detail as { head: string; number: number; jobId: string; chosen: ReviewerAssignment[] };
-    const job = await mesh.getJob(detail.jobId);
-    // A queued job and a reported one (a claim is held) are both live: either can hold a dead claim whose slot has
-    // to be replaced. Only a completed or expired job is final, so there is nothing left to replace there.
-    if (job.state !== "queued" && job.state !== "reported") return;
-    const dead = new Set(job.claims
-      .filter((claim) => ["failed", "lost", "released"].includes(claim.state))
-      .map((claim) => claim.worker.toLowerCase()));
-    // Only a reviewer whose slot was not reserved can be replaced: a change-request holder keeps theirs.
-    const replaceable = detail.chosen.filter((assignment) =>
-      assignment.reserved !== true && dead.has(assignment.meshId.toLowerCase()));
-    if (replaceable.length === 0) return;
-    const replacementKey = `review-backfill:${work.workId}:${detail.number}@${detail.head}:${replaceable.map((a) => a.meshId).join(",")}`;
-    if (store.listOutbox(work.workId).some((entry) => entry.key === replacementKey)) return;
-    // Everyone already offered the queued job is left out of the replacement, so no reviewer is asked twice for one
-    // head and the reserved holder stays reserved on the job that already holds their slot.
-    const excludeReasons: Record<string, string> = {};
-    for (const assignment of detail.chosen) {
-      const meshId = assignment.meshId.toLowerCase();
-      excludeReasons[meshId] = assignment.reserved === true
-        ? "their change-request slot is already held on the queued job for this head"
-        : replaceable.some((candidate) => candidate.meshId.toLowerCase() === meshId)
-          ? "their claim on the earlier job for this head failed"
-          : "already asked on the queued job for this head";
+      });
+    if (assignments.length === 0) return;
+    // Everyone already asked on any job for this head, so a replacement never asks a reviewer twice for one head.
+    const alreadyAsked = new Map<string, ReviewerAssignment>();
+    for (const event of assignments) {
+      for (const assignment of (event.detail as { chosen?: ReviewerAssignment[] }).chosen ?? []) {
+        alreadyAsked.set(assignment.meshId.toLowerCase(), assignment);
+      }
     }
-    const exclude = detail.chosen.map((assignment) => assignment.meshId);
+    const first = assignments[0]!.detail as { head: string; number: number };
+    // A reviewer already replaced for this head in an earlier backfill is not replaced again: a later job covers them.
+    const alreadyReplaced = new Set(
+      store.listEvents(work.workId)
+        .filter((event) => event.kind === "review-backfill")
+        .filter((event) => {
+          const detail = event.detail as { head?: string } | null;
+          return detail?.head?.toLowerCase() === work.prHead!.toLowerCase();
+        })
+        .flatMap((event) => (event.detail as { replaced?: string[] }).replaced ?? [])
+        .map((meshId) => meshId.toLowerCase()),
+    );
+    const replaceable: ReviewerAssignment[] = [];
+    const deadJobIds: string[] = [];
+    for (const event of assignments) {
+      const detail = event.detail as { jobId: string; chosen?: ReviewerAssignment[] };
+      let job: Awaited<ReturnType<NonNullable<typeof mesh.getJob>>>;
+      try {
+        job = await mesh.getJob(detail.jobId);
+      } catch (error) {
+        // Unreadable: this slide cannot tell what is dead, so it replaces nothing rather than guessing.
+        this.log("error", "a review job could not be read; no backfill this slide", { workId: work.workId, jobId: detail.jobId, error: errorText(error) });
+        return;
+      }
+      // A queued job and a reported one (a claim is held) are both live: either can hold a dead claim whose slot has
+      // to be replaced. Only a completed or expired job is final, so there is nothing left to replace there.
+      if (job.state !== "queued" && job.state !== "reported") continue;
+      const dead = new Set(job.claims
+        .filter((claim) => ["failed", "lost", "released"].includes(claim.state))
+        .map((claim) => claim.worker.toLowerCase()));
+      // Only a reviewer whose slot was not reserved can be replaced: a change-request holder keeps theirs.
+      for (const assignment of detail.chosen ?? []) {
+        if (assignment.reserved === true) continue;
+        if (!dead.has(assignment.meshId.toLowerCase())) continue;
+        if (alreadyReplaced.has(assignment.meshId.toLowerCase())) continue;
+        if (replaceable.some((candidate) => candidate.meshId.toLowerCase() === assignment.meshId.toLowerCase())) continue;
+        replaceable.push(assignment);
+        deadJobIds.push(detail.jobId);
+      }
+    }
+    if (replaceable.length === 0) return;
+    const replacementKey = `review-backfill:${work.workId}:${first.number}@${first.head}:${replaceable.map((a) => a.meshId).join(",")}`;
+    if (store.listOutbox(work.workId).some((entry) => entry.key === replacementKey)) return;
+    // Everyone already offered any job for this head is left out of the replacement, so no reviewer is asked twice
+    // for one head and a reserved holder stays reserved on the job that already holds their slot.
+    const excludeReasons: Record<string, string> = {};
+    for (const [meshId, assignment] of alreadyAsked) {
+      excludeReasons[meshId] = assignment.reserved === true
+        ? "their change-request slot is already held on a job for this head"
+        : replaceable.some((candidate) => candidate.meshId.toLowerCase() === meshId)
+          ? "their claim on an earlier job for this head failed"
+          : "already asked on a job for this head";
+    }
+    const exclude = [...alreadyAsked.values()].map((assignment) => assignment.meshId);
     store.enqueueOutbox({
       key: replacementKey,
       workId: work.workId,
       purpose: "review",
       payload: {
-        repo: work.repo, number: detail.number, head: detail.head, slots: replaceable.length,
+        repo: work.repo, number: first.number, head: first.head, slots: replaceable.length,
         exclude, excludeReasons, idempotencyKey: replacementKey,
       },
     });
     store.appendEvent(work.workId, "review-backfill", {
-      head: detail.head, number: detail.number, jobId: detail.jobId, key: replacementKey,
+      head: first.head, number: first.number, jobId: deadJobIds[0], key: replacementKey,
       replaced: replaceable.map((assignment) => assignment.meshId),
       reasons: replaceable.map((assignment) => excludeReasons[assignment.meshId.toLowerCase()]),
     });
     this.log("info", "a chosen reviewer's claim died; another is being asked for the same head", {
-      workId: work.workId, number: detail.number, reviewers: replaceable.map((assignment) => assignment.meshId),
+      workId: work.workId, number: first.number, reviewers: replaceable.map((assignment) => assignment.meshId),
     });
   }
 

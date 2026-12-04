@@ -476,6 +476,29 @@ describe("the review job's eligible list", () => {
     expect(store.listEvents(workId).filter((e) => e.kind === "review-backfill")).toHaveLength(0);
   });
 
+  test("a claim that dies late on an earlier job is replaced even after a later job exists (rfcclub/anima#737 review)", async () => {
+    const ctx = make(seeded(11));
+    await newHead(1, ctx);
+    const first = ctx.mesh.reviewJobs()[0]!;
+    const [firstChoice, other] = first.input.eligible as string[];
+    // The first job's other reviewer dies now, so a replacement job for that one gap is created...
+    ctx.mesh.jobsById.get(first.id)!.claims.push({ worker: other!, state: "failed" });
+    clock += 61_000;
+    await ctx.reconciler.tick();
+    expect(ctx.mesh.reviewJobs()).toHaveLength(2);
+    // ...and then the first job's remaining claim dies too, after the replacement already exists.
+    ctx.mesh.jobsById.get(first.id)!.claims.push({ worker: firstChoice!, state: "failed" });
+    clock += 61_000;
+    await ctx.reconciler.tick();
+    const jobs = ctx.mesh.reviewJobs();
+    expect(jobs).toHaveLength(3);
+    const third = jobs[2]!.input;
+    expect(third.eligible).not.toContain(firstChoice);
+    expect(third.eligible).not.toContain(other);
+    const backfill = store.listEvents(workId).filter((e) => e.kind === "review-backfill").at(-1)!;
+    expect(backfill.detail).toMatchObject({ replaced: [firstChoice] });
+  });
+
   test("a dead claim on a reported job is still replaced, so its slot does not stay dead", async () => {
     const ctx = make(seeded(17));
     await newHead(1, ctx);
