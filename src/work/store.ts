@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from "./config";
 import { isCleanStopStatus } from "./generated-excludes";
+import { rereviewNoticeKey } from "./rereview";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -230,6 +231,25 @@ function toStop(r: Row): StopRecord {
   };
 }
 
+export type RereviewNoticeKind = "review" | "offer" | "owner";
+
+export interface RereviewJobRecord {
+  jobId: string;
+  repo: string;
+  number: number;
+  head: string;
+  /** When the review job was handed to the mesh. */
+  enqueuedAt: number;
+  /** When one other reviewer was offered it; null until then. */
+  offeredAt: number | null;
+  /** Nobody was left to offer it to; the owner deadline still runs. */
+  noAlternate: boolean;
+  /** The mesh ID of the work's author, so the author is never offered the job. */
+  authorMeshId: string | null;
+  /** The GitHub actor of the work's author, same reason. */
+  authorLogin: string | null;
+}
+
 function toOutbox(r: Row): OutboxEntry {
   return {
     key: r.key as string, workId: r.work_id as string, purpose: r.purpose as OutboxEntry["purpose"],
@@ -373,6 +393,51 @@ export class WorkStore {
         recorded_at TEXT NOT NULL
       )
     `);
+    // Re-review notices (rfcclub/anima#730). One row per notice and head: the primary key makes a second observation
+    // of the same head a no-op, so a restart never notifies twice. It is keyed by repository and number rather than a
+    // work, because pull requests outside the work lane are notified too.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS rereview_notices (
+        notice_key TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        login TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        sent_at INTEGER NOT NULL,
+        delivered_at INTEGER
+      )
+    `);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_rereview_notices_head ON rereview_notices(repo, number, head)");
+    // A notice is recorded before it is sent (`delivered_at` null) and marked delivered only once the mesh took it,
+    // so a send that failed is retried on a later tick instead of being lost (rfcclub/anima#730).
+    const noticeColumns = (this.db.query("PRAGMA table_info(rereview_notices)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!noticeColumns.includes("delivered_at")) {
+      this.db.run("ALTER TABLE rereview_notices ADD COLUMN delivered_at INTEGER");
+      // Rows written before this column existed were recorded at the moment they were sent.
+      this.db.run("UPDATE rereview_notices SET delivered_at = sent_at");
+    }
+    // One row per review job that was handed to the mesh, so a later tick can tell whether a reviewer claimed it.
+    // `offered_at` is the moment one other reviewer was offered it (null until then); `no_alternate` says the pool
+    // had nobody left to offer it to, which keeps the owner deadline running.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS rereview_jobs (
+        job_id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        enqueued_at INTEGER NOT NULL,
+        offered_at INTEGER,
+        no_alternate INTEGER NOT NULL DEFAULT 0,
+        author_mesh_id TEXT,
+        author_login TEXT,
+        finished INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    const jobColumns = (this.db.query("PRAGMA table_info(rereview_jobs)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!jobColumns.includes("no_alternate")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN no_alternate INTEGER NOT NULL DEFAULT 0");
+    if (!jobColumns.includes("author_mesh_id")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_mesh_id TEXT");
+    if (!jobColumns.includes("author_login")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_login TEXT");
     const sessionColumns = (this.db.query("PRAGMA table_info(work_sessions)").all() as Array<{ name: string }>).map((c) => c.name);
     if (!sessionColumns.includes("adapter")) this.db.run("ALTER TABLE work_sessions ADD COLUMN adapter TEXT");
     // Extra time past the deadline the executor may use for the handoff task; charged in full if the host crashes.
@@ -970,6 +1035,106 @@ export class WorkStore {
          AND seq > COALESCE((SELECT MAX(seq) FROM work_events WHERE work_id = ? AND kind = ?), 0)`,
     ).get(workId, kind, workId, resetKind) as { n: number };
     return row.n;
+  }
+
+  // ---- re-review notices (rfcclub/anima#730) -----------------------------------
+
+  /**
+   * Records one notice before it is sent, as pending. False when that exact notice was already recorded, so nothing
+   * is inserted twice; whether it still has to be sent is `rereviewNoticePending`.
+   */
+  recordRereviewNotice(input: { repo: string; number: number; head: string; kind: RereviewNoticeKind; login: string }): boolean {
+    const key = rereviewNoticeKey(input);
+    const r = this.db.run(
+      "INSERT OR IGNORE INTO rereview_notices (notice_key, repo, number, head, login, kind, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [key, input.repo.toLowerCase(), input.number, input.head.toLowerCase(), input.login.toLowerCase(), input.kind, this.now()],
+    );
+    return r.changes > 0;
+  }
+
+  /** True once the mesh took this notice, so it is never sent again. */
+  rereviewNoticeSent(input: { repo: string; number: number; head: string; kind: RereviewNoticeKind; login: string }): boolean {
+    return this.db.query("SELECT 1 FROM rereview_notices WHERE notice_key = ? AND delivered_at IS NOT NULL")
+      .get(rereviewNoticeKey(input)) !== null;
+  }
+
+  /** True when this notice was recorded and never delivered: the next tick sends it again, with the same message ID. */
+  rereviewNoticePending(input: { repo: string; number: number; head: string; kind: RereviewNoticeKind; login: string }): boolean {
+    return this.db.query("SELECT 1 FROM rereview_notices WHERE notice_key = ? AND delivered_at IS NULL")
+      .get(rereviewNoticeKey(input)) !== null;
+  }
+
+  /** The notice was accepted by the mesh; it will not be sent again. */
+  markRereviewNoticeSent(input: { repo: string; number: number; head: string; kind: RereviewNoticeKind; login: string }): void {
+    this.db.run("UPDATE rereview_notices SET delivered_at = ? WHERE notice_key = ? AND delivered_at IS NULL", [this.now(), rereviewNoticeKey(input)]);
+  }
+
+  /**
+   * The login a pending offer notice for this head was recorded for. A failed send is retried to the same reviewer
+   * with the same message ID instead of moving the offer to somebody else (rfcclub/anima#730).
+   */
+  rereviewPendingOffer(input: { repo: string; number: number; head: string }): string | null {
+    const row = this.db.query(
+      "SELECT login FROM rereview_notices WHERE repo = ? AND number = ? AND head = ? AND kind = 'offer' AND delivered_at IS NULL",
+    ).get(input.repo.toLowerCase(), input.number, input.head.toLowerCase()) as { login: string } | null;
+    return row?.login ?? null;
+  }
+
+  /** The logins a notice of one of these kinds already reached for this head; the escalation never asks them again. */
+  rereviewNoticeLogins(input: { repo: string; number: number; head: string; kinds: RereviewNoticeKind[] }): string[] {
+    if (input.kinds.length === 0) return [];
+    const marks = input.kinds.map(() => "?").join(", ");
+    return (this.db.query(
+      `SELECT login FROM rereview_notices WHERE repo = ? AND number = ? AND head = ? AND kind IN (${marks})`,
+    ).all(input.repo.toLowerCase(), input.number, input.head.toLowerCase(), ...input.kinds) as Array<{ login: string }>)
+      .map((row) => row.login);
+  }
+
+  /** One row per review job handed to the mesh, so a later tick can tell whether a reviewer claimed it. */
+  recordRereviewJob(input: {
+    jobId: string; repo: string; number: number; head: string; authorMeshId?: string | null; authorLogin?: string | null;
+  }): void {
+    this.db.run(
+      "INSERT OR IGNORE INTO rereview_jobs (job_id, repo, number, head, enqueued_at, author_mesh_id, author_login) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [
+        input.jobId, input.repo.toLowerCase(), input.number, input.head.toLowerCase(), this.now(),
+        input.authorMeshId ?? null, input.authorLogin ?? null,
+      ],
+    );
+  }
+
+  /** Review jobs whose claim is still worth checking, oldest first. */
+  dueRereviewJobs(): RereviewJobRecord[] {
+    return (this.db.query("SELECT * FROM rereview_jobs WHERE finished = 0 ORDER BY enqueued_at, rowid").all() as Row[])
+      .map((row) => ({
+        jobId: row.job_id as string,
+        repo: row.repo as string,
+        number: row.number as number,
+        head: row.head as string,
+        enqueuedAt: row.enqueued_at as number,
+        offeredAt: (row.offered_at as number | null) ?? null,
+        noAlternate: (row.no_alternate as number) === 1,
+        authorMeshId: (row.author_mesh_id as string | null) ?? null,
+        authorLogin: (row.author_login as string | null) ?? null,
+      }));
+  }
+
+  /** Marks the moment a job was offered to one other reviewer; the offer itself was recorded before it was sent. */
+  markRereviewJobOffered(jobId: string): void {
+    this.db.run("UPDATE rereview_jobs SET offered_at = ? WHERE job_id = ? AND finished = 0", [this.now(), jobId]);
+  }
+
+  /**
+   * The reviewer pool had nobody left to offer the job to. The job is not finished: the second deadline still runs
+   * from this moment and the owner is told once it passes (rfcclub/anima#730).
+   */
+  markRereviewJobNoAlternate(jobId: string): void {
+    this.db.run("UPDATE rereview_jobs SET offered_at = ?, no_alternate = 1 WHERE job_id = ? AND finished = 0", [this.now(), jobId]);
+  }
+
+  /** The escalation for this job is over: claimed, told to the owner, or unreadable. */
+  finishRereviewJob(jobId: string): void {
+    this.db.run("UPDATE rereview_jobs SET finished = 1 WHERE job_id = ?", [jobId]);
   }
 
   listEvents(workId: string): WorkEvent[] {
