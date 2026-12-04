@@ -43,6 +43,11 @@ export interface ProductionWorkInput {
   gatewayUrl: string;
   heartbeatMs: number;
   presence: MeshJobsPresence;
+  /**
+   * The agents this process records as working right now (rfcclub/anima#736). Production supplies the consumer's own
+   * busy set, read lazily because the consumer is built after the runtime. Absent means nobody is busy.
+   */
+  busyAgents?: () => Iterable<string> | Promise<Iterable<string>>;
   log: ConsumerLog;
 }
 
@@ -290,6 +295,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
   log("info", "work loop enabled", { author: config.author, base: config.base, ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
+    ...(input.busyAgents ? { busyAgents: input.busyAgents } : {}),
     publishFallback, treeRead: gitInTree, checkpointCommit,
     ...(notify ? { notify } : {}),
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),

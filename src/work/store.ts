@@ -947,6 +947,19 @@ export class WorkStore {
     return r.changes > 0;
   }
 
+  /**
+   * Replace a still-pending operation's payload (rfcclub/anima#736). The review job's chosen reviewers are written
+   * here before the enqueue is attempted, so a retry sends the same eligible list the queue may already hold.
+   * Returns false when the entry is gone or already done: an operation that crossed the boundary is never rewritten.
+   */
+  setOutboxPayload(key: string, payload: unknown): boolean {
+    const r = this.db.run(
+      "UPDATE work_outbox SET payload_json = ? WHERE key = ? AND status = 'pending'",
+      [JSON.stringify(redact(payload)), key],
+    );
+    return r.changes > 0;
+  }
+
   dueOutbox(nowMs: number): OutboxEntry[] {
     return (this.db.query("SELECT * FROM work_outbox WHERE status = 'pending' AND retry_at <= ? ORDER BY created_at, rowid").all(nowMs) as Row[]).map(toOutbox);
   }
