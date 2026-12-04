@@ -29,6 +29,7 @@ import { createHostCheckpoint } from "./publish-checkpoint-host";
 import { createHostTestRunner } from "./publish-test-runner";
 import { spawnRun } from "./publish-tests";
 import { publishCommittedWork, type PublishFallbackInput } from "./publish-fallback";
+import { meshRereviewNotify } from "./rereview-notify";
 import { buildWorkRuntime, reviewFeedback, type WorkRuntime } from "./runtime";
 import { WorkStore } from "./store";
 import { readRecoveryTreeGit, readTreeGit } from "./workspace";
@@ -279,10 +280,18 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
           excludeGenerated: config.externalAdapter === "low",
         }, fallbackInput);
 
+  const notify = meshRereviewNotify({
+    presence: input.presence,
+    reviewers: config.reviewers,
+    ...(config.ownerMeshId ? { ownerMeshId: config.ownerMeshId } : {}),
+    from: config.enqueuer,
+  });
+
   log("info", "work loop enabled", { author: config.author, base: config.base, ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
     publishFallback, treeRead: gitInTree, checkpointCommit,
+    ...(notify ? { notify } : {}),
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),
   });
 }
