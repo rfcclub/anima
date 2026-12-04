@@ -582,16 +582,26 @@ export class WorkStore {
       const open = (this.db.query("SELECT * FROM work_sessions WHERE ended_at IS NULL ORDER BY started_at").all() as Row[]).map(toSession);
       for (const s of open) {
         const w = this.mustGet(s.workId);
+        // A provided session never spends the in-process allowance (anima #741): a crash ends it at its last accepted
+        // checkpoint, hands the work back with that note, and charges nothing to the work's session or wall counters.
+        const provided = this.sessionAdapter(s.sessionId) === "provided";
         // The handoff grace runs only after the working deadline, so a session that crashed before it is charged the deadline alone.
         const elapsedMs = this.now() - Date.parse(s.startedAt);
-        const chargedMs = s.deadlineMs + (elapsedMs > s.deadlineMs ? s.graceMs : 0);
+        const chargedMs = provided ? 0 : s.deadlineMs + (elapsedMs > s.deadlineMs ? s.graceMs : 0);
+        const iterations = provided ? 0 : w.caps.maxIterationsPerSession;
         this.db.run(
-          "UPDATE work_sessions SET ended_at = ?, stop_cause = 'unknown', iterations = ?, exec_ms = ?, ended_unknown = 1 WHERE session_id = ?",
-          [this.stamp(), w.caps.maxIterationsPerSession, chargedMs, s.sessionId],
+          "UPDATE work_sessions SET ended_at = ?, stop_cause = ?, iterations = ?, exec_ms = ?, ended_unknown = 1 WHERE session_id = ?",
+          [this.stamp(), provided ? "interrupted" : "unknown", iterations, chargedMs, s.sessionId],
         );
-        this.charge(s.workId, w.caps.maxIterationsPerSession, chargedMs);
+        this.charge(s.workId, iterations, chargedMs);
         this.demoteRunning(s.workId);
-        this.writeEvent(s.workId, "session-recovered", { no: s.no, chargedMs, outcome: "unknown" });
+        if (provided) {
+          const last = this.lastCheckpoint(s.workId);
+          this.writeEvent(s.workId, "provided-handoff", {
+            sessionId: s.sessionId, cause: "silent", ...(last ? { head: last.head, note: last.note, seq: last.seq } : {}),
+          });
+        }
+        this.writeEvent(s.workId, "session-recovered", { no: s.no, chargedMs, outcome: "unknown", ...(provided ? { lane: "provided" } : {}) });
       }
       return open.map((s) => this.mustSession(s.sessionId));
     })();

@@ -7,7 +7,7 @@ import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import type { WorkJobHandler } from "../mesh-jobs/consumer";
 import type { GitHubReader } from "../mesh-jobs/consumer";
 import type { ConsumerLog } from "../mesh-jobs/consumer";
-import { createWorkHandler, type ProvidedCapabilityIssuer, type ProvidedSessionRunner, type SessionExecutor, type StopCause } from "./consumer";
+import { createWorkHandler, type ProvidedCapabilityIssuer, type ProvidedCheckpointPublisher, type ProvidedSessionRunner, type SessionExecutor, type StopCause } from "./consumer";
 import { loadWorkConfig } from "./config";
 import { authorActorFor, authorActorsByAgent, readReviews, type WorkGitHub } from "./evidence";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
@@ -39,6 +39,8 @@ export interface WorkRuntimeDeps {
   providedSession?: ProvidedSessionRunner;
   /** Issues the narrow broker capability a provided session gets instead of a GitHub credential. */
   providedCapability?: ProvidedCapabilityIssuer;
+  /** Commits, pushes and proves one checkpoint on the work branch before the host acknowledges it. */
+  providedCheckpoint?: ProvidedCheckpointPublisher;
   log: ConsumerLog;
   now?: () => number;
 }
@@ -101,6 +103,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     providedCaps: config.providedCaps,
     ...(deps.providedSession ? { providedSession: deps.providedSession } : {}),
     ...(deps.providedCapability ? { providedCapability: deps.providedCapability } : {}),
+    ...(deps.providedCheckpoint ? { providedCheckpoint: deps.providedCheckpoint } : {}),
     maxConcurrentWorks: config.maxConcurrentWorks,
     config: loadWorkConfig({
       author: config.author,

@@ -17,6 +17,7 @@ import {
   createWorkHandler,
   type ProvidedCapability,
   type ProvidedSessionEnd,
+  type ProvidedCheckpointResult,
   type ProvidedSessionInput,
   type SessionExecutor,
 } from "../../src/work/consumer";
@@ -118,9 +119,17 @@ function build(over: {
   providedClaimers?: string[];
   caps?: { maxSilentMs?: number; maxSessionsPerWork?: number };
   executor?: UnusedExecutor;
+  /** The host-side checkpoint: returns the head it pushed and verified, or refuses. Defaults to a verified push. */
+  publish?: (note: string) => Promise<ProvidedCheckpointResult>;
+  stopGraceMs?: number;
 } = {}) {
   const jobs = over.jobs ?? new FakeJobs();
   const executor = over.executor ?? new UnusedExecutor();
+  let pushed = 0;
+  const publish = over.publish ?? (async (note: string) => {
+    pushed += 1;
+    return { ok: true as const, head: (pushed === 1 ? HEAD_1 : HEAD_2) };
+  });
   const handler = createWorkHandler({
     store, executor, github, heartbeatMs: 10, now: () => clock, heartbeatTimeoutMs: 30,
     providedClaimers: over.providedClaimers ?? ["guest"],
@@ -130,6 +139,8 @@ function build(over: {
     }),
     providedSession: over.runner ?? fakeClaimer([]).runner,
     providedCapability: async () => capability(),
+    providedCheckpoint: async (input) => publish(input.note),
+    providedStopGraceMs: over.stopGraceMs ?? 60,
     collectEvidence: over.evidence ?? (async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" })),
     config: loadWorkConfig({}),
   });
@@ -177,8 +188,8 @@ describe("a provided claimer carries the work", () => {
     const claimer = fakeClaimer([{ cause: "done", checkpoints: 2 }]);
     const { jobs, consumer, executor } = build({
       runner: async (input) => {
-        expect(input.checkpoint(HEAD_1, "done: parser. next: tests. blocked: none.")).toBe(true);
-        expect(input.checkpoint(HEAD_2, "done: tests. next: publish. blocked: none.")).toBe(true);
+        expect((await input.checkpoint("done: parser. next: tests. blocked: none.")).ok).toBe(true);
+        expect((await input.checkpoint("done: tests. next: publish. blocked: none.")).ok).toBe(true);
         expect(input.capability.token).toBe("capability-token");
         return claimer.runner(input);
       },
@@ -202,8 +213,8 @@ describe("a provided claimer carries the work", () => {
     providedWork();
     const first = build({
       runner: async (input) => {
-        input.checkpoint(HEAD_1, "first checkpoint");
-        input.checkpoint(HEAD_2, "second checkpoint");
+        await input.checkpoint("first checkpoint");
+        await input.checkpoint("second checkpoint");
         return { cause: "out_of_budget", finalNote: "tokens spent" };
       },
     });
@@ -235,7 +246,7 @@ describe("a provided claimer carries the work", () => {
     const { jobs, consumer } = build({
       caps: { maxSilentMs: 40 },
       runner: async (input) => {
-        input.checkpoint(HEAD_1, "only checkpoint");
+        await input.checkpoint("only checkpoint");
         await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
         return { cause: "blocked" };
       },
@@ -251,6 +262,53 @@ describe("a provided claimer carries the work", () => {
     expect(store.getWork("wabc1234ef0")!.state).toBe("checkpointed");
   });
 
+  test("a checkpoint the host cannot verify is not acknowledged, and the earlier accepted checkpoint stands", async () => {
+    providedWork();
+    let second: ProvidedCheckpointResult | null = null;
+    const { jobs, consumer } = build({
+      publish: async (note) => note === "first checkpoint"
+        ? { ok: true as const, head: HEAD_1 }
+        : { ok: false as const, reason: "push not proven on the remote" },
+      runner: async (input) => {
+        expect((await input.checkpoint("first checkpoint")).ok).toBe(true);
+        second = await input.checkpoint("second checkpoint");
+        return { cause: "out_of_budget" };
+      },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(second).toEqual({ ok: false, reason: "push not proven on the remote" });
+    // Only the verified checkpoint is recorded: the acknowledged head is one the host pushed and proved.
+    expect(store.listCheckpoints("wabc1234ef0").map((c) => c.head)).toEqual([HEAD_1]);
+    const handoff = store.listEvents("wabc1234ef0").find((event) => event.kind === "provided-handoff")!;
+    expect(handoff.detail).toMatchObject({ head: HEAD_1, note: "first checkpoint" });
+  });
+
+  test("a driver that never settles after the host stops it does not hold the work", async () => {
+    providedWork();
+    const { jobs, consumer } = build({
+      caps: { maxSilentMs: 40 },
+      stopGraceMs: 20,
+      runner: async (input) => {
+        input.signal.addEventListener("abort", () => {}, { once: true });
+        await input.checkpoint("only checkpoint");
+        // A disconnected driver: it never resolves, even after the host aborted the session.
+        return new Promise<ProvidedSessionEnd>(() => {});
+      },
+    });
+    jobs.queued.push(workJob());
+    const tick = consumer.tick();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    // The host returned at its last accepted checkpoint without any answer from the remote side.
+    await tick;
+    const handoff = store.listEvents("wabc1234ef0").find((event) => event.kind === "provided-handoff")!;
+    expect(handoff.detail).toMatchObject({ head: HEAD_1, note: "only checkpoint" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("checkpointed");
+    // The session the host ended is closed so a restart charges nothing more.
+    expect(store.latestEndedSession("wabc1234ef0")?.endedAt).not.toBeNull();
+  });
+
   test("a checkpoint after the fence moved is refused", async () => {
     providedWork();
     let refused: boolean | null = null;
@@ -260,7 +318,7 @@ describe("a provided claimer carries the work", () => {
         (store as unknown as { db: { run: (sql: string, params: unknown[]) => void } }).db.run(
           "UPDATE works SET generation = generation + 1 WHERE work_id = ?", ["wabc1234ef0"],
         );
-        refused = input.checkpoint(HEAD_1, "too late");
+        refused = (await input.checkpoint("too late")).ok;
         return { cause: "out_of_budget" };
       },
     });
@@ -326,7 +384,7 @@ describe("the provided lease", () => {
     const { consumer } = build({
       jobs,
       runner: async (input) => {
-        input.checkpoint(HEAD_1, "before the loss");
+        await input.checkpoint("before the loss");
         await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
         return { cause: "done" };
       },
