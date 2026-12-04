@@ -515,7 +515,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     driver.catch(() => {});
     const endedByHost = new Promise<"stopped">((resolve) => {
       const stop = () => {
-        setTimeout(() => resolve("stopped"), stopGraceMs).unref?.();
+        // Let the process exit while the host waits: the wait is bounded by the timer either way.
+        const timer = setTimeout(() => resolve("stopped"), stopGraceMs) as unknown as { unref?: () => void };
+        timer.unref?.();
       };
       if (controller.signal.aborted) stop();
       else controller.signal.addEventListener("abort", stop, { once: true });
