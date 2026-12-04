@@ -9,11 +9,12 @@ import {
 
 export interface ResetAfterDreamOptions {
   store: SessionStore;
+  additionalStores?: SessionStore[];
   agents: string[];
   /** The agent's room config, or undefined when it cannot be read (the agent is then left alone). */
   readConfig: (agent: string) => Promise<RoomConfig | undefined>;
   handoff?: HandoffTurn;
-  onEnd?: (sessionId: string, agent: string) => Promise<void>;
+  onEnd?: (sessionId: string, agent: string, store?: SessionStore) => Promise<void>;
   now?: () => number;
   log?: (level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
@@ -39,6 +40,7 @@ export async function resetAfterDream(options: ResetAfterDreamOptions): Promise<
     if (!config) continue;
     const result = await resetIdleSessions({
       store,
+      additionalStores: options.additionalStores,
       agents: [agent],
       idleMs: config.session.resetIdleMs ?? DEFAULT_RESET_IDLE_MS,
       shouldReset: () => config!.session.resetAfterDream !== false,

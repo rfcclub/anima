@@ -192,8 +192,8 @@ session:
 - **`compactThreshold`** — When the session's estimated token count exceeds this, the compactor summarizes old turns into a baseline.  
 - **`idleTimeoutMs`** — If set, the agent auto-sleeps after this many milliseconds of inactivity.  
 - **`maxTokens`** — Cap on response tokens from the provider.  
-- **`resetAfterDream`** — Whether the nightly consolidation ends this agent's idle conversational sessions (`talk`, `ui`, `ambient:*`). Default `true`.  
-- **`resetIdleMs`** — Idle threshold for that reset. A session with a turn newer than this is left alone, so a conversation in progress is never cut. Default 30 minutes.  
+- **`resetAfterDream`** — Whether the nightly consolidation ends this agent's idle `talk` and `ui` sessions. Shared ambient conversations are not reset by this feature. Default `true`.
+- **`resetIdleMs`** — Idle threshold for that reset. Sessions with recent activity or an open foreground turn are left alone. Default 30 minutes.
 
 ### Session reset after consolidation
 
@@ -203,7 +203,10 @@ reaches memory. Before a session ends the agent gets one turn with its own tools
 `HANDOFF.md` in its room; that file becomes boot context of the next session, which then starts
 from the handoff plus the consolidated memory instead of the old conversation. The previous
 handoffs are kept as dated copies in `staging/handoffs/` (the last seven). A session is ended
-even when the handoff turn fails or writes nothing.
+even when the handoff turn fails or writes nothing. A foreground turn holds a marker until its
+provider has stopped and its session writes are complete. An open marker always prevents the
+idle reset, even if its process crashed; an old marker is logged for investigation and is not
+cleared automatically. Town and CLI session databases are both checked when they differ.
 
 ---
 

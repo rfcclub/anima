@@ -875,7 +875,7 @@ function createDefaultAgoraClient(): AgoraClient {
 
 // Set where the session-end handler is built (a different function than the DeepDream cron);
 // the cron reads it when it fires.
-let postDreamSessionEnd: ((sessionId: string, agentName: string) => Promise<void>) | undefined;
+let postDreamSessionEnd: ((sessionId: string, agentName: string, sourceStore?: SessionStore) => Promise<void>) | undefined;
 
 export async function startServer(gateway?: TelegramGateway, agoraClient?: AgoraClient): Promise<ReturnType<typeof Bun.serve>> {
   if (gateway) telegramGateway = gateway;
@@ -905,28 +905,38 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
       await deepDream.run(roomsDir());
       log("info", "deep dream completed", {});
       // After the dream, agents start a fresh session (rfcclub/anima#669): each agent's idle
-      // conversational sessions (talk, ui, ambient:*) end through the same path as newSession —
+      // private conversational sessions (talk, ui) end through the same path as newSession —
       // a handoff turn first, then onEnd, so the summary reaches memory before the context is dropped.
       const { agents: colonyAgents } = await loadColonyData();
       const agentNames = colonyAgents.map((a) => a.name);
       const townStore = getTownSessionStore();
-      const fresh = await resetAfterDream({
-        store: townStore,
-        agents: agentNames,
-        readConfig: async (agent) => {
-          const path = join(roomsDir(), agent, "config.yaml");
-          if (!existsSync(path)) return undefined;
-          return loadRoomConfig(readFileSync(path, "utf-8"));
-        },
-        handoff: createSessionHandoffTurn({
-          sessionStore: townStore,
-          roomsDir: roomsDir(),
-          resolveProvider: (roomDir) => resolveAgentProvider(roomDir),
-          createSession: (provider) => new AgentSession({ store: new JsonlStore(defaultStateDir()), provider }),
-        }),
-        onEnd: postDreamSessionEnd,
-        log: (level, msg, fields) => log(level === "warn" ? "error" : level, msg, fields),
-      });
+      let cliStore: SessionStore | undefined;
+      let fresh: Awaited<ReturnType<typeof resetAfterDream>>;
+      try {
+        // CLI uses ANIMA_SESSIONS_DB (or its default), which can differ from Town's UI state directory.
+        cliStore = new SessionStore();
+        fresh = await resetAfterDream({
+          store: townStore,
+          additionalStores: [cliStore],
+          agents: agentNames,
+          readConfig: async (agent) => {
+            const path = join(roomsDir(), agent, "config.yaml");
+            if (!existsSync(path)) return undefined;
+            return loadRoomConfig(readFileSync(path, "utf-8"));
+          },
+          handoff: createSessionHandoffTurn({
+            sessionStore: townStore,
+            roomsDir: roomsDir(),
+            resolveProvider: (roomDir) => resolveAgentProvider(roomDir),
+            createSession: (provider) => new AgentSession({ store: new JsonlStore(defaultStateDir()), provider }),
+          }),
+          onEnd: postDreamSessionEnd,
+          log: (level, msg, fields) => log(level === "warn" ? "error" : level, msg, fields),
+        });
+      } finally {
+        cliStore?.close();
+        townStore.close();
+      }
       for (const f of fresh.failed) {
         log("error", "post-dream session reset failed for agent", { agent: f.agent, error: f.error });
       }
@@ -1024,7 +1034,7 @@ if (import.meta.main) {
     if (isReboot) log("info", "system reboot detected", { bootId: currentBootId });
 
     // Build session-end handler for cross-session memory persistence
-    const sessionEndHandler = async (sessionId: string, agentName: string): Promise<void> => {
+    const sessionEndHandler = async (sessionId: string, agentName: string, sourceStore?: SessionStore): Promise<void> => {
       try {
         const memoryStore = MemoryHealthRegistry.getInstance().get(agentName);
         if (!memoryStore) {
@@ -1033,7 +1043,7 @@ if (import.meta.main) {
         }
         const roomDir = join(roomsDir(), agentName);
         const provider = await resolveAgentProvider(roomDir);
-        const handler = buildSessionEndHandler(memoryStore, provider, resolveSessionStore(sessionId, [sessionStore, getTownSessionStore()]) ?? sessionStore, undefined, roomDir);
+        const handler = buildSessionEndHandler(memoryStore, provider, sourceStore ?? resolveSessionStore(sessionId, [sessionStore, getTownSessionStore()]) ?? sessionStore, undefined, roomDir);
         await handler(sessionId, agentName);
       } catch (err) {
         log("error", "onEnd handler failed", { agent: agentName, error: String(err) });

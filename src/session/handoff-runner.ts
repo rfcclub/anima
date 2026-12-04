@@ -3,7 +3,7 @@ import type { LoadedAgent } from "../agents/loader";
 import { AgentLoader } from "../agents/loader";
 import type { SessionStore } from "../memory/session-store";
 import type { Provider } from "../providers/interface";
-import { createHandoffTurn, type HandoffTurn } from "./handoff-turn";
+import { createHandoffTurn, type CreateHandoffTurnOptions, type HandoffTurn } from "./handoff-turn";
 
 export interface HandoffRunnerOptions {
   sessionStore: SessionStore;
@@ -27,9 +27,22 @@ export function createSessionHandoffTurn(options: HandoffRunnerOptions): Handoff
   const loader = new AgentLoader({ roomsDir: options.roomsDir });
   const loadAgent = options.loadAgent ?? ((agent: string) => loader.load(agent));
 
-  const runTurn = async (agent: LoadedAgent, sessionId: string, message: string): Promise<unknown> => {
+  const runTurn: CreateHandoffTurnOptions["runTurn"] = async (agent, sessionId, message, batch) => {
     const provider = await options.resolveProvider(agent.roomDir);
-    const turns = options.sessionStore.getTurns(sessionId).slice(-HANDOFF_HISTORY_TURNS);
+    const sessions = batch?.sessions ?? [];
+    const sources = batch?.sources ?? sessions.map((session) => ({ session, store: options.sessionStore }));
+    const primaryStore = sources.find((source) => source.session.id === sessionId)?.store ?? options.sessionStore;
+    const turns = primaryStore.getTurns(sessionId).slice(-HANDOFF_HISTORY_TURNS);
+    // Bound each transcript equally so one long conversation cannot remove another
+    // from the model's prior-history budget. Preserve the single-session shape.
+    const priorMessages = sessions.length <= 1
+      ? turns.map((turn) => ({ role: turn.role, content: turn.content }))
+      : sources.map(({ session: entry, store }) => {
+        const transcript = store.getTurns(entry.id).slice(-HANDOFF_HISTORY_TURNS)
+          .map((turn) => `${turn.role}: ${turn.content}`).join("\n");
+        const budget = Math.max(0, Math.floor(60_000 / sessions.length) - 200);
+        return { role: "user" as const, content: `[Prior session ${entry.channel} ${entry.id}; transcript follows]\n${budget ? transcript.slice(-budget) : ""}` };
+      });
     const session = options.createSession(provider);
     return session.run({
       agent,
@@ -38,8 +51,8 @@ export function createSessionHandoffTurn(options: HandoffRunnerOptions): Handoff
       sessionId,
       memoryAdapter: agent.memoryAdapter,
       memoryStore: agent.memoryStore,
-      sessionStore: options.sessionStore,
-      priorMessages: turns.map((turn) => ({ role: turn.role, content: turn.content })),
+      sessionStore: primaryStore,
+      priorMessages,
     });
   };
 

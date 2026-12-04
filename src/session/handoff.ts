@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -46,27 +45,48 @@ export async function readHandoff(roomDir: string): Promise<string | undefined> 
   }
 }
 
+/** Read an existing note for preservation; only a genuinely absent file is optional. */
+export async function readHandoffBytes(roomDir: string): Promise<Buffer | undefined> {
+  try {
+    return await readFile(handoffPath(roomDir));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+/** Save exact prior bytes without overwriting an archive created at the same timestamp. */
+export async function archiveHandoff(roomDir: string, previous: Buffer, now: Date = new Date()): Promise<string> {
+  const archiveDir = handoffArchiveDir(roomDir);
+  await mkdir(archiveDir, { recursive: true });
+  const stamp = now.toISOString().replace(/[:.]/g, "-");
+  for (let suffix = 0; suffix < 10_000; suffix++) {
+    const name = `HANDOFF-${stamp}${suffix === 0 ? "" : `~${String(suffix).padStart(4, "0")}`}.md`;
+    const path = join(archiveDir, name);
+    try {
+      await writeFile(path, previous, { flag: "wx", mode: 0o600 });
+      return path;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+  throw new Error("handoff archive timestamp has too many collisions");
+}
+
 /**
  * Replace the handoff, keeping the version it replaces as a dated copy in `staging/handoffs/` and pruning
  * the archive to the newest `HANDOFF_ARCHIVE_KEEP` copies. Returns the path written.
  */
 export async function writeHandoff(roomDir: string, content: string, now: Date = new Date()): Promise<string> {
   const target = handoffPath(roomDir);
-  const archiveDir = handoffArchiveDir(roomDir);
-  if (existsSync(target)) {
-    await mkdir(archiveDir, { recursive: true });
-    const stamp = now.toISOString().replace(/[:.]/g, "-");
-    const previous = await readFile(target, "utf-8").catch(() => "");
-    if (previous.trim().length > 0) {
-      await writeFile(join(archiveDir, `HANDOFF-${stamp}.md`), previous, "utf-8");
-    }
-  }
+  const previous = await readHandoffBytes(roomDir);
+  if (previous !== undefined) await archiveHandoff(roomDir, previous, now);
   await writeFile(target, content, "utf-8");
   await pruneHandoffArchive(roomDir);
   return target;
 }
 
-async function pruneHandoffArchive(roomDir: string): Promise<void> {
+export async function pruneHandoffArchive(roomDir: string): Promise<void> {
   const archiveDir = handoffArchiveDir(roomDir);
   let files: string[];
   try {

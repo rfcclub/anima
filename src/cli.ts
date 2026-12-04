@@ -200,7 +200,11 @@ async function talk(args: ParsedArgs): Promise<void> {
     maxTokens: agent.config.session.compactThreshold * 4,
   });
 
-  const session = headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk");
+  // Only ordinary talk uses the resettable talk channel; loops use their own
+  // `loop`/work session and headless reviews use the `review` channel.
+  const foreground = !headlessReview && !loopMode ? sessionManager.beginForegroundTurn(agent.name, "talk") : null;
+  const session = foreground?.session ?? (headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk"));
+  try {
   const sessionId = session.id;
   if (headlessReview) sessionStore.ensureMainBranch(sessionId);
   const turns = headlessReview ? [] : sessionManager.getTurns(sessionId);
@@ -352,6 +356,9 @@ async function talk(args: ParsedArgs): Promise<void> {
   } finally {
     autoGuard?.complete();
     if (headlessReview) sessionStore.endSession(sessionId);
+  }
+  } finally {
+    if (foreground) sessionStore.finishForegroundTurn(foreground.token);
   }
 }
 

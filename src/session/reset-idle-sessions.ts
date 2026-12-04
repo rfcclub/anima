@@ -4,13 +4,15 @@ import type { HandoffTurn } from "./handoff-turn";
 /** Default idle threshold: a session whose newest turn is older than this is reset after the nightly dream. */
 export const DEFAULT_RESET_IDLE_MS = 30 * 60 * 1000;
 
-/** Channels that carry a conversation and are reset after the consolidation. `ambient:*` is the shared room talk. */
+/** Private conversation channels whose foreground admission is fenced against reset. */
 export function isResettableChannel(channel: string): boolean {
-  return channel === "talk" || channel === "ui" || channel.startsWith("ambient:");
+  return channel === "talk" || channel === "ui";
 }
 
 export interface ResetIdleSessionsOptions {
   store: SessionStore;
+  /** Additional session databases, such as the CLI store when it differs from Town. */
+  additionalStores?: SessionStore[];
   agents: string[];
   /** Sessions whose newest turn is older than this are reset. Default DEFAULT_RESET_IDLE_MS. */
   idleMs?: number;
@@ -19,7 +21,7 @@ export interface ResetIdleSessionsOptions {
   /** Runs before the session ends so the agent can write its handoff; its failure never blocks the reset. */
   handoff?: HandoffTurn;
   /** The same end handler `newSession` fires: writes the session summary into memory. */
-  onEnd?: (sessionId: string, agent: string) => Promise<void>;
+  onEnd?: (sessionId: string, agent: string, store?: SessionStore) => Promise<void>;
   now?: () => number;
   log?: (level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
@@ -37,9 +39,8 @@ export interface ResetIdleSessionsResult {
 
 /** The newest activity of a session: its last turn, or the session start when it has no turns. */
 export function lastActivityMs(store: SessionStore, session: SessionRecord): number {
-  const turns = store.getTurns(session.id);
-  const last = turns.at(-1);
-  return last ? Date.parse(last.ts) : Date.parse(session.started);
+  const activity = store.sessionActivity(session.id);
+  return Date.parse(activity.lastVisibleTs ?? session.started);
 }
 
 /**
@@ -53,44 +54,73 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
   const now = options.now ?? (() => Date.now());
   const log = options.log ?? (() => {});
   const result: ResetIdleSessionsResult = { reset: [], skipped: [], failed: [], handoffMissing: [] };
+  const stores: SessionStore[] = [];
+  for (const candidate of [store, ...(options.additionalStores ?? [])]) {
+    if (!stores.some((existing) => existing.isSameDatabase(candidate))) stores.push(candidate);
+  }
 
   for (const agent of agents) {
     if (options.shouldReset && !options.shouldReset(agent)) continue;
-    let sessions: SessionRecord[];
-    try {
-      sessions = store.getOpenSessions(agent).filter((session) => isResettableChannel(session.channel));
-    } catch (err) {
-      result.failed.push({ agent, error: errorMessage(err) });
-      continue;
-    }
-    for (const session of sessions) {
+    const eligible: Array<{ session: SessionRecord; store: SessionStore; lastTurnId: number; foregroundVersion: number }> = [];
+    for (const currentStore of stores) {
+      let sessions: SessionRecord[];
       try {
-        if (now() - lastActivityMs(store, session) < idleMs) {
+        sessions = currentStore.getOpenSessions(agent).filter((session) => isResettableChannel(session.channel));
+      } catch (err) {
+        result.failed.push({ agent, error: errorMessage(err) });
+        continue;
+      }
+      for (const session of sessions) {
+        try {
+          const activity = currentStore.sessionActivity(session.id);
+          if (activity.foregroundCount > 0) {
+            const oldest = activity.oldestForegroundStartedAt;
+            if (oldest && now() - Date.parse(oldest) >= idleMs) {
+              log("warn", "stale foreground turn marker keeps session open", { agent, sessionId: session.id, startedAt: oldest });
+            }
+            result.skipped.push(agent);
+            continue;
+          }
+          if (now() - Date.parse(activity.lastVisibleTs ?? session.started) < idleMs) {
+            result.skipped.push(agent);
+            continue;
+          }
+          eligible.push({ session, store: currentStore, lastTurnId: activity.lastTurnId, foregroundVersion: activity.foregroundVersion });
+        } catch (err) {
+          result.failed.push({ agent, error: errorMessage(err) });
+        }
+      }
+    }
+    if (handoff && eligible.length > 0) {
+      try {
+        if ((await handoff(agent, eligible[0]!.session, { sessions: eligible.map((entry) => entry.session), sources: eligible })) === false) {
+          result.handoffMissing.push(agent);
+          log("warn", "handoff turn wrote nothing; ending the sessions anyway", { agent });
+        }
+      } catch (err) {
+        result.handoffMissing.push(agent);
+        log("warn", "handoff turn failed; ending the sessions anyway", { agent, error: errorMessage(err) });
+      }
+    }
+    for (const { session, store: currentStore, lastTurnId, foregroundVersion } of eligible) {
+      try {
+        const activity = currentStore.sessionActivity(session.id);
+        if (currentStore.getSession(session.id)?.ended || activity.lastTurnId !== lastTurnId || activity.foregroundVersion !== foregroundVersion || activity.foregroundCount > 0) {
           result.skipped.push(agent);
           continue;
         }
-        if (handoff) {
-          try {
-            // `false` means the agent left no handoff: the reset still ends the session, but say so.
-            if ((await handoff(agent, session)) === false) {
-              result.handoffMissing.push(agent);
-              log("warn", "handoff turn wrote nothing; ending the session anyway", { agent, sessionId: session.id });
-            }
-          } catch (err) {
-            // A missing handoff never blocks the reset; the run is logged and the session still ends.
-            result.handoffMissing.push(agent);
-            log("warn", "handoff turn failed; ending the session anyway", { agent, sessionId: session.id, error: errorMessage(err) });
-          }
-        }
         if (onEnd) {
           try {
-            await onEnd(session.id, agent);
+            await onEnd(session.id, agent, currentStore);
           } catch (err) {
             // The summary failed, but the stale context is still dropped.
             log("error", "session end handler failed; ending the session anyway", { agent, sessionId: session.id, error: errorMessage(err) });
           }
         }
-        store.endSession(session.id);
+        if (!currentStore.endSessionIfUnchanged(session.id, lastTurnId, foregroundVersion)) {
+          result.skipped.push(agent);
+          continue;
+        }
         result.reset.push(agent);
         log("info", "idle session reset after consolidation", { agent, sessionId: session.id, channel: session.channel });
       } catch (err) {

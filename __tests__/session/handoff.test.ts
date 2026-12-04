@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test";
-import { mkdtempSync, writeFileSync, readdirSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -55,6 +55,31 @@ describe("handoff file", () => {
     expect(copies.length).toBe(1);
     // the copy is dated by the moment it was replaced (the write that archived it)
     expect(copies[0]).toContain("2026-01-02");
+  });
+
+  test("two replacements at the same timestamp retain both previous notes", async () => {
+    const room = makeRoom();
+    const now = new Date("2026-01-02T00:00:00Z");
+    await writeHandoff(room, "first", now);
+    await writeHandoff(room, "second", now);
+    await writeHandoff(room, "third", now);
+    const archive = handoffArchiveDir(room);
+    const saved = readdirSync(archive).map((file) => readFileSync(join(archive, file), "utf8"));
+    expect(saved.sort()).toEqual(["first", "second"]);
+    expect(await readHandoff(room)).toBe("third");
+  });
+
+  test("does not replace an existing note that cannot be read for archiving", async () => {
+    const room = mkdtempSync(join(tmpdir(), "handoff-unreadable-"));
+    const path = join(room, "HANDOFF.md");
+    writeFileSync(path, "old note");
+    chmodSync(path, 0o000);
+    try {
+      await expect(writeHandoff(room, "new note")).rejects.toThrow();
+    } finally {
+      chmodSync(path, 0o600);
+    }
+    expect(readFileSync(path, "utf8")).toBe("old note");
   });
 
   test("the archive keeps only the newest dated copies", async () => {
