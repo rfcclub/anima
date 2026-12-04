@@ -20,7 +20,8 @@ import {
 import { issueDigest12 } from "../../src/work/approval";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { HIGH_PRIORITY, HIGH_PRIORITY_LABEL, hasHighPriority } from "../../src/work/priority";
-import type { WorkRecord } from "../../src/work/store";
+import { WorkStore, type WorkRecord } from "../../src/work/store";
+import { loadWorkConfig } from "../../src/work/config";
 
 let dir: string;
 let path: string;
@@ -525,6 +526,51 @@ describe("dispatchApprovedIssues", () => {
     const revising = (over: Partial<WorkRecord> = {}) => workRecord({
       workId: "w9999999999", issue: 3, state: "revising", prNumber: 232, prHead: "a".repeat(40), ...over,
     });
+
+    test("a reserved revision keeps its author's priority while the work is running", async () => {
+      const store = WorkStore.open(":memory:", { rootBase: dir });
+      try {
+        const existing = store.createWork({
+          repo: "rfcclub/anima", issue: 3, approvedDigest: "abcdef123456", config: loadWorkConfig({ author: "finn" }),
+        }).work;
+        store.recordPullRequest(existing.workId, { number: 232, head: "a".repeat(40), url: "https://github.com/rfcclub/anima/pull/232" });
+        store.setState(existing.workId, "revising");
+        const reserved = store.reserveSession(existing.workId, { jobId: "revision", claimId: "claim" }, undefined, 0, "revise");
+        if (!reserved.ok) throw new Error(`revise reservation failed: ${reserved.reason}`);
+        expect(store.getWork(existing.workId)?.state).toBe("running");
+
+        const enqueued: unknown[] = [];
+        const poll = () => dispatchApprovedIssues({
+          config: CONFIG, work: WORK, store,
+          mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
+          gh: async () => JSON.stringify([issue(7, "body")]), log: () => {}, now: () => 1_000,
+        });
+        expect(await poll()).toBe(0);
+        expect(enqueued).toHaveLength(0);
+
+        store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
+        expect(await poll()).toBe(1);
+        expect(enqueued).toHaveLength(1);
+      } finally {
+        store.close();
+      }
+    });
+
+    for (const [name, current] of [
+      ["running work without a recorded PR", revising({ state: "running", prNumber: null })],
+      ["a running PR for another author", revising({ state: "running", author: "jade" })],
+    ] as const) {
+      test(`${name} does not hold this author`, async () => {
+        const enqueued: unknown[] = [];
+        const count = await dispatchApprovedIssues({
+          config: CONFIG, work: WORK, store: { listWorks: () => [current] },
+          mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
+          gh: async () => JSON.stringify([issue(7, "body")]), log: () => {}, now: () => 1_000,
+        });
+        expect(count).toBe(1);
+        expect(enqueued).toHaveLength(1);
+      });
+    }
 
     test("no start-work job while the author has a revise to run", async () => {
       const enqueued: unknown[] = [];

@@ -354,14 +354,14 @@ function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: n
 }
 
 /**
- * Whether the author group already has a revise to run (rfcclub/anima#712). The pre-dispatch reconcile has checked
- * blocked works against the current PR and recovery evidence. A work still blocked cannot be treated as runnable:
- * doing so indefinitely prevents the author from starting unrelated approved work.
+ * Whether the author group has a revision waiting or running (rfcclub/anima#712). Reserving a revision changes the
+ * work to running, so keep its priority while the session executes. The pre-dispatch reconcile has checked blocked
+ * works against the current PR and recovery evidence; a work still blocked cannot be treated as runnable.
  */
 function reviseWaiting(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): boolean {
   const authors = new Set([work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]);
   return store.listWorks().some((record) =>
-    record.prNumber !== null && authors.has(record.author) && record.state === "revising");
+    record.prNumber !== null && authors.has(record.author) && (record.state === "revising" || record.state === "running"));
 }
 
 /** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
