@@ -286,3 +286,89 @@ describe("a blocked work with a recorded pull request", () => {
     expect(store.listEvents(workId).filter((event) => event.kind === "not-accepted").length).toBe(1);
   });
 });
+
+describe("author scheduling after reconciliation", () => {
+  function issueInput(beforeIssueDispatch: () => Promise<void>, enqueued: unknown[], logs: string[]) {
+    return {
+      config: { repos: ["rfcclub/anima"], reviewRepos: ["rfcclub/anima"], intervalMs: 300_000, issueLabel: "orca:approved", intentLabel: "orca:intent", notBefore: 0, maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3 },
+      work: { author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn", base: "master", reviewers: config.reviewers, releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "/tmp/{repo}" },
+      store,
+      mesh: { enqueue: async (input: unknown) => { enqueued.push(input); return { id: "job-new", state: "queued", createdAt: Date.now() } as never; } },
+      gh: async () => JSON.stringify([{ number: 8, title: "new approved work", body: "approved body", createdAt: "2026-11-01T00:00:00Z", labels: [{name:"orca:intent"},{name:"orca:approved"}] }]),
+      log: (_level: string, message: string) => { logs.push(message); }, now: () => 1_000_000,
+      beforeIssueDispatch,
+    };
+  }
+
+  test("an untrusted stop cannot re-arm or starve new approved work", async () => {
+    blockedWork(undefined, HEAD1, "untrusted");
+    const { github, reconciler } = make();
+    github.reviewList = [review()];
+    const enqueued: unknown[] = [];
+    const logs: string[] = [];
+    const { dispatchApprovedIssues } = await import("../../src/mesh-jobs/pipeline");
+    const count = await dispatchApprovedIssues(issueInput(() => reconciler.tick(), enqueued, logs) as never);
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(logs).not.toContain("issue dispatch deferred: the author has a pull request waiting for changes");
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(1);
+  });
+
+  test("reconciliation re-arms an actionable trusted revision before any new start", async () => {
+    blockedWork();
+    const { github, reconciler } = make();
+    github.reviewList = [review()];
+    const enqueued: unknown[] = [];
+    const { dispatchApprovedIssues } = await import("../../src/mesh-jobs/pipeline");
+    const count = await dispatchApprovedIssues(issueInput(() => reconciler.tick(), enqueued, []) as never);
+    expect(store.getWork(workId)!.state).toBe("revising");
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+  });
+
+  test("a trusted stop with a mismatched work tree cannot starve another issue", async () => {
+    blockedWork();
+    const { github, reconciler } = make(treeRead(HEAD2, store.getWork(workId)!.branch));
+    github.reviewList = [review()];
+    const enqueued: unknown[] = [];
+    const { dispatchApprovedIssues } = await import("../../src/mesh-jobs/pipeline");
+    const count = await dispatchApprovedIssues(issueInput(() => reconciler.tick(), enqueued, []) as never);
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(1);
+  });
+
+  test("a failed reconciliation prevents dispatch in that poll", async () => {
+    const enqueued: unknown[] = [];
+    const { dispatchApprovedIssues } = await import("../../src/mesh-jobs/pipeline");
+    await expect(dispatchApprovedIssues(issueInput(async () => { throw new Error("reconcile unavailable"); }, enqueued, []) as never)).rejects.toThrow("reconcile unavailable");
+    expect(enqueued).toHaveLength(0);
+  });
+
+  test("overlapping timer and dispatch callers share reconciliation", async () => {
+    const { singleFlightReconcile } = await import("../../src/mesh-jobs/start");
+    let release!: () => void;
+    let calls = 0;
+    const run = singleFlightReconcile(async () => { calls++; await new Promise<void>((resolve) => { release = resolve; }); });
+    const a = run();
+    const b = run();
+    await Promise.resolve();
+    expect(calls).toBe(1);
+    release();
+    await Promise.all([a, b]);
+    const c = run();
+    await Promise.resolve();
+    expect(calls).toBe(2);
+    release();
+    await c;
+  });
+
+  test("a failed reconciliation releases the single-flight guard for the next poll", async () => {
+    const { singleFlightReconcile } = await import("../../src/mesh-jobs/start");
+    let calls = 0;
+    const run = singleFlightReconcile(async () => { calls++; throw new Error("unavailable"); });
+    await expect(run()).rejects.toThrow("unavailable");
+    await expect(run()).rejects.toThrow("unavailable");
+    expect(calls).toBe(2);
+  });
+});

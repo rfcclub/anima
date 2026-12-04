@@ -569,12 +569,13 @@ describe("dispatchApprovedIssues", () => {
       expect(enqueued).toHaveLength(0);
     });
 
-    test("a blocked work whose open pull request can still be re-armed also defers the start", async () => {
-      // The reconciler re-arms it on its next tick (#712); until then it is the author's next job, not a new start.
+    test("a blocked work re-armed by pre-dispatch reconciliation defers the start", async () => {
       const enqueued: unknown[] = [];
+      let current = revising({ state: "blocked", blockedReason: "sessions exhausted (3 of 3 used)" });
       const count = await dispatchApprovedIssues({
         config: CONFIG, work: WORK,
-        store: { listWorks: () => [revising({ state: "blocked", blockedReason: "sessions exhausted (3 of 3 used)" })] },
+        store: { listWorks: () => [current] },
+        beforeIssueDispatch: async () => { current = revising(); },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
         gh: async () => JSON.stringify([issue(7, "body")]),
         log: () => {},

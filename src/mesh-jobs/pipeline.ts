@@ -217,6 +217,8 @@ export interface IssueDispatchDeps {
   gh: GhRunner;
   log: ConsumerLog;
   now?: () => number;
+  /** Refresh work states before deciding which author has a runnable revision. */
+  beforeIssueDispatch?: () => Promise<void>;
 }
 
 /**
@@ -342,18 +344,14 @@ function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: n
 }
 
 /**
- * Whether the author group already has a revise to run (rfcclub/anima#712): a work whose pull request is open with a
- * change request standing on its current head waits in state `revising` for the next session. A work the reconciler
- * has not re-armed yet — blocked for a session or time limit with its pull request head still recorded — is able to
- * run the same way, so it counts too: until the reconciler's next tick it is the author's next job, not a new start.
- * Starting new work for the same author then would leave that review unanswered, so the poll defers the start instead.
+ * Whether the author group already has a revise to run (rfcclub/anima#712). The pre-dispatch reconcile has checked
+ * blocked works against the current PR and recovery evidence. A work still blocked cannot be treated as runnable:
+ * doing so indefinitely prevents the author from starting unrelated approved work.
  */
 function reviseWaiting(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): boolean {
   const authors = new Set([work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]);
   return store.listWorks().some((record) =>
-    record.prNumber !== null && authors.has(record.author) &&
-    (record.state === "revising" ||
-      (record.state === "blocked" && record.prHead !== null && LIMIT_BLOCK_REASON.test(record.blockedReason ?? ""))));
+    record.prNumber !== null && authors.has(record.author) && record.state === "revising");
 }
 
 /** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
@@ -437,6 +435,8 @@ async function recoverCheckpointedWork(
 /** One poll. Returns the number of jobs the gateway accepted (a replay counts as zero for logging). */
 export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<number> {
   const { config, work, store, mesh, gh, log } = deps;
+  // Do not guess whether a blocked revision is runnable. An error aborts this poll and is reported by the caller.
+  await deps.beforeIssueDispatch?.();
   const now = deps.now ?? Date.now;
   const startedAt = now();
   let dispatched = 0;
@@ -703,6 +703,7 @@ export interface StartPipelineOptions {
   gh?: GhRunner;
   store?: WorkStore;
   now?: () => number;
+  beforeIssueDispatch?: () => Promise<void>;
 }
 
 /** Starts the poller when its config exists. Never throws; returns null when it is off. */
@@ -724,7 +725,7 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
       if (running) return;
       running = true;
       try {
-        const deps = { config, work, store, mesh, gh, log, now: options.now };
+        const deps = { config, work, store, mesh, gh, log, now: options.now, beforeIssueDispatch: options.beforeIssueDispatch };
         await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps)]);
       } catch (error) {
         log("error", "issue dispatch tick failed", { error: errorText(error) });

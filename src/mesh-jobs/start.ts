@@ -18,6 +18,15 @@ export interface StartMeshJobConsumerOptions {
   log: ConsumerLog;
 }
 
+/** Timer and dispatcher share an in-flight reconciliation rather than racing two ticks. */
+export function singleFlightReconcile(run: () => Promise<void>): () => Promise<void> {
+  let pending: Promise<void> | undefined;
+  return () => {
+    if (!pending) pending = Promise.resolve().then(run).finally(() => { pending = undefined; });
+    return pending;
+  };
+}
+
 /** The child's environment: ours, with the intent-review target set for an intent review and never inherited otherwise. */
 export function intentReviewEnv(intent?: IntentTarget): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
@@ -152,7 +161,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         const { createProductionWorkRuntime } = await import("../work/production");
         const runtime = await createProductionWorkRuntime({ config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log });
         handler = runtime.handler;
-        reconcile = () => runtime.reconciler.tick();
+        reconcile = singleFlightReconcile(() => runtime.reconciler.tick());
       } catch (error) {
         log("error", "work loop could not start — reviews only, work jobs handed back", { error: error instanceof Error ? error.message : String(error) });
       }
@@ -178,6 +187,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           const { defaultPipelineConfigPath, startPipeline } = await import("./pipeline");
           stopPipeline = startPipeline({
             configPath: defaultPipelineConfigPath(), gatewayUrl: config.gatewayUrl, work, presence, log,
+            beforeIssueDispatch: reconcile,
           });
         } catch (error) {
           log("error", "issue dispatch failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });
