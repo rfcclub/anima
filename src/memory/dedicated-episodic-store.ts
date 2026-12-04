@@ -438,12 +438,19 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return result.changes > 0;
   }
 
+  /** Read the payload of an edge identified by its endpoints and type. */
+  findSynapse(sourceId: number, targetId: number, type: string): { weight: number; metadata: Record<string, unknown>; metadataComparable: boolean } | undefined {
+    const row = this.db
+      .prepare("SELECT weight, metadata FROM synapses WHERE source_id = ? AND target_id = ? AND type = ? LIMIT 1")
+      .get(sourceId, targetId, type) as { weight: number; metadata: string | null } | null;
+    if (!row) return undefined;
+    const metadata = parseComparableSynapseMetadata(row.metadata);
+    return { weight: row.weight, metadata: metadata ?? {}, metadataComparable: metadata !== undefined };
+  }
+
   /** True when this exact edge already exists in the dedicated graph. */
   synapseExists(sourceId: number, targetId: number, type: string): boolean {
-    const row = this.db
-      .prepare("SELECT 1 as present FROM synapses WHERE source_id = ? AND target_id = ? AND type = ? LIMIT 1")
-      .get(sourceId, targetId, type) as { present: number } | null;
-    return row !== null;
+    return this.findSynapse(sourceId, targetId, type) !== undefined;
   }
 
   /**
@@ -844,6 +851,17 @@ function scopeFilterSql(scopes: readonly string[]): {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** A malformed or scalar value cannot be compared without discarding data. */
+export function parseComparableSynapseMetadata(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw !== "string") return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed !== null && typeof parsed === "object" ? parsed as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function parseJsonObject(raw: string | null): Record<string, unknown> {

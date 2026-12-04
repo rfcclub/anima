@@ -20,12 +20,21 @@
  * verification of the *final* source snapshot against the destination. A neuron
  * that exists only as a forgotten (inactive) destination row is an unresolved
  * conflict: retirement is refused and the operator decides. Nothing is deleted.
+ *
+ * Rollback plan: stop writers and preserve copies of the current source,
+ * destination, retired source, backups, and their WAL/SHM files where present.
+ * Inspect copies at separate paths before restoring or switching stores; reconcile
+ * destination writes made after the snapshot rather than overwriting them with an
+ * older backup. A refused retirement keeps the source but may leave initial-copy
+ * rows in the destination. Restoration is an operator decision, not automatic.
  */
 
 import { Database } from "bun:sqlite";
 import { existsSync, renameSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import {
   DedicatedEpisodicStore,
+  parseComparableSynapseMetadata,
   memoryTypeToScope,
   scopeToMemoryType,
 } from "../src/memory/dedicated-episodic-store";
@@ -123,9 +132,12 @@ export function readSourceNeurons(db: Database, defaultSource: string): SourceNe
   if (columns.size === 0) return [];
   const pick = (column: string, fallback: string) =>
     columns.has(column) ? column : fallback;
+  const idExpression = columns.has("id")
+    ? "CASE WHEN typeof(id) IN ('text', 'integer') THEN CAST(id AS TEXT) ELSE NULL END"
+    : "NULL";
   const rows = db
     .prepare(
-      `SELECT ${pick("id", "NULL")} AS id,
+      `SELECT ${idExpression} AS id,
               content, ${pick("type", "'observation'")} AS type,
               ${pick("scope", "NULL")} AS scope,
               ${pick("tags", "NULL")} AS tags,
@@ -174,12 +186,18 @@ export function backupDatabase(path: string, stamp: string): string {
 }
 
 interface SourceSynapse {
-  sourceId: string;
-  targetId: string;
+  sourceId: string | null;
+  targetId: string | null;
   type: string;
   weight: number;
   metadata: Record<string, unknown>;
+  metadataComparable: boolean;
 }
+
+/** A final edge payload conflicts with a destination edge already at its key. */
+class SynapseConflictError extends Error {}
+class SynapseEndpointError extends Error {}
+class SynapseMetadataError extends Error {}
 
 function tableExists(db: Database, name: string): boolean {
   const row = db
@@ -192,30 +210,26 @@ function tableExists(db: Database, name: string): boolean {
 export function readSourceSynapses(db: Database): SourceSynapse[] {
   if (!tableExists(db, "synapses")) return [];
   const rows = db
-    .prepare("SELECT source_id, target_id, type, weight, metadata FROM synapses")
+    .prepare(`SELECT
+      CASE WHEN typeof(source_id) IN ('text', 'integer') THEN CAST(source_id AS TEXT) ELSE NULL END AS source_id,
+      CASE WHEN typeof(target_id) IN ('text', 'integer') THEN CAST(target_id AS TEXT) ELSE NULL END AS target_id,
+      type, weight, metadata FROM synapses`)
     .all() as Array<{
-    source_id: string;
-    target_id: string;
+    source_id: string | null;
+    target_id: string | null;
     type: string;
     weight: number | null;
     metadata: string | null;
   }>;
   return rows.map((row) => {
-    let metadata: Record<string, unknown> = {};
-    if (typeof row.metadata === "string") {
-      try {
-        const parsed = JSON.parse(row.metadata);
-        if (parsed && typeof parsed === "object") metadata = parsed as Record<string, unknown>;
-      } catch {
-        // keep empty metadata for an unreadable row
-      }
-    }
+    const metadata = parseComparableSynapseMetadata(row.metadata);
     return {
       sourceId: row.source_id,
       targetId: row.target_id,
       type: row.type,
       weight: typeof row.weight === "number" ? row.weight : 1,
-      metadata,
+      metadata: metadata ?? {},
+      metadataComparable: metadata !== undefined,
     };
   });
 }
@@ -234,6 +248,17 @@ function readSnapshot(db: Database, defaultSource: string): SourceSnapshot {
     neurons: hasNeuronTable ? readSourceNeurons(db, defaultSource) : [],
     synapses: hasNeuronTable ? readSourceSynapses(db) : [],
   };
+}
+
+/** A normalized identifier must identify at most one source neuron. */
+function ambiguousSourceId(neurons: SourceNeuron[]): string | undefined {
+  const seen = new Set<string>();
+  for (const neuron of neurons) {
+    if (neuron.id === null) continue;
+    if (seen.has(neuron.id)) return neuron.id;
+    seen.add(neuron.id);
+  }
+  return undefined;
 }
 
 /** What a dry run can learn from the destination without opening it for write. */
@@ -313,6 +338,10 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
   }
 
   // ── Apply: back up the originals before anything can mutate them ──────────
+  const ambiguousId = ambiguousSourceId(neurons);
+  if (ambiguousId !== undefined) {
+    throw new Error(`refused: ambiguous normalized source neuron ID ${JSON.stringify(ambiguousId)}`);
+  }
   const backups = report.backups;
   backups.push(backupDatabase(from, stamp));
   // The destination snapshot must predate the store constructor, which opens
@@ -330,7 +359,7 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
         const existing = store.findIdByContent(neuron.content);
         if (existing !== undefined) {
           report.skipped++;
-          if (neuron.id) idBySourceId.set(neuron.id, existing);
+          if (neuron.id !== null) idBySourceId.set(neuron.id, existing);
           continue;
         }
         if (store.findInactiveIdByContent(neuron.content) !== undefined) {
@@ -349,12 +378,12 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
           updatedAt: neuron.updatedAt,
           scope: neuron.scope,
         });
-        if (neuron.id) idBySourceId.set(neuron.id, inserted);
+        if (neuron.id !== null) idBySourceId.set(neuron.id, inserted);
         report.inserted++;
       }
       for (const synapse of synapses) {
-        const fromId = idBySourceId.get(synapse.sourceId);
-        const toId = idBySourceId.get(synapse.targetId);
+        const fromId = synapse.sourceId === null ? undefined : idBySourceId.get(synapse.sourceId);
+        const toId = synapse.targetId === null ? undefined : idBySourceId.get(synapse.targetId);
         if (fromId === undefined || toId === undefined) {
           skippedSynapses++;
           continue;
@@ -421,6 +450,10 @@ function retireSource(args: {
     fence.exec("PRAGMA busy_timeout = 5000");
     fence.exec("BEGIN EXCLUSIVE");
     const final = readSnapshot(fence, defaultSource);
+    const ambiguousId = ambiguousSourceId(final.neurons);
+    if (ambiguousId !== undefined) {
+      return `refused: ambiguous normalized source neuron ID ${JSON.stringify(ambiguousId)} in the final snapshot`;
+    }
 
     // A neuron counts as migrated when the destination holds it in an active
     // row. Content that survives only as a forgotten row is unresolved: it is
@@ -450,24 +483,55 @@ function retireSource(args: {
     for (const neuron of final.neurons) {
       if (neuron.id !== null) contentById.set(neuron.id, neuron.content);
     }
-    store.transaction(() => {
-      for (const synapse of final.synapses) {
-        const fromContent = contentById.get(synapse.sourceId);
-        const toContent = contentById.get(synapse.targetId);
-        if (fromContent === undefined || toContent === undefined) continue;
-        const fromId = store.findIdByContent(fromContent);
-        const toId = store.findIdByContent(toContent);
-        if (fromId === undefined || toId === undefined) continue;
-        if (store.synapseExists(fromId, toId, synapse.type)) continue;
-        store.insertSynapse({
-          sourceId: fromId,
-          targetId: toId,
-          type: synapse.type,
-          weight: synapse.weight,
-          metadata: synapse.metadata,
-        });
+    try {
+      store.transaction(() => {
+        for (const synapse of final.synapses) {
+          if (!synapse.metadataComparable) {
+            throw new SynapseMetadataError(JSON.stringify([synapse.sourceId, synapse.targetId, synapse.type]));
+          }
+          const fromContent = synapse.sourceId === null ? undefined : contentById.get(synapse.sourceId);
+          const toContent = synapse.targetId === null ? undefined : contentById.get(synapse.targetId);
+          if (fromContent === undefined || toContent === undefined) {
+            throw new SynapseEndpointError(JSON.stringify([synapse.sourceId, synapse.targetId, synapse.type]));
+          }
+          const fromId = store.findIdByContent(fromContent);
+          const toId = store.findIdByContent(toContent);
+          if (fromId === undefined || toId === undefined) {
+            throw new SynapseEndpointError(JSON.stringify([synapse.sourceId, synapse.targetId, synapse.type]));
+          }
+          const existing = store.findSynapse(fromId, toId, synapse.type);
+          if (existing !== undefined) {
+            if (!existing.metadataComparable) {
+              throw new SynapseMetadataError(JSON.stringify([synapse.sourceId, synapse.targetId, synapse.type]));
+            }
+            if (existing.weight !== synapse.weight || !isDeepStrictEqual(existing.metadata, synapse.metadata)) {
+              // Roll back any earlier additions in this reconciliation. Neither
+              // the source nor an independent destination edge may be lost.
+              throw new SynapseConflictError(JSON.stringify([synapse.sourceId, synapse.targetId, synapse.type]));
+            }
+            continue;
+          }
+          store.insertSynapse({
+            sourceId: fromId,
+            targetId: toId,
+            type: synapse.type,
+            weight: synapse.weight,
+            metadata: synapse.metadata,
+          });
+        }
+      });
+    } catch (error) {
+      if (error instanceof SynapseConflictError) {
+        return `refused: source and destination synapse payloads differ in the final snapshot for key ${error.message}`;
       }
-    });
+      if (error instanceof SynapseEndpointError) {
+        return `refused: source synapse endpoint cannot be mapped in the final snapshot for key ${error.message}`;
+      }
+      if (error instanceof SynapseMetadataError) {
+        return `refused: source or destination synapse metadata cannot be compared for key ${error.message}`;
+      }
+      throw error;
+    }
 
     // Nothing may commit between this snapshot and the rename: the fence is
     // still held, so a writer here is refused rather than lost.

@@ -284,6 +284,134 @@ describe("migrate-agent-memory", () => {
   });
 });
 
+describe("migrate-agent-memory source edge identities", () => {
+  test("retire migrates edges with integer identifiers including zero", () => {
+    const source = new Database(fromPath);
+    source.exec("CREATE TABLE neurons (id INTEGER PRIMARY KEY, content TEXT NOT NULL)");
+    source.exec("CREATE TABLE synapses (id INTEGER PRIMARY KEY, source_id INTEGER, target_id INTEGER, type TEXT, weight REAL, metadata TEXT)");
+    source.exec("INSERT INTO neurons VALUES (0, 'zero'), (1, 'one')");
+    source.exec("INSERT INTO synapses VALUES (1, 0, 1, 'related', 0.7, '{}')");
+    source.close();
+
+    const report = migrateAgentMemory({ from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true });
+    expect(report.skippedSynapses).toBe(0);
+    expect(report.retireRefused).toBeUndefined();
+    expect(report.retiredTo).toBeDefined();
+    const target = new Database(toPath, { readonly: true });
+    try {
+      const edges = target.prepare("SELECT a.content AS source, b.content AS target FROM synapses s JOIN memories a ON a.id = s.source_id JOIN memories b ON b.id = s.target_id").all();
+      expect(edges).toEqual([{ source: "zero", target: "one" }]);
+    } finally { target.close(); }
+  });
+
+  test("an empty text identifier is mapped during the initial copy", () => {
+    const source = new Database(fromPath);
+    source.exec("CREATE TABLE neurons (id TEXT PRIMARY KEY, content TEXT NOT NULL)");
+    source.exec("CREATE TABLE synapses (id TEXT PRIMARY KEY, source_id TEXT, target_id TEXT, type TEXT, weight REAL, metadata TEXT)");
+    source.exec("INSERT INTO neurons VALUES ('', 'empty'), ('next', 'next')");
+    source.exec("INSERT INTO synapses VALUES ('edge', '', 'next', 'related', 0.7, '{}')");
+    source.close();
+
+    const report = migrateAgentMemory({ from: fromPath, to: toPath, apply: true, retire: true });
+    expect(report.skippedSynapses).toBe(0);
+    expect(report.retiredTo).toBeDefined();
+    const target = new Database(toPath, { readonly: true });
+    try { expect(target.prepare("SELECT COUNT(*) AS count FROM synapses").get()).toEqual({ count: 1 }); }
+    finally { target.close(); }
+  });
+
+  test("retire preserves exact signed 64-bit integer identifiers", () => {
+    const source = new Database(fromPath);
+    source.exec("CREATE TABLE neurons (id INTEGER PRIMARY KEY, content TEXT NOT NULL)");
+    source.exec("CREATE TABLE synapses (id INTEGER PRIMARY KEY, source_id INTEGER, target_id INTEGER, type TEXT, weight REAL, metadata TEXT)");
+    source.exec("INSERT INTO neurons VALUES (9007199254740993, 'large'), (-9223372036854775808, 'negative')");
+    source.exec("INSERT INTO synapses VALUES (1, 9007199254740993, -9223372036854775808, 'related', 0.7, '{}')");
+    expect(readSourceNeurons(source, "fixture-agent").map(n => n.id)).toContain("9007199254740993");
+    expect(readSourceNeurons(source, "fixture-agent").map(n => n.id)).toContain("-9223372036854775808");
+    expect(readSourceSynapses(source).map(s => [s.sourceId, s.targetId])).toEqual([["9007199254740993", "-9223372036854775808"]]);
+    source.close();
+
+    const report = migrateAgentMemory({ from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true });
+    expect(report.skippedSynapses).toBe(0);
+    expect(report.retiredTo).toBeDefined();
+    const target = new Database(toPath, { readonly: true });
+    try {
+      const edges = target.prepare("SELECT a.content AS source, b.content AS target FROM synapses s JOIN memories a ON a.id = s.source_id JOIN memories b ON b.id = s.target_id").all();
+      expect(edges).toEqual([{ source: "large", target: "negative" }]);
+    } finally { target.close(); }
+  });
+
+  test("apply refuses ambiguous normalized identifiers before touching the destination", () => {
+    const source = new Database(fromPath);
+    source.exec("CREATE TABLE neurons (id PRIMARY KEY, content TEXT NOT NULL)");
+    source.prepare("INSERT INTO neurons VALUES (?, ?)").run(1, "integer");
+    source.prepare("INSERT INTO neurons VALUES (?, ?)").run("1", "text");
+    source.close();
+
+    const absent = `${toPath}-absent`;
+    expect(() => migrateAgentMemory({ from: fromPath, to: absent, apply: true, retire: true })).toThrow(/ambiguous/i);
+    expect(existsSync(absent)).toBe(false);
+    makeDedicatedWith("existing");
+    const before = readFileSync(toPath);
+    expect(() => migrateAgentMemory({ from: fromPath, to: toPath, apply: true, retire: true })).toThrow(/ambiguous/i);
+    expect(readFileSync(toPath)).toEqual(before);
+    expect(existsSync(fromPath)).toBe(true);
+  });
+
+  test("retire refuses an edge with an unresolved final endpoint", () => {
+    makeSource(2);
+    const report = migrateAgentMemory({
+      from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true,
+      beforeVerify: () => {
+        const source = new Database(fromPath);
+        source.prepare("INSERT INTO synapses (id, source_id, target_id, type, weight, metadata) VALUES (?, ?, ?, ?, ?, ?)")
+          .run("dangling", "source-0", "missing", "late", 0.2, "{}");
+        source.close();
+      },
+    });
+    expect(report.retireRefused).toContain("missing");
+    expect(report.retiredTo).toBeUndefined();
+    expect(existsSync(fromPath)).toBe(true);
+    const source = new Database(fromPath, { readonly: true });
+    try { expect(source.prepare("SELECT COUNT(*) AS count FROM synapses").get()).toEqual({ count: 2 }); }
+    finally { source.close(); }
+  });
+
+  test("retire refuses identifiers that become ambiguous after the initial copy", () => {
+    const source = new Database(fromPath);
+    source.exec("CREATE TABLE neurons (id PRIMARY KEY, content TEXT NOT NULL)");
+    source.prepare("INSERT INTO neurons VALUES (?, ?)").run(1, "first");
+    source.close();
+
+    const report = migrateAgentMemory({
+      from: fromPath, to: toPath, apply: true, retire: true,
+      beforeVerify: () => {
+        const late = new Database(fromPath);
+        late.prepare("INSERT INTO neurons VALUES (?, ?)").run("1", "first");
+        late.close();
+      },
+    });
+    expect(report.retireRefused).toContain("ambiguous");
+    expect(report.retiredTo).toBeUndefined();
+    expect(existsSync(fromPath)).toBe(true);
+  });
+
+  test("retire refuses an unsupported BLOB endpoint", () => {
+    makeSource(2);
+    const report = migrateAgentMemory({
+      from: fromPath, to: toPath, apply: true, retire: true,
+      beforeVerify: () => {
+        const source = new Database(fromPath);
+        source.exec("INSERT INTO synapses (id, source_id, target_id, type, weight, metadata) VALUES ('blob-edge', X'31', 'source-1', 'late', 0.2, '{}')");
+        source.close();
+      },
+    });
+    expect(report.retireRefused).toContain("endpoint cannot be mapped");
+    expect(report.retiredTo).toBeUndefined();
+    expect(existsSync(fromPath)).toBe(true);
+  });
+});
+
 describe("migrate-agent-memory safety fences", () => {
   test("dry run never creates the destination database or its directory", () => {
     makeSource(2);
@@ -429,6 +557,204 @@ describe("migrate-agent-memory safety fences", () => {
     } finally {
       db.close();
     }
+  });
+
+  for (const changedField of ["weight", "metadata"] as const) {
+    test(`retire refuses an edge whose ${changedField} changed after its initial copy`, () => {
+      makeSource(2);
+      const report = migrateAgentMemory({
+        from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true,
+        now: "2026-11-30T00:00:00.000Z",
+        beforeVerify: () => {
+          const source = new Database(fromPath);
+          if (changedField === "weight") {
+            source.prepare("UPDATE synapses SET weight = ? WHERE id = ?").run(0.9, "syn-1");
+          } else {
+            source.prepare("UPDATE synapses SET metadata = ? WHERE id = ?").run(JSON.stringify({ note: "updated" }), "syn-1");
+          }
+          source.close();
+        },
+      });
+
+      expect(report.retireRefused).toContain("synapse");
+      expect(report.retiredTo).toBeUndefined();
+      expect(existsSync(fromPath)).toBe(true);
+      const source = new Database(fromPath, { readonly: true });
+      try {
+        const edge = source.prepare("SELECT weight, metadata FROM synapses WHERE id = ?").get("syn-1") as { weight: number; metadata: string };
+        expect(edge.weight).toBe(changedField === "weight" ? 0.9 : 0.7);
+        expect(JSON.parse(edge.metadata)).toEqual({ note: changedField === "metadata" ? "updated" : "edge" });
+      } finally { source.close(); }
+      const target = new Database(toPath, { readonly: true });
+      try {
+        const edge = target.prepare("SELECT weight, metadata FROM synapses").get() as { weight: number; metadata: string };
+        expect(edge.weight).toBe(0.7);
+        expect(JSON.parse(edge.metadata)).toEqual({ note: "edge" });
+      } finally { target.close(); }
+    });
+  }
+
+  for (const payload of ["invalid-json-payload", '"scalar-payload"'] as const) {
+    test(`retire refuses a late source metadata value it cannot compare: ${payload}`, () => {
+      makeSource(2);
+      const initial = new Database(fromPath);
+      initial.prepare("UPDATE synapses SET metadata = ? WHERE id = ?").run("{}", "syn-1");
+      initial.close();
+      const report = migrateAgentMemory({
+        from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true,
+        beforeVerify: () => {
+          const source = new Database(fromPath);
+          source.prepare("UPDATE synapses SET metadata = ? WHERE id = ?").run(payload, "syn-1");
+          source.close();
+        },
+      });
+      expect(report.retireRefused).toContain("metadata");
+      expect(report.retiredTo).toBeUndefined();
+      expect(existsSync(fromPath)).toBe(true);
+      const source = new Database(fromPath, { readonly: true });
+      try { expect(source.prepare("SELECT metadata FROM synapses WHERE id = ?").get("syn-1")).toEqual({ metadata: payload }); }
+      finally { source.close(); }
+      const target = new Database(toPath, { readonly: true });
+      try { expect(target.prepare("SELECT metadata FROM synapses").get()).toEqual({ metadata: "{}" }); }
+      finally { target.close(); }
+    });
+  }
+
+  test("retire refuses an existing destination edge with unreadable metadata", () => {
+    makeSource(2);
+    const source = new Database(fromPath);
+    source.prepare("UPDATE synapses SET metadata = ? WHERE id = ?").run("{}", "syn-1");
+    source.close();
+    const store = new DedicatedEpisodicStore({ dbPath: toPath, agentName: "fixture-agent" });
+    const fromId = store.insertRecord({ memoryType: "reflection", content: "memory number 0", source: "fixture", tags: [], confidence: 0.8, createdAt: "2026-01-01" });
+    const toId = store.insertRecord({ memoryType: "reflection", content: "memory number 1", source: "fixture", tags: [], confidence: 0.8, createdAt: "2026-01-01" });
+    store.insertSynapse({ sourceId: fromId, targetId: toId, type: "relates_to", weight: 0.7, metadata: {} });
+    store.close();
+    const target = new Database(toPath);
+    target.prepare("UPDATE synapses SET metadata = ?").run("invalid-destination-payload");
+    target.close();
+    const report = migrateAgentMemory({ from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true });
+    expect(report.retireRefused).toContain("metadata");
+    expect(report.retiredTo).toBeUndefined();
+    expect(existsSync(fromPath)).toBe(true);
+    const preserved = new Database(toPath, { readonly: true });
+    try { expect(preserved.prepare("SELECT metadata FROM synapses").get()).toEqual({ metadata: "invalid-destination-payload" }); }
+    finally { preserved.close(); }
+  });
+
+  test("retire keeps an existing destination edge when its payload conflicts", () => {
+    makeSource(2);
+    const store = new DedicatedEpisodicStore({ dbPath: toPath, agentName: "fixture-agent" });
+    const fromId = store.insertRecord({ memoryType: "reflection", content: "memory number 0", source: "fixture", tags: [], confidence: 0.8, createdAt: "2026-01-01" });
+    const toId = store.insertRecord({ memoryType: "reflection", content: "memory number 1", source: "fixture", tags: [], confidence: 0.8, createdAt: "2026-01-01" });
+    store.insertSynapse({ sourceId: fromId, targetId: toId, type: "relates_to", weight: 0.3, metadata: { note: "destination" } });
+    store.close();
+
+    const report = migrateAgentMemory({ from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true, now: "2026-11-30T00:00:00.000Z" });
+    expect(report.retireRefused).toContain("synapse");
+    expect(existsSync(fromPath)).toBe(true);
+    const source = new Database(fromPath, { readonly: true });
+    try {
+      const edge = source.prepare("SELECT weight, metadata FROM synapses WHERE id = ?").get("syn-1") as { weight: number; metadata: string };
+      expect(edge.weight).toBe(0.7);
+      expect(JSON.parse(edge.metadata)).toEqual({ note: "edge" });
+    } finally { source.close(); }
+    const target = new Database(toPath, { readonly: true });
+    try {
+      const edge = target.prepare("SELECT weight, metadata FROM synapses").get() as { weight: number; metadata: string };
+      expect(edge.weight).toBe(0.3);
+      expect(JSON.parse(edge.metadata)).toEqual({ note: "destination" });
+    } finally { target.close(); }
+  });
+
+  test("retire rolls back a newly reconciled edge when a later edge conflicts", () => {
+    makeSource(2);
+    const report = migrateAgentMemory({
+      from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true,
+      now: "2026-11-30T00:00:00.000Z",
+      beforeVerify: () => {
+        const source = new Database(fromPath);
+        source.prepare("UPDATE synapses SET weight = ? WHERE id = ?").run(0.9, "syn-1");
+        // Give the late row an earlier rowid so it is reconciled before the conflict.
+        source.prepare("INSERT INTO synapses (rowid, id, source_id, target_id, type, weight, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .run(0, "late", "source-0", "source-1", "late_edge", 0.4, "{}");
+        expect(readSourceSynapses(source).map((edge) => edge.type)).toEqual(["late_edge", "relates_to"]);
+        source.close();
+      },
+    });
+    expect(report.retireRefused).toContain("synapse");
+    expect(existsSync(fromPath)).toBe(true);
+    const target = new Database(toPath, { readonly: true });
+    try {
+      const edges = target.prepare("SELECT type FROM synapses ORDER BY type").all() as Array<{ type: string }>;
+      expect(edges.map((edge) => edge.type)).toEqual(["relates_to"]);
+    } finally { target.close(); }
+  });
+
+  test("retire accepts matching metadata regardless of object key order", () => {
+    makeSource(2);
+    const source = new Database(fromPath);
+    source.prepare("UPDATE synapses SET metadata = ? WHERE id = ?").run('{"b":2,"a":1}', "syn-1");
+    source.close();
+    const store = new DedicatedEpisodicStore({ dbPath: toPath, agentName: "fixture-agent" });
+    const fromId = store.insertRecord({ memoryType: "reflection", content: "memory number 0", source: "fixture", tags: [], confidence: 0.8, createdAt: "2026-01-01" });
+    const toId = store.insertRecord({ memoryType: "reflection", content: "memory number 1", source: "fixture", tags: [], confidence: 0.8, createdAt: "2026-01-01" });
+    store.insertSynapse({ sourceId: fromId, targetId: toId, type: "relates_to", weight: 0.7, metadata: { a: 1, b: 2 } });
+    expect(store.synapseExists(fromId, toId, "relates_to")).toBe(true);
+    expect(store.synapseExists(fromId, toId, "not-present")).toBe(false);
+    store.close();
+
+    const report = migrateAgentMemory({
+      from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true,
+      now: "2026-11-30T00:00:00.000Z",
+      beforeVerify: () => {
+        const source = new Database(fromPath);
+        source.prepare("INSERT INTO synapses (id, source_id, target_id, type, weight, metadata) VALUES (?, ?, ?, ?, ?, ?)")
+          .run("late", "source-0", "source-1", "new_edge", 0.4, "{}");
+        source.close();
+      },
+    });
+    expect(report.retireRefused).toBeUndefined();
+    expect(report.retiredTo).toBeDefined();
+    expect(existsSync(fromPath)).toBe(false);
+    const target = new Database(toPath, { readonly: true });
+    try {
+      expect(target.prepare("SELECT type FROM synapses ORDER BY type").all()).toEqual([
+        { type: "new_edge" }, { type: "relates_to" },
+      ]);
+    } finally { target.close(); }
+  });
+
+  test("retire refuses divergent duplicate source edge keys", () => {
+    makeSource(2);
+    const report = migrateAgentMemory({
+      from: fromPath, to: toPath, agent: "fixture-agent", apply: true, retire: true,
+      now: "2026-11-30T00:00:00.000Z",
+      beforeVerify: () => {
+        const source = new Database(fromPath);
+        source.prepare("INSERT INTO synapses (id, source_id, target_id, type, weight, metadata) VALUES (?, ?, ?, ?, ?, ?)")
+          .run("duplicate", "source-0", "source-1", "relates_to", 0.1, JSON.stringify({ note: "other" }));
+        source.close();
+      },
+    });
+    expect(report.retireRefused).toContain("synapse");
+    expect(report.retireRefused).toContain(JSON.stringify(["source-0", "source-1", "relates_to"]));
+    expect(existsSync(fromPath)).toBe(true);
+    const source = new Database(fromPath, { readonly: true });
+    try {
+      const edges = source.prepare("SELECT id, weight, metadata FROM synapses ORDER BY id").all() as Array<{ id: string; weight: number; metadata: string }>;
+      expect(edges.map(({ id, weight, metadata }) => ({ id, weight, metadata: JSON.parse(metadata) }))).toEqual([
+        { id: "duplicate", weight: 0.1, metadata: { note: "other" } },
+        { id: "syn-1", weight: 0.7, metadata: { note: "edge" } },
+      ]);
+    } finally { source.close(); }
+    const target = new Database(toPath, { readonly: true });
+    try {
+      const edges = target.prepare("SELECT weight, metadata FROM synapses").all() as Array<{ weight: number; metadata: string }>;
+      expect(edges.map(({ weight, metadata }) => ({ weight, metadata: JSON.parse(metadata) }))).toEqual([
+        { weight: 0.7, metadata: { note: "edge" } },
+      ]);
+    } finally { target.close(); }
   });
 
   test("the cutover fence refuses a write that lands between the snapshot and the retire", () => {
