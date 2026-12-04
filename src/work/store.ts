@@ -69,6 +69,8 @@ export interface SessionRecord {
   deadlineMs: number;
   /** The profile the session actually ran on; the counter of running sessions per profile is derived from it. */
   profile: string | null;
+  /** The provider plan the session ran on; the counter of running sessions per provider is derived from it. */
+  provider: string | null;
   /** Extra time past the deadline for the handoff task (0 when the adapter has none). */
   graceMs: number;
   startedAt: string;
@@ -139,7 +141,7 @@ export interface CreateWorkResult {
 
 export type ReserveResult =
   | { ok: true; session: SessionRecord; maxIterations: number; deadlineMs: number }
-  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" | "profile" };
+  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" | "profile" | "provider" };
 
 export interface StoreOptions {
   /** Base of the per-work roots; defaults to `ANIMA_WORK_ROOT` or `~/.anima/work`. */
@@ -211,6 +213,7 @@ function toSession(r: Row): SessionRecord {
     generation: r.generation as number,
     deadlineMs: r.deadline_ms as number,
     profile: (r.profile as string | null) ?? null,
+    provider: (r.provider as string | null) ?? null,
     graceMs: (r.grace_ms as number | null) ?? 0,
     startedAt: r.started_at as string,
     endedAt: (r.ended_at as string | null) ?? null,
@@ -387,6 +390,8 @@ export class WorkStore {
     if (!sessionColumns.includes("grace_ms")) this.db.run("ALTER TABLE work_sessions ADD COLUMN grace_ms INTEGER NOT NULL DEFAULT 0");
     // The profile a session ran on (issue #740); read back to count the running sessions of a profile.
     if (!sessionColumns.includes("profile")) this.db.run("ALTER TABLE work_sessions ADD COLUMN profile TEXT");
+    // The provider plan a session ran on (issue #740): two profiles on one plan share its concurrency pool.
+    if (!sessionColumns.includes("provider")) this.db.run("ALTER TABLE work_sessions ADD COLUMN provider TEXT");
   }
 
   private stamp(): string {
@@ -506,6 +511,14 @@ export class WorkStore {
     return row.n;
   }
 
+  /** Open sessions on a provider plan, whatever profile they belong to (issue #740). */
+  openSessionsOnProvider(provider: string): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS n FROM work_sessions WHERE provider = ? AND ended_at IS NULL")
+      .get(provider) as { n: number };
+    return row.n;
+  }
+
   /** Sessions at the end of the work's ledger that ended with `stopCause`, counted back from the latest. */
   trailingStopCause(workId: string, stopCause: string): number {
     let n = 0;
@@ -528,6 +541,7 @@ export class WorkStore {
     graceMs = 0,
     switchTo?: { profile: string; provider: string; model: string; reason: string },
     profileCap?: number,
+    providerCap?: number,
   ): ReserveResult {
     return this.db.transaction((): ReserveResult => {
       const w = this.getWork(workId);
@@ -537,6 +551,12 @@ export class WorkStore {
       const profile = switchTo?.profile ?? w.profile;
       if (profileCap !== undefined && profile !== null && this.openSessionsOnProfile(profile) >= profileCap) {
         return { ok: false, reason: "profile" };
+      }
+      // The provider plan is shared by every profile that names it (issue #740): two profiles on one one-request
+      // plan cannot each reserve the one slot.
+      const provider = switchTo?.provider ?? w.provider;
+      if (providerCap !== undefined && this.openSessionsOnProvider(provider) >= providerCap) {
+        return { ok: false, reason: "provider" };
       }
       if (w.sessionsUsed >= w.caps.maxSessions) {
         this.blockIfOpen(workId, `sessions exhausted (${w.caps.maxSessions} of ${w.caps.maxSessions} used)`);
@@ -566,9 +586,9 @@ export class WorkStore {
       }
       const sessionProfile = profile;
       this.db.run(
-        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms, profile)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, Math.max(0, Math.floor(graceMs)), sessionProfile],
+        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms, profile, provider)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, Math.max(0, Math.floor(graceMs)), sessionProfile, provider],
       );
       this.db.run(
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",

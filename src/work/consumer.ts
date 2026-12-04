@@ -170,14 +170,31 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         }
         // The profile a work is pinned to comes from the approved issue's label (issue #740). The issue is read
         // before the row exists, so the pair is pinned at creation and an unknown label blocks instead of falling
-        // back to the default. A lookup that fails here is not a verdict: the work is created without a label and
-        // the ordinary failure handling below accounts for the retries.
+        // back to the default. A lookup that fails here is not a verdict on the label: the claim goes back and the
+        // read is retried, exactly like the approval lookup below, so a temporary GitHub failure can never pin the
+        // default profile where the issue names another.
         let requested: string | null = null;
         try {
           preloadedIssue = await deps.github.issue(job.target.repo, job.target.number);
           requested = profileNameFromLabels(preloadedIssue.labels);
-        } catch {
-          requested = null;
+        } catch (error) {
+          const text = error instanceof Error ? error.message : String(error);
+          if (!config.profiles) {
+            // No profiles configured: the label cannot matter, so the existing lookup handling below decides.
+            requested = null;
+          } else {
+            // The label decides the pinned pair, so an unreadable label is never guessed: the work row is not created
+            // yet, and the claim goes back so the same job is retried until the read succeeds, exactly like the
+            // approval lookup below. A deletion is still final.
+            if (ISSUE_GONE.test(text)) {
+              const record = store.getWork(ref.workId) ?? store.createWork({
+                repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
+              }).work;
+              return block(record.workId, "issue no longer exists");
+            }
+            log("info", "profile label lookup failed; releasing the claim", { workId: ref.workId, error: text.slice(0, 200) });
+            return { kind: "release" };
+          }
         }
         let created: ReturnType<WorkStore["createWork"]>;
         try {
@@ -340,11 +357,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
     }
     const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter, executor.handoffGraceMs ?? 0,
-      switchTo, target.maxConcurrentSessions);
+      switchTo, target.maxConcurrentSessions, target.providerMaxConcurrentSessions);
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
-      // A full profile is not a failure: the work stays queued and the claim goes back, spending no session.
-      if (reserved.reason === "profile") return { kind: "release" };
+      // A full profile or provider plan is not a failure: the work stays queued and the claim goes back, spending
+      // no session. The claim is released so the work is dispatched again once a slot frees.
+      if (reserved.reason === "profile" || reserved.reason === "provider") return { kind: "release" };
       return failed;
     }
 

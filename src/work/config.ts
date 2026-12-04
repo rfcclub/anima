@@ -35,6 +35,15 @@ export interface WorkProfile {
   alternateAfter?: number;
 }
 
+/**
+ * The host-configured capacity of one provider plan (issue #740): shared by every profile that names the provider,
+ * so two profiles on a one-request plan cannot each reserve the one slot.
+ */
+export interface WorkProviderCaps {
+  /** Maximum simultaneous sessions on this provider, across every profile that uses it. */
+  maxConcurrentSessions: number;
+}
+
 export interface WorkProfiles {
   defaultProfile: string;
   profiles: Record<string, WorkProfile>;
@@ -50,6 +59,8 @@ export interface WorkConfig {
   profile?: string;
   /** Every configured profile; absent when none are configured (the single host-wide pair is the default). */
   profiles?: WorkProfiles;
+  /** Per-provider capacity, keyed by provider name; absent means no pool narrower than the host's own. */
+  providerCaps?: Record<string, WorkProviderCaps>;
 }
 
 export const DEFAULT_CAPS: Readonly<WorkCaps> = Object.freeze({
@@ -99,6 +110,8 @@ export interface WorkConfigInput {
   caps?: Partial<WorkCaps>;
   /** Named provider profiles; absent means the single configured pair is the default and nothing else. */
   profiles?: WorkProfiles;
+  /** Per-provider session capacity shared by every profile that names the provider. */
+  providerCaps?: Record<string, WorkProviderCaps>;
 }
 
 /** The issue label that names a profile at creation time: `profile:<name>`. */
@@ -114,7 +127,20 @@ export function profileNameFromLabels(labels: readonly string[] | null | undefin
   return null;
 }
 
-function checkProfiles(value: unknown): WorkProfiles {
+/** A profile's own caps over the host's: absent keys keep the host value (issue #740). */
+function resolveCaps(base: WorkCaps, over: Partial<WorkCaps> | undefined): WorkCaps {
+  const merged = { ...base };
+  for (const key of Object.keys(over ?? {})) {
+    if (!(CAP_KEYS as string[]).includes(key)) throw new RangeError(`unknown work cap ${key}`);
+  }
+  for (const key of CAP_KEYS) {
+    const value = (over as Record<string, unknown> | undefined)?.[key];
+    if (value !== undefined) merged[key] = value as number;
+  }
+  return checkCaps(merged);
+}
+
+function checkProfiles(value: unknown, hostCaps: WorkCaps): WorkProfiles {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new RangeError("work profiles must be an object");
   const raw = value as Record<string, unknown>;
   const defaultProfile = checkName("defaultProfile", raw.defaultProfile);
@@ -137,7 +163,7 @@ function checkProfiles(value: unknown): WorkProfiles {
     if (profile.maxConcurrentSessions !== undefined) {
       out.maxConcurrentSessions = checkCap("maxConcurrentSessions", profile.maxConcurrentSessions);
     }
-    if (profile.caps !== undefined) out.caps = checkCaps({ ...DEFAULT_CAPS, ...(profile.caps as Partial<WorkCaps>) });
+    if (profile.caps !== undefined) out.caps = resolveCaps(hostCaps, profile.caps as Partial<WorkCaps>);
     if (profile.alternate !== undefined) {
       if (typeof profile.alternate !== "string" || !/^[a-z0-9][a-z0-9_-]*$/.test(profile.alternate)) {
         throw new RangeError(`work profile ${name} alternate is not a plain name`);
@@ -156,6 +182,22 @@ function checkProfiles(value: unknown): WorkProfiles {
   return { defaultProfile, profiles };
 }
 
+function checkProviderCaps(value: unknown): Record<string, WorkProviderCaps> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new RangeError("work providerCaps must be an object");
+  const out: Record<string, WorkProviderCaps> = {};
+  for (const [provider, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!/^[a-z0-9][a-z0-9_.-]*$/.test(provider)) throw new RangeError(`work providerCaps ${JSON.stringify(provider)} is not a plain provider name`);
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw new RangeError(`work providerCaps.${provider} must be an object`);
+    for (const key of Object.keys(entry as Record<string, unknown>)) {
+      if (key !== "maxConcurrentSessions") throw new RangeError(`unknown field work providerCaps.${provider}.${key}`);
+    }
+    out[provider] = {
+      maxConcurrentSessions: checkCap("maxConcurrentSessions", (entry as Record<string, unknown>).maxConcurrentSessions),
+    };
+  }
+  return out;
+}
+
 /**
  * The profile a work is pinned to. With no profiles configured the host-wide pair is the default and every work
  * keeps today's behaviour. An unknown label name is refused, never silently replaced by the default.
@@ -168,20 +210,29 @@ export function profileFor(config: WorkConfig, name?: string | null): {
   alternate?: string;
   alternateAfter: number;
   maxConcurrentSessions?: number;
+  /** The cap of the provider plan this profile runs on, shared with every profile naming the same provider. */
+  providerMaxConcurrentSessions?: number;
 } {
+  const providerPool = (provider: string): number | undefined => config.providerCaps?.[provider]?.maxConcurrentSessions;
   if (!config.profiles) {
     if (name) throw new RangeError(`unknown work profile ${name}`);
-    return { name: "default", provider: config.provider, model: config.model, caps: config.caps, alternateAfter: 0 };
+    const pool = providerPool(config.provider);
+    return {
+      name: "default", provider: config.provider, model: config.model, caps: config.caps, alternateAfter: 0,
+      ...(pool !== undefined ? { providerMaxConcurrentSessions: pool } : {}),
+    };
   }
   const wanted = name ?? config.profiles.defaultProfile;
   const profile = config.profiles.profiles[wanted];
   if (!profile) throw new RangeError(`unknown work profile ${wanted}`);
+  const pool = providerPool(profile.provider);
   return {
     name: wanted, provider: profile.provider, model: profile.model,
-    caps: profile.caps ?? config.caps,
+    caps: resolveCaps(config.caps, profile.caps),
     ...(profile.alternate !== undefined ? { alternate: profile.alternate } : {}),
     alternateAfter: profile.alternateAfter ?? 2,
     ...(profile.maxConcurrentSessions !== undefined ? { maxConcurrentSessions: profile.maxConcurrentSessions } : {}),
+    ...(pool !== undefined ? { providerMaxConcurrentSessions: pool } : {}),
   };
 }
 
@@ -194,7 +245,8 @@ export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
   const caps = checkCaps({ ...DEFAULT_CAPS, ...given });
   const externalAdapter = input.externalAdapter === undefined ? "off" : input.externalAdapter;
   if (externalAdapter !== "off" && externalAdapter !== "low") throw new RangeError("work externalAdapter must be off or low");
-  const profiles = input.profiles === undefined ? undefined : checkProfiles(input.profiles);
+  const profiles = input.profiles === undefined ? undefined : checkProfiles(input.profiles, caps);
+  const providerCaps = input.providerCaps === undefined ? undefined : checkProviderCaps(input.providerCaps);
   return {
     author: checkName("author", input.author ?? DEFAULT_AUTHOR.author),
     provider: checkName("provider", input.provider ?? DEFAULT_AUTHOR.provider),
@@ -202,6 +254,7 @@ export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
     externalAdapter,
     caps,
     ...(profiles ? { profiles } : {}),
+    ...(providerCaps ? { providerCaps } : {}),
   };
 }
 

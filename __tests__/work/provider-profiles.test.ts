@@ -10,6 +10,7 @@ import { loadWorkConfig, profileFor, profileNameFromLabels, type WorkProfiles } 
 import { WorkStore } from "../../src/work/store";
 import { issueDigest12 } from "../../src/work/approval";
 import { createWorkHandler } from "../../src/work/consumer";
+import { legacyFallback } from "../../src/work/provider-fallback";
 
 const stores: WorkStore[] = [];
 function open(): WorkStore {
@@ -263,5 +264,109 @@ describe("the handler runs the pinned profile", () => {
     expect(h.store.getWork(workId)!.profile).toBe("quick");
     expect(h.started.every((s) => s.provider === "beta")).toBe(true);
     expect(h.store.listEvents(workId).some((e) => e.kind === "profile-switch")).toBe(false);
+  });
+});
+
+describe("review follow-ups (issue #740)", () => {
+  test("a profile that sets only some caps keeps the host's caps for the rest", () => {
+    const config = loadWorkConfig({
+      caps: { sessionWallMs: 120_000, workWallMs: 600_000 },
+      profiles: { defaultProfile: "steady", profiles: { steady: { provider: "alpha", model: "alpha-1", caps: { maxSessions: 6 } } } },
+    });
+    const wanted = profileFor(config);
+    expect(wanted.caps.maxSessions).toBe(6);
+    expect(wanted.caps.sessionWallMs).toBe(120_000);
+    expect(wanted.caps.workWallMs).toBe(600_000);
+    expect(wanted.caps.maxIterationsPerSession).toBe(config.caps.maxIterationsPerSession);
+  });
+
+  test("an unknown key in a profile's caps is refused", () => {
+    expect(() => loadWorkConfig({ profiles: { defaultProfile: "steady", profiles: { steady: { provider: "alpha", model: "a", caps: { maxSessionsLeft: 1 } as never } } } }))
+      .toThrow(/unknown work cap maxSessionsLeft/);
+  });
+
+  test("two profiles on one provider plan share its concurrency pool", () => {
+    const s = open();
+    const config = loadWorkConfig({
+      providerCaps: { alpha: { maxConcurrentSessions: 1 } },
+      profiles: { defaultProfile: "steady", profiles: {
+        steady: { provider: "alpha", model: "alpha-1" },
+        twin: { provider: "alpha", model: "alpha-2", alternate: "steady" },
+        other: { provider: "gamma", model: "gamma-1" },
+      } },
+    });
+    const mk = (issue: number, profile: string) => s.createWork({ repo: "example/repo", issue, approvedDigest: "c".repeat(12), config, profile }).work;
+    const a = mk(50, "steady");
+    const b = mk(51, "twin");
+    const c = mk(52, "other");
+    expect(s.reserveSession(a.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, undefined, undefined, 1).ok).toBe(true);
+    // the same provider plan, under another profile, waits without spending a session
+    expect(s.reserveSession(b.workId, { jobId: "j2", claimId: "c2" }, undefined, 0, undefined, undefined, 1))
+      .toEqual({ ok: false, reason: "provider" });
+    expect(s.getWork(b.workId)!.sessionsUsed).toBe(0);
+    expect(s.getWork(b.workId)!.state).toBe("queued");
+    // an independent provider makes progress
+    expect(s.reserveSession(c.workId, { jobId: "j3", claimId: "c3" }, undefined, 0, undefined, undefined, 1).ok).toBe(true);
+  });
+
+  test("an alternate that names a provider whose pool is full waits instead of switching", () => {
+    const s = open();
+    const config = loadWorkConfig({
+      providerCaps: { alpha: { maxConcurrentSessions: 1 } },
+      profiles: { defaultProfile: "steady", profiles: {
+        steady: { provider: "alpha", model: "alpha-1" },
+        quick: { provider: "beta", model: "beta-2", alternate: "steady" },
+      } },
+    });
+    const busy = s.createWork({ repo: "example/repo", issue: 60, approvedDigest: "d".repeat(12), config }).work;
+    const w = s.createWork({ repo: "example/repo", issue: 61, approvedDigest: "e".repeat(12), config, profile: "quick" }).work;
+    expect(s.reserveSession(busy.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, undefined, undefined, 1).ok).toBe(true);
+    const refused = s.reserveSession(w.workId, { jobId: "j2", claimId: "c2" }, undefined, 0,
+      { profile: "steady", provider: "alpha", model: "alpha-1", reason: "2 consecutive provider_error sessions" }, undefined, 1);
+    expect(refused).toEqual({ ok: false, reason: "provider" });
+    // nothing moved: the switch is recorded with the reservation, so a refused reservation never switches
+    expect(s.getWork(w.workId)!.profile).toBe("quick");
+    expect(s.listEvents(w.workId).some((e) => e.kind === "profile-switch")).toBe(false);
+  });
+
+  test("a provider pool cap is validated", () => {
+    expect(() => loadWorkConfig({ providerCaps: { alpha: { maxConcurrentSessions: 0 } } })).toThrow(/maxConcurrentSessions/);
+    expect(() => loadWorkConfig({ providerCaps: { alpha: { sessions: 1 } as never } })).toThrow(/unknown field work providerCaps.alpha.sessions/);
+  });
+
+  test("profile mode never uses the legacy per-turn fallback", () => {
+    expect(legacyFallback({ fallback: { provider: "x", model: "y" } } as never)).toEqual({ provider: "x", model: "y" });
+    expect(legacyFallback({ fallback: { provider: "x", model: "y" }, profiles: PROFILES } as never)).toBeUndefined();
+  });
+
+  test("a label read that was unavailable is retried before the default is pinned", async () => {
+    const store = open();
+    let lookup = 0;
+    const handler = createWorkHandler({
+      store,
+      executor: { ready: () => ({ ok: true as const }), async runSession() { return { stopCause: "max_reached" as const, iterations: 1, execMs: 1, cessation: "proven" as const }; } },
+      github: {
+        async issue() {
+          if (lookup++ === 0) throw new Error("gh issue view exited 1: HTTP 502 Bad Gateway");
+          return { title: "t", body: "approved intent", labels: ["profile:quick"] };
+        },
+        async pullRequest() { throw new Error("unused"); }, async diff() { throw new Error("unused"); }, async reviews() { return []; },
+      } as never,
+      heartbeatMs: 10_000, config: configWithProfiles(),
+      collectEvidence: async () => ({ ok: false, reason: "unused" }),
+    });
+    const workId = "w0123456789." + issueDigest12("approved intent");
+    const run = () => handler.run({
+      worker: "finn", claim: { id: "claim-1", jobId: "job-1" } as never,
+      job: { id: "job-1", type: "start-work", target: { repo: "example/repo", kind: "issue", number: 1 }, workRef: workId } as never,
+      jobs: { release: async () => ({}) } as never,
+    });
+    // the unreadable label is never guessed: no row is pinned to the default, the claim goes back
+    expect(await run()).toEqual({ kind: "release" });
+    expect(store.listWorks().filter((w) => w.state !== "blocked")).toEqual([]);
+    await run();
+    const pinned = store.listWorks()[0]!;
+    expect({ profile: pinned.profile, provider: pinned.provider, model: pinned.model }).toEqual({ profile: "quick", provider: "beta", model: "beta-2" });
+    expect(store.listEvents(pinned.workId).find((e) => e.kind === "profile-pinned")!.detail).toMatchObject({ profile: "quick", source: "issue-label" });
   });
 });
