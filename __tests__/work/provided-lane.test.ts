@@ -309,6 +309,30 @@ describe("a provided claimer carries the work", () => {
     expect(store.latestEndedSession("wabc1234ef0")?.endedAt).not.toBeNull();
   });
 
+  test("a host with no provided transport leaves a provided work untouched", async () => {
+    // The production host builds no provided session yet (the lane is groundwork): the job is released, never run and
+    // never failed, so the work is still queued for a host that does run provided sessions.
+    providedWork();
+    const jobs = new FakeJobs();
+    const handler = createWorkHandler({
+      store, executor: new UnusedExecutor(), github, heartbeatMs: 10, now: () => clock,
+      providedClaimers: ["guest"],
+      collectEvidence: async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" }),
+      config: loadWorkConfig({}),
+    });
+    const consumer = new MeshJobConsumer({
+      workers: [{ agent: "guest", jobs }], github, heartbeatMs: 10, turnTimeoutMs: 1000,
+      now: () => clock, work: handler, releaseBackoffMs: 0,
+      runTurn: async () => { throw new Error("review path not used"); },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(jobs.released.length).toBe(1);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("queued");
+    expect(store.listCheckpoints("wabc1234ef0")).toEqual([]);
+    expect(jobs.reports).toEqual([]);
+  });
+
   test("a checkpoint after the fence moved is refused", async () => {
     providedWork();
     let refused: boolean | null = null;
@@ -326,6 +350,29 @@ describe("a provided claimer carries the work", () => {
     await consumer.tick();
     expect(refused).toBe(false);
     expect(store.listCheckpoints("wabc1234ef0")).toEqual([]);
+  });
+});
+
+describe("a provided session the host lost", () => {
+  test("a restart ends an open provided session at its last checkpoint and charges nothing in-process", () => {
+    const work = providedWork();
+    const reserved = store.reserveProvidedSession(work.workId, { jobId: "job-1", claimId: "c1" }, parseProvidedCaps({ maxSilentMs: 60_000 }));
+    if (!reserved.ok) throw new Error("session not reserved");
+    // Fenced to this session's generation, the checkpoint the host accepted before the process died.
+    expect(store.recordCheckpoint({
+      workId: work.workId, sessionId: reserved.session.sessionId, generation: reserved.session.generation,
+      head: HEAD_1, note: "done: parser. next: tests.",
+    })).not.toBeNull();
+
+    const recovered = store.recoverOpenSessions();
+    expect(recovered.map((session) => session.sessionId)).toEqual([reserved.session.sessionId]);
+    const after = store.getWork(work.workId)!;
+    expect(after.sessionsUsed).toBe(0);
+    expect(after.execMsUsed).toBe(0);
+    expect(after.iterationsUsed).toBe(0);
+    expect(after.state).toBe("checkpointed");
+    const handoff = store.listEvents(work.workId).find((event) => event.kind === "provided-handoff")!;
+    expect(handoff.detail).toMatchObject({ head: HEAD_1, note: "done: parser. next: tests." });
   });
 });
 

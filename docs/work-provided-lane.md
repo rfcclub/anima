@@ -10,6 +10,14 @@ A work belongs to one lane kind, recorded on the work and named in its events:
 The source of this behaviour is `src/work/lane.ts`, the lane column and the provided-session operations in
 `src/work/store.ts`, and the provided branch of the claim handler in `src/work/consumer.ts`.
 
+## Status on this host
+
+The lane is disabled groundwork (anima #741): the claim handler, store, caps, broker capability, checkpoint and
+handoff rules are implemented and tested, but this host wires no provided transport (`providedSession`,
+`providedCapability`, `providedCheckpoint`) and issue dispatch routes new work to the in-process author pool only. A
+configured `providedClaimers` list therefore logs that provided works will not run here. Enabling the lane is a
+transport and dispatch change on top of these rules.
+
 ## Allowing provided agents
 
 Provided claimers are an explicit operator list in the work block of `mesh-jobs.json`:
