@@ -78,6 +78,42 @@ describe("migration duplicate source provenance", () => {
     db.close();
   });
 
+  test.each([false, true])("preserves recall and bootstrap order when backfill occurs at the retirement fence: %s", async (atFence) => {
+    makeDatabases(atFence ? null : sourceKey, null);
+    const db = new Database(to);
+    db.exec("UPDATE memories SET updated_at = '2001-02-03 04:05:06' WHERE id = 1");
+    db.exec("INSERT INTO memories (memory_type, content, updated_at) VALUES ('fact', 'synthetic newer content', '2012-03-04 05:06:07')");
+    db.close();
+    addUpdateTrigger();
+    const readOrder = async () => {
+      const store = new DedicatedEpisodicStore({ dbPath: to, agentName: "fixture" });
+      try {
+        return {
+          recall: (await store.recall("synthetic")).map((entry) => entry.content),
+          bootstrap: (await store.bootstrap()).map((entry) => entry.content),
+        };
+      } finally { store.close(); }
+    };
+    const before = await readOrder();
+    expect(before).toEqual({ recall: ["synthetic newer content", "synthetic content"], bootstrap: ["synthetic newer content", "synthetic content"] });
+    const result = migrateAgentMemory({
+      from, to, apply: true, retire: atFence,
+      beforeVerify: atFence ? () => {
+        const sourceDb = new Database(from);
+        sourceDb.prepare("UPDATE neurons SET source = ? WHERE id = 'n1'").run(sourceKey);
+        sourceDb.close();
+      } : undefined,
+    });
+    expect(result.retireRefused).toBeUndefined();
+    expect(result.sourcesBackfilled).toBe(1);
+    expect(await readOrder()).toEqual(before);
+    const check = new Database(to, { readonly: true });
+    expect(check.query("SELECT updated_at FROM memories ORDER BY id").all()).toEqual([
+      { updated_at: "2001-02-03 04:05:06" }, { updated_at: "2012-03-04 05:06:07" },
+    ]);
+    check.close();
+  });
+
   test("reports a source mapped to another row and refuses to retire it", () => {
     makeDatabases(sourceKey, null);
     let db = new Database(to);
