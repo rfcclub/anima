@@ -216,30 +216,32 @@ export class DeepDream {
 
     try {
       const db = new Database(dbPath, { readonly: true });
-      const startDate = dates[0] + "T00:00:00.000Z";
-      const endDate = (dates[dates.length - 1] ?? dates[0]) + "T23:59:59.999Z";
+      try {
+        const startDate = dates[0] + "T00:00:00.000Z";
+        const endDate = (dates[dates.length - 1] ?? dates[0]) + "T23:59:59.999Z";
 
-      // A forgotten (inactive) memory is not part of the agent's memory: the
-      // dream must read exactly what recall reads.
-      const rows = db.prepare(
-        `SELECT id, content, tags, confidence, created_at FROM memories
-         WHERE created_at >= ? AND created_at <= ? AND is_active = 1
-         ORDER BY created_at DESC LIMIT 50`
-      ).all(startDate, endDate) as Array<{
-        id: number; content: string;
-        tags: string | null; confidence: number; created_at: string;
-      }>;
+        // A forgotten (inactive) memory is not part of the agent's memory: the
+        // dream must read exactly what recall reads.
+        const rows = db.prepare(
+          `SELECT id, content, tags, confidence, created_at FROM memories
+           WHERE created_at >= ? AND created_at <= ? AND is_active = 1
+           ORDER BY created_at DESC LIMIT 50`
+        ).all(startDate, endDate) as Array<{
+          id: number; content: string;
+          tags: string | null; confidence: number; created_at: string;
+        }>;
 
-      db.close();
-
-      return rows.map((row) => this.memoryRowToBeam(
-        row.created_at,
-        agentName,
-        "dedicated-store",
-        String(row.id),
-        row.content,
-        row.tags,
-      ));
+        return rows.map((row) => this.memoryRowToBeam(
+          row.created_at,
+          agentName,
+          "dedicated-store",
+          String(row.id),
+          row.content,
+          row.tags,
+        ));
+      } finally {
+        db.close();
+      }
     } catch (err) {
       // The dedicated backend is the only store for a routed agent, so a read
       // failure is reported instead of being papered over with another store.
