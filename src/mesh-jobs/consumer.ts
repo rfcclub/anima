@@ -269,6 +269,9 @@ export class MeshJobConsumer {
         // The reviewer needs a readable copy of the code at exactly this head; without one it reviews the diff alone.
         try {
           tree = (await this.options.prepareReviewTree?.({ repo, headSha, signal: lease.signal })) ?? null;
+          if (this.options.prepareReviewTree && !tree) {
+            this.log("error", "mesh job review tree unavailable", { agent: worker.agent, claimId: claim.id, repo, error: "the checkout of the reviewed head could not be prepared" });
+          }
         } catch (error) {
           this.log("error", "mesh job review tree unavailable", { agent: worker.agent, claimId: claim.id, repo, error: redactSecrets(errorText(error)) });
         }
@@ -359,6 +362,8 @@ export class MeshJobConsumer {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
         return "lease-lost";
       }
+      // A read the lifecycle deadline cut short is the timeout, not a failure of the tool that was being read.
+      if (lease.timedOut) return failed("turn-timeout");
       // The lifecycle's own infrastructure failure (the PR read, the diff, the review list) is still a review job
       // failing, and it must carry a reason rather than the generic claim failure (#725).
       return failed("tool-error", { tool: "anima_github", error: redactSecrets(errorText(error)) });

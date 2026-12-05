@@ -171,6 +171,31 @@ describe("MeshJobConsumer: the review deadline bounds every read (rfcclub/anima#
   });
 });
 
+describe("MeshJobConsumer: review lifecycle failure reasons", () => {
+  test("a deadline that ends a stalled read is reported as turn-timeout, not tool-error", async () => {
+    const jobs = new FakeJobs();
+    const lines: string[] = [];
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github: { ...github([review()]), diff: () => new Promise<string>(() => {}) },
+      runTurn: async () => {},
+      heartbeatMs: 60_000, turnTimeoutMs: 10, now: () => CLAIM_AT,
+      log: (level, message, fields) => lines.push(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
+    });
+    await c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("turn-timeout"))).toBe(true);
+    expect(lines.some((line) => line.includes("tool-error"))).toBe(false);
+  });
+
+  test("a preparer that gives up without throwing is logged before the diff-only review", async () => {
+    const jobs = new FakeJobs();
+    const { c, lines } = consumer(jobs, github([review()]), turn(), { prepareReviewTree: async () => null });
+    await c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+    expect(lines.some((line) => line.includes("mesh job review tree unavailable"))).toBe(true);
+  });
+});
+
 describe("MeshJobConsumer: evidence", () => {
   test("PR review jobs choose the headless review profile and retain the repository target", async () => {
     const jobs = new FakeJobs();
