@@ -175,3 +175,55 @@ describe("--quarantine parsing", () => {
     expect(parseRecoveryArgs(["recover", WORK, "--base", HEAD]).quarantine).toEqual([]);
   });
 });
+
+// --- review follow-ups on #745 -------------------------------------------------
+
+describe("review follow-ups (PR #745)", () => {
+  test("a non-generated ignored ('!!') entry can be named and is then treated as clean (samus)", async () => {
+    blocked("!! local-notes.txt\n", { "local-notes.txt": "kept\n" });
+    const out = await recover(["local-notes.txt"]);
+
+    expect(out.state).toBe("checkpointed");
+    expect(existsSync(join(workRoot, "tree", "local-notes.txt"))).toBe(false);
+    const event = store.listEvents(WORK).find((e) => e.kind === "operator-recovery")!;
+    const { quarantine } = event.detail as { quarantine: Array<{ path: string }> };
+    expect(quarantine.map((f) => f.path)).toEqual(["local-notes.txt"]);
+    expect(readFileSync(join(workRoot, "quarantine", String(event.seq), "local-notes.txt"), "utf8")).toBe("kept\n");
+  });
+
+  test("a C-quoted untracked path (space, quote, non-ASCII) can be named by its real path (carin)", async () => {
+    const name = "my notes \u00e9\u1ea1ng.txt";
+    blocked(`?? "${name.replace(/([\\"])/g, "\\$1")}"\n`, { [name]: "body\n" });
+    const out = await recover([name]);
+
+    expect(out.state).toBe("checkpointed");
+    expect(existsSync(join(workRoot, "tree", name))).toBe(false);
+    const event = store.listEvents(WORK).find((e) => e.kind === "operator-recovery")!;
+    const { quarantine } = event.detail as { quarantine: Array<{ path: string }> };
+    expect(quarantine.map((f) => f.path)).toEqual([name]);
+    expect(readFileSync(join(workRoot, "quarantine", String(event.seq), name), "utf8")).toBe("body\n");
+  });
+
+  test("a rollback after a successful quarantine puts the moved files back (lumina)", async () => {
+    blocked("?? probe.ts\n", { "probe.ts": "four lines\n" });
+    const { Database } = await import("bun:sqlite");
+    const db = new Database(join(root, "work.db"));
+    db.run("CREATE TRIGGER refuse_recovery BEFORE INSERT ON work_events WHEN NEW.kind = 'operator-recovery' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END");
+    try {
+      await expect(recover(["probe.ts"])).rejects.toThrow(/audit unavailable/);
+    } finally {
+      db.run("DROP TRIGGER refuse_recovery");
+      db.close();
+    }
+    // SQLite rolled the work back; the moved file is back at its original path with its original bytes, and the
+    // quarantine directory holds nothing a later retry would overwrite.
+    expect(readFileSync(join(workRoot, "tree", "probe.ts"), "utf8")).toBe("four lines\n");
+    expect(existsSync(join(workRoot, "quarantine"))).toBe(false);
+    expect(store.getWork(WORK)!.state).toBe("blocked");
+    // A retry with the same event sequence is safe: the tree is byte-identical to before.
+    const out = await recover(["probe.ts"]);
+    expect(out.state).toBe("checkpointed");
+    const event = store.listEvents(WORK).find((e) => e.kind === "operator-recovery")!;
+    expect(readFileSync(join(workRoot, "quarantine", String(event.seq), "probe.ts"), "utf8")).toBe("four lines\n");
+  });
+});

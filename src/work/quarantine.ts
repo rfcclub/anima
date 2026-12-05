@@ -8,7 +8,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join, relative, isAbsolute, sep } from "node:path";
 import { isHostGeneratedStatusPath } from "./generated-excludes";
 
@@ -19,10 +19,57 @@ export interface QuarantinedFile {
   sha256: string;
 }
 
-/** One `??`/`!!` entry of the recorded status split into its code and path, or null for any other line. */
-function untrackedEntry(line: string): { code: string; path: string } | null {
+/**
+ * One `??`/`!!` entry of the recorded status split into its code and path, or null for any other line. The path is
+ * unquoted the way Git quotes it: a C-quoted path (spaces, quotes, escapes, non-ASCII) is returned as the real
+ * name, so the operator names the file as it exists in the tree; a plain path is returned unchanged.
+ */
+function untrackedEntry(line: string): { code: string; path: string; quoted: boolean } | null {
   const match = /^(\?\?|!!) (.+)$/.exec(line);
-  return match ? { code: match[1]!, path: match[2]! } : null;
+  if (!match) return null;
+  const raw = match[2]!;
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    return { code: match[1]!, path: unquoteGitPath(raw.slice(1, -1)), quoted: true };
+  }
+  return { code: match[1]!, path: raw, quoted: false };
+}
+
+/**
+ * Decode the escape sequences Git writes inside a quoted status path (`quotePath`): `\\` is a backslash, `\"` a
+ * quote, `\t`, `\n` their control characters, `\xNN` and `\uNNNN` (octal `\NNN` is git's own form; it emits
+ * `\xNN` only in some contexts, octal in status) a byte. Octal sequences decode to one UTF-8 byte each and are
+ * joined before decoding, which is how the name exists on disk.
+ */
+function unquoteGitPath(quoted: string): string {
+  let out = "";
+  let bytes: number[] = [];
+  const flush = () => {
+    if (bytes.length) {
+      out += Buffer.from(bytes).toString("utf8");
+      bytes = [];
+    }
+  };
+  for (let i = 0; i < quoted.length;) {
+    const ch = quoted[i]!;
+    if (ch === "\\") {
+      const next = quoted[i + 1];
+      if (next === "x") {
+        const hex = quoted.slice(i + 2, i + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) { bytes.push(parseInt(hex, 16)); i += 4; continue; }
+      } else if (next && /[0-7]/.test(next)) {
+        const oct = quoted.slice(i + 1, i + 4).match(/^[0-7]{3}/)?.[0];
+        if (oct) { bytes.push(parseInt(oct, 8)); i += 4; continue; }
+      } else if (next === "n") { flush(); out += "\n"; i += 2; continue; }
+      else if (next === "t") { flush(); out += "\t"; i += 2; continue; }
+      else if (next === '"') { flush(); out += '"'; i += 2; continue; }
+      else if (next === "\\") { flush(); out += "\\"; i += 2; continue; }
+      // An escape git does not emit: keep it verbatim, the way the path would read.
+      flush(); out += ch; i += 1; continue;
+    }
+    flush(); out += ch; i += 1;
+  }
+  flush();
+  return out;
 }
 
 /**
@@ -100,11 +147,13 @@ export function moveToQuarantine(tree: string, dest: string, paths: readonly str
   const files: QuarantinedFile[] = [];
   const moved: Array<{ from: string; to: string }> = [];
   const emptied: string[] = [];
+  /** The quarantine root this call created, if it created it: an undo removes it again. */
+  const destExisted = existsSync(dest);
 
   const refuse = (reason: string): { reason: string } => {
     // Undo in reverse: the deepest file first, then the directories re-created for it.
     for (const entry of [...moved].reverse()) {
-      mkdirSync(dirname(entry.from), { recursive: true });
+      mkdirSync(dirname(entry.from), { recursive: true, mode: 0o700 });
       renameSync(entry.to, entry.from);
     }
     for (const dir of [...emptied].reverse()) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -156,6 +205,17 @@ export function moveToQuarantine(tree: string, dest: string, paths: readonly str
         mkdirSync(dirname(entry.from), { recursive: true, mode: 0o700 });
         if (lstatSync(entry.to, { throwIfNoEntry: false })) renameSync(entry.to, entry.from);
       }
+      // A retry reuses this event sequence, so the directory must be gone: otherwise a half-restored run leaves
+      // files where the next attempt would rename over them.
+      if (!destExisted) {
+        try { rmSync(dest, { recursive: true, force: true }); } catch { /* a directory we cannot remove is left named in the error */ }
+        // `dest` is `<work root>/quarantine/<seq>`; removing it alone would leave an empty parent that a later
+        // reader takes for "a quarantine still exists". Remove the empty parents, never the work root itself.
+        const workRoot = dirname(dirname(dest));
+        for (let dir = dirname(dest); dir !== workRoot && dir !== dirname(dir); dir = dirname(dir)) {
+          try { rmdirSync(dir); } catch { break; }
+        }
+      }
     },
   };
 }
@@ -170,7 +230,9 @@ export function withoutQuarantinedStatus(status: string, quarantined: readonly s
   for (const line of status.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
     const body = line.endsWith("\n") ? line.slice(0, -1) : line;
     const entry = untrackedEntry(body);
-    if (entry && entry.code === "??" && named.has(entry.path)) continue;
+    // An ignored ('!!') entry the operator named is covered exactly like a '??' one: both were demanded by
+    // recordedUntrackedPaths, so both must leave the status the clean check reads.
+    if (entry && (entry.code === "??" || entry.code === "!!") && named.has(entry.path)) continue;
     kept += line.endsWith("\n") ? line : `${line}\n`;
   }
   return kept;

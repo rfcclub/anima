@@ -139,9 +139,13 @@ export async function recoverWork(
             // Recorded before the checks below, and before the surrounding transaction can roll back.
             cleaned = removedHere;
             verifyRecoveryTree(tree, head, deps.read);
-            return { ok: true as const, removedGenerated: removedHere, quarantined: moved?.files ?? [] };
+            // The store runs this if anything after the move fails (a refused audit event, a failed commit): SQLite
+            // rolls the work back, and the moved bytes must come back with it.
+            const undo = moved && !("reason" in moved) ? moved.undo : undefined;
+            return { ok: true as const, removedGenerated: removedHere, quarantined: moved?.files ?? [], ...(undo ? { undo } : {}) };
           } catch (error) {
             if (moved && !("reason" in moved)) moved.undo();
+            moved = null;
             const detail = error instanceof RecoveryTreeError
               ? error.message : "work tree generated files cannot be removed";
             const receipt = removedHere.length

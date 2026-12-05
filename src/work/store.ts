@@ -781,8 +781,27 @@ export class WorkStore {
      * puts every moved byte back when a later check refuses (anima#738).
      */
     apply: (removed: readonly string[], quarantine: readonly string[], dest: string) =>
-      { ok: true; removedGenerated: string[]; quarantined: QuarantinedFile[] } | { ok: false; reason: string };
+      { ok: true; removedGenerated: string[]; quarantined: QuarantinedFile[]; undo?: () => void } | { ok: false; reason: string };
   }): WorkRecord {
+    // A successful apply has already moved bytes on disk while SQLite can still roll back (a failed audit event, a
+    // failed commit). SQLite cannot undo a rename, so the handle is kept here and run on any later throw: the work
+    // stays blocked and the tree is byte-identical to before (anima#738 review, lumina).
+    let undoAfterApply: (() => void) | null = null;
+    try {
+      const recovered = this.runRecoverBlockedWork(input, (undo) => { undoAfterApply = undo; });
+      undoAfterApply = null;
+      return recovered;
+    } catch (error) {
+      const undo = undoAfterApply as (() => void) | null;
+      if (undo) undo();
+      throw error;
+    }
+  }
+
+  private runRecoverBlockedWork(
+    input: Parameters<WorkStore["recoverBlockedWork"]>[0],
+    keepUndo: (undo: () => void) => void,
+  ): WorkRecord {
     return this.db.transaction(() => {
       const work = this.mustGet(input.workId);
       if (work.state !== "blocked") throw new Error(`work ${work.workId} is ${work.state}, not blocked`);
@@ -830,6 +849,7 @@ export class WorkStore {
 
         const applied = input.apply(planned.removed, planned.quarantine, dest);
         if (!applied.ok) throw new Error(applied.reason);
+        if (applied.undo) keepUndo(applied.undo);
         removedGenerated = applied.removedGenerated;
         quarantined = applied.quarantined;
         nextCaps = caps;
