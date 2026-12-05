@@ -47,6 +47,44 @@ export interface DedicatedEpisodicStoreOptions {
   agentName: string;
 }
 
+/** Hindsight sources identify individual synced facts; generic sources do not. */
+export function isHindsightSourceKey(source: string): boolean {
+  return source.startsWith("hindsight:") || source.startsWith("hindsight-v2:");
+}
+
+/** Whether two supported source spellings can resolve to the same synced fact. */
+export function hindsightSourceKeysOverlap(left: string, right: string): boolean {
+  if (left === right) return true;
+  const versioned = (source: string): [string, string] | undefined => {
+    const prefix = "hindsight-v2:";
+    if (!source.startsWith(prefix)) return undefined;
+    try {
+      const value: unknown = JSON.parse(source.slice(prefix.length));
+      if (Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && typeof value[1] === "string") {
+        return [value[0], value[1]];
+      }
+    } catch { /* Invalid keys cannot be decoded into an identity. */ }
+    return undefined;
+  };
+  const a = versioned(left);
+  const b = versioned(right);
+  if (a && b) return a[0] === b[0] && a[1] === b[1];
+  const pair = a ?? b;
+  if (pair) {
+    const legacy = a ? right : left;
+    return legacy === `hindsight:${pair[0]}:${pair[1]}` ||
+      (!pair[1].includes(":") && legacy === `hindsight:${pair[1]}`);
+  }
+  const prefix = "hindsight:";
+  if (!left.startsWith(prefix) || !right.startsWith(prefix)) return false;
+  const l = left.slice(prefix.length);
+  const r = right.slice(prefix.length);
+  // An unqualified legacy key is visible in every bank. Two qualified keys
+  // from different banks, however, can identify different facts.
+  return (!!l && !l.includes(":") && r.endsWith(`:${l}`)) ||
+    (!!r && !r.includes(":") && l.endsWith(`:${r}`));
+}
+
 /** `~` expansion for operator-supplied paths. */
 export function expandHomePath(path: string): string {
   return path === "~" || path.startsWith("~/")
@@ -464,6 +502,19 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return new Map(rows.map((row) => [row.source, row.id]));
   }
 
+  /** True for an existing source mapping, including on an inactive row. */
+  sourceExists(source: string): boolean {
+    return this.db.prepare("SELECT 1 FROM memories WHERE source = ? LIMIT 1").get(source) !== null;
+  }
+
+  /** Check every active and inactive mapping, including equivalent key spellings. */
+  hasHindsightSourceConflict(source: string, exceptId?: number): boolean {
+    if (!isHindsightSourceKey(source)) return false;
+    const rows = this.db.prepare("SELECT id, source FROM memories WHERE source LIKE 'hindsight%'")
+      .all() as Array<{ id: number; source: string }>;
+    return rows.some((row) => row.id !== exceptId && hindsightSourceKeysOverlap(row.source, source));
+  }
+
   /** Run fn in one SQLite transaction: any throw rolls back every write inside. */
   transaction<T>(fn: () => T): T {
     return this.db.transaction(fn)();
@@ -480,6 +531,46 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
       .prepare("SELECT id FROM memories WHERE content = ? AND is_active = 1 LIMIT 1")
       .get(content) as { id: number } | null;
     return row?.id;
+  }
+
+  /** Fill missing provenance without changing recall order or another mapping. */
+  backfillSource(id: number, source: string): "backfilled" | "unchanged" | "conflict" {
+    if (source.length === 0) return "unchanged";
+    return this.db.transaction(() => {
+      const row = this.db.prepare("SELECT source, updated_at FROM memories WHERE id = ? AND is_active = 1")
+        .get(id) as { source: string | null; updated_at: string | null } | null;
+      if (!row) return "unchanged";
+      const uniqueSource = isHindsightSourceKey(source);
+      // The sync resolves legacy and versioned aliases to the same fact.
+      const other = uniqueSource && this.hasHindsightSourceConflict(source, id);
+      if (other || (uniqueSource && row.source !== null && !hindsightSourceKeysOverlap(row.source, source))) return "conflict";
+      if (row.source !== null) return "unchanged";
+
+      const trigger = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_memories_updated' AND tbl_name = 'memories'")
+        .get() as { sql: string } | null;
+      // Only suspend the known timestamp-only backend trigger. Never suppress
+      // an operator's custom trigger with the same name or any other trigger.
+      const knownTrigger = /^\s*CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"trg_memories_updated"|trg_memories_updated)\s+AFTER\s+UPDATE\s+ON\s+(?:"memories"|memories)\s+BEGIN\s+UPDATE\s+(?:"memories"|memories)\s+SET\s+(?:"updated_at"|updated_at)\s*=\s*CURRENT_TIMESTAMP\s+WHERE\s+(?:"id"|id)\s*=\s*(?:OLD|NEW)\.(?:"id"|id)\s*;\s*END\s*;?\s*$/i;
+      if (trigger && !knownTrigger.test(trigger.sql)) throw new Error("refused: unrecognized memory timestamp trigger");
+      if (trigger) this.db.exec("DROP TRIGGER trg_memories_updated");
+      try {
+        const updated = this.db.prepare(`UPDATE memories SET source = ?
+          WHERE id = ? AND is_active = 1 AND source IS NULL
+            AND (? = 0 OR NOT EXISTS (SELECT 1 FROM memories WHERE source = ? AND id <> ?))
+          RETURNING id`).get(source, id, uniqueSource ? 1 : 0, source, id) as { id: number } | null;
+        if (!updated) return "unchanged";
+        const after = this.db.prepare("SELECT source, updated_at FROM memories WHERE id = ?").get(id) as { source: string | null; updated_at: string | null } | null;
+        if (!after || after.source !== source || after.updated_at !== row.updated_at) {
+          throw new Error("refused: provenance backfill changed the memory timestamp or source");
+        }
+        if (uniqueSource && this.hasHindsightSourceConflict(source, id)) {
+          throw new Error("refused: provenance backfill created a competing source mapping");
+        }
+        return "backfilled";
+      } finally {
+        if (trigger) this.db.exec(trigger.sql);
+      }
+    })();
   }
 
   /** True when the dedicated backend holds this exact content in an active row. */
