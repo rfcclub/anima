@@ -252,20 +252,20 @@ export class Reconciler {
 
   private async observe(work: WorkRecord): Promise<void> {
     const { store, github } = this.deps;
+    const eventSeq = store.latestEventSequence(work.workId);
     const pr = await github.pullRequest(work.repo, work.prNumber!);
     if (pr.merged || pr.state !== "open") {
-      await this.settle(work, pr);
+      await this.settle(work, pr, eventSeq);
       return;
     }
-    // A head that moved is the author's answer to the block, whatever the block said (rfcclub/anima#712): the new head
-    // is recorded — its `pull-request` event resets the stalled count — and gets its own review instead of staying
-    // behind a block no later round could lift. This holds for a work blocked for no progress and for a lane limit
-    // (a session or time limit); the re-arm below only ever answers the head the block recorded. Any other block (an
-    // approval change, a reconciliation finding) keeps its own path below.
+    // A moved head answers a no-progress or lane-limit block (rfcclub/anima#712): recording it resets the stalled
+    // count and gives the head its own review. Other blocks, such as approval changes, retain their own path below.
     if (work.prHead && pr.headSha.toLowerCase() !== work.prHead.toLowerCase() && this.mayLift(work)) {
-      store.recordPullRequest(work.workId, { number: pr.number, head: pr.headSha, url: pr.url });
-      store.setState(work.workId, "in-review");
-      this.queueReview(work, pr.number, pr.headSha);
+      const recorded = store.recordObservedHead({
+        expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha, url: pr.url },
+        review: reviewOperation(work, pr.number, pr.headSha),
+      });
+      if (!recorded) return;
     }
     // The notice path and the review/merge path below both need this observation's review list, so it is read once
     // and shared. A failed read is not kept: the other path gets its own attempt instead of inheriting the error.
@@ -663,7 +663,7 @@ export class Reconciler {
    * wrote itself, so reading it back as owner intent would accept a merge nobody approved on the next poll. A closed
    * pull request leaves the work blocked; the same block is written once, not on every tick.
    */
-  private async settle(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
+  private async settle(work: WorkRecord, pr: PullRequestInfo, eventSeq: number): Promise<void> {
     const { store, github, config } = this.deps;
     const reviews = pr.merged ? await github.reviews(work.repo, work.prNumber!) : [];
     const authorActor = this.requireAuthorActor(work);
@@ -685,18 +685,10 @@ export class Reconciler {
       ? { kind: "accepted" as const, approvals: [] }
       : decided;
     if (decision.kind === "blocked") {
-      if (work.state === "blocked" && work.blockedReason === decision.reason) return;
-      store.setState(work.workId, "blocked", decision.reason);
-      store.appendEvent(work.workId, "not-accepted", { reason: decision.reason, number: pr.number });
+      store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha }, decision });
     } else if (decision.kind === "accepted") {
-      store.setState(work.workId, "accepted");
-      store.appendEvent(work.workId, "accepted", { number: pr.number, head: pr.headSha, approvals: decision.approvals.map((r) => r.id) });
-      const jobIds = store.listEvents(work.workId)
-        .filter((event) => event.kind === "job-reported")
-        .map((event) => (event.detail as { jobId?: string }).jobId)
-        .filter((id): id is string => typeof id === "string");
-      // The transport jobs are confirmed only now, and a failed confirmation is retried without re-running anything.
-      store.enqueueOutbox({ key: `confirm:${work.workId}`, workId: work.workId, purpose: "confirm", payload: { jobIds: [...new Set(jobIds)] } });
+      store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha },
+        decision: { kind: "accepted", approvals: decision.approvals.map((r) => r.id) } });
     }
   }
 

@@ -160,6 +160,90 @@ function blockedWork(
 }
 
 describe("a blocked work with a recorded pull request", () => {
+  test("keeps an approval-changed block when a moved head is observed", async () => {
+    blockedWork("approval changed");
+    const { github, mesh, reconciler } = make();
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    expect(store.getWork(workId)).toMatchObject({ state: "blocked", blockedReason: "approval changed", prHead: HEAD1 });
+    expect(mesh.jobs("revise")).toEqual([]);
+  });
+
+  test("preserves a newer approval-changed block during moved-head lookup", async () => {
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    let first = true;
+    github.pullRequest = async () => {
+      if (first) { first = false; store.setState(workId, "blocked", "approval changed"); }
+      return pr({ headSha: HEAD2 });
+    };
+    await reconciler.tick();
+    expect(store.getWork(workId)).toMatchObject({ state: "blocked", blockedReason: "approval changed", prHead: HEAD1 });
+    expect(mesh.jobs("revise")).toEqual([]);
+    expect(mesh.jobs("review")).toEqual([]);
+  });
+
+  test("does not apply a moved head after an intervening state cycle", async () => {
+    blockedWork();
+    const before = store.getWork(workId)!;
+    const { github, mesh, reconciler } = make();
+    github.pullRequest = async () => {
+      store.setState(workId, "in-review");
+      store.setState(workId, "blocked", before.blockedReason!);
+      return pr({ headSha: HEAD2 });
+    };
+    await reconciler.tick();
+    expect(store.getWork(workId)).toMatchObject({ state: before.state, blockedReason: before.blockedReason, prHead: HEAD1 });
+    expect(mesh.jobs("review")).toEqual([]);
+  });
+
+  test("does not settle a merged pull request using an older limit block", async () => {
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.current = pr({ merged: true, state: "closed" });
+    github.reviews = async () => {
+      store.setState(workId, "blocked", "approval changed");
+      return [];
+    };
+    await reconciler.tick();
+    expect(store.getWork(workId)).toMatchObject({ state: "blocked", blockedReason: "approval changed", prHead: HEAD1 });
+    expect(store.listEvents(workId).some((event) => event.kind === "accepted")).toBe(false);
+    expect(mesh.jobs("confirm")).toEqual([]);
+    expect(store.listOutbox(workId).filter((entry) => entry.purpose === "confirm")).toEqual([]);
+  });
+
+  test("rolls back a moved head if its review cannot be queued", async () => {
+    blockedWork();
+    const before = store.getWork(workId)!;
+    const { github, reconciler } = make();
+    github.current = pr({ headSha: HEAD2 });
+    const enqueue = store.enqueueOutbox.bind(store);
+    store.enqueueOutbox = (entry) => {
+      if (entry.purpose === "review") throw new Error("review outbox unavailable");
+      return enqueue(entry);
+    };
+    await reconciler.tick();
+    expect(store.getWork(workId)).toMatchObject({ state: before.state, blockedReason: before.blockedReason, prHead: HEAD1 });
+    expect(store.listEvents(workId).filter((event) => event.kind === "pull-request")).toHaveLength(1);
+    expect(store.listOutbox(workId).filter((entry) => entry.purpose === "review")).toEqual([]);
+  });
+
+  test("rolls back acceptance if its confirmation cannot be queued", async () => {
+    blockedWork();
+    const before = store.getWork(workId)!;
+    const { github, reconciler } = make();
+    github.current = pr({ merged: true, state: "closed" });
+    const enqueue = store.enqueueOutbox.bind(store);
+    store.enqueueOutbox = (entry) => {
+      if (entry.purpose === "confirm") throw new Error("confirmation outbox unavailable");
+      return enqueue(entry);
+    };
+    await reconciler.tick();
+    expect(store.getWork(workId)).toMatchObject({ state: before.state, blockedReason: before.blockedReason, prHead: HEAD1 });
+    expect(store.listEvents(workId).some((event) => event.kind === "accepted")).toBe(false);
+    expect(store.listOutbox(workId).filter((entry) => entry.purpose === "confirm")).toEqual([]);
+  });
+
   test("is accepted when the pull request was merged, even with no recorded approval", async () => {
     blockedWork();
     const { github, reconciler } = make();

@@ -1051,6 +1051,62 @@ export class WorkStore {
 
   // ---- pull request and outbox -------------------------------------------------
 
+  /** Event sequence also detects a state change that returned to the same visible values. */
+  latestEventSequence(workId: string): number {
+    const row = this.db.query("SELECT COALESCE(MAX(seq), 0) AS seq FROM work_events WHERE work_id = ?")
+      .get(workId) as { seq: number };
+    return row.seq;
+  }
+
+  private matchesObservation(expected: WorkRecord, eventSeq: number, number: number): boolean {
+    const current = this.getWork(expected.workId);
+    return Boolean(current && current.state === expected.state && current.blockedReason === expected.blockedReason &&
+      current.generation === expected.generation && current.author === expected.author &&
+      current.approvedDigest === expected.approvedDigest && current.repo === expected.repo &&
+      current.prNumber === expected.prNumber && current.prNumber === number && current.prHead === expected.prHead &&
+      this.latestEventSequence(expected.workId) === eventSeq);
+  }
+
+  /** Record a moved head and its review intent only if the observed work is still current. */
+  recordObservedHead(input: {
+    expected: WorkRecord; eventSeq: number; pr: { number: number; head: string; url: string };
+    review: { key: string; payload: unknown };
+  }): boolean {
+    return this.db.transaction(() => {
+      const { expected, eventSeq, pr, review } = input;
+      if (!this.matchesObservation(expected, eventSeq, pr.number)) return false;
+      this.recordPullRequest(expected.workId, pr);
+      this.setState(expected.workId, "in-review");
+      this.enqueueOutbox({ ...review, workId: expected.workId, purpose: "review" });
+      return true;
+    }).immediate();
+  }
+
+  /** Settle terminal PR evidence without replacing a newer work decision. */
+  settleObservedWork(input: {
+    expected: WorkRecord; eventSeq: number; pr: { number: number; head: string };
+    decision: { kind: "blocked"; reason: string } | { kind: "accepted"; approvals: number[] };
+  }): boolean {
+    return this.db.transaction(() => {
+      const { expected, eventSeq, pr, decision } = input;
+      if (!this.matchesObservation(expected, eventSeq, pr.number)) return false;
+      if (decision.kind === "blocked") {
+        if (expected.state === "blocked" && expected.blockedReason === decision.reason) return true;
+        this.setState(expected.workId, "blocked", decision.reason);
+        this.writeEvent(expected.workId, "not-accepted", { reason: decision.reason, number: pr.number });
+      } else {
+        this.setState(expected.workId, "accepted");
+        this.writeEvent(expected.workId, "accepted", { number: pr.number, head: pr.head, approvals: decision.approvals });
+        const jobIds = this.listEvents(expected.workId)
+          .filter((event) => event.kind === "job-reported")
+          .map((event) => (event.detail as { jobId?: string }).jobId)
+          .filter((id): id is string => typeof id === "string");
+        this.enqueueOutbox({ key: `confirm:${expected.workId}`, workId: expected.workId, purpose: "confirm", payload: { jobIds: [...new Set(jobIds)] } });
+      }
+      return true;
+    }).immediate();
+  }
+
   recordPullRequest(workId: string, pr: { number: number; head: string; url: string }): void {
     this.db.run("UPDATE works SET pr_number = ?, pr_head = ?, pr_url = ?, updated_at = ? WHERE work_id = ?", [pr.number, pr.head, pr.url, this.stamp(), workId]);
     this.writeEvent(workId, "pull-request", { number: pr.number, head: pr.head });
