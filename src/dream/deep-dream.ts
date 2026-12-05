@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { join, dirname } from "node:path";
+import { basename, join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { Database } from "bun:sqlite";
 import yaml from "js-yaml";
@@ -37,6 +37,9 @@ export interface CrossAgentLink {
  * Cross-agent links are written LAST, after all per-agent processing.
  */
 export class DeepDream {
+  /** Use the host's path rules; injectable to exercise both native path styles. */
+  constructor(private readonly roomBasename: typeof basename = basename) {}
+
   /**
    * Run the deep dream for all agents under `roomsDir`.
    * Never throws. Failures are logged and swallowed per agent.
@@ -186,7 +189,7 @@ export class DeepDream {
     if (allBeams.length > 0) return allBeams;
 
     // Phase 2: Fallback — read recent memories from the agent's store
-    const agentName = agentDir.split("/").pop() ?? "";
+    const agentName = this.roomBasename(agentDir);
     const routing = await readDedicatedStoreRouting(agentDir, agentName);
     if (routing.kind === "dedicated") {
       return this.readDedicatedMemoriesAsBeams(routing.dbPath, agentName, dates);

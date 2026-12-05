@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import { DeepDream } from "../../src/dream/deep-dream";
 import { appendBeamEntries } from "../../src/dream/light-nap";
 
@@ -93,4 +93,22 @@ test("dedicated dream routing reads a matching agent's dedicated store", async (
     const beams = await new DeepDream().readAgentBeams(room, [today]);
     expect(beams.map((beam) => beam.content)).toEqual(["dedicated insight"]);
   }
+});
+
+test("dedicated dream routing accepts a matching room with POSIX separators", async () => {
+  room = join(root, "posix", "fixture").replaceAll("\\", "/");
+  mkdirSync(room, { recursive: true });
+  configure("    agent: fixture\n", "identity:\n  name: fixture\n");
+  const beams = await new DeepDream(posix.basename).readAgentBeams(room, [today]);
+  expect(beams.map((beam) => beam.content)).toEqual(["dedicated insight"]);
+});
+
+test("dedicated dream routing accepts a matching room with Windows separators", async () => {
+  // On POSIX this creates a directory containing a backslash, so the test can
+  // simulate Windows basename behavior without needing a Windows filesystem.
+  room = join(root, "windows\\fixture");
+  mkdirSync(room, { recursive: true });
+  configure("    agent: fixture\n", "identity:\n  name: fixture\n");
+  const beams = await new DeepDream(win32.basename).readAgentBeams(room, [today]);
+  expect(beams.map((beam) => beam.content)).toEqual(["dedicated insight"]);
 });
