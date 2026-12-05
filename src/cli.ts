@@ -201,7 +201,11 @@ async function talk(args: ParsedArgs): Promise<void> {
     maxTokens: agent.config.session.compactThreshold * 4,
   });
 
-  const session = headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk");
+  // Only ordinary talk uses the resettable talk channel; loops use their own
+  // `loop`/work session and headless reviews use the `review` channel.
+  const foreground = !headlessReview && !loopMode ? sessionManager.beginForegroundTurn(agent.name, "talk") : null;
+  const session = foreground?.session ?? (headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk"));
+  try {
   const sessionId = session.id;
   // One-shot close (rfcclub/anima#679 review): a throwing endSession marks the close as attempted and is reported,
   // so the exit path cannot close twice or replace an error already being thrown.
@@ -385,6 +389,9 @@ async function talk(args: ParsedArgs): Promise<void> {
     } finally {
       finishReview();
     }
+  }
+  } finally {
+    if (foreground) sessionStore.finishForegroundTurn(foreground.token);
   }
 }
 
