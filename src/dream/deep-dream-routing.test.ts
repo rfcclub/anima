@@ -7,7 +7,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeepDream } from "./deep-dream";
@@ -88,9 +88,14 @@ describe("deep-dream store routing (#746)", () => {
   });
 
   test("a config whose second read reports a different text fails closed too", async () => {
-    writeFileSync(join(room, "config.yaml"), "");
-    // Same mtime as the first read, different bytes: the restored-after-a-write shape aura named.
-    const rewritten = new DeepDream(undefined, async () => ({ text: "memory:\n  dedicatedStore: {}\n", mtimeMs: Date.now() }));
+    // The mtime must MATCH the first read, or this test would pass on the mtime branch and never exercise the text
+    // branch it claims (review on #761, lumina). The file's timestamp is pinned first and handed to the probe.
+    const configPath = join(room, "config.yaml");
+    writeFileSync(configPath, "");
+    const pinned = new Date(Date.now() - 60_000);
+    utimesSync(configPath, pinned, pinned);
+    const pinnedMs = statSync(configPath).mtimeMs;
+    const rewritten = new DeepDream(undefined, async () => ({ text: "memory:\n  dedicatedStore: {}\n", mtimeMs: pinnedMs }));
 
     const warnLines: string[] = [];
     const original = console.warn;
