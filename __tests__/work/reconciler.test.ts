@@ -1278,6 +1278,97 @@ describe("current-head reconciliation", () => {
     expect(store.listEvents(workId).filter((event) => event.kind === "revise-dispatched")).toHaveLength(0);
   });
 
+  test("a replacement review entry is not completed or recorded by an earlier job lookup", async () => {
+    const { github, mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    store.setState(workId, "in-review");
+    github.current = pr();
+    const key = `review:${workId}:12@${HEAD1}`;
+    const meshKey = `review:work:${workId}:12@${HEAD1}`;
+    const assignment = [{ meshId: "cleo@anima", level: 2, reason: "free" }];
+    const sent = await mesh.enqueue({
+      type: "review", target: { repo: pr().repo, kind: "pr", number: 12, headSha: HEAD1 },
+      slots: 1, eligible: ["cleo@anima"], excluded: [], expiresAt: clock + 60_000, idempotencyKey: meshKey,
+    });
+    store.enqueueOutbox({ key, workId, purpose: "review", payload: {
+      repo: pr().repo, number: 12, head: HEAD1, bindingVersion: 1, assignment, skipped: [],
+      dispatchBinding: { version: 1, producer: mesh.producer, key: meshKey, jobId: sent.id },
+    } });
+    let interrupted = false;
+    mesh.onGetJob = () => {
+      interrupted = true;
+      mesh.onGetJob = null;
+      store.completeOutbox(key, "superseded");
+      store.recordPullRequest(workId, { number: 13, head: HEAD1, url: "https://github.com/rfcclub/anima/pull/13" });
+      store.enqueueOutbox({ key, workId, purpose: "review", payload: {
+        repo: pr().repo, number: 13, head: HEAD1, bindingVersion: 1,
+      } });
+    };
+    await reconciler.tick();
+
+    expect(interrupted).toBe(true);
+    const replacement = store.listOutbox(workId).find((entry) => entry.key === key)!;
+    expect((replacement.payload as { number: number }).number).toBe(13);
+    expect(replacement.status).toBe("pending");
+    expect(store.dueRereviewJobs().some((job) => job.jobId === sent.id)).toBe(false);
+    expect(store.listEvents(workId).filter((event) => event.kind === "review-assignment")).toHaveLength(0);
+  });
+
+  test("a changed review payload during job lookup remains pending", async () => {
+    const { github, mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    store.setState(workId, "in-review");
+    github.current = pr();
+    const key = `review:${workId}:12@${HEAD1}`;
+    const meshKey = `review:work:${workId}:12@${HEAD1}`;
+    const sent = await mesh.enqueue({
+      type: "review", target: { repo: pr().repo, kind: "pr", number: 12, headSha: HEAD1 },
+      slots: 1, eligible: ["cleo@anima"], excluded: [], expiresAt: clock + 60_000, idempotencyKey: meshKey,
+    });
+    const payload = {
+      repo: pr().repo, number: 12, head: HEAD1, bindingVersion: 1,
+      assignment: [{ meshId: "cleo@anima", level: 2, reason: "free" }], skipped: [],
+      dispatchBinding: { version: 1, producer: mesh.producer, key: meshKey, jobId: sent.id },
+    };
+    store.enqueueOutbox({ key, workId, purpose: "review", payload });
+    mesh.onGetJob = () => {
+      mesh.onGetJob = null;
+      expect(store.setOutboxPayload(key, payload, { ...payload, previousUnknown: true })).toBe(true);
+    };
+    await reconciler.tick();
+
+    expect(store.listOutbox(workId).find((entry) => entry.key === key)!.status).toBe("pending");
+    expect(store.dueRereviewJobs().some((job) => job.jobId === sent.id)).toBe(false);
+  });
+
+  test("a work state cycle during review job lookup cannot record a stale receipt", async () => {
+    const { github, mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    store.setState(workId, "in-review");
+    github.current = pr();
+    const key = `review:${workId}:12@${HEAD1}`;
+    const meshKey = `review:work:${workId}:12@${HEAD1}`;
+    const sent = await mesh.enqueue({
+      type: "review", target: { repo: pr().repo, kind: "pr", number: 12, headSha: HEAD1 },
+      slots: 1, eligible: ["cleo@anima"], excluded: [], expiresAt: clock + 60_000, idempotencyKey: meshKey,
+    });
+    store.enqueueOutbox({ key, workId, purpose: "review", payload: {
+      repo: pr().repo, number: 12, head: HEAD1, bindingVersion: 1,
+      assignment: [{ meshId: "cleo@anima", level: 2, reason: "free" }], skipped: [],
+      dispatchBinding: { version: 1, producer: mesh.producer, key: meshKey, jobId: sent.id },
+    } });
+    mesh.onGetJob = () => {
+      mesh.onGetJob = null;
+      store.setState(workId, "blocked", "operator review");
+      store.setState(workId, "in-review");
+    };
+    await reconciler.tick();
+
+    expect(store.listOutbox(workId).find((entry) => entry.key === key)!.status).toBe("pending");
+    expect(store.dueRereviewJobs().some((job) => job.jobId === sent.id)).toBe(false);
+    expect(store.listEvents(workId).filter((event) => event.kind === "review-assignment")).toHaveLength(0);
+  });
+
   test("a superseded legacy revision remains unbound and pending on reactivation", async () => {
     const { mesh, reconciler } = make();
     store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
