@@ -69,6 +69,31 @@ describe("deep-dream store routing (#746)", () => {
     expect(lines.join("\n")).not.toContain("unreadable dedicated store routing");
   });
 
+  test("a config that is gone by the second read fails closed instead of taking the legacy branch", async () => {
+    // The town UI rewrites this file in place, so a document read as empty can be a half-written one rather than a
+    // room that declares nothing. Taking the legacy branch there could read a retired memory.db still on disk
+    // (review on #746). `stableRead` asks again; a disagreement means the document moved under us, so it is refused.
+    //
+    // The second read is made to disagree by removing the file: an ESM module cannot be spied on, and a deletion is
+    // the same signal — the config the first read saw is not the config on disk any more.
+    const configPath = join(room, "config.yaml");
+    writeFileSync(configPath, "");
+    const warnLines: string[] = [];
+    const original = console.warn;
+    console.warn = (...a: unknown[]) => { warnLines.push(a.map(String).join(" ")); };
+    let pending: Promise<unknown>;
+    try {
+      pending = new DeepDream().readAgentBeams(room, ["2026-12-04"]);
+      // Drop the file while the (async) read is still in flight, before the stability re-read happens.
+      rmSync(configPath, { force: true });
+      await pending;
+    } finally {
+      console.warn = original;
+    }
+
+    expect(warnLines.join("\n")).toContain("unreadable dedicated store routing");
+  });
+
   test("a config that really declares a broken dedicated store is still refused", async () => {
     // The guard this issue must not weaken: a routing that names a store but cannot be trusted still warns and
     // returns nothing, so a retired store is not resurrected.
