@@ -101,6 +101,69 @@ async function publish(prHead: string) {
 const gitTest = (name: string, fn: () => Promise<void>) => test(name, fn, 30_000);
 
 describe("host revise publish binds the remote branch", () => {
+  gitTest("a changed staging ref cannot substitute a revise commit before inspection", async () => {
+    dirtyChanges();
+    let guardCalls = 0;
+    let substituted = "";
+    const result = await host()({ work: { ...work, prHead: base }, kind: "revise", stopCause: "deadline",
+      guard: async () => {
+        if (++guardCalls !== 3) return;
+        const bare = `${root}.push.git`;
+        const intended = git(bare, "rev-parse", branchRef());
+        const oldTree = git(bare, "rev-parse", `${base}^{tree}`);
+        substituted = git(bare, "-c", "user.name=Fixture", "-c", "user.email=" + "fixture" + "@" + "example.invalid",
+          "commit-tree", oldTree, "-p", base, "-m", "substituted sibling");
+        git(bare, "update-ref", branchRef(), substituted, intended);
+      },
+      issue: { title: "Fixture", body: "bun test __tests__/x.test.ts\n" } });
+    expect(substituted).not.toBe("");
+    expect(result.published).toBe(false);
+    expect(pushArgs).toHaveLength(0);
+    expect(remoteHead()).toBe(base);
+  });
+
+  gitTest("a staging ref changed after inspection cannot redirect a start-work push", async () => {
+    dirtyChanges();
+    let intended = "";
+    let substituted = "";
+    beforePush = () => {
+      const bare = `${root}.push.git`;
+      intended = git(bare, "rev-parse", branchRef());
+      const treeHash = git(bare, "rev-parse", `${intended}^{tree}`);
+      substituted = git(bare, "-c", "user.name=Fixture", "-c", "user.email=" + "fixture" + "@" + "example.invalid",
+        "commit-tree", treeHash, "-p", base, "-p", intended, "-m", "substituted merge");
+      git(bare, "update-ref", branchRef(), substituted, intended);
+    };
+    await host()({ work, kind: "start-work", stopCause: "deadline", guard: async () => {},
+      issue: { title: "Fixture", body: "bun test __tests__/x.test.ts\n" } });
+    expect(intended).not.toBe("");
+    expect(substituted).not.toBe(intended);
+    expect(remoteHead()).toBe(intended);
+    expect(pushArgs[0]).not.toContain(`--force-with-lease=${branchRef()}:${base}`);
+  });
+
+  gitTest("a start-work push can create a new remote branch with the pinned commit", async () => {
+    git(remote, "update-ref", "-d", branchRef());
+    dirtyChanges();
+    const result = await host()({ work, kind: "start-work", stopCause: "deadline", guard: async () => {},
+      issue: { title: "Fixture", body: "bun test __tests__/x.test.ts\n" } });
+    expect(pushArgs).toHaveLength(1);
+    expect(pushArgs[0]!.at(-1)).toBe(`${remoteHead()}:${branchRef()}`);
+    expect(pushArgs[0]!.some((arg) => arg.startsWith("--force"))).toBe(false);
+    // The fake GitHub server refuses PR creation after the branch has been pushed.
+    expect(result.published).toBe(false);
+    if (!result.published) expect(result.pushed).toBe(true);
+  });
+
+  gitTest("a malformed host commit pin is refused", async () => {
+    const result = await handleGithubTool({ action: "push", repo: work.repo, branch: work.branch, dir: tree, expectedCommit: "not-a-commit" }, {
+      agentName: "finn", cwd: tree, policy: { allowedTools: ["anima_github"], allowedRoots: [tmp], readOnlyRoots: [] }, deps: githubDeps(),
+    });
+    expect(result).toContain("invalid expected commit");
+    expect(pushArgs).toHaveLength(0);
+    expect(remoteHead()).toBe(base);
+  });
+
   gitTest("a matching destination accepts the host commit", async () => {
     const reviewed = reviewedCommit(); git(tree, "push", "-q", remote, `HEAD:${branchRef()}`);
     const result = await publish(reviewed);

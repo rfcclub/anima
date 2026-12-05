@@ -376,31 +376,43 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         let source = "HEAD";
         let lease: string[] = [];
         const verifiedEnv: Record<string, string> = {};
-        if (Object.hasOwn(args, "expectedHead")) {
-          const expected = args.expectedHead;
-          if (typeof expected !== "string" || !/^[0-9a-f]{40}$/.test(expected)) throw new ToolError("Error: invalid expected branch head");
-          // Inspect the raw object, not a replace-ref or graft view of its parents. A pinned one-parent commit
-          // makes the leased update below a fast-forward even though Git spells its compare-and-swap as force.
+        const hasExpectedHead = Object.hasOwn(args, "expectedHead");
+        const hasExpectedCommit = Object.hasOwn(args, "expectedCommit");
+        const expected = args.expectedHead;
+        const expectedCommit = args.expectedCommit;
+        if (hasExpectedHead && (typeof expected !== "string" || !/^[0-9a-f]{40}$/.test(expected))) {
+          throw new ToolError("Error: invalid expected branch head");
+        }
+        if (hasExpectedCommit && (typeof expectedCommit !== "string" || !/^[0-9a-f]{40}$/.test(expectedCommit))) {
+          throw new ToolError("Error: invalid expected commit");
+        }
+        if (hasExpectedHead || hasExpectedCommit) {
+          // Inspect raw objects with replacement and graft views disabled. Use the resolved object ID for push,
+          // so a staging-ref change after inspection cannot substitute a different commit.
           Object.assign(verifiedEnv, { GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null",
             GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" });
           const inspect = (argv: string[]) => deps.runGit(["--no-replace-objects", "-c", "advice.graftFileDeprecated=false", ...argv], { cwd: dir, env: verifiedEnv });
           const resolved = await inspect(["rev-parse", "--verify", "HEAD^{commit}"]);
           const sha = resolved.out.trim();
           if (resolved.code !== 0 || !/^[0-9a-f]{40}$/.test(sha)) throw new ToolError("Error: guarded commit cannot be verified");
-          const size = await inspect(["cat-file", "-s", sha]);
-          const bytes = Number(size.out.trim());
-          if (size.code !== 0 || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 1_048_576) {
-            throw new ToolError("Error: guarded commit cannot be inspected");
-          }
-          const raw = await inspect(["cat-file", "commit", sha]);
-          const end = raw.out.indexOf("\n\n");
-          if (raw.code !== 0 || end < 0) throw new ToolError("Error: guarded commit cannot be inspected");
-          const parents = raw.out.slice(0, end).split("\n").filter((line) => line.startsWith("parent "));
-          if (parents.length !== 1 || parents[0] !== `parent ${expected}`) {
-            throw new ToolError("Error: guarded commit does not have the expected single parent");
+          if (hasExpectedCommit && sha !== expectedCommit) throw new ToolError("Error: staged commit changed");
+          if (hasExpectedHead) {
+            // A raw one-parent commit makes the leased update a fast-forward even though Git spells it as force.
+            const size = await inspect(["cat-file", "-s", sha]);
+            const bytes = Number(size.out.trim());
+            if (size.code !== 0 || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > 1_048_576) {
+              throw new ToolError("Error: guarded commit cannot be inspected");
+            }
+            const raw = await inspect(["cat-file", "commit", sha]);
+            const end = raw.out.indexOf("\n\n");
+            if (raw.code !== 0 || end < 0) throw new ToolError("Error: guarded commit cannot be inspected");
+            const parents = raw.out.slice(0, end).split("\n").filter((line) => line.startsWith("parent "));
+            if (parents.length !== 1 || parents[0] !== `parent ${expected}`) {
+              throw new ToolError("Error: guarded commit does not have the expected single parent");
+            }
+            lease = [`--force-with-lease=${ref}:${expected}`];
           }
           source = sha;
-          lease = [`--force-with-lease=${ref}:${expected}`];
         }
         const token = await getToken();
         const run = await deps.runGit(["push", ...lease, `https://github.com/${repo}.git`, `${source}:${ref}`], {

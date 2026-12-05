@@ -12,8 +12,8 @@ export interface HostRunDeps {
   commit: (treeHash: string) => string;
   /** publish-stage.recordHostBranch bound to the staging repository and the work branch. */
   recordBranch: (sha: string) => void;
-  /** Publisher.pushHostStaged bound to the work; returns the tool output (JSON text). */
-  push: () => Promise<string>;
+  /** Push exactly the commit just created by this host run; returns the tool output (JSON text). */
+  push: (sha: string) => Promise<string>;
   /** Publisher.openDraftPr bound to the work; returns the tool output (JSON text). Required for every caller; a revise never calls it (#712). */
   openDraftPr: (title: string, body: string) => Promise<string>;
   /** A start-work pushes a new branch and opens the draft pull request; a revise pushes onto the existing pull request (#712). */
@@ -84,7 +84,7 @@ export async function runHostPublish(deps: HostRunDeps): Promise<HostRunResult> 
 
   let pushedOutput: string;
   try {
-    pushedOutput = await deps.push();
+    pushedOutput = await deps.push(sha);
   } catch {
     await deps.guard();
     return failed(false);
