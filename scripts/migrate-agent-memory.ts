@@ -37,6 +37,7 @@ import {
   parseComparableSynapseMetadata,
   memoryTypeToScope,
   scopeToMemoryType,
+  isHindsightSourceKey,
 } from "../src/memory/dedicated-episodic-store";
 
 export interface MigrationOptions {
@@ -71,6 +72,12 @@ export interface MigrationReport {
   skipped: number;
   /** NULL sources filled on matching active rows (zero on a dry run). */
   sourcesBackfilled: number;
+  /** Conflicts seen in the source snapshot and in rows checked during apply. */
+  sourceConflicts: number;
+  /** Whether apply checked destination mappings for its eligible rows. */
+  destinationSourcesChecked: boolean;
+  /** Apply was refused before writing because the source mappings were ambiguous. */
+  applyRefused?: string;
   /** Synapses now present in the dedicated backend (0 on a dry run). */
   synapses: number;
   /** Synapses whose endpoints or payload could not be faithfully migrated. */
@@ -205,6 +212,7 @@ class SynapseConflictError extends Error {}
 class SynapseEndpointError extends Error {}
 class SynapseMetadataError extends Error {}
 class SynapseWeightError extends Error {}
+class SourceProvenanceConflictError extends Error {}
 
 function tableExists(db: Database, name: string): boolean {
   const row = db
@@ -271,6 +279,20 @@ function ambiguousSourceId(neurons: SourceNeuron[]): string | undefined {
   return undefined;
 }
 
+/** A source key cannot identify two different contents without operator input. */
+function ambiguousSourceKeys(neurons: SourceNeuron[]): number {
+  const contentBySource = new Map<string, string>();
+  const conflicts = new Set<string>();
+  for (const neuron of neurons) {
+    const source = neuron.explicitSource;
+    if (source === null || !isHindsightSourceKey(source)) continue;
+    const content = contentBySource.get(source);
+    if (content !== undefined && content !== neuron.content) conflicts.add(source);
+    else if (content === undefined) contentBySource.set(source, neuron.content);
+  }
+  return conflicts.size;
+}
+
 /** What a dry run can learn from the destination without opening it for write. */
 interface DestinationProbe {
   active: Set<string>;
@@ -327,12 +349,15 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
     inserted: 0,
     skipped: 0,
     sourcesBackfilled: 0,
+    sourceConflicts: 0,
+    destinationSourcesChecked: false,
     synapses: 0,
     applied: options.apply === true,
     // recall() in the dedicated store only runs keyword search.
     embeddings: "keyword-only",
     backups: [],
   };
+  report.sourceConflicts = ambiguousSourceKeys(neurons);
 
   // ── Dry run: strictly read-only, including the destination ────────────────
   if (!options.apply) {
@@ -345,6 +370,13 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
     }
     report.synapses = synapses.length;
     if (options.retire) report.retireRefused = "refused: --retire needs --apply";
+    return report;
+  }
+
+  if (report.sourceConflicts > 0) {
+    report.applied = false;
+    report.applyRefused = "refused: source provenance conflicts within the source snapshot";
+    if (options.retire) report.retireRefused = report.applyRefused;
     return report;
   }
 
@@ -370,8 +402,10 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
         const existing = store.findIdByContent(neuron.content);
         if (existing !== undefined) {
           report.skipped++;
-          if (neuron.explicitSource !== null && store.backfillSource(existing, neuron.explicitSource)) {
-            report.sourcesBackfilled++;
+          if (neuron.explicitSource !== null) {
+            const result = store.backfillSource(existing, neuron.explicitSource);
+            if (result === "backfilled") report.sourcesBackfilled++;
+            if (result === "conflict") report.sourceConflicts++;
           }
           if (neuron.id !== null) idBySourceId.set(neuron.id, existing);
           continue;
@@ -380,6 +414,12 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
           // Present but forgotten: re-inserting would duplicate it and skipping
           // it would lose it. Report the conflict; the operator decides.
           inactiveConflicts++;
+          continue;
+        }
+        if (neuron.explicitSource !== null && isHindsightSourceKey(neuron.explicitSource) && store.sourceExists(neuron.explicitSource)) {
+          // Copying the same source onto a new row would make synchronization
+          // ambiguous. Keep the original source database for reconciliation.
+          report.sourceConflicts++;
           continue;
         }
         const inserted = store.insertRecord({
@@ -419,6 +459,7 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
         }
       }
     });
+    report.destinationSourcesChecked = true;
     report.skippedSynapses = skippedSynapses;
     if (inactiveConflicts > 0) report.inactiveConflicts = inactiveConflicts;
 
@@ -470,6 +511,11 @@ function retireSource(args: {
     fence.exec("PRAGMA busy_timeout = 5000");
     fence.exec("BEGIN EXCLUSIVE");
     const final = readSnapshot(fence, defaultSource);
+    const ambiguousSources = ambiguousSourceKeys(final.neurons);
+    if (ambiguousSources > 0) {
+      args.report.sourceConflicts = ambiguousSources;
+      return "refused: source provenance conflicts within the final source snapshot";
+    }
     const ambiguousId = ambiguousSourceId(final.neurons);
     if (ambiguousId !== undefined) {
       return `refused: ambiguous normalized source neuron ID ${JSON.stringify(ambiguousId)} in the final snapshot`;
@@ -504,15 +550,19 @@ function retireSource(args: {
       if (neuron.id !== null) contentById.set(neuron.id, neuron.content);
     }
     let finalSourcesBackfilled = 0;
+    let finalSourceConflicts = 0;
     try {
       store.transaction(() => {
         for (const neuron of final.neurons) {
           if (neuron.explicitSource === null) continue;
           const id = store.findIdByContent(neuron.content);
-          if (id !== undefined && store.backfillSource(id, neuron.explicitSource)) {
-            finalSourcesBackfilled++;
+          if (id !== undefined) {
+            const result = store.backfillSource(id, neuron.explicitSource);
+            if (result === "backfilled") finalSourcesBackfilled++;
+            if (result === "conflict") finalSourceConflicts++;
           }
         }
+        if (finalSourceConflicts > 0) throw new SourceProvenanceConflictError();
         for (const synapse of final.synapses) {
           if (!synapse.weightComparable) {
             throw new SynapseWeightError(JSON.stringify([synapse.sourceId, synapse.targetId, synapse.type]));
@@ -552,6 +602,10 @@ function retireSource(args: {
         }
       });
     } catch (error) {
+      if (error instanceof SourceProvenanceConflictError) {
+        args.report.sourceConflicts = finalSourceConflicts;
+        return "refused: source provenance conflicts with an existing destination mapping in the final snapshot";
+      }
       if (error instanceof SynapseConflictError) {
         return `refused: source and destination synapse payloads differ in the final snapshot for key ${error.message}`;
       }

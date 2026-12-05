@@ -6,3 +6,7 @@
 - [x] Verify the reported count with a strict-schema update trigger, both before and during the retirement fence.
 - [x] Preserve eligible source values with a conditional destination update and report actual writes.
 - [x] Run focused and related tests, typecheck, build, Orca verify and both gates; report their actual outcomes.
+- [x] Reproduce timestamp drift and duplicate source mappings with constrained synthetic databases, including conflicts first seen at retirement.
+- [x] Preserve the original timestamp transactionally without disabling unrelated trigger behavior; roll back trigger changes on failure.
+- [x] Report provenance conflicts and refuse retirement while any mapping remains unresolved.
+- [x] Rerun focused and integration checks, build, and gates on the final diff.

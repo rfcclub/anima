@@ -47,7 +47,7 @@ function rows(): Array<{ content: string; source: string | null }> {
 function addUpdateTrigger(): void {
   const db = new Database(to);
   db.exec(`CREATE TRIGGER trg_memories_updated AFTER UPDATE ON memories
-    BEGIN UPDATE memories SET updated_at = CURRENT_TIMESTAMP WHERE id = OLD.id; END`);
+    BEGIN UPDATE memories SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id; END`);
   db.close();
 }
 
@@ -59,6 +59,142 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("migration duplicate source provenance", () => {
+  test("preserves updated_at and the update trigger when backfilling provenance", () => {
+    makeDatabases(sourceKey, null);
+    let db = new Database(to);
+    db.exec("UPDATE memories SET updated_at = '2001-02-03 04:05:06' WHERE id = 1");
+    db.close();
+    addUpdateTrigger();
+    db = new Database(to, { readonly: true });
+    const beforeTrigger = db.query("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_memories_updated'").get();
+    db.close();
+    const result = migrateAgentMemory({ from, to, apply: true });
+    expect(result.sourcesBackfilled).toBe(1);
+    db = new Database(to);
+    expect(db.query("SELECT source, updated_at FROM memories WHERE id = 1").get()).toEqual({ source: sourceKey, updated_at: "2001-02-03 04:05:06" });
+    expect(db.query("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_memories_updated'").get()).toEqual(beforeTrigger);
+    db.exec("UPDATE memories SET content = 'new content' WHERE id = 1");
+    expect((db.query("SELECT updated_at FROM memories WHERE id = 1").get() as { updated_at: string }).updated_at).not.toBe("2001-02-03 04:05:06");
+    db.close();
+  });
+
+  test("reports a source mapped to another row and refuses to retire it", () => {
+    makeDatabases(sourceKey, null);
+    let db = new Database(to);
+    db.prepare("INSERT INTO memories (memory_type, content, source) VALUES ('fact', 'newer content', ?)").run(sourceKey);
+    db.close();
+    const dry = migrateAgentMemory({ from, to });
+    expect(dry.destinationSourcesChecked).toBe(false);
+    expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "newer content", source: sourceKey }]);
+    const applied = migrateAgentMemory({ from, to, apply: true, retire: true });
+    expect(applied.destinationSourcesChecked).toBe(true);
+    expect(applied.sourcesBackfilled).toBe(0);
+    expect(applied.sourceConflicts).toBe(1);
+    expect(applied.retireRefused).toMatch(/provenance.*conflict/i);
+    expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "newer content", source: sourceKey }]);
+    db = new Database(from, { readonly: true });
+    expect(db.query("SELECT count(*) AS n FROM neurons").get()).toEqual({ n: 1 });
+    db.close();
+  });
+
+  test("refuses a provenance collision discovered at the final retirement fence", () => {
+    makeDatabases(null, null);
+    const db = new Database(to);
+    db.prepare("INSERT INTO memories (memory_type, content, source) VALUES ('fact', 'newer content', ?)").run(sourceKey);
+    db.close();
+    const result = migrateAgentMemory({ from, to, apply: true, retire: true, beforeVerify: () => {
+      const sourceDb = new Database(from);
+      sourceDb.prepare("UPDATE neurons SET source = ? WHERE id = 'n1'").run(sourceKey);
+      sourceDb.close();
+    } });
+    expect(result.retireRefused).toMatch(/provenance.*conflict/i);
+    expect(result.sourcesBackfilled).toBe(0);
+    expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "newer content", source: sourceKey }]);
+  });
+
+  test("does not choose a provenance owner when source rows share a key with different content", () => {
+    makeDatabases(sourceKey, null);
+    let db = new Database(from);
+    db.prepare("INSERT INTO neurons VALUES ('n2', 'fact', 'different content', ?)").run(sourceKey);
+    db.close();
+    db = new Database(to);
+    db.exec("INSERT INTO memories (memory_type, content) VALUES ('fact', 'different content')");
+    db.close();
+    const result = migrateAgentMemory({ from, to, apply: true, retire: true });
+    expect(result.applied).toBe(false);
+    expect(result.applyRefused).toMatch(/provenance.*conflict/i);
+    expect(result.sourceConflicts).toBeGreaterThan(0);
+    expect(result.retireRefused).toMatch(/provenance.*conflict/i);
+    expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "different content", source: null }]);
+    db = new Database(from, { readonly: true });
+    expect(db.query("SELECT count(*) AS n FROM neurons").get()).toEqual({ n: 2 });
+    db.close();
+  });
+
+  test("does not insert a new row under a source key already owned by different content", () => {
+    makeDatabases(sourceKey, null);
+    let db = new Database(from);
+    db.exec("UPDATE neurons SET content = 'new source content' WHERE id = 'n1'");
+    db.close();
+    db = new Database(to);
+    db.prepare("INSERT INTO memories (memory_type, content, source) VALUES ('fact', 'different destination content', ?)").run(sourceKey);
+    db.close();
+    const result = migrateAgentMemory({ from, to, apply: true, retire: true });
+    expect(result.sourceConflicts).toBeGreaterThan(0);
+    expect(result.retireRefused).toBeDefined();
+    expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "different destination content", source: sourceKey }]);
+  });
+
+  test("rolls back the trigger and row if a source backfill fails", () => {
+    makeDatabases(sourceKey, null);
+    addUpdateTrigger();
+    let db = new Database(to);
+    db.exec("CREATE TRIGGER reject_source BEFORE UPDATE OF source ON memories BEGIN SELECT RAISE(ABORT, 'synthetic refusal'); END");
+    db.close();
+    expect(() => migrateAgentMemory({ from, to, apply: true })).toThrow("synthetic refusal");
+    db = new Database(to);
+    expect(db.query("SELECT source FROM memories WHERE id = 1").get()).toEqual({ source: null });
+    expect(db.query("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name IN ('trg_memories_updated', 'reject_source')").get()).toEqual({ n: 2 });
+    db.close();
+  });
+
+  test("refuses an unrecognized timestamp trigger without changing its definition or the row", () => {
+    makeDatabases(sourceKey, null);
+    let db = new Database(to);
+    db.exec("CREATE TRIGGER trg_memories_updated AFTER UPDATE ON memories BEGIN UPDATE memories SET updated_at = 'unexpected' WHERE id = NEW.id; END");
+    const before = db.query("SELECT sql FROM sqlite_master WHERE name = 'trg_memories_updated'").get();
+    db.close();
+    expect(() => migrateAgentMemory({ from, to, apply: true })).toThrow(/trigger/i);
+    db = new Database(to);
+    expect(db.query("SELECT source FROM memories WHERE id = 1").get()).toEqual({ source: null });
+    expect(db.query("SELECT sql FROM sqlite_master WHERE name = 'trg_memories_updated'").get()).toEqual(before);
+    db.close();
+  });
+
+  test("refuses a backfill when another trigger changes the timestamp", () => {
+    makeDatabases(sourceKey, null);
+    let db = new Database(to);
+    db.exec("UPDATE memories SET updated_at = '2001-02-03 04:05:06' WHERE id = 1");
+    db.exec("CREATE TRIGGER another_trigger AFTER UPDATE OF source ON memories BEGIN UPDATE memories SET updated_at = 'changed' WHERE id = NEW.id; END");
+    db.close();
+    expect(() => migrateAgentMemory({ from, to, apply: true })).toThrow(/timestamp/i);
+    db = new Database(to);
+    expect(db.query("SELECT source, updated_at FROM memories WHERE id = 1").get()).toEqual({ source: null, updated_at: "2001-02-03 04:05:06" });
+    db.close();
+  });
+
+  test("rolls back if another trigger creates a competing source mapping", () => {
+    makeDatabases(sourceKey, null);
+    let db = new Database(to);
+    db.exec("INSERT INTO memories (memory_type, content) VALUES ('fact', 'other')");
+    db.exec("CREATE TRIGGER competing_source AFTER UPDATE OF source ON memories WHEN NEW.id = 1 BEGIN UPDATE memories SET source = NEW.source WHERE id = 2; END");
+    db.close();
+    expect(() => migrateAgentMemory({ from, to, apply: true })).toThrow(/source/i);
+    db = new Database(to);
+    expect(db.query("SELECT source FROM memories ORDER BY id").all()).toEqual([{ source: null }, { source: null }]);
+    db.close();
+  });
+
   test("reports a single backfill when an update trigger also updates the row", () => {
     makeDatabases(sourceKey, null);
     addUpdateTrigger();
@@ -138,6 +274,9 @@ describe("migration duplicate source provenance", () => {
 
   test("backfills provenance added before the retirement fence", () => {
     makeDatabases(null, null);
+    const initial = new Database(to);
+    initial.exec("UPDATE memories SET updated_at = '2001-02-03 04:05:06' WHERE id = 1");
+    initial.close();
     addUpdateTrigger();
     const report = migrateAgentMemory({
       from, to, apply: true, retire: true, now: "2026-01-01T00:00:00Z",
@@ -150,6 +289,9 @@ describe("migration duplicate source provenance", () => {
     expect(report.retireRefused).toBeUndefined();
     expect(rows()[0].source).toBe(sourceKey);
     expect(report.sourcesBackfilled).toBe(1);
+    const db = new Database(to, { readonly: true });
+    expect(db.query("SELECT updated_at FROM memories WHERE id = 1").get()).toEqual({ updated_at: "2001-02-03 04:05:06" });
+    db.close();
   });
 
   test("rolls back and does not count late provenance when final graph validation fails", () => {

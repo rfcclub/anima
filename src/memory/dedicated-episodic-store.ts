@@ -47,6 +47,11 @@ export interface DedicatedEpisodicStoreOptions {
   agentName: string;
 }
 
+/** Hindsight sources identify individual synced facts; generic sources do not. */
+export function isHindsightSourceKey(source: string): boolean {
+  return source.startsWith("hindsight:");
+}
+
 /** `~` expansion for operator-supplied paths. */
 export function expandHomePath(path: string): string {
   return path === "~" || path.startsWith("~/")
@@ -464,6 +469,11 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return new Map(rows.map((row) => [row.source, row.id]));
   }
 
+  /** True for an existing source mapping, including on an inactive row. */
+  sourceExists(source: string): boolean {
+    return this.db.prepare("SELECT 1 FROM memories WHERE source = ? LIMIT 1").get(source) !== null;
+  }
+
   /** Run fn in one SQLite transaction: any throw rolls back every write inside. */
   transaction<T>(fn: () => T): T {
     return this.db.transaction(fn)();
@@ -482,14 +492,46 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return row?.id;
   }
 
-  /** Fill missing provenance on this active row without changing existing sources. */
-  backfillSource(id: number, source: string): boolean {
-    if (source.length === 0) return false;
-    const result = this.db
-      .prepare("UPDATE memories SET source = ? WHERE id = ? AND is_active = 1 AND source IS NULL")
-      .run(source, id);
-    // SQLite triggers may contribute additional changes for the same row.
-    return result.changes > 0;
+  /** Fill missing provenance without changing recall order or another mapping. */
+  backfillSource(id: number, source: string): "backfilled" | "unchanged" | "conflict" {
+    if (source.length === 0) return "unchanged";
+    return this.db.transaction(() => {
+      const row = this.db.prepare("SELECT source, updated_at FROM memories WHERE id = ? AND is_active = 1")
+        .get(id) as { source: string | null; updated_at: string | null } | null;
+      if (!row) return "unchanged";
+      const uniqueSource = isHindsightSourceKey(source);
+      // sourceIndex includes inactive rows too: a second mapping to any row
+      // would make the existing sync association ambiguous.
+      const other = uniqueSource ? this.db.prepare("SELECT id FROM memories WHERE source = ? AND id <> ? LIMIT 1")
+        .get(source, id) as { id: number } | null : null;
+      if (other || (uniqueSource && row.source !== null && row.source !== source)) return "conflict";
+      if (row.source !== null) return "unchanged";
+
+      const trigger = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_memories_updated' AND tbl_name = 'memories'")
+        .get() as { sql: string } | null;
+      // Only suspend the known timestamp-only backend trigger. Never suppress
+      // an operator's custom trigger with the same name or any other trigger.
+      const knownTrigger = /^\s*CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"trg_memories_updated"|trg_memories_updated)\s+AFTER\s+UPDATE\s+ON\s+(?:"memories"|memories)\s+BEGIN\s+UPDATE\s+(?:"memories"|memories)\s+SET\s+(?:"updated_at"|updated_at)\s*=\s*CURRENT_TIMESTAMP\s+WHERE\s+(?:"id"|id)\s*=\s*(?:OLD|NEW)\.(?:"id"|id)\s*;\s*END\s*;?\s*$/i;
+      if (trigger && !knownTrigger.test(trigger.sql)) throw new Error("refused: unrecognized memory timestamp trigger");
+      if (trigger) this.db.exec("DROP TRIGGER trg_memories_updated");
+      try {
+        const updated = this.db.prepare(`UPDATE memories SET source = ?
+          WHERE id = ? AND is_active = 1 AND source IS NULL
+            AND (? = 0 OR NOT EXISTS (SELECT 1 FROM memories WHERE source = ? AND id <> ?))
+          RETURNING id`).get(source, id, uniqueSource ? 1 : 0, source, id) as { id: number } | null;
+        if (!updated) return "unchanged";
+        const after = this.db.prepare("SELECT source, updated_at FROM memories WHERE id = ?").get(id) as { source: string | null; updated_at: string | null } | null;
+        if (!after || after.source !== source || after.updated_at !== row.updated_at) {
+          throw new Error("refused: provenance backfill changed the memory timestamp or source");
+        }
+        if (uniqueSource && this.db.prepare("SELECT 1 FROM memories WHERE source = ? AND id <> ? LIMIT 1").get(source, id)) {
+          throw new Error("refused: provenance backfill created a competing source mapping");
+        }
+        return "backfilled";
+      } finally {
+        if (trigger) this.db.exec(trigger.sql);
+      }
+    })();
   }
 
   /** True when the dedicated backend holds this exact content in an active row. */

@@ -15,3 +15,19 @@ scenarios:
     test: test/migration-source-provenance.test.ts
     assertion: 'migration duplicate source provenance > backfills provenance added before the retirement fence'
     status: passing
+  - scenario: preserve-explicitly-provided-provenance-the-backend-maintains-update-timestamps
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > preserves updated_at and the update trigger when backfilling provenance'
+    status: passing
+  - scenario: preserve-explicitly-provided-provenance-an-existing-source-belongs-to-a-different-destination-row
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > reports a source mapped to another row and refuses to retire it'
+    status: passing
+  - scenario: preserve-explicitly-provided-provenance-a-backfill-fails-during-trigger-handling
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > rolls back the trigger and row if a source backfill fails'
+    status: passing
+  - scenario: preserve-explicitly-provided-provenance-source-records-disagree-about-a-hindsight-key
+    test: test/migration-source-provenance.test.ts
+    assertion: 'migration duplicate source provenance > does not choose a provenance owner when source rows share a key with different content'
+    status: passing
