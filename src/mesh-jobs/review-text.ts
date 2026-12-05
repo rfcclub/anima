@@ -1,0 +1,116 @@
+/**
+ * The review a turn wrote as text (#725). Both the child process and the job consumer need to recognise it: the
+ * child to keep it as the turn's final answer, the consumer to post it for an agent that never called the tool.
+ * No imports, so either side can use it without pulling in the other.
+ */
+
+/** The verdict a review text carries; the three GitHub review events. */
+export type ReviewEvent = "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+
+const VERDICTS = new Set<string>(["APPROVE", "REQUEST_CHANGES", "COMMENT"]);
+
+/**
+ * The review the agent wrote as plain text, if it is one this job may post: a first line
+ * `Reviewer: <agent>` naming exactly the claiming agent, and one standalone verdict line naming the event.
+ * The text is returned unchanged — the host never writes or edits review content — with only the verdict read out.
+ *
+ * Prose is not a verdict: a sentence such as "I cannot approve while the check is pending" must not be posted as
+ * APPROVE, and a text carrying two different verdicts is ambiguous and refused.
+ */
+export function parseReviewText(text: string | undefined, agent: string): { event: ReviewEvent; body: string } | null {
+  if (typeof text !== "string" || text === "") return null;
+  const lines = text.split("\n");
+  // The Reviewer line is the review's signature (`findReview` reads it at the start of the body), so it is the
+  // first line that carries anything. The identity is exact: `Reviewer: jade-x` is not a review by `jade`.
+  const name = agent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const signature = new RegExp(`^\\s*Reviewer:\\s*${name}\\s*$`, "i");
+  const firstContent = lines.find((line) => line.trim() !== "");
+  if (firstContent === undefined || !signature.test(firstContent)) return null;
+  // The verdict sits at the prescribed position: the first line with content after the signature. A standalone
+  // verdict line anywhere else (a quoted finding, or a verdict after prose) is not this review's verdict.
+  const signatureAt = lines.indexOf(firstContent);
+  const verdictAt = lines.findIndex((line, index) => index > signatureAt && line.trim() !== "");
+  if (verdictAt === -1) return null;
+  const verdict = lines[verdictAt]!.trim();
+  if (!VERDICTS.has(verdict)) return null;
+  // A further standalone verdict line naming a different event makes the text ambiguous, so it is refused rather
+  // than guessed at; repeating the same verdict is the same event.
+  const others = lines.slice(verdictAt + 1).map((line) => line.trim()).filter((line) => VERDICTS.has(line) && line !== verdict);
+  if (others.length > 0) return null;
+  return { event: verdict as ReviewEvent, body: text };
+}
+
+/**
+ * The review text a headless review child printed on stdout (#725). The child writes the turn's final answer
+ * followed by one newline as its frame; that frame newline is removed and nothing else, so the host posts the
+ * agent's text with its own leading and trailing whitespace intact.
+ */
+export function reviewStdoutText(stdout: string): string {
+  return stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
+}
+
+/** One tool call a talk turn made, as the CLI records it: what was asked and what came back. */
+export interface ToolCallRecord {
+  name: string;
+  arguments: string;
+  result: string;
+  blocked: boolean;
+}
+
+/** The repository a GitHub call works on when it names none; the tool's own default. */
+const DEFAULT_REPO = "rfcclub/anima";
+
+/**
+ * True when these tool calls contain a successful `anima_github action=review` for this repository (and, when
+ * known, this pull request). The text prefix `[anima_github]` is not evidence: a read of the review threads, a
+ * refused review or a review on another pull request all produce one (#725).
+ */
+export function postedReview(
+  calls: readonly ToolCallRecord[],
+  target: { repo: string; pr?: number },
+): boolean {
+  return calls.some((call) => {
+    if (call.name !== "anima_github" || call.blocked) return false;
+    let args: Record<string, unknown>;
+    try {
+      args = JSON.parse(call.arguments) as Record<string, unknown>;
+    } catch {
+      return false;
+    }
+    if (args.action !== "review") return false;
+    const repo = typeof args.repo === "string" ? args.repo : DEFAULT_REPO;
+    if (repo !== target.repo) return false;
+    if (target.pr !== undefined && Number(args.pr) !== target.pr) return false;
+    try {
+      const out = JSON.parse(call.result) as { status?: unknown };
+      return out.status === "ok";
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * What a review turn reports as its final answer, given the answer it first wrote and the answer to the one
+ * re-ask to post it. A well-formed review the agent wrote must survive that re-ask: a reply that only talks about
+ * posting it would otherwise replace the review and lose it (#725).
+ */
+export function reviewFinalText(input: {
+  agent: string;
+  /** The turn's first text answer. */
+  first: string;
+  /** The answer to the one re-ask to post the review. */
+  retry: string;
+  /** True when the re-ask really posted a review for this job, so a review is on GitHub whatever the text says. */
+  posted: boolean;
+}): string {
+  // A review is reported exactly as the agent wrote it: the host never edits review content, so a chosen answer is
+  // returned unchanged rather than trimmed for submission (#725).
+  const first = input.first;
+  const retry = input.retry;
+  const blank = (text: string) => text.trim() === "";
+  if (input.posted) return blank(retry) ? first : retry;
+  if (parseReviewText(retry, input.agent)) return retry;
+  if (parseReviewText(first, input.agent)) return first;
+  return blank(retry) ? first : retry;
+}
