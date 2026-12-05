@@ -977,6 +977,42 @@ describe("host publish fallback", () => {
     expect(jobs.released).toEqual(["claim-1"]);
   });
 
+  async function expectDirtyReviseToReachPublish(stopCause: "deadline" | "max_reached") {
+    const head = "a".repeat(40);
+    const url = "https://github.com/rfcclub/anima/pull/12";
+    const config = loadWorkConfig({ caps: { maxSessions: 3, workWallMs: 60_000, sessionWallMs: 500 } });
+    const { work } = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    store.recordPullRequest(work.workId, { number: 12, head, url });
+    store.setState(work.workId, "revising");
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause, iterations: 1, execMs: 500, cessation: "proven" });
+    const recordStop = createStopRecorder({ store, read: (_tree, args) =>
+      args[0] === "rev-parse" ? head : " M src/example.ts\n" });
+    let checkpoints = 0;
+    let publishes = 0;
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => { checkpoints++; return { checked: true as const, sha: "b".repeat(40), files: [] }; },
+      publishFallback: async () => { publishes++; return { published: true }; },
+      evidence: async () => ({ ok: true, url }),
+    });
+    jobs.queued.push(workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } }));
+    await consumer.tick();
+
+    expect(checkpoints).toBe(0);
+    expect(publishes).toBe(1);
+    expect(jobs.reports.map(({ report }) => report.outcome)).toEqual(["done"]);
+    expect(store.getWork(work.workId)?.state).toBe("in-review");
+    expect(store.getWork(work.workId)?.blockedReason).toBeNull();
+  }
+
+  test("SC-1 a dirty revise at its deadline reaches the host publish with checkpointing configured", async () => {
+    await expectDirtyReviseToReachPublish("deadline");
+  });
+
+  test("SC-2 a dirty revise at its iteration limit reaches the host publish with checkpointing configured", async () => {
+    await expectDirtyReviseToReachPublish("max_reached");
+  });
+
   test("a revise round whose fallback publishes a new head is not counted as a stalled round", async () => {
     // The evidence collection inside the fallback records the new head before the round is counted, so the round
     // compares the reserved head with the verified one and never writes `revise-round-stalled` (rfcclub/anima#712).

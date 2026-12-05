@@ -551,7 +551,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     // #682: a start-work that reaches a work limit keeps whatever it left uncommitted. The host commits the tree on
     // the work's own branch (it never pushes and opens no pull request) and the work is continued, bounded by
     // `maxContinuations`; only when no continuation is left does the old block path below own the work.
-    const dirtyLimitStop = limitTerminal && result.cessation === "proven" &&
+    const dirtyLimitStop = job.type === "start-work" && limitTerminal && result.cessation === "proven" &&
       (result.stopCause === "deadline" || result.stopCause === "max_reached") &&
       dirtyBeyondGenerated(store.getStop(reserved.session.sessionId));
     const continueInput = {
