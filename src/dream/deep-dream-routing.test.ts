@@ -70,23 +70,33 @@ describe("deep-dream store routing (#746)", () => {
   });
 
   test("a config whose mtime moved between the two reads fails closed", async () => {
-    // The town UI rewrites this file in place, so a document read as empty can be a half-written one. `stableRead`
-    // asks again and compares both bytes and mtime, so a file that was rewritten and restored still reads as
-    // unstable. This test drives that deterministically: the file keeps its bytes and gets a new mtime.
-    const configPath = join(room, "config.yaml");
-    writeFileSync(configPath, "");
-    const past = new Date(Date.now() - 60_000);
-    utimesSync(configPath, past, past);
+    // Deterministic, no race: the class takes the stability probe as a seam, so the "after" state is exactly what
+    // this test says it is. The file on disk is static and empty; only the probe reports a changed mtime.
+    writeFileSync(join(room, "config.yaml"), "");
+    const moving = new DeepDream(undefined, async () => ({ text: "", mtimeMs: Date.now() + 60_000 }));
 
-    // A same-content rewrite with a newer mtime, applied before the stability re-read would see the old stamp.
     const warnLines: string[] = [];
     const original = console.warn;
     console.warn = (...a: unknown[]) => { warnLines.push(a.map(String).join(" ")); };
-    let pending: Promise<unknown> | undefined;
     try {
-      pending = new DeepDream().readAgentBeams(room, ["2026-12-04"]);
-      writeFileSync(configPath, "");
-      await pending;
+      await moving.readAgentBeams(room, ["2026-12-04"]);
+    } finally {
+      console.warn = original;
+    }
+
+    expect(warnLines.join("\n")).toContain("unreadable dedicated store routing");
+  });
+
+  test("a config whose second read reports a different text fails closed too", async () => {
+    writeFileSync(join(room, "config.yaml"), "");
+    // Same mtime as the first read, different bytes: the restored-after-a-write shape aura named.
+    const rewritten = new DeepDream(undefined, async () => ({ text: "memory:\n  dedicatedStore: {}\n", mtimeMs: Date.now() }));
+
+    const warnLines: string[] = [];
+    const original = console.warn;
+    console.warn = (...a: unknown[]) => { warnLines.push(a.map(String).join(" ")); };
+    try {
+      await rewritten.readAgentBeams(room, ["2026-12-04"]);
     } finally {
       console.warn = original;
     }
