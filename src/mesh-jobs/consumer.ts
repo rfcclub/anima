@@ -321,7 +321,10 @@ export class MeshJobConsumer {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
         return "lease-lost";
       }
-      const evidenceOf = () => this.options.github.reviews(repo, number)
+      // While the lifecycle is live its deadline bounds these reads too. After a timeout the evidence check must still
+      // run (the turn may have posted its review), so it then relies on the GitHub client's own per-call timeout.
+      const live = <T>(read: Promise<T>) => (lease.signal.aborted ? read : untilAborted(lease.signal, read));
+      const evidenceOf = () => live(this.options.github.reviews(repo, number))
         .then((reviews) => findReview(reviews, worker.agent, headSha, claimedAt));
       const evidence = await evidenceOf();
       if (evidence) return { outcome: "done", evidenceRef: evidence.url };
@@ -344,7 +347,7 @@ export class MeshJobConsumer {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id, before: "postReview" });
         return "lease-lost";
       }
-      const current = await this.options.github.pullRequest(repo, number);
+      const current = await live(this.options.github.pullRequest(repo, number));
       if (!sameHead(current.headSha, headSha)) {
         return failed("stale-head", { jobHead: headSha, prHead: current.headSha, before: "postReview" });
       }

@@ -187,6 +187,24 @@ describe("MeshJobConsumer: review lifecycle failure reasons", () => {
     expect(lines.some((line) => line.includes("tool-error"))).toBe(false);
   });
 
+  test("a review-list read that stalls after the turn ends at the deadline", async () => {
+    const jobs = new FakeJobs();
+    const lines: string[] = [];
+    let release: () => void = () => {};
+    const stalled = new Promise<PullRequestReview[]>((resolve) => { release = () => resolve([]); });
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github: { ...github(), reviews: () => stalled },
+      runTurn: async () => {},
+      heartbeatMs: 60_000, turnTimeoutMs: 20, now: () => CLAIM_AT,
+      log: (level, message, fields) => lines.push(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
+    });
+    const ticked = c.tick().then(() => "ended");
+    expect(await Promise.race([ticked, Bun.sleep(1_000).then(() => "stalled")])).toBe("ended");
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("turn-timeout"))).toBe(true);
+    release();
+  });
+
   test("a preparer that gives up without throwing is logged before the diff-only review", async () => {
     const jobs = new FakeJobs();
     const { c, lines } = consumer(jobs, github([review()]), turn(), { prepareReviewTree: async () => null });
