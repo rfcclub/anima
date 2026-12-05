@@ -130,6 +130,7 @@ boot:
 | `fallback` | boolean | For `custom` |
 | `crossSessionBootstrap` | boolean | Load bootstrap memories at boot and enable the per-agent memory store |
 | `recallScope` | `full`, `pin`, `none` | Per-turn recall scope |
+| `dedicatedStore` | `{ agent, dbPath }` | Route this agent's episodic memory to a dedicated backend database instead of `~/.anima/agents/<agent>/memory.db`. `agent` is the row owner, `dbPath` the database file (`~/` expands). No dual-write, no fallback. See [Memory](../substrate/memory.md) |
 
 ## mcp
 
