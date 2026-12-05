@@ -50,7 +50,7 @@ export type DraftPrArgs = { title: unknown; body: unknown };
 export type Publisher = ((work: WorkRecord, args: Record<string, unknown>, guard?: Guard) => Promise<string>) & {
   openDraftPr(work: WorkRecord, args: DraftPrArgs, guard?: Guard): Promise<string>;
   /** Pushes the host's staging repository as it is; only the host can choose this, the model cannot (#392). */
-  pushHostStaged(work: WorkRecord, guard?: Guard): Promise<string>;
+  pushHostStaged(work: WorkRecord, guard?: Guard, expectedHead?: string): Promise<string>;
 };
 
 const MAX_TITLE = 256;
@@ -121,7 +121,7 @@ export function createPublisher(deps: PublisherDeps): Publisher {
     }
     return openPr(work, args.title, args.body, true, guard);
   };
-  publish.pushHostStaged = async (work, guard = () => {}) => {
+  publish.pushHostStaged = async (work, guard = () => {}, expectedHead) => {
     try {
       await guard();
     } catch (error) {
@@ -133,7 +133,8 @@ export function createPublisher(deps: PublisherDeps): Publisher {
     } catch (error) {
       return `Error: could not stage the host branch for pushing: ${error instanceof Error ? error.message : String(error)}`;
     }
-    return handle({ action: "push", repo: work.repo, branch: work.branch, dir: staged.dir }, context(work, staged.dir, guard));
+    return handle({ action: "push", repo: work.repo, branch: work.branch, dir: staged.dir,
+      ...(expectedHead === undefined ? {} : { expectedHead }) }, context(work, staged.dir, guard));
   };
   return publish;
 

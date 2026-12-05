@@ -911,10 +911,9 @@ describe("host publish fallback", () => {
     expect(fallbackCalls).toBe(0);
   });
 
-  test.each([
-    { maxSessions: 3, expectedPushes: 0, expectedOutcome: { kind: "release" } },
-    { maxSessions: 1, expectedPushes: 1, expectedOutcome: { kind: "report", report: { outcome: "done", evidenceRef: "https://github.com/example/repo/pull/12" } } },
-  ])("a covered Low revision respects its session allowance ($maxSessions)", async ({ maxSessions, expectedPushes, expectedOutcome }) => {
+  test.each([{ maxSessions: 3 }, { maxSessions: 1 }])(
+    "a revise at its session limit publishes onto the pull request and is not blocked (#712, maxSessions $maxSessions)",
+    async ({ maxSessions }) => {
     const config = loadWorkConfig({ externalAdapter: "low", caps: { maxSessions, workWallMs: 60_000, sessionWallMs: 60_000 } });
     const { work } = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
     const head = "a".repeat(40);
@@ -949,26 +948,62 @@ describe("host publish fallback", () => {
     jobs.queued.push(job);
     const claim = (await jobs.claim())!;
     const outcome = await handler.run({ worker: config.author, claim, job, jobs });
-    expect(pushes).toBe(expectedPushes);
-    expect(outcome).toEqual(expectedOutcome);
-    expect(store.getWork(work.workId)?.state).toBe(expectedPushes ? "in-review" : "checkpointed");
+    // The session count no longer ends a work with an open pull request: the limit commit goes onto the PR branch.
+    expect(pushes).toBe(1);
+    expect(outcome).toEqual({ kind: "report", report: { outcome: "done", evidenceRef: "https://github.com/example/repo/pull/12" } });
+    expect(store.getWork(work.workId)?.state).toBe("in-review");
+    expect(store.getWork(work.workId)?.blockedReason).toBeNull();
   });
 
-  test("SC-005 a revise session ending in deadline does not run the fallback", async () => {
+  test("SC-005 a revise session ending in deadline is limit-terminal and runs the fallback", async () => {
     const created = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
       config: loadWorkConfig({ caps: { workWallMs: 500, sessionWallMs: 500 } }) }).work;
     store.setState(created.workId, "revising");
     store.recordPullRequest(created.workId, { number: 12, head: "a".repeat(40), url: "https://github.com/rfcclub/anima/pull/12" });
     const executor = new FakeExecutor();
     executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
-    let fallbackCalls = 0;
-    const { jobs, consumer } = build({ executor, publishFallback: async () => {
-      fallbackCalls++;
-      return { published: false };
+    const inputs: Array<{ limitTerminal?: boolean }> = [];
+    const { jobs, consumer } = build({ executor, publishFallback: async (input) => {
+      inputs.push(input);
+      return { published: false, reason: "working tree is not clean" };
     } });
     jobs.queued.push(workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: "a".repeat(40) } }));
     await consumer.tick();
-    expect(fallbackCalls).toBe(0);
+    // Its uncommitted work must reach the host publish (#682 checks apply), and the decline must not block for a limit.
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]?.limitTerminal).toBe(true);
+    expect(store.getWork(created.workId)?.state).toBe("checkpointed");
+    expect(store.getWork(created.workId)?.blockedReason).toBeNull();
+    expect(jobs.released).toEqual(["claim-1"]);
+  });
+
+  test("a revise round whose fallback publishes a new head is not counted as a stalled round", async () => {
+    // The evidence collection inside the fallback records the new head before the round is counted, so the round
+    // compares the reserved head with the verified one and never writes `revise-round-stalled` (rfcclub/anima#712).
+    const HEAD = "a".repeat(40);
+    const NEXT = "b".repeat(40);
+    const url = "https://github.com/rfcclub/anima/pull/12";
+    const created = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
+      config: loadWorkConfig({ caps: { maxStalledRounds: 1 } }) }).work;
+    store.recordPullRequest(created.workId, { number: 12, head: HEAD, url });
+    store.setState(created.workId, "revising");
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "max_reached", iterations: 1, execMs: 600_000, cessation: "proven" });
+    let pushes = 0;
+    const { jobs, consumer } = build({
+      executor,
+      publishFallback: async () => { pushes++; return { published: true }; },
+      evidence: async (workId) => {
+        store.recordPullRequest(workId, { number: 12, head: NEXT, url });
+        return { ok: true, url };
+      },
+    });
+    jobs.queued.push(workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD } }));
+    await consumer.tick();
+    expect(pushes).toBe(1);
+    expect(store.getWork(created.workId)?.prHead).toBe(NEXT);
+    expect(store.listEvents(created.workId).filter((event) => event.kind === "revise-round-stalled")).toEqual([]);
+    expect(store.getWork(created.workId)?.state).not.toBe("blocked");
   });
 
   test("SC-026 max_reached sets limitTerminal only when a cap is exhausted", async () => {

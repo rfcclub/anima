@@ -127,6 +127,16 @@ export interface WorkHandlerDeps {
   log?: ConsumerLog;
 }
 
+/** What `runRound` hands back to `runOne` so the round can be counted after its publication outcome is known (#712). */
+interface RoundState {
+  /** The session this round reserved, set once it exists. */
+  sessionId?: string;
+  /** The generation that session fenced: only the writer that still owns it counts the round. */
+  generation?: number;
+  /** Set when the lease is lost (or may be), so a writer that no longer holds the work never counts it. */
+  leaseLost: boolean;
+}
+
 const failed: WorkOutcome = { kind: "report", report: { outcome: "failed" } };
 
 /** GitHub's own answer for an issue number that does not exist. Anything vaguer (a 404 for a missing permission, a missing binary, DNS) may pass and is not proof. */
@@ -323,9 +333,36 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     },
   };
 
+  /** Runs one session and, once its publication outcome is known, counts the round it made for a revise (#712). */
   async function runOne(
     work: WorkRecord, claim: MeshClaim, job: MeshJob, jobs: JobsPort,
     blockWork: (workId: string, reason: string) => WorkOutcome,
+  ): Promise<WorkOutcome> {
+    // Filled in by runRound once a session is reserved, and settled to the generation that session fenced.
+    const round: RoundState = { leaseLost: false };
+    try {
+      return await runRound(work, claim, job, jobs, blockWork, round);
+    } finally {
+      // Never before the host publish and the evidence collection: the last allowed round can still publish a new
+      // head, and only the verified head tells whether the round moved the pull request. A writer whose generation
+      // went is not the one to count the round either.
+      if (job.type === "revise" && round.sessionId && round.generation !== undefined && !round.leaseLost &&
+          store.getWork(work.workId)?.generation === round.generation) {
+        try {
+          store.recordRoundProgress(round.sessionId);
+        } catch (error) {
+          log("error", "could not record the revise round progress", {
+            workId: work.workId, error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+  }
+
+  async function runRound(
+    work: WorkRecord, claim: MeshClaim, job: MeshJob, jobs: JobsPort,
+    blockWork: (workId: string, reason: string) => WorkOutcome,
+    round: RoundState,
   ): Promise<WorkOutcome> {
     const adapter = executor.adapterKind ?? "loop";
     if (adapter !== "loop") {
@@ -333,7 +370,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       const continuation = deps.continuation?.(work) ?? { ok: false as const, reason: "continuation check unavailable" };
       if (!continuation.ok) return blockWork(work.workId, continuation.reason);
     }
-    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter, executor.handoffGraceMs ?? 0);
+    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter, executor.handoffGraceMs ?? 0,
+      job.type === "revise" ? "revise" : "start-work");
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
       return failed;
@@ -374,10 +412,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         inflight = null;
         if (error instanceof LeaseLostError) {
           leaseLost = true;
+          round.leaseLost = true;
           controller.abort();
         } else if (error instanceof HeartbeatUnanswered) {
           // Whether the lease still holds is unknown: stop writing, as for a lost lease.
           leaseLost = true;
+          round.leaseLost = true;
           controller.abort();
           log("error", "work heartbeat unanswered; treating the lease as lost", { claimId: claim.id, timeoutMs: heartbeatTimeoutMs });
         } else {
@@ -394,11 +434,18 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
     }, reserved.deadlineMs + Math.max(0, executor.handoffGraceMs ?? 0));
 
+    // The round is counted only after its publication outcome is known (runOne), and only by the writer that owns it.
+    round.sessionId = reserved.session.sessionId;
+    round.generation = reserved.session.generation;
+
+    // Held as a boolean: the `if (job.type === "revise")` branches below return, which would otherwise narrow
+    // `job.type` and make the later revise tests compare non-overlapping types.
+    const isRevise = job.type === "revise";
     let result: SessionResult;
     try {
       result = await executor.runSession({
         work, session: reserved.session, maxIterations: reserved.maxIterations, deadlineMs: reserved.deadlineMs,
-        signal: controller.signal, claim: { id: claim.id, jobId: job.id }, kind: job.type === "revise" ? "revise" : "start-work",
+        signal: controller.signal, claim: { id: claim.id, jobId: job.id }, kind: isRevise ? "revise" : "start-work",
       });
     } catch (error) {
       // The session ended in a way nobody can describe: charge it in full, keep the work, and stay blocked.
@@ -425,11 +472,16 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     }
     store.closeSession(reserved.session.sessionId, { iterations: result.iterations, execMs: result.execMs, stopCause: result.stopCause });
     const closedWork = store.getWork(work.workId);
-    const limitTerminal = job.type === "start-work" &&
-      (result.stopCause === "deadline" || result.stopCause === "max_reached") && Boolean(closedWork) &&
-      (closedWork!.execMsUsed >= closedWork!.caps.workWallMs || closedWork!.sessionsUsed >= closedWork!.caps.maxSessions);
+    // A revise on an open pull request has no limit that ends the work (#712): sessionWallMs bounds one session and
+    // consecutive rounds without a new head bound the work. Its session end is still terminal for the host publish,
+    // which commits the remaining changes onto the pull request branch, though.
+    const reviseLimit = job.type === "revise" && closedWork?.prNumber != null;
+    const limitTerminal = (result.stopCause === "deadline" || result.stopCause === "max_reached") && Boolean(closedWork) &&
+      (reviseLimit || (job.type === "start-work" &&
+        (closedWork!.execMsUsed >= closedWork!.caps.workWallMs || closedWork!.sessionsUsed >= closedWork!.caps.maxSessions)));
     // The host fallback publishes under the same lease as the session did, so the heartbeat runs until it is done.
-    const priorLimitDecline = store.listEvents(work.workId).some((event, index, events) =>
+    // A decline is remembered per work for a start-work's one terminal attempt; every revise round tries again (#712).
+    const priorLimitDecline = job.type === "start-work" && store.listEvents(work.workId).some((event, index, events) =>
       event.kind === "limit-terminal-declined" &&
       !events.slice(index + 1).some((later) => later.kind === "operator-recovery" || later.kind === "limit-continuation"));
     const fallbackRuns = (result.stopCause === "done" || result.stopCause === "max_reached" ||
@@ -601,7 +653,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       try {
         const fallback = await deps.publishFallback({
           work,
-          kind: job.type === "revise" ? "revise" : "start-work",
+          kind: isRevise ? "revise" : "start-work",
           stopCause: result.stopCause,
           limitTerminal,
           guard,
@@ -610,7 +662,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         await settle();
         if (leaseLost) return { kind: "lease-lost" };
         if (fallback.published) {
-          const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
+          const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });
           // The answer may have come after the lease or generation went: neither a block nor a report is ours then.
           await settledGuard();
           if (!evidence.ok) {
@@ -633,6 +685,14 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         if (fallback.reason) log("info", "work publish fallback skipped", { workId: work.workId, reason: fallback.reason });
         if (limitTerminal) {
           const reason = fallback.reason || "no reason given";
+          if (job.type === "revise") {
+            // A revise is never blocked for a session or time limit (#712): the job is released so the same author can
+            // run another round from the recorded head, and consecutive rounds without a new head bound the work
+            // (WorkStore.recordRoundProgress) instead of the session count.
+            await settledGuard();
+            store.appendEvent(work.workId, "limit-terminal-declined", { limit: "revise session limit reached", reason });
+            return { kind: "release" };
+          }
           let hasPublishedPr = reason === "pull request already exists" ? true : null;
           if (hasPublishedPr === null && deps.findPublishedPr) {
             try {
@@ -649,7 +709,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             }
           }
           if (hasPublishedPr === true) {
-            const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
+            const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });
             await settledGuard();
             if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
             store.setState(work.workId, "in-review");
@@ -678,7 +738,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             await settledGuard();
             const continued = store.continueAfterLimit({ workId: work.workId, root: work.root,
               generation: reserved.session.generation, sessionId: reserved.session.sessionId,
-              jobType: job.type === "revise" ? "revise" : "start-work", state: "checkpointed" });
+              jobType: isRevise ? "revise" : "start-work", state: "checkpointed" });
             if (continued) return { kind: "release" };
             return blockWork(work.workId, `${limit}; publish fallback declined: ${reason}`);
           }
@@ -721,7 +781,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       case "done": {
         try {
           await settledGuard();
-          const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
+          const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });
           await settledGuard(); // the answer may have come after the lease or generation went
           if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
           store.setState(work.workId, "in-review");

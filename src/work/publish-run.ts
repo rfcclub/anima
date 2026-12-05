@@ -1,3 +1,4 @@
+import type { ReportedCheck } from "./publish-checks";
 import type { JudgeOutcome } from "./publish-judge";
 import { hostPrBody, hostPrTitle } from "./publish-pr-text";
 import type { HostPrTextInput } from "./publish-pr-text";
@@ -13,8 +14,10 @@ export interface HostRunDeps {
   recordBranch: (sha: string) => void;
   /** Publisher.pushHostStaged bound to the work; returns the tool output (JSON text). */
   push: () => Promise<string>;
-  /** Publisher.openDraftPr bound to the work; returns the tool output (JSON text). */
+  /** Publisher.openDraftPr bound to the work; returns the tool output (JSON text). Required for every caller; a revise never calls it (#712). */
   openDraftPr: (title: string, body: string) => Promise<string>;
+  /** A start-work pushes a new branch and opens the draft pull request; a revise pushes onto the existing pull request (#712). */
+  kind?: "start-work" | "revise";
   /** The lease/generation guard. A throw means this writer lost the work: it is NOT caught here. */
   guard: () => Promise<void>;
   issueTitle: string;
@@ -23,11 +26,8 @@ export interface HostRunDeps {
 }
 
 export type HostRunResult =
-  | { published: true; sha: string; prOutput: string; checks: string[] }
+  | { published: true; sha: string; prOutput: string; checks: ReportedCheck[] }
   | { published: false; reason: string; pushed: boolean; /** The host commit that is on the remote when `pushed` is true, for an operator who opens the pull request by hand. */ sha?: string };
-
-/** The checks the judge runs, in the order it runs them (the spec's five checks, the tests and the second snapshot). */
-const CHECKS = ["no-change", "outside-repo", "denied-path", "too-large", "secret-found", "tests", "tree-unchanged"];
 
 /** A tool output is ok only when it is JSON with `status: "ok"`; an error string is never parsed. */
 function isOk(output: string): boolean {
@@ -51,6 +51,7 @@ const prFailed = (sha: string): HostRunResult => ({ published: false, reason: "p
 /**
  * Run the host publish: guard, fetch, judge, commit, record, push and open the draft pull request, in that order,
  * stopping at the first failure. Every effect is injected; a guard throw is a lost lease and propagates (#305, E4b).
+ * A revise publishes onto the existing pull request branch: it pushes the new head and opens nothing (#712).
  */
 export async function runHostPublish(deps: HostRunDeps): Promise<HostRunResult> {
   await deps.guard();
@@ -94,6 +95,8 @@ export async function runHostPublish(deps: HostRunDeps): Promise<HostRunResult> 
     return failed(false);
   }
 
+  if (deps.kind === "revise") return { published: true, sha, prOutput: "", checks: [...outcome.checks] };
+
   let title: string;
   let body: string;
   try {
@@ -125,5 +128,5 @@ export async function runHostPublish(deps: HostRunDeps): Promise<HostRunResult> 
     return prFailed(sha);
   }
 
-  return { published: true, sha, prOutput, checks: [...CHECKS] };
+  return { published: true, sha, prOutput, checks: [...outcome.checks] };
 }

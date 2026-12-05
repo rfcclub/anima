@@ -11,6 +11,8 @@ import { WorkStore } from "../../src/work/store";
 import { HIGH_PRIORITY } from "../../src/work/priority";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
+import { dispatchApprovedIssues, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
+import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
 import { isActorMismatchBlock, NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX, verifyPullRequest } from "../../src/work/evidence";
 
@@ -556,6 +558,160 @@ describe("revise cycle", () => {
     expect(revise[0]!.input.workRef).toBe(`${workId}.d1d1d1d1d1d1`);
     expect(revise[0]!.input.target).toEqual({ repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD1 });
     expect(store.getWork(workId)!.state).toBe("revising");
+  });
+
+  async function priorityFixture() {
+    const { github, mesh, reconciler } = await inReview();
+    github.reviewList = [review()];
+    await reconciler.tick();
+    const revision = mesh.jobs("revise")[0]!;
+    expect(store.getWork(workId)!.state).toBe("revising");
+    return { github, mesh, reconciler, revision };
+  }
+
+  function revisionResponse(mesh: FakeMesh, jobId: string, changes: Record<string, unknown> = {}) {
+    const getJob = mesh.getJob.bind(mesh);
+    mesh.getJob = async (id) => {
+      const job = await getJob(id);
+      return id !== jobId ? job : {
+        ...job, state: "queued",
+        claims: [{ id: "claim-1", jobId: id, worker: "finn@anima", state: "failed", leaseExpiresAt: 0, evidenceRef: null }],
+        ...changes,
+      };
+    };
+  }
+
+  async function pollNextIssue(reconciler: Reconciler) {
+    const sent: unknown[] = [];
+    const result = await dispatchApprovedIssues({
+      config: {
+        repos: ["rfcclub/anima"], reviewRepos: ["rfcclub/anima"], intervalMs: 300_000,
+        issueLabel: "orca:approved", intentLabel: "orca:intent", notBefore: 0,
+        maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3,
+      } satisfies PipelineConfig,
+      work: {
+        author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima",
+        enqueuer: "finn", base: "master", reviewers: [], releaseBackoffMs: 30_000,
+        reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "/tmp/{repo}",
+      } as MeshJobsWorkConfig,
+      store, beforeIssueDispatch: () => reconciler.tick(),
+      mesh: { enqueue: async (job) => { sent.push(job); return { id: "next", state: "queued", createdAt: clock } as never; } },
+      gh: async () => JSON.stringify([{ number: 8, body: "approved", labels: [{ name: "orca:approved" }], createdAt: "2026-01-01T00:00:00Z" }]),
+      log: () => {}, now: () => clock,
+    });
+    return { result, sent };
+  }
+
+  test("withdrawn change request releases an unclaimable revision for a new issue", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id);
+    expect((await mesh.getJob(revision.id)).claims[0]!.state).toBe("failed");
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(1);
+    expect(store.getWork(workId)!.state).toBe("in-review");
+  });
+
+  test("a standing request with an unclaimable revision blocks that work instead of all new issues", async () => {
+    const { mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id);
+    expect((await pollNextIssue(reconciler)).result).toBe(1);
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(store.getWork(workId)!.blockedReason).toContain("revision");
+  });
+
+  test.each(["runnable", "active", "unreadable", "wrong head", "missing binding", "pending send"] as const)(
+    "withdrawn request retains priority when revision evidence is %s", async (scenario) => {
+      const { github, mesh, reconciler, revision } = await priorityFixture();
+      github.reviewList = [];
+      if (scenario === "runnable") revisionResponse(mesh, revision.id, { claims: [] });
+      if (scenario === "active") revisionResponse(mesh, revision.id, {
+        claims: [
+          { id: "one", jobId: revision.id, worker: "finn@anima", state: "failed" },
+          { id: "two", jobId: revision.id, worker: "someone@anima", state: "active" },
+        ],
+      });
+      if (scenario === "unreadable") {
+        const getJob = mesh.getJob.bind(mesh);
+        mesh.getJob = async (id) => { if (id === revision.id) throw new Error("gateway unavailable"); return getJob(id); };
+      }
+      if (scenario === "wrong head") revisionResponse(mesh, revision.id, { target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD2 } });
+      if (scenario === "missing binding" || scenario === "pending send") {
+        store.enqueueOutbox({ key: "unbound-revision", workId, purpose: "revise", payload: { repo: "rfcclub/anima", number: 12, head: HEAD1 } });
+        if (scenario === "missing binding") store.completeOutbox("unbound-revision");
+        revisionResponse(mesh, revision.id);
+      }
+      expect((await pollNextIssue(reconciler)).result).toBe(0);
+      expect(store.getWork(workId)!.state).toBe("revising");
+    },
+  );
+
+  test("an unproven session stop keeps withdrawn revision priority", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    const reserved = store.reserveSession(workId, { jobId: revision.id, claimId: "claim-1" }, undefined, 0, "revise");
+    if (!reserved.ok) throw new Error("fixture could not reserve the revision");
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
+    store.setState(workId, "revising");
+    revisionResponse(mesh, revision.id);
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("revising");
+  });
+
+  test("a live revision for an older head keeps priority even when the latest revision is unclaimable", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id);
+    const previous = await mesh.enqueue({
+      idempotencyKey: "previous-revision", type: "revise", slots: 1, eligible: ["finn@anima"],
+      target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD2 },
+      workRef: `${workId}.d1d1d1d1d1d1`,
+    });
+    store.enqueueOutbox({ key: "previous-revision", workId, purpose: "revise", payload: { repo: "rfcclub/anima", number: 12, head: HEAD2 } });
+    store.completeOutbox("previous-revision");
+    store.appendEvent(workId, "revise-dispatched", { jobId: previous.id, number: 12, head: HEAD2 });
+    const getJob = mesh.getJob.bind(mesh);
+    mesh.getJob = async (id) => id === previous.id ? {
+      ...await getJob(id), state: "queued",
+      claims: [{ id: "prior-active", jobId: id, worker: "finn@anima", state: "active" }],
+    } : getJob(id);
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("revising");
+  });
+
+  test("a new change request during the job lookup retains revision priority", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id);
+    const getJob = mesh.getJob.bind(mesh);
+    mesh.getJob = async (id) => {
+      if (id === revision.id) github.reviewList = [review()];
+      return getJob(id);
+    };
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("revising");
+  });
+
+  test("a completed revision with a reported claim no longer reserves withdrawn-review priority", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id, {
+      state: "completed", claims: [{ id: "done", jobId: revision.id, worker: "finn@anima", state: "reported" }],
+    });
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(1);
+    expect(store.getWork(workId)!.state).toBe("in-review");
+  });
+
+  test("a concurrent work change cannot be overwritten by the stale revision observation", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id);
+    const getJob = mesh.getJob.bind(mesh);
+    mesh.getJob = async (id) => {
+      if (id === revision.id) store.setState(workId, "running");
+      return getJob(id);
+    };
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("running");
   });
 
   test("a review of a head that is no longer current changes nothing", async () => {
