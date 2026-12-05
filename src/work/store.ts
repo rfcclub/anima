@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from "./config";
 import { isCleanStopStatus } from "./generated-excludes";
+import type { QuarantinedFile } from "./quarantine";
 import { rereviewNoticeKey } from "./rereview";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
@@ -777,11 +778,38 @@ export class WorkStore {
    */
   recoverBlockedWork(input: {
     workId: string; root: string; caps: Partial<WorkCaps>; base: string;
+    /** `<root>/quarantine/<event sequence>`, computed here so the move lands where the event says. */
+    quarantine: (recoverySeq: number) => string;
     /** Read-only: inspect the tree and plan any generated-file cleanup. Never mutates. */
-    plan: (work: WorkRecord) => { ok: true; removed: string[] } | { ok: false; reason: string };
-    /** Mutating: perform the planned cleanup and re-verify the tree. Runs only after every check passed. */
-    apply: (removed: readonly string[]) => { ok: true; removedGenerated: string[] } | { ok: false; reason: string };
+    plan: (work: WorkRecord, checkpoint: { status: string; dest: string }) =>
+      { ok: true; removed: string[]; quarantine: string[] } | { ok: false; reason: string };
+    /**
+     * Mutating: move the planned untracked paths out of the tree and perform the generated-file cleanup, then
+     * re-verify. Runs only after every check passed. `moved` is the receipt recorded in the audit event; `undo`
+     * puts every moved byte back when a later check refuses (anima#738).
+     */
+    apply: (removed: readonly string[], quarantine: readonly string[], dest: string) =>
+      { ok: true; removedGenerated: string[]; quarantined: QuarantinedFile[]; undo?: () => void } | { ok: false; reason: string };
   }): WorkRecord {
+    // A successful apply has already moved bytes on disk while SQLite can still roll back (a failed audit event, a
+    // failed commit). SQLite cannot undo a rename, so the handle is kept here and run on any later throw: the work
+    // stays blocked and the tree is byte-identical to before (anima#738 review, lumina).
+    let undoAfterApply: (() => void) | null = null;
+    try {
+      const recovered = this.runRecoverBlockedWork(input, (undo) => { undoAfterApply = undo; });
+      undoAfterApply = null;
+      return recovered;
+    } catch (error) {
+      const undo = undoAfterApply as (() => void) | null;
+      if (undo) undo();
+      throw error;
+    }
+  }
+
+  private runRecoverBlockedWork(
+    input: Parameters<WorkStore["recoverBlockedWork"]>[0],
+    keepUndo: (undo: () => void) => void,
+  ): WorkRecord {
     return this.db.transaction(() => {
       const work = this.mustGet(input.workId);
       if (work.state !== "blocked") throw new Error(`work ${work.workId} is ${work.state}, not blocked`);
@@ -794,6 +822,8 @@ export class WorkStore {
       }
       const latest = sessions.at(-1);
       let removedGenerated: string[] = [];
+      let quarantined: QuarantinedFile[] = [];
+      let quarantineDest: string | null = null;
       let nextCaps: WorkCaps | null = null;
       if (latest) {
         if (latest.endedUnknown) throw new Error("recovery refused: latest session ended with unknown outcome");
@@ -812,11 +842,12 @@ export class WorkStore {
           throw new Error("recovery refused: checkpoint head is unavailable");
         }
         // A checkpoint whose only untracked paths were host-generated files is clean (anima#711): those bytes
-        // establish nothing, and the check removes them before verifying the tree.
-        if (!isCleanStopStatus(stop.status)) {
-          throw new Error("recovery refused: dirty checkpoint contents cannot be verified from Git status");
-        }
-        const planned = input.plan(work);
+        // establish nothing, and the check removes them before verifying the tree. Untracked work the operator
+        // names for quarantine (anima#738) is the second such case; the plan refuses a status it cannot cover.
+        const recoverySeq = this.nextEventSeq();
+        const dest = input.quarantine(recoverySeq);
+        quarantineDest = dest;
+        const planned = input.plan(work, { status: stop.status, dest });
         if (!planned.ok) throw new Error(planned.reason);
 
         // Every cap check runs before anything is removed: a refused recovery must not delete a byte.
@@ -824,9 +855,11 @@ export class WorkStore {
         if (caps.maxSessions <= work.sessionsUsed) throw new Error("recovery refused: session limit is already exhausted");
         if (this.wallSpent(work, caps.workWallMs)) throw new Error("recovery refused: execution time limit is already exhausted");
 
-        const applied = input.apply(planned.removed);
+        const applied = input.apply(planned.removed, planned.quarantine, dest);
         if (!applied.ok) throw new Error(applied.reason);
+        if (applied.undo) keepUndo(applied.undo);
         removedGenerated = applied.removedGenerated;
+        quarantined = applied.quarantined;
         nextCaps = caps;
       } else {
         throw new Error("recovery refused: no session checkpoint is available to compare with the base");
@@ -839,7 +872,7 @@ export class WorkStore {
       );
       this.writeEvent(work.workId, "operator-recovery", {
         previousReason: work.blockedReason, previousCaps: work.caps, caps, base: input.base,
-        removedGenerated,
+        removedGenerated, quarantine: quarantined, quarantineDir: quarantined.length ? quarantineDest : null,
       });
       return this.mustGet(work.workId);
     }).immediate();
@@ -1174,6 +1207,12 @@ export class WorkStore {
   }
 
   // ---- events ------------------------------------------------------------------
+
+  /** The sequence the next event for any work will get; inside a transaction, the one this recovery will use. */
+  nextEventSeq(): number {
+    const row = this.db.query("SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM work_events").get() as { next: number };
+    return row.next;
+  }
 
   appendEvent(workId: string, kind: string, detail: unknown = {}): void {
     this.writeEvent(workId, kind, detail);
