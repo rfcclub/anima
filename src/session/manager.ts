@@ -66,6 +66,19 @@ export class SessionManager {
     return session;
   }
 
+  /** Open a session and register its foreground turn in one database transaction. */
+  beginForegroundTurn(agent: string, channel: string): { session: SessionRecord; token: string } {
+    const foreground = this.store.beginForegroundTurn(agent, channel);
+    try {
+      this.store.ensureMainBranch(foreground.session.id);
+      this.activeSessions.set(`${agent}:${channel}`, foreground.session.id);
+      return foreground;
+    } catch (error) {
+      this.store.finishForegroundTurn(foreground.token);
+      throw error;
+    }
+  }
+
   newSession(agent: string, channel: string): SessionRecord {
     const key = `${agent}:${channel}`;
     const existingId = this.activeSessions.get(key);

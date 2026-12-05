@@ -15,12 +15,32 @@ const config: MeshJobsWorkConfig = {
   releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "https://github.com/{repo}.git",
 };
 
+function fakeEnqueuer(record: (input: Record<string, any>) => void = () => {}) {
+  const jobs = new Map<string, { id: string; input: Record<string, any> }>();
+  const enqueue = async (input: Record<string, any>) => {
+    let job = jobs.get(input.idempotencyKey);
+    if (!job) {
+      job = { id: `j-${jobs.size + 1}`, input };
+      jobs.set(input.idempotencyKey, job);
+      record(input);
+    }
+    return { id: job.id };
+  };
+  const getJob = async (id: string) => {
+    const job = [...jobs.values()].find((item) => item.id === id);
+    if (!job) throw new Error("job not found");
+    return { ...job.input, id, enqueuer: "bruno@anima", state: "reported", claims: [], createdAt: 0 };
+  };
+  return { enqueue, getJob, confirm: async () => {}, retrySession: () => ({ enqueuer: "bruno@anima", enqueue, getJob }) };
+}
+
 const fakes = (store: WorkStore, logs: string[] = []) => ({
   store,
   executor: { ready: () => ({ ok: true as const }), runSession: async () => { throw new Error("not used"); } },
   github: { pullRequest: async () => { throw new Error("x"); }, diff: async () => "", issue: async () => ({ title: "t", body: "b" }), reviews: async () => [] },
   workGithub: { findPullRequest: async () => null, pullRequest: async () => { throw new Error("x"); }, reviews: async () => [] },
-  enqueuer: { enqueue: async () => ({ id: "j" }), confirm: async () => {} },
+  // The revise job the reconciler reads back before a merge: finished (its author reported) unless a test says otherwise.
+  enqueuer: fakeEnqueuer(),
   heartbeatMs: 1000,
   log: (_l: string, message: string) => { logs.push(message); },
 });
@@ -145,4 +165,118 @@ test("a work pinned to an extra author since removed from the config resolves no
     expect(await reconciler.collectEvidence(w.workId)).toEqual({ ok: false, reason: "the work's author jade has no GitHub actor" });
   }
   store.close();
+});
+
+test("through the runtime, the configured deadline applies and the silent reviewer is contacted once (#731)", async () => {
+  const store = WorkStore.open(":memory:", { rootBase: "/w" });
+  const head = "a".repeat(40);
+  const w = store.createWork({ repo: "a/x", issue: 2, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({ author: "finn" }) }).work;
+  store.setState(w.workId, "running");
+  const pr = {
+    repo: "a/x", number: 12, url: "u", state: "open" as const, merged: false, headSha: head,
+    headRef: w.branch, baseRef: "master", body: "Closes #2", authorLogin: "finn-gotako[bot]", mergeable: true,
+  };
+  const merges: string[] = [];
+  const workGithub = {
+    findPullRequest: async () => pr,
+    pullRequest: async () => pr,
+    reviews: async () => [
+      { id: 1, state: "CHANGES_REQUESTED" as const, commitId: head, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "1970-01-01T00:00:00Z" },
+      { id: 2, state: "APPROVED" as const, commitId: head, authorLogin: "pia-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "1970-01-01T00:00:00Z" },
+    ],
+    checks: async () => [{ name: "ci", state: "SUCCESS" }],
+    unresolvedThreads: async () => 0,
+    merge: async (_repo: string, _number: number, merged: string) => { merges.push(merged); },
+  };
+  let clock = 1_000_000;
+  const contacts: string[] = [];
+  const configured: MeshJobsWorkConfig = {
+    ...config,
+    reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-1@mac", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-1@mac", login: "pia-gotako[bot]" },
+    ],
+    staleChangeRequestMs: 60_000,
+  };
+  const { reconciler } = buildWorkRuntime(configured, {
+    ...fakes(store), workGithub, now: () => clock, ownerMeshId: "loop-anima-1@mac",
+    contact: async ({ meshId }) => { contacts.push(meshId); },
+  } as never);
+  expect((await reconciler.collectEvidence(w.workId)).ok).toBe(true);
+  store.setState(w.workId, "in-review");
+  // The standing request is put to its reviewer directly; only that confirmed delivery starts the clock.
+  await reconciler.tick();
+  expect(merges).toEqual([]);
+  expect(contacts).toEqual(["cleo-anima-1@mac"]);
+  // Before the deadline nothing is waived, whatever the age of the review.
+  await reconciler.tick();
+  expect(merges).toEqual([]);
+  clock += 60_000;
+  await reconciler.tick();
+  // The deadline has passed since the delivery: the owner is told once, then the waiver lets the gate merge.
+  expect(contacts).toEqual(["cleo-anima-1@mac", "loop-anima-1@mac"]);
+  expect(merges).toEqual([head]);
+  clock += 10 * 60_000;
+  await reconciler.tick();
+  expect(contacts).toEqual(["cleo-anima-1@mac", "loop-anima-1@mac"]);
+  store.close();
+});
+
+test("the runtime hands the process's busy agents to the reconciler, so a review job names the ready reviewers (rfcclub/anima#736)", async () => {
+  const reviewers = [
+    { agent: "cleo", meshId: "cleo-anima-1@mac", login: "cleo-gotako[bot]" },
+    { agent: "pia", meshId: "pia-anima-1@mac", login: "pia-gotako[bot]" },
+    { agent: "rio", meshId: "rio-anima-1@mac", login: "rio-gotako[bot]" },
+  ];
+  const multi: MeshJobsWorkConfig = { ...config, reviewers };
+  const oldHead = "a".repeat(40);
+  const newHead = "b".repeat(40);
+  const run = async (busyAgents: string[]) => {
+    const store = WorkStore.open(":memory:", { rootBase: "/w" });
+    const w = store.createWork({ repo: "a/x", issue: 4, approvedDigest: "d9d9d9d9d9d9", config: loadWorkConfig({ author: "finn" }) }).work;
+    store.recordPullRequest(w.workId, { number: 12, head: oldHead, url: "u" });
+    store.setState(w.workId, "in-review");
+    const jobs: Array<Record<string, never>> = [];
+    const deps = {
+      ...fakes(store),
+      workGithub: {
+        findPullRequest: async () => null,
+        pullRequest: async () => ({
+          repo: "a/x", number: 12, url: "u", state: "open" as const, merged: false, headSha: newHead,
+          headRef: w.branch, baseRef: "master", body: "Closes #4", authorLogin: "finn-gotako[bot]", mergeable: true,
+        }),
+        // cleo holds a standing change request on this pull request
+        reviews: async () => [
+          { id: 1, state: "CHANGES_REQUESTED", commitId: oldHead, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "t", body: "fix it" },
+        ],
+      },
+      // The consumer's own busy set names agents, not Mesh IDs: the mapping goes through the configured reviewers.
+      enqueuer: fakeEnqueuer((input) => { jobs.push(input as Record<string, never>); }),
+      busyAgents: () => busyAgents,
+    };
+    const { reconciler } = buildWorkRuntime(multi, deps as never);
+    await reconciler.tick();
+    const event = store.listEvents(w.workId).filter((e) => e.kind === "review-assignment").at(-1)!;
+    const detail = event.detail as {
+      chosen: Array<{ meshId: string; level: number; reserved?: true }>;
+      skipped: Array<{ meshId: string; level: number }>;
+    };
+    const result = { job: jobs.at(-1) as Record<string, never> | undefined, detail };
+    store.close();
+    return result;
+  };
+
+  // A busy change-request holder keeps a reserved slot; a busy ordinary reviewer is level 3; the free
+  // independent reviewer takes the other slot.
+  const { job, detail } = await run(["cleo", "pia"]);
+  expect(job!.eligible).toEqual(["cleo-anima-1@mac", "rio-anima-1@mac"]);
+  expect(detail.chosen.find((c) => c.meshId === "cleo-anima-1@mac")).toMatchObject({ level: 1, reserved: true });
+  expect(detail.chosen.find((c) => c.meshId === "rio-anima-1@mac")).toMatchObject({ level: 2 });
+  expect(detail.skipped.find((s) => s.meshId === "pia-anima-1@mac")).toMatchObject({ level: 3 });
+
+  // With nobody busy from the process record the holder is free, so it is asked first with no reserved slot.
+  const free = await run([]);
+  expect(free.job!.eligible[0]).toBe("cleo-anima-1@mac");
+  expect(free.detail.chosen.find((c) => c.meshId === "cleo-anima-1@mac")).toMatchObject({ level: 1 });
+  expect(free.detail.chosen.find((c) => c.meshId === "cleo-anima-1@mac")!.reserved).toBeUndefined();
 });

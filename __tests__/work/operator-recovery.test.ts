@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { loadWorkConfig, type WorkCaps } from "../../src/work/config";
 import { WorkStore, type SessionRecord, type WorkRecord } from "../../src/work/store";
 import { acquireWorkLock } from "../../src/work/supervisor";
-import type { TreeRead } from "../../src/work/stops";
+import { createStopRecorder, type TreeRead } from "../../src/work/stops";
+import { spawnGitSync } from "../../src/work/publish-host";
+import { recoverWork } from "../../src/work/recover";
 
 const HEAD = "a".repeat(40);
 const WORK = "wabc1234ef0";
@@ -151,6 +153,42 @@ describe("explicit blocked-work recovery", () => {
     await expect(recover({ maxSessions: 2 }, (_p, args) => args[0] === "rev-parse" ? HEAD : "?? pending.txt")).rejects.toThrow(/dirty|contents/i);
     expect(store.getWork(WORK)).toEqual(before);
     expect(store.listEvents(WORK)).toEqual(events);
+  });
+
+  test("a stop holding only ignored host-generated paths is recoverable (#711)", async () => {
+    ended();
+    // Explicit operator recovery on master permits ignored, host-generated files; ordinary continuation keeps raw status.
+    const db = new Database(dbPath);
+    try { db.run("UPDATE work_stops SET status = '!! node_modules/pkg/package.json' WHERE work_id = ?", [WORK]); } finally { db.close(); }
+    const out = await recover({ maxSessions: 2 });
+    expect(out.state).toBe("checkpointed");
+    const event = store.listEvents(WORK).filter((e) => e.kind === "operator-recovery").at(-1)!;
+    expect(event.detail).toMatchObject({ base: HEAD, removedGenerated: [] });
+  });
+
+  test("#722 ignored directory uses master stop status and explicit recovery succeeds with real Git", async () => {
+    const work = create();
+    const worktree = join(work.root, "tree");
+    mkdirSync(worktree, { recursive: true });
+    const read: TreeRead = (path, args) => spawnGitSync(args, { cwd: path,
+      env: { PATH: process.env.PATH ?? "", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+    read(worktree, ["init", "-q", "."]);
+    writeFileSync(join(worktree, ".gitignore"), "node_modules/\n");
+    read(worktree, ["add", ".gitignore"]);
+    read(worktree, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base"]);
+    const base = read(worktree, ["rev-parse", "HEAD"]).trim();
+    mkdirSync(join(worktree, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(worktree, "node_modules", "pkg", "cache.js"), "cache\n");
+    const reserved = store.reserveSession(work.workId, { jobId: "job", claimId: "claim" });
+    if (!reserved.ok) throw new Error("reservation failed");
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1, stopCause: "max_reached" });
+    const stop = createStopRecorder({ store, read })({ work, session: store.getSession(reserved.session.sessionId)!,
+      adapter: "loop", stopCause: "max_reached", cessation: "proven", leaseHeld: true, generationCurrent: true });
+    expect(stop.status).toBe("");
+    store.setState(work.workId, "blocked", "sessions exhausted");
+    const recovered = await recoverWork({ store, read }, { workId: work.workId, caps: { maxSessions: 2 }, base });
+    expect(recovered.state).toBe("checkpointed");
+    expect(existsSync(join(worktree, "node_modules", "pkg", "cache.js"))).toBe(false);
   });
 
   test("a checkpoint whose only untracked paths were host-generated files is recoverable (anima#711)", async () => {

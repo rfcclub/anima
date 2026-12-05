@@ -130,6 +130,11 @@ export interface ReviewContext {
   authorActor: string;
   /** GitHub logins allowed to count as independent reviewers. */
   reviewerLogins: string[];
+  /**
+   * Logins whose standing change request is treated as unanswered past the deadline (issue 731). Their request no
+   * longer blocks a merge; nothing about their review is edited or dismissed, and their approval is still an approval.
+   */
+  ignored?: string[];
 }
 
 export interface ReviewReading {
@@ -141,29 +146,67 @@ export interface ReviewReading {
   stale: ReviewInfo[];
 }
 
-/** Latest review per independent reviewer on the current head decides; other heads are history. */
-export function readReviews(reviews: ReviewInfo[], ctx: ReviewContext): ReviewReading {
-  const allowed = new Set(ctx.reviewerLogins.map((login) => login.toLowerCase()));
-  const author = ctx.authorActor.toLowerCase();
-  const stale: ReviewInfo[] = [];
+/**
+ * The newest review per reviewer on `head`, plus every review of another head. Reviews by the author, by a login the
+ * caller does not admit, and states that decide nothing (`COMMENTED`, `PENDING`) are dropped. One helper for every
+ * reader of a head: reviews are ordered by id, so the last review a reviewer submitted is the one that decides, and a
+ * review of a previous head is history — it never shadows the current head, whatever order GitHub returned them in.
+ */
+function latestReviewsOnHead(
+  reviews: ReviewInfo[], head: string, authorActor: string, admits: (login: string) => boolean = () => true,
+): { standing: ReviewInfo[]; stale: ReviewInfo[] } {
+  const author = authorActor.toLowerCase();
   const latest = new Map<string, ReviewInfo>();
+  const stale: ReviewInfo[] = [];
   for (const review of [...reviews].sort((a, b) => a.id - b.id)) {
     const login = review.authorLogin.toLowerCase();
-    if (login === author || !allowed.has(login)) continue;
-    if (!sameHead(review.commitId, ctx.head)) { stale.push(review); continue; }
+    if (login === author || !admits(login)) continue;
+    if (!sameHead(review.commitId, head)) { stale.push(review); continue; }
     if (review.state === "COMMENTED" || review.state === "PENDING") continue;
     latest.set(login, review);
   }
-  const standing = [...latest.values()];
+  return { standing: [...latest.values()], stale };
+}
+
+/** Latest review per independent reviewer on the current head decides; other heads are history. */
+export function readReviews(reviews: ReviewInfo[], ctx: ReviewContext): ReviewReading {
+  const allowed = new Set(ctx.reviewerLogins.map((login) => login.toLowerCase()));
+  const { standing, stale } = latestReviewsOnHead(reviews, ctx.head, ctx.authorActor, (login) => allowed.has(login));
+  const ignored = new Set((ctx.ignored ?? []).map((login) => login.toLowerCase()));
   return {
-    standingChanges: standing.filter((r) => r.state === "CHANGES_REQUESTED"),
+    standingChanges: standing.filter((r) => r.state === "CHANGES_REQUESTED" && !ignored.has(r.authorLogin.toLowerCase())),
     approvals: standing.filter((r) => r.state === "APPROVED"),
     stale,
   };
 }
 
+/**
+ * One head means one commit, never a shared prefix or a short SHA. A review of any other commit is history, so a
+ * standing change request of another head can never be waived for this one and its approval never counts here.
+ */
 function sameHead(full: string, other: string): boolean {
   return full.toLowerCase() === other.toLowerCase();
+}
+
+/**
+ * The independent reviewers whose latest review of the pull request, on any head, still asks for changes
+ * (rfcclub/anima#736). Such a reviewer is the most useful one to ask for a new head, because their standing request
+ * is exactly what the new head has to answer; only their own later review ends it. Read from GitHub's review state
+ * alone: nothing else is taken as evidence that a reviewer has asked for changes.
+ */
+export function standingChangeRequestLogins(
+  reviews: ReviewInfo[], ctx: { authorActor: string; reviewerLogins: string[] },
+): string[] {
+  const allowed = new Set(ctx.reviewerLogins.map((login) => login.toLowerCase()));
+  const author = ctx.authorActor.toLowerCase();
+  const latest = new Map<string, ReviewInfo>();
+  for (const review of [...reviews].sort((a, b) => a.id - b.id)) {
+    const login = review.authorLogin.toLowerCase();
+    if (login === author || !allowed.has(login)) continue;
+    if (review.state === "COMMENTED" || review.state === "PENDING") continue;
+    latest.set(login, review);
+  }
+  return [...latest.values()].filter((review) => review.state === "CHANGES_REQUESTED").map((review) => review.authorLogin);
 }
 
 /**
@@ -172,18 +215,41 @@ function sameHead(full: string, other: string): boolean {
  * when an independent configured reviewer approved.
  */
 export function anyCurrentChangeRequest(
-  reviews: ReviewInfo[], ctx: { head: string; authorActor: string },
+  reviews: ReviewInfo[], ctx: { head: string; authorActor: string; ignored?: string[] },
 ): ReviewInfo | null {
-  const author = ctx.authorActor.toLowerCase();
-  const latest = new Map<string, ReviewInfo>();
-  for (const review of [...reviews].sort((a, b) => a.id - b.id)) {
-    const login = review.authorLogin.toLowerCase();
-    if (login === author) continue;
-    if (!sameHead(review.commitId, ctx.head)) continue;
-    if (review.state === "COMMENTED" || review.state === "PENDING") continue;
-    latest.set(login, review);
+  const ignored = new Set((ctx.ignored ?? []).map((login) => login.toLowerCase()));
+  const { standing } = latestReviewsOnHead(reviews, ctx.head, ctx.authorActor);
+  return standing.find((review) => review.state === "CHANGES_REQUESTED" && !ignored.has(review.authorLogin.toLowerCase())) ?? null;
+}
+
+/**
+ * The standing change requests of one head, split into those left unanswered past the deadline and the live ones
+ * (issue 731). A request is ignored only when the reviewer was contacted over the mesh about this head, that contact
+ * was **confirmed delivered** at a known time, the deadline since that delivery has passed, and the reviewer posted
+ * nothing newer on the head: a review submitted at or after the contact decides by its own state. A reviewer with no
+ * confirmed contact keeps its request live — a queued job, an attempted send or a dedupe reservation is not a notice.
+ *
+ * The clock starts at the delivery of the direct contact, not at the earlier "please review this head again" job:
+ * a change request written in answer to that job is newer than it, and would otherwise stay live forever.
+ */
+export function staleChangeRequests(input: {
+  standingChanges: ReviewInfo[];
+  /** Lower-cased reviewer login → the time a contact about this head was confirmed delivered (ms). */
+  contactedAt: ReadonlyMap<string, number>;
+  now: number;
+  deadlineMs: number;
+}): { ignored: ReviewInfo[]; live: ReviewInfo[] } {
+  const ignored: ReviewInfo[] = [];
+  const live: ReviewInfo[] = [];
+  for (const review of input.standingChanges) {
+    const at = input.contactedAt.get(review.authorLogin.toLowerCase());
+    const submitted = Date.parse(review.submittedAt);
+    // An unparsable timestamp is not evidence that the reviewer looked again: the request keeps blocking.
+    const renewed = Number.isNaN(submitted) || (at !== undefined && submitted >= at);
+    const unanswered = at !== undefined && input.now >= at + input.deadlineMs && !renewed;
+    (unanswered ? ignored : live).push(review);
   }
-  return [...latest.values()].find((review) => review.state === "CHANGES_REQUESTED") ?? null;
+  return { ignored, live };
 }
 
 export type Acceptance =

@@ -19,7 +19,7 @@ const FORBIDDEN_MEMORY_IMPORTS = [
   "memory/bodega-adapter",
   "memory/bruno-entity-adapter",
   "memory/abel-mem-adapter",
-  "memory/abel-mem-bun-adapter",
+  "memory/dedicated-episodic-store",
   "memory/continuity-adapter",
 ];
 
