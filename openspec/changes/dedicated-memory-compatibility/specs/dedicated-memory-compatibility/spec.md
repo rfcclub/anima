@@ -14,6 +14,10 @@
 - **WHEN** an update specifies an unsupported abstraction level
 - **THEN** the update is rejected without changing the record.
 
+#### Scenario: Reject non-string abstraction updates
+- **WHEN** an update explicitly supplies a non-string abstraction
+- **THEN** the update is rejected without changing the record.
+
 ### Requirement: Bank-qualified synchronization
 
 #### Scenario: Prefer qualified keys
@@ -31,3 +35,15 @@
 #### Scenario: Preserve legacy keys
 - **WHEN** the destination contains an unqualified source key from the older format
 - **THEN** the matching identifier remains recognized to avoid duplicate writes.
+
+#### Scenario: Separate delimiter-bearing pairs
+- **WHEN** bank and fact identifiers contain delimiters in different positions
+- **THEN** each new key identifies its own pair and replay does not add a duplicate.
+
+#### Scenario: Refuse legacy remainders with delimiters
+- **WHEN** an existing legacy source matches the selected bank prefix and has a colon in its remaining identifier
+- **THEN** synchronization fails without adding a record.
+
+#### Scenario: Replay legacy keys for banks with delimiters
+- **WHEN** a legacy source has a selected bank containing colons and a colon-free identifier
+- **THEN** synchronization recognizes it on repeated runs without adding a duplicate.

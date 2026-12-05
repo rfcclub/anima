@@ -21,7 +21,7 @@ export function createDedicatedHindsightSink(
 ): HindsightDedicatedSink {
   const written = new Map<string, string>();
   return {
-    existing: (bank) => hindsightSourcesForBank(store.sourceIndex("hindsight:"), bank),
+    existing: (bank) => hindsightSourcesForBank(store.sourceIndex("hindsight"), bank),
     addNeuron: (neuron: NewNeuron) => {
       const id = store.insertRecord({
         memoryType: scopeToMemoryType(neuron.scope),

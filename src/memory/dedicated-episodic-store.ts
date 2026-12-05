@@ -545,7 +545,8 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     const row = this.memoryById(id);
     if (!row) return;
     const abstraction = metadata?.["abstraction"];
-    if (typeof abstraction === "string" && !["direct", "summarized", "condensed"].includes(abstraction)) {
+    if (metadata && Object.hasOwn(metadata, "abstraction") &&
+        (typeof abstraction !== "string" || !["direct", "summarized", "condensed"].includes(abstraction))) {
       throw new Error("unsupported abstraction level");
     }
     const now = new Date().toISOString();

@@ -87,7 +87,7 @@ describe("syncHindsightBank", () => {
     const n = s.neurons[0]!;
     expect(n.type).toBe("hindsight-sync");
     expect(n.scope).toBe("cleo");
-    expect(n.source).toBe("hindsight:b:h1");
+    expect(n.source).toBe('hindsight-v2:["b","h1"]');
     expect(n.tags).toEqual(["hindsight", "experience", "episodic", "migrated"]);
     expect(n.metadata).toMatchObject({ hindsight_id: "h1", entities: "Foo, Bar", fact_type: "experience", occurred_at: "2026-10-27T12:00:00+00:00" });
     expect(s.synapses[0]).toMatchObject({ type: "co_entity", weight: 0.5, metadata: { entity: "foo" } });
@@ -159,7 +159,7 @@ describe("syncHindsightBank", () => {
     const s = memSink();
     const r = await syncHindsightBank({ ...base, fetchFn: fakeFetch([{ ...item("x", "numeric"), id: 42 }]).fn, sink: s.sink, apply: true });
     expect(r).toMatchObject({ created: 1, skipped: 0 });
-    expect(s.neurons[0]!.source).toBe("hindsight:b:42");
+    expect(s.neurons[0]!.source).toBe('hindsight-v2:["b","42"]');
   });
 
   test("Hindsight failure throws HindsightSyncError without the token and writes nothing", async () => {

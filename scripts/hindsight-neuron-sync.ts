@@ -72,7 +72,7 @@ if (route.dedicated) {
   sink = {
     transaction: (fn) => store.transaction(fn),
     flush: () => store.flushEmbeddings(),
-    existing: (selectedBank) => hindsightSourcesForBank(store.sourceIndex("hindsight:"), selectedBank),
+    existing: (selectedBank) => hindsightSourcesForBank(store.sourceIndex("hindsight"), selectedBank),
     addNeuron: (n) => store.addNeuronRecord(n),
     addSynapse: (a, b, type, weight, metadata) => {
       store.addSynapse(a, b, type, weight, metadata);

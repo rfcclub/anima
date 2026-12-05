@@ -63,25 +63,40 @@ export interface EntityPair {
   entity: string;
 }
 
-/** Resolve selected-bank sources, while preserving pre-bank legacy keys. */
+/** Resolve selected-bank sources, while preserving unambiguous legacy keys. */
 export function hindsightSourcesForBank(
   sources: Iterable<readonly [string, string | number]>,
   bank: string,
 ): Map<string, string> {
   const legacy = new Map<string, string>();
   const qualified = new Map<string, string>();
+  const versioned = new Map<string, string>();
   const prefix = "hindsight:";
+  const versionedPrefix = "hindsight-v2:";
   const bankPrefix = `${prefix}${bank}:`;
   for (const [source, id] of sources) {
-    if (source.startsWith(bankPrefix)) {
-      qualified.set(source.slice(bankPrefix.length), String(id));
+    if (source.startsWith(versionedPrefix)) {
+      let pair: unknown;
+      try { pair = JSON.parse(source.slice(versionedPrefix.length)); }
+      catch { throw new HindsightSyncError("invalid versioned source key"); }
+      if (!Array.isArray(pair) || pair.length !== 2 || pair.some((part) => typeof part !== "string")) {
+        throw new HindsightSyncError("invalid versioned source key");
+      }
+      if (pair[0] === bank && pair[1]) versioned.set(pair[1], String(id));
+    } else if (source.startsWith(bankPrefix)) {
+      const factId = source.slice(bankPrefix.length);
+      // Interpret old keys using colon-free IDs; the bank itself may contain colons.
+      if (factId.includes(":")) {
+        throw new HindsightSyncError("ambiguous legacy source key; manual reconciliation required");
+      }
+      if (factId) qualified.set(factId, String(id));
     } else if (source.startsWith(prefix)) {
       const legacyId = source.slice(prefix.length);
       // A colon denotes a qualified source belonging to another bank.
       if (legacyId && !legacyId.includes(":")) legacy.set(legacyId, String(id));
     }
   }
-  return new Map([...legacy, ...qualified]);
+  return new Map([...legacy, ...qualified, ...versioned]);
 }
 
 /** Normalize and split the entity field (comma string or list). */
@@ -204,7 +219,7 @@ export async function syncHindsightBank(opts: SyncOptions): Promise<SyncReport> 
           scope: opts.agent,
           content: f.text,
           tags: ["hindsight", factType, "episodic", "migrated"],
-          source: `hindsight:${opts.bank}:${f.hid}`,
+          source: `hindsight-v2:${JSON.stringify([opts.bank, f.hid])}`,
           confidence: 0.95,
           metadata: { hindsight_id: f.hid, bank: opts.bank, entities: f.entitiesRaw, fact_type: factType, occurred_at: f.occurred },
         });

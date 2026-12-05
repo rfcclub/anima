@@ -18,11 +18,11 @@ Migration, updates and synchronization work with the backend's constrained schem
 ## Success criteria
 - SC-1: Migration and dedicated sync succeed against the constrained schema and remain idempotent.
 - SC-2: Valid abstraction updates succeed and unsupported values fail without changing the record.
-- SC-3: Sync recognizes selected-bank qualified keys, writes qualified keys, and does not match other banks' qualified keys.
+- SC-3: Sync recognizes legacy qualified keys by the selected bank and a colon-free fact ID, writes unambiguous versioned keys, and rejects a selected-bank remainder containing a colon.
 - SC-4: Existing unqualified source keys continue to prevent duplicate imports.
 
 ## Limits
-Old unqualified keys carry no bank identity; treating them as previously imported avoids duplicate writes but cannot distinguish banks sharing that old key. The existing colon-delimited source representation also does not escape colons within components.
+Old unqualified keys carry no bank identity; treating them as previously imported avoids duplicate writes but cannot distinguish banks sharing that old key. Legacy qualified keys do not encode component boundaries. Lookup assumes their fact IDs contain no colon: if an older writer used colon-bearing IDs, a longer selected bank can give the same bytes a different interpretation, and the key alone cannot prove its origin. A selected-bank remainder with a colon requires manual reconciliation.
 
 ## Intent approval
 Status: DRAFT

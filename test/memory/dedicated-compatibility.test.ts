@@ -91,6 +91,19 @@ describe("dedicated backend compatibility", () => {
     } finally { store.close(); }
   });
 
+  test("strict backend rejects explicitly supplied non-string abstractions without changing content", () => {
+    const store = makeStore();
+    try {
+      const id = String(addRow("fixture", "before"));
+      for (const abstraction of [42, null, false, {}, [], undefined]) {
+        expect(() => store.updateNeuron(id, "must-not-write", { abstraction })).toThrow("unsupported abstraction level");
+        expect(store.getNeuron(id)?.content).toBe("before");
+      }
+      store.updateNeuron(id, "after");
+      expect(store.getNeuron(id)?.content).toBe("after");
+    } finally { store.close(); }
+  });
+
   test("bank-qualified lookup recognizes the selected bank and old unqualified keys", () => {
     const store = makeStore();
     try {
@@ -126,6 +139,21 @@ describe("dedicated backend compatibility", () => {
     } finally { store.close(); }
   });
 
+  test("legacy qualified keys with colon-bearing banks replay without duplicates", async () => {
+    const store = makeStore();
+    try {
+      const bank = "coding-agent::fixture-repo";
+      const id = "12345678-1234-4123-8123-123456789abc";
+      const original = addRow(`hindsight:${bank}:${id}`, "already present");
+      const sink = createDedicatedHindsightSink(store);
+      const run = () => syncHindsightBank({ bank, agent: "fixture-agent", apiUrl: "http://fixture.invalid", sink, apply: true, fetchFn: fakeFetch([{ id, text: "already present" }]) });
+      expect(sink.existing(bank).get(id)).toBe(String(original));
+      expect((await run()).created).toBe(0);
+      expect((await run()).created).toBe(0);
+      expect(store.sourceIndex("hindsight").size).toBe(1);
+    } finally { store.close(); }
+  });
+
   test("bank-qualified sync keeps the same fact id distinct between banks", async () => {
     const store = makeStore();
     try {
@@ -137,7 +165,34 @@ describe("dedicated backend compatibility", () => {
       expect(sink.idByHindsightId().has("f1")).toBe(true);
       expect((await run("bank-two", "second")).created).toBe(0);
       expect((await run("bank-one", "first")).created).toBe(0);
-      expect([...store.sourceIndex("hindsight:").keys()].sort()).toEqual(["hindsight:bank-one:f1", "hindsight:bank-two:f1"]);
+      expect([...store.sourceIndex("hindsight").keys()].sort()).toEqual(['hindsight-v2:["bank-one","f1"]', "hindsight:bank-two:f1"].sort());
+    } finally { store.close(); }
+  });
+
+  test("bank keys keep colon-bearing bank and fact identifiers distinct and replayable", async () => {
+    const store = makeStore();
+    try {
+      const sink = createDedicatedHindsightSink(store);
+      const run = (bank: string, id: string) => syncHindsightBank({ bank, agent: "fixture-agent", apiUrl: "http://fixture.invalid", sink, apply: true, fetchFn: fakeFetch([{ id, text: "sample" }]) });
+      expect((await run("notes:archive", "entry")).created).toBe(1);
+      expect((await run("notes", "archive:entry")).created).toBe(1);
+      expect((await run("notes:archive", "entry")).created).toBe(0);
+      expect((await run("notes", "archive:entry")).created).toBe(0);
+      expect(store.sourceIndex("hindsight").size).toBe(2);
+    } finally { store.close(); }
+  });
+
+  test("legacy keys with a colon in the selected-bank remainder fail closed", async () => {
+    const store = makeStore();
+    try {
+      addRow("hindsight:notes:archive:entry", "existing");
+      const sink = createDedicatedHindsightSink(store);
+      const run = (bank: string, id: string) => syncHindsightBank({ bank, agent: "fixture-agent", apiUrl: "http://fixture.invalid", sink, apply: true, fetchFn: fakeFetch([{ id, text: "sample" }]) });
+      await expect(run("notes", "archive:entry")).rejects.toThrow("ambiguous legacy");
+      // Legacy keys are interpreted using the selected bank and a colon-free id. If an older writer allowed
+      // colons inside ids, the same bytes cannot prove which split originally produced them.
+      expect((await run("notes:archive", "entry")).created).toBe(0);
+      expect(store.sourceIndex("hindsight").size).toBe(1);
     } finally { store.close(); }
   });
 });
