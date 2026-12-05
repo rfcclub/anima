@@ -15,6 +15,13 @@ const base = {
 };
 
 describe("buildReviewMessage", () => {
+  test("a 190000 character source change fits the budget and the review stays complete", () => {
+    const diff = fileDiff("src/a.ts", `+${"a".repeat(100_000)}`) + fileDiff("src/b.ts", `+${"b".repeat(90_000)}`);
+    const message = buildReviewMessage({ ...base, diff, intent: null });
+    expect(message).not.toContain("WARNING, INCOMPLETE");
+    expect(message).toContain("b".repeat(90_000));
+  });
+
   test("message content", () => {
     const diff = fileDiff("src/a.ts", "+export const a = 1;") + fileDiff("package-lock.json", "+LOCKFILE-LINE");
     const message = buildReviewMessage({ ...base, diff, intent: { number: 76, title: "Queue", body: "INTENT-BODY" } });
@@ -37,17 +44,17 @@ describe("buildReviewMessage", () => {
     expect(buildReviewMessage({ ...base, diff, intent: null, readable: false })).not.toContain("read-only checkout");
   });
 
-  test("one source file longer than the budget is cut at 120000 characters and the review is incomplete", () => {
-    const diff = fileDiff("src/big.ts", `+${"x".repeat(130_000)}`);
+  test("one source file longer than the budget is cut at 250000 characters and the review is incomplete", () => {
+    const diff = fileDiff("src/big.ts", `+${"x".repeat(260_000)}`);
     const message = buildReviewMessage({ ...base, diff, intent: null });
     expect(message).toContain("WARNING, INCOMPLETE");
     expect(message).toContain("src/big.ts (cut)");
     const section = message.slice(message.indexOf("=== DIFF ===\n") + "=== DIFF ===\n".length);
-    expect(section.length).toBeLessThanOrEqual(120_000);
+    expect(section.length).toBeLessThanOrEqual(250_000);
   });
 
   test("puts source before Orca evidence and marks the review incomplete when evidence does not fit", () => {
-    const evidence = fileDiff("openspec/changes/x/evidence/big.log", `+${"E".repeat(110_000)}`);
+    const evidence = fileDiff("openspec/changes/x/evidence/big.log", `+${"E".repeat(240_000)}`);
     const harness = fileDiff("openspec/changes/x/.harness/trust-memory.json", "+HARNESS-LINE");
     const doc = fileDiff("openspec/changes/x/design.md", "+DESIGN-LINE");
     const source = fileDiff("src/a.ts", `+${"S".repeat(15_000)}`);
@@ -64,7 +71,7 @@ describe("buildReviewMessage", () => {
   });
 
   test("names source files that do not fit, marks the review INCOMPLETE and forbids approval", () => {
-    const diff = fileDiff("src/a.ts", `+${"a".repeat(100_000)}`) + fileDiff("src/b.ts", `+${"b".repeat(30_000)}`);
+    const diff = fileDiff("src/a.ts", `+${"a".repeat(100_000)}`) + fileDiff("src/b.ts", `+${"b".repeat(160_000)}`);
     const message = buildReviewMessage({ ...base, diff, intent: null });
     expect(message).toContain("WARNING, INCOMPLETE");
     expect(message).toContain("do NOT APPROVE");

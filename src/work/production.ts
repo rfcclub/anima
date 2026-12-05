@@ -25,9 +25,11 @@ import { createContainerRunner } from "./container-runner";
 import { ghWorkGitHub } from "./gh-adapter";
 import { createPublisher, type Publisher } from "./publish";
 import { createHostPublish, sandboxedFetchSpawn } from "./publish-host";
+import { createHostCheckpoint } from "./publish-checkpoint-host";
 import { createHostTestRunner } from "./publish-test-runner";
 import { spawnRun } from "./publish-tests";
 import { publishCommittedWork, type PublishFallbackInput } from "./publish-fallback";
+import { meshRereviewNotify } from "./rereview-notify";
 import { buildWorkRuntime, reviewFeedback, type WorkRuntime } from "./runtime";
 import { WorkStore } from "./store";
 import { readRecoveryTreeGit, readTreeGit } from "./workspace";
@@ -41,6 +43,11 @@ export interface ProductionWorkInput {
   gatewayUrl: string;
   heartbeatMs: number;
   presence: MeshJobsPresence;
+  /**
+   * The agents this process records as working right now (rfcclub/anima#736). Production supplies the consumer's own
+   * busy set, read lazily because the consumer is built after the runtime. Absent means nobody is busy.
+   */
+  busyAgents?: () => Iterable<string> | Promise<Iterable<string>>;
   log: ConsumerLog;
 }
 
@@ -95,6 +102,20 @@ export function buildHostPublish(
     publisher,
     baseSha: hostBaseSha(overrides.readBase),
   });
+}
+
+/**
+ * The host checkpoint commit of a dirty limit stop (rfcclub/anima#682): the host publish plumbing without a publisher,
+ * so it never pushes and never opens a pull request. It is bound whether or not `work.hostPublish` is on.
+ */
+export function buildHostCheckpoint(
+  overrides: { readBase?: (path: string) => string } = {},
+): ReturnType<typeof createHostCheckpoint> {
+  const denyReadRoots = defaultDenyReadRoots();
+  // No Git runner is injected: `createHostCheckpoint` then wraps every command itself — the staging commands (the bare
+  // repository, its index, the commit) in the profile that also allows the two host directories beside the work root,
+  // and the adoption in the work-root-only profile. An injected runner would run raw and lose both boundaries.
+  return createHostCheckpoint({ baseSha: hostBaseSha(overrides.readBase), denyReadRoots });
 }
 
 /** Recovery additionally binds Git's worktree and gitdir to the recorded workspace. */
@@ -249,6 +270,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
   });
 
   const hostPublish = buildHostPublish(config, publisher);
+  const checkpointCommit = buildHostCheckpoint();
   const publishFallback = (fallbackInput: PublishFallbackInput) =>
     shouldContinueAfterLimit(store, fallbackInput)
       ? Promise.resolve({ published: false as const })
@@ -263,10 +285,56 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
           excludeGenerated: config.externalAdapter === "low",
         }, fallbackInput);
 
+  const notify = meshRereviewNotify({
+    presence: input.presence,
+    reviewers: config.reviewers,
+    ...(config.ownerMeshId ? { ownerMeshId: config.ownerMeshId } : {}),
+    from: config.enqueuer,
+  });
+
   log("info", "work loop enabled", { author: config.author, base: config.base, ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
-    publishFallback, treeRead: gitInTree,
+    ...(input.busyAgents ? { busyAgents: input.busyAgents } : {}),
+    publishFallback, treeRead: gitInTree, checkpointCommit,
+    ...(notify ? { notify } : {}),
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),
+    // The work loop's own inbox, which the operator reads; without it the owner is never told and nothing is waived.
+    // Read at each notice, not once at startup: the presence may register the loop's inbox after the runtime is built
+    // (rfcclub/anima#734 review). Until it has, no owner notice is delivered and nothing is waived.
+    ownerMeshId: () => input.presence.meshId(config.enqueuer),
+    contact: async ({ meshId, content, messageId }) => {
+      // Sent as the enqueuer agent, the identity that holds the work loop's Mesh registration (issue 731). A presence
+      // without a sender cannot deliver anything: that must fail closed and be retried, never count as a notice.
+      const send = input.presence.send;
+      if (!send) throw new Error("mesh contact was not delivered: the presence has no sender");
+      const reply = await send.call(input.presence, config.enqueuer, { target: meshId, content, messageId });
+      if (reply && typeof reply === "object" && "status" in reply && Number(reply.status) >= 400) {
+        throw new Error(`mesh contact was not delivered (${String((reply as { status: unknown }).status)})`);
+      }
+      const status = meshSendTargetStatus(reply, meshId);
+      if (status !== "accepted") {
+        throw new Error(`mesh contact was not delivered (${status ?? "no per-target result"})`);
+      }
+    },
   });
+}
+
+/**
+ * The per-target status a Mesh send reply carries for `meshId` (rfcclub/anima#734 review). HTTP success only means the
+ * gateway took the request; `unavailable` (offline or unknown) is not a notice. `accepted` is the strongest delivery
+ * evidence the Mesh send protocol gives, so the caller treats anything else, or a missing result, as not delivered.
+ */
+export function meshSendTargetStatus(reply: unknown, meshId: string): string | null {
+  const body = reply && typeof reply === "object" ? (reply as { body?: unknown }).body : undefined;
+  const results = body && typeof body === "object" ? (body as { results?: unknown }).results : undefined;
+  if (!results || typeof results !== "object") return null;
+  const table = results as Record<string, unknown>;
+  // Mesh IDs are compared without case: the gateway may key the result in a different case from the target it was
+  // sent (rfcclub/anima#734 review), and a missed match would retry an accepted contact forever.
+  const wanted = meshId.toLowerCase();
+  const key = meshId in table ? meshId : Object.keys(table).find((candidate) => candidate.toLowerCase() === wanted);
+  const entry = key === undefined ? undefined : table[key];
+  const status = entry && typeof entry === "object" ? (entry as { status?: unknown }).status : undefined;
+  return typeof status === "string" ? status : null;
 }

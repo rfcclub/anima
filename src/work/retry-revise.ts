@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { issueDigest12 } from "./approval";
 import { baseForRepo } from "./config";
 import { authorActorFor, authorActorsByAgent, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { isCleanStopStatus } from "./generated-excludes";
 import { verifyRecoveryTree } from "./recovery-tree";
 import type { WorkStore } from "./store";
 import type { TreeRead } from "./stops";
@@ -52,7 +53,7 @@ export async function requestRevisionRetry(deps: {
     const session = deps.store.latestEndedSession(work.workId);
     const stop = session && deps.store.getStop(session.sessionId);
     if (!session || !stop || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
-        stop.head.toLowerCase() !== head || stop.status.trim() !== "") {
+        stop.head.toLowerCase() !== head || !isCleanStopStatus(stop.status)) {
       throw new Error("retry refused: no matching trusted stopped checkpoint");
     }
     const tree = join(work.root, "tree");

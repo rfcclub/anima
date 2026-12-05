@@ -23,6 +23,11 @@ export function cloneSource(config: { work?: { cloneUrl: string } }, repo: strin
 export interface MeshJobsPresence {
   meshId(agent: string): string | null;
   inbox(agent: string): { address: string; capability: string } | null;
+  /**
+   * A direct message to another agent's mesh ID (rfcclub/anima#730, #731). Optional: a presence without it still runs
+   * the work loop, but no notice can be delivered, so nothing is waived and no change request stops blocking.
+   */
+  send?(agent: string, input: { target: string; content: string; messageId?: string }): Promise<{ status: number; body?: unknown }>;
 }
 
 export interface StartMeshJobConsumerOptions {
@@ -178,9 +183,15 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     void (async () => {
       let handler: WorkJobHandler | undefined;
       let reconcile: (() => Promise<void>) | undefined;
+      // The consumer is built after the runtime (it needs the handler), but the reconciler needs the consumer's busy
+      // set. The closure is only read on a reconcile tick, long after both exist, so the reference is safe.
+      let consumerRef: MeshJobConsumer | null = null;
       try {
         const { createProductionWorkRuntime } = await import("../work/production");
-        const runtime = await createProductionWorkRuntime({ config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log });
+        const runtime = await createProductionWorkRuntime({
+          config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log,
+          busyAgents: () => consumerRef?.busyAgents() ?? [],
+        });
         handler = runtime.handler;
         reconcile = () => runtime.reconciler.tick();
       } catch (error) {
@@ -194,6 +205,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         // The pipeline start below reports a bad config; the consumer keeps the default label.
       }
       const consumer = makeConsumer(handler);
+      consumerRef = consumer;
       timers.push(setInterval(() => { void consumer.tick(); }, config.intervalMs));
       if (reconcile) {
         let running = false;
