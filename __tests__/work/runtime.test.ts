@@ -237,14 +237,15 @@ test("the runtime hands the process's busy agents to the reconciler, so a review
     store.recordPullRequest(w.workId, { number: 12, head: oldHead, url: "u" });
     store.setState(w.workId, "in-review");
     const jobs: Array<Record<string, never>> = [];
+    const pr = {
+      repo: "a/x", number: 12, url: "u", state: "open" as const, merged: false, headSha: newHead,
+      headRef: w.branch, baseRef: "master", body: "Closes #4", authorLogin: "finn-gotako[bot]", mergeable: true,
+    };
     const deps = {
       ...fakes(store),
       workGithub: {
-        findPullRequest: async () => null,
-        pullRequest: async () => ({
-          repo: "a/x", number: 12, url: "u", state: "open" as const, merged: false, headSha: newHead,
-          headRef: w.branch, baseRef: "master", body: "Closes #4", authorLogin: "finn-gotako[bot]", mergeable: true,
-        }),
+        findPullRequest: async () => pr,
+        pullRequest: async () => pr,
         // cleo holds a standing change request on this pull request
         reviews: async () => [
           { id: 1, state: "CHANGES_REQUESTED", commitId: oldHead, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "t", body: "fix it" },
