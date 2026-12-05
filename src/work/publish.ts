@@ -51,6 +51,12 @@ export type Publisher = ((work: WorkRecord, args: Record<string, unknown>, guard
   openDraftPr(work: WorkRecord, args: DraftPrArgs, guard?: Guard): Promise<string>;
   /** Pushes the host's staging repository as it is; only the host can choose this, the model cannot (#392). */
   pushHostStaged(work: WorkRecord, guard?: Guard, expectedHead?: string): Promise<string>;
+  /**
+   * Pushes the work's own branch and reports the commit the host staged for that push, which is the commit that
+   * landed on the branch: evidence is collected against it, not against a second read of the branch (#726).
+   * `sha` is set only when the push succeeded. Optional so a plain-function publisher in a test need not have it.
+   */
+  pushWorkBranch?(work: WorkRecord, guard?: Guard): Promise<{ output: string; sha?: string }>;
 };
 
 const MAX_TITLE = 256;
@@ -94,17 +100,7 @@ export function createPublisher(deps: PublisherDeps): Publisher {
     }
     switch (args.action) {
       case "push": {
-        let staged: { dir: string; sha: string };
-        try {
-          staged = stage(work);
-        } catch (error) {
-          return `Error: could not stage the branch for pushing: ${error instanceof Error ? error.message : String(error)}`;
-        }
-        const out = await handle({ action: "push", repo: work.repo, branch: work.branch, dir: staged.dir }, context(work, staged.dir, guard));
-        if (pushed(out)) {
-          try { record(work, staged.sha); } catch { /* the push happened; only the local note is missing */ }
-        }
-        return out;
+        return (await pushWorkBranch(work, guard)).output;
       }
       case "open_pr": {
         return openPr(work, args.title, args.body, false, guard);
@@ -121,6 +117,24 @@ export function createPublisher(deps: PublisherDeps): Publisher {
     }
     return openPr(work, args.title, args.body, true, guard);
   };
+  async function pushWorkBranch(work: WorkRecord, guard: Guard = () => {}): Promise<{ output: string; sha?: string }> {
+    try {
+      await guard();
+    } catch (error) {
+      return { output: `Error: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    let staged: { dir: string; sha: string };
+    try {
+      staged = stage(work);
+    } catch (error) {
+      return { output: `Error: could not stage the branch for pushing: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    const out = await handle({ action: "push", repo: work.repo, branch: work.branch, dir: staged.dir }, context(work, staged.dir, guard));
+    if (!pushed(out)) return { output: out };
+    try { record(work, staged.sha); } catch { /* the push happened; only the local note is missing */ }
+    return { output: out, sha: staged.sha };
+  }
+  publish.pushWorkBranch = pushWorkBranch;
   publish.pushHostStaged = async (work, guard = () => {}, expectedHead) => {
     try {
       await guard();

@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { AnimaEntityStore } from "../src/memory/anima-entity-store";
 import { DedicatedEpisodicStore } from "../src/memory/dedicated-episodic-store";
 import { createDedicatedHindsightSink } from "../src/memory/hindsight-dedicated-sink";
-import { syncHindsightBank, HindsightSyncError, type SyncSink } from "../src/memory/hindsight-neuron-sync";
+import { syncHindsightBank, hindsightSourcesForBank, HindsightSyncError, type SyncSink } from "../src/memory/hindsight-neuron-sync";
 import { resolveHindsightRoute, HindsightRouteError } from "./hindsight-route";
 
 function arg(name: string): string | undefined {
@@ -72,10 +72,7 @@ if (route.dedicated) {
   sink = {
     transaction: (fn) => store.transaction(fn),
     flush: () => store.flushEmbeddings(),
-    existing: () => {
-      const prefix = "hindsight:";
-      return new Map([...store.sourceIndex(prefix)].map(([source, id]) => [source.slice(prefix.length), id]));
-    },
+    existing: (selectedBank) => hindsightSourcesForBank(store.sourceIndex("hindsight"), selectedBank),
     addNeuron: (n) => store.addNeuronRecord(n),
     addSynapse: (a, b, type, weight, metadata) => {
       store.addSynapse(a, b, type, weight, metadata);

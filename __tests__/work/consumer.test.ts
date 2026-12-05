@@ -11,6 +11,7 @@ import { MeshJobConsumer, type JobsPort, type GitHubReader } from "../../src/mes
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
 import { WorkStore } from "../../src/work/store";
 import { createWorkHandler, type SessionExecutor, type SessionResult } from "../../src/work/consumer";
+import { PUBLISH_FALLBACK_NO_PR_PREFIX } from "../../src/work/evidence";
 import { issueDigest12 } from "../../src/work/approval";
 import { loadWorkConfig } from "../../src/work/config";
 import { captureLimitHandoff, shouldContinueAfterLimit } from "../../src/work/production";
@@ -119,14 +120,18 @@ class FakeExecutor implements SessionExecutor {
   }
 }
 
-function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (workId: string) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; recordStop?: (input: import("../../src/work/stops").StopInput) => unknown; checkpointCommit?: HostCheckpointCommit; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string }> } = {}) {
+function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidenceOptions?: Array<{ revise: boolean; expectHead?: string }>; evidence?: (workId: string, options?: { revise: boolean; expectHead?: string }) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; recordStop?: (input: import("../../src/work/stops").StopInput) => unknown; checkpointCommit?: HostCheckpointCommit; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string; pushedSha?: string }> } = {}) {
   const jobs = over.jobs ?? new FakeJobs();
   const executor = over.executor ?? new FakeExecutor();
   const logs: string[] = [];
   const handler = createWorkHandler({
     store, executor, github, heartbeatMs: 10, now: () => clock,
     ...(over.authors ? { authors: over.authors } : {}),
-    collectEvidence: over.evidence ?? (async () => ({ ok: false, reason: "no pull request" })),
+    collectEvidence: (workId, options) => {
+      // What the handler asked the evidence check to look for (rfcclub/anima#726).
+      over.evidenceOptions?.push({ revise: options.revise, ...(options.expectHead ? { expectHead: options.expectHead } : {}) });
+      return (over.evidence ?? (async () => ({ ok: false, reason: "no pull request" })))(workId, options);
+    },
     findPublishedPr: over.findPublishedPr ?? (async () => false),
       heartbeatTimeoutMs: 30,
     ...(over.publishFallback ? { publishFallback: over.publishFallback as never } : {}),
@@ -679,6 +684,40 @@ describe("final session exhaustion", () => {
     ]);
   });
 
+  test("a fallback push is verified against the commit the host pushed, not against what GitHub reports (rfcclub/anima#726)", async () => {
+    limited(1);
+    const PUSHED = "c".repeat(40);
+    const seen: Array<{ revise: boolean; expectHead?: string }> = [];
+    const { jobs, consumer } = build({
+      publishFallback: async () => ({ published: true, pushedSha: PUSHED }),
+      evidenceOptions: seen,
+      evidence: async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" }),
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(seen).toEqual([{ revise: false, expectHead: PUSHED }]);
+    expect(store.getWork("wabc1234ef0")?.state).toBe("in-review");
+    expect(jobs.reports[0]?.report.outcome).toBe("done");
+  });
+
+  test("a fallback push whose commit never becomes the head blocks with a reason naming both commits", async () => {
+    limited(1);
+    const PUSHED = "c".repeat(40);
+    const { jobs, consumer } = build({
+      publishFallback: async () => ({ published: true, pushedSha: PUSHED }),
+      evidence: async () => ({ ok: false, reason: `publish fallback head not visible: pushed ${PUSHED}, GitHub head ${"a".repeat(40)}` }),
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain(PUBLISH_FALLBACK_NO_PR_PREFIX);
+    expect(work.blockedReason).toContain(PUSHED);
+    expect(work.blockedReason).toContain("a".repeat(40));
+  });
+
   test("SC-028 failing to record the host event does not stop the evidence flow", async () => {
     limited(1);
     const original = store.appendEvent.bind(store);
@@ -979,6 +1018,7 @@ describe("host publish fallback", () => {
 
   async function expectDirtyReviseToReachPublish(stopCause: "deadline" | "max_reached") {
     const head = "a".repeat(40);
+    const pushedHead = "c".repeat(40);
     const url = "https://github.com/rfcclub/anima/pull/12";
     const config = loadWorkConfig({ caps: { maxSessions: 3, workWallMs: 60_000, sessionWallMs: 500 } });
     const { work } = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
@@ -990,9 +1030,11 @@ describe("host publish fallback", () => {
       args[0] === "rev-parse" ? head : " M src/example.ts\n" });
     let checkpoints = 0;
     let publishes = 0;
+    const evidenceOptions: Array<{ revise: boolean; expectHead?: string }> = [];
     const { jobs, consumer } = build({ executor, recordStop,
       checkpointCommit: async () => { checkpoints++; return { checked: true as const, sha: "b".repeat(40), files: [] }; },
-      publishFallback: async () => { publishes++; return { published: true }; },
+      publishFallback: async () => { publishes++; return { published: true, pushedSha: pushedHead }; },
+      evidenceOptions,
       evidence: async () => ({ ok: true, url }),
     });
     jobs.queued.push(workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } }));
@@ -1000,6 +1042,7 @@ describe("host publish fallback", () => {
 
     expect(checkpoints).toBe(0);
     expect(publishes).toBe(1);
+    expect(evidenceOptions).toEqual([{ revise: true, expectHead: pushedHead }]);
     expect(jobs.reports.map(({ report }) => report.outcome)).toEqual(["done"]);
     expect(store.getWork(work.workId)?.state).toBe("in-review");
     expect(store.getWork(work.workId)?.blockedReason).toBeNull();

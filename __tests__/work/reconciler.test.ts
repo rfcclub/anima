@@ -14,7 +14,7 @@ import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/
 import { dispatchApprovedIssues, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
-import { isActorMismatchBlock, NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX, verifyPullRequest } from "../../src/work/evidence";
+import { fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX, verifyPullRequest } from "../../src/work/evidence";
 
 const HEAD1 = "a".repeat(40);
 const HEAD2 = "b".repeat(40);
@@ -97,10 +97,14 @@ class FakeMesh implements MeshEnqueuer {
   }
 }
 
-function make(cfg: ReconcilerConfig = config) {
+function make(cfg: ReconcilerConfig = config, sleeps: number[] = []) {
   const github = new FakeGitHub();
   const mesh = new FakeMesh();
-  const make = () => new Reconciler({ store, github, mesh, config: cfg, now: () => clock });
+  const make = () => new Reconciler({
+    store, github, mesh, config: cfg, now: () => clock,
+    // Bounded re-reads wait, but never for real time: every wait is recorded so a test can bound it.
+    sleep: async (ms) => { sleeps.push(ms); },
+  });
   return { github, mesh, reconciler: make(), restart: make };
 }
 
@@ -913,6 +917,247 @@ describe("auto merge", () => {
     await reconciler.tick();
     expect(github.mergeAttempts).toBe(2);
     expect(github.mergeCalls.length).toBe(1);
+  });
+});
+
+describe("a fallback push is verified against the commit it pushed (rfcclub/anima#726)", () => {
+  const PUSHED = "c".repeat(40);
+  const ASKED = "d".repeat(40);
+
+  /** A work in review on HEAD1 with a revise asked for: a revise session committed ASKED and did not push it. */
+  async function revising(sleeps: number[] = []) {
+    const ctx = make(config, sleeps);
+    ctx.github.prByBranch = pr();
+    await ctx.reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    ctx.github.reviewList = [review()];
+    await ctx.reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("revising");
+    store.setState(workId, "running");
+    return ctx;
+  }
+
+  test("a head GitHub has not updated yet is read again until it carries the pushed commit", async () => {
+    const sleeps: number[] = [];
+    const { github, mesh, reconciler } = await revising(sleeps);
+    const heads = [pr(), pr(), pr({ headSha: PUSHED })];
+    let reads = 0;
+    github.findPullRequest = async () => heads[Math.min(reads++, heads.length - 1)]!;
+
+    const r = await reconciler.collectEvidence(workId, { revise: true, expectHead: PUSHED });
+    expect(r.ok).toBe(true);
+    const w = store.getWork(workId)!;
+    expect(w.prHead).toBe(PUSHED);
+    // The review is queued in the durable outbox for the pushed head; a tick hands it to Mesh.
+    expect(store.listOutbox(workId).map((entry) => entry.key)).toContain(`review:${workId}:12@${PUSHED}`);
+    await reconciler.tick();
+    expect(mesh.jobs("review").map((j) => j.input.target.headSha)).toContain(PUSHED);
+  });
+
+  test("every read within the bound showing the old head blocks with a reason naming both commits", async () => {
+    const sleeps: number[] = [];
+    const { github, mesh, reconciler } = make(config, sleeps);
+    github.prByBranch = pr({ headSha: ASKED });
+    const r = await reconciler.collectEvidence(workId, { revise: true, expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.reason).toContain(PUSHED);
+      expect(r.reason).toContain(ASKED);
+    }
+    expect(sleeps.length).toBe(4);
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a start-work fallback whose pull request the first lookup misses is found within the bound", async () => {
+    const { github, mesh, reconciler } = make();
+    let reads = 0;
+    github.findPullRequest = async () => (reads++ === 0 ? null : pr({ headSha: PUSHED }));
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(true);
+    expect(store.getWork(workId)!.prHead).toBe(PUSHED);
+    expect(store.listOutbox(workId).map((entry) => entry.key)).toEqual([`review:${workId}:12@${PUSHED}`]);
+    await reconciler.tick();
+    expect(mesh.jobs("review").length).toBe(1);
+  });
+
+  test("a head that is neither the recorded head nor the pushed commit is not accepted", async () => {
+    const { github, reconciler } = make();
+    github.prByBranch = pr({ headSha: ASKED });
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toContain(ASKED);
+  });
+
+  test("a guard that throws during the re-reads records nothing and queues nothing", async () => {
+    const { github, mesh, reconciler } = make();
+    let reads = 0;
+    github.findPullRequest = async () => { reads++; return reads === 1 ? pr() : pr({ headSha: PUSHED }); };
+    let calls = 0;
+    const guard = () => { if (++calls > 1) throw new Error("lease lost"); };
+    await expect(reconciler.collectEvidence(workId, { expectHead: PUSHED, guard })).rejects.toThrow("lease lost");
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a work blocked for an invisible fallback head recovers on its own once the head is the pushed commit", async () => {
+    const { github, mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: "https://github.com/rfcclub/anima/pull/12" });
+    store.setState(workId, "blocked", `${PUBLISH_FALLBACK_NO_PR_PREFIX}${fallbackHeadNotVisible(PUSHED, HEAD1)}`);
+    github.prByBranch = pr({ headSha: PUSHED });
+    await reconciler.tick();
+    const w = store.getWork(workId)!;
+    expect([w.state, w.prHead]).toEqual(["in-review", PUSHED]);
+    expect(mesh.jobs("review").length).toBe(1);
+    expect(store.listEvents(workId).some((e) => e.kind === "fallback-head-recovered")).toBe(true);
+  });
+
+  test("the fallback head block is told apart from an author mismatch block", () => {
+    const reason = `${PUBLISH_FALLBACK_NO_PR_PREFIX}${fallbackHeadNotVisible(PUSHED, HEAD1)}`;
+    expect(isFallbackHeadBlock(reason)).toBe(true);
+    expect(isFallbackHeadBlock(`${NO_VERIFIED_PR_PREFIX}${fallbackHeadNotVisible(PUSHED, HEAD1)}`)).toBe(true);
+    expect(isFallbackHeadBlock("publish fallback head not visible: pushed c, GitHub head a")).toBe(false);
+    expect(isFallbackHeadBlock(`${NO_VERIFIED_PR_PREFIX}no pull request from branch work/7-w1`)).toBe(false);
+    expect(isFallbackHeadBlock(null)).toBe(false);
+    // An author-mismatch block is never a fallback head block, and the other way round (rfcclub/anima#714, #726).
+    expect(isFallbackHeadBlock(`${NO_VERIFIED_PR_PREFIX}pull request author is x, expected y`)).toBe(false);
+    expect(isActorMismatchBlock(reason)).toBe(false);
+  });
+
+  test("a lookup that returns nothing mid-retry is read again, never dereferenced", async () => {
+    const { github, reconciler } = make();
+    let reads = 0;
+    github.findPullRequest = async () => (reads++ === 1 ? null : pr({ headSha: PUSHED }));
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(true);
+    expect(store.getWork(workId)!.prHead).toBe(PUSHED);
+  });
+
+  test("a start-work fallback whose pull request never appears blocks with its pushed commit and recovers on its own", async () => {
+    const { github, mesh, reconciler } = make();
+    github.findPullRequest = async () => null;
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      const reason = `${PUBLISH_FALLBACK_NO_PR_PREFIX}${r.reason}`;
+      // The block keeps the pushed commit, so a later tick can recognise it and recover the work.
+      expect(isFallbackHeadBlock(reason)).toBe(true);
+      expect(fallbackPushedHead(reason)).toBe(PUSHED);
+      store.setState(workId, "blocked", reason);
+    }
+    expect(mesh.jobs("review").length).toBe(0);
+    github.findPullRequest = async () => pr({ headSha: PUSHED });
+    await reconciler.tick();
+    const w = store.getWork(workId)!;
+    expect([w.state, w.prHead]).toEqual(["in-review", PUSHED]);
+    expect(mesh.jobs("review").length).toBe(1);
+    expect(store.listEvents(workId).some((e) => e.kind === "fallback-head-recovered")).toBe(true);
+  });
+
+  test("a lookup that takes longer than the whole bound stops the re-reads", async () => {
+    const sleeps: number[] = [];
+    const { github, reconciler } = make(config, sleeps);
+    github.findPullRequest = async () => { clock += 9_000; return pr({ headSha: ASKED }); };
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.reason).toContain(PUSHED);
+      expect(r.reason).toContain(ASKED);
+    }
+    // The 60 s GitHub read timeout is inside the bound only if the deadline, not just the sleeps, stops the loop.
+    expect(sleeps.length).toBe(0);
+    expect(store.getWork(workId)!.prHead).toBeNull();
+  });
+
+  test("a slow read that returns the pushed head after the bound is not accepted as evidence", async () => {
+    const { github, mesh, reconciler } = make();
+    // The read itself outlives the whole bound: even though it would return the pushed commit, it cannot be evidence.
+    github.findPullRequest = async () => { clock += 9_000; return pr({ headSha: PUSHED }); };
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(store.listOutbox(workId)).toEqual([]);
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a hung lookup is abandoned at the bound instead of outliving it", async () => {
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    // A GitHub that never answers: without a deadline around the read itself this test would never finish.
+    github.findPullRequest = () => new Promise<PullRequestInfo>(() => {});
+    const reconciler = new Reconciler({
+      store, github, mesh, config, now: () => clock, headDeadlineMs: 25,
+      sleep: async () => {},
+    });
+    const started = Date.now();
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.reason).toContain(PUSHED);
+      expect(isFallbackHeadBlock(`${PUBLISH_FALLBACK_NO_PR_PREFIX}${r.reason}`)).toBe(true);
+    }
+    // A read the bound abandoned is never evidence: nothing recorded, nothing queued.
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(store.listOutbox(workId)).toEqual([]);
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a lookup that fails once is retried inside the bound, and a later success is evidence", async () => {
+    const { github, mesh, reconciler } = make();
+    let reads = 0;
+    github.findPullRequest = async () => {
+      reads += 1;
+      if (reads === 1) throw new Error("gh: HTTP 502");
+      return pr({ headSha: PUSHED });
+    };
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(true);
+    expect(store.getWork(workId)!.prHead).toBe(PUSHED);
+    await reconciler.tick();
+    expect(mesh.jobs("review").length).toBe(1);
+  });
+
+  test("lookups that keep failing are not evidence of a push and the block names the pushed commit", async () => {
+    const { github, mesh, reconciler } = make();
+    github.findPullRequest = async () => { throw new Error("gh: timeout"); };
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.reason).toContain(PUSHED);
+      expect(isFallbackHeadBlock(`${PUBLISH_FALLBACK_NO_PR_PREFIX}${r.reason}`)).toBe(true);
+    }
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(store.listOutbox(workId)).toEqual([]);
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a guard that throws after a failed lookup still records nothing", async () => {
+    const { github, mesh, reconciler } = make();
+    github.findPullRequest = async () => { throw new Error("gh: timeout"); };
+    let calls = 0;
+    const guard = () => { if (++calls > 1) throw new Error("lease lost"); };
+    await expect(reconciler.collectEvidence(workId, { expectHead: PUSHED, guard })).rejects.toThrow("lease lost");
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(store.listOutbox(workId)).toEqual([]);
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a failing lookup without a fallback push is an error, not a block", async () => {
+    const { github, reconciler } = make();
+    github.findPullRequest = async () => { throw new Error("gh: timeout"); };
+    await expect(reconciler.collectEvidence(workId)).rejects.toThrow("gh: timeout");
+  });
+
+  test("a work blocked this way stays blocked while the head is not the pushed commit", async () => {
+    const { github, mesh, reconciler } = make();
+    const reason = `${PUBLISH_FALLBACK_NO_PR_PREFIX}${fallbackHeadNotVisible(PUSHED, HEAD1)}`;
+    store.setState(workId, "blocked", reason);
+    github.prByBranch = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(store.getWork(workId)!.blockedReason).toBe(reason);
+    expect(mesh.jobs("review").length).toBe(0);
   });
 });
 
