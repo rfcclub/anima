@@ -1181,6 +1181,40 @@ export class WorkStore {
     this.db.run("UPDATE work_outbox SET status = ?, done_at = ?, last_error = NULL WHERE key = ? AND status = 'pending'", [status, this.stamp(), key]);
   }
 
+  /** Record a verified revision and complete only the outbox operation that requested it. */
+  completeVerifiedRevision(
+    expected: WorkRecord,
+    key: string,
+    target: { repo: string; number: number; head: string },
+    binding: DispatchBinding,
+  ): boolean {
+    return this.db.transaction(() => {
+      const current = this.getWork(expected.workId);
+      if (!binding.jobId || !current || current.generation !== expected.generation || current.state !== expected.state ||
+          current.repo !== expected.repo || current.approvedDigest !== expected.approvedDigest ||
+          current.repo.toLowerCase() !== target.repo.toLowerCase() || current.prNumber !== target.number ||
+          current.prHead?.toLowerCase() !== target.head.toLowerCase()) return false;
+      const entry = this.listOutbox(expected.workId).find((candidate) => candidate.key === key);
+      const payload = entry?.payload as {
+        repo?: string; number?: number; head?: string; bindingVersion?: number; dispatchBinding?: DispatchBinding;
+      } | undefined;
+      if (entry?.status !== "pending" || entry.purpose !== "revise" ||
+          payload?.repo?.toLowerCase() !== target.repo.toLowerCase() || payload.number !== target.number ||
+          payload.head?.toLowerCase() !== target.head.toLowerCase() || payload.bindingVersion !== 1 ||
+          JSON.stringify(payload.dispatchBinding) !== JSON.stringify(binding)) return false;
+      const recorded = this.listEvents(expected.workId).some((event) => {
+        const detail = event.detail as { jobId?: string; head?: string } | null;
+        return event.kind === "revise-dispatched" && detail?.jobId === binding.jobId &&
+          detail?.head?.toLowerCase() === target.head.toLowerCase();
+      });
+      if (!recorded) this.writeEvent(expected.workId, "revise-dispatched", {
+        jobId: binding.jobId, head: target.head, number: target.number,
+      });
+      this.completeOutbox(key);
+      return true;
+    }).immediate();
+  }
+
   retryOutbox(key: string, retryAtMs: number, error: string): void {
     this.db.run("UPDATE work_outbox SET attempts = attempts + 1, retry_at = ?, last_error = ? WHERE key = ? AND status = 'pending'", [retryAtMs, error.slice(0, 300), key]);
   }
