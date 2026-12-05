@@ -208,7 +208,9 @@ describe("talk TurnRunner compatibility", () => {
     const first = response("work", [call()]), failure = new Error("query");
     const reported: unknown[] = [];
     const result = await runTalkToolLoop({ first, messages: [], runTool: async () => "output", query: async () => { throw failure; }, onRoundError: (round, error) => { reported.push([round, error]); } });
-    expect(result).toEqual({ result: first, toolOutputs: ["[read] output"] });
+    expect(result).toEqual({ result: first, toolOutputs: ["[read] output"], toolCalls: [
+      { name: "read", arguments: JSON.stringify({ path: "one.txt" }), result: "output", blocked: false },
+    ] });
     expect(reported).toEqual([[1, failure]]);
     const executed = new Error("executor");
     await expect(runTalkToolLoop({ first, messages: [], runTool: async () => { throw executed; }, query: async () => response() })).rejects.toBe(executed);
@@ -264,7 +266,7 @@ describe("talk TurnRunner compatibility", () => {
   test("zero rounds returns initial response without query or execution", async () => {
     const first = response("initial", [call()]);
     const result = await runTalkToolLoop({ first, messages: [], maxRounds: 0, query: async () => { throw Error("unexpected query"); }, runTool: async () => { throw Error("unexpected execution"); } });
-    expect(result).toEqual({ result: first, toolOutputs: [] });
+    expect(result).toEqual({ result: first, toolOutputs: [], toolCalls: [] });
   });
 });
 

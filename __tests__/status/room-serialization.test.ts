@@ -2,10 +2,11 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handleTalk } from "../../src/ui/features/town/api/talk";
+import { agentStream, handleTalk } from "../../src/ui/features/town/api/talk";
 import { getSharedNarrativeStore, __resetSharedNarrativeStore } from "../../src/narrative/shared-store";
 import { readTranscript } from "../../src/narrative/room-transcript";
 import { SessionStore } from "../../src/memory/session-store";
+import { resetIdleSessions } from "../../src/session/reset-idle-sessions";
 import type { Provider, ProviderRequest, ProviderResponse } from "../../src/providers/interface";
 
 // Per-room FIFO serialization. Two
@@ -115,6 +116,119 @@ describe("room-request-serialization", () => {
     rmSync(roomsDir, { recursive: true, force: true });
     rmSync(transcriptsDir, { recursive: true, force: true });
   });
+
+  test("nightly reset leaves a session open while its Town provider is still running", async () => {
+    const store = new SessionStore(sessionsDb);
+    const session = store.createSession("eli", "ui");
+    store.appendTurn(session.id, "user", "older turn");
+    const deferred = makeDeferredProvider("slow");
+    const req = new Request("http://localhost/api/talk/eli", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: "new turn" }),
+    });
+    const res = await handleTalk(req, "eli", { roomsDir, providers: new Map([["eli", deferred.provider]]) });
+    const drain = res.text();
+    try {
+      for (let i = 0; i < 60 && !deferred.state.queryStarted; i++) await Bun.sleep(25);
+      expect(deferred.state.queryStarted).toBe(true);
+      const result = await resetIdleSessions({ store, agents: ["eli"], idleMs: 0 });
+      expect(result.reset).toEqual([]);
+      expect(store.getSession(session.id)?.ended).toBeNull();
+    } finally {
+      if (deferred.state.queryStarted) deferred.release();
+      await drain;
+      expect(store.sessionActivity(session.id).foregroundCount).toBe(0);
+      store.close();
+    }
+  }, 20000);
+
+  test("a timed-out provider that keeps running retains its reset marker until it stops", async () => {
+    process.env.ANIMA_TALK_BEAT_TIMEOUT_MS = "80";
+    process.env.ANIMA_TALK_STOP_GRACE_MS = "1";
+    const store = new SessionStore(sessionsDb);
+    const session = store.createSession("eli", "ui");
+    store.appendTurn(session.id, "user", "old context");
+    const deferred = makeDeferredProvider("ignores-abort");
+    let released = false;
+    try {
+      const req = new Request("http://localhost/api/talk/eli", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ message: "new turn" }),
+      });
+      const res = await handleTalk(req, "eli", { roomsDir, providers: new Map([["eli", deferred.provider]]) });
+      await res.text();
+      expect(deferred.state.queryStarted).toBe(true);
+      expect(store.sessionActivity(session.id).foregroundCount).toBe(1);
+      const blocked = await resetIdleSessions({ store, agents: ["eli"], idleMs: 0 });
+      expect(blocked.reset).toEqual([]);
+      expect(store.getSession(session.id)?.ended).toBeNull();
+
+      deferred.release();
+      released = true;
+      for (let i = 0; i < 100 && store.sessionActivity(session.id).foregroundCount !== 0; i++) await Bun.sleep(10);
+      expect(store.sessionActivity(session.id).foregroundCount).toBe(0);
+    } finally {
+      if (deferred.state.queryStarted && !released) deferred.release();
+      delete process.env.ANIMA_TALK_BEAT_TIMEOUT_MS;
+      delete process.env.ANIMA_TALK_STOP_GRACE_MS;
+      store.close();
+    }
+  }, 20000);
+
+  test("summary/review stream protects its session while the provider runs", async () => {
+    const store = new SessionStore(sessionsDb);
+    const session = store.createSession("eli", "ui");
+    store.appendTurn(session.id, "user", "old context");
+    const deferred = makeDeferredProvider("slow-summary");
+    const res = await agentStream("eli", "summarize", { roomsDir, providers: new Map([["eli", deferred.provider]]) });
+    const drain = res.text();
+    try {
+      for (let i = 0; i < 60 && !deferred.state.queryStarted; i++) await Bun.sleep(25);
+      expect(deferred.state.queryStarted).toBe(true);
+      const reset = await resetIdleSessions({ store, agents: ["eli"], idleMs: 0 });
+      expect(reset.reset).toEqual([]);
+      expect(store.getSession(session.id)?.ended).toBeNull();
+    } finally {
+      if (deferred.state.queryStarted) deferred.release();
+      await drain;
+      expect(store.sessionActivity(session.id).foregroundCount).toBe(0);
+      store.close();
+    }
+  }, 20000);
+
+  for (const addressee of ["all", "eli,bruno"]) {
+    test(`multi-speaker ${addressee} protects the guest session while its provider runs`, async () => {
+      const presence = getSharedNarrativeStore(join(roomsDir, "_shared", "memory.db"));
+      presence.setPresence({ agentId: "eli", placeId: "chamber_eli", since: 1000 });
+      presence.setPresence({ agentId: "bruno", placeId: "chamber_eli", since: 2000 });
+      const store = new SessionStore(sessionsDb);
+      const guest = store.createSession("bruno", "ui");
+      store.appendTurn(guest.id, "user", "old guest context");
+      const deferred = makeDeferredProvider("slow-guest");
+      const owner = { name: "owner", async query() { return { message: { role: "assistant", content: "owner reply" }, usage: { input_tokens: 1, output_tokens: 1 } }; } } as unknown as Provider;
+      const req = new Request("http://localhost/api/talk/eli", {
+        method: "POST",
+        headers: { "content-type": "application/json", referer: "http://localhost/rooms/eli" },
+        body: JSON.stringify({ message: "both please", addressee }),
+      });
+      const res = await handleTalk(req, "eli", { roomsDir, providers: new Map([["eli", owner], ["bruno", deferred.provider]]) });
+      const drain = res.text();
+      try {
+        for (let i = 0; i < 60 && !deferred.state.queryStarted; i++) await Bun.sleep(25);
+        expect(deferred.state.queryStarted).toBe(true);
+        const reset = await resetIdleSessions({ store, agents: ["bruno"], idleMs: 0 });
+        expect(reset.reset).toEqual([]);
+        expect(store.getSession(guest.id)?.ended).toBeNull();
+      } finally {
+        if (deferred.state.queryStarted) deferred.release();
+        await drain;
+        expect(store.sessionActivity(guest.id).foregroundCount).toBe(0);
+        store.close();
+      }
+    }, 20000);
+  }
 
   test("SC-102: concurrent sends preserve transcript ordering (not interleaved)", async () => {
     const store = getSharedNarrativeStore(join(roomsDir, "_shared", "memory.db"));

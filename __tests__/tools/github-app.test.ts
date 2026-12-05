@@ -547,6 +547,75 @@ describe("citation check", () => {
   });
 });
 
+describe("review bound to a head (#725)", () => {
+  const HEAD = "abc1234def5678abc1234def5678abc1234def56";
+  const reviews = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/pulls/5/reviews"));
+  beforeEach(() => {
+    route("POST", /\/pulls\/5\/reviews$/, { id: 1 }, 200);
+    route("GET", /\/pulls\/5$/, { user: { login: "bruno-gotako[bot]" }, head: { sha: HEAD } });
+  });
+
+  test("a review with commit_id POSTs it as the reviewed revision", async () => {
+    const out = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE", commit_id: HEAD });
+    expect(out).toContain("ok");
+    expect(reviews()[0]!.body).toEqual({ event: "APPROVE", body: "Reviewer: finn\nAPPROVE", commit_id: HEAD });
+  });
+
+  test("a review written for a head the PR has left is refused and not posted", async () => {
+    const out = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "b", commit_id: "0".repeat(40) });
+    expect(out).toContain("PR head moved");
+    expect(reviews().length).toBe(0);
+  });
+
+  test("a malformed commit_id is refused, 0 network calls", async () => {
+    for (const commit_id of ["abc1234", "", 42, `${HEAD}x`]) {
+      expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "COMMENT", body: "b", commit_id })).toContain("Error");
+    }
+    expect(reviews().length).toBe(0);
+  });
+
+  test("the child's ANIMA_REVIEW_HEAD binds a review the model did not pin", async () => {
+    process.env.ANIMA_REVIEW_HEAD = `rfcclub/anima#5@${HEAD}`;
+    try {
+      expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "COMMENT", body: "b" })).toContain("ok");
+      expect(reviews()[0]!.body).toEqual({ event: "COMMENT", body: "b", commit_id: HEAD });
+    } finally {
+      delete process.env.ANIMA_REVIEW_HEAD;
+    }
+  });
+
+  test("a commit_id that differs from the bound head is refused and not posted", async () => {
+    process.env.ANIMA_REVIEW_HEAD = `rfcclub/anima#5@${HEAD}`;
+    try {
+      const out = await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "APPROVE", body: "Reviewer: finn\nAPPROVE", commit_id: "0".repeat(40) });
+      expect(out).toContain("not the head under review");
+      expect(reviews().length).toBe(0);
+    } finally {
+      delete process.env.ANIMA_REVIEW_HEAD;
+    }
+  });
+
+  test("a commit_id equal to the bound head is still posted", async () => {
+    process.env.ANIMA_REVIEW_HEAD = `rfcclub/anima#5@${HEAD}`;
+    try {
+      expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "COMMENT", body: "b", commit_id: HEAD })).toContain("ok");
+      expect(reviews()[0]!.body).toEqual({ event: "COMMENT", body: "b", commit_id: HEAD });
+    } finally {
+      delete process.env.ANIMA_REVIEW_HEAD;
+    }
+  });
+
+  test("another pull request's head is not applied to this review", async () => {
+    process.env.ANIMA_REVIEW_HEAD = `rfcclub/anima#6@${HEAD}`;
+    try {
+      expect(await run("finn", { action: "review", repo: "rfcclub/anima", pr: 5, event: "COMMENT", body: "b" })).toContain("ok");
+      expect(reviews()[0]!.body).toEqual({ event: "COMMENT", body: "b" });
+    } finally {
+      delete process.env.ANIMA_REVIEW_HEAD;
+    }
+  });
+});
+
 describe("call log", () => {
   test("SC log: one JSON line per call, refused calls included, no credentials", async () => {
     route("POST", /\/repos\/rfcclub\/anima\/issues$/, { number: 1, html_url: "u" }, 201);

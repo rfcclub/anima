@@ -34,7 +34,9 @@ import { MeetingRoom } from "./meeting/room";
 import type { MeetingOptions } from "./meeting/types";
 import { MailChecker } from "./meeting/daemon";
 import { CartridgeRegistry } from "./cartridge/registry";
-import { buildHeadlessPromptParts, headlessCacheKey, headlessReviewTools } from "./cartridge/headless-profile";
+import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless-profile";
+import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
+import { reviewRound, reviewThread, type ReviewRound } from "./mesh-jobs/review-thread";
 import { runCartridgeCli } from "./cartridge/cli";
 import { runMeshTool } from "./mesh-a2a/agent-tools";
 import { rotateBearerToken } from "./services/abel-mem";
@@ -178,14 +180,23 @@ async function talk(args: ParsedArgs): Promise<void> {
   if (headlessReview && (loopMode || typeof reviewRepo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(reviewRepo))) {
     throw new Error("headless review requires a repository in owner/name form and cannot use loop mode");
   }
+  // A read-only checkout of the reviewed head (#725): the reviewer reads the code it reviews through it. The tree
+  // comes from the job consumer and only ever grants reads; no path outside it becomes readable.
+  const reviewTree = headlessReview ? readReviewTree(args.flags["review-tree"]) : undefined;
+  // The pull request under review, so only a review POST for this PR counts as posted (#725).
+  const reviewPrFlag = Number(args.flags["review-pr"]);
+  const reviewPr = headlessReview && Number.isInteger(reviewPrFlag) && reviewPrFlag > 0 ? reviewPrFlag : undefined;
   const agent = headlessReview
     ? await (async () => {
       const config = await loader.loadConfig(agentName);
-      const policy = { ...config.policy, allowedTools: headlessReviewTools(config.policy.allowedTools ?? []) };
+      const policy = reviewTurnPolicy(config.policy, reviewTree);
       const roomDir = join(process.env.ANIMA_ROOMS_DIR ?? join(process.env.HOME ?? "~", ".anima", "rooms"), agentName);
       return headlessAgent({ name: config.identity.name, label: config.identity.label }, { ...config, policy }, roomDir);
     })()
     : await loader.load(agentName);
+  // A review turn's tools resolve repository-relative paths inside the checkout of the reviewed head (#725), so
+  // `read src/x.ts` there reads the code under review instead of the agent's room. Ordinary talk keeps the room.
+  const turnCwd = reviewTree ?? agent.roomDir;
   const modelOverride = typeof args.flags.model === "string" ? args.flags.model : undefined;
   const providerName = readProvider(args.flags.provider ?? agent.config.provider.type);
   const taskMode = taskModeOverride ?? await readCurrentTaskMode();
@@ -201,7 +212,11 @@ async function talk(args: ParsedArgs): Promise<void> {
     maxTokens: agent.config.session.compactThreshold * 4,
   });
 
-  const session = headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk");
+  // Only ordinary talk uses the resettable talk channel; loops use their own
+  // `loop`/work session and headless reviews use the `review` channel.
+  const foreground = !headlessReview && !loopMode ? sessionManager.beginForegroundTurn(agent.name, "talk") : null;
+  const session = foreground?.session ?? (headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk"));
+  try {
   const sessionId = session.id;
   // One-shot close (rfcclub/anima#679 review): a throwing endSession marks the close as attempted and is reported,
   // so the exit path cannot close twice or replace an error already being thrown.
@@ -306,7 +321,7 @@ async function talk(args: ParsedArgs): Promise<void> {
       agent: agent.name,
       sessionId,
       mode: effectiveMode,
-      cwd: agent.roomDir,
+      cwd: turnCwd,
       model: modelOverride ?? agent.config.provider.model,
       system,
       cachePrefix: staticPrefix,
@@ -322,39 +337,75 @@ async function talk(args: ParsedArgs): Promise<void> {
 
     sessionManager.appendTurn(sessionId, "user", message);
 
+    const conversation = buildSessionMessagesFromTurns(turns, message, mailContext);
+    // The last model response that completed in this turn: if a later tool execution throws, the review keeps the
+    // text the model wrote last, not only the first response (rfcclub/anima#729 review).
+    let lastResponse: ProviderResponse = providerResult;
+    const queryWith = async (messages: ProviderMessage[]): Promise<ProviderResponse> => {
+      const { full: sys2, staticPrefix: sp2, staticHash: sh2 } = prompt();
+      const next = await provider.query({
+        agent: agent.name,
+        sessionId,
+        mode: effectiveMode,
+        cwd: turnCwd,
+        model: modelOverride ?? agent.config.provider.model,
+        system: sys2,
+        cachePrefix: sp2,
+        staticHash: sh2,
+        ...(headlessReview ? { promptCacheKey: headlessCacheKey(sp2, toolDefinitions) } : {}),
+        messages,
+        tools: toolDefinitions,
+        canUseTool: autoGuard?.handler,
+      });
+      if (isAsyncGenerator(next)) {
+        throw new Error("streaming not supported by talk");
+      }
+      lastResponse = next;
+      return next;
+    };
     // Execute tools and send their results back as tool messages (rfcclub/anima#97).
-    const { result: currentResult, toolOutputs: allToolOutputs } = await runTalkToolLoop({
-      first: providerResult,
-      messages: buildSessionMessagesFromTurns(turns, message, mailContext),
+    const runRounds = (first: ProviderResponse, messages: ProviderMessage[]) => runTalkToolLoop({
+      first,
+      messages,
       canUseTool: autoGuard?.handler,
-      execution: { cwd: agent.roomDir, agentName: agent.name, memoryStore: agent.memoryStore, contextEngine: agent.contextEngine as ExecuteToolOptions["contextEngine"], policy: agent.config.policy },
+      execution: { cwd: turnCwd, agentName: agent.name, memoryStore: agent.memoryStore, contextEngine: agent.contextEngine as ExecuteToolOptions["contextEngine"], policy: agent.config.policy },
       onRoundError: (round, err) => {
         process.stderr.write(`[talk] round ${round} failed: ${err instanceof Error ? err.message : String(err)}\n`);
       },
-      query: async (messages) => {
-        const { full: sys2, staticPrefix: sp2, staticHash: sh2 } = prompt();
-        const next = await provider.query({
-          agent: agent.name,
-          sessionId,
-          mode: effectiveMode,
-          cwd: agent.roomDir,
-          model: modelOverride ?? agent.config.provider.model,
-          system: sys2,
-          cachePrefix: sp2,
-          staticHash: sh2,
-          ...(headlessReview ? { promptCacheKey: headlessCacheKey(sp2, toolDefinitions) } : {}),
-          messages,
-          tools: toolDefinitions,
-          canUseTool: autoGuard?.handler,
-        });
-        if (isAsyncGenerator(next)) {
-          throw new Error("streaming not supported by talk");
-        }
-        return next;
-      },
+      query: queryWith,
     });
 
-    const finalText = responseContent(currentResult) || allToolOutputs.join("\n") || "(no output)";
+    // A failed tool execution throws out of the talk loop, which is the right exit for an ordinary conversation.
+    // A review turn must instead keep the answer it can still report, because a throw here would end the process
+    // before the one re-ask and the job would report a tool error where the turn's own outcome belongs (#725).
+    const onReviewRoundError = (error: unknown) => {
+      process.stderr.write(`[talk] review round failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    };
+    const first = headlessReview
+      ? await reviewRound(
+        () => runRounds(providerResult, conversation),
+        () => ({ result: lastResponse, toolOutputs: [], toolCalls: [] }),
+        onReviewRoundError,
+      )
+      : await runRounds(providerResult, conversation);
+    // One round of the same conversation, as `reviewThread` asks for it: the query, then the tools it calls.
+    const round = async (messages: ProviderMessage[]): Promise<ReviewRound> => {
+      const next = await runRounds(await queryWith(messages), messages);
+      return { text: responseContent(next.result), toolOutputs: next.toolOutputs, toolCalls: next.toolCalls };
+    };
+    // A reviewer that writes its review as plain text instead of calling the tool loses it (#725). A headless review
+    // gets exactly one more round of the same conversation to post it; only a successful review call for this pull
+    // request counts as posted, so a GitHub read or a refused submission does not suppress that re-ask.
+    const turn = headlessReview
+      ? await reviewThread({
+        agent: agent.name, repo: reviewRepo as string, pr: reviewPr, conversation,
+        first: { text: responseContent(first.result), toolOutputs: first.toolOutputs, toolCalls: first.toolCalls },
+        rounds: round,
+        onRoundError: onReviewRoundError,
+      })
+      : { text: responseContent(first.result), toolOutputs: first.toolOutputs, toolCalls: first.toolCalls };
+
+    let finalText = turn.text || turn.toolOutputs.join("\n") || "(no output)";
     sessionManager.appendTurn(sessionId, "assistant", finalText);
     process.stdout.write(finalText + "\n");
 
@@ -385,6 +436,9 @@ async function talk(args: ParsedArgs): Promise<void> {
     } finally {
       finishReview();
     }
+  }
+  } finally {
+    if (foreground) sessionStore.finishForegroundTurn(foreground.token);
   }
 }
 
@@ -846,6 +900,7 @@ export async function restartCommand(args: ParsedArgs, runner: ProcessRunner): P
   process.stderr.write(`[anima] production restart failed:\n${prodResult.stderr}\n`);
   return 1;
 }
+
 
 function responseContent(response: ProviderResponse): string {
   return typeof response.message.content === "string" ? response.message.content : JSON.stringify(response.message.content);

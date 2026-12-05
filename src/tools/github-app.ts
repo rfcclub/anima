@@ -6,6 +6,7 @@ import type { ToolPolicy } from "../config/types";
 import registry from "../../data/github-apps.json";
 import { canonicalize, isPathInside } from "./policy-enforcer";
 import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-budget";
+import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
 
 export interface GithubDeps {
   fetch: typeof fetch;
@@ -426,9 +427,32 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
             return { path: c.path, line: c.line, body: c.body, side: "RIGHT" };
           });
         }
+        // A review may be bound to one revision (#725): the host posts a verdict reached on its own checkout, and
+        // GitHub would otherwise attach it to whatever the PR head is now.
+        // The host told this child which revision its claim is for. The pull request must be the one named, or the
+        // variable does not apply (#725).
+        const bound = parseReviewHead(process.env[REVIEW_HEAD_ENV]);
+        const boundHead = bound && bound.repo === repo && bound.pr === reviewPr ? bound.headSha : undefined;
+        let commitId: string | undefined;
+        if (args.commit_id !== undefined) {
+          if (typeof args.commit_id !== "string" || !/^[0-9a-f]{40}$/i.test(args.commit_id)) {
+            throw new ToolError("Error: commit_id must be a full 40-character commit SHA");
+          }
+          commitId = args.commit_id.toLowerCase();
+          // The model cannot widen or move the pinned revision: a differing SHA is refused, not posted.
+          if (boundHead && commitId !== boundHead) {
+            throw new ToolError(`Error: commit_id ${commitId.slice(0, 7)} is not the head under review (${boundHead.slice(0, 7)}): refusing to post a review for another revision`);
+          }
+        } else {
+          // The model cannot know the SHA: bind the POST to the claim's head even when `commit_id` is left out.
+          commitId = boundHead;
+        }
         const token = await getToken();
         const pr = must(await gh("GET", `/repos/${repo}/pulls/${reviewPr}`, token), "pr lookup");
         if (pr.user?.login === ownLogin) throw new ToolError("Error: four-eyes: cannot review a PR authored by the same App");
+        if (commitId && String(pr.head?.sha ?? "").toLowerCase() !== commitId) {
+          throw new ToolError(`Error: PR head moved (now ${String(pr.head?.sha ?? "unknown").slice(0, 7)}): refusing to post a review written for ${commitId.slice(0, 7)}`);
+        }
         const cited = [...new Set([...extractCitedPaths(String(args.body ?? "")), ...(inline ?? []).map((c) => c.path)])];
         if (cited.length > MAX_CITED_PATHS) throw new ToolError(`Error: the review cites ${cited.length} files, at most ${MAX_CITED_PATHS} can be checked`);
         if (cited.length > 0) {
@@ -462,7 +486,11 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           }
           if (missing.length > 0) throw new ToolError(`Error: not found at the PR head: ${missing.join(", ")}. Cite only files that exist in the PR or the repository, then submit the review again.`);
         }
-        must(await gh("POST", `/repos/${repo}/pulls/${reviewPr}/reviews`, token, { event, body: args.body, ...(inline ? { comments: inline } : {}) }), "review");
+        must(await gh("POST", `/repos/${repo}/pulls/${reviewPr}/reviews`, token, {
+          event, body: args.body,
+          ...(commitId ? { commit_id: commitId } : {}),
+          ...(inline ? { comments: inline } : {}),
+        }), "review");
         return finish(true, JSON.stringify({ status: "ok", event }));
       }
       case "review_threads": {
