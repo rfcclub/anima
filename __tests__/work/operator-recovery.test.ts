@@ -150,7 +150,8 @@ describe("explicit blocked-work recovery", () => {
     // Equal porcelain output does not prove equal file contents.
     const db = new Database(dbPath);
     try { db.run("UPDATE work_stops SET status = '?? pending.txt' WHERE work_id = ?", [WORK]); } finally { db.close(); }
-    await expect(recover({ maxSessions: 2 }, (_p, args) => args[0] === "rev-parse" ? HEAD : "?? pending.txt")).rejects.toThrow(/dirty|contents/i);
+    await expect(recover({ maxSessions: 2 }, (_p, args) => args[0] === "rev-parse" ? HEAD : "?? pending.txt"))
+      .rejects.toThrow(/not named for quarantine: pending\.txt/);
     expect(store.getWork(WORK)).toEqual(before);
     expect(store.listEvents(WORK)).toEqual(events);
   });
@@ -328,7 +329,7 @@ describe("explicit blocked-work recovery", () => {
     store.setState(WORK, "blocked", "preflight");
     const { parseRecoveryArgs } = await import("../../src/work/recover");
     expect(parseRecoveryArgs(["recover", WORK, "--base", HEAD, "--caps", "maxSessions=9", "--caps", "maxIterationsPerSession=40"]))
-      .toEqual({ workId: WORK, base: HEAD, caps: { maxSessions: 9, maxIterationsPerSession: 40 } });
+      .toEqual({ workId: WORK, base: HEAD, caps: { maxSessions: 9, maxIterationsPerSession: 40 }, quarantine: [] });
     const p = Bun.spawnSync({
       cmd: ["bun", "src/cli.ts", "work", "recover", WORK, "--base", HEAD, "--caps", "maxSessions=9", "--caps", "maxIterationsPerSession=40"],
       env: { ...process.env, ANIMA_WORK_DB: dbPath, ANIMA_WORK_ROOT: root, NODE_ENV: "test" },

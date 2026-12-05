@@ -69,7 +69,9 @@ describe("recovery mapped regression", () => {
     stop({ status: "?? pending.txt" });
     const recover = await service();
     await expect(recover({ store, read: (_p, args) => args[0] === "rev-parse" ? HEAD : "?? pending.txt" },
-      { workId: WORK, caps: { maxSessions: 2 }, base: HEAD })).rejects.toThrow(/dirty|contents/i);
+      // The refusal names the path the operator has to quarantine, instead of the generic dirty-status message
+      // (anima#738); the promise it makes - nothing is recovered from a checkpoint with untracked work - is the same.
+      { workId: WORK, caps: { maxSessions: 2 }, base: HEAD })).rejects.toThrow(/not named for quarantine: pending\.txt/);
     expect(store.getWork(WORK)!.state).toBe("blocked");
   });
 
