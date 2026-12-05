@@ -18,7 +18,10 @@ describe("mesh re-review notices", () => {
     const sent: Array<{ agent: string; target: string; content: string }> = [];
     const notify = meshRereviewNotify({
       presence: {
-        send: async (agent, input) => { sent.push({ agent, ...input }); return { status: 200 }; },
+        send: async (agent, input) => {
+          sent.push({ agent, ...input });
+          return { status: 200, body: { results: { [input.target]: { status: "accepted" } } } };
+        },
       },
       reviewers: REVIEWERS,
     })!;
@@ -35,7 +38,10 @@ describe("mesh re-review notices", () => {
       presence: {
         meshId: () => null,
         inbox: () => null,
-        send: async (agent, input) => { sent.push(`${agent}>${input.target}`); return { status: 200 }; },
+        send: async (agent, input) => {
+          sent.push(`${agent}>${input.target}`);
+          return { status: 200, body: { results: { [input.target]: { status: "accepted" } } } };
+        },
       },
       reviewers: REVIEWERS,
       ownerMeshId: "owner-anima-1@host-1",
@@ -51,7 +57,10 @@ describe("mesh re-review notices", () => {
       presence: {
         send: async (_agent, input) => {
           ids.push(input.messageId);
-          return { status: ids.length === 1 ? 503 : 200 };
+          // The first attempt is refused by the gateway; the retry must carry the same ID and be accepted.
+          return ids.length === 1
+            ? { status: 503 }
+            : { status: 200, body: { results: { [input.target]: { status: "accepted" } } } };
         },
       },
       reviewers: REVIEWERS,
@@ -89,5 +98,51 @@ describe("mesh re-review notices", () => {
   test("without a presence that can send there is no notify port at all", () => {
     expect(meshRereviewNotify({ presence: null, reviewers: REVIEWERS })).toBeUndefined();
     expect(meshRereviewNotify({ presence: { meshId: () => null, inbox: () => null }, reviewers: REVIEWERS })).toBeUndefined();
+  });
+});
+
+describe("a notice is delivered only when that target accepted it (rfcclub/anima#747)", () => {
+  test("a 200 whose result for this target is `accepted` is delivered", async () => {
+    const notify = meshRereviewNotify({
+      presence: {
+        send: async () => ({
+          status: 200,
+          body: { results: { "cleo-anima-1@host-1": { status: "accepted", conversationId: "c1" } } },
+        }),
+      },
+      reviewers: REVIEWERS,
+    })!;
+    await expect(notify({ target: "cleo-anima-1@host-1", text: "hi" })).resolves.toBeUndefined();
+  });
+
+  test("a 200 whose result for this target is `unavailable` is unsent, so it is retried", async () => {
+    // The mesh gateway answers 200 for the request as a whole; this reviewer was never told. Marking it sent would
+    // drop the notice forever, which is the bug (#747).
+    const notify = meshRereviewNotify({
+      presence: {
+        send: async () => ({
+          status: 200,
+          body: { results: { "cleo-anima-1@host-1": { status: "unavailable" } } },
+        }),
+      },
+      reviewers: REVIEWERS,
+    })!;
+    await expect(notify({ target: "cleo-anima-1@host-1", text: "hi" })).rejects.toThrow(/unavailable|not accepted/i);
+  });
+
+  test("a 200 that names no result for this target is unsent rather than assumed delivered", async () => {
+    const notify = meshRereviewNotify({
+      presence: { send: async () => ({ status: 200, body: { results: {} } }) },
+      reviewers: REVIEWERS,
+    })!;
+    await expect(notify({ target: "cleo-anima-1@host-1", text: "hi" })).rejects.toThrow(/no result|not accepted/i);
+  });
+
+  test("a 200 without any body is unsent: the target's outcome cannot be proven", async () => {
+    const notify = meshRereviewNotify({
+      presence: { send: async () => ({ status: 200 }) },
+      reviewers: REVIEWERS,
+    })!;
+    await expect(notify({ target: "cleo-anima-1@host-1", text: "hi" })).rejects.toThrow(/not accepted/i);
   });
 });
