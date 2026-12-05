@@ -108,7 +108,7 @@ describe("reconciler acceptance", () => {
     await reconciler.tick();
     await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("accepted");
-    expect(mesh.confirmed.sort()).toEqual(["job-revise", "job-start"]);
+    expect(mesh.confirmed).toEqual(["job-start", "job-revise"]);
     expect(lookups).toBe(1);
   });
 
@@ -183,7 +183,7 @@ describe("reconciler acceptance", () => {
     github.reviews = async () => [rev()];
     await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("accepted");
-    expect(mesh.confirmed.sort()).toEqual(["job-revise", "job-start"]);
+    expect(mesh.confirmed).toEqual(["job-start", "job-revise"]);
   });
 
   test("a merge with an independent approval accepts the work and confirms every reported job", async () => {
@@ -192,7 +192,7 @@ describe("reconciler acceptance", () => {
     github.list = [rev()];
     await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("accepted");
-    expect(mesh.confirmed.sort()).toEqual(["job-revise", "job-start"]);
+    expect(mesh.confirmed).toEqual(["job-start", "job-revise"]);
   });
 
   test("a merge with only the author's approval is flagged for reconciliation, not accepted, and nothing is confirmed", async () => {
@@ -238,7 +238,7 @@ describe("reconciler acceptance", () => {
     clock += 61_000;
     await reconciler.tick();
     expect(store.listOutbox(workId).find((o) => o.purpose === "confirm")!.status).toBe("done");
-    expect(mesh.confirmed.sort()).toEqual(["job-revise", "job-start"]);
+    expect(mesh.confirmed).toEqual(["job-start", "job-revise"]);
     expect(mesh.enqueued).toBe(0);
   });
 

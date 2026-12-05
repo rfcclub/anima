@@ -76,6 +76,7 @@ class FakeGitHub implements WorkGitHub {
 
 class FakeMesh implements MeshEnqueuer {
   byKey = new Map<string, { id: string; input: Record<string, any>; producer: string }>();
+  responses = new Map<string, MeshJobDetails>();
   producer = "enqueuer";
   failNext: "before" | "after" | null = null;
   failNewAfter = false;
@@ -91,6 +92,13 @@ class FakeMesh implements MeshEnqueuer {
     if (!job) {
       job = { id: `job-${this.byKey.size + 1}`, input, producer: this.producer };
       this.byKey.set(input.idempotencyKey, job);
+      // Model the gateway's persisted response separately from the caller's mutable request.
+      this.responses.set(job.id, structuredClone({
+        id: job.id, enqueuer: job.producer, type: input.type, target: input.target,
+        slots: input.slots, eligible: input.eligible ?? null, excluded: input.excluded ?? [],
+        state: input.type === "revise" ? "reported" : "queued",
+        expiresAt: input.expiresAt, createdAt: clock, claims: [], workRef: input.workRef,
+      }));
       if (this.failNewAfter) { this.failNewAfter = false; throw new Error("new job response lost"); }
     }
     if (this.failNext === "after") { this.failNext = null; throw new Error("response lost"); }
@@ -100,15 +108,12 @@ class FakeMesh implements MeshEnqueuer {
     this.readJobIds.push(id);
     this.onGetJob?.();
     if (this.readError) throw this.readError;
-    const job = [...this.byKey.values()].find((item) => item.id === id);
-    if (!job) throw new Error("job not found");
-    return {
-      id, enqueuer: job.producer, type: job.input.type, target: job.input.target,
-      slots: job.input.slots, eligible: job.input.eligible, excluded: job.input.excluded,
-      state: this.jobStates.get(id) ?? (job.input.type === "revise" ? "reported" : "queued"),
-      expiresAt: job.input.expiresAt, createdAt: clock, claims: [], workRef: job.input.workRef,
+    const response = this.responses.get(id);
+    if (!response) throw new Error("job not found");
+    return structuredClone({
+      ...response, state: this.jobStates.get(id) ?? response.state,
       ...this.jobOverrides.get(id),
-    };
+    });
   }
   async confirm(jobId: string) { if (this.confirmFails) throw new Error("gateway down"); this.confirmed.push(jobId); }
   retrySession() {
@@ -126,6 +131,21 @@ function make(cfg: ReconcilerConfig = config) {
   const make = () => new Reconciler({ store, github, mesh, config: cfg, now: () => clock });
   return { github, mesh, reconciler: make(), restart: make };
 }
+
+test("the fake returns an independent gateway snapshot", async () => {
+  const mesh = new FakeMesh();
+  const input = {
+    type: "review",
+    target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD1 },
+    slots: 1, eligible: ["cleo@anima"], excluded: [], expiresAt: clock + 60_000,
+    idempotencyKey: "snapshot",
+  };
+  const { id } = await mesh.enqueue(input);
+  input.target.headSha = HEAD2;
+  expect((await mesh.getJob(id)).target.headSha).toBe(HEAD1);
+  mesh.jobOverrides.set(id, { target: undefined });
+  expect((await mesh.getJob(id)).target).toBeUndefined();
+});
 
 describe("pull request evidence", () => {
   test.each([
@@ -1268,6 +1288,30 @@ describe("current-head reconciliation", () => {
     expect(mesh.jobs("review").map((job) => job.input.target.headSha)).toEqual([HEAD1, HEAD2, HEAD1]);
   });
 
+  test("repeated return to a head replaces each completed review without reusing a key", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    mesh.jobOverrides.set(mesh.jobs("review")[0]!.id, { state: "completed" });
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    mesh.jobOverrides.set(mesh.jobs("review")[1]!.id, { state: "completed" });
+    github.current = pr();
+    await reconciler.tick();
+    expect(mesh.jobs("review").map((job) => job.input.target.headSha)).toEqual([HEAD1, HEAD2, HEAD1]);
+    mesh.jobOverrides.set(mesh.jobs("review")[2]!.id, { state: "completed" });
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    github.current = pr();
+    await reconciler.tick();
+    expect(store.listOutbox(workId).filter((entry) => entry.status === "pending")).toEqual([]);
+    const jobs = mesh.jobs("review");
+    expect(jobs.map((job) => job.input.target.headSha)).toEqual([HEAD1, HEAD2, HEAD1, HEAD2, HEAD1]);
+    expect(new Set(jobs.map((job) => job.input.idempotencyKey)).size).toBe(5);
+  });
+
   test("a completed review is not replaced when its GitHub verdict cannot be read", async () => {
     const { github, mesh, reconciler } = make();
     github.prByBranch = pr();
@@ -1278,10 +1322,22 @@ describe("current-head reconciliation", () => {
     github.current = pr({ headSha: HEAD2 });
     await reconciler.tick();
     github.current = pr();
+    const readReviews = github.reviews.bind(github);
     github.reviews = async () => { throw new Error("review lookup unavailable"); };
     await reconciler.tick();
     expect(mesh.jobs("review")).toHaveLength(2);
-    expect(store.listOutbox(workId).filter((entry) => entry.status === "pending")).toHaveLength(1);
+    const pending = store.listOutbox(workId).filter((entry) => entry.status === "pending");
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ attempts: 1, retryAt: clock + config.retryBackoffMs, lastError: "review lookup unavailable" });
+    github.reviews = readReviews;
+    clock += config.retryBackoffMs - 1;
+    await reconciler.tick();
+    expect(mesh.jobs("review")).toHaveLength(2);
+    expect(store.listOutbox(workId).find((entry) => entry.key === pending[0]!.key)?.status).toBe("pending");
+    clock += 1;
+    await reconciler.tick();
+    expect(mesh.jobs("review").map((job) => job.input.target.headSha)).toEqual([HEAD1, HEAD2, HEAD1]);
+    expect(store.listOutbox(workId).find((entry) => entry.key === pending[0]!.key)?.status).toBe("done");
   });
 
   test("a returned head replaces a queued job after all eligible reviewers failed", async () => {
@@ -1371,7 +1427,7 @@ describe("current-head reconciliation", () => {
     expect(store.listOutbox(workId).filter((entry) => entry.status === "pending")).toHaveLength(1);
   });
 
-  test.each(["unavailable", "mismatched", "malformed"] as const)("a %s previous job defers a returned review", async (problem) => {
+  test.each(["unavailable", "mismatched", "malformed", "missing target"] as const)("a %s previous job defers a returned review", async (problem) => {
     const { github, mesh, reconciler } = make();
     github.prByBranch = pr();
     await reconciler.collectEvidence(workId);
@@ -1382,6 +1438,7 @@ describe("current-head reconciliation", () => {
     await reconciler.tick();
     if (problem === "unavailable") mesh.readError = new Error("gateway lookup unavailable");
     else if (problem === "mismatched") mesh.jobOverrides.set(earlier.id, { target: { repo: "other/repo", kind: "pr", number: 12, headSha: HEAD1 } });
+    else if (problem === "missing target") mesh.jobOverrides.set(earlier.id, { target: undefined });
     else mesh.jobOverrides.set(earlier.id, { eligible: null });
     github.current = pr();
     await reconciler.tick();
