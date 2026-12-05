@@ -163,3 +163,37 @@ describe("publisher: host push of the staging repository as it is", () => {
   });
 });
 
+describe("publisher: the push that reports the commit it staged", () => {
+  test("pushWorkBranch reports the staged commit, which is the commit the push landed", async () => {
+    const r = rig();
+    const result = await r.publish.pushWorkBranch(work);
+    expect(result.sha).toBe(SHA);
+    expect(JSON.parse(result.output).number).toBe(12);
+    expect(r.calls[0]!.args).toEqual({ action: "push", repo: "rfcclub/anima", branch: "work/7-wabc1234ef0", dir: STAGING });
+  });
+
+  test("a failed push reports no commit even though the branch was staged", async () => {
+    const r = rig({ handle: async () => "Error: push failed (1): rejected" });
+    const result = await r.publish.pushWorkBranch(work);
+    expect(result.sha).toBeUndefined();
+    expect(result.output).toContain("push failed");
+  });
+
+  test("a push that could not be staged reports the reason and no commit", async () => {
+    const r = rig({ stage: () => { throw new Error("fetch failed"); } });
+    const result = await r.publish.pushWorkBranch(work);
+    expect(result.sha).toBeUndefined();
+    expect(result.output).toMatch(/could not stage.*fetch failed/);
+    expect(r.calls).toHaveLength(0);
+  });
+
+  test("a guard that throws stops the push before anything is staged", async () => {
+    const r = rig();
+    const result = await r.publish.pushWorkBranch(work, () => { throw new Error("lease lost"); });
+    expect(result.sha).toBeUndefined();
+    expect(result.output).toBe("Error: lease lost");
+    expect(r.stageCalls).toBe(0);
+    expect(r.calls).toHaveLength(0);
+  });
+});
+
