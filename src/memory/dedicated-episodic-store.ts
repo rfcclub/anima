@@ -488,7 +488,8 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     const result = this.db
       .prepare("UPDATE memories SET source = ? WHERE id = ? AND is_active = 1 AND source IS NULL")
       .run(source, id);
-    return result.changes === 1;
+    // SQLite triggers may contribute additional changes for the same row.
+    return result.changes > 0;
   }
 
   /** True when the dedicated backend holds this exact content in an active row. */

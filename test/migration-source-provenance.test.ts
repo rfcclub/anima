@@ -44,6 +44,13 @@ function rows(): Array<{ content: string; source: string | null }> {
   finally { db.close(); }
 }
 
+function addUpdateTrigger(): void {
+  const db = new Database(to);
+  db.exec(`CREATE TRIGGER trg_memories_updated AFTER UPDATE ON memories
+    BEGIN UPDATE memories SET updated_at = CURRENT_TIMESTAMP WHERE id = OLD.id; END`);
+  db.close();
+}
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "provenance-test-"));
   from = join(dir, "source.db");
@@ -52,6 +59,17 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("migration duplicate source provenance", () => {
+  test("reports a single backfill when an update trigger also updates the row", () => {
+    makeDatabases(sourceKey, null);
+    addUpdateTrigger();
+
+    const first = migrateAgentMemory({ from, to, apply: true, now: "2026-01-01T00:00:00Z" });
+    expect(rows()[0].source).toBe(sourceKey);
+    expect(first.sourcesBackfilled).toBe(1);
+    const second = migrateAgentMemory({ from, to, apply: true, now: "2026-01-02T00:00:00Z" });
+    expect(second.sourcesBackfilled).toBe(0);
+  });
+
   test("dry run is read-only; apply backfills once and makes the source index see the existing row", () => {
     makeDatabases(sourceKey, null);
     const before = readFileSync(to);
@@ -120,6 +138,7 @@ describe("migration duplicate source provenance", () => {
 
   test("backfills provenance added before the retirement fence", () => {
     makeDatabases(null, null);
+    addUpdateTrigger();
     const report = migrateAgentMemory({
       from, to, apply: true, retire: true, now: "2026-01-01T00:00:00Z",
       beforeVerify: () => {
