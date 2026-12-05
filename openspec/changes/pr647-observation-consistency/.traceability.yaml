@@ -1,0 +1,17 @@
+scenarios:
+  - scenario: head-observation-remains-consistent-simulated-inconsistent-reads
+    test: __tests__/work/reconciler.test.ts
+    assertion: 'a fallback push is verified against the commit it pushed (rfcclub/anima#726) > defers review while branch and pull request reads disagree on the pushed head'
+    status: passing
+  - scenario: head-observation-remains-consistent-simulated-reads-converge
+    test: __tests__/work/reconciler.test.ts
+    assertion: 'revise cycle > after the author pushes a new head the work returns to review and the new head gets its own review job'
+    status: passing
+  - scenario: head-observation-remains-consistent-head-read-changes-during-dispatch
+    test: __tests__/work/reconciler.test.ts
+    assertion: 'a fallback push is verified against the commit it pushed (rfcclub/anima#726) > keeps the outbox pending if the head read changes during review dispatch'
+    status: passing
+  - scenario: head-observation-remains-consistent-local-work-or-pull-request-actually-settles
+    test: __tests__/work/reconciler.test.ts
+    assertion: 'current-head reconciliation > a stored head that changes during the prior-job lookup prevents replacement'
+    status: passing
