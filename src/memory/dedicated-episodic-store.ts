@@ -1,0 +1,908 @@
+// ---------------------------------------------------------------------------
+// DedicatedEpisodicStore — an agent's single episodic backend
+// ---------------------------------------------------------------------------
+// One SQLite database per agent holds that agent's episodic memory. Every ANIMA
+// path that writes or reads episodic memory for the agent goes through this
+// store, and an external coding-agent harness may read the same file.
+//
+// There is no second store: a failed write is reported as MemoryWriteError, and
+// recall/bootstrap never fall back to another database. When the backend has no
+// embeddings table, recall is keyword-only and says so.
+// ---------------------------------------------------------------------------
+
+import { Database } from "bun:sqlite";
+import { mkdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname } from "node:path";
+import type {
+  AgentMemoryEntry,
+  AgentMemoryStore,
+  MemoryScope,
+  RecallOptions,
+  BootstrapOptions,
+} from "./contract";
+import { MemoryWriteError } from "./errors";
+
+// ── Backend row types ────────────────────────────────────────────────────────
+
+interface MemoryRow {
+  id: number;
+  memory_type: string;
+  content: string;
+  confidence: number;
+  tags: string | null;
+  source: string | null;
+  created_at: string;
+  updated_at: string;
+  is_active: number;
+  abstraction_level: string | null;
+  /** Exact scope name written by the caller; null on rows written before it. */
+  scope: string | null;
+}
+
+export interface DedicatedEpisodicStoreOptions {
+  /** Path to the dedicated backend database. */
+  dbPath: string;
+  /** Row owner recorded on read; also the default entry source. */
+  agentName: string;
+}
+
+/** `~` expansion for operator-supplied paths. */
+export function expandHomePath(path: string): string {
+  return path === "~" || path.startsWith("~/")
+    ? `${homedir()}${path.slice(1)}`
+    : path;
+}
+
+/**
+ * DedicatedEpisodicStore — the agent's only episodic store.
+ *
+ * Implements AgentMemoryStore against the dedicated backend schema
+ * (`memories` rows). Recall is keyword (LIKE) based, so `recallMode` always
+ * reports `"keyword-only"`: an embeddings table alone does not make a recall
+ * semantic, and callers must never assume embeddings are used.
+ */
+export class DedicatedEpisodicStore implements AgentMemoryStore {
+  private db: Database;
+  private readonly agentName: string;
+  private readonly dbPath: string;
+
+  constructor(options: DedicatedEpisodicStoreOptions) {
+    if (!options.dbPath) {
+      throw new MemoryWriteError("dedicated store requires a database path");
+    }
+    this.dbPath = expandHomePath(options.dbPath);
+    this.agentName = options.agentName;
+    // The backend may live in a directory the operator has not created yet.
+    mkdirSync(dirname(this.dbPath), { recursive: true });
+    this.db = new Database(this.dbPath);
+    // The backend is shared with an external harness, so a concurrent writer
+    // must wait for the lock instead of surfacing SQLITE_BUSY to the caller.
+    this.db.exec("PRAGMA busy_timeout=5000");
+    this.db.exec("PRAGMA journal_mode=WAL");
+    this.ensureSchema();
+  }
+
+  /** Create the backend tables when the database is new. */
+  private ensureSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        memory_type TEXT NOT NULL,
+        content TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        tags TEXT,
+        source TEXT,
+        abstraction_level TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        deactivated_at TEXT
+      )
+    `);
+    const columns = this.db
+      .prepare("SELECT name FROM pragma_table_info('memories')")
+      .all() as Array<{ name: string }>;
+    // Older backend databases predate the source column; add it in place.
+    if (!columns.some((column) => column.name === "source")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN source TEXT");
+    }
+    // The exact scope name the caller asked for. memory_type keeps the legacy
+    // many-to-one mapping for older readers; this column round-trips losslessly.
+    if (!columns.some((column) => column.name === "scope")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN scope TEXT");
+    }
+    // The backend may also carry the neuron graph; a migrated memory.db keeps
+    // its synapses. Both endpoints are memory ids in this database.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS synapses (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_id  INTEGER NOT NULL,
+        target_id  INTEGER NOT NULL,
+        type       TEXT NOT NULL,
+        weight     REAL NOT NULL DEFAULT 1.0,
+        metadata   TEXT NOT NULL DEFAULT '{}'
+      )
+    `);
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_memories_active ON memories(is_active)",
+    );
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_synapses_pair ON synapses(source_id, target_id, type)",
+    );
+    // Scratchpad: short-lived key/value notes an agent keeps beside its memory.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS scratchpad (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+  }
+
+  /** True when the backend carries an embeddings table. */
+  get hasEmbeddings(): boolean {
+    return this.tableExists("embeddings");
+  }
+
+  /**
+   * Whether recall for this agent is semantic or keyword-only.
+   *
+   * `recall()` only ever runs keyword (LIKE) search, so the mode reported is
+   * keyword-only even when the backend carries an embeddings table: an
+   * embeddings table alone does not make recall semantic.
+   */
+  get recallMode(): "semantic" | "keyword-only" {
+    return "keyword-only";
+  }
+
+  private tableExists(name: string): boolean {
+    const row = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = ?")
+      .get(name) as { name: string } | null;
+    return row !== null;
+  }
+
+  // ── AgentMemoryStore implementation ──────────────────────────────────────
+
+  async remember(
+    entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
+  ): Promise<AgentMemoryEntry> {
+    const now = new Date().toISOString();
+    const confidence = entry.confidence ?? 0.8;
+    const tagsJson = JSON.stringify(entry.tags ?? []);
+
+    let id: number;
+    try {
+      const result = this.db
+        .prepare(
+          `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'direct', ?, ?, ?)`,
+        )
+        .run(
+          scopeToMemoryType(entry.scope),
+          entry.content,
+          confidence,
+          tagsJson,
+          entry.source ?? this.agentName,
+          entry.scope,
+          now,
+          now,
+        );
+      id = Number(result.lastInsertRowid);
+    } catch (err) {
+      // A failed dedicated write is reported; it is never redirected elsewhere.
+      throw new MemoryWriteError(
+        `dedicated store write failed: ${errorMessage(err)}`,
+        { cause: err },
+      );
+    }
+
+    return {
+      id: String(id),
+      content: entry.content,
+      scope: entry.scope,
+      tags: entry.tags ?? [],
+      confidence,
+      source: entry.source ?? this.agentName,
+      createdAt: now,
+    };
+  }
+
+  async recall(
+    query: string,
+    options?: RecallOptions,
+  ): Promise<AgentMemoryEntry[]> {
+    if (!query || query.trim().length === 0) return [];
+    const topK = options?.topK ?? 10;
+    // Scope, confidence and paging are applied by the query itself: filtering
+    // after an over-fetch would return short pages, and an offset past that
+    // over-fetch would return nothing at all.
+    return this.keywordSearch(query, {
+      scopes: options?.scopes,
+      minConfidence: options?.minConfidence,
+      limit: topK,
+      offset: options?.offset ?? 0,
+    }).map((row) => this.rowToEntry(row));
+  }
+
+  async bootstrap(options?: BootstrapOptions): Promise<AgentMemoryEntry[]> {
+    const maxEntries = options?.maxEntries ?? 10;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memories WHERE is_active = 1
+         ORDER BY confidence DESC, updated_at DESC LIMIT ?`,
+      )
+      .all(maxEntries) as MemoryRow[];
+    return rows.map((row) => this.rowToEntry(row));
+  }
+
+  async forget(id: string): Promise<void> {
+    const numId = Number.parseInt(id, 10);
+    if (Number.isNaN(numId)) return;
+    this.db
+      .prepare("UPDATE memories SET is_active = 0, deactivated_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), numId);
+  }
+
+  /** Exact tag match — backs idempotent remember(). */
+  async findByTag(tag: string): Promise<AgentMemoryEntry | undefined> {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM memories
+         WHERE is_active = 1 AND (
+           tags = json_array(?)
+           OR tags LIKE '[' || ? || ',%'
+           OR tags LIKE '%,' || ? || ',%'
+           OR tags LIKE '%,' || ? || ']'
+         )
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(tag, JSON.stringify(tag), JSON.stringify(tag), JSON.stringify(tag)) as MemoryRow | null;
+    return row ? this.rowToEntry(row) : undefined;
+  }
+
+  // ── Tool-surface extras (anima_stats/diagnose/export/import) ─────────────
+
+  stats(): {
+    total_neurons: number;
+    total_synapses: number;
+    total_embeddings: number;
+    db_path: string;
+    db_size_bytes: number;
+    oldest_entry_at: string | null;
+    newest_entry_at: string | null;
+    recall_mode: "semantic" | "keyword-only";
+  } {
+    const total = (this.db.prepare("SELECT COUNT(*) as c FROM memories").get() as { c: number }).c;
+    const oldest = (this.db.prepare("SELECT MIN(created_at) as v FROM memories").get() as { v: string | null }).v;
+    const newest = (this.db.prepare("SELECT MAX(created_at) as v FROM memories").get() as { v: string | null }).v;
+    let db_size_bytes = 0;
+    try {
+      db_size_bytes = statSyncSafe(this.dbPath);
+    } catch { /* ok */ }
+    return {
+      total_neurons: total,
+      total_synapses: (this.db.prepare("SELECT COUNT(*) as c FROM synapses").get() as { c: number }).c,
+      total_embeddings: 0,
+      db_path: this.dbPath,
+      db_size_bytes,
+      oldest_entry_at: oldest,
+      newest_entry_at: newest,
+      recall_mode: this.recallMode,
+    };
+  }
+
+  diagnose(): {
+    total_entries: number;
+    by_scope: Record<string, number>;
+    low_confidence_count: number;
+    stale_count: number;
+    db_size_bytes: number;
+    recall_mode: "semantic" | "keyword-only";
+  } {
+    const rows = this.db
+      .prepare("SELECT memory_type, scope FROM memories")
+      .all() as Array<{ memory_type: string; scope: string | null }>;
+    const by_scope: Record<string, number> = {};
+    for (const row of rows) {
+      const scope = row.scope && isMemoryScope(row.scope)
+        ? row.scope
+        : memoryTypeToScope(row.memory_type);
+      by_scope[scope] = (by_scope[scope] ?? 0) + 1;
+    }
+    const low = (this.db.prepare("SELECT COUNT(*) as c FROM memories WHERE confidence < 0.4").get() as { c: number }).c;
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const stale = (this.db.prepare("SELECT COUNT(*) as c FROM memories WHERE updated_at < ?").get(thirtyDaysAgo) as { c: number }).c;
+    let db_size_bytes = 0;
+    try {
+      db_size_bytes = statSyncSafe(this.dbPath);
+    } catch { /* ok */ }
+    return {
+      total_entries: rows.length,
+      by_scope,
+      low_confidence_count: low,
+      stale_count: stale,
+      db_size_bytes,
+      recall_mode: this.recallMode,
+    };
+  }
+
+  exportAll(scopes?: string[]): { neurons: unknown[]; synapses: unknown[] } {
+    const rows = this.db.prepare("SELECT * FROM memories WHERE is_active = 1").all() as MemoryRow[];
+    const entries = rows.map((row) => this.rowToEntry(row));
+    const filtered = scopes && scopes.length > 0
+      ? entries.filter((entry) => scopes.includes(entry.scope))
+      : entries;
+    const synapses = this.db.prepare("SELECT * FROM synapses").all().map((row) => {
+      const s = row as { source_id: number; target_id: number; type: string; weight: number; metadata: string };
+      return {
+        sourceId: String(s.source_id),
+        targetId: String(s.target_id),
+        type: s.type,
+        weight: s.weight,
+        metadata: parseJsonObject(s.metadata),
+      };
+    });
+    return { neurons: filtered, synapses };
+  }
+
+  importAll(entries: unknown[], _synapses: unknown[], merge: boolean): { imported: number; skipped: number; errors: string[] } {
+    let imported = 0;
+    let skipped = 0;
+    const errors: string[] = [];
+    for (const raw of entries as Array<Record<string, unknown>>) {
+      const content = typeof raw.content === "string" ? raw.content : "";
+      try {
+        if (merge && this.contentExists(content)) {
+          skipped++;
+          continue;
+        }
+        this.db
+          .prepare(
+            `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'direct', ?, ?, ?)`,
+          )
+          .run(
+            String(raw.memoryType ?? raw.type ?? scopeToMemoryType(String(raw.scope ?? "fact"))),
+            content,
+            typeof raw.confidence === "number" ? raw.confidence : 0.5,
+            JSON.stringify(Array.isArray(raw.tags) ? raw.tags : []),
+            typeof raw.source === "string" && raw.source.length > 0 ? raw.source : this.agentName,
+            typeof raw.scope === "string" && isMemoryScope(raw.scope) ? raw.scope : null,
+            typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
+            typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
+          );
+        imported++;
+      } catch (err) {
+        errors.push(errorMessage(err));
+      }
+    }
+    return { imported, skipped, errors };
+  }
+
+  /**
+   * Insert one record with its provenance preserved (used by the migration).
+   * Unlike remember()/importAll() this is synchronous, keeps the content intact
+   * and reports the insert failure to the caller instead of swallowing it.
+   */
+  insertRecord(record: {
+    memoryType: string;
+    content: string;
+    source: string;
+    tags: string[];
+    confidence: number;
+    createdAt: string;
+    updatedAt?: string;
+    /** Exact scope name; falls back to the memory type's legacy mapping. */
+    scope?: string;
+  }): number {
+    const result = this.db
+      .prepare(
+        `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'migrated', ?, ?, ?)`,
+      )
+      .run(
+        record.memoryType,
+        record.content,
+        record.confidence,
+        JSON.stringify(record.tags),
+        record.source,
+        record.scope && isMemoryScope(record.scope) ? record.scope : null,
+        record.createdAt,
+        record.updatedAt ?? record.createdAt,
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  /** Copy one synapse between two memories already in this database. */
+  insertSynapse(record: {
+    sourceId: number;
+    targetId: number;
+    type: string;
+    weight: number;
+    metadata: Record<string, unknown>;
+  }): boolean {
+    const result = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO synapses (source_id, target_id, type, weight, metadata)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.sourceId,
+        record.targetId,
+        record.type,
+        record.weight,
+        JSON.stringify(record.metadata),
+      );
+    return result.changes > 0;
+  }
+
+  /** Read the payload of an edge identified by its endpoints and type. */
+  findSynapse(sourceId: number, targetId: number, type: string): { weight: number; metadata: Record<string, unknown>; metadataComparable: boolean } | undefined {
+    const row = this.db
+      .prepare("SELECT weight, metadata FROM synapses WHERE source_id = ? AND target_id = ? AND type = ? LIMIT 1")
+      .get(sourceId, targetId, type) as { weight: number; metadata: string | null } | null;
+    if (!row) return undefined;
+    const metadata = parseComparableSynapseMetadata(row.metadata);
+    return { weight: row.weight, metadata: metadata ?? {}, metadataComparable: metadata !== undefined };
+  }
+
+  /** True when this exact edge already exists in the dedicated graph. */
+  synapseExists(sourceId: number, targetId: number, type: string): boolean {
+    return this.findSynapse(sourceId, targetId, type) !== undefined;
+  }
+
+  /**
+   * Map of source -> memory id for every record whose source starts with the
+   * prefix (used by the Hindsight sync to recognise what it already imported).
+   */
+  sourceIndex(prefix: string): Map<string, number> {
+    const rows = this.db
+      .prepare("SELECT id, source FROM memories WHERE source LIKE ? ESCAPE '\\'")
+      .all(`${prefix.replace(/[\\%_]/g, "\\$&")}%`) as Array<{ id: number; source: string }>;
+    return new Map(rows.map((row) => [row.source, row.id]));
+  }
+
+  /** Run fn in one SQLite transaction: any throw rolls back every write inside. */
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn)();
+  }
+
+  /**
+   * Id of an *active* record with this exact content.
+   *
+   * A forgotten (inactive) row does not count: it is absent from recall, so
+   * treating it as already present would silently drop a live memory.
+   */
+  findIdByContent(content: string): number | undefined {
+    const row = this.db
+      .prepare("SELECT id FROM memories WHERE content = ? AND is_active = 1 LIMIT 1")
+      .get(content) as { id: number } | null;
+    return row?.id;
+  }
+
+  /** True when the dedicated backend holds this exact content in an active row. */
+  contentExists(content: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 as present FROM memories WHERE content = ? AND is_active = 1 LIMIT 1")
+      .get(content) as { present: number } | null;
+    return row !== null;
+  }
+
+  /**
+   * Id of a forgotten (inactive) row with this exact content, if any.
+   *
+   * Callers use this to report a conflict instead of silently treating the
+   * content as migrated: the memory is in the database but not in recall.
+   */
+  findInactiveIdByContent(content: string): number | undefined {
+    const row = this.db
+      .prepare("SELECT id FROM memories WHERE content = ? AND is_active = 0 LIMIT 1")
+      .get(content) as { id: number } | null;
+    return row?.id;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  // ── Agent-tool surface (anima_update/list_all/triple_*/scratchpad_*) ─────
+
+  /** One memory in the shape the memory tools expect, or null when absent. */
+  getNeuron(id: string): {
+    id: string;
+    type: string;
+    content: string;
+    metadata: Record<string, unknown>;
+    confidence: number;
+    accessCount: number;
+    createdAt: string;
+    updatedAt: string;
+  } | null {
+    const row = this.memoryById(id);
+    if (!row) return null;
+    const entry = this.rowToEntry(row);
+    return {
+      id: entry.id,
+      type: row.memory_type,
+      content: entry.content,
+      metadata: entry.metadata ?? {},
+      confidence: entry.confidence,
+      accessCount: 0,
+      createdAt: entry.createdAt,
+      updatedAt: entry.updatedAt ?? entry.createdAt,
+    };
+  }
+
+  /** Rewrite a memory's content/confidence in place; a missing id is ignored. */
+  updateNeuron(
+    id: string,
+    content?: string,
+    metadata?: Record<string, unknown>,
+    confidence?: number,
+  ): void {
+    const row = this.memoryById(id);
+    if (!row) return;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE memories
+         SET content = ?, confidence = COALESCE(?, confidence),
+             abstraction_level = COALESCE(?, abstraction_level), updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        content ?? row.content,
+        confidence ?? null,
+        typeof metadata?.["abstraction"] === "string"
+          ? (metadata["abstraction"] as string)
+          : null,
+        now,
+        row.id,
+      );
+  }
+
+  /** Page through active memories, optionally narrowed to one scope. */
+  listAll(scope?: string, limit = 20, offset = 0): unknown[] {
+    const rows = (
+      scope === undefined
+        ? this.db
+            .prepare(
+              "SELECT * FROM memories WHERE is_active = 1 ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            )
+            .all(limit, offset)
+        : (() => {
+            const filter = scopeFilterSql([scope]);
+            return this.db
+              .prepare(
+                `SELECT * FROM memories WHERE is_active = 1
+                 AND (${filter.sql})
+                 ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+              )
+              .all(...filter.params, limit, offset);
+          })()
+    ) as MemoryRow[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      type: row.memory_type,
+      content: row.content,
+      scope: rowScope(row),
+      tags: parseTags(row.tags),
+      source: row.source ?? this.agentName,
+      confidence: row.confidence,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    }));
+  }
+
+  /** Ids of the memories a source wrote (dry run for anima_invalidate). */
+  dryRunInvalidateBySource(source: string): string[] {
+    const rows = this.db
+      .prepare("SELECT id FROM memories WHERE source = ? AND is_active = 1")
+      .all(source) as Array<{ id: number }>;
+    return rows.map((row) => String(row.id));
+  }
+
+  /** Zero the confidence of every memory a source wrote (anima_invalidate). */
+  invalidateBySource(source: string): number {
+    const result = this.db
+      .prepare(
+        "UPDATE memories SET confidence = 0, updated_at = ? WHERE source = ? AND is_active = 1",
+      )
+      .run(new Date().toISOString(), source);
+    return result.changes;
+  }
+
+  /** Link two memories already in this database; returns the synapse id. */
+  addSynapse(
+    sourceId: string,
+    targetId: string,
+    type: string,
+    weight = 1.0,
+    metadata: Record<string, unknown> = {},
+  ): string {
+    const from = Number.parseInt(sourceId, 10);
+    const to = Number.parseInt(targetId, 10);
+    if (Number.isNaN(from) || Number.isNaN(to)) {
+      throw new MemoryWriteError("dedicated store synapses require numeric memory ids");
+    }
+    this.insertSynapse({ sourceId: from, targetId: to, type, weight, metadata });
+    const row = this.db
+      .prepare("SELECT id FROM synapses WHERE source_id = ? AND target_id = ? AND type = ?")
+      .get(from, to, type) as { id: number } | null;
+    return row ? String(row.id) : "";
+  }
+
+  /** Every synapse touching this memory, in either direction. */
+  getSynapses(memoryId: string): Array<{
+    id: string;
+    sourceId: string;
+    targetId: string;
+    type: string;
+    weight: number;
+    metadata: Record<string, unknown>;
+  }> {
+    const id = Number.parseInt(memoryId, 10);
+    if (Number.isNaN(id)) return [];
+    const rows = this.db
+      .prepare("SELECT * FROM synapses WHERE source_id = ? OR target_id = ?")
+      .all(id, id) as Array<{
+      id: number;
+      source_id: number;
+      target_id: number;
+      type: string;
+      weight: number;
+      metadata: string;
+    }>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      sourceId: String(row.source_id),
+      targetId: String(row.target_id),
+      type: row.type,
+      weight: row.weight,
+      metadata: parseJsonObject(row.metadata),
+    }));
+  }
+
+  scratchpadSet(key: string, value: string): void {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO scratchpad (key, value, updated_at) VALUES (?, ?, ?)",
+      )
+      .run(key, value, new Date().toISOString());
+  }
+
+  scratchpadGet(key: string): {
+    key: string;
+    value: string | null;
+    updated_at: string | null;
+  } {
+    const row = this.db
+      .prepare("SELECT key, value, updated_at FROM scratchpad WHERE key = ?")
+      .get(key) as { key: string; value: string; updated_at: string } | null;
+    return row ?? { key, value: null, updated_at: null };
+  }
+
+  scratchpadDelete(key?: string): number {
+    const result =
+      key === undefined
+        ? this.db.prepare("DELETE FROM scratchpad").run()
+        : this.db.prepare("DELETE FROM scratchpad WHERE key = ?").run(key);
+    return result.changes;
+  }
+
+  // ── Internals ────────────────────────────────────────────────────────────
+
+  private memoryById(id: string): MemoryRow | null {
+    const numId = Number.parseInt(id, 10);
+    if (Number.isNaN(numId)) return null;
+    return (this.db
+      .prepare("SELECT * FROM memories WHERE id = ? AND is_active = 1")
+      .get(numId) as MemoryRow | null);
+  }
+
+  private keywordSearch(
+    query: string,
+    page: {
+      scopes?: readonly string[];
+      minConfidence?: number;
+      limit: number;
+      offset: number;
+    },
+  ): MemoryRow[] {
+    const words = query
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((word) => word.length > 1);
+    const where = ["is_active = 1"];
+    const params: Array<string | number> = [];
+    if (words.length > 0) {
+      where.push(`(${words.map(() => "LOWER(content) LIKE ?").join(" OR ")})`);
+      params.push(...words.map((word) => `%${word}%`));
+    }
+    if (page.scopes && page.scopes.length > 0) {
+      const filter = scopeFilterSql(page.scopes);
+      where.push(`(${filter.sql})`);
+      params.push(...filter.params);
+    }
+    if (page.minConfidence !== undefined) {
+      where.push("confidence >= ?");
+      params.push(page.minConfidence);
+    }
+    // Without keywords, recency is the only meaningful order.
+    const orderBy =
+      words.length > 0 ? "confidence DESC, updated_at DESC" : "updated_at DESC";
+    return this.db
+      .prepare(
+        `SELECT * FROM memories
+         WHERE ${where.join(" AND ")}
+         ORDER BY ${orderBy}
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, page.limit, page.offset) as MemoryRow[];
+  }
+
+  private rowToEntry(row: MemoryRow): AgentMemoryEntry {
+    return {
+      id: String(row.id),
+      content: row.content,
+      scope: rowScope(row),
+      tags: parseTags(row.tags),
+      confidence: row.confidence,
+      source: row.source ?? this.agentName,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      metadata: {
+        _dedicated_memory_type: row.memory_type,
+        abstraction: row.abstraction_level,
+      },
+    };
+  }
+}
+
+// ── Scope ↔ memory type mapping ─────────────────────────────────────────────
+
+const SCOPE_TO_TYPE: Record<string, string> = {
+  fact: "fact",
+  preference: "preference",
+  behavior: "behavior",
+  skill: "skill",
+  relationship: "relationship",
+  episode: "task",
+  observation: "reflection",
+  decision: "decision",
+  scent: "reflection",
+  private: "behavior",
+  scar: "reflection",
+  identity: "preference",
+  project: "task",
+  heartwood: "relationship",
+  growth_ring: "learning",
+  canopy: "reflection",
+  narrative: "reflection",
+};
+
+const TYPE_TO_SCOPE: Record<string, MemoryScope> = {
+  fact: "fact",
+  preference: "preference",
+  behavior: "behavior",
+  skill: "skill",
+  relationship: "relationship",
+  task: "episode",
+  learning: "observation",
+  reflection: "observation",
+  decision: "decision",
+  correction: "observation",
+};
+
+const MEMORY_SCOPES: ReadonlySet<string> = new Set(Object.keys(SCOPE_TO_TYPE));
+
+/** True when `value` is one of the contract's memory scopes. */
+export function isMemoryScope(value: string): value is MemoryScope {
+  return MEMORY_SCOPES.has(value);
+}
+
+/**
+ * The entry scope for a backend row: the exact scope the writer asked for, or
+ * the legacy many-to-one mapping for rows written before that column existed.
+ */
+function rowScope(row: { scope: string | null; memory_type: string }): MemoryScope {
+  return row.scope && isMemoryScope(row.scope)
+    ? row.scope
+    : memoryTypeToScope(row.memory_type);
+}
+
+export function scopeToMemoryType(scope: string): string {
+  return SCOPE_TO_TYPE[scope] ?? "reflection";
+}
+
+export function memoryTypeToScope(memoryType: string): MemoryScope {
+  return TYPE_TO_SCOPE[memoryType] ?? "observation";
+}
+
+/**
+ * SQL predicate selecting rows whose *reported* scope is one of `scopes`.
+ *
+ * A row carries its scope explicitly when the writer supplied one; otherwise it
+ * reports the scope `rowScope` derives from its legacy memory type. The CASE
+ * below restates that same rule, so a scoped query selects exactly the rows it
+ * reports as being in scope. Rewriting the filter through `scopeToMemoryType`
+ * would instead select rows that are reported under a *different* scope (a
+ * legacy `behavior` row leaking into a `private` page) or omit rows whose
+ * derived scope was requested (a legacy `reflection` row reported as
+ * `observation`).
+ */
+function scopeFilterSql(scopes: readonly string[]): {
+  sql: string;
+  params: string[];
+} {
+  const known = [...MEMORY_SCOPES];
+  const legacyMappings = Object.entries(TYPE_TO_SCOPE);
+  const legacyCase = legacyMappings.map(() => "WHEN ? THEN ?").join(" ");
+  const reportedScope = `(CASE WHEN scope IN (${known.map(() => "?").join(", ")})
+      THEN scope
+      ELSE CASE memory_type ${legacyCase} ELSE 'observation' END END)`;
+  return {
+    sql: `${reportedScope} IN (${scopes.map(() => "?").join(", ")})`,
+    params: [...known, ...legacyMappings.flat(), ...scopes],
+  };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** A value must survive JSON parsing and serialization without losing data. */
+export function parseComparableSynapseMetadata(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw !== "string") return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object") return undefined;
+
+    // Ignore only insignificant whitespace. Any other mismatch is uncertain:
+    // this also conservatively refuses some equivalent JSON spellings.
+    let compact = "";
+    let quoted = false;
+    let escaped = false;
+    for (const char of raw) {
+      if (quoted) {
+        compact += char;
+        if (escaped) escaped = false;
+        else if (char === "\\") escaped = true;
+        else if (char === '"') quoted = false;
+      } else if (char === '"') {
+        quoted = true;
+        compact += char;
+      } else if (!" \t\r\n".includes(char)) {
+        compact += char;
+      }
+    }
+    return JSON.stringify(parsed) === compact ? parsed as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseJsonObject(raw: string | null): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseTags(tags: string | null): string[] {
+  if (!tags) return [];
+  try {
+    return JSON.parse(tags);
+  } catch {
+    return [];
+  }
+}
+
+function statSyncSafe(path: string): number {
+  return statSync(path).size;
+}
