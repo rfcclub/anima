@@ -500,12 +500,16 @@ async function readDedicatedStoreRouting(
       }`,
     };
   }
-  if (typeof parsed !== "object" || parsed === null) {
+  // An empty file or one holding only comments loads as null, and a bare `memory:` key loads its block as null.
+  // Neither names a store, so both are "no dedicated store": classifying them "invalid" disabled the beam fallback
+  // of every room with such a config, silently (rfcclub/anima#746).
+  if (parsed === null || parsed === undefined) return { kind: "none" };
+  if (typeof parsed !== "object") {
     return { kind: "invalid", reason: `${configPath} is not a YAML object` };
   }
   const memory = (parsed as Record<string, unknown>)["memory"];
-  if (memory === undefined) return { kind: "none" };
-  if (typeof memory !== "object" || memory === null) {
+  if (memory === undefined || memory === null) return { kind: "none" };
+  if (typeof memory !== "object") {
     return { kind: "invalid", reason: `${configPath} has a non-object memory block` };
   }
   const dedicated = (memory as Record<string, unknown>)["dedicatedStore"];
