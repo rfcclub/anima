@@ -72,14 +72,12 @@ export class DefaultPromptAssembler implements PromptAssembler {
     const reserved = new Set(reserveScopes);
     const costs = blocks.map((block) => estimateTokens(formatBlock(block, format, includeEvidence)));
     const keptScopes = new Set<string>();
+    const cheapestAfter = reservationIndex(blocks, costs, reserved, tokenBudget);
     const heldBackFor = (index: number): number => {
       let held = 0;
       for (const scope of reserved) {
         if (scope === blocks[index].scope || keptScopes.has(scope)) continue;
-        let cheapest = Infinity;
-        for (let j = index + 1; j < blocks.length; j++) {
-          if (blocks[j].scope === scope && costs[j] <= tokenBudget) cheapest = Math.min(cheapest, costs[j]);
-        }
+        const cheapest = cheapestAfter(scope, index);
         if (cheapest !== Infinity) held += cheapest;
       }
       return held;
@@ -121,6 +119,28 @@ export class DefaultPromptAssembler implements PromptAssembler {
       warnings,
     };
   }
+}
+
+/**
+ * Returns the cost of the cheapest block of a reserved scope that comes after `index` and can fit the budget at all,
+ * or Infinity when there is none.
+ */
+export function reservationIndex(
+  blocks: readonly { scope: string }[],
+  costs: readonly number[],
+  reserved: ReadonlySet<string>,
+  budget: number
+): (scope: string, index: number) => number {
+  // suffix.get(scope)[i] is the cheapest fitting cost of that scope at position i or later.
+  const suffix = new Map<string, number[]>();
+  for (const scope of reserved) suffix.set(scope, new Array<number>(blocks.length + 1).fill(Infinity));
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const own = blocks[i].scope;
+    for (const [scope, cheapest] of suffix) {
+      cheapest[i] = scope === own && costs[i] <= budget ? Math.min(costs[i], cheapest[i + 1]) : cheapest[i + 1];
+    }
+  }
+  return (scope, index) => suffix.get(scope)?.[index + 1] ?? Infinity;
 }
 
 function formatBlock(

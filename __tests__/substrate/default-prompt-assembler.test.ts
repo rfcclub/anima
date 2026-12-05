@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test";
-import { DefaultPromptAssembler } from "../../src/substrate/default-prompt-assembler";
+import { DefaultPromptAssembler, reservationIndex } from "../../src/substrate/default-prompt-assembler";
 import type { SubstrateView, TurnContext, AgentDefaults } from "../../src/substrate/substrate-view";
 import type { RetrievalResult } from "../../src/substrate/substrate-adapter";
 
@@ -319,5 +319,45 @@ describe("DefaultPromptAssembler budget handling", () => {
     );
     expect(ctx.droppedScopes).toEqual(["values"]);
     expect(ctx.droppedBlocks).toBe(1);
+  });
+});
+
+describe("reservationIndex", () => {
+  test("finding the reserved candidates reads each block a bounded number of times", () => {
+    const count = 2000;
+    const reserved = new Set(["identity_core", "current_state"]);
+    let reads = 0;
+    const blocks = Array.from({ length: count }, (_, i) => ({
+      get scope() {
+        reads++;
+        return i === count - 1 ? "current_state" : "identity_core";
+      },
+    }));
+    const costs = blocks.map(() => 10);
+
+    const cheapestAfter = reservationIndex(blocks, costs, reserved, 2000);
+    for (let i = 0; i < count; i++) cheapestAfter("current_state", i);
+
+    expect(reads).toBeLessThanOrEqual(count * reserved.size * 2);
+  });
+
+  test("returns the same cheapest fitting cost as a direct scan", () => {
+    const scopes = ["identity_core", "current_state", "relationship"];
+    const reserved = new Set(["identity_core", "current_state"]);
+    let seed = 7;
+    const next = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    for (let round = 0; round < 200; round++) {
+      const length = next(12);
+      const blocks = Array.from({ length }, () => ({ scope: scopes[next(scopes.length)]! }));
+      const costs = blocks.map(() => 1 + next(120));
+      const budget = 1 + next(100);
+      const cheapestAfter = reservationIndex(blocks, costs, reserved, budget);
+      for (let i = 0; i < length; i++) {
+        for (const scope of reserved) {
+          const fitting = costs.filter((cost, j) => j > i && blocks[j]!.scope === scope && cost <= budget);
+          expect(cheapestAfter(scope, i)).toBe(fitting.length ? Math.min(...fitting) : Infinity);
+        }
+      }
+    }
   });
 });
