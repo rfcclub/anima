@@ -173,7 +173,7 @@ export function createHostPublish(deps: HostPublishDeps): (input: HostPublishInp
       }),
       commit: (treeHash) => createHostCommit(run, { iso: iso!, treeHash, base, issue: work.issue, workId: work.workId, kind }),
       recordBranch: (sha) => recordHostBranch(plain, { bare, branch: work.branch, sha }),
-      push: () => deps.publisher.pushHostStaged(work, input.guard),
+      push: () => deps.publisher.pushHostStaged(work, input.guard, kind === "revise" ? base : undefined),
       // A revise never reaches this call (runHostPublish returns after the push); it stays bound so the deps type
       // is the same for both kinds, as it was before a revise existed (#712).
       openDraftPr: (title: string, body: string) => deps.publisher.openDraftPr(work, { title, body }, input.guard),
