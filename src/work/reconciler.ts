@@ -623,7 +623,7 @@ export class Reconciler {
     for (const entry of store.dueOutbox(this.now())) {
       try {
         const status = await this.execute(entry);
-        if (status === "deferred") continue;
+        if (status === "deferred" || status === "handled") continue;
         store.completeOutbox(entry.key, status ?? "done");
       } catch (error) {
         store.retryOutbox(entry.key, this.now() + this.deps.config.retryBackoffMs, errorText(error));
@@ -632,7 +632,7 @@ export class Reconciler {
     }
   }
 
-  private async execute(entry: OutboxEntry): Promise<"superseded" | "deferred" | undefined> {
+  private async execute(entry: OutboxEntry): Promise<"superseded" | "deferred" | "handled" | undefined> {
     const { mesh, config, store } = this.deps;
     const work = store.getWork(entry.workId);
     if (!work) return;
@@ -927,22 +927,26 @@ export class Reconciler {
         if (!store.setDispatchBinding(entry.key, undefined, binding)) return "deferred";
       }
       validateDispatchBinding(binding, pinnedPort.enqueuer);
-      if (binding.jobId) {
-        const previous = await pinnedPort.getJob(binding.jobId);
-        validateDispatchJob(previous, binding, "revise", payload);
+      const readAndRecord = async (pinned: DispatchBinding) => {
+        if (!pinned.jobId) throw new Error("revise deferred: Mesh job ID unavailable");
+        const previous = await pinnedPort.getJob(pinned.jobId);
+        validateDispatchJob(previous, pinned, "revise", payload);
         if (previous.workRef !== input.workRef || !Array.isArray(previous.claims) ||
             !["queued", "reported", "completed", "expired"].includes(previous.state)) {
           throw new Error("revise deferred: previous Mesh job is inconsistent");
         }
-        recordRevise(binding.jobId);
-        return;
+        return store.completeVerifiedRevision(work, entry.key, payload, pinned) ? "handled" : "deferred";
+      };
+      if (binding.jobId) {
+        return await readAndRecord(binding);
       }
       const sent = await pinnedPort.enqueue({ ...input, idempotencyKey: binding.key });
       if (typeof sent.id !== "string" || !sent.id) throw new Error("revise deferred: Mesh job ID unavailable");
-      if (!store.setDispatchBinding(entry.key, binding, { ...binding, jobId: sent.id }, true)) {
+      const withId = { ...binding, jobId: sent.id };
+      if (!store.setDispatchBinding(entry.key, binding, withId, true)) {
         throw new Error("revise deferred: dispatch binding changed");
       }
-      recordRevise(sent.id);
+      return await readAndRecord(withId);
     }
   }
 

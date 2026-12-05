@@ -1172,6 +1172,110 @@ describe("current-head reconciliation", () => {
     const completed = store.listOutbox(workId).find((entry) => entry.purpose === "revise")!;
     expect(completed.status).toBe("done");
     expect((completed.payload as any).dispatchBinding.jobId).toBe(prior.id);
+    expect(store.listEvents(workId).filter((event) => event.kind === "revise-dispatched")).toHaveLength(1);
+  });
+
+  test("a replacement PR at the same head cannot claim the earlier PR's revision", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    github.reviewList = [review()];
+    mesh.failNext = "after";
+    await reconciler.tick();
+    const earlier = mesh.jobs("revise")[0]!;
+    expect(earlier.input.target.number).toBe(12);
+
+    const replacement = pr({ number: 13, url: "https://github.com/rfcclub/anima/pull/13" });
+    github.current = replacement;
+    github.pullRequest = async (_repo?: string, number?: number) => number === 12
+      ? pr({ state: "closed" }) : replacement;
+    expect((await reconciler.collectEvidence(workId)).ok).toBe(true);
+    store.setState(workId, "in-review");
+    clock += config.retryBackoffMs;
+    await reconciler.tick();
+    await reconciler.tick();
+
+    const row = store.listOutbox(workId).find((entry) => entry.purpose === "revise")!;
+    const revisions = store.listEvents(workId).filter((event) => event.kind === "revise-dispatched");
+    expect(revisions.some((event) => (event.detail as { number?: number }).number === 13)).toBe(false);
+    expect(mesh.jobs("revise")).toHaveLength(1);
+    expect(row.status).toBe("pending");
+    expect(row.lastError).toMatch(/identity/i);
+    expect((row.payload as any).dispatchBinding.jobId).toBe(earlier.id);
+  });
+
+  test("a revision lookup that temporarily fails recovers using the pinned job", async () => {
+    const { github, mesh, reconciler, restart } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    github.reviewList = [review()];
+    mesh.readError = new Error("job lookup temporarily unavailable");
+    await reconciler.tick();
+
+    const prior = mesh.jobs("revise")[0]!;
+    const pending = store.listOutbox(workId).find((entry) => entry.purpose === "revise")!;
+    expect(pending.status).toBe("pending");
+    expect(pending.lastError).toMatch(/temporarily unavailable/);
+    expect((pending.payload as any).dispatchBinding.jobId).toBe(prior.id);
+    expect(store.listEvents(workId).filter((event) => event.kind === "revise-dispatched")).toHaveLength(0);
+
+    mesh.readError = null;
+    clock += config.retryBackoffMs;
+    await restart().tick();
+    expect(mesh.jobs("revise")).toHaveLength(1);
+    expect(mesh.readJobIds.filter((id) => id === prior.id)).toHaveLength(2);
+    expect(store.listOutbox(workId).find((entry) => entry.purpose === "revise")!.status).toBe("done");
+    expect(store.listEvents(workId).filter((event) => event.kind === "revise-dispatched")).toHaveLength(1);
+  });
+
+  test("a returned revision with an inconsistent work reference remains pending", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    github.reviewList = [review()];
+    mesh.onGetJob = () => {
+      const revision = mesh.jobs("revise")[0];
+      if (revision) mesh.jobOverrides.set(revision.id, { workRef: "wrong-work" });
+    };
+    await reconciler.tick();
+
+    const pending = store.listOutbox(workId).find((entry) => entry.purpose === "revise")!;
+    expect(mesh.jobs("revise")).toHaveLength(1);
+    expect(pending.status).toBe("pending");
+    expect(pending.lastError).toMatch(/inconsistent/i);
+    expect(store.listEvents(workId).filter((event) => event.kind === "revise-dispatched")).toHaveLength(0);
+  });
+
+  test("a replacement outbox entry is not completed by an earlier revision lookup", async () => {
+    const { github, mesh, reconciler } = make();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    await reconciler.tick();
+    github.reviewList = [review()];
+    const key = `revise:${workId}@${HEAD1}`;
+    mesh.onGetJob = () => {
+      if (!mesh.jobs("revise").length) return;
+      mesh.onGetJob = null;
+      store.completeOutbox(key, "superseded");
+      store.recordPullRequest(workId, { number: 13, head: HEAD1, url: "https://github.com/rfcclub/anima/pull/13" });
+      store.enqueueOutbox({ key, workId, purpose: "revise", payload: {
+        repo: pr().repo, number: 13, head: HEAD1, bindingVersion: 1,
+      } });
+    };
+    await reconciler.tick();
+
+    const replacement = store.listOutbox(workId).find((entry) => entry.key === key)!;
+    expect((replacement.payload as { number: number }).number).toBe(13);
+    expect(replacement.status).toBe("pending");
+    expect(mesh.jobs("revise")).toHaveLength(1);
+    expect(store.listEvents(workId).filter((event) => event.kind === "revise-dispatched")).toHaveLength(0);
   });
 
   test("a superseded legacy revision remains unbound and pending on reactivation", async () => {
