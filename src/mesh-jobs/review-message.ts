@@ -3,7 +3,7 @@
  * queued review job asks the agent exactly what a manual review request does.
  */
 
-const MAX_DIFF_CHARS = 120_000;
+const MAX_DIFF_CHARS = 250_000;
 
 export interface ReviewMessageInput {
   agent: string;
