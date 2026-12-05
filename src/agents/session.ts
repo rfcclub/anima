@@ -755,6 +755,7 @@ export class AgentSession {
         const promptContext = assembler.assemble(view, {
           maxTokens: 2000,
           format: "markdown",
+          reserveScopes: view.turnContext.runtimeRequiredScopes,
         });
         if (promptContext.blocks.length > 0) {
           const section = promptContext.blocks
