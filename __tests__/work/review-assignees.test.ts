@@ -409,6 +409,8 @@ describe("the review job's eligible list", () => {
     // The proposed assignment is on the pending entry before Mesh ever answered, and no audit event is written yet.
     const pending = store.listOutbox(workId)[0]!;
     expect((pending.payload as { assignment?: unknown[] }).assignment).toHaveLength(2);
+    const originalSkipped = (pending.payload as { skipped: unknown[] }).skipped;
+    expect(originalSkipped.length).toBeGreaterThan(0);
     expect(store.listEvents(workId).filter((e) => e.kind === "review-assignment")).toHaveLength(0);
 
     // Readiness changes: everyone is busy now. The retry still sends the list the queue may already hold.
@@ -422,6 +424,8 @@ describe("the review job's eligible list", () => {
     expect(events).toHaveLength(1);
     expect((events[0]!.detail as { chosen: Array<{ meshId: string }> }).chosen.map((c) => c.meshId))
       .toEqual(firstAttempt.eligible);
+    expect((events[0]!.detail as { skipped: unknown[] }).skipped).toEqual(originalSkipped);
+    expect((store.listOutbox(workId)[0]!.payload as { skipped: unknown[] }).skipped).toEqual(originalSkipped);
     expect(store.listOutbox(workId).map((entry) => entry.status)).toEqual(["done"]);
   });
 

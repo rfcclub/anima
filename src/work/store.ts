@@ -18,6 +18,7 @@ import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from 
 import { isCleanStopStatus } from "./generated-excludes";
 import type { QuarantinedFile } from "./quarantine";
 import { rereviewNoticeKey } from "./rereview";
+import type { ReviewerChoice } from "./review-assignees";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -1179,6 +1180,47 @@ export class WorkStore {
 
   completeOutbox(key: string, status: "done" | "superseded" = "done"): void {
     this.db.run("UPDATE work_outbox SET status = ?, done_at = ?, last_error = NULL WHERE key = ? AND status = 'pending'", [status, this.stamp(), key]);
+  }
+
+  /** Record and finish a review only if its work and outbox entry survived the gateway read. */
+  completeVerifiedReview(input: {
+    expected: WorkRecord; eventSeq: number; key: string; target: { repo: string; number: number; head: string };
+    expectedPayload: unknown;
+    binding: DispatchBinding; assignment?: ReviewerChoice; authorMeshId: string | null; authorLogin: string | null;
+  }): boolean {
+    return this.db.transaction(() => {
+      const { expected, eventSeq, key, target, binding, assignment } = input;
+      const current = this.getWork(expected.workId);
+      if (!binding.jobId || !current || current.generation !== expected.generation || current.state !== expected.state ||
+          current.repo !== expected.repo || current.author !== expected.author || current.approvedDigest !== expected.approvedDigest ||
+          current.repo.toLowerCase() !== target.repo.toLowerCase() || current.prNumber !== target.number ||
+          current.prHead?.toLowerCase() !== target.head.toLowerCase() ||
+          (this.listEvents(expected.workId).at(-1)?.seq ?? 0) !== eventSeq) return false;
+      const entry = this.listOutbox(expected.workId).find((candidate) => candidate.key === key);
+      const payload = entry?.payload as {
+        repo?: string; number?: number; head?: string; bindingVersion?: number; dispatchBinding?: DispatchBinding;
+        assignment?: ReviewerChoice["chosen"]; skipped?: ReviewerChoice["skipped"];
+      } | undefined;
+      if (entry?.status !== "pending" || entry.purpose !== "review" ||
+          JSON.stringify(entry.payload) !== JSON.stringify(redact(input.expectedPayload)) ||
+          payload?.repo?.toLowerCase() !== target.repo.toLowerCase() || payload.number !== target.number ||
+          payload.head?.toLowerCase() !== target.head.toLowerCase() || payload.bindingVersion !== 1 ||
+          JSON.stringify(payload.dispatchBinding) !== JSON.stringify(binding) ||
+          (assignment && (JSON.stringify(payload.assignment) !== JSON.stringify(assignment.chosen) ||
+            JSON.stringify(payload.skipped ?? []) !== JSON.stringify(assignment.skipped)))) return false;
+      this.recordRereviewJob({
+        jobId: binding.jobId, repo: target.repo, number: target.number, head: target.head,
+        authorMeshId: input.authorMeshId, authorLogin: input.authorLogin,
+      });
+      const recorded = this.listEvents(expected.workId).some((event) =>
+        event.kind === "review-assignment" && (event.detail as { key?: string } | null)?.key === key);
+      if (assignment && !recorded) this.writeEvent(expected.workId, "review-assignment", {
+        head: target.head, number: target.number, chosen: assignment.chosen, skipped: assignment.skipped,
+        key, jobId: binding.jobId,
+      });
+      this.completeOutbox(key);
+      return true;
+    }).immediate();
   }
 
   /** Record a verified revision and complete only the outbox operation that requested it. */

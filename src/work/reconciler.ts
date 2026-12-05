@@ -636,6 +636,7 @@ export class Reconciler {
     const { mesh, config, store } = this.deps;
     const work = store.getWork(entry.workId);
     if (!work) return;
+    const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
     if (entry.purpose === "confirm") {
       const leftToEnqueuer: string[] = [];
       for (const jobId of (entry.payload as { jobIds: string[] }).jobIds) {
@@ -690,6 +691,7 @@ export class Reconciler {
       // The reviewers to ask are chosen by readiness, not left to a claim race over every configured reviewer
       // (rfcclub/anima#736). Nobody free means no job: the pending entry is retried on the next slide.
       const slots = payload.slots ?? Math.min(2, config.reviewers.length);
+      let expectedPayload = payload;
       // The choice is bound to this operation before Mesh is asked: the idempotency key is the same on every
       // attempt, so a retry must send the list the first attempt may already have delivered, never a fresh one.
       const persisted = payload.assignment ?? [];
@@ -702,24 +704,19 @@ export class Reconciler {
         if ((payload.dispatchBinding ?? payload.previousBinding) && !(payload.dispatchBinding ?? payload.previousBinding)?.jobId) {
           throw new Error("review deferred: prior reviewer assignment is unavailable");
         }
-        if (!store.setOutboxPayload(entry.key, payload, { ...payload, assignment: choice.chosen, skipped: choice.skipped })) {
+        const updated = { ...payload, assignment: choice.chosen, skipped: choice.skipped };
+        if (!store.setOutboxPayload(entry.key, payload, updated)) {
           return "deferred";
         }
+        expectedPayload = updated;
       }
       const high = await this.highPriority(payload.repo, payload.number);
-      const recordReview = (jobId: string, assignment?: ReviewerChoice) => {
-        store.recordRereviewJob({
-          jobId, repo: payload.repo, number: payload.number, head: payload.head,
+      const recordReview = (binding: DispatchBinding, assignment?: ReviewerChoice): "handled" | "deferred" =>
+        store.completeVerifiedReview({
+          expected: work, eventSeq, key: entry.key, target: payload, expectedPayload, binding, assignment,
           authorMeshId: config.authorMeshIdByAgent?.[work.author] ?? config.authorMeshIds[0] ?? null,
           authorLogin: this.authorActorFor(work),
-        });
-        const recorded = store.listEvents(work.workId).some((event) =>
-          event.kind === "review-assignment" && (event.detail as { key?: string } | null)?.key === entry.key);
-        if (assignment && !recorded) store.appendEvent(work.workId, "review-assignment", {
-          head: payload.head, number: payload.number, chosen: assignment.chosen, skipped: assignment.skipped,
-          key: entry.key, jobId,
-        });
-      };
+        }) ? "handled" : "deferred";
       const priorChoice = (job: MeshJobDetails): ReviewerChoice | undefined => {
         const eligible = job.eligible ?? [];
         return persisted.length > 0 && eligible.length === chosen.length && eligible.every((id, i) => id === chosen[i])
@@ -786,6 +783,7 @@ export class Reconciler {
       }
       if (!stored) {
         if (!store.setDispatchBinding(entry.key, undefined, binding)) return "deferred";
+        expectedPayload = { ...expectedPayload, dispatchBinding: binding };
         stored = binding;
       }
 
@@ -795,14 +793,14 @@ export class Reconciler {
         if (typeof sent.id !== "string" || !sent.id) throw new Error("review deferred: Mesh job ID unavailable");
         const withId: DispatchBinding = { ...binding, jobId: sent.id };
         if (!store.setDispatchBinding(entry.key, binding, withId, true)) throw new Error("review deferred: dispatch binding changed");
+        expectedPayload = { ...expectedPayload, dispatchBinding: withId };
         binding = withId;
         stored = withId;
-        if (!isReturn) { recordReview(sent.id, choice); return; }
+        if (!isReturn) return recordReview(withId, choice);
       } else if (!isReturn) {
         const existing = await port.getJob(binding.jobId);
         validateDispatchJob(existing, binding, "review", payload);
-        recordReview(binding.jobId, priorChoice(existing));
-        return;
+        return recordReview(binding, priorChoice(existing));
       }
 
       const prior = await port.getJob(binding.jobId!);
@@ -825,18 +823,21 @@ export class Reconciler {
       if (pr.state !== "open" || pr.merged || !current || current.generation !== work.generation || current.state !== work.state ||
           current.prNumber !== payload.number || current.prHead?.toLowerCase() !== payload.head.toLowerCase()) return "superseded";
       if (pr.headSha.toLowerCase() !== payload.head.toLowerCase()) return "deferred";
-      if (usable) { recordReview(binding.jobId!, priorChoice(prior)); return; }
+      if (usable) return recordReview(binding, priorChoice(prior));
       const firstReplacement = `review:work:${entry.key.slice("review:".length)}`;
       const replacementKey = payload.dispatchBinding == null ? firstReplacement
         : `${firstReplacement}:after:${createHash("sha256").update(binding.key).digest("hex").slice(0, 24)}`;
       const replacement: DispatchBinding = { version: 1, producer: port.enqueuer, key: replacementKey };
       if (!store.setDispatchBinding(entry.key, stored, replacement)) return "deferred";
+      expectedPayload = { ...expectedPayload, dispatchBinding: replacement };
       const sent = await port.enqueue({ ...input, idempotencyKey: replacement.key });
       if (typeof sent.id !== "string" || !sent.id) throw new Error("review deferred: Mesh job ID unavailable");
-      if (!store.setDispatchBinding(entry.key, replacement, { ...replacement, jobId: sent.id }, true)) {
+      const withId = { ...replacement, jobId: sent.id };
+      if (!store.setDispatchBinding(entry.key, replacement, withId, true)) {
         throw new Error("review deferred: replacement binding changed");
       }
-      recordReview(sent.id, choice);
+      expectedPayload = { ...expectedPayload, dispatchBinding: withId };
+      return recordReview(withId, choice);
     } else if (entry.purpose === "revise") {
       const pinned = config.authorMeshIdByAgent?.[work.author];
       if (config.authorMeshIdByAgent && !pinned) throw new Error("revise refused: the work's author has no mesh ID");
