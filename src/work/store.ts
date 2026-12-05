@@ -960,6 +960,38 @@ export class WorkStore {
     }).immediate();
   }
 
+  /**
+   * Moves a work blocked only because a fallback push's commit was not yet the pull request head back to review once
+   * that pull request carries exactly that commit (rfcclub/anima#726). `expected` is the work as read before GitHub
+   * answered, and the transaction reads it again and changes nothing unless it is still blocked with the same reason,
+   * author and generation. The pushed commit is written as the recorded head: unlike an author-mismatch recovery this
+   * block was written before the head was recorded. The pull request, the state, the audit event and the review
+   * operation are committed together, so a crash cannot leave the work in review without its review queued.
+   */
+  recoverFallbackHead(input: {
+    expected: Pick<WorkRecord, "workId" | "state" | "blockedReason" | "author" | "generation" | "prHead">;
+    pushed: string;
+    pr: { number: number; head: string; url: string };
+    review: { key: string; payload: unknown };
+  }): boolean {
+    return this.db.transaction((): boolean => {
+      const { expected } = input;
+      const work = this.getWork(expected.workId);
+      // The work as read before GitHub answered is still the blocked work this recovery was decided for.
+      if (!work || work.state !== "blocked" || work.blockedReason !== expected.blockedReason ||
+          work.author !== expected.author || work.generation !== expected.generation ||
+          work.prHead?.toLowerCase() !== expected.prHead?.toLowerCase() ||
+          input.pr.head.toLowerCase() !== input.pushed.toLowerCase()) {
+        return false;
+      }
+      this.recordPullRequest(work.workId, input.pr);
+      this.setState(work.workId, "in-review");
+      this.writeEvent(work.workId, "fallback-head-recovered", { number: input.pr.number, head: input.pr.head });
+      this.enqueueOutbox({ key: input.review.key, workId: work.workId, purpose: "review", payload: input.review.payload });
+      return true;
+    }).immediate();
+  }
+
   // ---- pull request and outbox -------------------------------------------------
 
   recordPullRequest(workId: string, pr: { number: number; head: string; url: string }): void {

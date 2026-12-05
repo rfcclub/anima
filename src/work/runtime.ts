@@ -51,7 +51,7 @@ export interface WorkRuntimeDeps {
     stopCause: StopCause;
     guard?: () => void;
     settledGuard?: () => Promise<void>;
-  }) => Promise<{ published: boolean; reason?: string }>;
+  }) => Promise<{ published: boolean; reason?: string; pushedSha?: string }>;
   /**
    * The agents the process records as working right now (a claim being run, a session open). It is the reconciler's
    * readiness signal (rfcclub/anima#736): a busy reviewer is skipped, and a busy change-request holder keeps a

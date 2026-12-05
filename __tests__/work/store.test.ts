@@ -296,6 +296,59 @@ describe("events", () => {
   });
 });
 
+describe("fallback head recovery (rfcclub/anima#726)", () => {
+  const PUSHED = "c".repeat(40);
+  const OLD = "a".repeat(40);
+  const blocked = (s: WorkStore) => {
+    const w = create(s).work;
+    s.recordPullRequest(w.workId, { number: 12, head: OLD, url: "https://github.com/rfcclub/anima/pull/12" });
+    s.setState(w.workId, "blocked", "publish fallback produced no verified pull request: publish fallback head not visible: pushed " + PUSHED + ", GitHub head " + OLD);
+    return s.getWork(w.workId)!;
+  };
+  const input = (expected: ReturnType<typeof blocked>) => ({
+    expected,
+    pushed: PUSHED,
+    pr: { number: 12, head: PUSHED, url: "https://github.com/rfcclub/anima/pull/12" },
+    review: { key: "review:" + expected.workId + ":12@" + PUSHED, payload: { repo: "rfcclub/anima", number: 12, head: PUSHED } },
+  });
+
+  test("a blocked work recovers once its pull request head is the pushed commit", () => {
+    const s = open();
+    const expected = blocked(s);
+    expect(s.recoverFallbackHead(input(expected))).toBe(true);
+    const w = s.getWork(expected.workId)!;
+    expect([w.state, w.prHead, w.blockedReason]).toEqual(["in-review", PUSHED, null]);
+    expect(s.listEvents(expected.workId).some((e) => e.kind === "fallback-head-recovered")).toBe(true);
+    expect(s.listOutbox(expected.workId).map((e) => e.key)).toEqual(["review:" + expected.workId + ":12@" + PUSHED]);
+  });
+
+  test("a work whose state or reason changed after the read is left alone", () => {
+    const s = open();
+    const expected = blocked(s);
+    s.setState(expected.workId, "blocked", "something else entirely");
+    expect(s.recoverFallbackHead(input(expected))).toBe(false);
+    expect(s.getWork(expected.workId)!.state).toBe("blocked");
+    expect(s.listOutbox(expected.workId)).toEqual([]);
+  });
+
+  test("a pull request head that is not the pushed commit is not recovered", () => {
+    const s = open();
+    const expected = blocked(s);
+    const bad = input(expected);
+    bad.pr = { ...bad.pr, head: "b".repeat(40) };
+    expect(s.recoverFallbackHead(bad)).toBe(false);
+    expect(s.getWork(expected.workId)!.state).toBe("blocked");
+  });
+
+  test("a work that is no longer blocked does not recover twice", () => {
+    const s = open();
+    const expected = blocked(s);
+    expect(s.recoverFallbackHead(input(expected))).toBe(true);
+    expect(s.recoverFallbackHead(input(expected))).toBe(false);
+    expect(s.listOutbox(expected.workId).length).toBe(1);
+  });
+});
+
 describe("database path", () => {
   test("ANIMA_WORK_DB wins", () => {
     expect(resolveWorkDbPath({ ANIMA_WORK_DB: "/x/y.db", NODE_ENV: "test" })).toBe("/x/y.db");
