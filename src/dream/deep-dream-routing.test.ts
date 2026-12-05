@@ -94,6 +94,27 @@ describe("deep-dream store routing (#746)", () => {
     expect(warnLines.join("\n")).toContain("unreadable dedicated store routing");
   });
 
+  test.each([
+    ["a YAML sequence at the top level", "[]\n", /not a YAML mapping/],
+    ["a memory block that is a sequence", "memory: []\n", /non-object memory block/],
+    ["a memory block that is a scalar", "memory: x\n", /non-object memory block/],
+  ])("wrong-shaped config (%s) is invalid, not none", async (_label, content, reason) => {
+    writeFileSync(join(room, "config.yaml"), content as string);
+
+    const { lines } = await (async () => {
+      const collected: string[] = [];
+      const original = console.warn;
+      console.warn = (...a: unknown[]) => { collected.push(a.map(String).join(" ")); };
+      try {
+        await new DeepDream().readAgentBeams(room, ["2026-12-04"]);
+      } finally { console.warn = original; }
+      return { lines: collected };
+    })();
+
+    // The stability check accepts a static wrong-shaped file, so the refusal must be the shape, not a mid-write.
+    expect(lines.join("\n")).toMatch(reason as RegExp);
+  });
+
   test("a config that really declares a broken dedicated store is still refused", async () => {
     // The guard this issue must not weaken: a routing that names a store but cannot be trusted still warns and
     // returns nothing, so a retired store is not resurrected.

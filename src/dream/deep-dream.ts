@@ -478,6 +478,11 @@ type DedicatedStoreRouting =
  * that declares `memory.dedicatedStore` but cannot be parsed or lacks a usable
  * `dbPath` reports `invalid` instead of quietly meaning "not routed".
  */
+/** A plain YAML mapping: not null, and not a sequence or scalar that merely has typeof "object". */
+function isMapping(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /**
  * Whether `text` is what the file holds right now. A second read that disagrees means the first one landed inside a
  * write, so the caller must fail closed instead of acting on a document half on disk (rfcclub/anima#746 review).
@@ -525,8 +530,8 @@ async function readDedicatedStoreRouting(
     }
     return { kind: "none" };
   }
-  if (typeof parsed !== "object") {
-    return { kind: "invalid", reason: `${configPath} is not a YAML object` };
+  if (!isMapping(parsed)) {
+    return { kind: "invalid", reason: `${configPath} is not a YAML mapping` };
   }
   const memory = (parsed as Record<string, unknown>)["memory"];
   if (memory === null) {
@@ -537,12 +542,12 @@ async function readDedicatedStoreRouting(
     return { kind: "none" };
   }
   if (memory === undefined) return { kind: "none" };
-  if (typeof memory !== "object") {
+  if (!isMapping(memory)) {
     return { kind: "invalid", reason: `${configPath} has a non-object memory block` };
   }
   const dedicated = (memory as Record<string, unknown>)["dedicatedStore"];
   if (dedicated === undefined) return { kind: "none" };
-  if (typeof dedicated !== "object" || dedicated === null) {
+  if (!isMapping(dedicated)) {
     return { kind: "invalid", reason: `${configPath} has a non-object memory.dedicatedStore` };
   }
   const owner = (dedicated as Record<string, unknown>)["agent"];
