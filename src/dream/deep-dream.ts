@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { join, dirname } from "node:path";
+import { basename, join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { Database } from "bun:sqlite";
 import yaml from "js-yaml";
@@ -37,6 +37,9 @@ export interface CrossAgentLink {
  * Cross-agent links are written LAST, after all per-agent processing.
  */
 export class DeepDream {
+  /** Use the host's path rules; injectable to exercise both native path styles. */
+  constructor(private readonly roomBasename: typeof basename = basename) {}
+
   /**
    * Run the deep dream for all agents under `roomsDir`.
    * Never throws. Failures are logged and swallowed per agent.
@@ -186,8 +189,8 @@ export class DeepDream {
     if (allBeams.length > 0) return allBeams;
 
     // Phase 2: Fallback — read recent memories from the agent's store
-    const agentName = agentDir.split("/").pop() ?? "";
-    const routing = await readDedicatedStoreRouting(agentDir);
+    const agentName = this.roomBasename(agentDir);
+    const routing = await readDedicatedStoreRouting(agentDir, agentName);
     if (routing.kind === "dedicated") {
       return this.readDedicatedMemoriesAsBeams(routing.dbPath, agentName, dates);
     }
@@ -477,6 +480,7 @@ type DedicatedStoreRouting =
  */
 async function readDedicatedStoreRouting(
   agentDir: string,
+  agentName: string,
 ): Promise<DedicatedStoreRouting> {
   const configPath = join(agentDir, "config.yaml");
   if (!existsSync(configPath)) return { kind: "none" };
@@ -508,6 +512,15 @@ async function readDedicatedStoreRouting(
   if (dedicated === undefined) return { kind: "none" };
   if (typeof dedicated !== "object" || dedicated === null) {
     return { kind: "invalid", reason: `${configPath} has a non-object memory.dedicatedStore` };
+  }
+  const owner = (dedicated as Record<string, unknown>)["agent"];
+  if (typeof owner !== "string" || owner.length === 0 || owner !== agentName) {
+    return { kind: "invalid", reason: `${configPath} has a mismatched memory.dedicatedStore.agent` };
+  }
+  const identity = (parsed as Record<string, unknown>)["identity"];
+  if (identity !== undefined && (typeof identity !== "object" || identity === null ||
+    (identity as Record<string, unknown>)["name"] !== owner)) {
+    return { kind: "invalid", reason: `${configPath} has a mismatched identity.name` };
   }
   const dbPath = (dedicated as Record<string, unknown>)["dbPath"];
   if (typeof dbPath !== "string" || dbPath.length === 0) {
