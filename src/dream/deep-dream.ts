@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat as statFile, writeFile } from "node:fs/promises";
 import { basename, join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { Database } from "bun:sqlite";
@@ -487,9 +487,14 @@ function isMapping(value: unknown): value is Record<string, unknown> {
  * Whether `text` is what the file holds right now. A second read that disagrees means the first one landed inside a
  * write, so the caller must fail closed instead of acting on a document half on disk (rfcclub/anima#746 review).
  */
-async function stableRead(configPath: string, text: string): Promise<boolean> {
+async function stableRead(configPath: string, text: string, mtimeMs: number): Promise<boolean> {
   try {
-    return (await readFile(configPath, "utf-8")) === text;
+    const again = await readFile(configPath, "utf-8");
+    const stat = await statFile(configPath);
+    // Both the bytes and the modification time must agree. Comparing bytes alone would accept a file that was
+    // rewritten and then restored to its old text between the two reads, which is exactly the mid-write case the
+    // check exists for (rfcclub/anima#761 review, aura).
+    return again === text && stat.mtimeMs === mtimeMs;
   } catch {
     // Gone or unreadable: not a stable empty document, whatever it was when first read.
     return false;
@@ -504,8 +509,10 @@ async function readDedicatedStoreRouting(
   if (!existsSync(configPath)) return { kind: "none" };
 
   let text: string;
+  let mtimeMs: number;
   let parsed: unknown;
   try {
+    mtimeMs = (await statFile(configPath)).mtimeMs;
     text = await readFile(configPath, "utf-8");
     // Explicit core schema: local room configs are plain YAML data, and the
     // default loader must never be able to construct arbitrary objects.
@@ -525,7 +532,7 @@ async function readDedicatedStoreRouting(
   // file in place, so an empty read can also be a document caught mid-write. `stableEmpty` tells those apart and fails
   // closed on the second: taking the legacy branch then could read a pre-retirement store that is still on disk.
   if (parsed === null || parsed === undefined) {
-    if (!(await stableRead(configPath, text))) {
+    if (!(await stableRead(configPath, text, mtimeMs))) {
       return { kind: "invalid", reason: `${configPath} changed while it was read (a write in progress)` };
     }
     return { kind: "none" };
@@ -536,7 +543,7 @@ async function readDedicatedStoreRouting(
   const memory = (parsed as Record<string, unknown>)["memory"];
   if (memory === null) {
     // A bare `memory:` key is a truncated document just as easily as a deliberate one: same stability check.
-    if (!(await stableRead(configPath, text))) {
+    if (!(await stableRead(configPath, text, mtimeMs))) {
       return { kind: "invalid", reason: `${configPath} changed while it was read (a write in progress)` };
     }
     return { kind: "none" };

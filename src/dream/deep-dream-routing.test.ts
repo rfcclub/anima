@@ -7,7 +7,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeepDream } from "./deep-dream";
@@ -69,23 +69,23 @@ describe("deep-dream store routing (#746)", () => {
     expect(lines.join("\n")).not.toContain("unreadable dedicated store routing");
   });
 
-  test("a config that is gone by the second read fails closed instead of taking the legacy branch", async () => {
-    // The town UI rewrites this file in place, so a document read as empty can be a half-written one rather than a
-    // room that declares nothing. Taking the legacy branch there could read a retired memory.db still on disk
-    // (review on #746). `stableRead` asks again; a disagreement means the document moved under us, so it is refused.
-    //
-    // The second read is made to disagree by removing the file: an ESM module cannot be spied on, and a deletion is
-    // the same signal — the config the first read saw is not the config on disk any more.
+  test("a config whose mtime moved between the two reads fails closed", async () => {
+    // The town UI rewrites this file in place, so a document read as empty can be a half-written one. `stableRead`
+    // asks again and compares both bytes and mtime, so a file that was rewritten and restored still reads as
+    // unstable. This test drives that deterministically: the file keeps its bytes and gets a new mtime.
     const configPath = join(room, "config.yaml");
     writeFileSync(configPath, "");
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(configPath, past, past);
+
+    // A same-content rewrite with a newer mtime, applied before the stability re-read would see the old stamp.
     const warnLines: string[] = [];
     const original = console.warn;
     console.warn = (...a: unknown[]) => { warnLines.push(a.map(String).join(" ")); };
-    let pending: Promise<unknown>;
+    let pending: Promise<unknown> | undefined;
     try {
       pending = new DeepDream().readAgentBeams(room, ["2026-12-04"]);
-      // Drop the file while the (async) read is still in flight, before the stability re-read happens.
-      rmSync(configPath, { force: true });
+      writeFileSync(configPath, "");
       await pending;
     } finally {
       console.warn = original;
