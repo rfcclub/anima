@@ -69,6 +69,8 @@ export interface MigrationReport {
   scanned: number;
   inserted: number;
   skipped: number;
+  /** NULL sources filled on matching active rows (zero on a dry run). */
+  sourcesBackfilled: number;
   /** Synapses now present in the dedicated backend (0 on a dry run). */
   synapses: number;
   /** Synapses whose endpoints or payload could not be faithfully migrated. */
@@ -95,6 +97,8 @@ interface SourceNeuron {
   scope: string;
   tags: string[];
   source: string;
+  /** Actual source from the source row; excludes the insertion fallback. */
+  explicitSource: string | null;
   confidence: number;
   createdAt: string;
   updatedAt: string;
@@ -167,6 +171,7 @@ export function readSourceNeurons(db: Database, defaultSource: string): SourceNe
     scope: row.scope ?? memoryTypeToScope(row.type ?? "observation"),
     tags: parseTags(row.tags),
     source: row.source ?? defaultSource,
+    explicitSource: typeof row.source === "string" && row.source.length > 0 ? row.source : null,
     confidence: typeof row.confidence === "number" ? row.confidence : 0.5,
     createdAt: row.created_at ?? now,
     updatedAt: row.updated_at ?? row.created_at ?? now,
@@ -321,6 +326,7 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
     scanned: neurons.length,
     inserted: 0,
     skipped: 0,
+    sourcesBackfilled: 0,
     synapses: 0,
     applied: options.apply === true,
     // recall() in the dedicated store only runs keyword search.
@@ -364,6 +370,9 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
         const existing = store.findIdByContent(neuron.content);
         if (existing !== undefined) {
           report.skipped++;
+          if (neuron.explicitSource !== null && store.backfillSource(existing, neuron.explicitSource)) {
+            report.sourcesBackfilled++;
+          }
           if (neuron.id !== null) idBySourceId.set(neuron.id, existing);
           continue;
         }
@@ -418,6 +427,7 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
         from,
         stamp,
         store,
+        report,
         hasNeuronTable,
         defaultSource,
         beforeVerify: options.beforeVerify,
@@ -445,6 +455,7 @@ function retireSource(args: {
   from: string;
   stamp: string;
   store: DedicatedEpisodicStore;
+  report: MigrationReport;
   hasNeuronTable: boolean;
   defaultSource: string;
   beforeVerify?: () => void;
@@ -492,8 +503,16 @@ function retireSource(args: {
     for (const neuron of final.neurons) {
       if (neuron.id !== null) contentById.set(neuron.id, neuron.content);
     }
+    let finalSourcesBackfilled = 0;
     try {
       store.transaction(() => {
+        for (const neuron of final.neurons) {
+          if (neuron.explicitSource === null) continue;
+          const id = store.findIdByContent(neuron.content);
+          if (id !== undefined && store.backfillSource(id, neuron.explicitSource)) {
+            finalSourcesBackfilled++;
+          }
+        }
         for (const synapse of final.synapses) {
           if (!synapse.weightComparable) {
             throw new SynapseWeightError(JSON.stringify([synapse.sourceId, synapse.targetId, synapse.type]));
@@ -547,6 +566,7 @@ function retireSource(args: {
       }
       throw error;
     }
+    args.report.sourcesBackfilled += finalSourcesBackfilled;
 
     // Nothing may commit between this snapshot and the rename: the fence is
     // still held, so a writer here is refused rather than lost.

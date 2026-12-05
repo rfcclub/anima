@@ -482,6 +482,15 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return row?.id;
   }
 
+  /** Fill missing provenance on this active row without changing existing sources. */
+  backfillSource(id: number, source: string): boolean {
+    if (source.length === 0) return false;
+    const result = this.db
+      .prepare("UPDATE memories SET source = ? WHERE id = ? AND is_active = 1 AND source IS NULL")
+      .run(source, id);
+    return result.changes === 1;
+  }
+
   /** True when the dedicated backend holds this exact content in an active row. */
   contentExists(content: string): boolean {
     const row = this.db
