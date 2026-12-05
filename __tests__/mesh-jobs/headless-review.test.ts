@@ -128,10 +128,11 @@ describe("headless PR review talk", () => {
           expect(typeof stored.getSession(String(records[0]!.sessionId))?.ended).toBe("string");
         } finally { stored.close(); }
       }
-      expect(bodies).toHaveLength(2);
+      // Each turn asks once, then asks once more to post the review because the fixture never posts it.
+      expect(bodies).toHaveLength(4);
       expect(bodies[0]!.prompt_cache_key).toMatch(/^[0-9a-f]{64}$/);
-      expect(bodies[1]!.prompt_cache_key).toBe(bodies[0]!.prompt_cache_key);
-      const second = JSON.stringify(bodies[1]);
+      expect(bodies[2]!.prompt_cache_key).toBe(bodies[0]!.prompt_cache_key);
+      const second = JSON.stringify(bodies[2]);
       expect(second).toContain("SECOND_REVIEW_ONLY");
       expect(second).toContain("Headless PR review");
       expect(second).toContain("Iron Will");
@@ -248,7 +249,8 @@ describe("headless PR review talk", () => {
       const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
       expect({ code, stderr: code === 0 ? "" : stderr }).toEqual({ code: 0, stderr: "" });
       expect(stdout).toContain("Denied tool observed.");
-      expect(bodies).toHaveLength(2);
+      // The denied call, the final answer, then one re-ask to post the review.
+      expect(bodies).toHaveLength(3);
       expect(JSON.stringify(bodies[1])).toContain("not in allowedTools");
       expect(existsSync(marker)).toBe(false);
     } finally {
