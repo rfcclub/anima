@@ -400,7 +400,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     const result = this.db
       .prepare(
         `INSERT INTO memories (memory_type, content, confidence, tags, source, abstraction_level, scope, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'migrated', ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, 'direct', ?, ?, ?)`,
       )
       .run(
         record.memoryType,
@@ -544,6 +544,10 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
   ): void {
     const row = this.memoryById(id);
     if (!row) return;
+    const abstraction = metadata?.["abstraction"];
+    if (typeof abstraction === "string" && !["direct", "summarized", "condensed"].includes(abstraction)) {
+      throw new Error("unsupported abstraction level");
+    }
     const now = new Date().toISOString();
     this.db
       .prepare(
@@ -555,9 +559,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
       .run(
         content ?? row.content,
         confidence ?? null,
-        typeof metadata?.["abstraction"] === "string"
-          ? (metadata["abstraction"] as string)
-          : null,
+        typeof abstraction === "string" ? abstraction : null,
         now,
         row.id,
       );

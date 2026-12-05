@@ -56,7 +56,7 @@ describe("createDedicatedHindsightSink", () => {
     const recalled = await store.recall("ferry");
     expect(recalled).toHaveLength(1);
     expect(recalled[0]!.content).toBe("the ferry runs at dawn");
-    expect(recalled[0]!.source).toBe("hindsight:h1");
+    expect(recalled[0]!.source).toBe("hindsight:fixture-bank:h1");
     expect(recalled[0]!.tags).toEqual(["hindsight", "experience", "episodic", "migrated"]);
 
     const stats = store.stats();
@@ -95,7 +95,7 @@ describe("createDedicatedHindsightSink", () => {
       metadata: {},
     });
 
-    expect([...sink.existing().keys()]).toEqual(["h9"]);
+    expect([...sink.existing("fixture-bank").keys()]).toEqual(["h9"]);
   });
 
   test("a synced neuron keeps its exact scope, not the legacy memory type", async () => {

@@ -29,7 +29,7 @@ export interface NewNeuron {
 
 export interface SyncSink {
   /** hindsight id -> neuron id for neurons that already exist */
-  existing(): Map<string, string>;
+  existing(bank: string): Map<string, string>;
   addNeuron(n: NewNeuron): string;
   addSynapse(sourceId: string, targetId: string, type: string, weight: number, metadata: Record<string, unknown>): void;
   /** Run the whole write phase atomically; a throw must roll back every neuron and synapse written inside. */
@@ -61,6 +61,27 @@ export interface EntityPair {
   a: string;
   b: string;
   entity: string;
+}
+
+/** Resolve selected-bank sources, while preserving pre-bank legacy keys. */
+export function hindsightSourcesForBank(
+  sources: Iterable<readonly [string, string | number]>,
+  bank: string,
+): Map<string, string> {
+  const legacy = new Map<string, string>();
+  const qualified = new Map<string, string>();
+  const prefix = "hindsight:";
+  const bankPrefix = `${prefix}${bank}:`;
+  for (const [source, id] of sources) {
+    if (source.startsWith(bankPrefix)) {
+      qualified.set(source.slice(bankPrefix.length), String(id));
+    } else if (source.startsWith(prefix)) {
+      const legacyId = source.slice(prefix.length);
+      // A colon denotes a qualified source belonging to another bank.
+      if (legacyId && !legacyId.includes(":")) legacy.set(legacyId, String(id));
+    }
+  }
+  return new Map([...legacy, ...qualified]);
 }
 
 /** Normalize and split the entity field (comma string or list). */
@@ -147,7 +168,7 @@ export async function syncHindsightBank(opts: SyncOptions): Promise<SyncReport> 
   const factType = opts.factType ?? "experience";
   // Fetch everything before writing anything: a failed page leaves memory.db untouched.
   const items = await fetchAll(opts, factType);
-  const existing = opts.sink.existing();
+  const existing = opts.sink.existing(opts.bank);
 
   let skipped = 0;
   const fresh: Array<{ hid: string; text: string; entitiesRaw: string; entities: string[]; occurred: string }> = [];
@@ -183,9 +204,9 @@ export async function syncHindsightBank(opts: SyncOptions): Promise<SyncReport> 
           scope: opts.agent,
           content: f.text,
           tags: ["hindsight", factType, "episodic", "migrated"],
-          source: `hindsight:${f.hid}`,
+          source: `hindsight:${opts.bank}:${f.hid}`,
           confidence: 0.95,
-          metadata: { hindsight_id: f.hid, entities: f.entitiesRaw, fact_type: factType, occurred_at: f.occurred },
+          metadata: { hindsight_id: f.hid, bank: opts.bank, entities: f.entitiesRaw, fact_type: factType, occurred_at: f.occurred },
         });
         idByHid.set(f.hid, id);
       }

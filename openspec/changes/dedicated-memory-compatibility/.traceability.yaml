@@ -1,0 +1,29 @@
+scenarios:
+  - scenario: constrained-backend-writes-insert-an-imported-record
+    test: test/memory/dedicated-compatibility.test.ts
+    assertion: 'dedicated backend compatibility > strict backend accepts a migrated record'
+    status: passing
+  - scenario: constrained-backend-writes-apply-and-replay-a-migration
+    test: test/memory/dedicated-compatibility.test.ts
+    assertion: 'dedicated backend compatibility > strict backend accepts a migration and its replay'
+    status: passing
+  - scenario: constrained-backend-writes-validate-abstraction-updates
+    test: test/memory/dedicated-compatibility.test.ts
+    assertion: 'dedicated backend compatibility > strict backend accepts supported abstraction and rejects unsupported updates atomically'
+    status: passing
+  - scenario: bank-qualified-synchronization-recognize-existing-records
+    test: test/memory/dedicated-compatibility.test.ts
+    assertion: 'dedicated backend compatibility > bank-qualified record already in the dedicated backend is not inserted twice'
+    status: passing
+  - scenario: bank-qualified-synchronization-prefer-qualified-keys
+    test: test/memory/dedicated-compatibility.test.ts
+    assertion: 'dedicated backend compatibility > bank-qualified lookup helper supports both sink types and prefers qualified keys'
+    status: passing
+  - scenario: bank-qualified-synchronization-separate-qualified-banks
+    test: test/memory/dedicated-compatibility.test.ts
+    assertion: 'dedicated backend compatibility > bank-qualified sync keeps the same fact id distinct between banks'
+    status: passing
+  - scenario: bank-qualified-synchronization-preserve-legacy-keys
+    test: test/memory/dedicated-compatibility.test.ts
+    assertion: 'dedicated backend compatibility > bank-qualified lookup recognizes the selected bank and old unqualified keys'
+    status: passing

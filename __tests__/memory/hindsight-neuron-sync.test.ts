@@ -1,7 +1,7 @@
 import { test, expect, describe } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { entityPairs, syncHindsightBank, HindsightSyncError, type SyncSink } from "../../src/memory/hindsight-neuron-sync";
+import { entityPairs, hindsightSourcesForBank, syncHindsightBank, HindsightSyncError, type SyncSink } from "../../src/memory/hindsight-neuron-sync";
 
 const TOKEN = "SECRET-TOKEN-VALUE";
 
@@ -41,7 +41,7 @@ function memSink(initial: Record<string, string> = {}) {
       log.push(depth > 0 ? "neuron:in-tx" : "neuron:out-of-tx");
       const id = `n${neurons.length + 1}`;
       neurons.push({ id, source: n.source, content: n.content, type: n.type, scope: n.scope, tags: n.tags, metadata: n.metadata });
-      existing.set(n.source.replace(/^hindsight:/, ""), id);
+      existing.set(String(n.metadata.hindsight_id), id);
       return id;
     },
     addSynapse: (a, b, type, weight, metadata) => {
@@ -87,7 +87,7 @@ describe("syncHindsightBank", () => {
     const n = s.neurons[0]!;
     expect(n.type).toBe("hindsight-sync");
     expect(n.scope).toBe("cleo");
-    expect(n.source).toBe("hindsight:h1");
+    expect(n.source).toBe("hindsight:b:h1");
     expect(n.tags).toEqual(["hindsight", "experience", "episodic", "migrated"]);
     expect(n.metadata).toMatchObject({ hindsight_id: "h1", entities: "Foo, Bar", fact_type: "experience", occurred_at: "2026-10-27T12:00:00+00:00" });
     expect(s.synapses[0]).toMatchObject({ type: "co_entity", weight: 0.5, metadata: { entity: "foo" } });
@@ -159,7 +159,7 @@ describe("syncHindsightBank", () => {
     const s = memSink();
     const r = await syncHindsightBank({ ...base, fetchFn: fakeFetch([{ ...item("x", "numeric"), id: 42 }]).fn, sink: s.sink, apply: true });
     expect(r).toMatchObject({ created: 1, skipped: 0 });
-    expect(s.neurons[0]!.source).toBe("hindsight:42");
+    expect(s.neurons[0]!.source).toBe("hindsight:b:42");
   });
 
   test("Hindsight failure throws HindsightSyncError without the token and writes nothing", async () => {
@@ -188,6 +188,23 @@ describe("AnimaEntityStore sync helpers", () => {
     const n = store.getNeuron(id);
     expect(n?.type).toBe("hindsight-sync");
     store.close();
+  });
+
+  test("bank-qualified and legacy sources are selected from a real entity-store index", async () => {
+    const store = await openStore();
+    try {
+      const add = (source: string) => store.addNeuronRecord({
+        type: "hindsight-sync", scope: "fixture", content: source,
+        tags: [], source, confidence: 0.8, metadata: {},
+      });
+      const qualified = add("hindsight:first:same");
+      add("hindsight:second:other");
+      const legacy = add("hindsight:old");
+      const found = hindsightSourcesForBank(store.sourceIndex("hindsight:"), "first");
+      expect(found.get("same")).toBe(qualified);
+      expect(found.get("old")).toBe(legacy);
+      expect(found.has("other")).toBe(false);
+    } finally { store.close(); }
   });
 
   async function openStore() {
