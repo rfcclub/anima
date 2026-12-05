@@ -38,6 +38,7 @@ import {
   memoryTypeToScope,
   scopeToMemoryType,
   isHindsightSourceKey,
+  hindsightSourceKeysOverlap,
 } from "../src/memory/dedicated-episodic-store";
 
 export interface MigrationOptions {
@@ -281,14 +282,15 @@ function ambiguousSourceId(neurons: SourceNeuron[]): string | undefined {
 
 /** A source key cannot identify two different contents without operator input. */
 function ambiguousSourceKeys(neurons: SourceNeuron[]): number {
-  const contentBySource = new Map<string, string>();
+  const seen: Array<{ source: string; content: string }> = [];
   const conflicts = new Set<string>();
   for (const neuron of neurons) {
     const source = neuron.explicitSource;
     if (source === null || !isHindsightSourceKey(source)) continue;
-    const content = contentBySource.get(source);
-    if (content !== undefined && content !== neuron.content) conflicts.add(source);
-    else if (content === undefined) contentBySource.set(source, neuron.content);
+    if (seen.some((prior) => prior.content !== neuron.content && hindsightSourceKeysOverlap(prior.source, source))) {
+      conflicts.add(source);
+    }
+    seen.push({ source, content: neuron.content });
   }
   return conflicts.size;
 }
@@ -416,7 +418,7 @@ export function migrateAgentMemory(options: MigrationOptions): MigrationReport {
           inactiveConflicts++;
           continue;
         }
-        if (neuron.explicitSource !== null && isHindsightSourceKey(neuron.explicitSource) && store.sourceExists(neuron.explicitSource)) {
+        if (neuron.explicitSource !== null && store.hasHindsightSourceConflict(neuron.explicitSource)) {
           // Copying the same source onto a new row would make synchronization
           // ambiguous. Keep the original source database for reconciliation.
           report.sourceConflicts++;

@@ -21,7 +21,7 @@ scenarios:
     status: passing
   - scenario: preserve-explicitly-provided-provenance-an-existing-source-belongs-to-a-different-destination-row
     test: test/migration-source-provenance.test.ts
-    assertion: 'migration duplicate source provenance > reports a source mapped to another row and refuses to retire it'
+    assertion: 'migration duplicate source provenance > reports a source mapped to another row and refuses to retire it: hindsight-v2:["sample-bank","12345678-1234-4123-8123-123456789abc"]'
     status: passing
   - scenario: preserve-explicitly-provided-provenance-a-backfill-fails-during-trigger-handling
     test: test/migration-source-provenance.test.ts
@@ -29,5 +29,5 @@ scenarios:
     status: passing
   - scenario: preserve-explicitly-provided-provenance-source-records-disagree-about-a-hindsight-key
     test: test/migration-source-provenance.test.ts
-    assertion: 'migration duplicate source provenance > does not choose a provenance owner when source rows share a key with different content'
+    assertion: 'migration duplicate source provenance > does not choose a provenance owner when source rows share a key with different content: hindsight-v2:["sample-bank","12345678-1234-4123-8123-123456789abc"]'
     status: passing

@@ -10,3 +10,5 @@
 - [x] Preserve the original timestamp transactionally without disabling unrelated trigger behavior; roll back trigger changes on failure.
 - [x] Report provenance conflicts and refuse retirement while any mapping remains unresolved.
 - [x] Rerun focused and integration checks, build, and gates on the final diff.
+- [x] Cover legacy and versioned Hindsight keys in each conflict path, while retaining generic-source behavior.
+- [x] Refuse legacy/versioned aliases assigned to different rows, including late and trigger-created conflicts; accept equivalent aliases already on one row and keep separate banks distinct.

@@ -13,6 +13,7 @@ let from: string;
 let to: string;
 
 const sourceKey = "hindsight:sample-bank:12345678-1234-4123-8123-123456789abc";
+const versionedSourceKey = `hindsight-v2:${JSON.stringify(["sample-bank", "12345678-1234-4123-8123-123456789abc"])}`;
 
 function makeDatabases(source: string | null, destination: string | null): void {
   const sourceDb = new Database(from);
@@ -114,7 +115,7 @@ describe("migration duplicate source provenance", () => {
     check.close();
   });
 
-  test("reports a source mapped to another row and refuses to retire it", () => {
+  test.each([sourceKey, versionedSourceKey])("reports a source mapped to another row and refuses to retire it: %s", (sourceKey) => {
     makeDatabases(sourceKey, null);
     let db = new Database(to);
     db.prepare("INSERT INTO memories (memory_type, content, source) VALUES ('fact', 'newer content', ?)").run(sourceKey);
@@ -133,7 +134,7 @@ describe("migration duplicate source provenance", () => {
     db.close();
   });
 
-  test("refuses a provenance collision discovered at the final retirement fence", () => {
+  test.each([sourceKey, versionedSourceKey])("refuses a provenance collision discovered at the final retirement fence: %s", (sourceKey) => {
     makeDatabases(null, null);
     const db = new Database(to);
     db.prepare("INSERT INTO memories (memory_type, content, source) VALUES ('fact', 'newer content', ?)").run(sourceKey);
@@ -148,7 +149,7 @@ describe("migration duplicate source provenance", () => {
     expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "newer content", source: sourceKey }]);
   });
 
-  test("does not choose a provenance owner when source rows share a key with different content", () => {
+  test.each([sourceKey, versionedSourceKey])("does not choose a provenance owner when source rows share a key with different content: %s", (sourceKey) => {
     makeDatabases(sourceKey, null);
     let db = new Database(from);
     db.prepare("INSERT INTO neurons VALUES ('n2', 'fact', 'different content', ?)").run(sourceKey);
@@ -167,7 +168,7 @@ describe("migration duplicate source provenance", () => {
     db.close();
   });
 
-  test("does not insert a new row under a source key already owned by different content", () => {
+  test.each([sourceKey, versionedSourceKey])("does not insert a new row under a source key already owned by different content: %s", (sourceKey) => {
     makeDatabases(sourceKey, null);
     let db = new Database(from);
     db.exec("UPDATE neurons SET content = 'new source content' WHERE id = 'n1'");
@@ -179,6 +180,99 @@ describe("migration duplicate source provenance", () => {
     expect(result.sourceConflicts).toBeGreaterThan(0);
     expect(result.retireRefused).toBeDefined();
     expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "different destination content", source: sourceKey }]);
+  });
+
+  test.each([[sourceKey, versionedSourceKey], [versionedSourceKey, sourceKey]])(
+    "refuses the same Hindsight fact mapped across legacy and versioned keys: %s / %s", (incoming, existing) => {
+      makeDatabases(incoming, null);
+      const db = new Database(to);
+      db.prepare("INSERT INTO memories (memory_type, content, source) VALUES ('fact', 'other content', ?)").run(existing);
+      db.close();
+      const result = migrateAgentMemory({ from, to, apply: true, retire: true });
+      expect(result.sourceConflicts).toBeGreaterThan(0);
+      expect(result.retireRefused).toMatch(/provenance.*conflict/i);
+      expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "other content", source: existing }]);
+    },
+  );
+
+  test("refuses two source rows that encode the same fact with different key versions", () => {
+    makeDatabases(sourceKey, null);
+    const db = new Database(from);
+    db.prepare("INSERT INTO neurons VALUES ('n2', 'fact', 'different content', ?)").run(versionedSourceKey);
+    db.close();
+    const result = migrateAgentMemory({ from, to, apply: true, retire: true });
+    expect(result.applied).toBe(false);
+    expect(result.applyRefused).toMatch(/provenance.*conflict/i);
+    expect(rows()).toEqual([{ content: "synthetic content", source: null }]);
+  });
+
+  test("treats equivalent key versions already on the same row as unchanged", () => {
+    makeDatabases(sourceKey, versionedSourceKey);
+    const result = migrateAgentMemory({ from, to, apply: true });
+    expect(result.sourceConflicts).toBe(0);
+    expect(result.sourcesBackfilled).toBe(0);
+    expect(rows()).toEqual([{ content: "synthetic content", source: versionedSourceKey }]);
+  });
+
+  test("refuses an unqualified legacy key when a versioned key already owns that fact", () => {
+    makeDatabases("hindsight:12345678-1234-4123-8123-123456789abc", null);
+    const db = new Database(to);
+    db.prepare("INSERT INTO memories (memory_type, content, source) VALUES ('fact', 'other content', ?)").run(versionedSourceKey);
+    db.close();
+    const result = migrateAgentMemory({ from, to, apply: true, retire: true });
+    expect(result.sourceConflicts).toBeGreaterThan(0);
+    expect(result.retireRefused).toBeDefined();
+    expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "other content", source: versionedSourceKey }]);
+  });
+
+  test("does not conflate qualified keys for different banks", () => {
+    makeDatabases(sourceKey, null);
+    const otherBank = `hindsight-v2:${JSON.stringify(["another-bank", "12345678-1234-4123-8123-123456789abc"])}`;
+    const db = new Database(to);
+    db.prepare("INSERT INTO memories (memory_type, content, source) VALUES ('fact', 'other content', ?)").run(otherBank);
+    db.close();
+    const result = migrateAgentMemory({ from, to, apply: true });
+    expect(result.sourceConflicts).toBe(0);
+    expect(result.sourcesBackfilled).toBe(1);
+    expect(rows()).toEqual([{ content: "synthetic content", source: sourceKey }, { content: "other content", source: otherBank }]);
+  });
+
+  test("refuses a new row when another row owns an equivalent key version", () => {
+    makeDatabases(versionedSourceKey, null);
+    let db = new Database(from);
+    db.exec("UPDATE neurons SET content = 'new source content' WHERE id = 'n1'");
+    db.close();
+    db = new Database(to);
+    db.prepare("INSERT INTO memories (memory_type, content, source) VALUES ('fact', 'other content', ?)").run(sourceKey);
+    db.close();
+    const result = migrateAgentMemory({ from, to, apply: true, retire: true });
+    expect(result.sourceConflicts).toBeGreaterThan(0);
+    expect(result.retireRefused).toBeDefined();
+    expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "other content", source: sourceKey }]);
+  });
+
+  test("refuses an equivalent-key collision discovered at the retirement fence", () => {
+    makeDatabases(null, null);
+    const db = new Database(to);
+    db.prepare("INSERT INTO memories (memory_type, content, source) VALUES ('fact', 'other content', ?)").run(versionedSourceKey);
+    db.close();
+    const result = migrateAgentMemory({ from, to, apply: true, retire: true, beforeVerify: () => {
+      const sourceDb = new Database(from);
+      sourceDb.prepare("UPDATE neurons SET source = ? WHERE id = 'n1'").run(sourceKey);
+      sourceDb.close();
+    } });
+    expect(result.retireRefused).toMatch(/provenance.*conflict/i);
+    expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "other content", source: versionedSourceKey }]);
+  });
+
+  test("rolls back when another trigger installs an equivalent key on another row", () => {
+    makeDatabases(sourceKey, null);
+    let db = new Database(to);
+    db.exec("INSERT INTO memories (memory_type, content) VALUES ('fact', 'other')");
+    db.exec(`CREATE TRIGGER competing_source AFTER UPDATE OF source ON memories WHEN NEW.id = 1 BEGIN UPDATE memories SET source = '${versionedSourceKey}' WHERE id = 2; END`);
+    db.close();
+    expect(() => migrateAgentMemory({ from, to, apply: true })).toThrow(/source/i);
+    expect(rows()).toEqual([{ content: "synthetic content", source: null }, { content: "other", source: null }]);
   });
 
   test("rolls back the trigger and row if a source backfill fails", () => {
@@ -219,7 +313,7 @@ describe("migration duplicate source provenance", () => {
     db.close();
   });
 
-  test("rolls back if another trigger creates a competing source mapping", () => {
+  test.each([sourceKey, versionedSourceKey])("rolls back if another trigger creates a competing source mapping: %s", (sourceKey) => {
     makeDatabases(sourceKey, null);
     let db = new Database(to);
     db.exec("INSERT INTO memories (memory_type, content) VALUES ('fact', 'other')");
@@ -229,6 +323,17 @@ describe("migration duplicate source provenance", () => {
     db = new Database(to);
     expect(db.query("SELECT source FROM memories ORDER BY id").all()).toEqual([{ source: null }, { source: null }]);
     db.close();
+  });
+
+  test("does not impose individual-fact uniqueness on a generic source", () => {
+    makeDatabases("manual-notes", null);
+    const db = new Database(to);
+    db.prepare("INSERT INTO memories (memory_type, content, source) VALUES ('fact', 'other', ?)").run("manual-notes");
+    db.close();
+    const result = migrateAgentMemory({ from, to, apply: true });
+    expect(result.sourceConflicts).toBe(0);
+    expect(result.sourcesBackfilled).toBe(1);
+    expect(rows()).toEqual([{ content: "synthetic content", source: "manual-notes" }, { content: "other", source: "manual-notes" }]);
   });
 
   test("reports a single backfill when an update trigger also updates the row", () => {
