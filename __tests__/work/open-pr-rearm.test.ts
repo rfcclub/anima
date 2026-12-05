@@ -160,6 +160,69 @@ function blockedWork(
 }
 
 describe("a blocked work with a recorded pull request", () => {
+  test.each(["in-review", "revising"] as const)("a moved head resets stalled rounds from %s", async (state) => {
+    blockedWork();
+    store.setState(workId, state);
+    for (let i = 0; i < 3; i++) store.appendEvent(workId, "revise-round-stalled", { no: i, head: HEAD1 });
+    const { github, reconciler } = make();
+    github.current = pr({ headSha: HEAD2 });
+
+    await reconciler.tick();
+    expect(store.getWork(workId)).toMatchObject({ state: "in-review", prHead: HEAD2 });
+    store.setState(workId, "revising");
+    const next = store.reserveSession(workId, { jobId: "next-job", claimId: "next-claim" }, undefined, 0, "revise");
+    expect(next.ok).toBe(true);
+  });
+
+  test.each([
+    ["eligible identity", "finn@anima", "FINN@ANIMA"],
+    ["claim identity", "FINN@ANIMA", "finn@anima"],
+  ])("releases an unrunnable revision when %s differs only in case", async (_case, eligible, worker) => {
+    blockedWork();
+    const { github, mesh } = make();
+    const key = `revise:${workId}@${HEAD1}`;
+    store.enqueueOutbox({ key, workId, purpose: "revise", payload: { repo: pr().repo, number: 12, head: HEAD1 } });
+    store.completeOutbox(key);
+    store.appendEvent(workId, "revise-dispatched", { jobId: "terminal-job", head: HEAD1, number: 12 });
+    store.setState(workId, "revising");
+    mesh.details.set("terminal-job", {
+      id: "terminal-job", enqueuer: "queue@anima", type: "revise", state: "expired",
+      target: { repo: pr().repo, kind: "pr", number: 12, headSha: HEAD1 },
+      slots: 1, eligible: [eligible], excluded: [], workRef: `${workId}.d1d1d1d1d1d1`,
+      createdAt: clock - 1000, expiresAt: clock - 1,
+      claims: [{ id: "old-claim", jobId: "terminal-job", worker, state: "failed", leaseExpiresAt: clock - 1, evidenceRef: null }],
+    });
+    const reconciler = new Reconciler({
+      store, github, mesh, config: { ...config, authorMeshIdByAgent: { finn: "FINN@ANIMA" } }, now: () => clock,
+    });
+
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("in-review");
+  });
+
+  test("an active claim still prevents revision settlement with equivalent author casing", async () => {
+    blockedWork();
+    const { github, mesh } = make();
+    const key = `revise:${workId}@${HEAD1}`;
+    store.enqueueOutbox({ key, workId, purpose: "revise", payload: { repo: pr().repo, number: 12, head: HEAD1 } });
+    store.completeOutbox(key);
+    store.appendEvent(workId, "revise-dispatched", { jobId: "live-job", head: HEAD1, number: 12 });
+    store.setState(workId, "revising");
+    mesh.details.set("live-job", {
+      id: "live-job", enqueuer: "queue@anima", type: "revise", state: "queued",
+      target: { repo: pr().repo, kind: "pr", number: 12, headSha: HEAD1 },
+      slots: 1, eligible: ["finn@anima"], excluded: [], workRef: `${workId}.d1d1d1d1d1d1`,
+      createdAt: clock - 1000, expiresAt: clock + 60_000,
+      claims: [{ id: "claim", jobId: "live-job", worker: "finn@anima", state: "active", leaseExpiresAt: clock + 1000, evidenceRef: null }],
+    });
+    const reconciler = new Reconciler({
+      store, github, mesh, config: { ...config, authorMeshIdByAgent: { finn: "FINN@ANIMA" } }, now: () => clock,
+    });
+
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("revising");
+  });
+
   test("keeps an approval-changed block when a moved head is observed", async () => {
     blockedWork("approval changed");
     const { github, mesh, reconciler } = make();

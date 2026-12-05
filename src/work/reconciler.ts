@@ -403,9 +403,11 @@ export class Reconciler {
           job.target?.repo?.toLowerCase() !== work.repo.toLowerCase() || job.target.kind !== "pr" ||
           job.target.number !== pr.number || job.target.headSha?.toLowerCase() !== binding.head ||
           job.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` ||
-          !Array.isArray(job.eligible) || job.eligible.length !== 1 || job.eligible[0] !== author ||
+          !Array.isArray(job.eligible) || job.eligible.length !== 1 || typeof job.eligible[0] !== "string" ||
+          job.eligible[0].toLowerCase() !== author.toLowerCase() ||
           !Array.isArray(job.claims) || job.claims.some((claim) =>
-            claim.jobId !== binding.id || claim.worker !== author || !["failed", "reported"].includes(claim.state))) return;
+            claim.jobId !== binding.id || typeof claim.worker !== "string" ||
+            claim.worker.toLowerCase() !== author.toLowerCase() || !["failed", "reported"].includes(claim.state))) return;
       if (job.state === "queued" && (job.claims.length === 0 || job.claims.some((claim) => claim.state !== "failed"))) return;
       if (job.state === "expired" && job.claims.some((claim) => claim.state !== "failed")) return;
       if ((job.state === "reported" || job.state === "completed") &&
