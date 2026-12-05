@@ -4,10 +4,11 @@
  * `collectEvidence` is what the work handler calls when a session says it is done: it finds the pull request
  * on GitHub, checks it belongs to this work, records its head and queues the review. `tick` executes the
  * outbox and watches open pull requests. Every outward operation is keyed by work, pull request and head, and
- * the same key goes to Mesh as the idempotency key, so a crash or a lost response at any point leaves one
- * review job per head and one revise job per head.
+ * stable keys go to Mesh as idempotency keys, so retries do not duplicate a review or revision. A returned
+ * head may need a new review key when its earlier Mesh job can no longer run.
  */
 
+import { createHash } from "node:crypto";
 import { HIGH_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
 import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
@@ -16,7 +17,7 @@ import { chooseReviewers, type ReviewerAssignment, type ReviewerChoice } from ".
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
-import type { OutboxEntry, WorkRecord, WorkStore } from "./store";
+import type { DispatchBinding, OutboxEntry, WorkRecord, WorkStore } from "./store";
 
 /** Above start-work jobs (-10): a pull request that is waiting for its author is finished before new work starts. */
 export const REVISE_PRIORITY = 0;
@@ -24,9 +25,9 @@ export const REVISE_PRIORITY = 0;
 export interface MeshEnqueuer {
   enqueue(input: Record<string, unknown>): Promise<{ id: string }>;
   confirm(jobId: string): Promise<void>;
-  /** Required only for an explicit operator retry; read with the original enqueuer's Mesh identity. */
+  /** Required by the legacy explicit operator retry when no pinned session is available. */
   getJob?(jobId: string): Promise<MeshJobDetails>;
-  /** Pin one capability for the read and enqueue, even if the live presence rejoins. */
+  /** Pin one producer and capability for reads and dispatch, even if the live presence rejoins. */
   retrySession?(): {
     /** The identity bound to that same capability. Missing identity makes retry validation fail closed. */
     enqueuer?: string;
@@ -100,6 +101,7 @@ export interface ReconcilerDeps {
 }
 
 const DAY_MS = 24 * 3_600_000;
+const validHead = (head: unknown): head is string => typeof head === "string" && /^[a-f0-9]{40}$/i.test(head);
 /** Two hours, the default the spec confirms for issue 731. */
 const DEFAULT_STALE_CHANGE_REQUEST_MS = 7_200_000;
 
@@ -121,6 +123,7 @@ export class Reconciler {
     // A writer whose lease or generation went while GitHub answered must not record the PR or queue a review.
     await options.guard?.();
     if (!pr) return { ok: false, reason: `no pull request from branch ${work.branch}` };
+    if (!validHead(pr.headSha)) return { ok: false, reason: "pull request head unavailable" };
     const authorActor = this.authorActorFor(work);
     if (!authorActor) return { ok: false, reason: `the work's author ${work.author} has no GitHub actor` };
     const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
@@ -130,8 +133,18 @@ export class Reconciler {
     if (options.revise && work.prHead && pr.headSha.toLowerCase() === work.prHead.toLowerCase()) {
       return { ok: false, reason: "no new commit since the review that asked for changes" };
     }
-    store.recordPullRequest(workId, { number: pr.number, head: pr.headSha, url: pr.url });
-    this.queueReview(work, pr.number, pr.headSha);
+    const verified = { number: pr.number, head: pr.headSha, url: pr.url };
+    if (!store.recordReviewHead(work, verified, false)) {
+      // A concurrent observer may already have recorded this exact verified head and reopened review.
+      const current = store.getWork(workId);
+      const observedSameHead = work.state === "checkpointed" && work.prNumber === pr.number && work.prHead !== null &&
+        work.prHead.toLowerCase() !== pr.headSha.toLowerCase() && current?.generation === work.generation &&
+        current.state === "in-review" && current.prNumber === pr.number &&
+        current.prHead?.toLowerCase() === pr.headSha.toLowerCase();
+      if (!observedSameHead || !store.recordReviewHead(current, verified, false)) {
+        return { ok: false, reason: "work changed while reading the pull request" };
+      }
+    }
     // A revision session's push is a head change too: the reviewers who asked on the earlier head are told here,
     // because the reconciler may never observe this head as a change (rfcclub/anima#730). A draft, closed or merged
     // pull request is never notified, even though `verifyPullRequest` accepts a merged one for settling.
@@ -142,7 +155,7 @@ export class Reconciler {
   /** Watches open pull requests and runs the outbox. Safe to run again at any time. */
   async tick(): Promise<void> {
     for (const work of this.deps.store.listWorks()) {
-      if ((work.state === "in-review" || work.state === "revising") && work.prNumber !== null) {
+      if (work.prNumber !== null && (work.state === "in-review" || work.state === "revising" || work.state === "checkpointed")) {
         try {
           await this.observe(work);
           await this.backfillReview(this.deps.store.getWork(work.workId) ?? work);
@@ -164,15 +177,19 @@ export class Reconciler {
   private async observe(work: WorkRecord): Promise<void> {
     const { store, github } = this.deps;
     const pr = await github.pullRequest(work.repo, work.prNumber!);
+    const current = store.getWork(work.workId);
+    if (!current || current.generation !== work.generation || current.state !== work.state ||
+        current.prNumber !== work.prNumber || current.prHead !== work.prHead) return;
+    requirePullRequestState(pr);
+    if (pr.number !== work.prNumber || !validHead(pr.headSha)) throw new Error("pull request head unavailable");
     if (pr.merged || pr.state !== "open") {
       await this.settle(work, pr);
       return;
     }
-    if (work.prHead && pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) {
-      store.recordPullRequest(work.workId, { number: pr.number, head: pr.headSha, url: pr.url });
-      store.setState(work.workId, "in-review");
-      this.queueReview(work, pr.number, pr.headSha);
-    }
+    const head = pr.headSha.toLowerCase();
+    const moved = head !== work.prHead?.toLowerCase();
+    if (work.state === "checkpointed" && !moved) return;
+    if (!store.recordReviewHead(work, { number: pr.number, head, url: pr.url }, moved)) return;
     // The notice path and the review/merge path below both need this observation's review list, so it is read once
     // and shared. A failed read is not kept: the other path gets its own attempt instead of inheriting the error.
     let reviewRead: Promise<ReviewInfo[]> | null = null;
@@ -188,7 +205,7 @@ export class Reconciler {
     // Every open, unmerged, non-draft observation tells the reviewers who stand on an earlier head; the notice key
     // includes the head, so this is idempotent and a send that failed is retried on the next tick (rfcclub/anima#730).
     if (isNotifiablePullRequest(pr)) await this.notifyHeadChange(work, pr, loadReviews);
-    if (work.prHead && pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) return;
+    if (moved) return;
     // A work stays in `revising` while its author has not answered a live change request. An unanswered one that
     // stopped blocking (issue 731) still lets the merge gate below run on the head nobody touched.
     if (work.state !== "in-review" && work.state !== "revising") return;
@@ -209,10 +226,10 @@ export class Reconciler {
     await this.deliverNotices();
     const { ignored, live, due } = this.waivable(work.workId, pr.headSha, allStanding);
     if (live.length > 0) {
-      const key = `revise:${work.workId}@${pr.headSha}`;
+      const key = `revise:${work.workId}@${head}`;
       const inserted = store.enqueueOutbox({
         key, workId: work.workId, purpose: "revise",
-        payload: { repo: work.repo, number: pr.number, head: pr.headSha, reviews: live.map((r) => r.id) },
+        payload: { repo: work.repo, number: pr.number, head, reviews: live.map((r) => r.id), bindingVersion: 1 },
       });
       if (inserted) {
         store.setState(work.workId, "revising");
@@ -491,22 +508,11 @@ export class Reconciler {
       ignored: ignored.map((review) => review.authorLogin),
     });
     if (decision.kind === "blocked") {
-      store.setState(work.workId, "blocked", decision.reason);
-      store.appendEvent(work.workId, "not-accepted", { reason: decision.reason, number: pr.number });
+      store.settleObservedWork(work, { number: pr.number, head: pr.headSha }, decision);
     } else if (decision.kind === "accepted") {
-      store.setState(work.workId, "accepted");
-      store.appendEvent(work.workId, "accepted", { number: pr.number, head: pr.headSha, approvals: decision.approvals.map((r) => r.id) });
-      const jobIds = store.listEvents(work.workId)
-        .filter((event) => event.kind === "job-reported")
-        .map((event) => (event.detail as { jobId?: string }).jobId)
-        .filter((id): id is string => typeof id === "string");
       // The transport jobs are confirmed only now, and a failed confirmation is retried without re-running anything.
-      store.enqueueOutbox({ key: `confirm:${work.workId}`, workId: work.workId, purpose: "confirm", payload: { jobIds: [...new Set(jobIds)] } });
+      store.settleObservedWork(work, { number: pr.number, head: pr.headSha }, { kind: "accepted", approvals: decision.approvals.map((r) => r.id) });
     }
-  }
-
-  private queueReview(work: WorkRecord, number: number, head: string): void {
-    this.deps.store.enqueueOutbox({ ...reviewOperation(work, number, head), workId: work.workId, purpose: "review" });
   }
 
   /**
@@ -531,8 +537,9 @@ export class Reconciler {
     const { store } = this.deps;
     for (const entry of store.dueOutbox(this.now())) {
       try {
-        await this.execute(entry);
-        store.completeOutbox(entry.key);
+        const status = await this.execute(entry);
+        if (status === "deferred") continue;
+        store.completeOutbox(entry.key, status ?? "done");
       } catch (error) {
         store.retryOutbox(entry.key, this.now() + this.deps.config.retryBackoffMs, errorText(error));
         this.log("error", "outbox operation failed; will retry", { key: entry.key, error: errorText(error) });
@@ -540,7 +547,7 @@ export class Reconciler {
     }
   }
 
-  private async execute(entry: OutboxEntry): Promise<void> {
+  private async execute(entry: OutboxEntry): Promise<"superseded" | "deferred" | undefined> {
     const { mesh, config, store } = this.deps;
     const work = store.getWork(entry.workId);
     if (!work) return;
@@ -569,16 +576,28 @@ export class Reconciler {
       await this.executeOwnerNotice(entry);
       return;
     }
+    // A paused work may be resumed by an operator; keep its outbox item without dispatching it.
+    if (work.state === "blocked") return "deferred";
+    // An accepted work no longer needs any outstanding review or revision requests.
+    if (work.state === "accepted") return "superseded";
     const payload = entry.payload as {
       repo: string; number: number; head: string; failedJobId?: string; reviewers?: string[];
+      bindingVersion?: number; dispatchBinding?: DispatchBinding | null; previousBinding?: DispatchBinding;
+      previousDispatchKey?: string; previousUnknown?: boolean; previousUnsent?: boolean;
       assignment?: ReviewerAssignment[]; skipped?: ReviewerAssignment[];
-      /** A replacement job (an earlier eligible reviewer's claim died): who to leave out, and why. */
       exclude?: string[]; excludeReasons?: Record<string, string>;
-      /** Bound when the operation was queued; absent means the plain review key derived from work, number and head. */
-      idempotencyKey?: string;
-      /** How many reviewers this operation needs; absent means the two of a first review job. */
-      slots?: number;
+      idempotencyKey?: string; slots?: number;
     };
+    const retry = entry.purpose === "revise" && entry.key.startsWith("revise-retry:");
+    if (!retry) {
+      const pr = await this.deps.github.pullRequest(payload.repo, payload.number);
+      requirePullRequestState(pr);
+      if (pr.number !== payload.number || !validHead(pr.headSha)) throw new Error("pull request head unavailable");
+      const current = store.getWork(work.workId);
+      if (current?.state === "blocked") return "deferred";
+      if (pr.state !== "open" || pr.merged || pr.headSha.toLowerCase() !== payload.head.toLowerCase() ||
+          current?.prNumber !== payload.number || current.prHead?.toLowerCase() !== payload.head.toLowerCase()) return "superseded";
+    }
     const target = { repo: payload.repo, kind: "pr", number: payload.number, headSha: payload.head };
     const expiresAt = this.now() + DAY_MS;
     if (entry.purpose === "review") {
@@ -594,41 +613,149 @@ export class Reconciler {
       const chosen = choice.chosen.map((assignment) => assignment.meshId);
       if (chosen.length === 0) throw new Error("no reviewer is free to review this head yet");
       if (persisted.length === 0) {
-        store.setOutboxPayload(entry.key, { ...payload, assignment: choice.chosen, skipped: choice.skipped });
+        if ((payload.dispatchBinding ?? payload.previousBinding) && !(payload.dispatchBinding ?? payload.previousBinding)?.jobId) {
+          throw new Error("review deferred: prior reviewer assignment is unavailable");
+        }
+        if (!store.setOutboxPayload(entry.key, payload, { ...payload, assignment: choice.chosen, skipped: choice.skipped })) {
+          return "deferred";
+        }
       }
       const high = await this.highPriority(payload.repo, payload.number);
-      const receipt = await mesh.enqueue({
-        // A slot nobody eligible can fill would keep the job open forever (rfcclub/anima#737 review): fewer free
-        // reviewers than slots means a smaller job, and a later slide's backfill adds the rest when someone frees up.
-        type: "review", target, slots: Math.min(slots, chosen.length), eligible: chosen,
-        excluded: config.authorMeshIds, ...(high ? { priority: HIGH_PRIORITY } : {}),
-        expiresAt,
-        idempotencyKey: payload.idempotencyKey ?? `review:work:${work.workId}:${payload.number}@${payload.head}`,
-      });
-      // The audit records what was actually handed to Mesh, so it is written only once the receipt is in — and only
-      // once per operation, since a retry after a lost response re-enqueues under the same key. The job ID and the
-      // key go into the record so a later slide can tell whether that job's claims are still alive.
-      const recorded = store.listEvents(work.workId)
-        .some((event) => event.kind === "review-assignment" && (event.detail as { key?: string } | null)?.key === entry.key);
-      // The entry is done once the job is handed over; the job itself is watched until a reviewer claims it
-      // (rfcclub/anima#730).
-      store.recordRereviewJob({
-        jobId: receipt.id, repo: payload.repo, number: payload.number, head: payload.head,
-        authorMeshId: config.authorMeshIdByAgent?.[work.author] ?? config.authorMeshIds[0] ?? null,
-        authorLogin: this.authorActorFor(work),
-      });
-      if (!recorded) {
-        store.appendEvent(work.workId, "review-assignment", {
-          head: payload.head, number: payload.number, chosen: choice.chosen, skipped: choice.skipped,
-          key: entry.key, jobId: receipt.id,
+      const recordReview = (jobId: string, assignment?: ReviewerChoice) => {
+        store.recordRereviewJob({
+          jobId, repo: payload.repo, number: payload.number, head: payload.head,
+          authorMeshId: config.authorMeshIdByAgent?.[work.author] ?? config.authorMeshIds[0] ?? null,
+          authorLogin: this.authorActorFor(work),
         });
+        const recorded = store.listEvents(work.workId).some((event) =>
+          event.kind === "review-assignment" && (event.detail as { key?: string } | null)?.key === entry.key);
+        if (assignment && !recorded) store.appendEvent(work.workId, "review-assignment", {
+          head: payload.head, number: payload.number, chosen: assignment.chosen, skipped: assignment.skipped,
+          key: entry.key, jobId,
+        });
+      };
+      const priorChoice = (job: MeshJobDetails): ReviewerChoice | undefined => {
+        const eligible = job.eligible ?? [];
+        return persisted.length > 0 && eligible.length === chosen.length && eligible.every((id, i) => id === chosen[i])
+          ? choice : undefined;
+      };
+      const disposition = await this.dispatchDisposition(work, payload);
+      if (disposition !== "current") return disposition;
+      const input = {
+        type: "review", target, slots: Math.min(slots, chosen.length), eligible: chosen,
+        excluded: config.authorMeshIds, ...(high ? { priority: HIGH_PRIORITY } : {}), expiresAt,
+      };
+      if (payload.bindingVersion !== 1 || payload.previousUnknown) {
+        throw new Error("review deferred: legacy dispatch origin is unknown; investigation required");
       }
+      const port = requireDispatchSession(mesh);
+      let stored = payload.dispatchBinding ?? undefined;
+      let binding = stored ?? payload.previousBinding;
+      const returning = !!payload.previousDispatchKey;
+      const isReturn = returning && !payload.previousUnsent;
+      if (!binding && isReturn) throw new Error("review deferred: prior dispatch binding is unavailable");
+      if (!binding) {
+        binding = { version: 1, producer: port.enqueuer, key: payload.idempotencyKey ?? `review:work:${work.workId}:${payload.number}@${payload.head}` };
+      }
+      validateDispatchBinding(binding, port.enqueuer);
+      if (returning) {
+        // A head can have several review jobs after backfill. Checking just the latest one could replace it while an
+        // earlier job is still running or claimable. Unknown history must defer too; it cannot prove there is no job.
+        const seen = new Set<string>();
+        for (const old of store.listOutbox(work.workId)) {
+          if (old.key === entry.key || old.purpose !== "review") continue;
+          const priorPayload = old.payload as {
+            number?: number; head?: string; bindingVersion?: number; previousUnknown?: boolean;
+            dispatchBinding?: DispatchBinding; previousBinding?: DispatchBinding;
+          } | null;
+          if (priorPayload?.number !== payload.number || priorPayload.head?.toLowerCase() !== payload.head.toLowerCase()) continue;
+          if (priorPayload.bindingVersion !== 1 || priorPayload.previousUnknown) {
+            throw new Error("review deferred: an earlier dispatch origin is unknown");
+          }
+          const bindings = [priorPayload.dispatchBinding, priorPayload.previousBinding].filter((item): item is DispatchBinding => !!item);
+          if (bindings.length === 0 && old.status === "done") {
+            throw new Error("review deferred: an earlier completed dispatch has no binding");
+          }
+          for (const other of bindings) {
+            validateDispatchBinding(other, port.enqueuer);
+            if (other.key === binding.key) {
+              if (other.jobId && binding.jobId && other.jobId !== binding.jobId) {
+                throw new Error("review deferred: a dispatch key has inconsistent job IDs");
+              }
+              // The ordinary return path inspects its current binding below. A previously-unsent latest row may
+              // reuse an older key, so inspect that older job here before treating the send as a fresh operation.
+              if (isReturn || !other.jobId) continue;
+            }
+            if (!other.jobId) throw new Error("review deferred: an earlier dispatch has no recorded job ID");
+            if (seen.has(other.jobId)) continue;
+            seen.add(other.jobId);
+            const earlier = await port.getJob(other.jobId);
+            validateDispatchJob(earlier, other, "review", payload);
+            const usable = usableReviewJob(earlier, this.now());
+            if (earlier.state === "queued" && usable) {
+              throw new Error(`review deferred: earlier job ${other.jobId} can still be claimed`);
+            }
+          }
+        }
+      }
+      if (!stored) {
+        if (!store.setDispatchBinding(entry.key, undefined, binding)) return "deferred";
+        stored = binding;
+      }
+
+      // A missing ID is safe to resolve only with the recorded producer and the same Mesh store.
+      if (!binding.jobId) {
+        const sent = await port.enqueue({ ...input, idempotencyKey: binding.key });
+        if (typeof sent.id !== "string" || !sent.id) throw new Error("review deferred: Mesh job ID unavailable");
+        const withId: DispatchBinding = { ...binding, jobId: sent.id };
+        if (!store.setDispatchBinding(entry.key, binding, withId, true)) throw new Error("review deferred: dispatch binding changed");
+        binding = withId;
+        stored = withId;
+        if (!isReturn) { recordReview(sent.id, choice); return; }
+      } else if (!isReturn) {
+        const existing = await port.getJob(binding.jobId);
+        validateDispatchJob(existing, binding, "review", payload);
+        recordReview(binding.jobId, priorChoice(existing));
+        return;
+      }
+
+      const prior = await port.getJob(binding.jobId!);
+      validateDispatchJob(prior, binding, "review", payload);
+      let usable = usableReviewJob(prior, this.now());
+      if (prior.state === "reported" || prior.state === "completed" ||
+          prior.claims.filter((claim) => claim.state === "reported").length >= prior.slots) {
+        const reading = readReviews(await this.deps.github.reviews(payload.repo, payload.number), {
+          head: payload.head, authorActor: this.requireAuthorActor(work), reviewerLogins: config.reviewers.map((reviewer) => reviewer.login),
+        });
+        usable = reading.approvals.length > 0 || reading.standingChanges.length > 0;
+      }
+
+      // The head or work may have changed while the gateway answered.
+      const pr = await this.deps.github.pullRequest(payload.repo, payload.number);
+      requirePullRequestState(pr);
+      if (pr.number !== payload.number || !validHead(pr.headSha)) throw new Error("pull request head unavailable");
+      const current = store.getWork(work.workId);
+      if (current?.state === "blocked") return "deferred";
+      if (pr.state !== "open" || pr.merged || pr.headSha.toLowerCase() !== payload.head.toLowerCase() ||
+          !current || current.generation !== work.generation || current.state !== work.state ||
+          current.prNumber !== payload.number || current.prHead?.toLowerCase() !== payload.head.toLowerCase()) return "superseded";
+      if (usable) { recordReview(binding.jobId!, priorChoice(prior)); return; }
+      const firstReplacement = `review:work:${entry.key.slice("review:".length)}`;
+      const replacementKey = payload.dispatchBinding == null ? firstReplacement
+        : `${firstReplacement}:after:${createHash("sha256").update(binding.key).digest("hex").slice(0, 24)}`;
+      const replacement: DispatchBinding = { version: 1, producer: port.enqueuer, key: replacementKey };
+      if (!store.setDispatchBinding(entry.key, stored, replacement)) return "deferred";
+      const sent = await port.enqueue({ ...input, idempotencyKey: replacement.key });
+      if (typeof sent.id !== "string" || !sent.id) throw new Error("review deferred: Mesh job ID unavailable");
+      if (!store.setDispatchBinding(entry.key, replacement, { ...replacement, jobId: sent.id }, true)) {
+        throw new Error("review deferred: replacement binding changed");
+      }
+      recordReview(sent.id, choice);
     } else if (entry.purpose === "revise") {
       const pinned = config.authorMeshIdByAgent?.[work.author];
       if (config.authorMeshIdByAgent && !pinned) throw new Error("revise refused: the work's author has no mesh ID");
       const reviseEligible = pinned ? [pinned] : config.authorMeshIds;
-      const retry = entry.key.startsWith("revise-retry:");
-      const session = retry ? mesh.retrySession?.() : undefined;
+      const session = retry ? mesh.retrySession?.() : requireDispatchSession(mesh);
       if (retry && config.authorMeshIdByAgent && !session) {
         throw new Error("retry refused: the producer identity cannot be pinned");
       }
@@ -638,6 +765,10 @@ export class Reconciler {
       const port = session ?? mesh;
       // Read before the validation below: its final state check must stay the last remote read before the enqueue.
       const high = await this.highPriority(payload.repo, payload.number);
+      if (!retry) {
+        const disposition = await this.dispatchDisposition(work, payload);
+        if (disposition !== "current") return disposition;
+      }
       if (retry) {
         if (work.state !== "checkpointed" || work.repo !== payload.repo || work.prNumber !== payload.number ||
             !work.prHead || work.prHead.toLowerCase() !== payload.head.toLowerCase()) {
@@ -682,14 +813,64 @@ export class Reconciler {
           throw new Error("retry refused: work changed during validation");
         }
       }
-      const job = await port.enqueue({
+      const input = {
         type: "revise", target, slots: 1, eligible: reviseEligible, priority: high ? HIGH_PRIORITY : REVISE_PRIORITY, expiresAt,
         workRef: `${work.workId}.${work.approvedDigest.slice(0, 12)}`,
-        idempotencyKey: retry ? entry.key : `revise:work:${work.workId}@${payload.head}`,
-      });
-      // The job's own lifecycle, not the outbox row, says whether the author is still working on this head.
-      store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head: payload.head, number: payload.number });
+      };
+      const recordRevise = (jobId: string) => {
+        if (!jobId) throw new Error("revise deferred: Mesh job ID unavailable");
+        const recorded = store.listEvents(work.workId).some((event) => {
+          const detail = event.detail as { jobId?: string; head?: string } | null;
+          return event.kind === "revise-dispatched" && detail?.jobId === jobId &&
+            detail.head?.toLowerCase() === payload.head.toLowerCase();
+        });
+        if (!recorded) store.appendEvent(work.workId, "revise-dispatched", {
+          jobId, head: payload.head, number: payload.number,
+        });
+      };
+      if (retry) {
+        const sent = await port.enqueue({ ...input, idempotencyKey: entry.key });
+        recordRevise(sent.id);
+        return;
+      }
+      if (payload.bindingVersion !== 1) throw new Error("revise deferred: legacy dispatch origin is unknown; investigation required");
+      const pinnedPort = requireDispatchSessionIdentity(session);
+      let binding = payload.dispatchBinding ?? undefined;
+      if (!binding) {
+        binding = { version: 1, producer: pinnedPort.enqueuer, key: `revise:work:${work.workId}@${payload.head}` };
+        if (!store.setDispatchBinding(entry.key, undefined, binding)) return "deferred";
+      }
+      validateDispatchBinding(binding, pinnedPort.enqueuer);
+      if (binding.jobId) {
+        const previous = await pinnedPort.getJob(binding.jobId);
+        validateDispatchJob(previous, binding, "revise", payload);
+        if (previous.workRef !== input.workRef || !Array.isArray(previous.claims) ||
+            !["queued", "reported", "completed", "expired"].includes(previous.state)) {
+          throw new Error("revise deferred: previous Mesh job is inconsistent");
+        }
+        recordRevise(binding.jobId);
+        return;
+      }
+      const sent = await pinnedPort.enqueue({ ...input, idempotencyKey: binding.key });
+      if (typeof sent.id !== "string" || !sent.id) throw new Error("revise deferred: Mesh job ID unavailable");
+      if (!store.setDispatchBinding(entry.key, binding, { ...binding, jobId: sent.id }, true)) {
+        throw new Error("revise deferred: dispatch binding changed");
+      }
+      recordRevise(sent.id);
     }
+  }
+
+  /** Last observed head and local work fence before a normal dispatch, after priority lookup. */
+  private async dispatchDisposition(work: WorkRecord, target: { repo: string; number: number; head: string }): Promise<"current" | "superseded" | "deferred"> {
+    const pr = await this.deps.github.pullRequest(target.repo, target.number);
+    requirePullRequestState(pr);
+    if (pr.number !== target.number || !validHead(pr.headSha)) throw new Error("pull request head unavailable");
+    const current = this.deps.store.getWork(work.workId);
+    if (current?.state === "blocked") return "deferred";
+    const valid = pr.state === "open" && !pr.merged && pr.headSha.toLowerCase() === target.head.toLowerCase() &&
+      !!current && current.repo === target.repo && current.generation === work.generation && current.state === work.state &&
+      current.prNumber === target.number && current.prHead?.toLowerCase() === target.head.toLowerCase();
+    return valid ? "current" : "superseded";
   }
 
   /** Whether the pull request carries orca:high-priority. A label that cannot be read never holds a job back. */
@@ -887,6 +1068,12 @@ export class Reconciler {
     // claim on its job needs no replacement (rfcclub/anima#737 review).
     if (work.state !== "in-review" && work.state !== "revising") return;
     if (work.prHead === null || work.prNumber === null || !mesh.getJob) return;
+    // A returned head may already be reconciling a prior job. Let that decision finish before backfilling.
+    if (store.listOutbox(work.workId).some((item) => {
+      const target = item.payload as { number?: number; head?: string } | null;
+      return item.purpose === "review" && item.status === "pending" &&
+        target?.number === work.prNumber && target.head?.toLowerCase() === work.prHead?.toLowerCase();
+    })) return;
     // Every job asked for this head is watched, not only the latest one: claims die at different times, so a slot that
     // died late on an earlier job has no later job of its own to be noticed by (rfcclub/anima#737 review).
     const assignments = store.listEvents(work.workId)
@@ -927,6 +1114,17 @@ export class Reconciler {
         this.log("error", "a review job could not be read; no backfill this slide", { workId: work.workId, jobId: detail.jobId, error: errorText(error) });
         return;
       }
+      if (!Array.isArray(job.eligible) || !Array.isArray(job.claims)) {
+        this.log("error", "a review job has unreadable claims; no backfill this slide", { workId: work.workId, jobId: detail.jobId });
+        return;
+      }
+      const active = job.claims.find((claim) => claim.state === "active");
+      if (active) {
+        this.log("info", "a review job still has an active claim; no backfill this slide", {
+          workId: work.workId, jobId: detail.jobId, worker: active.worker, state: active.state,
+        });
+        return;
+      }
       // A queued job and a reported one (a claim is held) are both live: either can hold a dead claim whose slot has
       // to be replaced. Only a completed or expired job is final, so there is nothing left to replace there.
       if (job.state !== "queued" && job.state !== "reported") continue;
@@ -957,15 +1155,14 @@ export class Reconciler {
           : "already asked on a job for this head";
     }
     const exclude = [...alreadyAsked.values()].map((assignment) => assignment.meshId);
-    store.enqueueOutbox({
+    const inserted = store.enqueueReviewBackfill(work, {
       key: replacementKey,
-      workId: work.workId,
-      purpose: "review",
       payload: {
         repo: work.repo, number: first.number, head: first.head, slots: replaceable.length,
-        exclude, excludeReasons, idempotencyKey: replacementKey,
+        exclude, excludeReasons, idempotencyKey: replacementKey, bindingVersion: 1,
       },
     });
+    if (!inserted) return;
     store.appendEvent(work.workId, "review-backfill", {
       head: first.head, number: first.number, jobId: deadJobIds[0], key: replacementKey,
       replaced: replaceable.map((assignment) => assignment.meshId),
@@ -1017,9 +1214,82 @@ export class Reconciler {
   }
 }
 
+function requirePullRequestState(pr: PullRequestInfo): void {
+  if (!pr || (pr.state !== "open" && pr.state !== "closed") || typeof pr.merged !== "boolean" ||
+      (pr.state === "open" && pr.merged)) {
+    throw new Error("pull request state unavailable");
+  }
+}
+
+type DispatchSession = NonNullable<ReturnType<NonNullable<MeshEnqueuer["retrySession"]>>> & { enqueuer: string };
+
+function requireDispatchSessionIdentity(session: ReturnType<NonNullable<MeshEnqueuer["retrySession"]>> | undefined): DispatchSession {
+  if (!session || typeof session.enqueuer !== "string" || !session.enqueuer ||
+      session.enqueuer.trim() !== session.enqueuer || typeof session.getJob !== "function" ||
+      typeof session.enqueue !== "function") {
+    throw new Error("dispatch deferred: producer identity cannot be pinned");
+  }
+  return session as DispatchSession;
+}
+
+function requireDispatchSession(mesh: MeshEnqueuer): DispatchSession {
+  return requireDispatchSessionIdentity(mesh.retrySession?.());
+}
+
+function validateDispatchBinding(binding: DispatchBinding, producer: string): void {
+  if (!binding || binding.version !== 1 || typeof binding.producer !== "string" || !binding.producer ||
+      binding.producer.trim() !== binding.producer || typeof binding.key !== "string" || !binding.key ||
+      (binding.jobId !== undefined && (typeof binding.jobId !== "string" || !binding.jobId))) {
+    throw new Error("dispatch deferred: stored dispatch binding is invalid");
+  }
+  if (binding.producer !== producer) throw new Error("dispatch deferred: Mesh producer changed");
+}
+
+function validateDispatchJob(
+  job: MeshJobDetails, binding: DispatchBinding, type: "review" | "revise",
+  target: { repo: string; number: number; head: string },
+): void {
+  if (!job || job.id !== binding.jobId || job.enqueuer !== binding.producer || job.type !== type ||
+      !job.target || typeof job.target.repo !== "string" || job.target.repo.toLowerCase() !== target.repo.toLowerCase() ||
+      job.target.kind !== "pr" || job.target.number !== target.number ||
+      typeof job.target.headSha !== "string" || job.target.headSha.toLowerCase() !== target.head.toLowerCase()) {
+    throw new Error(`${type} deferred: previous Mesh job identity is inconsistent`);
+  }
+}
+
+/** A job with an active or claimable reviewer can still serve this head; unknown data fails closed. */
+function usableReviewJob(job: MeshJobDetails, now: number): boolean {
+  if (!["queued", "reported", "completed", "expired"].includes(job.state) ||
+      !Number.isFinite(job.expiresAt) || !Number.isSafeInteger(job.slots) || job.slots < 1 ||
+      !Array.isArray(job.eligible) ||
+      !job.eligible.every((worker) => typeof worker === "string") ||
+      !Array.isArray(job.excluded) || !job.excluded.every((worker) => typeof worker === "string") ||
+      !Array.isArray(job.claims) || job.claims.some((claim) =>
+        typeof claim.worker !== "string" || !["active", "reported", "failed", "lost", "released"].includes(claim.state))) {
+    throw new Error("review return deferred: prior Mesh job has unknown state");
+  }
+  const activeClaim = job.claims.find((claim) => claim.state === "active");
+  const reported = job.claims.filter((claim) => claim.state === "reported").length;
+  // Any active claimant can still be working, even if the job snapshot is inconsistent.
+  if (activeClaim) {
+    throw new Error(`review return deferred: prior active claim from ${JSON.stringify(activeClaim.worker)} (state=${activeClaim.state})`);
+  }
+  if (job.state === "reported" || job.state === "completed") return true;
+  // Mesh reads the job and its claims separately; all slots may report between those reads.
+  if (reported >= job.slots) return true;
+  if (job.state === "expired" || job.expiresAt <= now) {
+    return false;
+  }
+  const excluded = new Set(job.excluded.map((worker) => worker.toLowerCase()));
+  const eligible = job.eligible.map((worker) => worker.toLowerCase()).filter((worker) => !excluded.has(worker));
+  const consumed = new Set(job.claims.filter((claim) => ["active", "reported", "failed"].includes(claim.state))
+    .map((claim) => claim.worker.toLowerCase()));
+  return eligible.some((worker) => !consumed.has(worker));
+}
+
 /** The outbox key and payload of the review operation for one head of a work's pull request. */
-function reviewOperation(work: WorkRecord, number: number, head: string): { key: string; payload: { repo: string; number: number; head: string } } {
-  return { key: `review:${work.workId}:${number}@${head}`, payload: { repo: work.repo, number, head } };
+function reviewOperation(work: WorkRecord, number: number, head: string): { key: string; payload: { repo: string; number: number; head: string; bindingVersion: 1 } } {
+  return { key: `review:${work.workId}:${number}@${head}`, payload: { repo: work.repo, number, head, bindingVersion: 1 } };
 }
 
 function errorText(error: unknown): string {

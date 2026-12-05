@@ -15,13 +15,32 @@ const config: MeshJobsWorkConfig = {
   releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "https://github.com/{repo}.git",
 };
 
+function fakeEnqueuer(record: (input: Record<string, any>) => void = () => {}) {
+  const jobs = new Map<string, { id: string; input: Record<string, any> }>();
+  const enqueue = async (input: Record<string, any>) => {
+    let job = jobs.get(input.idempotencyKey);
+    if (!job) {
+      job = { id: `j-${jobs.size + 1}`, input };
+      jobs.set(input.idempotencyKey, job);
+      record(input);
+    }
+    return { id: job.id };
+  };
+  const getJob = async (id: string) => {
+    const job = [...jobs.values()].find((item) => item.id === id);
+    if (!job) throw new Error("job not found");
+    return { ...job.input, id, enqueuer: "bruno@anima", state: "reported", claims: [], createdAt: 0 };
+  };
+  return { enqueue, getJob, confirm: async () => {}, retrySession: () => ({ enqueuer: "bruno@anima", enqueue, getJob }) };
+}
+
 const fakes = (store: WorkStore, logs: string[] = []) => ({
   store,
   executor: { ready: () => ({ ok: true as const }), runSession: async () => { throw new Error("not used"); } },
   github: { pullRequest: async () => { throw new Error("x"); }, diff: async () => "", issue: async () => ({ title: "t", body: "b" }), reviews: async () => [] },
   workGithub: { findPullRequest: async () => null, pullRequest: async () => { throw new Error("x"); }, reviews: async () => [] },
   // The revise job the reconciler reads back before a merge: finished (its author reported) unless a test says otherwise.
-  enqueuer: { enqueue: async () => ({ id: "j" }), confirm: async () => {}, getJob: async (id: string) => ({ id, state: "reported", claims: [] }) },
+  enqueuer: fakeEnqueuer(),
   heartbeatMs: 1000,
   log: (_l: string, message: string) => { logs.push(message); },
 });
@@ -232,7 +251,7 @@ test("the runtime hands the process's busy agents to the reconciler, so a review
         ],
       },
       // The consumer's own busy set names agents, not Mesh IDs: the mapping goes through the configured reviewers.
-      enqueuer: { enqueue: async (input: Record<string, never>) => { jobs.push(input); return { id: "j" }; }, confirm: async () => {} },
+      enqueuer: fakeEnqueuer((input) => { jobs.push(input as Record<string, never>); }),
       busyAgents: () => busyAgents,
     };
     const { reconciler } = buildWorkRuntime(multi, deps as never);

@@ -218,6 +218,9 @@ class FakeMesh implements MeshEnqueuer {
     return { id: job.id };
   }
   async confirm() {}
+  retrySession() {
+    return { enqueuer: "anima", getJob: (id: string) => this.getJob(id), enqueue: (input: Record<string, unknown>) => this.enqueue(input) };
+  }
   async getJob(jobId: string) {
     const job = this.jobsById.get(jobId);
     if (!job) throw new Error(`job ${jobId} not found`);
@@ -333,6 +336,23 @@ describe("the review job's eligible list", () => {
       expect(job.eligible).toEqual(["rev4@anima"]);
       expect(job.excluded).toEqual(["finn@anima"]);
     }
+  });
+
+  test("the selected review assignment is recorded with its pinned producer and job receipt", async () => {
+    busy = ["rev1@anima", "rev2@anima", "rev3@anima", "rev5@anima", "rev6@anima"];
+    const ctx = await newHead(1);
+    const job = ctx.mesh.reviewJobs()[0]!;
+    expect(job.input.eligible).toEqual(["rev4@anima"]);
+    const entry = store.listOutbox(workId).find((item) => item.purpose === "review")!;
+    expect(entry.status).toBe("done");
+    expect(entry.payload).toMatchObject({
+      bindingVersion: 1,
+      dispatchBinding: { producer: "anima", key: job.input.idempotencyKey, jobId: job.id },
+      assignment: [{ meshId: "rev4@anima" }],
+    });
+    const events = store.listEvents(workId).filter((event) => event.kind === "review-assignment");
+    expect(events).toHaveLength(1);
+    expect(events[0]!.detail).toMatchObject({ jobId: job.id });
   });
 
   test("SC-4: with nobody free no job is created, and the next slide creates exactly one", async () => {
@@ -452,6 +472,107 @@ describe("the review job's eligible list", () => {
     clock += 61_000;
     await ctx.reconciler.tick();
     expect(ctx.mesh.reviewJobs()).toHaveLength(2);
+  });
+
+  test("backfill refuses an inconsistent job with an active claimant outside its eligible reviewers", async () => {
+    const ctx = make(seeded(11));
+    await newHead(1, ctx);
+    const first = ctx.mesh.reviewJobs()[0]!;
+    const job = ctx.mesh.jobsById.get(first.id)!;
+    job.claims.push({ worker: (first.input.eligible as string[])[0]!, state: "failed" });
+    job.claims.push({ worker: "unlisted@anima", state: "active" });
+    clock += 61_000;
+    await ctx.reconciler.tick();
+    expect(ctx.mesh.reviewJobs()).toHaveLength(1);
+    expect(store.listEvents(workId).filter((event) => event.kind === "review-backfill")).toHaveLength(0);
+  });
+
+  test("backfill waits while another eligible reviewer has an active claim on the prior job", async () => {
+    const ctx = make(seeded(11));
+    await newHead(1, ctx);
+    const first = ctx.mesh.reviewJobs()[0]!;
+    const [failed, active] = first.input.eligible as string[];
+    const job = ctx.mesh.jobsById.get(first.id)!;
+    job.claims.push({ worker: failed!, state: "failed" });
+    job.claims.push({ worker: active!, state: "active" });
+    clock += 61_000;
+    await ctx.reconciler.tick();
+    expect(ctx.mesh.reviewJobs()).toHaveLength(1);
+    expect(store.listEvents(workId).filter((event) => event.kind === "review-backfill")).toHaveLength(0);
+    job.claims[1]!.state = "reported";
+    await ctx.reconciler.tick();
+    expect(ctx.mesh.reviewJobs()).toHaveLength(2);
+  });
+
+  test("a returned head waits for an active claim on an older review even when a later backfill expired", async () => {
+    const ctx = make(seeded(11));
+    await newHead(1, ctx);
+    const first = ctx.mesh.reviewJobs()[0]!;
+    const [failed, laterActive] = first.input.eligible as string[];
+    ctx.mesh.jobsById.get(first.id)!.claims.push({ worker: failed!, state: "failed" });
+    clock += 61_000;
+    await ctx.reconciler.tick();
+    const backfill = ctx.mesh.reviewJobs()[1]!;
+    expect(backfill).toBeDefined();
+    ctx.mesh.jobsById.get(first.id)!.claims.push({ worker: laterActive!, state: "active" });
+    ctx.mesh.jobsById.get(backfill.id)!.state = "expired";
+    await newHead(2, ctx);
+    expect(ctx.mesh.reviewJobs()).toHaveLength(3);
+    clock += 61_000;
+    await newHead(1, ctx);
+    expect(ctx.mesh.reviewJobs()).toHaveLength(3);
+    const pending = store.listOutbox(workId).find((item) => item.status === "pending" && item.purpose === "review");
+    expect(typeof pending?.lastError).toBe("string");
+    expect(pending?.lastError).toContain("active claim");
+    ctx.mesh.jobsById.get(first.id)!.claims[1]!.state = "reported";
+    clock += 61_000;
+    await newHead(1, ctx);
+    expect(ctx.mesh.reviewJobs()).toHaveLength(4);
+    await newHead(1, ctx);
+    expect(ctx.mesh.reviewJobs()).toHaveLength(4);
+  });
+
+  test("a returned head defers when an older review job cannot be read", async () => {
+    const ctx = make(seeded(11));
+    await newHead(1, ctx);
+    const first = ctx.mesh.reviewJobs()[0]!;
+    ctx.mesh.jobsById.get(first.id)!.claims.push({ worker: (first.input.eligible as string[])[0]!, state: "failed" });
+    clock += 61_000;
+    await ctx.reconciler.tick();
+    ctx.mesh.jobsById.get(ctx.mesh.reviewJobs()[1]!.id)!.state = "expired";
+    await newHead(2, ctx);
+    const getJob = ctx.mesh.getJob.bind(ctx.mesh);
+    ctx.mesh.getJob = async (id) => {
+      if (id === first.id) throw new Error("earlier job unavailable");
+      return getJob(id);
+    };
+    clock += 61_000;
+    await newHead(1, ctx);
+    expect(ctx.mesh.reviewJobs()).toHaveLength(3);
+    const pendingError = store.listOutbox(workId).find((item) => item.status === "pending")?.lastError;
+    expect(typeof pendingError).toBe("string");
+    expect(pendingError).toContain("earlier job unavailable");
+  });
+
+  test("a returned head checks older jobs even if its latest backfill was never sent", async () => {
+    const ctx = make(seeded(11));
+    await newHead(1, ctx);
+    const first = ctx.mesh.reviewJobs()[0]!;
+    ctx.mesh.jobsById.get(first.id)!.claims.push({ worker: (first.input.eligible as string[])[0]!, state: "active" });
+    store.enqueueOutbox({
+      key: `review-backfill:${workId}:12@${head(1)}:unsent`, workId, purpose: "review",
+      payload: { repo: "rfcclub/anima", number: 12, head: head(1), bindingVersion: 1 },
+    });
+    await newHead(2, ctx);
+    expect(ctx.mesh.reviewJobs()).toHaveLength(2);
+    const attempts = ctx.mesh.attempts.length;
+    clock += 61_000;
+    await newHead(1, ctx);
+    expect(ctx.mesh.reviewJobs()).toHaveLength(2);
+    expect(ctx.mesh.attempts).toHaveLength(attempts);
+    const pendingError = store.listOutbox(workId).find((item) => item.status === "pending" && item.purpose === "review")?.lastError;
+    expect(typeof pendingError).toBe("string");
+    expect(pendingError).toContain("active claim");
   });
 
   test("a job never asks for more slots than it has eligible reviewers (rfcclub/anima#737 review)", async () => {

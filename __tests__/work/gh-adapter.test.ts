@@ -14,6 +14,18 @@ const prJson = (over: Record<string, unknown> = {}) => ({
 });
 
 describe("ghWorkGitHub", () => {
+  test.each([
+    ["missing merged_at", { merged_at: undefined }],
+    ["invalid merged_at", { merged_at: 42 }],
+    ["missing state", { state: undefined }],
+    ["unknown state", { state: "unknown" }],
+    ["invalid merged timestamp", { state: "closed", merged_at: "not-a-date" }],
+    ["open and merged", { state: "open", merged_at: "2026-10-22T13:00:00Z" }],
+  ])("malformed pull-request state (%s) is rejected", async (_name, over) => {
+    const gh = ghWorkGitHub(async () => JSON.stringify(prJson(over)));
+    await expect(gh.pullRequest("rfcclub/anima", 12)).rejects.toThrow(/pull.request.*state/i);
+  });
+
   test("finds the pull request by head branch and maps it", async () => {
     const calls: string[][] = [];
     const gh = ghWorkGitHub(async (args) => { calls.push(args); return JSON.stringify([prJson()]); });

@@ -78,11 +78,15 @@ class FakeMesh implements MeshEnqueuer {
     return { id: job.id };
   }
   async confirm() {}
+  retrySession() {
+    return { enqueuer: "finn@anima", getJob: (id: string) => this.getJob(id), enqueue: (input: Record<string, unknown>) => this.enqueue(input) };
+  }
   async getJob(jobId: string): Promise<MeshJobDetails> {
     const job = [...this.byKey.values()].find((entry) => entry.id === jobId);
     return {
       id: jobId, enqueuer: "finn@anima", type: "review", target: job?.input.target ?? { repo: "rfcclub/anima", kind: "pr", number: 12 },
-      slots: 1, expiresAt: 0, state: "queued", createdAt: 0, eligible: null, excluded: [],
+      slots: job?.input.slots ?? 1, expiresAt: job?.input.expiresAt ?? 0, state: "queued", createdAt: 0,
+      eligible: job?.input.eligible ?? null, excluded: [],
       claims: this.claims.filter((claim) => claim.jobId === jobId).map((claim) => ({
         id: `c-${claim.worker}`, jobId, worker: claim.worker, state: claim.state as never, leaseExpiresAt: 0, evidenceRef: null,
       })),
@@ -160,6 +164,9 @@ describe("a head change notifies the reviewers who reviewed an earlier head", ()
     store.recordPullRequest(workId, { number: 12, head: HEAD2, url: pr().url });
     github.current = pr({ headSha: HEAD2 });
     github.reviewList = [review({ commitId: HEAD2, state: "APPROVED" })];
+    const key = `review:${workId}:12@${HEAD2}`;
+    store.enqueueOutbox({ key, workId, purpose: "review", payload: { repo: "rfcclub/anima", number: 12, head: HEAD2, bindingVersion: 1 } });
+    store.completeOutbox(key, "done");
     await reconciler.tick();
     expect(github.reviewCalls).toBe(1);
     expect(sent).toHaveLength(0);
@@ -227,7 +234,7 @@ describe("an unclaimed lane review job is offered once and then told to the owne
   function queueReview(head: string, github: FakeGitHub): void {
     github.current = pr({ headSha: head });
     store.recordPullRequest(workId, { number: 12, head, url: pr().url });
-    store.enqueueOutbox({ key: `review:${workId}:12@${head}`, workId, purpose: "review", payload: { repo: "rfcclub/anima", number: 12, head } });
+    store.enqueueOutbox({ key: `review:${workId}:12@${head}`, workId, purpose: "review", payload: { repo: "rfcclub/anima", number: 12, head, bindingVersion: 1 } });
   }
 
   test("past the first deadline one other reviewer is offered it, never the author", async () => {
@@ -308,7 +315,7 @@ describe("escalation survives every reviewer already asked, a failed send and a 
   function queueReview(head: string, github: FakeGitHub): void {
     github.current = pr({ headSha: head });
     store.recordPullRequest(workId, { number: 12, head, url: pr().url });
-    store.enqueueOutbox({ key: `review:${workId}:12@${head}`, workId, purpose: "review", payload: { repo: "rfcclub/anima", number: 12, head } });
+    store.enqueueOutbox({ key: `review:${workId}:12@${head}`, workId, purpose: "review", payload: { repo: "rfcclub/anima", number: 12, head, bindingVersion: 1 } });
   }
 
   test("every configured reviewer asked: the owner is still told once past the second deadline", async () => {
