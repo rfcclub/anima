@@ -170,6 +170,12 @@ describe("reconciler acceptance", () => {
     expect(store.getWork(workId)!.state).toBe("checkpointed");
     expect(store.getWork(workId)!.prHead).toBe(OLD);
     expect(mesh.confirmed).toEqual([]);
+
+    // Once the concurrent change stops, a fresh observation can settle the merged pull request.
+    github.reviews = async () => [rev()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("accepted");
+    expect(mesh.confirmed).toEqual(["job-start", "job-revise"]);
   });
 
   test("checkpointed settlement retries an unavailable review lookup without changing the work", async () => {

@@ -890,6 +890,28 @@ describe("current-head reconciliation", () => {
     expect(mesh.jobs(purpose)).toHaveLength(1);
   });
 
+  test.each(["review", "revise"] as const)("%s dispatch waits for a pinned producer and resumes once", async (purpose) => {
+    const { mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });
+    const key = `${purpose}:${workId}:12@${HEAD1}:missing-producer`;
+    store.enqueueOutbox({ key, workId, purpose, payload: { repo: pr().repo, number: 12, head: HEAD1, bindingVersion: 1 } });
+    const session = mesh.retrySession.bind(mesh);
+    (mesh as MeshEnqueuer).retrySession = undefined;
+
+    await reconciler.tick();
+    expect(mesh.jobs(purpose)).toHaveLength(0);
+    expect(store.listOutbox(workId).find((entry) => entry.key === key)).toMatchObject({
+      status: "pending", lastError: expect.stringMatching(/producer identity cannot be pinned/i),
+    });
+
+    (mesh as MeshEnqueuer).retrySession = session;
+    clock += config.retryBackoffMs;
+    await reconciler.tick();
+    await reconciler.tick();
+    expect(mesh.jobs(purpose)).toHaveLength(1);
+    expect(store.listOutbox(workId).find((entry) => entry.key === key)?.status).toBe("done");
+  });
+
   test("a checkpointed revision gets exactly one review for a moved head", async () => {
     const { github, mesh, reconciler } = make();
     store.recordPullRequest(workId, { number: 12, head: HEAD1, url: pr().url });

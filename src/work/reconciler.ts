@@ -27,7 +27,11 @@ export interface MeshEnqueuer {
   confirm(jobId: string): Promise<void>;
   /** Required by the legacy explicit operator retry when no pinned session is available. */
   getJob?(jobId: string): Promise<MeshJobDetails>;
-  /** Pin one producer and capability for reads and dispatch, even if the live presence rejoins. */
+  /**
+   * Pin one producer and capability even if live presence rejoins. Normal review and revise dispatch require this
+   * session; when it is absent or has no identity, the outbox entry stays pending. It remains optional for the legacy
+   * explicit operator-retry fallback, which has separate validation.
+   */
   retrySession?(): {
     /** The identity bound to that same capability. Missing identity makes retry validation fail closed. */
     enqueuer?: string;
