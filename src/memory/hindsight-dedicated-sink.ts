@@ -8,7 +8,7 @@
 // ---------------------------------------------------------------------------
 
 import { DedicatedEpisodicStore, scopeToMemoryType } from "./dedicated-episodic-store";
-import type { NewNeuron, SyncSink } from "./hindsight-neuron-sync";
+import { hindsightSourcesForBank, type NewNeuron, type SyncSink } from "./hindsight-neuron-sync";
 
 export interface HindsightDedicatedSink extends SyncSink {
   /** Hindsight ids newly written by this sink, keyed to dedicated memory ids. */
@@ -21,15 +21,7 @@ export function createDedicatedHindsightSink(
 ): HindsightDedicatedSink {
   const written = new Map<string, string>();
   return {
-    existing: () => {
-      const prefix = "hindsight:";
-      return new Map(
-        [...store.sourceIndex(prefix)].map(([source, id]) => [
-          source.slice(prefix.length),
-          String(id),
-        ]),
-      );
-    },
+    existing: (bank) => hindsightSourcesForBank(store.sourceIndex("hindsight"), bank),
     addNeuron: (neuron: NewNeuron) => {
       const id = store.insertRecord({
         memoryType: scopeToMemoryType(neuron.scope),
@@ -42,9 +34,11 @@ export function createDedicatedHindsightSink(
         confidence: neuron.confidence,
         createdAt: neuron.createdAt ?? new Date().toISOString(),
       });
-      const hindsightId = neuron.source.startsWith("hindsight:")
-        ? neuron.source.slice("hindsight:".length)
-        : neuron.source;
+      const hindsightId = typeof neuron.metadata.hindsight_id === "string"
+        ? neuron.metadata.hindsight_id
+        : neuron.source.startsWith("hindsight:")
+          ? neuron.source.slice("hindsight:".length)
+          : neuron.source;
       written.set(hindsightId, String(id));
       return String(id);
     },
