@@ -8,11 +8,14 @@
  * review job per head and one revise job per head.
  */
 
+import { HIGH_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
-import { anyCurrentChangeRequest, authorActorFor, fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, checksGreen, decideAcceptance, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
+import { anyCurrentChangeRequest, authorActorFor, fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, checksGreen, decideAcceptance, readReviews, staleChangeRequests, standingChangeRequestLogins, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { chooseReviewers, type ReviewerAssignment, type ReviewerChoice } from "./review-assignees";
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
-import type { PullRequestInfo, ReviewInfo } from "./evidence";
+import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
 import type { OutboxEntry, WorkRecord, WorkStore } from "./store";
 
 /** Above start-work jobs (-10): a pull request that is waiting for its author is finished before new work starts. */
@@ -51,8 +54,21 @@ export interface ReconcilerConfig {
    */
   authorActorByAgent: Record<string, string>;
   reviewers: Array<{ agent: string; meshId: string; login: string }>;
+  /** The mesh ID told once when a review job stayed unclaimed past both deadlines; unset means log it instead. */
+  ownerMeshId?: string;
+  /** How long a lane review job may sit unclaimed before one other reviewer is offered it. */
+  rereviewFirstDeadlineMs?: number;
+  /** How long the offer may sit unclaimed before the owner is told once. */
+  rereviewSecondDeadlineMs?: number;
   /** Outside reviewers whose standing change request starts a revise; never counted as approvals. */
   externalReviewers?: string[];
+  /**
+   * How long a reviewer may stay silent about the current head after a contact about that head was confirmed
+   * delivered before its standing change request stops blocking the merge (rfcclub/anima#731). Default two hours. A
+   * change request from a login outside `reviewers` is never ignored, and one with no confirmed contact is never
+   * waived.
+   */
+  staleChangeRequestMs?: number;
   retryBackoffMs: number;
 }
 
@@ -60,16 +76,36 @@ export interface ReconcilerDeps {
   store: WorkStore;
   github: WorkGitHub;
   mesh: MeshEnqueuer;
+  /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notices are sent. */
+  notify?: RereviewNotify;
   config: ReconcilerConfig;
   now?: () => number;
+  /** Mesh IDs the system records as busy right now (active claims, open sessions). Never self-reported; absent means nobody is busy. */
+  busyReviewers?: () => Iterable<string> | Promise<Iterable<string>>;
+  /** Source of the random pick among free reviewers; a fixed one makes the assignment reproducible. */
+  random?: () => number;
   log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
   /** How the bounded re-read of a fallback push waits between reads; tests replace it so they need no real waiting. */
   sleep?: (ms: number) => Promise<void>;
   /** Overrides the fallback head-read bound; tests use a short one so a hung read ends quickly. */
   headDeadlineMs?: number;
+  /**
+   * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
+   * to look again, and once more to tell the owner a request is being treated as unanswered. Absent: nothing can be
+   * delivered, so no change request is ever waived and the standing one keeps blocking (fail closed).
+   */
+  contact?: (input: { meshId: string; content: string; messageId: string }) => Promise<void>;
+  /**
+   * The mesh ID that receives the owner's notices (issue 731): the work loop's own inbox, which the operator reads.
+   * Absent: no owner notice can be delivered, so no change request is ever waived. A function is read at each notice,
+   * so an inbox that was not registered yet when the runtime was built is used once it is (rfcclub/anima#734 review).
+   */
+  ownerMeshId?: string | (() => string | null | undefined);
 }
 
 const DAY_MS = 24 * 3_600_000;
+/** Two hours, the default the spec confirms for issue 731. */
+const DEFAULT_STALE_CHANGE_REQUEST_MS = 7_200_000;
 
 /**
  * A fallback push names the commit it pushed, but GitHub lists it as the pull request head - or lists the pull request
@@ -106,11 +142,10 @@ export class Reconciler {
     if (!work) return { ok: false, reason: "unknown work" };
     const expectHead = options.expectHead?.toLowerCase();
     const deadline = this.now() + (this.deps.headDeadlineMs ?? FALLBACK_HEAD_DEADLINE_MS);
-    let pr: PullRequestInfo | null = null;
     /** The last head any read returned, and whether a read failed: both only ever shape a block reason. */
     let lastHead: string | null = null;
     let readFailed = false;
-    const read = async (): Promise<void> => {
+    const read = async (): Promise<PullRequestInfo | null> => {
       try {
         // Every read of a fallback push is bounded by the deadline itself, not just the waits between reads: a read
         // still pending when the bound is spent is abandoned and can never become this push's evidence.
@@ -121,17 +156,18 @@ export class Reconciler {
           if (expectHead && this.now() > deadline) throw new Error("GitHub read exceeded the fallback deadline");
           return found;
         };
-        pr = expectHead ? await this.boundedRead(lookup(), deadline) : await lookup();
+        const found = expectHead ? await this.boundedRead(lookup(), deadline) : await lookup();
         readFailed = false;
+        return found;
       } catch (error) {
         // Without a fallback push a failed read is still an error, as before; with one it says nothing about the
         // push: it is retried inside the bound, never taken as success.
         if (!expectHead) throw error;
-        pr = null;
         readFailed = true;
+        return null;
       }
     };
-    await read();
+    let pr = await read();
     // A writer whose lease or generation went while GitHub answered must not record the PR or queue a review.
     await options.guard?.();
     for (let reread = 0; expectHead && reread < FALLBACK_HEAD_REREADS && pr?.headSha?.toLowerCase() !== expectHead; reread++) {
@@ -141,7 +177,7 @@ export class Reconciler {
       // The lease may have gone while waiting: a writer that lost it neither reads on as its own nor writes.
       await options.guard?.();
       if (this.now() >= deadline) break;
-      await read();
+      pr = await read();
       await options.guard?.();
     }
     // A fallback push that has not shown up yet still names the commit it pushed, so the block can be recognised and
@@ -162,6 +198,10 @@ export class Reconciler {
     }
     store.recordPullRequest(workId, { number: pr.number, head: pr.headSha, url: pr.url });
     this.queueReview(work, pr.number, pr.headSha);
+    // A revision session's push is a head change too: the reviewers who asked on the earlier head are told here,
+    // because the reconciler may never observe this head as a change (rfcclub/anima#730). A draft, closed or merged
+    // pull request is never notified, even though `verifyPullRequest` accepts a merged one for settling.
+    if (isNotifiablePullRequest(pr)) await this.notifyHeadChange(work, pr);
     return { ok: true, url: pr.url };
   }
 
@@ -171,6 +211,7 @@ export class Reconciler {
       if ((work.state === "in-review" || work.state === "revising") && work.prNumber !== null) {
         try {
           await this.observe(work);
+          await this.backfillReview(this.deps.store.getWork(work.workId) ?? work);
         } catch (error) {
           this.log("error", "work observation failed", { workId: work.workId, error: errorText(error) });
         }
@@ -189,10 +230,11 @@ export class Reconciler {
       }
     }
     await this.runOutbox();
+    await this.escalateUnclaimedReviews();
   }
 
   private async observe(work: WorkRecord): Promise<void> {
-    const { store, github, config } = this.deps;
+    const { store, github } = this.deps;
     const pr = await github.pullRequest(work.repo, work.prNumber!);
     if (pr.merged || pr.state !== "open") {
       await this.settle(work, pr);
@@ -202,37 +244,262 @@ export class Reconciler {
       store.recordPullRequest(work.workId, { number: pr.number, head: pr.headSha, url: pr.url });
       store.setState(work.workId, "in-review");
       this.queueReview(work, pr.number, pr.headSha);
-      return;
     }
-    if (work.state !== "in-review") return;
+    // The notice path and the review/merge path below both need this observation's review list, so it is read once
+    // and shared. A failed read is not kept: the other path gets its own attempt instead of inheriting the error.
+    let reviewRead: Promise<ReviewInfo[]> | null = null;
+    const loadReviews = (): Promise<ReviewInfo[]> => {
+      if (!reviewRead) {
+        reviewRead = github.reviews(work.repo, work.prNumber!).catch((error) => {
+          reviewRead = null;
+          throw error;
+        });
+      }
+      return reviewRead;
+    };
+    // Every open, unmerged, non-draft observation tells the reviewers who stand on an earlier head; the notice key
+    // includes the head, so this is idempotent and a send that failed is retried on the next tick (rfcclub/anima#730).
+    if (isNotifiablePullRequest(pr)) await this.notifyHeadChange(work, pr, loadReviews);
+    if (work.prHead && pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) return;
+    // A work stays in `revising` while its author has not answered a live change request. An unanswered one that
+    // stopped blocking (issue 731) still lets the merge gate below run on the head nobody touched.
+    if (work.state !== "in-review" && work.state !== "revising") return;
     const authorActor = this.requireAuthorActor(work);
-    const reviews = await github.reviews(work.repo, work.prNumber!);
-    const reviewerLogins = config.reviewers.map((r) => r.login);
-    const reading = readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins });
-    // A listed outside reviewer can ask for changes (it starts a revise) but never approves for the merge.
-    const standingChanges = (config.externalReviewers?.length ?? 0) > 0
-      ? readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins: [...reviewerLogins, ...config.externalReviewers!] }).standingChanges
-      : reading.standingChanges;
-    if (standingChanges.length > 0) {
+    const reviews = await loadReviews();
+    const { reading, allStanding } = this.readHead(reviews, pr.headSha, authorActor);
+    const before = this.waivable(work.workId, pr.headSha, allStanding);
+    // A standing request from a configured reviewer is put to that reviewer directly, once per head, through the
+    // durable outbox. Only a confirmed delivery starts the clock, so this is an ask, not yet evidence of a notice.
+    // A request this pass already treats as unanswered was asked once: asking again on every tick is pure churn.
+    const alreadyIgnored = new Set(before.ignored.map((review) => review.authorLogin.toLowerCase()));
+    this.askReviewers(work, pr, allStanding.filter((review) => !alreadyIgnored.has(review.authorLogin.toLowerCase())));
+    // The owner is told once per reviewer and head that the request is being treated as unanswered; the waiver waits
+    // for that notice to be confirmed delivered, so a pull request never merges on a notice nobody received.
+    if (before.due.length > 0) this.noticeOwner(work, pr, before.due);
+    // Dispatch the notices now, before deciding: a send that returns is a confirmed delivery the waiver may use in
+    // this same pass, while a failed one is left to retry and never counts (fail closed).
+    await this.deliverNotices();
+    const { ignored, live, due } = this.waivable(work.workId, pr.headSha, allStanding);
+    if (live.length > 0) {
       const key = `revise:${work.workId}@${pr.headSha}`;
       const inserted = store.enqueueOutbox({
         key, workId: work.workId, purpose: "revise",
-        payload: { repo: work.repo, number: pr.number, head: pr.headSha, reviews: standingChanges.map((r) => r.id) },
+        payload: { repo: work.repo, number: pr.number, head: pr.headSha, reviews: live.map((r) => r.id) },
       });
       if (inserted) {
         store.setState(work.workId, "revising");
-        store.appendEvent(work.workId, "changes-requested", { head: pr.headSha, reviews: standingChanges.map((r) => r.id) });
+        store.appendEvent(work.workId, "changes-requested", { head: pr.headSha, reviews: live.map((r) => r.id) });
       }
       return;
     }
-    const externalChange = anyCurrentChangeRequest(reviews, { head: pr.headSha, authorActor });
+    if (ignored.length < due.length) {
+      // A contact or owner notice for this head is still pending or failed: the request keeps blocking this tick, and
+      // the outbox at the end of it is what lets a later tick decide. An absent sender never waives anything.
+      this.log("info", "work merge waits for the unanswered change request to be noticed", {
+        workId: work.workId, number: pr.number, head: pr.headSha,
+      });
+      return;
+    }
+    const ignoredLogins = ignored.map((review) => review.authorLogin);
+    const externalChange = anyCurrentChangeRequest(reviews, { head: pr.headSha, authorActor, ignored: ignoredLogins });
     if (externalChange) {
       this.log("info", "work merge blocked by a standing change request", {
         workId: work.workId, number: pr.number, reviewer: externalChange.authorLogin,
       });
       return;
     }
+    // Never merge while a revise job for this work is still waiting to be enqueued: the author may be about to work.
+    // Only a revise for this very head counts: one left pending for an older head is history, and the change request
+    // it answered may well have stopped blocking this head (issue 731).
+    if (this.pendingRevise(work.workId, pr.headSha)) return;
+    // A revise outbox row is completed as soon as its job is enqueued, not when the author is done. The job itself is
+    // read: while it is still queued (unclaimed, or claimed and running), merging would race the author on the branch.
+    // An unreadable job fails closed (rfcclub/anima#734 review).
+    if (await this.liveRevise(work.workId, pr.headSha)) {
+      this.log("info", "work merge waits for the outstanding revise job", { workId: work.workId, number: pr.number, head: pr.headSha });
+      return;
+    }
     await this.maybeMerge(work, pr, reading.approvals);
+  }
+
+  /** Whether the revise job dispatched for this work and head is still live (queued, claimed or running). */
+  private async liveRevise(workId: string, head: string): Promise<boolean> {
+    const dispatched = this.deps.store.listEvents(workId)
+      .filter((event) => event.kind === "revise-dispatched")
+      .map((event) => event.detail as { jobId?: unknown; head?: unknown })
+      .filter((detail) => typeof detail.jobId === "string" && typeof detail.head === "string" &&
+        detail.head.toLowerCase() === head.toLowerCase())
+      .at(-1);
+    if (!dispatched) return false;
+    if (!this.deps.mesh.getJob) return true;
+    try {
+      const job = await this.deps.mesh.getJob(dispatched.jobId as string);
+      return job.state === "queued";
+    } catch (error) {
+      this.log("error", "revise job unreadable; the merge waits", { workId, jobId: dispatched.jobId, error: errorText(error) });
+      return true;
+    }
+  }
+
+  /** Whether a revise job for this work and head is still waiting to be enqueued. */
+  private pendingRevise(workId: string, head: string): boolean {
+    return this.deps.store.listOutbox(workId).some((entry) => {
+      if (entry.purpose !== "revise" || entry.status !== "pending") return false;
+      const payload = entry.payload as { head?: unknown };
+      return typeof payload.head === "string" && payload.head.toLowerCase() === head.toLowerCase();
+    });
+  }
+
+  /**
+   * The reviews of one head, read the way the merge gate reads them: the independent reading that decides approvals,
+   * and the standing change requests including listed outside reviewers (which start a revise but never approve).
+   */
+  private readHead(reviews: ReviewInfo[], head: string, authorActor: string): { reading: ReviewReading; allStanding: ReviewInfo[] } {
+    const { config } = this.deps;
+    const reviewerLogins = config.reviewers.map((r) => r.login);
+    const reading = readReviews(reviews, { head, authorActor, reviewerLogins });
+    const allStanding = (config.externalReviewers?.length ?? 0) > 0
+      ? readReviews(reviews, { head, authorActor, reviewerLogins: [...reviewerLogins, ...config.externalReviewers!] }).standingChanges
+      : reading.standingChanges;
+    return { reading, allStanding };
+  }
+
+  /**
+   * The time a contact about this head was confirmed delivered to each reviewer (issue 731), lower-cased login to ms,
+   * from the durable `contact-delivered` receipt. Written only after the mesh send returned, so an enqueued job, an
+   * attempted send or a dedupe reservation never starts the clock. A reviewer with no receipt keeps its request live.
+   */
+  private contactedAt(workId: string, head: string): Map<string, number> {
+    return this.receipts(workId, "contact-delivered", head);
+  }
+
+  /** Lower-cased logins the owner was told about this head, from a confirmed `owner-notified` receipt (issue 731). */
+  private ownerNotified(workId: string, head: string): Set<string> {
+    return new Set(this.receipts(workId, "owner-notified", head).keys());
+  }
+
+  private receipts(workId: string, kind: "contact-delivered" | "owner-notified", head: string): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const event of this.deps.store.listEvents(workId)) {
+      if (event.kind !== kind) continue;
+      const detail = event.detail as { head?: unknown; login?: unknown; at?: unknown };
+      if (typeof detail.head !== "string" || detail.head.toLowerCase() !== head.toLowerCase()) continue;
+      if (typeof detail.login !== "string" || typeof detail.at !== "number" || !Number.isInteger(detail.at)) continue;
+      out.set(detail.login.toLowerCase(), detail.at);
+    }
+    return out;
+  }
+
+  /** The configured reviewer behind a review, or undefined for a login outside the pool (never contacted or ignored). */
+  private reviewerFor(review: ReviewInfo): { agent: string; meshId: string; login: string } | undefined {
+    const login = review.authorLogin.toLowerCase();
+    return this.deps.config.reviewers.find((reviewer) => reviewer.login.toLowerCase() === login);
+  }
+
+  /**
+   * The standing change requests of this head that stopped blocking (issue 731), and the ones that still do. A request
+   * is waived only when the reviewer is in the configured pool, a contact about the head was confirmed delivered, the
+   * deadline since that delivery passed with no newer review by the reviewer, and the owner was actually told. Only
+   * `live` starts a revise; `due` are past the deadline but still missing a confirmed notice.
+   */
+  private waivable(workId: string, head: string, standing: ReviewInfo[]): { ignored: ReviewInfo[]; live: ReviewInfo[]; due: ReviewInfo[] } {
+    const { ignored: due, live } = staleChangeRequests({
+      standingChanges: standing,
+      contactedAt: this.contactedAt(workId, head),
+      now: this.now(),
+      deadlineMs: this.deps.config.staleChangeRequestMs ?? DEFAULT_STALE_CHANGE_REQUEST_MS,
+    });
+    const notified = this.ownerNotified(workId, head);
+    const ignored = due.filter((review) => this.reviewerFor(review) !== undefined && notified.has(review.authorLogin.toLowerCase()));
+    return { ignored, live, due };
+  }
+
+  /**
+   * Put each standing change request to its reviewer directly, once per reviewer and head, through the durable outbox
+   * (issue 731). The ask is queued whatever the deadline is: the clock starts when a send is confirmed delivered, so
+   * until then nothing is waived. Nothing on GitHub is edited or dismissed.
+   */
+  private askReviewers(work: WorkRecord, pr: PullRequestInfo, standing: ReviewInfo[]): void {
+    const { store } = this.deps;
+    for (const review of standing) {
+      const reviewer = this.reviewerFor(review);
+      if (!reviewer) continue; // never contact a login outside the configured pool
+      store.enqueueOutbox({
+        key: `contact:${work.workId}:${pr.number}@${pr.headSha}:${reviewer.meshId}`,
+        workId: work.workId, purpose: "contact",
+        payload: { repo: work.repo, number: pr.number, head: pr.headSha, meshId: reviewer.meshId, login: review.authorLogin },
+      });
+    }
+  }
+
+  /** Tell the owner once per reviewer and head that a request is being treated as unanswered (issue 731). */
+  private noticeOwner(work: WorkRecord, pr: PullRequestInfo, due: ReviewInfo[]): void {
+    const { store, config } = this.deps;
+    const deadlineMs = config.staleChangeRequestMs ?? DEFAULT_STALE_CHANGE_REQUEST_MS;
+    for (const review of due) {
+      const reviewer = this.reviewerFor(review);
+      if (!reviewer) continue; // a login outside the configured pool is never ignored, so it is never reported either
+      store.enqueueOutbox({
+        key: `owner-notice:${work.workId}:${pr.number}@${pr.headSha}:${reviewer.login.toLowerCase()}`,
+        workId: work.workId, purpose: "owner-notice",
+        payload: {
+          repo: work.repo, number: pr.number, head: pr.headSha, login: review.authorLogin,
+          reviewId: review.id, deadlineMs,
+        },
+      });
+    }
+  }
+
+  /**
+   * One mesh message asking a silent reviewer to look again on a head; no secrets and no deployment details. A missing
+   * sender is a refusal, not a silent success: nothing is ever recorded as delivered without a send that returned.
+   */
+  private async executeContact(entry: OutboxEntry): Promise<void> {
+    const payload = entry.payload as { repo: string; number: number; head: string; meshId: string; login: string };
+    const contact = this.deps.contact;
+    // The receipt is written right after the send returns; a crash before the entry is completed leaves it pending with
+    // the receipt in place. Executing it again must finish it, not send a second message and write a second receipt.
+    if (this.contactedAt(entry.workId, payload.head).has(payload.login.toLowerCase())) return;
+    if (!contact) throw new Error("no mesh contact sender is configured: the reviewer cannot be asked again");
+    await contact({
+      meshId: payload.meshId,
+      content: [
+        `Your change request on ${payload.repo} pull request #${payload.number} is still open on head ${payload.head}.`,
+        `Please review that head again: reply with a review if you still ask for changes, or approve it.`,
+        `Without a newer review within the deadline, the standing change request is treated as unanswered and no longer blocks the merge.`,
+      ].join(" "),
+      messageId: entry.key,
+    });
+    this.deps.store.appendEvent(entry.workId, "contact-delivered", {
+      repo: payload.repo, number: payload.number, head: payload.head, login: payload.login, at: this.now(),
+    });
+  }
+
+  /** Tell the owner over the mesh that a change request is being treated as unanswered, once per reviewer and head. */
+  private async executeOwnerNotice(entry: OutboxEntry): Promise<void> {
+    const payload = entry.payload as {
+      repo: string; number: number; head: string; login: string; reviewId: number; deadlineMs: number;
+    };
+    const contact = this.deps.contact;
+    const owner = this.deps.ownerMeshId;
+    const ownerMeshId = typeof owner === "function" ? owner() : owner;
+    // Same as the reviewer contact: a receipt left behind by a crash before completion finishes the entry instead of
+    // telling the owner a second time.
+    if (this.ownerNotified(entry.workId, payload.head).has(payload.login.toLowerCase())) return;
+    if (!contact || !ownerMeshId) throw new Error("no owner inbox is configured: the owner cannot be told");
+    await contact({
+      meshId: ownerMeshId,
+      content: [
+        `The change request by ${payload.login} on ${payload.repo} pull request #${payload.number} head ${payload.head}`,
+        `has had no newer review ${Math.round(payload.deadlineMs / 60_000)} minutes after the reviewer was asked to look again,`,
+        `so it no longer blocks the merge. The merge still needs an independent approval, green checks, no open thread`,
+        `and a mergeable, non-draft pull request; nothing on GitHub was edited or dismissed.`,
+      ].join(" "),
+      messageId: entry.key,
+    });
+    this.deps.store.appendEvent(entry.workId, "owner-notified", {
+      repo: payload.repo, number: payload.number, head: payload.head, login: payload.login, at: this.now(),
+    });
   }
 
   /**
@@ -254,11 +521,25 @@ export class Reconciler {
     if (!checksGreen(checks)) return;
     const threads = await github.unresolvedThreads(work.repo, pr.number);
     if (threads > 0) return;
+    // GitHub answered asynchronously: a reviewer may have posted a review on this same head meanwhile, which the head
+    // pin cannot detect. Re-read every decision here, and let the server-side ruleset own anything that happens after
+    // this read. The waiver is recomputed from the durable receipts and the fresh standing requests, so a reviewer who
+    // replaced the change request with a newer review decides by that review.
+    const authorActor = this.requireAuthorActor(work);
+    const current = await github.reviews(work.repo, pr.number);
+    const { reading, allStanding } = this.readHead(current, pr.headSha, authorActor);
+    const { ignored: waivedNow, live } = this.waivable(work.workId, pr.headSha, allStanding);
+    // Any live change request, any withdrawn approval, or any other independent change request stops the merge here.
+    if (live.length > 0 || reading.approvals.length === 0) return;
+    if (anyCurrentChangeRequest(current, {
+      head: pr.headSha, authorActor, ignored: waivedNow.map((review) => review.authorLogin),
+    })) return;
     this.mergeRetry.set(key, this.now() + 5 * 60_000);
     try {
       await github.merge(work.repo, pr.number, pr.headSha);
       store.appendEvent(work.workId, "merge-requested", {
-        number: pr.number, head: pr.headSha, approvals: approvals.map((r) => r.id),
+        number: pr.number, head: pr.headSha, approvals: reading.approvals.map((r) => r.id),
+        ...(waivedNow.length > 0 ? { ignoredChangeRequests: waivedNow.map((review) => review.authorLogin) } : {}),
       });
       this.log("info", "work pull request merge requested", { workId: work.workId, number: pr.number, head: pr.headSha });
     } catch (error) {
@@ -270,8 +551,16 @@ export class Reconciler {
   private async settle(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
     const { store, github, config } = this.deps;
     const reviews = pr.merged ? await github.reviews(work.repo, work.prNumber!) : [];
+    const authorActor = this.requireAuthorActor(work);
+    const reviewerLogins = config.reviewers.map((r) => r.login);
+    // Only a reviewer that was contacted about this head, with that contact confirmed delivered, and stayed silent
+    // past the deadline is ignored; one that renewed its change request still stands (issue 731).
+    const standing = pr.merged ? readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins }).standingChanges : [];
+    const { ignored } = this.waivable(work.workId, pr.headSha, standing);
     const decision = decideAcceptance(pr, reviews, {
-      head: pr.headSha, authorActor: this.requireAuthorActor(work), reviewerLogins: config.reviewers.map((r) => r.login),
+      head: pr.headSha, authorActor, reviewerLogins,
+      // A merge that relied on an unanswered change request is accepted, not flagged for reconciliation (#731).
+      ignored: ignored.map((review) => review.authorLogin),
     });
     if (decision.kind === "blocked") {
       store.setState(work.workId, "blocked", decision.reason);
@@ -290,6 +579,24 @@ export class Reconciler {
 
   private queueReview(work: WorkRecord, number: number, head: string): void {
     this.deps.store.enqueueOutbox({ ...reviewOperation(work, number, head), workId: work.workId, purpose: "review" });
+  }
+
+  /**
+   * Deliver the pending reviewer contacts and owner notices for this pass, so a receipt lands before the merge gate
+   * reads it. A failed send is retried like any other outbox operation and never writes a receipt.
+   */
+  private async deliverNotices(): Promise<void> {
+    const { store } = this.deps;
+    for (const entry of store.dueOutbox(this.now())) {
+      if (entry.purpose !== "contact" && entry.purpose !== "owner-notice") continue;
+      try {
+        await this.execute(entry);
+        store.completeOutbox(entry.key);
+      } catch (error) {
+        store.retryOutbox(entry.key, this.now() + this.deps.config.retryBackoffMs, errorText(error));
+        this.log("error", "notice delivery failed; will retry", { key: entry.key, error: errorText(error) });
+      }
+    }
   }
 
   private async runOutbox(): Promise<void> {
@@ -326,14 +633,68 @@ export class Reconciler {
       if (leftToEnqueuer.length > 0) store.appendEvent(work.workId, "confirm-left-to-enqueuer", { jobIds: leftToEnqueuer });
       return;
     }
-    const payload = entry.payload as { repo: string; number: number; head: string; failedJobId?: string; reviewers?: string[] };
+    if (entry.purpose === "contact") {
+      await this.executeContact(entry);
+      return;
+    }
+    if (entry.purpose === "owner-notice") {
+      await this.executeOwnerNotice(entry);
+      return;
+    }
+    const payload = entry.payload as {
+      repo: string; number: number; head: string; failedJobId?: string; reviewers?: string[];
+      assignment?: ReviewerAssignment[]; skipped?: ReviewerAssignment[];
+      /** A replacement job (an earlier eligible reviewer's claim died): who to leave out, and why. */
+      exclude?: string[]; excludeReasons?: Record<string, string>;
+      /** Bound when the operation was queued; absent means the plain review key derived from work, number and head. */
+      idempotencyKey?: string;
+      /** How many reviewers this operation needs; absent means the two of a first review job. */
+      slots?: number;
+    };
     const target = { repo: payload.repo, kind: "pr", number: payload.number, headSha: payload.head };
     const expiresAt = this.now() + DAY_MS;
     if (entry.purpose === "review") {
-      await mesh.enqueue({
-        type: "review", target, slots: Math.min(2, config.reviewers.length), eligible: config.reviewers.map((r) => r.meshId),
-        excluded: config.authorMeshIds, expiresAt, idempotencyKey: `review:work:${work.workId}:${payload.number}@${payload.head}`,
+      // The reviewers to ask are chosen by readiness, not left to a claim race over every configured reviewer
+      // (rfcclub/anima#736). Nobody free means no job: the pending entry is retried on the next slide.
+      const slots = payload.slots ?? Math.min(2, config.reviewers.length);
+      // The choice is bound to this operation before Mesh is asked: the idempotency key is the same on every
+      // attempt, so a retry must send the list the first attempt may already have delivered, never a fresh one.
+      const persisted = payload.assignment ?? [];
+      const choice: ReviewerChoice = persisted.length > 0
+        ? { chosen: persisted, skipped: payload.skipped ?? [] }
+        : await this.chooseReviewers(work, payload, payload.exclude ?? [], payload.excludeReasons ?? {});
+      const chosen = choice.chosen.map((assignment) => assignment.meshId);
+      if (chosen.length === 0) throw new Error("no reviewer is free to review this head yet");
+      if (persisted.length === 0) {
+        store.setOutboxPayload(entry.key, { ...payload, assignment: choice.chosen, skipped: choice.skipped });
+      }
+      const high = await this.highPriority(payload.repo, payload.number);
+      const receipt = await mesh.enqueue({
+        // A slot nobody eligible can fill would keep the job open forever (rfcclub/anima#737 review): fewer free
+        // reviewers than slots means a smaller job, and a later slide's backfill adds the rest when someone frees up.
+        type: "review", target, slots: Math.min(slots, chosen.length), eligible: chosen,
+        excluded: config.authorMeshIds, ...(high ? { priority: HIGH_PRIORITY } : {}),
+        expiresAt,
+        idempotencyKey: payload.idempotencyKey ?? `review:work:${work.workId}:${payload.number}@${payload.head}`,
       });
+      // The audit records what was actually handed to Mesh, so it is written only once the receipt is in — and only
+      // once per operation, since a retry after a lost response re-enqueues under the same key. The job ID and the
+      // key go into the record so a later slide can tell whether that job's claims are still alive.
+      const recorded = store.listEvents(work.workId)
+        .some((event) => event.kind === "review-assignment" && (event.detail as { key?: string } | null)?.key === entry.key);
+      // The entry is done once the job is handed over; the job itself is watched until a reviewer claims it
+      // (rfcclub/anima#730).
+      store.recordRereviewJob({
+        jobId: receipt.id, repo: payload.repo, number: payload.number, head: payload.head,
+        authorMeshId: config.authorMeshIdByAgent?.[work.author] ?? config.authorMeshIds[0] ?? null,
+        authorLogin: this.authorActorFor(work),
+      });
+      if (!recorded) {
+        store.appendEvent(work.workId, "review-assignment", {
+          head: payload.head, number: payload.number, chosen: choice.chosen, skipped: choice.skipped,
+          key: entry.key, jobId: receipt.id,
+        });
+      }
     } else if (entry.purpose === "revise") {
       const pinned = config.authorMeshIdByAgent?.[work.author];
       if (config.authorMeshIdByAgent && !pinned) throw new Error("revise refused: the work's author has no mesh ID");
@@ -347,6 +708,8 @@ export class Reconciler {
         throw new Error("retry refused: the producer identity is missing");
       }
       const port = session ?? mesh;
+      // Read before the validation below: its final state check must stay the last remote read before the enqueue.
+      const high = await this.highPriority(payload.repo, payload.number);
       if (retry) {
         if (work.state !== "checkpointed" || work.repo !== payload.repo || work.prNumber !== payload.number ||
             !work.prHead || work.prHead.toLowerCase() !== payload.head.toLowerCase()) {
@@ -391,12 +754,298 @@ export class Reconciler {
           throw new Error("retry refused: work changed during validation");
         }
       }
-      await port.enqueue({
-        type: "revise", target, slots: 1, eligible: reviseEligible, priority: REVISE_PRIORITY, expiresAt,
+      const job = await port.enqueue({
+        type: "revise", target, slots: 1, eligible: reviseEligible, priority: high ? HIGH_PRIORITY : REVISE_PRIORITY, expiresAt,
         workRef: `${work.workId}.${work.approvedDigest.slice(0, 12)}`,
         idempotencyKey: retry ? entry.key : `revise:work:${work.workId}@${payload.head}`,
       });
+      // The job's own lifecycle, not the outbox row, says whether the author is still working on this head.
+      store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head: payload.head, number: payload.number });
     }
+  }
+
+  /** Whether the pull request carries orca:high-priority. A label that cannot be read never holds a job back. */
+  private async highPriority(repo: string, number: number): Promise<boolean> {
+    try {
+      return hasHighPriority((await this.deps.github.pullRequest(repo, number)).labels);
+    } catch (error) {
+      this.log("error", "high-priority label unreadable; default priority used", { repo, number, error: errorText(error) });
+      return false;
+    }
+  }
+
+  /**
+   * Tells the reviewers who hold a standing review on an earlier head that this head needs one (rfcclub/anima#730).
+   * One notice per reviewer per head, recorded in the store before it is sent. A failure here never blocks the work.
+   * `loadReviews` hands over the observation's review list when the caller already reads it, so a tick never fetches
+   * the same reviews twice (rfcclub/anima#730).
+   */
+  private async notifyHeadChange(work: WorkRecord, pr: PullRequestInfo, loadReviews?: () => Promise<ReviewInfo[]>): Promise<void> {
+    const authorActor = this.authorActorFor(work);
+    if (!authorActor) return;
+    try {
+      await notifyStandingReviewers({
+        store: this.deps.store,
+        github: this.deps.github,
+        reviewers: this.deps.config.reviewers,
+        ...(this.deps.notify ? { notify: this.deps.notify } : {}),
+        ...(loadReviews ? { loadReviews } : {}),
+        log: (level, message, fields) => this.log(level, message, fields),
+        pr: {
+          repo: work.repo, number: pr.number, url: pr.url, head: pr.headSha, authorActor,
+          state: pr.state, merged: pr.merged, draft: pr.draft,
+        },
+      });
+    } catch (error) {
+      this.log("error", "re-review check failed", { workId: work.workId, number: pr.number, head: pr.headSha, error: errorText(error) });
+    }
+  }
+
+  /**
+   * Closes gap 1 of rfcclub/anima#730: a review job handed to the mesh is watched until a reviewer claims it. Past
+   * the first deadline one other eligible reviewer is offered it; past the second the owner is told once.
+   */
+  private async escalateUnclaimedReviews(): Promise<void> {
+    const { store, mesh, github, config } = this.deps;
+    const firstDeadline = config.rereviewFirstDeadlineMs ?? DEFAULT_REREVIEW_FIRST_DEADLINE_MS;
+    const secondDeadline = config.rereviewSecondDeadlineMs ?? DEFAULT_REREVIEW_SECOND_DEADLINE_MS;
+    if (!mesh.getJob) return;
+    for (const job of store.dueRereviewJobs()) {
+      try {
+        const details = await mesh.getJob(job.jobId);
+        // A live claim ends the escalation. A `reported` claim is not trusted on its own: its report may still fail
+        // or expire and the claim become `failed`/`lost`, so the escalation keeps watching and resumes then
+        // (rfcclub/anima#730).
+        if (details.claims.some((claim) => claim.state === "active")) {
+          store.finishRereviewJob(job.jobId);
+          continue;
+        }
+        // A pull request that closed, merged or became a draft no longer needs a review; nothing is sent. This is
+        // checked before the reported-claim wait: a reported claim on a closed pull request would otherwise keep the
+        // job due and polled on every tick (rfcclub/anima#730).
+        const pr = await github.pullRequest(job.repo, job.number);
+        if (pr.merged || pr.state !== "open" || pr.draft === true) {
+          store.finishRereviewJob(job.jobId);
+          continue;
+        }
+        // The head moved on: this job reviews a head nobody will merge, so offering or escalating it would ask for
+        // the wrong review. The new head has its own job (rfcclub/anima#730).
+        if (pr.headSha.toLowerCase() !== job.head.toLowerCase()) {
+          store.finishRereviewJob(job.jobId);
+          continue;
+        }
+        // A reported claim on the current head that later fails or expires resumes the escalation then.
+        if (details.claims.some((claim) => claim.state === "reported")) continue;
+        if (job.offeredAt === null) {
+          // The owner escalation runs from the enqueue, not from the offer: an offer that can never be delivered
+          // (unreachable alternate) must not suppress it. Past the second deadline the offer is skipped and the
+          // owner path below runs (rfcclub/anima#730).
+          if (this.now() - job.enqueuedAt < secondDeadline) {
+          if (this.now() - job.enqueuedAt < firstDeadline) continue;
+          const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
+          const authorMeshIds = job.authorMeshId ? [...config.authorMeshIds, job.authorMeshId] : config.authorMeshIds;
+          // An offer that was recorded but never delivered is retried to the same reviewer, not handed to another.
+          const pendingOffer = store.rereviewPendingOffer(job);
+          const reviewer = (pendingOffer &&
+            config.reviewers.find((entry) => entry.login.toLowerCase() === pendingOffer.toLowerCase()))
+            ?? pickResendReviewer(config.reviewers, { asked, authorMeshIds, authorActor: job.authorLogin });
+          if (!reviewer) {
+            // Every eligible reviewer was already asked: the owner deadline still runs from now.
+            store.markRereviewJobNoAlternate(job.jobId);
+            continue;
+          }
+          const notice = { ...job, kind: "offer" as const, login: reviewer.login };
+          // An offer the mesh already took is never sent a second time, even if this job row lost its offer mark:
+          // the sent flag is the authority (rfcclub/anima#730).
+          if (store.rereviewNoticeSent(notice)) {
+            store.markRereviewJobOffered(job.jobId);
+            continue;
+          }
+          if (!this.deps.notify) {
+            store.markRereviewJobNoAlternate(job.jobId);
+            continue;
+          }
+          // Recorded before it is sent and marked delivered after the mesh took it, so a failed send is retried.
+          if (!store.rereviewNoticePending(notice) && !store.recordRereviewNotice(notice)) {
+            store.markRereviewJobNoAlternate(job.jobId);
+            continue;
+          }
+          await this.deps.notify({
+            target: reviewer.meshId,
+            text: buildOfferNotice({
+              repo: job.repo, number: job.number, url: `https://github.com/${job.repo}/pull/${job.number}`, head: job.head,
+            }),
+            messageId: rereviewMessageId(rereviewNoticeKey(notice)),
+          });
+          store.markRereviewNoticeSent(notice);
+          store.markRereviewJobOffered(job.jobId);
+          continue;
+          }
+        } else if (this.now() - job.offeredAt < secondDeadline) continue;
+        const asked = store.rereviewNoticeLogins({ ...job, kinds: ["review", "offer"] });
+        if (!config.ownerMeshId) {
+          store.finishRereviewJob(job.jobId);
+          this.log("error", "a review job stayed unclaimed and there is no owner to tell", { repo: job.repo, number: job.number, head: job.head });
+          continue;
+        }
+        const notice = { ...job, kind: "owner" as const, login: config.ownerMeshId };
+        // The owner was already told once for this head: a later tick must not tell them again (rfcclub/anima#730).
+        if (store.rereviewNoticeSent(notice)) {
+          store.finishRereviewJob(job.jobId);
+          continue;
+        }
+        if (!this.deps.notify) {
+          store.finishRereviewJob(job.jobId);
+          continue;
+        }
+        // Pending until the mesh took it: a send that failed is retried with the same message ID, and a delivered
+        // notice ends the escalation (rfcclub/anima#730).
+        if (!store.rereviewNoticePending(notice) && !store.recordRereviewNotice(notice)) {
+          store.finishRereviewJob(job.jobId);
+          continue;
+        }
+        await this.deps.notify({
+          target: config.ownerMeshId,
+          text: buildExhaustedNotice({ repo: job.repo, number: job.number, head: job.head, asked }),
+          messageId: rereviewMessageId(rereviewNoticeKey(notice)),
+        });
+        store.markRereviewNoticeSent(notice);
+        store.finishRereviewJob(job.jobId);
+      } catch (error) {
+        this.log("error", "unclaimed review check failed; will retry", { jobId: job.jobId, error: errorText(error) });
+      }
+    }
+  }
+
+  /**
+   * The reviewers to offer this head's review job (rfcclub/anima#736). Only the chosen ones are eligible, and the
+   * choice explains every other configured reviewer: a holder of a standing change request first (keeping a
+   * reserved slot while they are busy), then a random free reviewer, while busy reviewers wait for a later slide.
+   */
+  private async chooseReviewers(
+    work: WorkRecord,
+    payload: { number: number; slots?: number },
+    exclude: Iterable<string> = [],
+    excludeReasons: Record<string, string> = {},
+  ): Promise<ReviewerChoice> {
+    const { github, config } = this.deps;
+    const authorActor = this.requireAuthorActor(work);
+    const reviews = await github.reviews(work.repo, payload.number);
+    return chooseReviewers({
+      reviewers: config.reviewers,
+      slots: Math.min(payload.slots ?? 2, config.reviewers.length),
+      authorMeshIds: config.authorMeshIds,
+      authorActor,
+      standingChangeLogins: standingChangeRequestLogins(reviews, {
+        authorActor, reviewerLogins: config.reviewers.map((reviewer) => reviewer.login),
+      }),
+      busy: (await this.deps.busyReviewers?.()) ?? [],
+      exclude,
+      excludeReasons,
+      ...(this.deps.random ? { random: this.deps.random } : {}),
+    });
+  }
+
+  /**
+   * A reviewer that was chosen for the live job on this head but whose claim died (Mesh records it failed, lost or
+   * released) is replaced on a later slide: one job for the gap asks another free reviewer, under an operation of its
+   * own so the queued job's list is untouched. A reserved change-request slot is never reassigned this way — their
+   * slot waits on the queued job, and only an unreserved, dead claim is replaced. The replacement's key names the
+   * dead reviewer, so a repeated slide is a no-op and a second death is still replaced.
+   */
+  private async backfillReview(work: WorkRecord): Promise<void> {
+    const { store, mesh } = this.deps;
+    // Read after observe: a pull request that this same slide merged or closed is no longer under review, so a dead
+    // claim on its job needs no replacement (rfcclub/anima#737 review).
+    if (work.state !== "in-review" && work.state !== "revising") return;
+    if (work.prHead === null || work.prNumber === null || !mesh.getJob) return;
+    // Every job asked for this head is watched, not only the latest one: claims die at different times, so a slot that
+    // died late on an earlier job has no later job of its own to be noticed by (rfcclub/anima#737 review).
+    const assignments = store.listEvents(work.workId)
+      .filter((event) => event.kind === "review-assignment")
+      .filter((event) => {
+        const detail = event.detail as { head?: string; jobId?: string } | null;
+        return detail?.head?.toLowerCase() === work.prHead!.toLowerCase() && typeof detail.jobId === "string";
+      });
+    if (assignments.length === 0) return;
+    // Everyone already asked on any job for this head, so a replacement never asks a reviewer twice for one head.
+    const alreadyAsked = new Map<string, ReviewerAssignment>();
+    for (const event of assignments) {
+      for (const assignment of (event.detail as { chosen?: ReviewerAssignment[] }).chosen ?? []) {
+        alreadyAsked.set(assignment.meshId.toLowerCase(), assignment);
+      }
+    }
+    const first = assignments[0]!.detail as { head: string; number: number };
+    // A reviewer already replaced for this head in an earlier backfill is not replaced again: a later job covers them.
+    const alreadyReplaced = new Set(
+      store.listEvents(work.workId)
+        .filter((event) => event.kind === "review-backfill")
+        .filter((event) => {
+          const detail = event.detail as { head?: string } | null;
+          return detail?.head?.toLowerCase() === work.prHead!.toLowerCase();
+        })
+        .flatMap((event) => (event.detail as { replaced?: string[] }).replaced ?? [])
+        .map((meshId) => meshId.toLowerCase()),
+    );
+    const replaceable: ReviewerAssignment[] = [];
+    const deadJobIds: string[] = [];
+    for (const event of assignments) {
+      const detail = event.detail as { jobId: string; chosen?: ReviewerAssignment[] };
+      let job: Awaited<ReturnType<NonNullable<typeof mesh.getJob>>>;
+      try {
+        job = await mesh.getJob(detail.jobId);
+      } catch (error) {
+        // Unreadable: this slide cannot tell what is dead, so it replaces nothing rather than guessing.
+        this.log("error", "a review job could not be read; no backfill this slide", { workId: work.workId, jobId: detail.jobId, error: errorText(error) });
+        return;
+      }
+      // A queued job and a reported one (a claim is held) are both live: either can hold a dead claim whose slot has
+      // to be replaced. Only a completed or expired job is final, so there is nothing left to replace there.
+      if (job.state !== "queued" && job.state !== "reported") continue;
+      const dead = new Set(job.claims
+        .filter((claim) => ["failed", "lost", "released"].includes(claim.state))
+        .map((claim) => claim.worker.toLowerCase()));
+      // Only a reviewer whose slot was not reserved can be replaced: a change-request holder keeps theirs.
+      for (const assignment of detail.chosen ?? []) {
+        if (assignment.reserved === true) continue;
+        if (!dead.has(assignment.meshId.toLowerCase())) continue;
+        if (alreadyReplaced.has(assignment.meshId.toLowerCase())) continue;
+        if (replaceable.some((candidate) => candidate.meshId.toLowerCase() === assignment.meshId.toLowerCase())) continue;
+        replaceable.push(assignment);
+        deadJobIds.push(detail.jobId);
+      }
+    }
+    if (replaceable.length === 0) return;
+    const replacementKey = `review-backfill:${work.workId}:${first.number}@${first.head}:${replaceable.map((a) => a.meshId).join(",")}`;
+    if (store.listOutbox(work.workId).some((entry) => entry.key === replacementKey)) return;
+    // Everyone already offered any job for this head is left out of the replacement, so no reviewer is asked twice
+    // for one head and a reserved holder stays reserved on the job that already holds their slot.
+    const excludeReasons: Record<string, string> = {};
+    for (const [meshId, assignment] of alreadyAsked) {
+      excludeReasons[meshId] = assignment.reserved === true
+        ? "their change-request slot is already held on a job for this head"
+        : replaceable.some((candidate) => candidate.meshId.toLowerCase() === meshId)
+          ? "their claim on an earlier job for this head failed"
+          : "already asked on a job for this head";
+    }
+    const exclude = [...alreadyAsked.values()].map((assignment) => assignment.meshId);
+    store.enqueueOutbox({
+      key: replacementKey,
+      workId: work.workId,
+      purpose: "review",
+      payload: {
+        repo: work.repo, number: first.number, head: first.head, slots: replaceable.length,
+        exclude, excludeReasons, idempotencyKey: replacementKey,
+      },
+    });
+    store.appendEvent(work.workId, "review-backfill", {
+      head: first.head, number: first.number, jobId: deadJobIds[0], key: replacementKey,
+      replaced: replaceable.map((assignment) => assignment.meshId),
+      reasons: replaceable.map((assignment) => excludeReasons[assignment.meshId.toLowerCase()]),
+    });
+    this.log("info", "a chosen reviewer's claim died; another is being asked for the same head", {
+      workId: work.workId, number: first.number, reviewers: replaceable.map((assignment) => assignment.meshId),
+    });
   }
 
   /** The GitHub actor of the agent the work is pinned to, or null when there is no mapping for it. */

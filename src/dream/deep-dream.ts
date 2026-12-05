@@ -1,9 +1,13 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { join, dirname } from "node:path";
+import { basename, join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { Database } from "bun:sqlite";
+import yaml from "js-yaml";
+import { expandHomePath } from "../memory/dedicated-episodic-store";
 import { parseBeamEntries, type BeamEntry } from "./light-nap";
+
+const BEAM_KEYWORDS = ["insight", "learned", "discovered", "realized", "pattern", "decision", "observation"];
 
 export interface DreamState {
   /** ISO timestamp when this dream run started. */
@@ -33,6 +37,9 @@ export interface CrossAgentLink {
  * Cross-agent links are written LAST, after all per-agent processing.
  */
 export class DeepDream {
+  /** Use the host's path rules; injectable to exercise both native path styles. */
+  constructor(private readonly roomBasename: typeof basename = basename) {}
+
   /**
    * Run the deep dream for all agents under `roomsDir`.
    * Never throws. Failures are logged and swallowed per agent.
@@ -160,7 +167,8 @@ export class DeepDream {
 
   /**
    * Read beam entries for an agent across the given dates.
-   * Falls back to reading recent neurons from anima memory.db if no beams exist.
+   * Falls back to the agent's memory store when no beams exist — its configured
+   * dedicated backend when it has one, otherwise the per-agent memory.db.
    */
   async readAgentBeams(agentDir: string, dates: string[]): Promise<BeamEntry[]> {
     const allBeams: BeamEntry[] = [];
@@ -180,9 +188,96 @@ export class DeepDream {
 
     if (allBeams.length > 0) return allBeams;
 
-    // Phase 2: Fallback — read recent neurons from anima memory.db
-    const agentName = agentDir.split("/").pop() ?? "";
+    // Phase 2: Fallback — read recent memories from the agent's store
+    const agentName = this.roomBasename(agentDir);
+    const routing = await readDedicatedStoreRouting(agentDir, agentName);
+    if (routing.kind === "dedicated") {
+      return this.readDedicatedMemoriesAsBeams(routing.dbPath, agentName, dates);
+    }
+    if (routing.kind === "invalid") {
+      // The room config exists but its routing cannot be trusted. Reading the
+      // legacy per-agent memory.db here would resurrect a retired store.
+      console.warn(
+        `[deep-dream] skipping ${agentName}: unreadable dedicated store routing (${routing.reason})`,
+      );
+      return [];
+    }
+    // No dedicated backend configured: the agent's memory is its memory.db.
     return this.readNeuronsAsBeams(agentName, dates);
+  }
+
+  /**
+   * Read recent memories from the agent's dedicated backend and convert them to
+   * beam entries. A routed agent never has its per-agent memory.db read.
+   */
+  private readDedicatedMemoriesAsBeams(
+    dbPath: string,
+    agentName: string,
+    dates: string[],
+  ): BeamEntry[] {
+    if (!existsSync(dbPath)) return [];
+
+    try {
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        const startDate = dates[0] + "T00:00:00.000Z";
+        const endDate = (dates[dates.length - 1] ?? dates[0]) + "T23:59:59.999Z";
+
+        // A forgotten (inactive) memory is not part of the agent's memory: the
+        // dream must read exactly what recall reads.
+        const rows = db.prepare(
+          `SELECT id, content, tags, confidence, created_at FROM memories
+           WHERE created_at >= ? AND created_at <= ? AND is_active = 1
+           ORDER BY created_at DESC LIMIT 50`
+        ).all(startDate, endDate) as Array<{
+          id: number; content: string;
+          tags: string | null; confidence: number; created_at: string;
+        }>;
+
+        return rows.map((row) => this.memoryRowToBeam(
+          row.created_at,
+          agentName,
+          "dedicated-store",
+          String(row.id),
+          row.content,
+          row.tags,
+        ));
+      } finally {
+        db.close();
+      }
+    } catch (err) {
+      // The dedicated backend is the only store for a routed agent, so a read
+      // failure is reported instead of being papered over with another store.
+      console.warn(
+        `[deep-dream] dedicated store read failed for ${agentName} (${dbPath}): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return [];
+    }
+  }
+
+  /** Shared beam mapping for both fallback stores. */
+  private memoryRowToBeam(
+    timestamp: string,
+    agentName: string,
+    session: string,
+    source: string,
+    content: string,
+    tags: string | null,
+  ): BeamEntry {
+    const contentLower = content.toLowerCase();
+    const keywords = BEAM_KEYWORDS.filter((kw) => contentLower.includes(kw));
+    let parsedTags: string[] = [];
+    try { parsedTags = JSON.parse(tags ?? "[]"); } catch {}
+    return {
+      timestamp,
+      agent: agentName,
+      session,
+      keywords: keywords.length > 0 ? keywords : parsedTags.slice(0, 3),
+      source,
+      content: content.slice(0, 500),
+    };
   }
 
   /**
@@ -210,22 +305,16 @@ export class DeepDream {
 
       db.close();
 
-      const BEAM_KEYWORDS = ["insight", "learned", "discovered", "realized", "pattern", "decision", "observation"];
-
-      return rows.map(row => {
-        const contentLower = row.content.toLowerCase();
-        const keywords = BEAM_KEYWORDS.filter(kw => contentLower.includes(kw));
-        let parsedTags: string[] = [];
-        try { parsedTags = JSON.parse(row.tags ?? "[]"); } catch {}
-        return {
-          timestamp: row.created_at,
-          agent: agentName,
-          session: "memory-db",
-          keywords: keywords.length > 0 ? keywords : parsedTags.slice(0, 3),
-          source: row.id,
-          content: row.content.slice(0, 500),
-        };
-      });
+      return rows.map((row) =>
+        this.memoryRowToBeam(
+          row.created_at,
+          agentName,
+          "memory-db",
+          row.id,
+          row.content,
+          row.tags,
+        ),
+      );
     } catch {
       return [];
     }
@@ -371,4 +460,71 @@ export class DeepDream {
     }
     return agents.sort();
   }
+}
+
+/** How an agent's room config routes its episodic memory. */
+type DedicatedStoreRouting =
+  /** No room config, or a config that declares no dedicated backend. */
+  | { kind: "none" }
+  /** The agent is routed to this dedicated backend. */
+  | { kind: "dedicated"; dbPath: string }
+  /** A room config exists but its routing cannot be read: never fall back. */
+  | { kind: "invalid"; reason: string };
+
+/**
+ * Read the agent's room config.yaml and resolve its dedicated episodic backend.
+ *
+ * A routed agent must never be read from a per-agent memory.db, so a config
+ * that declares `memory.dedicatedStore` but cannot be parsed or lacks a usable
+ * `dbPath` reports `invalid` instead of quietly meaning "not routed".
+ */
+async function readDedicatedStoreRouting(
+  agentDir: string,
+  agentName: string,
+): Promise<DedicatedStoreRouting> {
+  const configPath = join(agentDir, "config.yaml");
+  if (!existsSync(configPath)) return { kind: "none" };
+
+  let parsed: unknown;
+  try {
+    // Explicit core schema: local room configs are plain YAML data, and the
+    // default loader must never be able to construct arbitrary objects.
+    parsed = yaml.load(await readFile(configPath, "utf-8"), {
+      schema: yaml.CORE_SCHEMA,
+    });
+  } catch (err) {
+    return {
+      kind: "invalid",
+      reason: `cannot parse ${configPath}: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    };
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    return { kind: "invalid", reason: `${configPath} is not a YAML object` };
+  }
+  const memory = (parsed as Record<string, unknown>)["memory"];
+  if (memory === undefined) return { kind: "none" };
+  if (typeof memory !== "object" || memory === null) {
+    return { kind: "invalid", reason: `${configPath} has a non-object memory block` };
+  }
+  const dedicated = (memory as Record<string, unknown>)["dedicatedStore"];
+  if (dedicated === undefined) return { kind: "none" };
+  if (typeof dedicated !== "object" || dedicated === null) {
+    return { kind: "invalid", reason: `${configPath} has a non-object memory.dedicatedStore` };
+  }
+  const owner = (dedicated as Record<string, unknown>)["agent"];
+  if (typeof owner !== "string" || owner.length === 0 || owner !== agentName) {
+    return { kind: "invalid", reason: `${configPath} has a mismatched memory.dedicatedStore.agent` };
+  }
+  const identity = (parsed as Record<string, unknown>)["identity"];
+  if (identity !== undefined && (typeof identity !== "object" || identity === null ||
+    (identity as Record<string, unknown>)["name"] !== owner)) {
+    return { kind: "invalid", reason: `${configPath} has a mismatched identity.name` };
+  }
+  const dbPath = (dedicated as Record<string, unknown>)["dbPath"];
+  if (typeof dbPath !== "string" || dbPath.length === 0) {
+    return { kind: "invalid", reason: `${configPath} declares memory.dedicatedStore without a dbPath` };
+  }
+  return { kind: "dedicated", dbPath: expandHomePath(dbPath) };
 }

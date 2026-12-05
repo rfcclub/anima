@@ -11,6 +11,7 @@ import {
   dispatchIntentReviews,
   dispatchPrReviews,
   freshJob,
+  notifyRereviews,
   intentRevision,
   issueDigest,
   loadPipelineConfig,
@@ -18,6 +19,7 @@ import {
 } from "../../src/mesh-jobs/pipeline";
 import { issueDigest12 } from "../../src/work/approval";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { HIGH_PRIORITY, HIGH_PRIORITY_LABEL, hasHighPriority } from "../../src/work/priority";
 import type { WorkRecord } from "../../src/work/store";
 
 let dir: string;
@@ -660,6 +662,491 @@ describe("intent review dispatch", () => {
     expect(count).toBe(2);
     expect(enqueued).toHaveLength(2);
   });
+
+  // The gateway replays the same job for the same issue and revision; only a new revision creates a new one.
+  function fakeQueue() {
+    const jobs = new Map<string, { id: string; state: string; createdAt: number }>();
+    let clock = 0;
+    return {
+      jobs,
+      advance(ms: number) { clock += ms; return clock; },
+      enqueue: async (input: { idempotencyKey: string }) => {
+        const existing = jobs.get(input.idempotencyKey);
+        if (existing) return existing as never;
+        const job = { id: `job-${jobs.size + 1}`, state: "queued", createdAt: clock };
+        jobs.set(input.idempotencyKey, job);
+        return job as never;
+      },
+    };
+  }
+
+  test("two well-separated polls over the same revision log one approximate observation", async () => {
+    const logs = logLines();
+    const queue = fakeQueue();
+    const deps = {
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: queue.enqueue },
+      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
+      now: () => queue.advance(300_000),
+    };
+
+    expect(await dispatchIntentReviews(deps)).toBe(1);
+    expect(await dispatchIntentReviews(deps)).toBe(0);
+    expect(queue.jobs.size).toBe(1);
+    expect(logs.filter((line) => line.message === "intent review dispatch observed (approximate)")).toHaveLength(1);
+  });
+
+  test("a changed revision logs an approximate observation for each revision", async () => {
+    const logs = logLines();
+    const queue = fakeQueue();
+    let body = "body";
+    const deps = {
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: queue.enqueue },
+      gh: async () => JSON.stringify([issue(7, body, ["orca:intent"])]),
+      log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
+      now: () => queue.advance(300_000),
+    };
+
+    await dispatchIntentReviews(deps);
+    body = "body edited";
+    await dispatchIntentReviews(deps);
+    const dispatched = logs.filter((line) => line.message === "intent review dispatch observed (approximate)");
+    expect(dispatched).toHaveLength(2);
+    expect(dispatched.map((line) => line.fields?.revision)).toEqual([
+      intentRevision("issue 7", "body"), intentRevision("issue 7", "body edited"),
+    ]);
+  });
+
+  // This deliberately records a limitation: a restart within the five-second window cannot distinguish a replay.
+  test("a rapid restart can log the same replay twice, explicitly as approximate", async () => {
+    const logs = logLines();
+    const queue = fakeQueue();
+    // Each poll starts three seconds after the previous one; the replay keeps the job's first createdAt.
+    const deps = {
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: queue.enqueue },
+      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
+      now: () => queue.advance(3_000),
+    };
+
+    await dispatchIntentReviews(deps);
+    await dispatchIntentReviews(deps);
+    expect(queue.jobs.size).toBe(1);
+    const observations = logs.filter((line) => line.message === "intent review dispatch observed (approximate)");
+    expect(observations).toHaveLength(2);
+    expect(observations.map((line) => line.fields?.jobId)).toEqual(["job-1", "job-1"]);
+    expect(observations.every((line) => line.fields?.freshness === "approximate" && line.fields?.createdAt === 6_000)).toBe(true);
+  });
+
+  test("a gateway clock five seconds fast can make replay appear fresh, without claiming exact creation", async () => {
+    const logs = logLines();
+    let clock = 100_000;
+    const job = { id: "job-skew", state: "queued", createdAt: 105_000 };
+    const deps = {
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async () => job as never },
+      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
+      now: () => clock,
+    };
+    await dispatchIntentReviews(deps);
+    clock += 3_000;
+    await dispatchIntentReviews(deps);
+    const observations = logs.filter((line) => line.message === "intent review dispatch observed (approximate)");
+    expect(observations).toHaveLength(2);
+    expect(observations.every((line) => line.fields?.jobId === "job-skew" && line.fields?.createdAt === 105_000
+      && line.fields?.freshness === "approximate")).toBe(true);
+  });
+
+  test("the observation line identifies its approximate freshness and gateway timestamp", async () => {
+    const logs = logLines();
+    const queue = fakeQueue();
+    await dispatchIntentReviews({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: queue.enqueue },
+      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
+      now: () => queue.advance(300_000),
+    });
+
+    const [line] = logs.filter((entry) => entry.message === "intent review dispatch observed (approximate)");
+    expect(line).toBeDefined();
+    expect(line?.fields).toEqual({
+      repo: "rfcclub/anima", issue: 7, jobId: "job-1",
+      revision: intentRevision("issue 7", "body"), createdAt: 600_000, freshness: "approximate",
+    });
+  });
+
+  test("writes one summary line per poll so the poll itself stays visible", async () => {
+    const logs = logLines();
+    const queue = fakeQueue();
+    const deps = {
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: queue.enqueue },
+      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"]), issue(8, "other", ["orca:intent"])]),
+      log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
+      now: () => queue.advance(300_000),
+    };
+
+    await dispatchIntentReviews(deps);
+    await dispatchIntentReviews(deps);
+    const summary = logs.filter((line) => line.message === "intent review poll");
+    expect(summary).toHaveLength(2);
+    expect(summary.map((line) => line.fields)).toEqual([
+      { repos: CONFIG.repos, eligible: 2, dispatched: 2, freshness: "approximate" },
+      { repos: CONFIG.repos, eligible: 2, dispatched: 0, freshness: "approximate" },
+    ]);
+  });
+
+  test("summary includes only repos whose issues were listed and parsed", async () => {
+    const logs = logLines();
+    await dispatchIntentReviews({
+      config: { ...CONFIG, repos: ["example/good", "example/fail", "example/invalid"] },
+      work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async () => ({ id: "j", state: "queued", createdAt: 100_000 } as never) },
+      gh: async (args) => {
+        const repo = args[args.indexOf("--repo") + 1];
+        if (repo === "example/fail") throw new Error("unavailable");
+        return repo === "example/invalid" ? "not json" : JSON.stringify([issue(7, "body", ["orca:intent"])]);
+      },
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 100_000,
+    });
+    const [summary] = logs.filter((line) => line.message === "intent review poll");
+    expect(summary!.fields).toEqual({ repos: ["example/good"], eligible: 1, dispatched: 1, freshness: "approximate" });
+    expect(logs.some((line) => line.message === "intent dispatch poll failed")).toBe(true);
+    expect(logs.some((line) => line.message === "intent dispatch poll returned invalid JSON")).toBe(true);
+  });
+
+  test("a failing enqueue is logged as an error on every poll", async () => {
+    const logs = logLines();
+    const queue = fakeQueue();
+    const deps = {
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async () => { throw new Error("gateway down"); } },
+      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
+      now: () => queue.advance(300_000),
+    };
+
+    await dispatchIntentReviews(deps);
+    await dispatchIntentReviews(deps);
+    expect(logs.filter((line) => line.message === "intent review enqueue failed")).toHaveLength(2);
+    expect(logs.some((line) => line.message === "intent review dispatch observed (approximate)")).toBe(false);
+  });
+});
+
+describe("re-review notices outside the lane", () => {
+  const HEAD = "c".repeat(40);
+  const HEAD0 = "d".repeat(40);
+  /**
+   * A review exactly as the GitHub reviews API returns it (snake_case). `notifyRereviews` reads pull requests
+   * through `ghWorkGitHub`, which translates `commit_id`/`user`/`html_url`/`submitted_at` into the camelCase
+   * `ReviewInfo` the notice is built from; the assertions below pin that translation, so a fixture that stopped
+   * matching the adapter would fail rather than silently skip the notice.
+   */
+  function reviewRow(over: Record<string, unknown> = {}) {
+    return {
+      id: 1, state: "CHANGES_REQUESTED", commit_id: HEAD0, user: { login: "cleo-gotako[bot]", type: "Bot" },
+      html_url: "", submitted_at: "2026-11-01T20:00:00Z", body: "", ...over,
+    };
+  }
+  /** One pull request as GitHub's REST pull object returns it, for the notice path's fresh state read. */
+  function pullRow(over: Record<string, unknown> = {}) {
+    return {
+      number: 230, html_url: "https://github.com/rfcclub/anima/pull/230", state: "open", merged_at: null, draft: false,
+      head: { sha: HEAD, ref: "aria/730-rereview" }, base: { ref: "master", repo: { full_name: "rfcclub/anima" } },
+      body: "", user: { login: "rfcclub" }, ...over,
+    };
+  }
+  /** One open pull request exactly as GitHub's REST pull list returns it, for the paginated list read. */
+  function restListRow(number: number, over: Record<string, unknown> = {}) {
+    return {
+      number, draft: false, created_at: "2026-11-01T20:30:00Z", user: { login: "rfcclub" },
+      head: { sha: HEAD, ref: "aria/730-rereview" }, ...over,
+    };
+  }
+  /** The list call is `gh api --paginate --jq '.[]'`, so one page is a JSON line per pull request. */
+  function listPages(...pages: unknown[][]): string {
+    return pages.map((page) => page.map((row) => JSON.stringify(row)).join("\n")).join("\n");
+  }
+  /** True for the paginated open-pull-request list read. */
+  function isListCall(args: string[]): boolean {
+    return args[0] === "api" && String(args[1]).includes("pulls?state=open");
+  }
+  /** True for a single pull request read (the notice path's fresh state and head read). */
+  function isPullRead(args: string[]): boolean {
+    return args[0] === "api" && /\/pulls\/\d+$/.test(String(args[1]));
+  }
+  /**
+   * The paginated list read answers with the given pages (one open pull request by default), the REST pull read
+   * answers the notice path's fresh state and head read, and the reviews API answers every other call.
+   */
+  function ghOf(reviews: unknown[], pull: Record<string, unknown> = {}, pages: unknown[][] = [[restListRow(230)]]): (args: string[]) => Promise<string> {
+    return async (args: string[]) => {
+      if (isListCall(args)) return listPages(...pages);
+      if (isPullRead(args)) return JSON.stringify(pullRow(pull));
+      return JSON.stringify(reviews);
+    };
+  }
+
+  test("a reviewer with a standing review on an earlier head is told once, and only them", async () => {
+    const sent: Array<{ target: string; text: string }> = [];
+    const delivered = new Set<string>();
+    const store = {
+      listWorks: () => [],
+      // One notice per reviewer per head, recorded before the send and delivered only once the mesh took it.
+      recordRereviewNotice: (input: { login: string }) => !delivered.has(input.login),
+      rereviewNoticePending: (input: { login: string }) => !delivered.has(input.login),
+      rereviewNoticeSent: (input: { login: string }) => delivered.has(input.login),
+      markRereviewNoticeSent: (input: { login: string }) => { delivered.add(input.login); },
+      rereviewNoticeLogins: () => [],
+    };
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK, store: store as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: ghOf([reviewRow()]),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.target).toBe("cleo-anima-cab0dbd4@host-1");
+    expect(sent[0]!.text).toContain("rfcclub/anima#230");
+    expect(sent[0]!.text).toContain(HEAD);
+    expect(sent[0]!.text).toContain("you asked for changes");
+    // HEAD0 only exists in the fixture's snake_case `commit_id`: seeing it here proves `ghWorkGitHub` translated
+    // the review into `ReviewInfo` instead of the notice path reading the raw GitHub row.
+    expect(sent[0]!.text).toContain(HEAD0);
+  });
+
+  test("a pull request row without an author sends nothing", async () => {
+    const sent: unknown[] = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: ghOf([reviewRow()], {}, [
+        [restListRow(230, { user: undefined }), restListRow(231, { user: null })],
+      ]),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(0);
+    expect(sent).toHaveLength(0);
+  });
+
+  test("drafts, closed pull requests and works in the lane are skipped", async () => {
+    const sent: unknown[] = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [workRecord({ issue: 231, prNumber: 231 })], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: ghOf([reviewRow()], {}, [
+        [restListRow(230, { draft: true }), restListRow(231)],
+      ]),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(0);
+    expect(sent).toHaveLength(0);
+  });
+
+  test("a pull request that closed, merged or became a draft after the list is never notified", async () => {
+    // The list said open and not a draft, but the pull request can move between that read and the reviews read
+    // (rfcclub/anima#730). The notice path re-reads the pull request itself and refuses every stale state.
+    for (const fresh of [
+      { state: "closed", merged: false, draft: false },
+      { state: "closed", merged: true, draft: false },
+      { state: "open", merged: false, draft: true },
+    ]) {
+      const sent: Array<{ target: string; text: string }> = [];
+      const count = await notifyRereviews({
+        config: CONFIG, work: WORK,
+        store: {
+          listWorks: () => [], recordRereviewNotice: () => true,
+          rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+        } as never,
+        mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+        gh: ghOf([reviewRow()], {
+          state: fresh.state, merged_at: fresh.merged ? "2026-11-01T21:00:00Z" : null, draft: fresh.draft,
+        }),
+        notify: async (input) => { sent.push(input); },
+        log: () => {},
+      });
+      expect(count).toBe(0);
+      expect(sent).toHaveLength(0);
+    }
+  });
+
+  test("a head that moved after the list is named as it is now, never the obsolete head", async () => {
+    // A push can land between the paginated list read and the fresh read of the pull request. The notice must name
+    // the head that is current then: telling a reviewer about a head that is already gone asks for nothing
+    // (rfcclub/anima#730), and the notice key carries the head, so a stale one would also break the dedupe.
+    const NEWER = "e".repeat(40);
+    const sent: Array<{ target: string; text: string }> = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      // The list says HEAD, the fresh read says NEWER, and the standing review is on the older HEAD0.
+      gh: ghOf([reviewRow()], { head: { sha: NEWER, ref: "aria/730-rereview" } }),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.text).toContain(NEWER);
+    expect(sent[0]!.text).not.toContain(HEAD);
+  });
+
+  test("a pull request on a later page of the list is notified too", async () => {
+    // `gh api --paginate` returns every open pull request, so a standing reviewer on one beyond the first page is
+    // told as well; a single truncated list would leave those pull requests waiting (rfcclub/anima#730).
+    const sent: Array<{ target: string; text: string }> = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: ghOf([reviewRow()], {}, [[restListRow(230)], [restListRow(240)]]),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(2);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]!.text).toContain("rfcclub/anima#230");
+    expect(sent[1]!.text).toContain("rfcclub/anima#240");
+  });
+
+  test("a lane pull request is never notified outside the lane, recorded by the store or not", async () => {
+    // A work-lane branch (`work/<issue>-w<workId>`, see src/work/store.ts) means the work reconciler owns the head
+    // change. A pull request of that shape must not also be notified here, even when the store has no work row for
+    // it (an adopted lane, or a store that was reset), or it would be told twice.
+    const sent: Array<{ target: string; text: string }> = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      // 230 sits on a work-lane branch, so the work reconciler owns it; 231 is outside the lane and is notified.
+      gh: ghOf([reviewRow()], { number: 231 }, [
+        [
+          restListRow(230, { head: { sha: HEAD, ref: "work/730-w9bda1769d5" } }),
+          restListRow(231, { head: { sha: HEAD, ref: "aria/714-per-author-actor" } }),
+        ],
+      ]),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.text).toContain("rfcclub/anima#231");
+  });
+
+  test("a failing poll backs off per repository instead of retrying every tick", async () => {
+    let clock = 1_000_000;
+    let calls = 0;
+    let failing = true;
+    const pollBackoff = new Map<string, { failures: number; retryAt: number }>();
+    const deps = {
+      config: { ...CONFIG, intervalMs: 300_000 }, work: WORK,
+      store: {
+        listWorks: () => [], recordRereviewNotice: () => true,
+        rereviewNoticePending: () => false, rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: async () => { calls += 1; if (failing) throw new Error("gh is down"); return "[]"; },
+      notify: async () => {},
+      log: () => {},
+      now: () => clock,
+      pollBackoff,
+    };
+    await notifyRereviews(deps as never);
+    expect(calls).toBe(1);
+    // The next tick is still inside the backoff window: the repository is not asked again.
+    clock += 60_000;
+    await notifyRereviews(deps as never);
+    expect(calls).toBe(1);
+    // Once the window passed, it is asked again; a success clears the backoff.
+    clock += 300_000;
+    failing = false;
+    await notifyRereviews(deps as never);
+    expect(calls).toBe(2);
+    expect(pollBackoff.size).toBe(0);
+  });
+
+  test("a notice already delivered is never sent again, even when the store still calls it pending", async () => {
+    // The sent flag is consulted before every send: a store view that still reports the notice pending (a stale
+    // read, a second process, a retry after the mesh already took it) must not deliver it twice.
+    const sent: Array<{ target: string }> = [];
+    const count = await notifyRereviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [],
+        recordRereviewNotice: () => true,
+        rereviewNoticePending: () => true,
+        rereviewNoticeSent: () => true,
+        markRereviewNoticeSent: () => {},
+      } as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh: ghOf([reviewRow()]),
+      notify: async (input) => { sent.push(input); },
+      log: () => {},
+    });
+    expect(count).toBe(0);
+    expect(sent).toHaveLength(0);
+  });
+
+  test("an outside account and the author are never notified, and a repeated observation sends nothing new", async () => {
+    const sent: Array<{ target: string }> = [];
+    const seen = new Set<string>();
+    const delivered = new Set<string>();
+    const store = {
+      listWorks: () => [],
+      recordRereviewNotice: (input: { login: string }) => (seen.has(input.login) ? false : (seen.add(input.login), true)),
+      rereviewNoticePending: (input: { login: string }) => seen.has(input.login) && !delivered.has(input.login),
+      rereviewNoticeSent: (input: { login: string }) => delivered.has(input.login),
+      markRereviewNoticeSent: (input: { login: string }) => { delivered.add(input.login); },
+    };
+    const gh = ghOf([
+      reviewRow({ id: 1, user: { login: "outside-reviewer", type: "User" } }),
+      reviewRow({ id: 2, user: { login: "rfcclub", type: "User" } }),
+      reviewRow({ id: 3, user: { login: "pia-gotako[bot]", type: "Bot" } }),
+    ]);
+    const once = await notifyRereviews({
+      config: CONFIG, work: { ...WORK, reviewers: [...WORK.reviewers, { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" }] },
+      store: store as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh, notify: async (input) => { sent.push(input); }, log: () => {},
+    });
+    expect(once).toBe(1);
+    expect(sent.map((notice) => notice.target)).toEqual(["pia-anima-cab0dbd4@host-1"]);
+    const again = await notifyRereviews({
+      config: CONFIG, work: { ...WORK, reviewers: [...WORK.reviewers, { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" }] },
+      store: store as never,
+      mesh: { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never },
+      gh, notify: async (input) => { sent.push(input); }, log: () => {},
+    });
+    expect(again).toBe(0);
+    expect(sent).toHaveLength(1);
+  });
 });
 
 describe("pull request review dispatch", () => {
@@ -726,5 +1213,148 @@ describe("pull request review dispatch", () => {
     });
     expect(count).toBe(2);
     expect(enqueued).toHaveLength(2);
+  });
+});
+
+describe("orca:high-priority", () => {
+  const HEAD = "d".repeat(40);
+  const HIGH = "orca:high-priority";
+  const sink = (enqueued: Array<Record<string, any>>) => ({
+    enqueue: async (input: Record<string, unknown>) => { enqueued.push(input); return { id: "job-h", state: "queued", createdAt: Date.now() } as never; },
+  });
+
+  test("the label and its priority are exported", () => {
+    expect(HIGH_PRIORITY_LABEL).toBe(HIGH);
+    expect(HIGH_PRIORITY).toBeGreaterThan(0);
+    expect(hasHighPriority([{ name: "x" }, { name: HIGH }])).toBe(true);
+    expect(hasHighPriority([{ name: "x" }])).toBe(false);
+    expect(hasHighPriority(undefined)).toBe(false);
+  });
+
+  test("buildStartWorkJob takes an explicit priority and defaults to -10", () => {
+    const base = { repo: "rfcclub/anima", issue: 7, digest: "abcdef123456", authorMeshId: WORK.authorMeshId, now: 1_000 };
+    expect(buildStartWorkJob(base).priority).toBe(-10);
+    expect(buildStartWorkJob({ ...base, priority: HIGH_PRIORITY }).priority).toBe(HIGH_PRIORITY);
+  });
+
+  test("an approved issue with the label is dispatched first, with the high priority", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const count = await dispatchApprovedIssues({
+      config: { ...CONFIG, maxPerPoll: 1 }, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async () => JSON.stringify([issue(7, "plain"), issue(8, "fast", ["orca:intent", "orca:approved", HIGH])]),
+      log: () => {}, now: () => 1_000,
+    });
+    expect(count).toBe(1);
+    expect(enqueued[0]).toMatchObject({ type: "start-work", target: { number: 8 }, priority: HIGH_PRIORITY });
+  });
+
+  test("the shared per-poll cap goes to a labelled issue even when it sits in a later repository", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const count = await dispatchApprovedIssues({
+      config: { ...CONFIG, repos: ["rfcclub/anima", "rfcclub/other"], maxPerPoll: 1 }, work: WORK,
+      store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async (args) => JSON.stringify(args.includes("rfcclub/other")
+        ? [issue(9, "fast", ["orca:intent", "orca:approved", HIGH])]
+        : [issue(7, "plain")]),
+      log: () => {}, now: () => 1_000,
+    });
+    expect(count).toBe(1);
+    expect(enqueued[0]).toMatchObject({ target: { repo: "rfcclub/other", number: 9 }, priority: HIGH_PRIORITY });
+  });
+
+  test("the shared per-poll cap goes to a labelled intent and a labelled PR in a later repository", async () => {
+    const intents: Array<Record<string, any>> = [];
+    await dispatchIntentReviews({
+      config: { ...CONFIG, repos: ["rfcclub/anima", "rfcclub/other"], maxIntentPerPoll: 1 }, work: WORK,
+      store: { listWorks: () => [] }, mesh: sink(intents),
+      gh: async (args) => JSON.stringify(args.includes("rfcclub/other")
+        ? [issue(9, "fast", ["orca:intent", HIGH])] : [issue(7, "plain", ["orca:intent"])]),
+      log: () => {},
+    });
+    expect(intents[0]).toMatchObject({ target: { repo: "rfcclub/other", number: 9 }, priority: HIGH_PRIORITY });
+
+    const reviews: Array<Record<string, any>> = [];
+    const pr = (number: number, labels: string[]) => ({
+      number, headRefOid: HEAD, isDraft: false, createdAt: "2026-11-01T20:30:00Z",
+      author: { login: "rfcclub" }, labels: labels.map((name) => ({ name })),
+    });
+    await dispatchPrReviews({
+      config: { ...CONFIG, reviewRepos: ["rfcclub/anima", "rfcclub/other"], maxReviewPerPoll: 1 }, work: WORK,
+      store: { listWorks: () => [] }, mesh: sink(reviews),
+      gh: async (args) => JSON.stringify(args.includes("rfcclub/other") ? [pr(9, [HIGH])] : [pr(7, [])]),
+      log: () => {},
+    });
+    expect(reviews[0]).toMatchObject({ target: { repo: "rfcclub/other", number: 9 }, priority: HIGH_PRIORITY });
+  });
+
+  test("a labelled blocked work is still deferred while other works hold the backlog slots", async () => {
+    const body = "blocked and fast";
+    const logs = logLines();
+    const enqueued: Array<Record<string, any>> = [];
+    await dispatchApprovedIssues({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [
+          workRecord({ workId: "wblocked0001", issue: 7, state: "blocked", approvedDigest: issueDigest(body),
+            sessionsUsed: 2, root: dir, blockedReason: "execution time limit reached",
+            caps: { maxContinuations: 3 } as WorkRecord["caps"] }),
+          workRecord({ workId: "wrunning0001", issue: 21, state: "running", approvedDigest: "111111111111" }),
+          workRecord({ workId: "wrunning0002", issue: 22, state: "running", approvedDigest: "222222222222" }),
+        ],
+      },
+      mesh: sink(enqueued),
+      gh: async () => JSON.stringify([issue(7, body, ["orca:intent", "orca:approved", HIGH])]),
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((line) => line.message === "blocked work continuation deferred: other works are in flight")).toBe(true);
+  });
+
+  test("an approved issue without the label keeps priority -10", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    await dispatchApprovedIssues({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async () => JSON.stringify([issue(7, "plain")]), log: () => {}, now: () => 1_000,
+    });
+    expect(enqueued[0]!.priority).toBe(-10);
+  });
+
+  test("an unapproved intent with the label is reviewed first, with the high priority", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const count = await dispatchIntentReviews({
+      config: { ...CONFIG, maxIntentPerPoll: 1 }, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async () => JSON.stringify([issue(7, "plain", ["orca:intent"]), issue(8, "fast", ["orca:intent", HIGH])]),
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(enqueued[0]).toMatchObject({ type: "review-intent", target: { number: 8 }, priority: HIGH_PRIORITY });
+  });
+
+  test("an open PR with the label is reviewed first, with the high priority", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const calls: string[][] = [];
+    const pr = (number: number, labels: string[]) => ({
+      number, headRefOid: HEAD, isDraft: false, createdAt: "2026-11-01T20:30:00Z",
+      author: { login: "rfcclub" }, labels: labels.map((name) => ({ name })),
+    });
+    const count = await dispatchPrReviews({
+      config: { ...CONFIG, maxReviewPerPoll: 1 }, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async (args) => { calls.push(args); return JSON.stringify([pr(1, []), pr(2, [HIGH])]); },
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(calls[0]!.join(" ")).toContain("labels");
+    expect(enqueued[0]).toMatchObject({ type: "review", target: { number: 2 }, priority: HIGH_PRIORITY });
+  });
+
+  test("a PR without the label keeps the default review priority", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    await dispatchPrReviews({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
+      gh: async () => JSON.stringify([{ number: 1, headRefOid: HEAD, isDraft: false, createdAt: "2026-11-01T20:30:00Z", author: { login: "rfcclub" }, labels: [] }]),
+      log: () => {},
+    });
+    expect(enqueued[0]!.priority ?? 0).toBe(0);
   });
 });

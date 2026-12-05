@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "../../src/cli";
-import { cliTurnRunner } from "../../src/mesh-jobs/start";
+import { cliTurnRunner, cloneSource } from "../../src/mesh-jobs/start";
 
 let dir: string;
 let fakeCli: string;
@@ -98,6 +98,18 @@ describe("cliTurnRunner", () => {
     expect(flags.m).toBe("-");
     expect(flags.a).toBe("jade");
     expect(flags.permission).toBe("auto");
+  });
+
+  test("a review's final text reaches the host exactly as the agent wrote it, not trimmed", async () => {
+    // The CLI terminates the turn's answer with one newline; the review text itself is preserved, including the
+    // leading blank lines and the indented finding the agent wrote (#725).
+    const child = join(dir, "padded-cli.ts");
+    const padded = "\n\nReviewer: jade\nAPPROVE\n\n  indented finding\n\n";
+    writeFileSync(child, `process.stdout.write(${JSON.stringify(padded)} + "\\n");\n`);
+    const result = await cliTurnRunner(child)({
+      agent: "jade", message: "review", signal: new AbortController().signal, profile: "review", repo: "rfcclub/anima",
+    });
+    expect(result).toEqual({ finalText: padded });
   });
 
   test("WM-5 a worker's review model reaches talk as --provider and --model, read by the real parser", async () => {

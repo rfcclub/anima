@@ -75,6 +75,12 @@ export interface SessionConfig {
   compactThreshold: number;
   idleTimeoutMs?: number;
   maxTokens?: number;
+  /** Token budget for the substrate section of the compiled prompt (default 2000). */
+  substrateViewMaxTokens?: number;
+  /** End this agent's idle conversational sessions after the nightly consolidation. Default true. */
+  resetAfterDream?: boolean;
+  /** Idle threshold for that reset; a session with a newer turn is left alone. Default 30 minutes. */
+  resetIdleMs?: number;
 }
 
 export interface BootConfig {
@@ -118,6 +124,20 @@ export interface MemoryConfig {
   hindsightTimeoutMs?: number;
   /** Rows the Hindsight leg may add on top of the normal topK rows. Default 2. */
   hindsightTopK?: number;
+  /**
+   * Route this agent's episodic memory to a dedicated backend database instead
+   * of the per-agent `~/.anima/agents/<agent>/memory.db`. `agent` is the row
+   * owner written into the backend; `dbPath` is the backend database file.
+   * When set, no memory is written to or read from the per-agent store.
+   */
+  dedicatedStore?: DedicatedStoreConfig;
+}
+
+export interface DedicatedStoreConfig {
+  /** Row owner name recorded on every memory written to the dedicated backend. */
+  agent: string;
+  /** Absolute (or `~`-prefixed) path to the dedicated backend database. */
+  dbPath: string;
 }
 
 export type GateProfile = "gentle" | "standard" | "full";
@@ -232,6 +252,9 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
       compactThreshold: readNumber(session, "session.compactThreshold") ?? 60000,
       idleTimeoutMs: readNumber(session, "session.idleTimeoutMs"),
       maxTokens: readNumber(session, "session.maxTokens"),
+      substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
+      resetAfterDream: readOptionalBoolean(session, "session.resetAfterDream"),
+      resetIdleMs: readNumber(session, "session.resetIdleMs"),
     },
     boot: {
       gene,
@@ -257,6 +280,9 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
           hindsightBank: readString(memory, "memory.hindsightBank"),
           hindsightTimeoutMs: readNumber(memory, "memory.hindsightTimeoutMs"),
           hindsightTopK: readNumber(memory, "memory.hindsightTopK"),
+          dedicatedStore: isRecord(readAtPath(memory, "memory.dedicatedStore"))
+            ? readDedicatedStore(memory, "memory.dedicatedStore")
+            : undefined,
         }
       : undefined,
     mcp: isRecord(mcp) ? readMcpConfig(mcp, "mcp") : undefined,
@@ -510,6 +536,22 @@ function readRecallMode(parent: Record<string, unknown>, path: string): RecallMo
     throw new ConfigValidationError(`invalid field: ${path}`);
   }
   return value as RecallMode;
+}
+
+function readDedicatedStore(parent: Record<string, unknown>, path: string): DedicatedStoreConfig {
+  const value = readAtPath(parent, path);
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  const agent = value["agent"];
+  if (typeof agent !== "string" || agent.length === 0) {
+    throw new ConfigValidationError(`missing required field: ${path}.agent`);
+  }
+  const dbPath = value["dbPath"];
+  if (typeof dbPath !== "string" || dbPath.length === 0) {
+    throw new ConfigValidationError(`missing required field: ${path}.dbPath`);
+  }
+  return { agent, dbPath };
 }
 
 function readRecallScope(parent: Record<string, unknown>, path: string): "full" | "pin" | "none" | undefined {

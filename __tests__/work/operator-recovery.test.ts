@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadWorkConfig, type WorkCaps } from "../../src/work/config";
 import { WorkStore, type SessionRecord, type WorkRecord } from "../../src/work/store";
 import { acquireWorkLock } from "../../src/work/supervisor";
-import type { TreeRead } from "../../src/work/stops";
+import { createStopRecorder, type TreeRead } from "../../src/work/stops";
+import { spawnGitSync } from "../../src/work/publish-host";
+import { recoverWork } from "../../src/work/recover";
 
 const HEAD = "a".repeat(40);
 const WORK = "wabc1234ef0";
@@ -148,8 +150,110 @@ describe("explicit blocked-work recovery", () => {
     // Equal porcelain output does not prove equal file contents.
     const db = new Database(dbPath);
     try { db.run("UPDATE work_stops SET status = '?? pending.txt' WHERE work_id = ?", [WORK]); } finally { db.close(); }
-    await expect(recover({ maxSessions: 2 }, (_p, args) => args[0] === "rev-parse" ? HEAD : "?? pending.txt")).rejects.toThrow(/dirty|contents/i);
+    await expect(recover({ maxSessions: 2 }, (_p, args) => args[0] === "rev-parse" ? HEAD : "?? pending.txt"))
+      .rejects.toThrow(/not named for quarantine: pending\.txt/);
     expect(store.getWork(WORK)).toEqual(before);
+    expect(store.listEvents(WORK)).toEqual(events);
+  });
+
+  test("a stop holding only ignored host-generated paths is recoverable (#711)", async () => {
+    ended();
+    // Explicit operator recovery on master permits ignored, host-generated files; ordinary continuation keeps raw status.
+    const db = new Database(dbPath);
+    try { db.run("UPDATE work_stops SET status = '!! node_modules/pkg/package.json' WHERE work_id = ?", [WORK]); } finally { db.close(); }
+    const out = await recover({ maxSessions: 2 });
+    expect(out.state).toBe("checkpointed");
+    const event = store.listEvents(WORK).filter((e) => e.kind === "operator-recovery").at(-1)!;
+    expect(event.detail).toMatchObject({ base: HEAD, removedGenerated: [] });
+  });
+
+  test("#722 ignored directory uses master stop status and explicit recovery succeeds with real Git", async () => {
+    const work = create();
+    const worktree = join(work.root, "tree");
+    mkdirSync(worktree, { recursive: true });
+    const read: TreeRead = (path, args) => spawnGitSync(args, { cwd: path,
+      env: { PATH: process.env.PATH ?? "", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+    read(worktree, ["init", "-q", "."]);
+    writeFileSync(join(worktree, ".gitignore"), "node_modules/\n");
+    read(worktree, ["add", ".gitignore"]);
+    read(worktree, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base"]);
+    const base = read(worktree, ["rev-parse", "HEAD"]).trim();
+    mkdirSync(join(worktree, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(worktree, "node_modules", "pkg", "cache.js"), "cache\n");
+    const reserved = store.reserveSession(work.workId, { jobId: "job", claimId: "claim" });
+    if (!reserved.ok) throw new Error("reservation failed");
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1, stopCause: "max_reached" });
+    const stop = createStopRecorder({ store, read })({ work, session: store.getSession(reserved.session.sessionId)!,
+      adapter: "loop", stopCause: "max_reached", cessation: "proven", leaseHeld: true, generationCurrent: true });
+    expect(stop.status).toBe("");
+    store.setState(work.workId, "blocked", "sessions exhausted");
+    const recovered = await recoverWork({ store, read }, { workId: work.workId, caps: { maxSessions: 2 }, base });
+    expect(recovered.state).toBe("checkpointed");
+    expect(existsSync(join(worktree, "node_modules", "pkg", "cache.js"))).toBe(false);
+  });
+
+  test("a checkpoint whose only untracked paths were host-generated files is recoverable (anima#711)", async () => {
+    ended({ status: "?? node_modules/x/i.js\n?? tsconfig.tsbuildinfo\n" });
+    const out = await recover({ maxSessions: 2 });
+    expect(out.state).toBe("checkpointed");
+    const event = store.listEvents(WORK).filter((e) => e.kind === "operator-recovery").at(-1)!;
+    expect(event.detail).toMatchObject({ base: HEAD, removedGenerated: [] });
+  });
+
+  test("recovers only after removing the tree's untracked generated paths, and records what it removed", async () => {
+    ended();
+    const work = store.getWork(WORK)!;
+    mkdirSync(join(work.root, "tree"), { recursive: true });
+    writeFileSync(join(work.root, "tree", "tsconfig.tsbuildinfo"), "reproducible\n");
+    let others = 0;
+    const read: TreeRead = (_path, args) => {
+      if (args[0] === "rev-parse") return `${HEAD}\n`;
+      // The generated path is listed once, then gone: the unchanged tree check sees a clean tree.
+      if (args.includes("--others")) return ++others === 1 ? "tsconfig.tsbuildinfo\0" : "";
+      return "";
+    };
+    const out = await recover({ maxSessions: 2 }, read);
+    expect(out.state).toBe("checkpointed");
+    expect(existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo"))).toBe(false);
+    const event = store.listEvents(WORK).filter((e) => e.kind === "operator-recovery").at(-1)!;
+    expect(event.detail).toMatchObject({ base: HEAD, removedGenerated: ["tsconfig.tsbuildinfo"] });
+  });
+
+  test("a recovery refused for a tracked change removes nothing and records no event (anima#711)", async () => {
+    ended();
+    const work = store.getWork(WORK)!;
+    mkdirSync(join(work.root, "tree"), { recursive: true });
+    writeFileSync(join(work.root, "tree", "tsconfig.tsbuildinfo"), "reproducible\n");
+    const before = store.getWork(WORK);
+    const events = store.listEvents(WORK);
+    // The plan lists the generated cache, so it would be removed; the read-only tree check then finds an index
+    // flag that may hide a tracked change and refuses. Nothing may be deleted on that path.
+    const read: TreeRead = (_path, args) => {
+      if (args[0] === "rev-parse") return `${HEAD}\n`;
+      if (args.includes("--others")) return "tsconfig.tsbuildinfo\0";
+      if (args[0] === "ls-files" && args.includes("-v")) return "M  a.ts\0";
+      return "";
+    };
+    await expect(recover({ maxSessions: 2 }, read)).rejects.toThrow(/index flags|refused/i);
+    expect(existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo"))).toBe(true);
+    expect(store.getWork(WORK)).toEqual(before);
+    expect(store.listEvents(WORK)).toEqual(events);
+  });
+
+  test("a recovery refused for an exhausted cap removes nothing and records no event (anima#711)", async () => {
+    ended();
+    const work = store.getWork(WORK)!;
+    mkdirSync(join(work.root, "tree"), { recursive: true });
+    writeFileSync(join(work.root, "tree", "tsconfig.tsbuildinfo"), "reproducible\n");
+    const events = store.listEvents(WORK);
+    const read: TreeRead = (_path, args) => {
+      if (args[0] === "rev-parse") return `${HEAD}\n`;
+      if (args.includes("--others")) return "tsconfig.tsbuildinfo\0";
+      return "";
+    };
+    // The default caps already spent the single session, so the cap check refuses after the plan.
+    await expect(recover({}, read)).rejects.toThrow(/session limit|exhausted/i);
+    expect(existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo"))).toBe(true);
     expect(store.listEvents(WORK)).toEqual(events);
   });
 
@@ -188,12 +292,44 @@ describe("explicit blocked-work recovery", () => {
     expect(store.listEvents(WORK)).toEqual(events);
   });
 
+  test("a rollback after cleanup names what was removed, and a retried recovery then succeeds (anima#711)", async () => {
+    ended();
+    const work = store.getWork(WORK)!;
+    mkdirSync(join(work.root, "tree"), { recursive: true });
+    writeFileSync(join(work.root, "tree", "tsconfig.tsbuildinfo"), "reproducible\n");
+    // The generated path is listed until it is really gone, so the tree check sees the removal it performed.
+    const read: TreeRead = (_path, args) => {
+      if (args[0] === "rev-parse") return `${HEAD}\n`;
+      if (args.includes("--others")) {
+        return existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo")) ? "tsconfig.tsbuildinfo\0" : "";
+      }
+      return "";
+    };
+    const db = new Database(dbPath);
+    db.run("CREATE TRIGGER refuse_recovery BEFORE INSERT ON work_events WHEN NEW.kind = 'operator-recovery' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END");
+    try {
+      // The audit event cannot be written, so the transaction rolls back. The deletion cannot: the error must
+      // name it, because no event survives to carry it.
+      await expect(recover({ maxSessions: 2 }, read)).rejects.toThrow(/audit unavailable.*removed generated paths: tsconfig\.tsbuildinfo/);
+    } finally {
+      db.run("DROP TRIGGER refuse_recovery");
+      db.close();
+    }
+    expect(existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo"))).toBe(false);
+    expect(store.getWork(WORK)!.state).toBe("blocked");
+    // The receipt is actionable: with the cache gone the same recovery now passes and records the event.
+    const out = await recover({ maxSessions: 2 }, read);
+    expect(out.state).toBe("checkpointed");
+    const event = store.listEvents(WORK).filter((e) => e.kind === "operator-recovery").at(-1)!;
+    expect(event.detail).toMatchObject({ base: HEAD, removedGenerated: [] });
+  });
+
   test("CLI parses repeated --caps but refuses work with no checkpoint", async () => {
     create();
     store.setState(WORK, "blocked", "preflight");
     const { parseRecoveryArgs } = await import("../../src/work/recover");
     expect(parseRecoveryArgs(["recover", WORK, "--base", HEAD, "--caps", "maxSessions=9", "--caps", "maxIterationsPerSession=40"]))
-      .toEqual({ workId: WORK, base: HEAD, caps: { maxSessions: 9, maxIterationsPerSession: 40 } });
+      .toEqual({ workId: WORK, base: HEAD, caps: { maxSessions: 9, maxIterationsPerSession: 40 }, quarantine: [] });
     const p = Bun.spawnSync({
       cmd: ["bun", "src/cli.ts", "work", "recover", WORK, "--base", HEAD, "--caps", "maxSessions=9", "--caps", "maxIterationsPerSession=40"],
       env: { ...process.env, ANIMA_WORK_DB: dbPath, ANIMA_WORK_ROOT: root, NODE_ENV: "test" },

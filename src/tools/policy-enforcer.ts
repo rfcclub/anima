@@ -88,6 +88,11 @@ export function checkPolicy(input: PolicyCheckInput): PolicyDecision {
       }
     }
     const dir = canonicalize(cwd ?? process.cwd());
+    // A read-only root nested inside an allowed one is the more specific grant and wins: a shell started there could
+    // write through it (rfcclub/anima#729 review).
+    if (readOnlyRoots.some((r) => isPathInside(r, dir))) {
+      return { allowed: false, rule: "read-only-root", reason: `bash in ${dir} is under a read-only root`, target: dir };
+    }
     if (!allowedRoots.some((r) => isPathInside(r, dir))) {
       return { allowed: false, rule: "cwd-outside-roots", reason: `cwd ${dir} is outside allowedRoots`, target: dir };
     }
@@ -102,7 +107,8 @@ export function checkPolicy(input: PolicyCheckInput): PolicyDecision {
   const inReadOnly = readOnlyRoots.some((r) => isPathInside(r, target));
 
   if (WRITE_TOOLS.has(tool) || tool === "task") {
-    if (inAllowed) return { allowed: true };
+    // Read-only wins over an allowed root that contains it: the nested read-only grant is the more specific one.
+    if (inAllowed && !inReadOnly) return { allowed: true };
     if (inReadOnly) {
       return { allowed: false, rule: "read-only-root", reason: `${tool} to ${target} is under a read-only root`, target };
     }
