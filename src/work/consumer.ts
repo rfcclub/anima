@@ -12,7 +12,7 @@
 import { mkdirSync } from "node:fs";
 import { LeaseLostError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
-import { issueDigest12, parseWorkRef } from "./approval";
+import { ASSIGNED_LABEL, issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
 import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
@@ -268,6 +268,13 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         const blocked = store.getWork(work.workId);
         log("info", "work refused", { workId: work.workId, state: "blocked", reason: blocked?.blockedReason ?? null });
         return failed;
+      }
+
+      // An issue the owner gave directly to an agent is not started by the lane. This only guards the first session:
+      // a work that already ran keeps running, and removing the label lets the next claim start it.
+      if (work.sessionsUsed === 0 && issue.labels?.includes(ASSIGNED_LABEL)) {
+        log("info", "work not started: the issue was assigned directly", { workId: work.workId });
+        return { kind: "release" };
       }
 
       const ready = await executor.ready();
