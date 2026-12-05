@@ -77,7 +77,7 @@ export interface WorkHandlerDeps {
    */
   heartbeatTimeoutMs?: number;
   /** Verifies, from GitHub, the pull request this work produced. The only way a work reaches review. */
-  collectEvidence: (workId: string, options: { revise: boolean; guard?: () => void | Promise<void> }) => Promise<Evidence>;
+  collectEvidence: (workId: string, options: { revise: boolean; guard?: () => void | Promise<void>; expectHead?: string }) => Promise<Evidence>;
   /** Read-only lookup; an unavailable lookup cannot establish that no PR exists. */
   findPublishedPr?: (repo: string, branch: string) => Promise<boolean>;
   /** Recheck the standing review before a revision spends a work session. */
@@ -107,6 +107,11 @@ export interface WorkHandlerDeps {
     hostPushed?: boolean;
     /** The host commit on the remote when `hostPushed` is true. */
     hostSha?: string;
+    /**
+     * The commit the host pushed (rfcclub/anima#726): evidence is collected against it, so a pull request head GitHub
+     * has not updated yet is not mistaken for a push that did not happen.
+     */
+    pushedSha?: string;
   }>;
   /** Writes the session's stop record (rfcclub/anima#238 AC-8). Absent keeps the old behavior. */
   recordStop?: (input: StopInput) => unknown;
@@ -610,7 +615,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         await settle();
         if (leaseLost) return { kind: "lease-lost" };
         if (fallback.published) {
-          const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
+          const evidence = await deps.collectEvidence(work.workId, {
+            revise: job.type === "revise", guard: settledGuard, ...(fallback.pushedSha ? { expectHead: fallback.pushedSha } : {}),
+          });
           // The answer may have come after the lease or generation went: neither a block nor a report is ours then.
           await settledGuard();
           if (!evidence.ok) {

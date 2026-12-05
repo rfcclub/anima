@@ -11,7 +11,7 @@
 import { HIGH_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
 import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
-import { anyCurrentChangeRequest, authorActorFor, isActorMismatchBlock, checksGreen, decideAcceptance, readReviews, staleChangeRequests, standingChangeRequestLogins, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { anyCurrentChangeRequest, authorActorFor, fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, checksGreen, decideAcceptance, readReviews, staleChangeRequests, standingChangeRequestLogins, verifyPullRequest, type WorkGitHub } from "./evidence";
 import { chooseReviewers, type ReviewerAssignment, type ReviewerChoice } from "./review-assignees";
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
@@ -85,6 +85,10 @@ export interface ReconcilerDeps {
   /** Source of the random pick among free reviewers; a fixed one makes the assignment reproducible. */
   random?: () => number;
   log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
+  /** How the bounded re-read of a fallback push waits between reads; tests replace it so they need no real waiting. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Overrides the fallback head-read bound; tests use a short one so a hung read ends quickly. */
+  headDeadlineMs?: number;
   /**
    * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
    * to look again, and once more to tell the owner a request is being treated as unanswered. Absent: nothing can be
@@ -103,6 +107,15 @@ const DAY_MS = 24 * 3_600_000;
 /** Two hours, the default the spec confirms for issue 731. */
 const DEFAULT_STALE_CHANGE_REQUEST_MS = 7_200_000;
 
+/**
+ * A fallback push names the commit it pushed, but GitHub lists it as the pull request head - or lists the pull request
+ * it opened - a moment later. Evidence for such a push re-reads GitHub this many times, this far apart, and never past
+ * one overall deadline that also covers a slow read: bounded at about 8s (rfcclub/anima#726).
+ */
+const FALLBACK_HEAD_REREADS = 4;
+const FALLBACK_HEAD_REREAD_MS = 2_000;
+const FALLBACK_HEAD_DEADLINE_MS = 8_000;
+
 export class Reconciler {
   private readonly now: () => number;
   /** Head key → earliest time a merge may be attempted again after a failure. */
@@ -112,19 +125,72 @@ export class Reconciler {
     this.now = deps.now ?? Date.now;
   }
 
-  /** Verified pull request evidence for a session that claims to be done; records it and queues the review. */
-  async collectEvidence(workId: string, options: { revise?: boolean; guard?: () => void | Promise<void> } = {}): Promise<Evidence> {
+  /**
+   * Verified pull request evidence for a session that claims to be done; records it and queues the review.
+   *
+   * `expectHead` is the commit a publish fallback pushed, taken from the fallback's own result. GitHub updates a pull
+   * request head, and lists a newly opened pull request, shortly after a push, not in the same instant: while the read
+   * does not show that commit the pull request is read again a bounded few times, so a push that did land is not
+   * mistaken for one that did not. Only that commit, or the head already recorded, counts as this push's evidence.
+   */
+  async collectEvidence(
+    workId: string,
+    options: { revise?: boolean; guard?: () => void | Promise<void>; expectHead?: string } = {},
+  ): Promise<Evidence> {
     const { store, github, config } = this.deps;
     const work = store.getWork(workId);
     if (!work) return { ok: false, reason: "unknown work" };
-    const pr = await github.findPullRequest(work.repo, work.branch);
+    const expectHead = options.expectHead?.toLowerCase();
+    const deadline = this.now() + (this.deps.headDeadlineMs ?? FALLBACK_HEAD_DEADLINE_MS);
+    /** The last head any read returned, and whether a read failed: both only ever shape a block reason. */
+    let lastHead: string | null = null;
+    let readFailed = false;
+    const read = async (): Promise<PullRequestInfo | null> => {
+      try {
+        // Every read of a fallback push is bounded by the deadline itself, not just the waits between reads: a read
+        // still pending when the bound is spent is abandoned and can never become this push's evidence.
+        const lookup = async (): Promise<PullRequestInfo | null> => {
+          const found = await github.findPullRequest(work.repo, work.branch);
+          // The last head is kept even when the read came back too late, so a block can still name what GitHub said.
+          if (found) lastHead = found.headSha;
+          if (expectHead && this.now() > deadline) throw new Error("GitHub read exceeded the fallback deadline");
+          return found;
+        };
+        const found = expectHead ? await this.boundedRead(lookup(), deadline) : await lookup();
+        readFailed = false;
+        return found;
+      } catch (error) {
+        // Without a fallback push a failed read is still an error, as before; with one it says nothing about the
+        // push: it is retried inside the bound, never taken as success.
+        if (!expectHead) throw error;
+        readFailed = true;
+        return null;
+      }
+    };
+    let pr = await read();
     // A writer whose lease or generation went while GitHub answered must not record the PR or queue a review.
     await options.guard?.();
+    for (let reread = 0; expectHead && reread < FALLBACK_HEAD_REREADS && pr?.headSha?.toLowerCase() !== expectHead; reread++) {
+      // The deadline bounds the whole check, not just the waits: a read that took long enough to pass it ends here.
+      if (this.now() >= deadline) break;
+      await this.sleep(FALLBACK_HEAD_REREAD_MS);
+      // The lease may have gone while waiting: a writer that lost it neither reads on as its own nor writes.
+      await options.guard?.();
+      if (this.now() >= deadline) break;
+      pr = await read();
+      await options.guard?.();
+    }
+    // A fallback push that has not shown up yet still names the commit it pushed, so the block can be recognised and
+    // recovered later; the work's normal "no pull request" reason stays for a session that made no fallback push.
+    if (!pr && expectHead) return { ok: false, reason: fallbackHeadNotVisible(expectHead, lastHead ?? (readFailed ? "a failed lookup" : "no pull request yet")) };
     if (!pr) return { ok: false, reason: `no pull request from branch ${work.branch}` };
     const authorActor = this.authorActorFor(work);
     if (!authorActor) return { ok: false, reason: `the work's author ${work.author} has no GitHub actor` };
     const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
     if (!verdict.ok) return { ok: false, reason: verdict.reason };
+    // The pushed commit never showed up as the head, or the head moved to a commit this push did not make: either way
+    // this push is not verified, and the reason names both commits so the reconciler can look again later.
+    if (expectHead && pr.headSha.toLowerCase() !== expectHead) return { ok: false, reason: fallbackHeadNotVisible(expectHead, pr.headSha) };
     // Decided by the kind of session that ran, not by the work's state: closing the session has already moved
     // the state on from `revising` by the time the evidence is collected.
     if (options.revise && work.prHead && pr.headSha.toLowerCase() === work.prHead.toLowerCase()) {
@@ -154,6 +220,12 @@ export class Reconciler {
           await this.recheckActorMismatch(work);
         } catch (error) {
           this.log("error", "work actor re-check failed", { workId: work.workId, error: errorText(error) });
+        }
+      } else if (work.state === "blocked" && isFallbackHeadBlock(work.blockedReason)) {
+        try {
+          await this.recheckFallbackHead(work);
+        } catch (error) {
+          this.log("error", "work fallback head re-check failed", { workId: work.workId, error: errorText(error) });
         }
       }
     }
@@ -1010,6 +1082,61 @@ export class Reconciler {
       review: reviewOperation(work, pr.number, pr.headSha),
     });
     if (!recovered) this.log("info", "work changed during the actor re-check; left as it is", { workId: work.workId });
+  }
+
+  /**
+   * A work blocked only because the commit its fallback pushed was not yet the pull request head: re-read the pull
+   * request and, if it now carries exactly that commit, verify it and move the work back to review with its review
+   * queued in the same transaction. The pushed commit is the one the block reason names, never guessed; anything else
+   * leaves the work blocked.
+   */
+  private async recheckFallbackHead(work: WorkRecord): Promise<void> {
+    const { store, github, config } = this.deps;
+    const pushed = fallbackPushedHead(work.blockedReason);
+    if (!pushed) return;
+    const authorActor = this.authorActorFor(work);
+    if (!authorActor) return;
+    const pr = await github.findPullRequest(work.repo, work.branch);
+    // The state, the merge flag and the head come from this one GitHub read, before the transaction; a pull request
+    // closed or merged after it is settled by the normal in-review reconciliation.
+    if (!pr || pr.state !== "open" || pr.merged || pr.headSha.toLowerCase() !== pushed) return;
+    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(config.repoBases, config.base, work.repo), authorActor });
+    if (!verdict.ok) return;
+    const recovered = store.recoverFallbackHead({
+      expected: work,
+      pushed,
+      pr: { number: pr.number, head: pr.headSha, url: pr.url },
+      review: reviewOperation(work, pr.number, pr.headSha),
+    });
+    if (!recovered) this.log("info", "work changed during the fallback head re-check; left as it is", { workId: work.workId });
+  }
+
+  /**
+   * One GitHub read of a fallback push, bounded by the part of the fallback deadline it has left (rfcclub/anima#726).
+   * A read still pending at the deadline is abandoned: it can neither extend the bound nor become the push's evidence,
+   * so the whole check stays inside it however slow - or hung - GitHub is.
+   */
+  private boundedRead<T>(read: Promise<T>, deadline: number): Promise<T> {
+    const remaining = deadline - this.now();
+    // A read the bound cannot cover is never started; the push is decided without it.
+    if (remaining <= 0) {
+      read.catch(() => {});
+      return Promise.reject(new Error("GitHub read exceeded the fallback deadline"));
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("GitHub read exceeded the fallback deadline")), remaining);
+      // A deadline that only guards a read must never hold the process open.
+      (timer as { unref?: () => void }).unref?.();
+    });
+    // The losing arm is dropped: a read that resolves after the bound is not evidence, and its rejection is not this
+    // check's error. Attaching the handler here keeps a late rejection from surfacing as unhandled.
+    read.catch(() => {});
+    return Promise.race([read, bound]).finally(() => clearTimeout(timer));
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return this.deps.sleep ? this.deps.sleep(ms) : new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   private log(level: "info" | "error", message: string, fields?: Record<string, unknown>): void {
