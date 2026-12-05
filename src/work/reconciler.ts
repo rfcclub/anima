@@ -242,6 +242,8 @@ export class Reconciler {
       if (inserted) {
         store.setState(work.workId, "revising");
         store.appendEvent(work.workId, "changes-requested", { head: pr.headSha, reviews: live.map((r) => r.id) });
+      } else if (work.state === "revising") {
+        await this.settleUnrunnableRevision(work, pr, "blocked");
       }
       return;
     }
@@ -261,6 +263,9 @@ export class Reconciler {
       });
       return;
     }
+    if (work.state === "revising" && allStanding.length === 0) {
+      await this.settleUnrunnableRevision(work, pr, "in-review");
+    }
     // Never merge while a revise job for this work is still waiting to be enqueued: the author may be about to work.
     // Only a revise for this very head counts: one left pending for an older head is history, and the change request
     // it answered may well have stopped blocking this head (issue 731).
@@ -273,6 +278,82 @@ export class Reconciler {
       return;
     }
     await this.maybeMerge(work, pr, reading.approvals);
+  }
+
+  /**
+   * A failed sole-author claim cannot be offered again by Mesh. Keep uncertain evidence waiting, but do not let
+   * a proven dead revision hold every later issue for its author forever.
+   */
+  private async settleUnrunnableRevision(work: WorkRecord, pr: PullRequestInfo, next: "blocked" | "in-review"): Promise<void> {
+    const { store, mesh, config, github } = this.deps;
+    const author = config.authorMeshIdByAgent
+      ? config.authorMeshIdByAgent[work.author]
+      : config.authorMeshIds.length === 1 ? config.authorMeshIds[0] : undefined;
+    if (!author || !mesh.getJob) return;
+    const outbox = store.listOutbox(work.workId);
+    const rows = outbox.filter((entry) => entry.purpose === "revise");
+    const events = store.listEvents(work.workId);
+    const dispatched = events.filter((event) => event.kind === "revise-dispatched");
+    if (rows.length === 0 || rows.length !== dispatched.length || rows.some((row) => row.status !== "done")) return;
+
+    // Every durable send needs one recorded job for the same PR and head; ambiguous history is not a proof.
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      const payload = row.payload as { repo?: unknown; number?: unknown; head?: unknown } | null;
+      if (typeof payload?.repo !== "string" || payload.repo.toLowerCase() !== work.repo.toLowerCase() ||
+          payload.number !== pr.number || typeof payload.head !== "string" || !payload.head) return;
+      const head = payload.head.toLowerCase();
+      counts.set(head, (counts.get(head) ?? 0) + 1);
+    }
+    const jobs: Array<{ id: string; head: string }> = [];
+    for (const event of dispatched) {
+      const detail = event.detail as { jobId?: unknown; number?: unknown; head?: unknown } | null;
+      if (typeof detail?.jobId !== "string" || !detail.jobId || detail.number !== pr.number ||
+          typeof detail.head !== "string" || !detail.head || jobs.some((job) => job.id === detail.jobId)) return;
+      const head = detail.head.toLowerCase();
+      const remaining = counts.get(head) ?? 0;
+      if (remaining < 1) return;
+      counts.set(head, remaining - 1);
+      jobs.push({ id: detail.jobId, head });
+    }
+    if ([...counts.values()].some((remaining) => remaining !== 0)) return;
+
+    for (const binding of jobs) {
+      let job: MeshJobDetails;
+      try {
+        job = await mesh.getJob(binding.id);
+      } catch (error) {
+        this.log("error", "revision job unreadable; author priority retained", { workId: work.workId, jobId: binding.id, error: errorText(error) });
+        return;
+      }
+      if (job.id !== binding.id || job.type !== "revise" || job.slots !== 1 ||
+          job.target?.repo?.toLowerCase() !== work.repo.toLowerCase() || job.target.kind !== "pr" ||
+          job.target.number !== pr.number || job.target.headSha?.toLowerCase() !== binding.head ||
+          job.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` ||
+          !Array.isArray(job.eligible) || job.eligible.length !== 1 || job.eligible[0] !== author ||
+          !Array.isArray(job.claims) || job.claims.some((claim) =>
+            claim.jobId !== binding.id || claim.worker !== author || !["failed", "reported"].includes(claim.state))) return;
+      if (job.state === "queued" && (job.claims.length === 0 || job.claims.some((claim) => claim.state !== "failed"))) return;
+      if (job.state === "expired" && job.claims.some((claim) => claim.state !== "failed")) return;
+      if ((job.state === "reported" || job.state === "completed") &&
+          (job.claims.length === 0 || job.claims.some((claim) => claim.state !== "reported"))) return;
+      if (!["queued", "expired", "reported", "completed"].includes(job.state)) return;
+    }
+
+    // Re-read remote evidence after Mesh; the local transaction below fences state changes during both reads.
+    const latest = await github.pullRequest(work.repo, pr.number);
+    if (latest.state !== "open" || latest.merged || latest.number !== pr.number ||
+        latest.headSha.toLowerCase() !== pr.headSha.toLowerCase()) return;
+    const reviews = await github.reviews(work.repo, pr.number);
+    const actor = this.requireAuthorActor(work);
+    const standing = this.readHead(reviews, pr.headSha, actor).allStanding;
+    const currentChange = anyCurrentChangeRequest(reviews, { head: pr.headSha, authorActor: actor, ignored: [] });
+    if (next === "in-review" ? Boolean(currentChange) : this.waivable(work.workId, pr.headSha, standing).live.length === 0) return;
+    const changed = store.settleUnrunnableRevision({
+      workId: work.workId, author: work.author, generation: work.generation, number: pr.number, head: pr.headSha,
+      eventSeq: events.at(-1)?.seq ?? 0, outboxSnapshot: JSON.stringify(outbox), jobIds: jobs.map((job) => job.id), next,
+    });
+    if (changed) this.log("info", "unrunnable revision priority released", { workId: work.workId, number: pr.number, next });
   }
 
   /** Whether the revise job dispatched for this work and head is still live (queued, claimed or running). */

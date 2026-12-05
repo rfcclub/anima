@@ -1059,6 +1059,29 @@ export class WorkStore {
     }).immediate();
   }
 
+  /** Applies a reconciler observation only while the work and its revision evidence are still unchanged. */
+  settleUnrunnableRevision(input: {
+    workId: string; author: string; generation: number; number: number; head: string;
+    eventSeq: number; outboxSnapshot: string; jobIds: string[]; next: "blocked" | "in-review";
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "revising" || work.author !== input.author || work.generation !== input.generation ||
+          work.prNumber !== input.number || work.prHead?.toLowerCase() !== input.head.toLowerCase() ||
+          (this.listEvents(input.workId).at(-1)?.seq ?? 0) !== input.eventSeq ||
+          JSON.stringify(this.listOutbox(input.workId)) !== input.outboxSnapshot) return false;
+      for (const session of this.listSessions(input.workId)) {
+        if (session.endedAt === null) return false;
+        if (!input.jobIds.includes(session.jobId)) continue;
+        const stop = this.getStop(session.sessionId);
+        if (session.endedUnknown || !stop?.trusted || stop.interrupted || stop.cessation !== "proven") return false;
+      }
+      this.setState(input.workId, input.next,
+        input.next === "blocked" ? "revision job cannot run; recovery required" : undefined);
+      return true;
+    }).immediate();
+  }
+
   /**
    * Replace a still-pending operation's payload (rfcclub/anima#736). The review job's chosen reviewers are written
    * here before the enqueue is attempted, so a retry sends the same eligible list the queue may already hold.
