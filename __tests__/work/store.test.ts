@@ -30,6 +30,40 @@ const config = () => loadWorkConfig({});
 const base = { repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: undefined as never };
 const create = (s: WorkStore, over: Partial<typeof base> = {}) => s.createWork({ ...base, config: config(), ...over });
 
+test("a stale review choice cannot erase a concurrently recorded dispatch binding", () => {
+  const s = open();
+  const work = create(s).work;
+  const key = "review:operation";
+  const snapshot = { bindingVersion: 1, repo: work.repo, number: 12, head: "a".repeat(40) };
+  const binding = { version: 1, producer: "anima", key: "mesh-key", jobId: "job-1" };
+  // Another observer has already updated the row since the caller read snapshot.
+  s.enqueueOutbox({ key, workId: work.workId, purpose: "review", payload: { ...snapshot, dispatchBinding: binding } });
+
+  const staleWrite = s.setOutboxPayload as unknown as (key: string, expected: unknown, next: unknown) => boolean;
+  expect(staleWrite.call(s, key, snapshot, { ...snapshot, assignment: [{ meshId: "reviewer@anima" }] })).toBe(false);
+  expect(s.listOutbox(work.workId)[0]!.payload).toMatchObject({ dispatchBinding: binding });
+});
+
+test("a returned head retains the reviewer assignment paired with its previous dispatch", () => {
+  const s = open();
+  const work = create(s).work;
+  const headA = "a".repeat(40);
+  const headB = "b".repeat(40);
+  const headC = "c".repeat(40);
+  const pr = (head: string) => ({ number: 12, head, url: "https://example.test/pr/12" });
+  s.recordPullRequest(work.workId, pr(headA));
+  s.setState(work.workId, "in-review");
+  expect(s.recordReviewHead(s.getWork(work.workId)!, pr(headB), true)).toBe(true);
+  const entry = s.listOutbox(work.workId).find((item) => (item.payload as { head?: string }).head === headB)!;
+  const assignment = [{ meshId: "reviewer@anima", level: 2, reason: "free" }];
+  const dispatchBinding = { version: 1, producer: "anima", key: "mesh-key" };
+  expect(s.setOutboxPayload(entry.key, entry.payload, { ...(entry.payload as object), assignment, dispatchBinding })).toBe(true);
+  expect(s.recordReviewHead(s.getWork(work.workId)!, pr(headC), true)).toBe(true);
+  expect(s.recordReviewHead(s.getWork(work.workId)!, pr(headB), true)).toBe(true);
+  const returned = s.listOutbox(work.workId).filter((item) => (item.payload as { head?: string }).head === headB).at(-1)!;
+  expect(returned.payload).toMatchObject({ previousBinding: dispatchBinding, assignment });
+});
+
 describe("identity (WL-1)", () => {
   test("the same repository, issue and digest returns the same active work", () => {
     const s = open();
