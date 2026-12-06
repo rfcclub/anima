@@ -18,6 +18,7 @@ import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
 import { checkRecoveryCheckpoint } from "./recover";
 import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type OutboxEntry, type WorkRecord, type WorkStore } from "./store";
+import { DEFAULT_REVISE_STALL_MS, stalledRevise } from "./revise-stall";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 
@@ -82,6 +83,11 @@ export interface ReconcilerConfig {
    */
   staleChangeRequestMs?: number;
   retryBackoffMs: number;
+  /**
+   * How long a revise job may produce no report before its work is parked as stalled (rfcclub/anima#781). Default two
+   * hours (DEFAULT_REVISE_STALL_MS).
+   */
+  reviseStallMs?: number;
 }
 
 export interface ReconcilerDeps {
@@ -237,6 +243,9 @@ export class Reconciler {
         } catch (error) {
           this.log("error", "work fallback head re-check failed", { workId: work.workId, error: errorText(error) });
         }
+      } else if (work.state === "revising" && this.parkStalledRevision(work)) {
+        // A revise job that never reported must not hold the dispatcher (rfcclub/anima#781): the work is parked and
+        // observed no further, because nothing is dispatched or merged for a head whose first job may still run.
       } else if ((work.state === "in-review" || work.state === "revising" || work.state === "blocked") && work.prNumber !== null) {
         try {
           await this.observe(work);
@@ -248,6 +257,28 @@ export class Reconciler {
     }
     await this.runOutbox();
     await this.escalateUnclaimedReviews();
+  }
+
+  /**
+   * Park a `revising` work whose revise job has gone silent past the limit (rfcclub/anima#781). Nothing is re-queued:
+   * the first job may still be running, and a second would be a second writer for the same head. Returns whether the
+   * work was parked by this call, so the tick leaves a parked work alone.
+   */
+  private parkStalledRevision(work: WorkRecord): boolean {
+    const { store, config } = this.deps;
+    const limit = config.reviseStallMs ?? DEFAULT_REVISE_STALL_MS;
+    const stalled = stalledRevise(store.listEvents(work.workId), work.prHead, this.now(), limit);
+    if (!stalled) return false;
+    const parked = store.parkStalledRevision({
+      workId: work.workId, generation: work.generation, number: stalled.number, head: stalled.head,
+      jobId: stalled.jobId, elapsedMs: stalled.elapsedMs, reason: "revise job stalled",
+    });
+    if (parked) {
+      this.log("info", "revise job stalled; the work is parked", {
+        workId: work.workId, jobId: stalled.jobId, head: stalled.head, elapsedMs: stalled.elapsedMs,
+      });
+    }
+    return parked;
   }
 
   private async observe(work: WorkRecord): Promise<void> {

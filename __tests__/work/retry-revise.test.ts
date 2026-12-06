@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkStore } from "../../src/work/store";
@@ -414,5 +414,66 @@ describe("configured external reviewers reach the revise session", () => {
     expect(brief).not.toContain("do not include");
     expect((await validateRevisionFeedback(github(), withList, store)(work)).ok).toBe(true);
     expect((await validateRevisionFeedback(github(), config, store)(work)).ok).toBe(false);
+  });
+});
+
+describe("operator retry for an extra author (rfcclub/anima#781)", () => {
+  /** A checkpointed work of an extra author, with the trusted stop and recovery an operator retry needs. */
+  function extraAuthorWork(author: string, actor: string) {
+    store.close();
+    store = WorkStore.open(":memory:", { rootBase: root });
+    const work = store.createWork({ repo: "test/anima", issue: 7, approvedDigest: DIGEST,
+      config: loadWorkConfig({ author }) }).work;
+    workId = work.workId;
+    mkdirSync(work.root, { recursive: true, mode: 0o700 });
+    pr.headRef = work.branch;
+    pr.authorLogin = actor;
+    store.recordPullRequest(workId, { number: 12, head: HEAD, url: pr.url });
+    const reserved = store.reserveSession(workId, { jobId: "old", claimId: "claim" });
+    if (!reserved.ok) throw new Error("fixture session was not reserved");
+    store.closeSession(reserved.session.sessionId, { stopCause: "done", iterations: 1, execMs: 1 });
+    store.recordStop({ sessionId: reserved.session.sessionId, workId, adapter: "loop", stopCause: "done",
+      cessation: "proven", cessationCheck: null, head: HEAD, status: "", evidence: "unavailable", trusted: true,
+      interrupted: false });
+    store.setState(workId, "checkpointed");
+    store.appendEvent(workId, "operator-recovery", {});
+    return work;
+  }
+
+  /** Read-only Git of the checkpoint: HEAD, the work branch and an empty, clean tracked tree. */
+  function read(head: string, branch: string) {
+    return (_tree: string, args: string[]) => {
+      if (args[0] === "rev-parse") return args[1] === "--verify" ? `${head}\n` : `${head}\n`;
+      if (args[0] === "symbolic-ref") return `refs/heads/${branch}\n`;
+      if (args[0] === "ls-files" || args[0] === "ls-tree" || args[0] === "hash-object") return "";
+      return "";
+    };
+  }
+
+  const poolConfig = {
+    author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", base: "master",
+    extraAuthors: [{ agent: "jade", meshId: "jade@anima", actor: "jade-gotako[bot]" }],
+    reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }],
+  };
+
+  test("is accepted when every existing check holds", async () => {
+    const work = extraAuthorWork("jade", "jade-gotako[bot]");
+    const { requestRevisionRetry } = await import("../../src/work/retry-revise");
+    const result = await requestRevisionRetry({
+      store, read: read(HEAD, work.branch), github: github() as never, issue: async () => ({ title: "issue", body: BODY }),
+      config: poolConfig as never,
+    }, { workId, head: HEAD, failedJobId: JOB, reviewers: ["rfcclub"] });
+    expect(result.inserted).toBe(true);
+    expect(store.listOutbox(workId).filter((entry) => entry.purpose === "revise")).toHaveLength(1);
+  });
+
+  test("is refused for an author the config does not list", async () => {
+    const work = extraAuthorWork("mira", "mira-gotako[bot]");
+    const { requestRevisionRetry } = await import("../../src/work/retry-revise");
+    await expect(requestRevisionRetry({
+      store, read: read(HEAD, work.branch), github: github() as never, issue: async () => ({ title: "issue", body: BODY }),
+      config: poolConfig as never,
+    }, { workId, head: HEAD, failedJobId: JOB, reviewers: ["rfcclub"] })).rejects.toThrow(/author/i);
+    expect(store.listOutbox(workId).filter((entry) => entry.purpose === "revise")).toHaveLength(0);
   });
 });

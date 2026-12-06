@@ -1171,6 +1171,27 @@ export class WorkStore {
   }
 
   /**
+   * Park a work whose revise job has gone silent (rfcclub/anima#781). Applies only while the work is still revising on
+   * the same generation and head, so a newer decision or a job that just reported is never overwritten. The stall
+   * event and the block are written together; nothing is enqueued, because the first job may still be running.
+   */
+  parkStalledRevision(input: {
+    workId: string; generation: number; number: number; head: string;
+    jobId: string; elapsedMs: number; reason: string;
+  }): boolean {
+    return this.db.transaction((): boolean => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "revising" || work.generation !== input.generation ||
+          work.prNumber !== input.number || work.prHead?.toLowerCase() !== input.head.toLowerCase()) return false;
+      this.writeEvent(input.workId, "revise-stalled", {
+        jobId: input.jobId, head: input.head, number: input.number, elapsedMs: input.elapsedMs,
+      });
+      this.setState(input.workId, "blocked", input.reason);
+      return true;
+    }).immediate();
+  }
+
+  /**
    * Replace a still-pending operation's payload (rfcclub/anima#736). The review job's chosen reviewers are written
    * here before the enqueue is attempted, so a retry sends the same eligible list the queue may already hold.
    * Returns false when the entry is gone or already done: an operation that crossed the boundary is never rewritten.
