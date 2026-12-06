@@ -18,7 +18,7 @@ import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
 import { checkRecoveryCheckpoint } from "./recover";
 import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type OutboxEntry, type WorkRecord, type WorkStore } from "./store";
-import { DEFAULT_REVISE_STALL_MS, stalledRevise } from "./revise-stall";
+import { DEFAULT_REVISE_STALL_MS, stalledWork } from "./revise-stall";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 
@@ -243,7 +243,7 @@ export class Reconciler {
         } catch (error) {
           this.log("error", "work fallback head re-check failed", { workId: work.workId, error: errorText(error) });
         }
-      } else if (work.state === "revising" && this.parkStalledRevision(work)) {
+      } else if ((work.state === "revising" || work.state === "running") && this.parkStalledRevision(work)) {
         // A revise job that never reported must not hold the dispatcher (rfcclub/anima#781): the work is parked and
         // observed no further, because nothing is dispatched or merged for a head whose first job may still run.
       } else if ((work.state === "in-review" || work.state === "revising" || work.state === "blocked") && work.prNumber !== null) {
@@ -260,25 +260,35 @@ export class Reconciler {
   }
 
   /**
-   * Park a `revising` work whose revise job has gone silent past the limit (rfcclub/anima#781). Nothing is re-queued:
-   * the first job may still be running, and a second would be a second writer for the same head. Returns whether the
-   * work was parked by this call, so the tick leaves a parked work alone.
+   * Park a work whose revise job has gone silent past the limit (rfcclub/anima#781). Both phases count: an unclaimed
+   * job leaves the work `revising`, while a claimed one moved it to `running` when the store reserved its session, and
+   * a writer that died after that reservation reports nothing either. Nothing is re-queued: the first job may still be
+   * running, and a second would be a second writer for the same head. Returns whether this call parked the work, so
+   * the tick leaves a parked work alone.
+   *
+   * The store re-evaluates the candidate inside its write transaction, so a dispatch, a reservation or a report
+   * recorded after this read leaves the work alone.
    */
   private parkStalledRevision(work: WorkRecord): boolean {
     const { store, config } = this.deps;
     const limit = config.reviseStallMs ?? DEFAULT_REVISE_STALL_MS;
-    const stalled = stalledRevise(store.listEvents(work.workId), work.prHead, this.now(), limit);
-    if (!stalled) return false;
+    if (!work.prHead) return false;
+    // The candidate is read here and re-evaluated by the store inside its write transaction, so an event recorded
+    // after this read (a dispatch, a reservation, a report) leaves the work alone.
+    const stall = stalledWork(work, store.listEvents(work.workId), store.listSessions(work.workId), this.now(), limit);
+    if (!stall) return false;
     const parked = store.parkStalledRevision({
-      workId: work.workId, generation: work.generation, number: stalled.number, head: stalled.head,
-      jobId: stalled.jobId, elapsedMs: stalled.elapsedMs, reason: "revise job stalled",
+      workId: work.workId, limitMs: limit, now: this.now(), reason: "revise job stalled",
+      expected: { state: work.state === "running" ? "running" : "revising", generation: work.generation,
+        number: stall.number, head: stall.head, jobId: stall.jobId, ...(stall.sessionId ? { sessionId: stall.sessionId } : {}) },
     });
     if (parked) {
       this.log("info", "revise job stalled; the work is parked", {
-        workId: work.workId, jobId: stalled.jobId, head: stalled.head, elapsedMs: stalled.elapsedMs,
+        workId: work.workId, jobId: parked.jobId, head: parked.head, elapsedMs: parked.elapsedMs,
+        ...(parked.sessionId ? { sessionId: parked.sessionId } : {}),
       });
     }
-    return parked;
+    return Boolean(parked);
   }
 
   private async observe(work: WorkRecord): Promise<void> {

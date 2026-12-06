@@ -5,9 +5,14 @@
  * is never claimed, or its worker dies, no report arrives and nothing moves the work out of `revising` — and the
  * issue dispatcher defers every new approval for the author meanwhile. Past a bounded time the work is parked; it is
  * never re-queued, because the first job may still be running.
+ *
+ * A claimed revise moves the work to `running` when the store reserves its session. A writer that dies after the
+ * reservation is the same stall one phase later, and the open-session charge at startup does not run in this process,
+ * so both phases are judged here. Only the job's own open reservation can stall a `running` work: a session inside its
+ * own wall holds its author's priority and is never parked under it.
  */
 
-import type { WorkEvent } from "./store";
+import type { SessionRecord, WorkEvent, WorkState } from "./store";
 
 /** Two hours: the default a revise job may stay silent before its work is parked. */
 export const DEFAULT_REVISE_STALL_MS = 7_200_000;
@@ -28,11 +33,33 @@ export interface ReviseJobProgress {
 }
 
 /**
+ * Whether a progress event belongs to the dispatched job. `session-reserved` names the job itself; a counted round
+ * names its session instead, so the session's job ID is what correlates it (rfcclub/anima#781 review). Without the
+ * session list a counted round cannot be attributed, so it does not restart the clock.
+ */
+function progressBelongsTo(
+  event: WorkEvent, jobId: string, sessionsById: ReadonlyMap<string, SessionRecord> | undefined,
+): boolean {
+  const detail = event.detail as { jobId?: unknown; sessionId?: unknown } | null;
+  if (event.kind === "session-reserved") return detail?.jobId === jobId;
+  if (event.kind === "revise-round-counted") {
+    if (typeof detail?.sessionId !== "string" || !detail.sessionId) return false;
+    return sessionsById?.get(detail.sessionId)?.jobId === jobId;
+  }
+  return false;
+}
+
+/**
  * The latest revise job dispatched for this head, or null when the work has none recorded (its revise may still be
  * waiting in the outbox, which is progress, not a stall). Only the current head counts: a job left over for an older
  * head is history. An event without a readable head or job ID is ignored rather than guessed.
+ *
+ * `sessions` correlates a counted round to the job that ran it; without it only the job's own reserved session counts,
+ * so a round is never credited to a job it does not belong to.
  */
-export function reviseJobProgress(events: WorkEvent[], head: string): ReviseJobProgress | null {
+export function reviseJobProgress(
+  events: WorkEvent[], head: string, sessions?: SessionRecord[],
+): ReviseJobProgress | null {
   const wanted = head.toLowerCase();
   let dispatch: { seq: number; jobId: string; number: number; at: number } | null = null;
   for (const event of events) {
@@ -45,6 +72,7 @@ export function reviseJobProgress(events: WorkEvent[], head: string): ReviseJobP
     if (!dispatch || event.seq > dispatch.seq) dispatch = { seq: event.seq, jobId: detail.jobId, number: detail.number, at };
   }
   if (!dispatch) return null;
+  const sessionsById = sessions ? new Map(sessions.map((session) => [session.sessionId, session])) : undefined;
   let lastProgressAt = dispatch.at;
   let reported = false;
   for (const event of events) {
@@ -55,21 +83,80 @@ export function reviseJobProgress(events: WorkEvent[], head: string): ReviseJobP
       continue;
     }
     if (!JOB_PROGRESS_EVENTS.has(event.kind)) continue;
+    if (!progressBelongsTo(event, dispatch.jobId, sessionsById)) continue;
     const at = Date.parse(event.at);
     if (Number.isFinite(at) && at > lastProgressAt) lastProgressAt = at;
   }
   return { jobId: dispatch.jobId, number: dispatch.number, head, dispatchedAt: dispatch.at, lastProgressAt, reported };
 }
 
+/** What a park records: the job and head that went silent, and how long the work waited on them. */
+export interface ReviseStall {
+  jobId: string;
+  head: string;
+  number: number;
+  elapsedMs: number;
+  /** The open reservation of a claimed job that stopped making progress; absent for an unclaimed job. */
+  sessionId?: string;
+}
+
 /**
- * Whether the job has been silent past the limit. Null while it is still progressing or unknown; otherwise the
- * dispatch, head and the time elapsed since the job was handed to Mesh, for the event that records the stall.
+ * Whether the dispatched job has been silent past the limit. Null while it is still progressing or unknown; otherwise
+ * the dispatch, head and the time elapsed since the job was handed to Mesh, for the event that records the stall.
  */
 export function stalledRevise(
-  events: WorkEvent[], head: string | null, now: number, limitMs: number,
-): { jobId: string; head: string; number: number; elapsedMs: number } | null {
+  events: WorkEvent[], head: string | null, now: number, limitMs: number, sessions?: SessionRecord[],
+): ReviseStall | null {
   if (!head) return null;
-  const progress = reviseJobProgress(events, head);
+  const progress = reviseJobProgress(events, head, sessions);
   if (!progress || progress.reported || now - progress.lastProgressAt < limitMs) return null;
   return { jobId: progress.jobId, head: progress.head, number: progress.number, elapsedMs: now - progress.dispatchedAt };
+}
+
+/**
+ * The open reservation of the dispatched job once it has outlived both its own deadline and the stall limit
+ * (rfcclub/anima#781). A session still inside its deadline is a live claim, not a stall, whatever the host clock says;
+ * a closed one already moved the work on. The reservation must be the dispatched job's own: a start-work session, or a
+ * session of another job, is never called a stalled revision.
+ */
+export function staleReservation(
+  head: string | null, events: WorkEvent[], sessions: SessionRecord[] | undefined, now: number, limitMs: number,
+): (ReviseStall & { sessionId: string }) | null {
+  if (!head || !sessions) return null;
+  const progress = reviseJobProgress(events, head, sessions);
+  if (!progress) return null;
+  const open = sessions.filter((session) => session.jobId === progress.jobId && session.endedAt === null).at(-1);
+  if (!open) return null;
+  const startedAt = Date.parse(open.startedAt);
+  if (!Number.isFinite(startedAt)) return null;
+  const elapsedMs = now - startedAt;
+  // Two independent bounds, both required: the session must have outlived its own wall (a live claim, or one the host
+  // is about to time out, is not a stall) and the job must have been silent past the stall limit (a counted round
+  // after the reservation restarts that clock).
+  if (elapsedMs < open.deadlineMs || now - progress.lastProgressAt < limitMs) return null;
+  return { jobId: progress.jobId, head, number: progress.number, elapsedMs, sessionId: open.sessionId };
+}
+
+/**
+ * Whether a work still counts as an active revision for its author: something is running that may still report. A
+ * work parked, or one whose job is past the limit, does not. Unknown history fails closed, because deferring an
+ * approval is recoverable and starting a second writer on the same head is not.
+ */
+export function reviseInProgress(
+  record: { state: WorkState; prHead: string | null }, events: WorkEvent[], sessions: SessionRecord[] | undefined,
+  now: number, limitMs: number,
+): boolean {
+  if (record.state === "revising") return stalledRevise(events, record.prHead, now, limitMs, sessions) === null;
+  if (record.state !== "running") return false;
+  return staleReservation(record.prHead, events, sessions, now, limitMs) === null;
+}
+
+/** The stall of a work in either phase, or null while it is still progressing (or its history is unreadable). */
+export function stalledWork(
+  record: { workId: string; state: WorkState; prHead: string | null }, events: WorkEvent[],
+  sessions: SessionRecord[] | undefined, now: number, limitMs: number,
+): ReviseStall | null {
+  if (record.state === "revising") return stalledRevise(events, record.prHead, now, limitMs, sessions);
+  if (record.state !== "running") return null;
+  return staleReservation(record.prHead, events, sessions, now, limitMs);
 }

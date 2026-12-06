@@ -14,6 +14,8 @@ import { join } from "node:path";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type ReconcilerConfig } from "../../src/work/reconciler";
 import { WorkStore } from "../../src/work/store";
+import { stalledRevise } from "../../src/work/revise-stall";
+import { assertCurrentGeneration, StaleGenerationError } from "../../src/work/supervisor";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
 import { dispatchApprovedIssues, issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
@@ -225,5 +227,112 @@ describe("the issue dispatcher after a stall", () => {
     });
     expect(count).toBe(0);
     expect(enqueued).toEqual([]);
+  });
+});
+
+describe("a claimed revise whose writer stopped", () => {
+  /** The work as a real claim leaves it: the revision's dispatch, then a reserved session that moved it to running. */
+  function claimRevision(): { sessionId: string; generation: number } {
+    store.appendEvent(workId, "revise-dispatched", { jobId: JOB, head: HEAD, number: 12 });
+    const reserved = store.reserveSession(workId, { jobId: JOB, claimId: "claim-1" }, "loop", 0, "revise");
+    if (!reserved.ok) throw new Error("fixture session was not reserved");
+    expect(store.getWork(workId)!.state).toBe("running");
+    return { sessionId: reserved.session.sessionId, generation: reserved.session.generation };
+  }
+
+  test("is parked once its reservation and its silence both outlived the limit", async () => {
+    const claimed = claimRevision();
+    clock += 3 * HOUR;
+    await make().reconciler.tick();
+    const work = store.getWork(workId)!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toBe("revise job stalled");
+    const stalled = store.listEvents(workId).filter((event) => event.kind === "revise-stalled");
+    expect(stalled).toHaveLength(1);
+    expect(stalled[0]!.detail).toEqual({
+      jobId: JOB, head: HEAD, number: 12, elapsedMs: 3 * HOUR, sessionId: claimed.sessionId,
+    });
+  });
+
+  test("a live claim inside its own wall keeps its priority and is never parked", async () => {
+    claimRevision();
+    clock += 5 * 60_000;
+    await make().reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("running");
+    expect(store.listEvents(workId).filter((event) => event.kind === "revise-stalled")).toEqual([]);
+  });
+
+  test("parking fences the stale writer out of writing a state or a report afterwards", async () => {
+    const claimed = claimRevision();
+    clock += 3 * HOUR;
+    await make().reconciler.tick();
+    // The writer's own guard compares this generation before it writes anything: a parked work is not its to change.
+    expect(store.getWork(workId)!.generation).not.toBe(claimed.generation);
+    expect(() => assertCurrentGeneration(store, workId, claimed.generation)).toThrow(StaleGenerationError);
+    // And nothing was re-queued for the head a second attempt would race.
+    expect(store.listOutbox(workId).filter((entry) => entry.purpose === "revise")).toEqual([]);
+  });
+
+  test("the dispatcher stops deferring for the stale claim but keeps deferring for a live one", async () => {
+    const pipelineConfig: PipelineConfig = {
+      repos: ["rfcclub/anima"], reviewRepos: ["rfcclub/anima"], intervalMs: 300_000,
+      issueLabel: "orca:approved", intentLabel: "orca:intent", notBefore: 0,
+      maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3,
+    };
+    const work: MeshJobsWorkConfig = {
+      author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn", base: "master",
+      reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], externalReviewers: [],
+      staleChangeRequestMs: 7_200_000, releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000,
+      cloneUrl: "/tmp/{repo}",
+    };
+    const approved = [{
+      number: 8, title: "next approved work", body: "next body", createdAt: "2026-11-01T00:00:00Z",
+      labels: [{ name: "orca:intent" }, { name: "orca:approved" }],
+    }];
+    const poll = () => dispatchApprovedIssues({
+      config: pipelineConfig, work, store,
+      mesh: { enqueue: async () => ({ id: "job-new", state: "queued", createdAt: clock } as never) },
+      gh: async () => JSON.stringify(approved),
+      log: () => {},
+      now: () => clock,
+    });
+    claimRevision();
+    clock += 5 * 60_000;
+    expect(await poll()).toBe(0);
+    clock += 3 * HOUR;
+    expect(await poll()).toBe(1);
+  });
+});
+
+describe("the stall write fences the event it observed", () => {
+  test("a dispatch recorded after the candidate was read is never parked on the old snapshot", () => {
+    dispatch(3 * HOUR);
+    const work = store.getWork(workId)!;
+    const stall = stalledRevise(store.listEvents(workId), work.prHead, clock, 2 * HOUR, store.listSessions(workId));
+    if (!stall) throw new Error("fixture was not stalled");
+    // The same head is handed to a second job without touching the work row: state, head and generation are unchanged.
+    store.appendEvent(workId, "revise-dispatched", { jobId: `${JOB}-next`, head: HEAD, number: 12 });
+    const parked = store.parkStalledRevision({
+      workId, limitMs: 2 * HOUR, now: clock, reason: "revise job stalled",
+      expected: { state: "revising", generation: work.generation, number: 12, head: HEAD, jobId: stall.jobId },
+    });
+    expect(parked).toBeNull();
+    expect(store.getWork(workId)!.state).toBe("revising");
+    expect(store.listEvents(workId).filter((event) => event.kind === "revise-stalled")).toEqual([]);
+  });
+
+  test("a progress event recorded after the candidate was read keeps the work unparked", () => {
+    dispatch(3 * HOUR);
+    const work = store.getWork(workId)!;
+    const stall = stalledRevise(store.listEvents(workId), work.prHead, clock, 2 * HOUR, store.listSessions(workId));
+    if (!stall) throw new Error("fixture was not stalled");
+    // The very job the candidate names answers just before the write: only the event log says so.
+    store.appendEvent(workId, "session-reserved", { jobId: stall.jobId, claimId: "claim-1", head: HEAD });
+    const parked = store.parkStalledRevision({
+      workId, limitMs: 2 * HOUR, now: clock, reason: "revise job stalled",
+      expected: { state: "revising", generation: work.generation, number: 12, head: HEAD, jobId: stall.jobId },
+    });
+    expect(parked).toBeNull();
+    expect(store.getWork(workId)!.state).toBe("revising");
   });
 });

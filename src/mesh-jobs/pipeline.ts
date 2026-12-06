@@ -23,7 +23,7 @@ import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
-import { DEFAULT_REVISE_STALL_MS, stalledRevise } from "../work/revise-stall";
+import { DEFAULT_REVISE_STALL_MS, reviseInProgress } from "../work/revise-stall";
 
 const DAY_MS = 24 * 3_600_000;
 /** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
@@ -216,7 +216,7 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
 export interface IssueDispatchDeps {
   config: PipelineConfig;
   work: MeshJobsWorkConfig;
-  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins">>;
+  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "listSessions" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins">>;
   mesh: Pick<MeshJobsClient, "enqueue"> & Partial<Pick<MeshJobsClient, "getJob">>;
   gh: GhRunner;
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice outside the lane. */
@@ -367,11 +367,13 @@ function reviseWaiting(store: IssueDispatchDeps["store"], work: MeshJobsWorkConf
   const limit = work.reviseStallMs ?? DEFAULT_REVISE_STALL_MS;
   return store.listWorks().some((record) => {
     if (record.prNumber === null || !authors.has(record.author)) return false;
-    if (record.state === "running") return true;
-    if (record.state !== "revising") return false;
+    if (record.state !== "revising" && record.state !== "running") return false;
     // Without event history the stall is unknowable: fail closed and keep deferring.
     if (!store.listEvents) return true;
-    return stalledRevise(store.listEvents(record.workId), record.prHead, now, limit) === null;
+    // A `running` work is a claimed revision whose session was reserved; only an open reservation past its own
+    // deadline is stale, so a live claim keeps its priority while a dead writer stops holding the poll.
+    return reviseInProgress(record, store.listEvents(record.workId),
+      store.listSessions ? store.listSessions(record.workId) : undefined, now, limit);
   });
 }
 
