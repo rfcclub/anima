@@ -110,6 +110,16 @@ describe("Slice 1 checkpointed work dispatch", () => {
     expect(enqueued).toHaveLength(0);
   });
 
+  test("a work blocked only because a per-work allowance ran out is eligible again (#776)", async () => {
+    // The reason an older deployment wrote: nothing about the work itself, only the allowance it used to carry.
+    const work = stopped(7, true);
+    store.setState(work.workId, "blocked", "sessions exhausted (3 of 3 used)");
+    const { mesh, enqueued } = gateway("expired");
+    expect(await dispatch(mesh)).toBe(1);
+    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed", blockedReason: null });
+    expect(enqueued).toHaveLength(1);
+  });
+
   test("Slice 1 a qualifying blocked work continues and dispatches", async () => {
     const work = stopped(7, true);
     const { mesh, enqueued } = gateway("expired");
