@@ -164,6 +164,7 @@ Appends one beam entry to the agent's `staging/beams/` without loading the full 
 anima cartridge list
 anima cartridge validate
 anima cartridge expand <name>
+anima cartridge preview <agent> [--message <text>] [--mode <plan|edit|auto>]
 ```
 
 Implemented in `src/cartridge/cli.ts`. It scans the colony (`~/agora`), global (`~/.anima`) and project (current directory) tiers.
@@ -171,6 +172,7 @@ Implemented in `src/cartridge/cli.ts`. It scans the colony (`~/agora`), global (
 - `list` prints `<scope>/<category>/<name>` and the file path for each cartridge.
 - `validate` reports files with missing frontmatter, locked memory write scopes and over-budget cartridges, then prints a count per scope. It exits with `1` if anything failed.
 - `expand <name>` prints the cartridge with its guides, rules and persona inlined.
+- `preview <agent>` reads the room config and lists the cartridge blocks, token estimate and memory write scopes twice: with the `cartridges:` block ignored (today's behaviour) and with it honored. It also lists every value in the block that names no cartridge. It is read-only: no session event, memory or file is written.
 
 ### /cartridge {#cartridge-slash}
 

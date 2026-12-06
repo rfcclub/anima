@@ -21,7 +21,7 @@ retrieval:
   allow_unverified_fallback: false
 triggers:
   mode: ["edit", "auto"]
-  task: ["debug", "fix", "refactor", "deploy", "build", "implement", "code", "test", "optimize"]
+  task: ["debug", "fix", "refactor", "deploy", "build", "implement", "code", "test", "tests", "optimize"]
 ---
 
 # Programming Cartridge

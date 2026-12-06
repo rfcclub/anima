@@ -1,7 +1,10 @@
 import { existsSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CartridgeRegistry, validateEntry } from "./registry";
+import { CartridgeLoader } from "./loader";
+import { previewCartridgeComposition, type CartridgePreview } from "./preview";
+import { loadRoomConfig, type PermissionMode } from "../config/types";
 
 export interface CartridgeCliOptions {
   projectRoot?: string;
@@ -21,6 +24,10 @@ export async function runCartridgeCli(argv: string[], opts: CartridgeCliOptions 
     colonyRoot: opts.colonyRoot,
   });
   const [sub, name] = argv;
+
+  if (sub === "preview") {
+    return previewCommand(argv.slice(1), projectRoot, write, error);
+  }
 
   if (sub === "validate") {
     let failures = 0;
@@ -66,8 +73,99 @@ export async function runCartridgeCli(argv: string[], opts: CartridgeCliOptions 
     return 0;
   }
 
-  error("usage: anima cartridge <validate|expand <name>|list>\n");
+  error("usage: anima cartridge <validate|expand <name>|list|preview <agent> [--message <text>] [--mode <plan|edit|auto>]>\n");
   return 1;
+}
+
+interface PreviewArgs {
+  agent?: string;
+  message: string;
+  mode: PermissionMode;
+}
+
+function parsePreviewArgs(args: string[]): { parsed?: PreviewArgs; error?: string } {
+  let agent: string | undefined;
+  let message = "";
+  let mode: PermissionMode = "edit";
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--message" || arg === "--mode") {
+      const value = args[i + 1] ?? "";
+      if (arg === "--message") message = value;
+      else if (!["plan", "edit", "auto"].includes(value)) return { error: `invalid mode: ${value}` };
+      else mode = value as PermissionMode;
+      i++;
+    } else if (arg.startsWith("--")) {
+      return { error: `unknown flag: ${arg}` };
+    } else {
+      agent = arg;
+    }
+  }
+  return { parsed: { agent, message, mode } };
+}
+
+async function previewCommand(
+  args: string[],
+  projectRoot: string,
+  write: (s: string) => void,
+  error: (s: string) => void,
+): Promise<number> {
+  const usage = "usage: anima cartridge preview <agent> [--message <text>] [--mode <plan|edit|auto>]\n";
+  const { parsed, error: parseError } = parsePreviewArgs(args);
+  if (parseError) {
+    error(`${parseError}\n${usage}`);
+    return 1;
+  }
+  const agent = parsed!.agent;
+  if (!agent) {
+    error(usage);
+    return 1;
+  }
+
+  const configPath = join(projectRoot, "rooms", agent, "config.yaml");
+  if (!existsSync(configPath)) {
+    error(`room config not found: ${configPath}\n`);
+    return 1;
+  }
+
+  const config = loadRoomConfig(await readFile(configPath, "utf8"));
+  const preview = await previewCartridgeComposition({
+    agent,
+    config,
+    registry: new CartridgeRegistry({ projectRoot }),
+    loader: new CartridgeLoader(),
+    mode: parsed!.mode,
+    message: parsed!.message,
+  });
+
+  write(formatPreview(preview));
+  return 0;
+}
+
+function formatPreview(preview: CartridgePreview): string {
+  const lines: string[] = [
+    `agent: ${preview.agent}`,
+    "",
+    "## cartridges block ignored (today)",
+    ...formatComposition(preview.ignored),
+    "",
+    "## cartridges block honored (after the fix)",
+    ...formatComposition(preview.honored),
+  ];
+  if (preview.warnings.length > 0) {
+    lines.push("", "## names that resolve to no cartridge");
+    for (const warning of preview.warnings) lines.push(`${warning.field}: ${warning.name}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatComposition(composition: CartridgePreview["ignored"]): string[] {
+  const names = composition.blocks.map((block) => block.name);
+  return [
+    `blocks: ${names.length > 0 ? names.join(", ") : "(none)"}`,
+    `tokens: ~${composition.estimatedTokens}`,
+    `write scopes: ${composition.writeScopes.join(", ")}`,
+  ];
 }
 
 async function findUnparseable(projectRoot: string, opts: CartridgeCliOptions): Promise<string[]> {

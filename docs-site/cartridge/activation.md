@@ -9,9 +9,9 @@ Activation decides which cartridges go into the prompt for a turn. `AgentSession
 
 Both are in `src/cartridge/activation.ts`. Neither runs when `continuity.identityRuntime` is enabled.
 
-::: warning Known issue
-`loadRoomConfig()` doesn't keep the `cartridges:` block from `config.yaml`, so in `AgentSession` the agent's cartridge config is always empty. As a result the legacy path is the one that runs today, and `selfSelect`, `taskPatterns`, `budgetTokens`, `defaultRole`, `defaults` and `universal` have no effect there.
-:::
+`loadRoomConfig()` keeps the `cartridges:` block, so a room that sets `universal`, `defaults` or `defaultRole` takes the execution-plan path. A room without the block uses legacy activation exactly as before, and `selfSelect`, `taskPatterns` and `budgetTokens` in the block reach legacy activation too.
+
+Values in the block that name nothing are reported when the room loads: `universal`, `defaults` and `defaultRole` names that match no cartridge in any tier, and a `selfSelect` that is neither a cartridge name nor a category. To see the effect before deploying, run [`anima cartridge preview`](../cli/reference.md#cartridge).
 
 ## Legacy activation
 
@@ -44,8 +44,8 @@ An override forces that cartridge to win its kind. An override of `null` turns o
 | Signal | Points |
 |--------|--------|
 | Persona base (persona layer only) | 1 |
-| A `triggers.task` string appears in the message | +10 (first match only) |
-| `triggers.mode` contains the mode's **category** (no task match) | +3 |
+| A `triggers.task` string appears in the message as a whole word | +10 (first match only) |
+| `triggers.mode` contains the permission mode or its **category** (no task match) | +3 |
 | A `taskPatterns[category]` keyword appears in the message (no task match) | +5 |
 | `selfSelect` equals the cartridge name | +2 |
 | `selfSelect` equals the cartridge category | +1 |
@@ -54,10 +54,10 @@ An override forces that cartridge to win its kind. An override of `null` turns o
 | Name is in the recent tasks from the event log | +1 |
 | `priority` | + priority × 0.01 |
 
-Only cartridges with a score above 0 are candidates. The highest score wins, and ties go to the name that sorts first. There are no conflict or budget penalties in the score. `resolveExecutionPlan()` doesn't pass `taskPatterns`, so the +5 signal doesn't apply on this path.
+Only cartridges with a score above 0 are candidates. The highest score wins, and ties go to the name that sorts first. There are no conflict or budget penalties in the score.
 
-::: tip Mode triggers use categories
-`triggers.mode` is compared with the category (`think`, `craft`, `create`, `operate`), not with `plan`/`edit`/`auto`. A trigger such as `mode: ["edit", "auto"]` never matches.
+::: tip Mode triggers take the permission mode or its category
+`triggers.mode` matches the permission mode (`plan`, `edit`, `auto`) or the category it maps to (`think`, `craft`, `operate`). The shipped `programming` cartridge declares `mode: ["edit", "auto"]` and scores on both. Task triggers and `taskPatterns` keywords match whole words only, Unicode aware: `ts` matches "fix the ts module" but not "points", and `py` does not match "happy".
 :::
 
 ### Conflicts

@@ -298,18 +298,38 @@ export class AgentLoader {
     }
   }
 
+  /**
+   * Report every `cartridges` value that names nothing. A missing role is the
+   * usual case: the room config declares `defaultRole: programmer` and no
+   * cartridge of that name is installed in any tier. Warn only — the block
+   * still takes effect for the names that do resolve.
+   */
   private async validateCartridgeReferences(config: RoomConfig, name: string): Promise<void> {
-    const cartridgesConfig = (config as unknown as { cartridges?: Record<string, unknown> }).cartridges;
-    if (!cartridgesConfig || typeof cartridgesConfig !== "object") return;
+    const cartridgesConfig = config.cartridges;
+    if (!cartridgesConfig) return;
 
-    const selfSelect = cartridgesConfig.selfSelect as string | undefined;
-    const defaultRole = cartridgesConfig.defaultRole as string | undefined;
-    if (!selfSelect && !defaultRole) return;
+    const selfSelect = cartridgesConfig.selfSelect;
+    const defaultRole = cartridgesConfig.defaultRole;
+    const universal = cartridgesConfig.universal ?? [];
+    const defaults = cartridgesConfig.defaults ?? [];
+    if (!selfSelect && !defaultRole && universal.length === 0 && defaults.length === 0) return;
 
     const projectRoot = resolve(this.roomsDir, "..");
     const registry = new CartridgeRegistry({ projectRoot });
     const allEntries = await registry.list(name);
     const entryNames = new Set(allEntries.map((e) => e.name));
+
+    for (const field of ["universal", "defaults"] as const) {
+      for (const value of cartridgesConfig[field] ?? []) {
+        if (!entryNames.has(value)) {
+          this.log("warn", "config cartridge reference resolves to no cartridge", {
+            agent: name,
+            field: `cartridges.${field}`,
+            name: value,
+          });
+        }
+      }
+    }
 
     if (selfSelect) {
       const isCategory = CARTRIDGE_CATEGORIES.includes(selfSelect as typeof CARTRIDGE_CATEGORIES[number]);
@@ -317,19 +337,19 @@ export class AgentLoader {
       if (!isCategory && !isCartridge) {
         this.log("warn", "config selfSelect references unknown value", {
           agent: name,
+          field: "cartridges.selfSelect",
           selfSelect,
           validCategories: CARTRIDGE_CATEGORIES,
         });
       }
     }
 
-    if (defaultRole) {
-      if (!entryNames.has(defaultRole)) {
-        this.log("warn", "config defaultRole references cartridge that does not exist", {
-          agent: name,
-          defaultRole,
-        });
-      }
+    if (defaultRole && !entryNames.has(defaultRole)) {
+      this.log("warn", "config defaultRole references cartridge that does not exist", {
+        agent: name,
+        field: "cartridges.defaultRole",
+        defaultRole,
+      });
     }
   }
 

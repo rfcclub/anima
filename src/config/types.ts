@@ -167,6 +167,22 @@ export interface RoomIdentity {
   identityAnchor?: string;
 }
 
+/** Room-level cartridge preferences — all optional; no block keeps today's behaviour. */
+export interface CartridgesConfig {
+  /** Always-on cartridge names. */
+  universal?: string[];
+  /** Tie-break preference for cartridge names. */
+  defaults?: string[];
+  /** Cartridge name preferred on a turn with no stronger signal. */
+  defaultRole?: string;
+  /** Cartridge name or category the agent picks for itself. */
+  selfSelect?: string;
+  /** Per-turn cartridge token budget. */
+  budgetTokens?: number;
+  /** Legacy path: category -> keywords. */
+  taskPatterns?: Record<string, string[]>;
+}
+
 export interface RoomConfig {
   identity: RoomIdentity;
   provider: ProviderConfig;
@@ -179,6 +195,7 @@ export interface RoomConfig {
   contextManagement?: ContextManagementConfig;
   reflection?: ReflectionConfig;
   continuity?: ContinuityConfig;
+  cartridges?: CartridgesConfig;
 }
 
 /** Phase 0 (`continuity-ports`): opt-in IncarnationPort.join() call site. Default off. */
@@ -300,7 +317,55 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
           identityRuntime: readOptionalBoolean(parsed.continuity as Record<string, unknown>, "continuity.identityRuntime"),
         }
       : undefined,
+    cartridges: readCartridgesConfig(parsed.cartridges, "cartridges"),
   };
+}
+
+function readCartridgesConfig(value: unknown, path: string): CartridgesConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return withoutUndefined({
+    universal: readStringArray(value, `${path}.universal`),
+    defaults: readStringArray(value, `${path}.defaults`),
+    defaultRole: readNullableString(value, `${path}.defaultRole`),
+    selfSelect: readNullableString(value, `${path}.selfSelect`),
+    budgetTokens: readNumber(value, `${path}.budgetTokens`),
+    taskPatterns: readTaskPatterns(value, `${path}.taskPatterns`),
+  });
+}
+
+function readTaskPatterns(parent: Record<string, unknown>, path: string): Record<string, string[]> | undefined {
+  const value = readAtPath(parent, path);
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  const patterns: Record<string, string[]> = {};
+  for (const [category, keywords] of Object.entries(value)) {
+    if (!Array.isArray(keywords) || keywords.some((keyword) => typeof keyword !== "string")) {
+      throw new ConfigValidationError(`invalid field: ${path}.${category}`);
+    }
+    patterns[category] = keywords as string[];
+  }
+  return patterns;
+}
+
+function readNullableString(parent: Record<string, unknown>, path: string): string | undefined {
+  const value = readAtPath(parent, path);
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return value;
+}
+
+function withoutUndefined<T extends Record<string, unknown>>(value: T): T {
+  for (const key of Object.keys(value)) {
+    if (value[key] === undefined) delete value[key];
+  }
+  return value;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

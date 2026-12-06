@@ -70,10 +70,9 @@ export class CartridgeLoader {
   }
 
   taskToCategory(message: string, patterns: Record<string, string[]>): CartridgeCategory | null {
-    const lowerMessage = message.toLowerCase();
     for (const [category, keywords] of Object.entries(patterns)) {
       for (const keyword of keywords) {
-        if (lowerMessage.includes(keyword.toLowerCase())) {
+        if (matchesWholeWord(message, keyword)) {
           return category as CartridgeCategory;
         }
       }
@@ -87,7 +86,6 @@ export class CartridgeLoader {
     entries: CartridgeEntry[],
     ctx: LayerContext,
   ): ScoredCandidate[] {
-    const lowerMessage = ctx.message.toLowerCase();
     const candidates: ScoredCandidate[] = [];
 
     for (const entry of entries) {
@@ -105,7 +103,7 @@ export class CartridgeLoader {
       const taskTriggers = entry.triggers?.task ?? [];
       let exactMatch = false;
       for (const trigger of taskTriggers) {
-        if (lowerMessage.includes(trigger.toLowerCase())) {
+        if (matchesWholeWord(ctx.message, trigger)) {
           score += 10;
           source = "exact-trigger";
           exactMatch = true;
@@ -113,10 +111,12 @@ export class CartridgeLoader {
         }
       }
 
-      // Mode trigger match (low signal, broad category selector)
+      // Mode trigger match (low signal, broad category selector).
+      // A trigger may name the permission mode ("edit") or its category ("craft");
+      // the shipped cartridges use the permission mode.
       if (!exactMatch && entry.triggers?.mode) {
         const modeCategory = this.modeToCategory(ctx.mode);
-        if (modeCategory && entry.triggers.mode.includes(modeCategory)) {
+        if (entry.triggers.mode.includes(ctx.mode) || (modeCategory && entry.triggers.mode.includes(modeCategory))) {
           score += 3;
           source = "mode";
         }
@@ -126,7 +126,7 @@ export class CartridgeLoader {
       if (!exactMatch && ctx.taskPatterns) {
         const categoryKeywords = ctx.taskPatterns[entry.category] ?? [];
         for (const keyword of categoryKeywords) {
-          if (lowerMessage.includes(keyword.toLowerCase())) {
+          if (matchesWholeWord(ctx.message, keyword)) {
             score += 5;
             source = "keyword";
             break;
@@ -211,4 +211,14 @@ export class CartridgeLoader {
 
     return deps;
   }
+}
+
+const WORD_CHAR = "\\p{L}\\p{N}_";
+
+/** Whole-word match, Unicode aware: "ts" matches "fix the ts module" and "file.ts", not "points" or "file.tsx". */
+export function matchesWholeWord(message: string, word: string): boolean {
+  const trimmed = word.trim();
+  if (trimmed.length === 0) return false;
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![${WORD_CHAR}])${escaped}(?![${WORD_CHAR}])`, "iu").test(message);
 }

@@ -559,7 +559,7 @@ export class AgentSession {
     if (!runtimeEnabled && this.cartridgeLoader && this.cartridgeRegistry) {
       try {
         const allEntries = await this.cartridgeRegistry.list(options.agent.name);
-        const cartridgesConfig = (options.agent.config as any).cartridges || {};
+        const cartridgesConfig = options.agent.config.cartridges ?? {};
 
         if (!runtimeEnabled && (cartridgesConfig.universal || cartridgesConfig.defaults || cartridgesConfig.defaultRole)) {
           executionPlan = await resolveExecutionPlan(this.cartridgeRegistry, this.cartridgeLoader, allEntries, {
@@ -570,6 +570,7 @@ export class AgentSession {
             defaultRole: cartridgesConfig.defaultRole,
             defaults: cartridgesConfig.defaults,
             universal: cartridgesConfig.universal,
+            taskPatterns: cartridgesConfig.taskPatterns,
             budgetTokens: cartridgesConfig.budgetTokens,
             cartridgeOverride: options.cartridgeOverride,
             recentTasks: this.recentTasksFromEvents(recentEvents),

@@ -20,6 +20,7 @@ import { DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import type { MemoryAdapter } from "../memory/adapter";
 import { NullMemoryAdapter } from "../memory/null-adapter";
 import type { SessionStore } from "../memory/session-store";
+import type { CartridgesConfig } from "../config/types";
 import { DefaultPromptAssembler } from "../substrate/default-prompt-assembler";
 import type { SubstrateView } from "../substrate/substrate-view";
 import { buildCurrentIdentitySummary } from "./current-identity-summary";
@@ -52,14 +53,6 @@ export function createAnimaProjectionCompiler(
   return new AnimaProjectionCompiler(options);
 }
 
-interface CartridgeConfig {
-  universal?: string[];
-  defaults?: string[];
-  defaultRole?: string;
-  selfSelect?: string;
-  budgetTokens?: number;
-}
-
 /**
  * ANIMA's first canonical projection-composition adapter.
  *
@@ -80,7 +73,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
     if (!agent.geneContent.trim()) throw new Error("loaded gene content is required");
     if (!Array.isArray(agent.sessionContextFiles)) throw new Error("loaded boot context is required");
 
-    const cartridges = (agent.config as { cartridges?: CartridgeConfig }).cartridges ?? {};
+    const cartridges = agent.config.cartridges ?? {};
     const requiresExecutionPlan = Boolean(
       cartridges.universal?.length || cartridges.defaults?.length || cartridges.defaultRole,
     );
@@ -145,7 +138,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
 
   private async resolveExecutionPlan(
     request: ProjectionCompileRequest,
-    cartridges: CartridgeConfig,
+    cartridges: CartridgesConfig,
     required: boolean,
   ): Promise<{ executionPlan: ExecutionPlan | null; entries: CartridgeEntry[] }> {
     if (!required) return { executionPlan: null, entries: [] };
@@ -165,6 +158,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
         defaultRole: cartridges.defaultRole,
         defaults: cartridges.defaults,
         universal: cartridges.universal,
+        taskPatterns: cartridges.taskPatterns,
         budgetTokens: cartridges.budgetTokens,
         cartridgeOverride: request.cartridgeOverride,
         recentTasks: recentTasksFromEvents(this.options.recentEvents ?? []),
