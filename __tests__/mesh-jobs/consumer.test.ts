@@ -367,14 +367,22 @@ describe("MeshJobConsumer: intent review", () => {
     };
   }
 
-  test("this reviewer's own approval marker on the box is the evidence; the agent is told to approve", async () => {
+  test("this reviewer's own approval comment is the evidence; the agent is told to approve", async () => {
     const jobs = new FakeJobs(); jobs.jobResult = intentJob();
     const t = turn();
-    await consumer(jobs, intentGitHub([intentState(false), intentState(true, ["orca:intent"], "rfcclub", ownApproval)]), t, {
+    // The reviewer's own comment, which GitHub attributes to its account (#780), is the record.
+    const approved: IssueState = {
+      ...intentState(false),
+      comments: [intentState(false).comments[0]!, {
+        id: 5, author: "jade-gotako[bot]", body: `Approved: ready for work.\n\n${ownApproval}`,
+        url: "https://github.com/rfcclub/anima/issues/7#issuecomment-5", updatedAt: "2026-10-14T01:03:00Z",
+      }],
+    };
+    await consumer(jobs, intentGitHub([intentState(false), approved]), t, {
       intentReviewers: [{ agent: "jade", login: "jade-gotako[bot]" }],
     }).c.tick();
     expect(t.calls[0]!.message).toContain("action=approve_intent");
-    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: BUTTON_URL }]);
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: "https://github.com/rfcclub/anima/issues/7#issuecomment-5" }]);
   });
 
   test("a ticked box is not evidence of this reviewer's decision: only its own marker is (#780)", async () => {

@@ -815,6 +815,11 @@ describe("intent review dispatch", () => {
 
   // Reviewing is sequential and stops early (#780): a revision gets one reviewer at a time, and one "not ready"
   // ends it. The gh fake answers the issue list first, then the comments of that issue, as the CLI does.
+  /** One reviewer's own approval record: its own comment, which GitHub attributes to that account (#780). */
+  const approvalRecord = (revision: string, login: string) => JSON.stringify({
+    id: 1, user: { login }, body: `Approved.\n\n${approvalMarker(revision, login)}`, html_url: "u",
+  });
+
   function decisionGh(options: {
     author?: string; title?: string; body?: string; comments?: string[];
   }) {
@@ -849,7 +854,7 @@ describe("intent review dispatch", () => {
     await dispatchIntentReviews({
       config: CONFIG, work: OTHER, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: decisionGh({ comments: [JSON.stringify({ id: 1, user: { login: "github-actions[bot]" }, body: `<!-- orca-approve -->\n- [x] Approve\n\n${approvalMarker(revision, "cleo-gotako[bot]")}`, html_url: "u" })] }),
+      gh: decisionGh({ comments: [approvalRecord(revision, "cleo-gotako[bot]")] }),
       log: () => {},
     });
     expect(enqueued).toHaveLength(1);
@@ -904,7 +909,7 @@ describe("intent review dispatch", () => {
     const count = await dispatchIntentReviews({
       config: CONFIG, work: OTHER, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: decisionGh({ comments: [JSON.stringify({ id: 1, user: { login: "github-actions[bot]" }, body: `<!-- orca-approve -->\n- [x] Approve\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}` })] }),
+      gh: decisionGh({ comments: [approvalRecord(revision, "cleo-gotako[bot]"), approvalRecord(revision, "pia-gotako[bot]")] }),
       log: () => {},
     });
     expect(count).toBe(0);

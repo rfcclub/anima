@@ -2,9 +2,7 @@ import { redactSecrets } from "../work/publish-secrets";
 import { intentRevision, type IntentTarget } from "../tools/review-budget";
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
 import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
-import {
-  approvalMarker, isApprovalBox, reviewerDecision, revisionMarker,
-} from "./intent-quorum";
+import { reviewerDecision } from "./intent-quorum";
 import { parseReviewText, type ReviewEvent } from "./review-text";
 
 /** The `/jobs` calls one worker makes; `MeshJobsClient` implements it. */
@@ -435,23 +433,18 @@ export class MeshJobConsumer {
 
     const after = await issueState.call(this.options.github, repo, number);
     const since = Math.floor(claimedAt / 1000) * 1000;
-    // The evidence is this reviewer's own decision on this revision: an approval marker with its login on the
-    // workflow's box, or its own marked "not ready" comment. A box ticked for older text is not one, and neither is
-    // a lookalike comment by anyone else (rfcclub/anima#780). The label is the workflow's to apply once a quorum
-    // approves, so its absence here says nothing about this reviewer's decision.
+    // The evidence is this reviewer's own record of this revision: a comment GitHub attributes to this reviewer's
+    // App carrying its approval or its "not ready" marker. A record for older text is not one, and neither is a
+    // comment by anyone else (rfcclub/anima#780). The label is the workflow's to apply once a quorum approves, so
+    // its absence here says nothing about this reviewer's decision.
     const comments = after.comments.map((comment) => ({
-      id: comment.id, body: comment.body, author: comment.author, url: comment.url,
+      id: comment.id, body: comment.body, author: comment.author, url: comment.url, updatedAt: comment.updatedAt,
     }));
     const decision = reviewerDecision(comments, revision, reviewer.login);
-    const recordedAt = decision
-      ? comments
-        .filter((comment) => (decision.verdict === "approved"
-          ? isApprovalBox(comment) && comment.body.includes(approvalMarker(revision, reviewer.login))
-          : comment.author.toLowerCase() === reviewer.login.toLowerCase() && comment.body.includes(revisionMarker(revision))))
-        .map((comment) => Date.parse(after.comments.find((entry) => entry.id === comment.id)?.updatedAt ?? ""))
-        .filter((at) => Number.isFinite(at))
-      : [];
-    if (!decision || (recordedAt.length > 0 && Math.max(...recordedAt) < since)) {
+    // The record must be this reviewer's own comment about this revision, written at or after the claim.
+    const record = decision?.url ? after.comments.find((comment) => comment.url === decision.url) : undefined;
+    const recordedAt = record ? Date.parse(record.updatedAt) : NaN;
+    if (!decision || (Number.isFinite(recordedAt) && recordedAt < since)) {
       this.log("info", "intent review did not record a decision", {
         agent: worker.agent, claimId: claim.id, repo, issue: number, revision,
       });

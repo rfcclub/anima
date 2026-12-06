@@ -24,6 +24,11 @@ import {
 const BUTTON = `${APPROVAL_BOX_MARKER}\n${UNTICKED_BOX}\n\nA reviewer ticks the box above to approve this issue as the intent of record.`;
 const LABEL = "orca:approved";
 const OPTIONS = { label: LABEL, botLogin: "github-actions[bot]" };
+
+/** A reviewer's own approval record, which GitHub attributes to that reviewer's account (#780). */
+const approvalOf = (revision: string, login: string): IntentComment => ({
+  id: 50, author: login, body: `Approved: ready for work.\n\n${approvalMarker(revision, login)}`,
+});
 const ACTORS = "reviewers:\n  - login: cleo-gotako[bot]\n    kind: agent\n  - login: pia-gotako[bot]\n    kind: agent\n";
 
 /** An in-memory issue: the workflow's writes land here, so a second run sees them and must change nothing. */
@@ -84,10 +89,7 @@ describe("orca issue workflow: the approval label", () => {
   test(`${INTENT_QUORUM} independent approvals of the current revision apply the label within one run`, async () => {
     const issue = issueOf();
     const revision = revisionOf(issue);
-    const port = new FakePort(issue, [{
-      id: 1, author: "github-actions[bot]",
-      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
-    }]);
+    const port = new FakePort(issue, [approvalOf(revision, "cleo-gotako[bot]"), approvalOf(revision, "pia-gotako[bot]")]);
     const steps = await runOrcaIssue(port, opened(), OPTIONS);
     expect(port.labels).toContain(LABEL);
     expect(steps.some((step) => step.step === "apply")).toBe(true);
@@ -106,10 +108,7 @@ describe("orca issue workflow: the approval label", () => {
   test("the intent's author never counts toward its quorum", async () => {
     const issue = issueOf({ author: "cleo-gotako[bot]" });
     const revision = revisionOf(issue);
-    const port = new FakePort(issue, [{
-      id: 1, author: "github-actions[bot]",
-      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
-    }]);
+    const port = new FakePort(issue, [approvalOf(revision, "cleo-gotako[bot]"), approvalOf(revision, "pia-gotako[bot]")]);
     await runOrcaIssue(port, opened(), OPTIONS);
     expect(port.labels).not.toContain(LABEL);
   });
@@ -117,10 +116,7 @@ describe("orca issue workflow: the approval label", () => {
   test("an account outside the actor list approves nothing", async () => {
     const issue = issueOf();
     const revision = revisionOf(issue);
-    const port = new FakePort(issue, [{
-      id: 1, author: "github-actions[bot]",
-      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "eve-gotako[bot]")}`,
-    }]);
+    const port = new FakePort(issue, [approvalOf(revision, "cleo-gotako[bot]"), approvalOf(revision, "eve-gotako[bot]")]);
     await runOrcaIssue(port, opened(), OPTIONS);
     expect(port.labels).not.toContain(LABEL);
   });
@@ -130,7 +126,7 @@ describe("orca issue workflow: the approval label", () => {
     const revision = revisionOf(issue);
     const port = new FakePort(issue, [{
       id: 1, author: "someone-with-write-access",
-      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
+      body: `${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
     }]);
     await runOrcaIssue(port, opened(), OPTIONS);
     expect(port.labels).not.toContain(LABEL);
@@ -146,23 +142,23 @@ describe("orca issue workflow: the approval label", () => {
   });
 });
 
-describe("orca issue workflow: the second reviewer's edit", () => {
-  test("the second reviewer adding its marker to the already-ticked box applies the label", async () => {
-    // The first reviewer ticked the box; the second only appends its own marker to that same comment. The edit event
-    // is the signal, and the quorum read from the markers is what applies the label (#780).
+describe("orca issue workflow: the second reviewer's own record", () => {
+  test("the second reviewer's own comment completes the quorum and applies the label", async () => {
+    // Each reviewer posts its own approval comment, so the second one arrives as a new comment event. The quorum is
+    // read from the per-reviewer records, never from a box anyone could rewrite (#780).
     const issue = issueOf();
     const revision = revisionOf(issue);
-    const port = new FakePort(issue, [{
-      id: 1, author: "github-actions[bot]",
-      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
-    }]);
-    const steps = await runOrcaIssue(port, {
-      kind: "comment-edited", number: 7, commentId: 1, sender: "pia-gotako[bot]",
-      previousBody: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}`,
-      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
-    }, OPTIONS);
+    const port = new FakePort(issue, [approvalOf(revision, "cleo-gotako[bot]"), approvalOf(revision, "pia-gotako[bot]")]);
+    const steps = await runOrcaIssue(port, { kind: "comment-created", number: 7, sender: "pia-gotako[bot]" }, OPTIONS);
     expect(port.labels).toContain(LABEL);
     expect(steps.some((step) => step.step === "apply")).toBe(true);
+  });
+
+  test("the first reviewer's comment alone applies nothing", async () => {
+    const issue = issueOf();
+    const port = new FakePort(issue, [approvalOf(revisionOf(issue), "cleo-gotako[bot]")]);
+    await runOrcaIssue(port, { kind: "comment-created", number: 7, sender: "cleo-gotako[bot]" }, OPTIONS);
+    expect(port.labels).not.toContain(LABEL);
   });
 });
 
@@ -170,10 +166,7 @@ describe("orca issue workflow: an edit after approval", () => {
   async function approved(): Promise<FakePort> {
     const issue = issueOf();
     const revision = revisionOf(issue);
-    const port = new FakePort(issue, [{
-      id: 1, author: "github-actions[bot]",
-      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
-    }]);
+    const port = new FakePort(issue, [approvalOf(revision, "cleo-gotako[bot]"), approvalOf(revision, "pia-gotako[bot]")]);
     await runOrcaIssue(port, opened(), OPTIONS);
     expect(port.labels).toContain(LABEL);
     return port;
@@ -261,8 +254,8 @@ describe("the workflow file itself", () => {
 
   test("runs on the issue events, from the default branch, with only the permissions it needs", () => {
     const wf = workflow();
-    expect(wf.on.issues.types).toEqual(["opened", "edited", "reopened"]);
-    expect(wf.on.issue_comment.types).toEqual(["edited"]);
+    expect(wf.on.issues.types).toEqual(["opened", "edited", "reopened", "labeled", "unlabeled"]);
+    expect(wf.on.issue_comment.types).toEqual(["created", "edited"]);
     expect(wf.on.pull_request_target).toBeUndefined();
     expect(wf.permissions).toEqual({ contents: "read", issues: "write" });
   });

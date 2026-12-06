@@ -2,12 +2,16 @@
  * Who has decided what about one revision of an intent (rfcclub/anima#780).
  *
  * The approval label is authority: it is applied by the repository workflow, never by an agent, and only when a
- * quorum of independent reviewers approved the current revision. Both the tool that records a decision and the
- * dispatcher that spends reviewers read the same evidence from the same markers, so there is one definition of
- * "this reviewer approved this revision" and of "this reviewer said not ready".
+ * quorum of independent reviewers approved the current revision. Every reader — the tool that records a decision, the
+ * dispatcher that spends reviewers, the label reconciliation and the work lane that starts an approved intent — goes
+ * through `evaluateRevision`, so there is exactly one decision rule.
+ *
+ * A decision is durable and attributable: each reviewer posts its own record (a comment GitHub attributes to that
+ * reviewer's account), so a later writer can never drop another reviewer's vote and the roster is checked against the
+ * API's author, not against a name inside a body some other account wrote.
  */
 
-/** Approval markers and their revision live in the issue comments, so they can be read back by any process. */
+/** The workflow's display-only box (its own comment); it is never the evidence for a decision. */
 export const APPROVAL_BOX_MARKER = "<!-- orca-approve -->";
 export const UNTICKED_BOX = "- [ ] Approve";
 export const TICKED_BOX = "- [x] Approve";
@@ -21,39 +25,71 @@ export const APPROVAL_LABEL = "orca:approved";
 /** How many independent approvals the current revision needs. */
 export const INTENT_QUORUM = 2;
 
-const APPROVAL_BY = /<!--\s*anima-review-approval:([0-9a-f]+)\s+by:(\S+)\s*-->/g;
+/** One reviewer's own approval record: `<!-- anima-approval:<revision> -->`, authored by that reviewer. */
+const APPROVAL_RECORD = /<!--\s*anima-approval:([0-9a-f]+)\s*-->/g;
+/** One reviewer's own "not ready" record for a revision: `<!-- anima-objection:<revision> -->`. */
+const OBJECTION_RECORD = /<!--\s*anima-objection:([0-9a-f]+)\s*-->/g;
+const LEGACY_APPROVAL_BY = /<!--\s*anima-review-approval:([0-9a-f]+)\s+by:(\S+)\s*-->/g;
 
-/** Hidden marker the tool appends to an intent-review comment: which revision of the issue it was written for. */
+/** Hidden marker the tool appends to an intent-review verdict comment: which revision it was written for. */
 export const revisionMarker = (revision: string): string => `<!-- anima-review-rev:${revision} -->`;
-/** Written on the approval box: which revision, and which reviewer approved it. */
-export const approvalMarker = (revision: string, login: string): string => `<!-- anima-review-approval:${revision} by:${login} -->`;
+/** A reviewer's own approval of `revision` (written into that reviewer's own comment). */
+export const approvalMarker = (revision: string, _login?: string): string => `<!-- anima-approval:${revision} -->`;
+/** A reviewer's own "not ready" verdict on `revision`. */
+export const objectionMarker = (revision: string): string => `<!-- anima-objection:${revision} -->`;
 
 /** One issue comment as every reader of an intent sees it: its text, who wrote it, and where it is. */
-export interface IntentComment { id?: number; body: string; author: string; url?: string }
+export interface IntentComment { id?: number; body: string; author: string; url?: string; updatedAt?: string }
 
 /** The approval box: the workflow's own comment, never a lookalike posted by anyone else. */
 export function isApprovalBox(comment: IntentComment): boolean {
   return comment.body.includes(APPROVAL_BOX_MARKER) && comment.author.toLowerCase() === WORKFLOW_LOGIN;
 }
 
-/** The logins that recorded an approval of `revision` on the workflow's box, in order, once each. */
+/**
+ * Every login that voted "approved" on `revision`. Only a record GitHub attributes to that same account counts: the
+ * comment's author and the marker inside it must agree, so no account can vote on another's behalf. The legacy
+ * `by:` markers on the shared box are still read, because decisions recorded before rfcclub/anima#780's per-reviewer
+ * records must keep counting for the revision they name.
+ */
 export function approvedLogins(comments: readonly IntentComment[], revision: string): string[] {
   const out: string[] = [];
+  const add = (login: string): void => {
+    if (!out.some((seen) => seen.toLowerCase() === login.toLowerCase())) out.push(login);
+  };
+  for (const comment of comments) {
+    if (isApprovalBox(comment)) continue;
+    const author = comment.author.trim();
+    if (!author) continue;
+    for (const match of comment.body.matchAll(APPROVAL_RECORD)) if (match[1] === revision) add(author);
+    for (const match of comment.body.matchAll(LEGACY_APPROVAL_BY)) {
+      if (match[1] === revision && match[2]!.toLowerCase() === author.toLowerCase()) add(author);
+    }
+  }
   for (const comment of comments) {
     if (!isApprovalBox(comment)) continue;
-    for (const match of comment.body.matchAll(APPROVAL_BY)) {
+    for (const match of comment.body.matchAll(LEGACY_APPROVAL_BY)) {
       if (match[1] !== revision) continue;
-      const login = match[2]!;
-      if (!out.some((seen) => seen.toLowerCase() === login.toLowerCase())) out.push(login);
+      add(match[2]!);
     }
   }
   return out;
 }
 
+/** The URL of the comment that records `login`'s approval of `revision`, when there is one. */
+export function approvalRecord(comments: readonly IntentComment[], revision: string, login: string): IntentComment | null {
+  const lower = login.toLowerCase();
+  return comments.find((comment) => !isApprovalBox(comment)
+    && comment.author.toLowerCase() === lower
+    && (comment.body.includes(approvalMarker(revision)) || comment.body.includes(`by:${login}`))
+    && (comment.body.includes(approvalMarker(revision))
+      || [...comment.body.matchAll(LEGACY_APPROVAL_BY)].some((m) => m[1] === revision && m[2]!.toLowerCase() === lower))) ?? null;
+}
+
 /**
- * The first "not ready" verdict on `revision`: a comment by a configured reviewer carrying this revision's marker.
- * The workflow's own box is not a verdict, and a comment by the intent's author or by a stranger is not one either:
- * only a reviewer spends the reviewers' time.
+ * The first "not ready" verdict on `revision`: a comment authored by a reviewer that carries the objection marker for
+ * this revision, or the tool's older revision marker. The workflow's own box is not a verdict, and a comment by the
+ * intent's author or by a stranger is not one either: only a reviewer spends the reviewers' time.
  */
 export function objection(
   comments: readonly IntentComment[],
@@ -61,22 +97,70 @@ export function objection(
   reviewerLogins: readonly string[],
 ): IntentComment | null {
   const marker = revisionMarker(revision);
-  return comments.find((comment) =>
-    comment.body.includes(marker)
-    && !comment.body.includes(APPROVAL_BOX_MARKER)
-    && reviewerLogins.some((login) => login.toLowerCase() === comment.author.toLowerCase())) ?? null;
+  const own = objectionMarker(revision);
+  return comments.find((comment) => {
+    if (isApprovalBox(comment)) return false;
+    if (!reviewerLogins.some((login) => login.toLowerCase() === comment.author.toLowerCase())) return false;
+    if (comment.body.includes(own)) return true;
+    return comment.body.includes(marker)
+      && !comment.body.includes(APPROVAL_BOX_MARKER)
+      && !comment.body.includes(approvalMarker(revision))
+      && ![...comment.body.matchAll(APPROVAL_RECORD)].some((m) => m[1] === revision);
+  }) ?? null;
 }
 
 /** A reviewer slot the dispatcher may spend, and the login whose approval would count. */
 export interface IntentReviewer { meshId: string; login: string }
 
+/** The one shared decision rule: what a revision's recorded decisions amount to. */
+export interface RevisionDecision {
+  /** Independent approving logins of the roster on this revision (never its author). */
+  approvals: string[];
+  /** The login whose "not ready" ends review of this revision, when there is one. */
+  objectionBy: string | null;
+  /** The first objection comment, for its URL. */
+  objectionComment: IntentComment | null;
+  /** `approved` at quorum, `not-ready` after the first objection, `waiting` otherwise. */
+  status: "approved" | "not-ready" | "waiting";
+  /** Why reviewing stopped, when it did. */
+  reason: "quorum" | "objection" | "author-only" | null;
+}
+
+/**
+ * The canonical decision for one revision of one intent. Both the dispatcher and the workflow call this with their own
+ * eligible roster, so the two cannot disagree about whether a revision is approved, finished, or still waiting.
+ * The author of the intent never counts, and a login outside the roster approves nothing.
+ */
+export function evaluateRevision(input: {
+  comments: readonly IntentComment[];
+  revision: string;
+  authorLogin: string;
+  reviewers: readonly string[];
+}): RevisionDecision {
+  const author = input.authorLogin.trim().toLowerCase();
+  const roster = new Map<string, string>();
+  for (const login of input.reviewers) roster.set(login.toLowerCase(), login);
+  const approvals = approvedLogins(input.comments, input.revision)
+    .filter((login) => roster.has(login.toLowerCase()) && login.toLowerCase() !== author)
+    .map((login) => roster.get(login.toLowerCase())!);
+  const found = objection(input.comments, input.revision, input.reviewers);
+  const objectionBy = found ? found.author : null;
+  if (found) return { approvals, objectionBy, objectionComment: found, status: "not-ready", reason: "objection" };
+  if (approvals.length >= INTENT_QUORUM) return { approvals, objectionBy: null, objectionComment: null, status: "approved", reason: "quorum" };
+  const anyInRoster = input.reviewers.some((login) => login.toLowerCase() !== author);
+  return {
+    approvals, objectionBy: null, objectionComment: null, status: "waiting",
+    reason: anyInRoster ? null : "author-only",
+  };
+}
+
 /**
  * The one reviewer to dispatch for `revision`, or null when reviewing that revision is over: a quorum approved it,
  * or one reviewer already said not ready (the first reviewer decides, and no other reviewer is spent on it).
  *
- * Reviewing is sequential. The next reviewer is the first roster entry that has not approved this revision and is
- * not its author; while the dispatched reviewer has not answered yet that is the same entry again, so the same job
- * is replayed and nobody else is dispatched meanwhile.
+ * Reviewing is sequential. The next reviewer is the first roster entry that has not answered for this revision and is
+ * not its author; while the dispatched reviewer has not answered yet that is the same entry again, so the same job is
+ * replayed and nobody else is dispatched meanwhile.
  */
 export function nextIntentReviewer(input: {
   reviewers: readonly IntentReviewer[];
@@ -85,17 +169,19 @@ export function nextIntentReviewer(input: {
   revision: string;
 }): IntentReviewer | null {
   const { reviewers, authorLogin, comments, revision } = input;
-  const author = authorLogin.toLowerCase();
-  const logins = reviewers.map((reviewer) => reviewer.login);
-  if (objection(comments, revision, logins)) return null;
-  if (approvedLogins(comments, revision).length >= INTENT_QUORUM) return null;
-  return reviewers.find((reviewer) =>
-    reviewer.login.toLowerCase() !== author && reviewerDecision(comments, revision, reviewer.login) === null) ?? null;
+  const decision = evaluateRevision({ comments, revision, authorLogin, reviewers: reviewers.map((r) => r.login) });
+  if (decision.status !== "waiting") return null;
+  return reviewers.find((reviewer) => reviewer.login.toLowerCase() !== authorLogin.trim().toLowerCase()
+    && reviewerDecision(comments, revision, reviewer.login) === null) ?? null;
 }
 
-/** True when the current revision carries a quorum of independent approvals and may be labelled. */
-export function quorumReached(comments: readonly IntentComment[], revision: string): boolean {
-  return approvedLogins(comments, revision).length >= INTENT_QUORUM;
+/** True when the current revision carries a quorum of independent approvals. */
+export function quorumReached(
+  comments: readonly IntentComment[], revision: string, reviewers?: readonly string[], authorLogin = "",
+): boolean {
+  // Without an explicit roster every recorded approver counts: the count itself is what this asks.
+  const roster = reviewers && reviewers.length > 0 ? reviewers : approvedLogins(comments, revision);
+  return evaluateRevision({ comments, revision, authorLogin, reviewers: roster }).status === "approved";
 }
 
 /**
@@ -106,20 +192,30 @@ export function quorumReached(comments: readonly IntentComment[], revision: stri
 export { intentRevision } from "../tools/review-budget";
 
 /**
- * The workflow's record of the label it applied, for which revision. Only the workflow writes it, so an owner's
- * own label (applied by hand) carries none and the workflow never removes that one.
+ * The workflow's record of the label it applied, for which revision. Only the workflow writes it, so an owner's own
+ * label (applied by hand) carries none and the workflow never removes that one.
  */
 const appliedMarker = (revision: string): string => `<!-- anima-intent-approved:${revision} -->`;
 const APPLIED_ANY = /<!--\s*anima-intent-approved:([0-9a-f]+)\s*-->/g;
 /** The workflow noted it withdrew its label for a revision: it does not withdraw again for the same text. */
 const withdrawnMarker = (revision: string): string => `<!-- anima-intent-unapproved:${revision} -->`;
+/** The owner removed the label by hand for this revision: a durable veto the workflow never overrides. */
+const ownerVetoMarker = (revision: string): string => `<!-- anima-intent-owner-veto:${revision} -->`;
+/** The owner applied the label by hand for this revision: the owner's own grant, kept as its own provenance. */
+const ownerGrantMarker = (revision: string): string => `<!-- anima-intent-owner-grant:${revision} -->`;
 
 export const appliedLabelMarker = appliedMarker;
+export const withdrawnLabelMarker = withdrawnMarker;
+export const ownerVetoLabelMarker = ownerVetoMarker;
+export const ownerGrantLabelMarker = ownerGrantMarker;
+
+function workflowNote(comments: readonly IntentComment[], marker: string): boolean {
+  return comments.some((comment) => comment.author.toLowerCase() === WORKFLOW_LOGIN && comment.body.includes(marker));
+}
 
 /** True when the workflow applied the approval label for `revision`. */
 export function workflowApplied(comments: readonly IntentComment[], revision: string): boolean {
-  return comments.some((comment) =>
-    comment.author.toLowerCase() === WORKFLOW_LOGIN && comment.body.includes(appliedMarker(revision)));
+  return workflowNote(comments, appliedMarker(revision));
 }
 
 /** All revisions the workflow applied the approval label for, in order, once each. */
@@ -134,41 +230,45 @@ export function workflowAppliedRevisions(comments: readonly IntentComment[]): st
 
 /** True when the workflow already withdrew its label for this revision. */
 export function workflowWithdrew(comments: readonly IntentComment[], revision: string): boolean {
-  return comments.some((comment) =>
-    comment.author.toLowerCase() === WORKFLOW_LOGIN && comment.body.includes(withdrawnMarker(revision)));
+  return workflowNote(comments, withdrawnMarker(revision));
 }
 
-export const withdrawnLabelMarker = withdrawnMarker;
+/** True when the owner removed the approval label for this revision; that removal always wins. */
+export function ownerVetoed(comments: readonly IntentComment[], revision: string): boolean {
+  return workflowNote(comments, ownerVetoMarker(revision));
+}
 
-/**
- * The approving logins that count toward the quorum for `revision`: each must hold the reviewer role, must not be the
- * intent's author, and must be a distinct account. A marker naming anyone else approves nothing.
- */
-export function eligibleApprovers(input: {
+/** True when the owner applied the approval label for this revision by hand; that grant always wins. */
+export function ownerGranted(comments: readonly IntentComment[], revision: string): boolean {
+  return workflowNote(comments, ownerGrantMarker(revision));
+}
+
+/** Whether the label is evidence of approval for `revision`: the owner's grant, or the workflow's own grant there. */
+export function labelApprovesRevision(input: {
   comments: readonly IntentComment[];
   revision: string;
-  authorLogin: string;
-  reviewers: readonly string[];
-}): string[] {
-  const author = input.authorLogin.toLowerCase();
-  const roster = new Set(input.reviewers.map((login) => login.toLowerCase()));
-  return approvedLogins(input.comments, input.revision)
-    .filter((login) => roster.has(login.toLowerCase()) && login.toLowerCase() !== author);
+  labelled: boolean;
+}): boolean {
+  if (!input.labelled) return false;
+  if (ownerGranted(input.comments, input.revision)) return true;
+  return workflowApplied(input.comments, input.revision);
 }
 
-/** What the repository workflow does to the approval label for the current text of an intent. */
+/**
+ * What the repository workflow does to the approval label for the current text of an intent.
+ *
+ * Provenance is explicit and durable. The workflow applies the label from a quorum, records the revision it applied
+ * it for, and never restores a label the owner removed (that removal is recorded, per revision, from the authenticated
+ * label event). A label the owner applied is the owner's own grant and is never withdrawn.
+ */
 export type LabelAction =
   | { action: "apply"; revision: string; approvers: string[] }
   | { action: "withdraw"; revision: string; previous: string }
-  | { action: "none"; reason: "no-quorum" | "already-approved" | "owner-label" | "withdrawn" };
+  | {
+    action: "none";
+    reason: "no-quorum" | "already-approved" | "owner-label" | "owner-veto" | "withdrawn";
+  };
 
-/**
- * The label is the workflow's to apply, from a quorum of reviewer decisions on the current revision — and never from
- * a single tick, an issue body or a reaction (#780).
- *
- * Withdrawal is scoped to the workflow's own label: an owner's hand-applied label carries no applied marker, so the
- * workflow leaves it alone and the owner's choice always wins.
- */
 export function labelAction(input: {
   title: string;
   body: string;
@@ -179,17 +279,23 @@ export function labelAction(input: {
   reviewers: readonly string[];
   revision: string;
 }): LabelAction {
-  const { revision, label } = input;
-  const approvers = eligibleApprovers({ comments: input.comments, revision, authorLogin: input.authorLogin, reviewers: input.reviewers });
+  const { revision, label, comments } = input;
+  const decision = evaluateRevision({
+    comments, revision, authorLogin: input.authorLogin, reviewers: input.reviewers,
+  });
   const labelled = input.labels.includes(label);
-  if (approvers.length >= INTENT_QUORUM) {
-    return labelled ? { action: "none", reason: "already-approved" } : { action: "apply", revision, approvers };
+  // The owner's own choices come first, in both directions.
+  if (ownerVetoed(comments, revision)) return { action: "none", reason: "owner-veto" };
+  if (ownerGranted(comments, revision)) return { action: "none", reason: "owner-label" };
+  if (decision.status === "approved") {
+    return labelled ? { action: "none", reason: "already-approved" } : { action: "apply", revision, approvers: decision.approvals };
   }
   if (!labelled) return { action: "none", reason: "no-quorum" };
-  if (workflowApplied(input.comments, revision)) return { action: "none", reason: "already-approved" };
-  const applied = workflowAppliedRevisions(input.comments).filter((older) => older !== revision);
+  // A label with nothing of the workflow's behind it came from a person: the owner's choice always wins.
+  if (workflowApplied(comments, revision)) return { action: "none", reason: "already-approved" };
+  const applied = workflowAppliedRevisions(comments).filter((older) => older !== revision);
   if (applied.length === 0) return { action: "none", reason: "owner-label" };
-  if (workflowWithdrew(input.comments, revision)) return { action: "none", reason: "withdrawn" };
+  if (workflowWithdrew(comments, revision)) return { action: "none", reason: "withdrawn" };
   return { action: "withdraw", revision, previous: applied[applied.length - 1]! };
 }
 
@@ -217,21 +323,17 @@ export function parseActorLogins(text: string): string[] {
 }
 
 /**
- * The decision this reviewer has recorded for `revision`: an approval marker on the workflow's box with its login,
- * or its own marked comment (a "not ready"). Null when it has not answered yet.
+ * The decision this reviewer has recorded for `revision`: its own approval record, or its own "not ready" comment.
+ * Null when it has not answered yet.
  */
 export function reviewerDecision(
   comments: readonly IntentComment[],
   revision: string,
   login: string,
 ): { verdict: "approved"; url?: string } | { verdict: "objection"; url?: string } | null {
+  const record = approvalRecord(comments, revision, login);
+  if (record) return { verdict: "approved", ...(record.url ? { url: record.url } : {}) };
   const lower = login.toLowerCase();
-  if (approvedLogins(comments, revision).some((approver) => approver.toLowerCase() === lower)) {
-    const box = comments.find((comment) => isApprovalBox(comment) && comment.body.includes(approvalMarker(revision, login)));
-    return { verdict: "approved", ...(box?.url ? { url: box.url } : {}) };
-  }
-  const marker = revisionMarker(revision);
-  const own = comments.find((comment) =>
-    comment.author.toLowerCase() === lower && comment.body.includes(marker) && !comment.body.includes(APPROVAL_BOX_MARKER));
-  return own ? { verdict: "objection", ...(own.url ? { url: own.url } : {}) } : null;
+  const own = objection(comments, revision, [login]);
+  return own && own.author.toLowerCase() === lower ? { verdict: "objection", ...(own.url ? { url: own.url } : {}) } : null;
 }

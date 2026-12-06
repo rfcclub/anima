@@ -16,6 +16,8 @@ import { fileURLToPath } from "node:url";
 import {
   appliedLabelMarker,
   APPROVAL_BOX_MARKER,
+  ownerGrantLabelMarker,
+  ownerVetoLabelMarker,
   isApprovalBox,
   INTENT_QUORUM,
   intentRevision,
@@ -32,7 +34,7 @@ export const ACTORS_PATH = "openspec/actors.yaml";
 /** A draft intent carries this label until the approval label is applied. */
 export const INTENT_LABEL = "orca:intent";
 
-const BUTTON_BODY = `${APPROVAL_BOX_MARKER}\n${UNTICKED_BOX}\n\nA reviewer ticks the box above to approve this issue as the intent of record.`;
+const BUTTON_BODY = `${APPROVAL_BOX_MARKER}\n${UNTICKED_BOX}\n\nDisplay only: each reviewer records its own approval as its own comment, and the workflow applies the approval label once two independent reviewers approve this exact revision.`;
 
 export interface WorkflowIssue {
   number: number;
@@ -57,7 +59,11 @@ export interface IssuePort {
 /** What one event asks for: the issue to look at, and whether the workflow owns it. */
 export type WorkflowEvent =
   | { kind: "issue"; number: number; sender: string }
-  | { kind: "comment-edited"; number: number; commentId: number; sender: string; previousBody: string; body: string };
+  | { kind: "comment-edited"; number: number; commentId: number; sender: string; previousBody: string; body: string }
+  /** A new comment: a reviewer's own decision record is posted as its own comment, so this is its signal. */
+  | { kind: "comment-created"; number: number; sender: string }
+  /** The owner applied or removed the label by hand; the authenticated actor is the event's sender. */
+  | { kind: "label"; number: number; sender: string; applied: boolean };
 
 export interface WorkflowOptions {
   /** The label the workflow applies and withdraws. */
@@ -67,7 +73,7 @@ export interface WorkflowOptions {
 }
 
 export type WorkflowStep =
-  | { step: "button" | "apply" | "withdraw"; issue: number }
+  | { step: "button" | "apply" | "withdraw" | "owner"; issue: number }
   | { step: "skipped"; reason: "bot" | "not-a-button-edit" | "nothing-to-do"; issue: number };
 
 function isOwnBot(login: string, botLogin: string): boolean {
@@ -128,12 +134,23 @@ export async function runOrcaIssue(
 
   if (event.kind === "comment-edited") {
     // Any edit of the workflow's own button is a signal to re-read the decisions; which decision it is comes from
-    // the markers, never from the event's text. Both edits matter: the first approval ticks the box, and each later
-    // reviewer only adds its own marker to the box the first one already ticked (#780).
+    // the markers, never from the event's text (#780).
     const box = (await port.comments(event.number)).find((comment) => comment.id === event.commentId);
     if (!box || !isApprovalBox(box)) {
       return [{ step: "skipped", reason: "not-a-button-edit", issue: event.number }];
     }
+  }
+  if (event.kind === "label") {
+    // The owner's own label transitions are recorded per revision, from the authenticated actor GitHub names, so a
+    // later run can never restore a label the owner removed or withdraw one the owner applied (#780).
+    const issue = await port.issue(event.number);
+    const revision = intentRevision(issue.title, issue.body);
+    await port.createComment(event.number, event.applied
+      ? `The owner applied the approval label to this revision by hand; the workflow leaves it alone.\n\n${ownerGrantLabelMarker(revision)}`
+      : `The owner removed the approval label from this revision by hand; the workflow will not restore it.\n\n${ownerVetoLabelMarker(revision)}`);
+    steps.push({ step: "owner", issue: event.number });
+    // A grant is the owner's own approval, so it also withdraws nothing and applies nothing else.
+    return steps;
   }
 
   const issue = await port.issue(event.number);
@@ -210,8 +227,12 @@ export function eventFromPayload(eventName: string, payload: any): WorkflowEvent
   const number = Number(payload?.issue?.number);
   if (!Number.isInteger(number) || number <= 0) return null;
   const sender = String(payload?.sender?.login ?? "");
+  if (eventName === "issues" && (payload?.action === "labeled" || payload?.action === "unlabeled")) {
+    return { kind: "label", number, sender, applied: payload.action === "labeled" };
+  }
   if (eventName === "issues") return { kind: "issue", number, sender };
   if (eventName === "issue_comment") {
+    if (payload?.action === "created") return { kind: "comment-created", number, sender };
     return {
       kind: "comment-edited", number, sender,
       commentId: Number(payload?.comment?.id),

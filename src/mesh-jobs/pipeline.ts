@@ -13,7 +13,10 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import { MeshJobsClient } from "./client";
-import { eligibleApprovers, INTENT_QUORUM, intentRevision as reviewIntentRevision, nextIntentReviewer, objection, type IntentComment } from "./intent-quorum";
+import {
+  evaluateRevision, INTENT_QUORUM, intentRevision as reviewIntentRevision, labelApprovesRevision,
+  nextIntentReviewer, type IntentComment,
+} from "./intent-quorum";
 import { spawnGh, type GhRunner } from "./github";
 import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
@@ -239,10 +242,11 @@ async function readIssueComments(gh: GhRunner, repo: string, number: number): Pr
 function reviewOutcome(
   comments: readonly IntentComment[], revision: string, authorLogin: string, reviewers: ReadonlyArray<{ login: string }>,
 ): "approved" | "not-ready" | "waiting" {
-  const logins = reviewers.map((reviewer) => reviewer.login);
-  const approved = eligibleApprovers({ comments, revision, authorLogin, reviewers: logins });
-  if (objection(comments, revision, logins)) return "not-ready";
-  return approved.length >= INTENT_QUORUM ? "approved" : "waiting";
+  const decision = evaluateRevision({
+    comments, revision, authorLogin, reviewers: reviewers.map((reviewer) => reviewer.login),
+  });
+  if (decision.status === "not-ready") return "not-ready";
+  return decision.status;
 }
 
 export interface IssueDispatchDeps {

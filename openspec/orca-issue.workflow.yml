@@ -9,14 +9,17 @@ name: Orca Issue
 # `issues` and `issue_comment` events run this workflow file from the DEFAULT branch, never code from a pull
 # request, so the actor list it reads (openspec/actors.yaml) can only change through a reviewed pull request.
 #
+# `issue_comment: created` is a reviewer's own decision record (each reviewer posts its own comment, so GitHub
+# attributes the vote to that account); `issues: labeled/unlabeled` are the owner's authenticated hand transitions.
+#
 # The event payload is data. Only the issue number is taken from it; the issue text, its comments and the actor
 # list are read through the API, and no payload field is ever interpolated into a shell command or into a label
 # write. A crafted issue body therefore cannot trigger or forge an approval.
 on:
   issues:
-    types: [opened, edited, reopened]
+    types: [opened, edited, reopened, labeled, unlabeled]
   issue_comment:
-    types: [edited]
+    types: [created, edited]
 
 permissions:
   contents: read

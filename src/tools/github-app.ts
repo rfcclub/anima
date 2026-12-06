@@ -7,7 +7,7 @@ import registry from "../../data/github-apps.json";
 import { canonicalize, isPathInside } from "./policy-enforcer";
 import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-budget";
 import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
-import { APPROVAL_BOX_MARKER, APPROVAL_LABEL, approvalMarker, revisionMarker, TICKED_BOX, UNTICKED_BOX, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
+import { APPROVAL_BOX_MARKER, approvalMarker, APPROVAL_LABEL, intentRevision, objectionMarker, revisionMarker, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
 
 export interface GithubDeps {
   fetch: typeof fetch;
@@ -296,18 +296,16 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
      * is found on GitHub, where it was written, not in memory. Unreadable comments are refused (fail closed).
      */
     const priorVerdictForRevision = async (token: string, n: number, revision: string): Promise<boolean> => {
-      let approved = false;
       for (let page = 1; ; page++) {
         const read = await gh("GET", `/repos/${repo}/issues/${n}/comments?per_page=100&page=${page}`, token);
         if (read.status !== 200 || !Array.isArray(read.json)) throw new ToolError(`Error: could not verify earlier comments (GitHub answered ${read.status}); nothing written`, "unverifiable");
         const earlier = read.json as Array<{ user?: { login?: string }; body?: string }>;
-        if (earlier.some((c) => c.user?.login === ownLogin && String(c.body ?? "").includes(revisionMarker(revision)))) return true;
-        // Our own approval is the ticked box that carries this revision's approval marker with our login (written in
-        // the same edit that ticks it), so another reviewer's approval is not our verdict. A box ticked for an older revision, or by a person, carries none, so it is not our verdict here.
-        // Only the workflow's own box counts: anyone can post a lookalike comment with a public marker.
-        if (earlier.some((c) => c.user?.login === WORKFLOW_LOGIN && String(c.body ?? "").includes("<!-- orca-approve -->")
-          && /- \[x\] Approve/i.test(String(c.body ?? "")) && String(c.body ?? "").includes(approvalMarker(revision, ownLogin)))) approved = true;
-        if (earlier.length < 100) return approved;
+        // Our own verdict is a comment GitHub attributes to this App that names this revision: its approval record or
+        // its "not ready" note. Nobody else's comment can stand in for it (rfcclub/anima#780).
+        if (earlier.some((c) => c.user?.login === ownLogin && [
+          revisionMarker(revision), approvalMarker(revision), objectionMarker(revision),
+        ].some((marker) => String(c.body ?? "").includes(marker)))) return true;
+        if (earlier.length < 100) return false;
         if (page >= MAX_DUPLICATE_PAGES) throw new ToolError("Error: could not verify earlier comments (too many comments); nothing written", "unverifiable");
       }
     };
@@ -354,7 +352,11 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           if (earlier.length < 100) break;
           if (page >= MAX_DUPLICATE_PAGES) throw new ToolError("Error: could not verify earlier comments (too many recent comments); comment not posted", "unverifiable");
         }
-        const out = must(await gh("POST", `/repos/${repo}/issues/${n}/comments`, token, { body: revision ? `${args.body}\n\n${revisionMarker(revision)}` : args.body }), "issue_comment");
+        // A verdict during an intent review is this reviewer's own "not ready": its own comment, carrying the
+        // objection marker GitHub attributes to this App (rfcclub/anima#780). A plain comment carries only the
+        // revision note.
+        const markers = revision ? `${revisionMarker(revision)}\n${objectionMarker(revision)}` : "";
+        const out = must(await gh("POST", `/repos/${repo}/issues/${n}/comments`, token, { body: revision ? `${args.body}\n\n${markers}` : args.body }), "issue_comment");
         if (holdsVerdict) { budgets.commit(agentName); holdsVerdict = false; }
         return finish(true, JSON.stringify({ status: "ok", url: out.html_url }));
       }
@@ -555,14 +557,20 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         const issue = must(await gh("GET", `/repos/${repo}/issues/${n}`, token), "issue lookup");
         if (issue.user?.login === ownLogin) throw new ToolError("Error: four-eyes: cannot approve an intent authored by the same App");
         if (budget?.revision && await priorVerdictForRevision(token, n, budget.revision)) throw new ToolError(REVISION_RECORDED(n), "verdict-recorded");
-        const comments = must(await gh("GET", `/repos/${repo}/issues/${n}/comments?per_page=100`, token), "comments lookup") as Array<{ id: number; body: string }>;
-        // The box is one comment: the first approval ticks it, a later reviewer only adds its own marker (rfcclub/anima#780).
-        const box = comments.find((c) => c.body.includes(APPROVAL_BOX_MARKER));
-        if (!box) throw new ToolError("Error: no Approve box found on this issue");
-        const marker = budget?.revision ? approvalMarker(budget.revision, ownLogin) : "";
-        const addMarker = marker !== "" && !box.body.includes(marker);
-        const body = box.body.replace(UNTICKED_BOX, TICKED_BOX) + (addMarker ? `\n\n${marker}` : "");
-        must(await gh("PATCH", `/repos/${repo}/issues/comments/${box.id}`, token, { body }), "approve");
+        const comments = must(await gh("GET", `/repos/${repo}/issues/${n}/comments?per_page=100`, token), "comments lookup") as Array<{
+          id: number; body: string; user?: { login?: string };
+        }>;
+        const workflowBox = comments.find((c) => c.body.includes(APPROVAL_BOX_MARKER) && c.user?.login === WORKFLOW_LOGIN);
+        if (!workflowBox) throw new ToolError("Error: no Approve box found on this issue");
+        // The vote is bound to the revision this call actually read, not to a name passed in from outside.
+        const revision = budget?.revision ?? intentRevision(String(issue.title ?? ""), String(issue.body ?? ""));
+        // Each reviewer records its own decision in its own comment, so GitHub itself attributes the vote to this App
+        // and a later writer can never drop another reviewer's decision (rfcclub/anima#780). The shared box is display
+        // only: an App may not be allowed to edit a comment the workflow owns, and the quorum never reads it.
+        const record = revision
+          ? `Approved: this revision is the intent of record and is ready for work.\n\n${approvalMarker(revision)}`
+          : "Approved: this intent is the intent of record.";
+        must(await gh("POST", `/repos/${repo}/issues/${n}/comments`, token, { body: record }), "approve");
         if (holdsVerdict) { budgets.commit(agentName); holdsVerdict = false; }
         return finish(true, JSON.stringify({ status: "ok", issue: n }));
       }
