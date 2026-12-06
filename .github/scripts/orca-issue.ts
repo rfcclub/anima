@@ -68,7 +68,7 @@ export interface WorkflowOptions {
 
 export type WorkflowStep =
   | { step: "button" | "apply" | "withdraw"; issue: number }
-  | { step: "skipped"; reason: "bot" | "not-a-button-edit" | "nothing-to-do" | "own-comment"; issue: number };
+  | { step: "skipped"; reason: "bot" | "not-a-button-edit" | "nothing-to-do"; issue: number };
 
 function isOwnBot(login: string, botLogin: string): boolean {
   return login === botLogin || login === WORKFLOW_LOGIN;
@@ -127,14 +127,12 @@ export async function runOrcaIssue(
   if (isOwnBot(event.sender, options.botLogin)) return [{ step: "skipped", reason: "bot", issue: event.number }];
 
   if (event.kind === "comment-edited") {
-    // Only one edit approves anything: the button going from unticked to ticked. The event is a signal to re-read;
-    // the decision itself comes from the markers, never from the event's text.
-    if (!event.previousBody.includes(UNTICKED_BOX) || !event.body.includes(APPROVAL_BOX_MARKER)) {
-      return [{ step: "skipped", reason: "not-a-button-edit", issue: event.number }];
-    }
+    // Any edit of the workflow's own button is a signal to re-read the decisions; which decision it is comes from
+    // the markers, never from the event's text. Both edits matter: the first approval ticks the box, and each later
+    // reviewer only adds its own marker to the box the first one already ticked (#780).
     const box = (await port.comments(event.number)).find((comment) => comment.id === event.commentId);
-    if (!box || !isApprovalBox({ ...box, author: box.author || options.botLogin })) {
-      return [{ step: "skipped", reason: "own-comment", issue: event.number }];
+    if (!box || !isApprovalBox(box)) {
+      return [{ step: "skipped", reason: "not-a-button-edit", issue: event.number }];
     }
   }
 

@@ -146,6 +146,26 @@ describe("orca issue workflow: the approval label", () => {
   });
 });
 
+describe("orca issue workflow: the second reviewer's edit", () => {
+  test("the second reviewer adding its marker to the already-ticked box applies the label", async () => {
+    // The first reviewer ticked the box; the second only appends its own marker to that same comment. The edit event
+    // is the signal, and the quorum read from the markers is what applies the label (#780).
+    const issue = issueOf();
+    const revision = revisionOf(issue);
+    const port = new FakePort(issue, [{
+      id: 1, author: "github-actions[bot]",
+      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
+    }]);
+    const steps = await runOrcaIssue(port, {
+      kind: "comment-edited", number: 7, commentId: 1, sender: "pia-gotako[bot]",
+      previousBody: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}`,
+      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
+    }, OPTIONS);
+    expect(port.labels).toContain(LABEL);
+    expect(steps.some((step) => step.step === "apply")).toBe(true);
+  });
+});
+
 describe("orca issue workflow: an edit after approval", () => {
   async function approved(): Promise<FakePort> {
     const issue = issueOf();
