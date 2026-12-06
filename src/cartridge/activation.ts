@@ -101,6 +101,8 @@ export interface ExecutionPlanInput {
   universal?: string[];
   /** Default category or cartridge names applied when no stronger signal wins. */
   defaults?: string[];
+  /** Legacy category -> keywords signal; also scores layer candidates. */
+  taskPatterns?: Record<string, string[]>;
   budgetTokens?: number;
   recentTasks?: string[];
   /** Force a specific cartridge name; null forces no override. */
@@ -139,6 +141,7 @@ export async function resolveExecutionPlan(
     selfSelect: input.selfSelect,
     defaultRole: input.defaultRole,
     defaults: input.defaults,
+    taskPatterns: input.taskPatterns,
     recentTasks: input.recentTasks,
   };
 

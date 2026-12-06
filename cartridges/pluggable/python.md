@@ -8,7 +8,7 @@ scope: pluggable
 guides:
   - python
 triggers:
-  task: ["python", "py", ".py", "script", "ml", "pandas", "numpy", "torch", "tensorflow", "flask", "django", "fastapi", "pip", "venv", "conda"]
+  task: ["python", "py", ".py", "script", "scripts", "ml", "pandas", "numpy", "torch", "tensorflow", "flask", "django", "fastapi", "pip", "venv", "conda"]
 ---
 
 # python Language Pack
