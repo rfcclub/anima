@@ -89,6 +89,8 @@ export interface SessionRecord {
   iterations: number;
   execMs: number;
   endedUnknown: boolean;
+  /** Budget held for this session at reserve time; closeSession returns whatever it did not spend. */
+  heldMs: number;
 }
 
 /** What the host knows about a session's end (rfcclub/anima#238 AC-8): each tree field is a value or a marker. */
@@ -226,6 +228,7 @@ function toSession(r: Row): SessionRecord {
     iterations: r.iterations as number,
     execMs: r.exec_ms as number,
     endedUnknown: (r.ended_unknown as number) === 1,
+    heldMs: (r.held_ms as number | null) ?? 0,
   };
 }
 
@@ -518,6 +521,9 @@ export class WorkStore {
     if (!sessionColumns.includes("adapter")) this.db.run("ALTER TABLE work_sessions ADD COLUMN adapter TEXT");
     // Extra time past the deadline the executor may use for the handoff task; charged in full if the host crashes.
     if (!sessionColumns.includes("grace_ms")) this.db.run("ALTER TABLE work_sessions ADD COLUMN grace_ms INTEGER NOT NULL DEFAULT 0");
+    // Budget held for this session when it was reserved (rfcclub/anima#776). Debit at reserve, then settle the
+    // difference at close, so two reservations can never spend one grant between them.
+    if (!sessionColumns.includes("held_ms")) this.db.run("ALTER TABLE work_sessions ADD COLUMN held_ms INTEGER NOT NULL DEFAULT 0");
   }
 
   private stamp(): string {
@@ -649,10 +655,14 @@ export class WorkStore {
       const deadlineMs = Math.min(w.caps.sessionWallMs, budget);
       const no = w.sessionsUsed + 1;
       const sessionId = id("s");
+      // Hold the session's budget at reserve, so two reservations cannot spend one grant between them
+      // (rfcclub/anima#776). closeSession settles the difference against what was actually used.
+      this.debitAgentBudget(w.author, deadlineMs);
       this.db.run(
-        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null, Math.max(0, Math.floor(graceMs))],
+        `INSERT INTO work_sessions (session_id, work_id, no, job_id, claim_id, generation, deadline_ms, started_at, adapter, grace_ms, held_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [sessionId, workId, no, claim.jobId, claim.claimId, w.generation + 1, deadlineMs, this.stamp(), adapter ?? null,
+          Math.max(0, Math.floor(graceMs)), deadlineMs],
       );
       this.db.run(
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
@@ -660,7 +670,7 @@ export class WorkStore {
       );
       this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead });
       return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
-    })();
+    }).immediate();
   }
 
   closeSession(sessionId: string, result: { iterations: number; execMs: number; stopCause: string }): void {
@@ -671,7 +681,7 @@ export class WorkStore {
         "UPDATE work_sessions SET ended_at = ?, stop_cause = ?, iterations = ?, exec_ms = ? WHERE session_id = ?",
         [this.stamp(), result.stopCause, result.iterations, result.execMs, sessionId],
       );
-      this.charge(s.workId, result.iterations, result.execMs);
+      this.charge(s.workId, result.iterations, result.execMs, s.heldMs);
       this.demoteRunning(s.workId);
       this.writeEvent(s.workId, "session-closed", { no: s.no, stopCause: result.stopCause, iterations: result.iterations, execMs: result.execMs });
     })();
@@ -726,7 +736,7 @@ export class WorkStore {
           "UPDATE work_sessions SET ended_at = ?, stop_cause = 'unknown', iterations = ?, exec_ms = ?, ended_unknown = 1 WHERE session_id = ?",
           [this.stamp(), w.caps.maxIterationsPerSession, chargedMs, s.sessionId],
         );
-        this.charge(s.workId, w.caps.maxIterationsPerSession, chargedMs);
+        this.charge(s.workId, w.caps.maxIterationsPerSession, chargedMs, s.heldMs);
         this.demoteRunning(s.workId);
         this.writeEvent(s.workId, "session-recovered", { no: s.no, chargedMs, outcome: "unknown" });
       }
@@ -734,14 +744,29 @@ export class WorkStore {
     })();
   }
 
-  private charge(workId: string, iterations: number, execMs: number): void {
+  /**
+   * Settles a session's budget against what it actually used (rfcclub/anima#776). The reservation already held
+   * `held_ms`; here the difference is returned, so the net spend is the real execution time and no more than the
+   * grant was ever committed at one time.
+   */
+  private charge(workId: string, iterations: number, execMs: number, heldMs = 0): void {
     this.db.run(
       "UPDATE works SET iterations_used = iterations_used + ?, exec_ms_used = exec_ms_used + ?, updated_at = ? WHERE work_id = ?",
       [iterations, execMs, this.stamp(), workId],
     );
     // The allowance is the agent's (rfcclub/anima#776). A work's counters are telemetry now; the spend is here.
     const w = this.getWork(workId);
-    if (w && execMs > 0) this.debitAgentBudget(w.author, execMs);
+    if (!w) return;
+    if (heldMs > execMs) this.creditAgentBudget(w.author, heldMs - execMs);
+    else if (execMs > heldMs) this.debitAgentBudget(w.author, execMs - heldMs);
+  }
+
+  /** Returns unused held budget to an agent (releases what a reservation did not spend). */
+  private creditAgentBudget(agent: string, ms: number): void {
+    if (ms <= 0) return;
+    this.agentBudget(agent);
+    this.db.run("UPDATE agent_budgets SET remaining_ms = remaining_ms + ?, updated_at = ? WHERE agent = ?",
+      [ms, this.stamp(), agent]);
   }
 
   // ---- agent budget (rfcclub/anima#776) ---------------------------------------------------

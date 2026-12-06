@@ -90,4 +90,28 @@ describe("a spent budget refuses without blocking", () => {
     expect(reserve(broke.workId, "b").ok).toBe(false);
     expect(reserve(rich.workId, "r").ok).toBe(true);
   });
+
+  test("two reservers on one agent cannot both spend the last budget (rfcclub/anima#776)", () => {
+    // Two works, one agent, budget for exactly one session.
+    const first = makeWork("finn", { sessionWallMs: 1_000 }, 7);
+    const second = makeWork("finn", { sessionWallMs: 1_000 }, 8);
+    store.setAgentBudget("finn", 1_000);
+
+    // Both see a reservable work; only one of them can be the one that spends the last of the budget.
+    const a = reserve(first.workId, "a");
+    const b = reserve(second.workId, "b");
+
+    const spent = [a, b].filter((r) => r.ok).length;
+    expect(spent).toBe(1);
+    const [winner, loser] = a.ok ? [a, b] : [b, a];
+    expect(winner.ok).toBe(true);
+    if (winner.ok) expect(winner.deadlineMs).toBe(1_000);
+    expect(loser).toEqual({ ok: false, reason: "budget" });
+
+    // The loser's work is left open, waiting for a grant — never blocked.
+    const loserWork = a.ok ? second : first;
+    const after = store.getWork(loserWork.workId)!;
+    expect(after.state).not.toBe("blocked");
+    expect(after.blockedReason).toBe(null);
+  });
 });
