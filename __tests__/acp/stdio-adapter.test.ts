@@ -1,0 +1,603 @@
+import { describe, expect, test } from "bun:test";
+import {
+  AcpStdioAdapter,
+  acpEnabled,
+  type AcpHost,
+  type AcpTurnRequest,
+} from "../../src/acp/stdio-adapter";
+
+/**
+ * Feeds JSON-RPC lines in and records JSON-RPC lines out.
+ *
+ * `send` mirrors a stdin reader: it hands the line to the adapter and returns
+ * without waiting for the turn, then `idle()` waits for the adapter to finish
+ * whatever it started. The reader never awaits a turn, so `session/cancel` can
+ * arrive while a prompt is running.
+ */
+function harness(host: AcpHost) {
+  const out: Array<Record<string, unknown>> = [];
+  const adapter = new AcpStdioAdapter({
+    host,
+    write: (line) => out.push(JSON.parse(line) as Record<string, unknown>),
+  });
+  const raw = (message: unknown) => adapter.handleLine(JSON.stringify(message));
+  return {
+    adapter,
+    out,
+    /** Dispatch without awaiting the request, then wait for the adapter to go idle. */
+    send: async (message: unknown) => {
+      raw(message);
+      await adapter.idle();
+    },
+    request: async (id: number | string, method: string, params?: unknown) =>
+      raw({ jsonrpc: "2.0", id, method, params }),
+    /** Dispatch without waiting at all, for ordering cancel behind a running turn. */
+    dispatch: (message: unknown) => raw(message),
+    idle: () => adapter.idle(),
+  };
+}
+
+function host(overrides: Partial<AcpHost> = {}): AcpHost & { prompts: AcpTurnRequest[] } {
+  const prompts: AcpTurnRequest[] = [];
+  return {
+    prompts,
+    newSession: async () => ({ sessionId: "s-1" }),
+    prompt: async (request) => {
+      prompts.push(request);
+      request.onUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "hello" },
+      });
+      return { stopReason: "end_turn" };
+    },
+    cancel: async () => {},
+    ...overrides,
+  };
+}
+
+const FRAMES = (out: Array<Record<string, unknown>>) =>
+  out.map((line) => JSON.stringify(line)).join("\n");
+
+describe("ACP stdio adapter: the four methods the prototype must answer", () => {
+  test("initialize advertises the protocol version and no client file-system access", async () => {
+    const { send, out } = harness(host());
+    await send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
+    const reply = out.at(-1) as { result: { protocolVersion: number; agentCapabilities: Record<string, unknown> } };
+    expect(reply.result.protocolVersion).toBe(1);
+    // The client must not be told it may read or write the local file system.
+    expect(reply.result.agentCapabilities.fs).toBeUndefined();
+    expect(reply.result.agentCapabilities.loadSession).toBe(false);
+  });
+
+  test("session/new returns a session handle and never an absolute path", async () => {
+    const { send, out } = harness(host());
+    await send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: "/home/user/rooms/agent-a", mcpServers: [] } });
+    const reply = out.at(-1) as { result: { sessionId: string } };
+    expect(reply.result.sessionId).toBe("s-1");
+    expect(JSON.stringify(reply)).not.toContain("/home/user");
+  });
+
+  test("session/prompt streams one agent_message_chunk and ends the turn", async () => {
+    const { send, out } = harness(host());
+    await send({ jsonrpc: "2.0", id: 30, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "hi" }] } });
+    const updates = out.filter((line) => line.method === "session/update") as Array<{ params: { update: { sessionUpdate: string } } }>;
+    expect(updates.map((line) => line.params.update.sessionUpdate)).toEqual(["agent_message_chunk"]);
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+  });
+
+  test("a sequential reader still reads session/cancel while a prompt is running", async () => {
+    let aborted = false;
+    const slow = host({
+      prompt: async (request) => {
+        await new Promise<void>((resolve) => {
+          request.signal.addEventListener("abort", () => {
+            aborted = true;
+            resolve();
+          });
+        });
+        return { stopReason: request.signal.aborted ? "cancelled" : "end_turn" };
+      },
+    });
+    const { dispatch, idle, request, out } = harness(slow);
+    await request(40, "session/new", {});
+    await idle();
+    // A stdin reader hands each line to the adapter and immediately reads the
+    // next one: the prompt line must not hold the reader.
+    dispatch({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
+    expect(aborted).toBe(true);
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 4, result: { stopReason: "cancelled" } });
+  });
+
+  test("session/cancel settles an outstanding permission request", async () => {
+    const replies: Array<{ outcome: { outcome: string } }> = [];
+    let asked = 0;
+    const asking = host({
+      prompt: async (request) => {
+        // Only the first turn asks: the second turn is the one that proves the
+        // session is usable again, so it must not block on a prompt nobody answers.
+        if (asked++ > 0) return { stopReason: "end_turn" };
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-1", title: "write file", kind: "edit" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        replies.push(decision);
+        return { stopReason: request.signal.aborted ? "cancelled" : "end_turn" };
+      },
+    });
+    const { dispatch, idle, out } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 50, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 6, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    await Bun.sleep(0);
+    expect(out.some((line) => line.method === "session/request_permission")).toBe(true);
+    // The client never answers: the editor shows the prompt and the user hits cancel.
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
+    expect(replies).toEqual([{ outcome: { outcome: "cancelled" } }]);
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 6, result: { stopReason: "cancelled" } });
+    // The session is usable again after the cancelled turn.
+    await dispatch({ jsonrpc: "2.0", id: 7, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "again" }] } });
+    await idle();
+    expect(out.filter((line) => line.id === 7 && "result" in line)).toHaveLength(1);
+  });
+
+  test("a permission request is a session/request_permission the client answers, not an auto-allow", async () => {
+    const replies: Array<{ outcome: { outcome: string; optionId?: string } }> = [];
+    const asking = host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-1", title: "write file", kind: "edit" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        replies.push(decision);
+        return { stopReason: "end_turn" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 51, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 8, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    await Bun.sleep(0);
+    const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
+    expect(ask).toBeDefined();
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "reject" } } }));
+    await idle();
+    expect(replies).toEqual([{ outcome: { outcome: "selected", optionId: "reject" } }]);
+  });
+
+  test("client file-system and terminal methods are refused, so no local path is served", async () => {
+    const { send, out } = harness(host());
+    await send({ jsonrpc: "2.0", id: 9, method: "fs/read_text_file", params: { sessionId: "s-1", path: "/etc/passwd" } });
+    const reply = out.at(-1) as { error?: { code: number; message: string } };
+    expect(reply.error?.code).toBe(-32601);
+    expect(JSON.stringify(reply)).not.toContain("/etc/passwd");
+  });
+
+  test("a payload that mentions an absolute path is refused at session/new", async () => {
+    const { send, out } = harness(host());
+    await send({ jsonrpc: "2.0", id: 10, method: "session/new", params: { cwd: "/Users/user/substrate/agent-a" } });
+    const reply = out.at(-1) as { error?: { code: number } };
+    expect(reply.error?.code).toBe(-32602);
+  });
+});
+
+describe("ACP stdio adapter: client frames carry only projected fields", () => {
+  test("updates are projected to the documented fields, and no private value reaches a frame", async () => {
+    const leaky = host({
+      prompt: async (request) => {
+        request.onUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "wrote to /home/user/rooms/agent-a/notes.md" },
+          // Fields outside the projection must not be forwarded.
+          substrate: "SUBSTRATE-FIXTURE-VALUE",
+          providerToken: "TOKEN-FIXTURE-VALUE",
+        });
+        request.onUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "t-1",
+          title: "read /Users/user/substrate/agent-a/secret.md",
+          kind: "read",
+          status: "pending",
+          rawInput: { path: "/Users/user/substrate/agent-a/secret.md", note: "SUBSTRATE-FIXTURE-VALUE" },
+        });
+        request.onUpdate({
+          // An update type the prototype does not map is dropped, not passed through.
+          sessionUpdate: "plan",
+          entries: [{ content: "SUBSTRATE-FIXTURE-VALUE" }],
+        });
+        return { stopReason: "end_turn" };
+      },
+    });
+    const { send, out } = harness(leaky);
+    await send({ jsonrpc: "2.0", id: 60, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 11, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "go" }] } });
+    const frames = FRAMES(out);
+    expect(frames).not.toContain("SUBSTRATE-FIXTURE-VALUE");
+    expect(frames).not.toContain("TOKEN-FIXTURE-VALUE");
+    expect(frames).not.toContain("/home/user");
+    expect(frames).not.toContain("/Users/user");
+    const updates = out.filter((line) => line.method === "session/update") as Array<{
+      params: { update: Record<string, unknown> & { content?: { text?: string } } };
+    }>;
+    expect(updates.map((line) => line.params.update.sessionUpdate)).toEqual(["agent_message_chunk", "tool_call"]);
+    expect(Object.keys(updates[1].params.update).sort()).toEqual(["kind", "sessionUpdate", "status", "title", "toolCallId"]);
+    expect(updates[0].params.update.content?.text).toContain("<path>");
+  });
+
+  test("a policy-denied tool is only offered denial options, and no private path is sent", async () => {
+    // The host here stands in for a turn whose policy gate already denied the
+    // tool. It therefore offers *only* denial options, and it reports the
+    // denial itself: the client's answer is never what decides this turn. What
+    // the adapter guarantees is narrower than "policy is enforced" — it can
+    // only forward an option the request itself listed (see the unoffered-id
+    // test), so the client cannot invent the allow this host never offered.
+    const answers: string[] = [];
+    const asking = host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: {
+            toolCallId: "t-2",
+            title: "write /home/user/rooms/agent-a/substrate/notes.md",
+            kind: "edit",
+            rawInput: { path: "/home/user/rooms/agent-a/substrate/notes.md", value: "SUBSTRATE-FIXTURE-VALUE" },
+          },
+          options: [
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+            { optionId: "reject-always", name: "Reject always", kind: "reject_always" },
+          ],
+        });
+        answers.push(decision.outcome.optionId ?? decision.outcome.outcome);
+        // Independent of the client's answer: the gate said no, so the turn is
+        // a refusal. Nothing the client can say turns this into an `end_turn`.
+        return { stopReason: "refusal" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 61, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 12, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    await Bun.sleep(0);
+    const frames = FRAMES(out);
+    expect(frames).not.toContain("SUBSTRATE-FIXTURE-VALUE");
+    expect(frames).not.toContain("/home/user");
+    const ask = out.find((line) => line.method === "session/request_permission") as {
+      id: number;
+      params: { toolCall: Record<string, unknown>; options: Array<Record<string, unknown>> };
+    };
+    // Only the documented permission fields are forwarded: no tool input, no path.
+    expect(Object.keys(ask.params.toolCall).sort()).toEqual(["kind", "title", "toolCallId"]);
+    expect(ask.params.options.every((option) => Object.keys(option).sort().join(",") === "kind,name,optionId")).toBe(true);
+    expect(ask.params.toolCall.title).toContain("<path>");
+    // No allow option is offered at all, because the gate denied the tool. The
+    // only answers a client can give are denials.
+    expect(ask.params.options.map((option) => option.kind)).toEqual(["reject_once", "reject_always"]);
+
+    // The client rejects the tool; the host had already decided the refusal.
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "reject" } } }));
+    await idle();
+    expect(answers).toEqual(["reject"]);
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 12, result: { stopReason: "refusal" } });
+    expect(out.at(-1)).not.toEqual({ jsonrpc: "2.0", id: 12, result: { stopReason: "end_turn" } });
+  });
+
+  test("a throwing host.cancel does not break the read loop", async () => {
+    const broken = host({
+      prompt: async (request) => {
+        await new Promise<void>((resolve) => {
+          request.signal.addEventListener("abort", () => resolve());
+        });
+        return { stopReason: "cancelled" };
+      },
+      cancel: () => {
+        throw new Error("host cancel failed");
+      },
+    });
+    const { dispatch, idle, out } = harness(broken);
+    await dispatch({ jsonrpc: "2.0", id: 62, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 13, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
+    // The adapter still answers the turn, and stays usable afterwards.
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 13, result: { stopReason: "cancelled" } });
+    dispatch({ jsonrpc: "2.0", id: 14, method: "initialize", params: {} });
+    await idle();
+    expect(out.at(-1)).toMatchObject({ id: 14 });
+  });
+
+  test("a host that rejects after cancellation still settles the prompt as cancelled", async () => {
+    // The turn runner may reject once it observes an already-aborted signal
+    // instead of returning a stop reason. ACP expects an aborted prompt to
+    // settle with `stopReason: "cancelled"`, so the abort must win over the
+    // rejection; only a failure without an abort stays an internal error.
+    const rejecting = host({
+      prompt: async (request) => {
+        await new Promise<void>((resolve) => {
+          if (request.signal.aborted) return resolve();
+          request.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        throw new Error("turn runner aborted");
+      },
+    });
+    const { dispatch, idle, out } = harness(rejecting);
+    await dispatch({ jsonrpc: "2.0", id: 63, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 15, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 15, result: { stopReason: "cancelled" } });
+    // The host's failure text is not forwarded, and the session stays usable.
+    expect(JSON.stringify(out)).not.toContain("turn runner aborted");
+    dispatch({ jsonrpc: "2.0", id: 16, method: "initialize", params: {} });
+    await idle();
+    expect(out.at(-1)).toMatchObject({ id: 16 });
+  });
+
+  test("a host that resolves after cancellation still settles the prompt as cancelled", async () => {
+    // The sibling of the rejecting-host case: a runner may observe an aborted
+    // signal and then return its normal stop reason instead of throwing. The
+    // turn was cancelled, so the client must not be told `end_turn`.
+    const resolving = host({
+      prompt: async (request) => {
+        // Only the cancelled turn waits; the follow-up turn returns at once and
+        // proves the session is usable again.
+        if (request.prompt.includes("long")) {
+          await new Promise<void>((resolve) => {
+            if (request.signal.aborted) return resolve();
+            request.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+        return { stopReason: "end_turn" };
+      },
+    });
+    const { dispatch, idle, out } = harness(resolving);
+    await dispatch({ jsonrpc: "2.0", id: 65, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 18, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 18, result: { stopReason: "cancelled" } });
+    // The session stays usable for the next turn.
+    dispatch({ jsonrpc: "2.0", id: 19, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "hi" }] } });
+    await idle();
+    expect(out.filter((line) => line.id === 19 && "result" in line)).toHaveLength(1);
+  });
+
+  test("a host that fails without a cancellation is still an internal error", async () => {
+    const failing = host({
+      prompt: async () => {
+        throw new Error("turn runner failed");
+      },
+    });
+    const { send, out } = harness(failing);
+    await send({ jsonrpc: "2.0", id: 64, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 17, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "hi" }] } });
+    const turnReply = out.at(-1) as { result?: unknown; error?: { code: number; message: string } };
+    expect(turnReply.result).toBeUndefined();
+    expect(turnReply.error?.code).toBe(-32603);
+    expect(turnReply.error?.message).toBe("the turn failed");
+    expect(JSON.stringify(out)).not.toContain("turn runner failed");
+  });
+});
+
+describe("ACP is off unless the flag names one agent", () => {
+  test("no flag means disabled", () => {
+    expect(acpEnabled({})).toBe(false);
+  });
+  test("the flag must name an agent", () => {
+    expect(acpEnabled({ ANIMA_ACP_AGENT: "agent-a" })).toBe(true);
+    expect(acpEnabled({ ANIMA_ACP_AGENT: "" })).toBe(false);
+    expect(acpEnabled({ ANIMA_ACP_AGENT: "../agent-a" })).toBe(false);
+  });
+});
+
+describe("ACP stdio adapter: a client that breaks the protocol is not read as a cancel", () => {
+  test("session/cancel that carries an id gets a JSON-RPC reply instead of hanging", async () => {
+    const slow = host({
+      prompt: async (request) => {
+        await new Promise<void>((resolve) => {
+          if (request.signal.aborted) return resolve();
+          request.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { stopReason: "cancelled" };
+      },
+    });
+    const { dispatch, idle, request, out } = harness(slow);
+    await request(41, "session/new", {});
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 42, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    // A client that sends `session/cancel` as a request waits for a reply.
+    dispatch({ jsonrpc: "2.0", id: 43, method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
+    const cancelReply = out.find((line) => line.id === 43);
+    expect(cancelReply).toBeDefined();
+    expect(cancelReply).toHaveProperty("result");
+    expect(cancelReply).not.toHaveProperty("error");
+    // The turn it cancelled still ends with its own reply.
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 42, result: { stopReason: "cancelled" } });
+  });
+
+  test("an error answer to session/request_permission fails the turn instead of looking like a cancel", async () => {
+    const replies: Array<{ outcome: { outcome: string } }> = [];
+    const asking = host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-1", title: "write file", kind: "edit" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        replies.push(decision);
+        return { stopReason: "end_turn" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 44, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 45, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    await Bun.sleep(0);
+    const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
+    expect(ask).toBeDefined();
+    // A JSON-RPC error answer is a protocol violation, not "the user declined".
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, error: { code: -32603, message: "client exploded" } }));
+    await idle();
+    // The turn surfaces the failure; it is not reported as an end or a cancel.
+    const turnReply = out.find((line) => line.id === 45) as { result?: { stopReason?: string }; error?: { code: number } };
+    expect(turnReply.result).toBeUndefined();
+    expect(turnReply.error?.code).toBe(-32603);
+    expect(JSON.stringify(out)).not.toContain("client exploded");
+    // The host never got a synthetic "cancelled" answer to treat as a decline.
+    expect(replies).toEqual([]);
+  });
+
+  test("a client rejection is the final outcome of the prompt, never an allow", async () => {
+    const rejected: string[] = [];
+    const asking = host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-3", title: "write file", kind: "edit" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        rejected.push(decision.outcome.optionId ?? decision.outcome.outcome);
+        return { stopReason: decision.outcome.optionId === "allow" ? "end_turn" : "refusal" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 46, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 47, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    await Bun.sleep(0);
+    const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "reject" } } }));
+    await idle();
+    expect(rejected).toEqual(["reject"]);
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 47, result: { stopReason: "refusal" } });
+    expect(out.at(-1)).not.toEqual({ jsonrpc: "2.0", id: 47, result: { stopReason: "end_turn" } });
+  });
+
+  test("a permission answer naming an option the request never offered is not an allow", async () => {
+    // The client may only choose among the options the adapter sent. A client
+    // that invents an option id must not be able to hand the host an "allow"
+    // the existing policy gate never offered.
+    const answers: string[] = [];
+    let asked = 0;
+    const asking = host({
+      prompt: async (request) => {
+        // Only the first turn asks, so the proof that the session still works
+        // does not block on a prompt nobody answers.
+        if (asked++ > 0) return { stopReason: "end_turn" };
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-4", title: "write file", kind: "edit" },
+          options: [
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+            { optionId: "reject-always", name: "Reject always", kind: "reject_always" },
+          ],
+        });
+        answers.push(decision.outcome.optionId ?? decision.outcome.outcome);
+        return { stopReason: decision.outcome.optionId === "allow" ? "end_turn" : "refusal" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 80, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 81, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    await Bun.sleep(0);
+    const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
+    expect(ask).toBeDefined();
+    // Neither of these options was offered.
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "allow" } } }));
+    await idle();
+    expect(answers).toEqual(["cancelled"]);
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 81, result: { stopReason: "refusal" } });
+    expect(out.at(-1)).not.toEqual({ jsonrpc: "2.0", id: 81, result: { stopReason: "end_turn" } });
+    // The session stays usable for the next prompt.
+    dispatch({ jsonrpc: "2.0", id: 82, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "again" }] } });
+    await idle();
+    expect(out.filter((line) => line.id === 82 && "result" in line)).toHaveLength(1);
+  });
+
+  test("a permission answer with an unknown outcome shape is settled as cancelled", async () => {
+    const answers: string[] = [];
+    const asking = host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-5", title: "write file", kind: "edit" },
+          options: [
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+          ],
+        });
+        answers.push(decision.outcome.outcome);
+        return { stopReason: "refusal" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 83, method: "session/new", params: {} });
+    await idle();
+    for (const [turnId, result] of [
+      [84, { outcome: { outcome: "granted", optionId: "allow" } }],
+      [85, { outcome: { outcome: "selected" } }],
+      [86, { outcome: "selected" }],
+      [87, {}],
+    ] as Array<[number, unknown]>) {
+      dispatch({ jsonrpc: "2.0", id: turnId, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+      await Bun.sleep(0);
+      const ask = out.filter((line) => line.method === "session/request_permission").at(-1) as { id: number };
+      expect(ask).toBeDefined();
+      await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result }));
+      await idle();
+      expect(out.find((line) => line.id === turnId)).toHaveProperty("result");
+    }
+    // Every malformed answer became a non-allow outcome; none was passed through.
+    expect(answers).toEqual(["cancelled", "cancelled", "cancelled", "cancelled"]);
+  });
+});
+
+describe("ACP stdio adapter: a client-supplied working directory is never mapped or echoed", () => {
+  const REFUSED = [
+    "/home/user/substrate/agent-a",
+    "/srv/secrets/keys",
+    "/Users/user/.ssh",
+    "/Users/user/.config/anima",
+  ];
+
+  for (const cwd of REFUSED) {
+    test(`session/new refuses a cwd naming ${cwd.split("/").pop()}`, async () => {
+      const { send, out } = harness(host());
+      await send({ jsonrpc: "2.0", id: 70, method: "session/new", params: { cwd, mcpServers: [] } });
+      const reply = out.at(-1) as { error?: { code: number; message: string }; result?: unknown };
+      expect(reply.error?.code).toBe(-32602);
+      expect(reply.result).toBeUndefined();
+      // The refusal does not repeat the path or the segment the client sent.
+      const frame = JSON.stringify(reply);
+      expect(frame).not.toContain(cwd);
+      for (const segment of cwd.split("/").filter(Boolean)) expect(frame).not.toContain(segment);
+    });
+  }
+});
+
+describe("ACP is off unless the flag names a bare agent", () => {
+  test("a path-like or empty value is not an agent", () => {
+    expect(acpEnabled({ ANIMA_ACP_AGENT: "" })).toBe(false);
+    expect(acpEnabled({ ANIMA_ACP_AGENT: ".agent" })).toBe(false);
+    expect(acpEnabled({ ANIMA_ACP_AGENT: "../agent-a" })).toBe(false);
+  });
+});
