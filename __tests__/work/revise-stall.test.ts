@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type ReconcilerConfig } from "../../src/work/reconciler";
-import { WorkStore } from "../../src/work/store";
+import { WorkStore, type SessionRecord, type WorkEvent } from "../../src/work/store";
 import { stalledRevise } from "../../src/work/revise-stall";
 import { assertCurrentGeneration, StaleGenerationError } from "../../src/work/supervisor";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
@@ -301,6 +301,45 @@ describe("a claimed revise whose writer stopped", () => {
     expect(await poll()).toBe(0);
     clock += 3 * HOUR;
     expect(await poll()).toBe(1);
+  });
+});
+
+describe("progress is correlated to the dispatched job", () => {
+  const t0 = 1_000_000_000;
+  const event = (seq: number, kind: string, detail: unknown, at = t0): WorkEvent =>
+    ({ seq, workId, at: new Date(at).toISOString(), kind, detail });
+  const session = (sessionId: string, jobId: string): SessionRecord => ({
+    sessionId, workId, no: 1, jobId, claimId: "claim", generation: 1, deadlineMs: 600_000, graceMs: 0,
+    startedAt: new Date(t0).toISOString(), endedAt: null, stopCause: null, iterations: 0, execMs: 0, endedUnknown: false,
+  });
+  const dispatched = event(1, "revise-dispatched", { jobId: JOB, head: HEAD, number: 12 });
+
+  test("a counted round of the job's own session restarts the clock", () => {
+    const events = [dispatched,
+      event(2, "session-reserved", { no: 1, jobId: JOB, claimId: "claim", head: HEAD }),
+      event(3, "revise-round-counted", { no: 1, sessionId: "s-own", head: HEAD }, t0 + HOUR)];
+    const sessions = [session("s-own", JOB)];
+    expect(stalledRevise(events, HEAD, t0 + 2 * HOUR, 2 * HOUR, sessions)).toBeNull();
+    expect(stalledRevise(events, HEAD, t0 + 3 * HOUR, 2 * HOUR, sessions)).not.toBeNull();
+  });
+
+  test("a counted round of another job's session does not", () => {
+    const events = [dispatched,
+      event(2, "revise-round-counted", { no: 1, sessionId: "s-other", head: HEAD }, t0 + HOUR)];
+    const sessions = [session("s-other", `${JOB}-other`)];
+    expect(stalledRevise(events, HEAD, t0 + 3 * HOUR, 2 * HOUR, sessions)).not.toBeNull();
+  });
+
+  test("a reserved session of another job does not restart the clock either", () => {
+    const events = [dispatched,
+      event(2, "session-reserved", { no: 1, jobId: `${JOB}-other`, claimId: "claim", head: HEAD }, t0 + HOUR)];
+    expect(stalledRevise(events, HEAD, t0 + 3 * HOUR, 2 * HOUR, [session("s-other", `${JOB}-other`)])).not.toBeNull();
+  });
+
+  test("without the session list an uncorrelated round is never credited", () => {
+    const events = [dispatched,
+      event(2, "revise-round-counted", { no: 1, sessionId: "s-own", head: HEAD }, t0 + HOUR)];
+    expect(stalledRevise(events, HEAD, t0 + 3 * HOUR, 2 * HOUR)).not.toBeNull();
   });
 });
 
