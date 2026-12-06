@@ -33,8 +33,9 @@ case $harness in
   codex)    launcher=$launch_dir/codex/codexia ;;
   omp)      launcher=$launch_dir/omp/omp-agent ;;
   reasonix) launcher=reasonix-patched ;;
+  agy)      launcher=$launch_dir/agy/agyia ;;
   *)
-    echo "agent-loader: unsupported harness '$harness' (supported: claude, codex, omp, reasonix)" >&2
+    echo "agent-loader: unsupported harness '$harness' (supported: claude, codex, omp, reasonix, agy)" >&2
     exit 64
     ;;
 esac
