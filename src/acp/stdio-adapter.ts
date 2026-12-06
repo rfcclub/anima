@@ -348,7 +348,15 @@ export class AcpStdioAdapter {
       });
       this.writeResult(id, { stopReason });
     } catch {
-      this.writeError(id, INTERNAL_ERROR, "the turn failed");
+      // A cancelled turn may settle by rejecting: a turn runner that observes
+      // an already-aborted signal rejects rather than returning. ACP expects an
+      // aborted prompt to settle as `cancelled`, not as an internal error, so
+      // the abort is reported as a stop reason. Any other failure stays an error.
+      if (controller.signal.aborted) {
+        this.writeResult(id, { stopReason: "cancelled" });
+      } else {
+        this.writeError(id, INTERNAL_ERROR, "the turn failed");
+      }
     } finally {
       // Any prompt the client never answered is cancelled with the turn.
       this.cancelPendingPermissions(session);

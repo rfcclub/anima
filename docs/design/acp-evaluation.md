@@ -37,6 +37,7 @@ drive. Measured:
 | `session/cancel` | aborts the in-flight turn; the prompt request gets `stopReason: "cancelled"` |
 | `session/cancel` sent as a request (carrying an `id`) | answered with an empty result, so a client waiting for one does not hang |
 | `session/cancel` while a permission prompt is pending | settles the pending prompt with `cancelled`, ends the turn, and the same session accepts the next prompt |
+| a host that *rejects* after cancellation (a runner that throws on an aborted signal) | still settles the prompt as `stopReason: "cancelled"`, not `-32603`; a failure without an abort stays `-32603` with generic text |
 | a stdin reader that does not await a prompt | still reads the `session/cancel` line behind it (no reader deadlock) |
 | `session/request_permission` | sent to the client with no default; only the client's answer to that request id settles it |
 | a client rejection answering `session/request_permission` | is the turn's final outcome (`refusal`), never read as an allow |

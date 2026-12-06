@@ -304,6 +304,51 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     await idle();
     expect(out.at(-1)).toMatchObject({ id: 14 });
   });
+
+  test("a host that rejects after cancellation still settles the prompt as cancelled", async () => {
+    // The turn runner may reject once it observes an already-aborted signal
+    // instead of returning a stop reason. ACP expects an aborted prompt to
+    // settle with `stopReason: "cancelled"`, so the abort must win over the
+    // rejection; only a failure without an abort stays an internal error.
+    const rejecting = host({
+      prompt: async (request) => {
+        await new Promise<void>((resolve) => {
+          if (request.signal.aborted) return resolve();
+          request.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        throw new Error("turn runner aborted");
+      },
+    });
+    const { dispatch, idle, out } = harness(rejecting);
+    await dispatch({ jsonrpc: "2.0", id: 63, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 15, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 15, result: { stopReason: "cancelled" } });
+    // The host's failure text is not forwarded, and the session stays usable.
+    expect(JSON.stringify(out)).not.toContain("turn runner aborted");
+    dispatch({ jsonrpc: "2.0", id: 16, method: "initialize", params: {} });
+    await idle();
+    expect(out.at(-1)).toMatchObject({ id: 16 });
+  });
+
+  test("a host that fails without a cancellation is still an internal error", async () => {
+    const failing = host({
+      prompt: async () => {
+        throw new Error("turn runner failed");
+      },
+    });
+    const { send, out } = harness(failing);
+    await send({ jsonrpc: "2.0", id: 64, method: "session/new", params: {} });
+    await send({ jsonrpc: "2.0", id: 17, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "hi" }] } });
+    const turnReply = out.at(-1) as { result?: unknown; error?: { code: number; message: string } };
+    expect(turnReply.result).toBeUndefined();
+    expect(turnReply.error?.code).toBe(-32603);
+    expect(turnReply.error?.message).toBe("the turn failed");
+    expect(JSON.stringify(out)).not.toContain("turn runner failed");
+  });
 });
 
 describe("ACP is off unless the flag names one agent", () => {
