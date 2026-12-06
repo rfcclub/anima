@@ -38,7 +38,10 @@ export interface AcpPermissionRequest {
   options: AcpPermissionOption[];
 }
 
-/** The client's answer to `session/request_permission`, passed through unchanged. */
+/**
+ * The client's answer to `session/request_permission`. Only an outcome naming an
+ * option the adapter offered reaches the host; anything else settles `cancelled`.
+ */
 export interface AcpPermissionOutcome {
   outcome: { outcome: string; optionId?: string };
 }
@@ -163,6 +166,25 @@ function projectPermission(request: AcpPermissionRequest): AcpPermissionRequest 
     kind: option.kind,
   }));
   return { toolCall, options };
+}
+
+/**
+ * The client's answer to a permission request, constrained to what was offered.
+ *
+ * ACP defines exactly two outcomes: `cancelled`, or `selected` with an
+ * `optionId` from the request's own `options`. Anything else — an unoffered
+ * `optionId`, an outcome the protocol does not define, a malformed result — is
+ * settled as `cancelled`, which is never an allow. A client therefore cannot
+ * widen the existing policy gate by claiming a choice it was never given.
+ */
+function permissionAnswer(result: unknown, options: AcpPermissionOption[]): AcpPermissionOutcome {
+  const outcome = (result as { outcome?: unknown } | null | undefined)?.outcome as
+    | { outcome?: unknown; optionId?: unknown }
+    | undefined;
+  if (outcome?.outcome !== "selected") return CANCELLED;
+  if (typeof outcome.optionId !== "string") return CANCELLED;
+  const offered = options.some((option) => option.optionId === outcome.optionId);
+  return offered ? { outcome: { outcome: "selected", optionId: outcome.optionId } } : CANCELLED;
 }
 
 interface PendingPermission {
@@ -346,7 +368,10 @@ export class AcpStdioAdapter {
         },
         requestPermission: (request) => this.requestPermission(session, request),
       });
-      this.writeResult(id, { stopReason });
+      // A cancel wins over the host's own answer: a turn runner may observe an
+      // aborted signal and still return normally. ACP expects a cancelled turn
+      // to settle as `cancelled`, so the abort decides the stop reason here too.
+      this.writeResult(id, { stopReason: controller.signal.aborted ? "cancelled" : stopReason });
     } catch {
       // A cancelled turn may settle by rejecting: a turn runner that observes
       // an already-aborted signal rejects rather than returning. ACP expects an
@@ -409,10 +434,12 @@ export class AcpStdioAdapter {
           reject(new Error("the client answered the permission request with an error"));
           return;
         }
-        const result = message.result as AcpPermissionOutcome | undefined;
-        // A well-formed answer is passed through; only the documented outcome
-        // field is kept, and an answer without one is a cancel.
-        resolve(result?.outcome ? { outcome: result.outcome } : CANCELLED);
+        // Only an answer that names an option this request offered is passed
+        // through. Anything else — an unoffered `optionId`, an outcome the
+        // protocol does not define, a malformed shape — settles as `cancelled`,
+        // a non-allow outcome. A client therefore cannot claim an `allow` the
+        // existing policy gate never offered.
+        resolve(permissionAnswer(message.result, request.options));
       });
       this.writeNotification("session/request_permission", { sessionId: session.id, ...projectPermission(request) }, id);
     });

@@ -38,9 +38,12 @@ drive. Measured:
 | `session/cancel` sent as a request (carrying an `id`) | answered with an empty result, so a client waiting for one does not hang |
 | `session/cancel` while a permission prompt is pending | settles the pending prompt with `cancelled`, ends the turn, and the same session accepts the next prompt |
 | a host that *rejects* after cancellation (a runner that throws on an aborted signal) | still settles the prompt as `stopReason: "cancelled"`, not `-32603`; a failure without an abort stays `-32603` with generic text |
+| a host that *resolves* after cancellation (a runner that sees the abort and returns normally) | still settles the prompt as `cancelled`, never the host's own `stopReason` |
 | a stdin reader that does not await a prompt | still reads the `session/cancel` line behind it (no reader deadlock) |
 | `session/request_permission` | sent to the client with no default; only the client's answer to that request id settles it |
 | a client rejection answering `session/request_permission` | is the turn's final outcome (`refusal`), never read as an allow |
+| a permission answer naming an `optionId` the request never offered | settles as `cancelled` (a non-allow); the unoffered choice never reaches the host |
+| a malformed permission answer (unknown outcome, missing `optionId`, no outcome) | settles as `cancelled`; only `selected` with an offered id is passed through |
 | an *error* answer to `session/request_permission` | fails the turn (`-32603`, generic text) instead of being invented as a `cancelled` outcome |
 | `fs/*`, `terminal/*`, `session/load` | answered `-32601` (method not found), params never echoed |
 | `session/new` with a substrate/secrets segment in `cwd` | refused `-32602` |
@@ -107,10 +110,12 @@ session for one agent, with the agent's `policy` applied by `executeTool`.
   by the existing `createAutoGuard` allowlist and `checkPolicy` rules. Neither is an interactive
   approval hook, so this prototype has no policy decision to forward; the permission request is
   protocol plumbing that a follow-up would wire to the gate. What is already true, and tested: a
-  client answer is only ever the answer to the request the adapter sent, so an Allow cannot widen
-  the policy, and a denied tool stays denied. A client rejection is the turn's final outcome, and
-  an *error* answer to the permission request is treated as the protocol violation it is: the
-  turn fails with a generic message instead of being read as a decline or an allow.
+  client answer is constrained to the options the adapter itself sent: only `selected` with an
+  `optionId` from that request's option list is forwarded, and every other answer settles as
+  `cancelled`. An Allow the gate never offered therefore cannot widen the policy, and a denied
+  tool stays denied. A client rejection is the turn's final outcome, and an *error* answer to the
+  permission request is treated as the protocol violation it is: the turn fails with a generic
+  message instead of being read as a decline or an allow.
 - **Paths and substrate, in both directions.** Input: the adapter refuses a `session/new` whose
   `cwd` names a protected segment (`substrate`, `secrets`, `credentials`, `providers.d`, `.ssh`,
   `.anima`, `.config`), refuses `fs/*` and `terminal/*` outright, and never echoes

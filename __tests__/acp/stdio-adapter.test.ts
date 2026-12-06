@@ -334,6 +334,37 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     expect(out.at(-1)).toMatchObject({ id: 16 });
   });
 
+  test("a host that resolves after cancellation still settles the prompt as cancelled", async () => {
+    // The sibling of the rejecting-host case: a runner may observe an aborted
+    // signal and then return its normal stop reason instead of throwing. The
+    // turn was cancelled, so the client must not be told `end_turn`.
+    const resolving = host({
+      prompt: async (request) => {
+        // Only the cancelled turn waits; the follow-up turn returns at once and
+        // proves the session is usable again.
+        if (request.prompt.includes("long")) {
+          await new Promise<void>((resolve) => {
+            if (request.signal.aborted) return resolve();
+            request.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+        return { stopReason: "end_turn" };
+      },
+    });
+    const { dispatch, idle, out } = harness(resolving);
+    await dispatch({ jsonrpc: "2.0", id: 65, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 18, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 18, result: { stopReason: "cancelled" } });
+    // The session stays usable for the next turn.
+    dispatch({ jsonrpc: "2.0", id: 19, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "hi" }] } });
+    await idle();
+    expect(out.filter((line) => line.id === 19 && "result" in line)).toHaveLength(1);
+  });
+
   test("a host that fails without a cancellation is still an internal error", async () => {
     const failing = host({
       prompt: async () => {
@@ -449,6 +480,83 @@ describe("ACP stdio adapter: a client that breaks the protocol is not read as a 
     expect(rejected).toEqual(["reject"]);
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 47, result: { stopReason: "refusal" } });
     expect(out.at(-1)).not.toEqual({ jsonrpc: "2.0", id: 47, result: { stopReason: "end_turn" } });
+  });
+
+  test("a permission answer naming an option the request never offered is not an allow", async () => {
+    // The client may only choose among the options the adapter sent. A client
+    // that invents an option id must not be able to hand the host an "allow"
+    // the existing policy gate never offered.
+    const answers: string[] = [];
+    let asked = 0;
+    const asking = host({
+      prompt: async (request) => {
+        // Only the first turn asks, so the proof that the session still works
+        // does not block on a prompt nobody answers.
+        if (asked++ > 0) return { stopReason: "end_turn" };
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-4", title: "write file", kind: "edit" },
+          options: [
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+            { optionId: "reject-always", name: "Reject always", kind: "reject_always" },
+          ],
+        });
+        answers.push(decision.outcome.optionId ?? decision.outcome.outcome);
+        return { stopReason: decision.outcome.optionId === "allow" ? "end_turn" : "refusal" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 80, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 81, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    await Bun.sleep(0);
+    const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
+    expect(ask).toBeDefined();
+    // Neither of these options was offered.
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "allow" } } }));
+    await idle();
+    expect(answers).toEqual(["cancelled"]);
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 81, result: { stopReason: "refusal" } });
+    expect(out.at(-1)).not.toEqual({ jsonrpc: "2.0", id: 81, result: { stopReason: "end_turn" } });
+    // The session stays usable for the next prompt.
+    dispatch({ jsonrpc: "2.0", id: 82, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "again" }] } });
+    await idle();
+    expect(out.filter((line) => line.id === 82 && "result" in line)).toHaveLength(1);
+  });
+
+  test("a permission answer with an unknown outcome shape is settled as cancelled", async () => {
+    const answers: string[] = [];
+    const asking = host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-5", title: "write file", kind: "edit" },
+          options: [
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+          ],
+        });
+        answers.push(decision.outcome.outcome);
+        return { stopReason: "refusal" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 83, method: "session/new", params: {} });
+    await idle();
+    for (const [turnId, result] of [
+      [84, { outcome: { outcome: "granted", optionId: "allow" } }],
+      [85, { outcome: { outcome: "selected" } }],
+      [86, { outcome: "selected" }],
+      [87, {}],
+    ] as Array<[number, unknown]>) {
+      dispatch({ jsonrpc: "2.0", id: turnId, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+      await Bun.sleep(0);
+      const ask = out.filter((line) => line.method === "session/request_permission").at(-1) as { id: number };
+      expect(ask).toBeDefined();
+      await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result }));
+      await idle();
+      expect(out.find((line) => line.id === turnId)).toHaveProperty("result");
+    }
+    // Every malformed answer became a non-allow outcome; none was passed through.
+    expect(answers).toEqual(["cancelled", "cancelled", "cancelled", "cancelled"]);
   });
 });
 
