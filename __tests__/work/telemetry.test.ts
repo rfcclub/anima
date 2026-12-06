@@ -355,6 +355,25 @@ describe("a work leaves one current outcome record (AC-2)", () => {
     expect(rows[0]).toMatchObject({ workId: WORK, author: "finn", state: "accepted", sessions: 1, reviewRounds: 0 });
   });
 
+  test("the accepted outcome is stamped at the acceptance event, not at a later transition", () => {
+    // The reconciler records the acceptance event and then moves the work to accepted. The wait the report measures
+    // ends at that event, never at whatever transition happens to be the latest one when the row is written.
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
+    const created = clock;
+    clock += 5 * 60_000;
+    store.recordPullRequest(WORK, { number: 12, head: HEAD, url: "https://example.test/pr/12" });
+    clock += 10 * 60_000;
+    const acceptedAt = new Date(clock).toISOString();
+    store.appendEvent(WORK, "accepted", { number: 12, head: HEAD, approvals: ["pia"] });
+    clock += 60_000;
+    store.setState(WORK, "accepted");
+
+    const outcome = store.getOutcomeTelemetry(WORK)!;
+    expect(outcome.state).toBe("accepted");
+    expect(outcome.at).toBe(acceptedAt);
+    expect(outcome.approvalToMergeMs).toBe(Date.parse(acceptedAt) - created);
+  });
+
   test("blocked, then recovered, then accepted keeps the accepted outcome with current totals", () => {
     const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK }).work;
     expect(work.state).toBe("queued");

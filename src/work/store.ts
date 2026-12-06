@@ -646,12 +646,13 @@ export class WorkStore {
 
   setState(workId: string, state: WorkState, blockedReason?: string): void {
     const reason = state === "blocked" ? (blockedReason ?? "blocked") : null;
-    this.db.run("UPDATE works SET state = ?, blocked_reason = ?, updated_at = ? WHERE work_id = ?", [state, reason, this.stamp(), workId]);
+    const at = this.stamp();
+    this.db.run("UPDATE works SET state = ?, blocked_reason = ?, updated_at = ? WHERE work_id = ?", [state, reason, at, workId]);
     this.writeEvent(workId, "state", { state, reason });
     // Telemetry (rfcclub/anima#715) rides along the one transition choke point. It is additive and never affects the
     // transition: a failure is logged and the caller's result is unchanged, and a later transition replaces the row.
     try {
-      this.recordOutcomeIfTerminal(workId, state, reason);
+      this.recordOutcomeIfTerminal(workId, state, reason, at);
     } catch (error) {
       this.logTelemetryFailure("work outcome telemetry could not be written", workId, error);
     }
@@ -663,13 +664,13 @@ export class WorkStore {
    * is never reported as ended. Only `running`/`checkpointed`/`in-review`/`revising`/`queued` clear it: an accepted
    * work has ended for good and keeps its record.
    */
-  private recordOutcomeIfTerminal(workId: string, state: WorkState, reason: string | null): void {
+  private recordOutcomeIfTerminal(workId: string, state: WorkState, reason: string | null, at?: string): void {
     if (state === "closed") return;
     if (state !== "accepted" && state !== "blocked") {
       this.clearOutcome(workId);
       return;
     }
-    if (!this.recordEndedOutcome(workId, state, reason)) {
+    if (!this.recordEndedOutcome(workId, state, reason, at)) {
       this.logTelemetryFailure("work outcome telemetry could not be written", workId, null);
     }
   }
@@ -714,7 +715,9 @@ export class WorkStore {
   }
 
   /** One outcome row from what the store already knows: sessions, wall time, cost, review rounds and the two waits. */
-  private recordEndedOutcome(workId: string, state: WorkOutcomeTelemetry["state"], reason: string | null): boolean {
+  private recordEndedOutcome(
+    workId: string, state: WorkOutcomeTelemetry["state"], reason: string | null, acceptedAt?: string,
+  ): boolean {
     const work = this.getWork(workId);
     if (!work) return false;
     const sessions = this.listSessionTelemetry({}).filter((row) => row.workId === workId);
@@ -725,7 +728,11 @@ export class WorkStore {
     };
     const created = at("created");
     const pr = at("pull-request");
-    const merge = state === "accepted" ? (events.at(-1)?.at ?? null) : null;
+    // The wait ends at the acceptance itself: the latest `accepted` event, or the instant of the transition that
+    // accepted the work. Never "whatever event happens to be last", which is only right by statement order.
+    const merge = state === "accepted"
+      ? ([...events].reverse().find((event) => event.kind === "accepted")?.at ?? acceptedAt ?? null)
+      : null;
     const elapsed = (from: string | null, to: string | null): number | null => {
       if (!from || !to) return null;
       const ms = Date.parse(to) - Date.parse(from);

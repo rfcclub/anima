@@ -210,8 +210,9 @@ export class Reconciler {
       // scheduling and recovery keep their rules.
       if (pr.state === "closed" && !pr.merged) store.recordClosedOutcome(work.workId, decision.reason);
     } else if (decision.kind === "accepted") {
-      store.setState(work.workId, "accepted");
+      // The acceptance event is written first: the outcome's merge instant is the acceptance, not the transition.
       store.appendEvent(work.workId, "accepted", { number: pr.number, head: pr.headSha, approvals: decision.approvals.map((r) => r.id) });
+      store.setState(work.workId, "accepted");
       const jobIds = store.listEvents(work.workId)
         .filter((event) => event.kind === "job-reported")
         .map((event) => (event.detail as { jobId?: string }).jobId)
