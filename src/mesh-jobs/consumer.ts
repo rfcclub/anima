@@ -122,7 +122,8 @@ export class MeshJobConsumer {
       // recorded on the job could cost the pinned author the work. Holding it lets the tick claim the next job meant
       // for this worker in the same tick, because an active claim is not offered again; every held claim is handed
       // back at the end of the tick, so the pinned author gets it on its next tick (anima#716). A gateway that offers
-      // an already-skipped job again ends the tick. The attempt budget follows the queue's own count: a queue full of
+      // an already-skipped job again holds that claim like the first one and keeps scanning, so the job meant for this
+      // worker is still reached (lumina's review). The attempt budget follows the queue's own count: a queue full of
       // jobs pinned to other authors skips them all and still reaches the one meant for this worker (miriam's review).
       const pending = await worker.jobs.pending();
       if (pending <= 0) return;
@@ -132,10 +133,19 @@ export class MeshJobConsumer {
         for (let attempt = 0; attempt < pending + CLAIM_ATTEMPT_SLACK; attempt++) {
           const claim = await worker.jobs.claim();
           if (!claim) return;
-          if (skipped.has(claim.jobId)) { held.push(claim); return; }
+          if (skipped.has(claim.jobId)) {
+            // The gateway offered a job this worker already skipped: hold this claim too (the pinned author gets it
+            // back at the end of the tick) and keep scanning instead of ending the tick before the job meant for this
+            // worker (lumina's review). The attempt budget bounds a gateway that never stops re-offering.
+            this.log("info", "mesh job re-offered after a skip", { agent: worker.agent, jobId: claim.jobId, claimId: claim.id });
+            held.push(claim);
+            continue;
+          }
           // A new job is about to run, possibly for a whole session: the claims skipped so far go back now, not when
           // that job ends, so their pinned author can claim them within its own next tick. The skipped set still
-          // stops this worker from re-claiming them in this tick (rfcclub/anima#723 review).
+          // stops this worker from re-claiming them in this tick (rfcclub/anima#723 review). A released skipped claim
+          // can be offered again by the gateway, which does not know this worker's skipped set; it is then held and
+          // the scan goes on, so the job meant for this worker is still reached (lumina's review).
           while (held.length > 0) await this.handBack(worker, held.shift()!, { backoff: false });
           const claimedAt = this.now();
           this.log("info", "mesh job claimed", { agent: worker.agent, jobId: claim.jobId, claimId: claim.id });

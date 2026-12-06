@@ -506,4 +506,43 @@ describe("MeshJobConsumer: a queue of jobs pinned to other authors", () => {
     // Every skipped claim is handed back, none reported failed, so the pinned authors can still run their jobs.
     expect(jobs.released).toHaveLength(8);
   });
+
+  /** A gateway that offers an already-released job again before the jobs queued behind it (it has no skipped set). */
+  class ReofferJobs implements JobsPort {
+    readonly claims: string[] = [];
+    readonly released: string[] = [];
+    readonly reports: Array<{ claimId: string; report: MeshJobReport }> = [];
+    private readonly script = ["pinned-a", "pinned-a", "pinned-b", "next-job"];
+    private n = 0;
+    async pending() { return this.script.length; }
+    async claim() {
+      const jobId = this.script.shift();
+      if (!jobId) return null;
+      const claim = { ...CLAIM, id: `claim-${++this.n}`, jobId };
+      this.claims.push(claim.id);
+      return claim;
+    }
+    async getJob(id: string) {
+      return job({ id, ...(id.startsWith("pinned-") ? { type: "start-work" as const, workRef: "w0000000009.abc1234" } : {}) });
+    }
+    async heartbeat() { return CLAIM; }
+    async report(claimId: string, report: MeshJobReport) { this.reports.push({ claimId, report }); return CLAIM; }
+    async release(claimId: string) { this.released.push(claimId); return CLAIM; }
+  }
+
+  // lumina's review: a gateway that re-offers a released, skipped job must not end the tick before the job meant for
+  // this worker. The re-offer is held like the first claim and the scan goes on, so the free author reaches its job.
+  test("a re-offered skipped job does not end the tick before the job meant for this worker", async () => {
+    const jobs = new ReofferJobs();
+    const t = turn();
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github: github([review()]), runTurn: t.run,
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000, work: pinnedWork, now: () => CLAIM_AT,
+    });
+    await c.tick();
+    expect(jobs.claims).toEqual(["claim-1", "claim-2", "claim-3", "claim-4"]);
+    expect(jobs.reports).toEqual([{ claimId: "claim-4", report: { outcome: "done", evidenceRef: review().url } }]);
+    // Both skipped jobs and the re-offer are handed back, none reported failed: their authors can still run them.
+    expect(jobs.released).toEqual(["claim-1", "claim-2", "claim-3"]);
+  });
 });
