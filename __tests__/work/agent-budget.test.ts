@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadWorkConfig, DEFAULT_BUDGET } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
+import { Reconciler } from "../../src/work/reconciler";
 
 const HEAD = "a".repeat(40);
 const SESSION_WALL = 600_000;
@@ -150,5 +151,53 @@ describe("legacy records stay readable", () => {
     } finally {
       reopened.close();
     }
+  });
+});
+
+describe("a request that needs a person is told once", () => {
+  test("a request the automatic rule declined is listed for a person until it is marked told", () => {
+    const workId = newWork("wbudget00011");
+    spend(workId, store.agentBudget("finn")!.grantedMs, 1);
+    const request = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "nothing new", left: "more", head: null } })!;
+    expect(store.budgetRequestsNeedingPerson()).toEqual([]);
+    store.autoDecideBudgetRequest(request.requestId);
+    expect(store.budgetRequestsNeedingPerson().map((r) => r.requestId)).toEqual([request.requestId]);
+    store.markBudgetRequestNotified(request.requestId);
+    // The work keeps waiting; only the notice is done, and it is never sent twice.
+    expect(store.budgetRequestsNeedingPerson()).toEqual([]);
+    expect(store.getBudgetRequest(request.requestId)).toMatchObject({ status: "pending", needsPerson: true });
+    expect(store.getWork(workId)!.state).not.toBe("blocked");
+  });
+});
+
+describe("the reconciler tells a person once", () => {
+  /** Only the store and the notify port matter here: the work has no pull request, so nothing else is read. */
+  function reconciler(sent: Array<{ target: string; text: string; messageId?: string }>) {
+    return new Reconciler({
+      store,
+      github: {} as never,
+      mesh: {} as never,
+      config: { base: "master", authorActorByAgent: {}, authorMeshIds: [], reviewers: [], retryBackoffMs: 60_000 },
+      notify: async (input) => { sent.push(input); },
+      ownerMeshId: "loop@anima",
+      now: () => 1_000,
+    });
+  }
+
+  test("a request the automatic rule declined is sent to the owner exactly once", async () => {
+    const workId = newWork("wbudget00012");
+    spend(workId, store.agentBudget("finn")!.grantedMs, 1);
+    const request = store.requestBudget({ workId, agent: "finn", requestedMs: 3_600_000,
+      evidence: { done: "commit abc", left: "the tests", head: null } })!;
+    store.autoDecideBudgetRequest(request.requestId);
+    const sent: Array<{ target: string; text: string; messageId?: string }> = [];
+    const tick = reconciler(sent);
+    await tick.tick();
+    await tick.tick();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ target: "loop@anima", messageId: `budget-request:${request.requestId}` });
+    expect(sent[0]!.text).toContain("the tests");
+    expect(store.getWork(workId)!.state).not.toBe("blocked");
   });
 });

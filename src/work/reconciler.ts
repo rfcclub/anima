@@ -248,6 +248,35 @@ export class Reconciler {
     }
     await this.runOutbox();
     await this.escalateUnclaimedReviews();
+    await this.notifyBudgetRequests();
+  }
+
+  /**
+   * Tells the owner once about each budget request the automatic rule declined (rfcclub/anima#776). The works keep
+   * waiting in their non-terminal state whatever happens here: a failed send leaves the request unnotified, so the
+   * next tick tries again with the same message ID, and an owner nobody can reach never blocks the work.
+   */
+  private async notifyBudgetRequests(): Promise<void> {
+    const { store, config, notify } = this.deps;
+    const owner = this.deps.ownerMeshId;
+    const ownerMeshId = typeof owner === "function" ? owner() : owner;
+    if (!notify || !ownerMeshId) return;
+    for (const request of store.budgetRequestsNeedingPerson()) {
+      try {
+        await notify({
+          target: ownerMeshId,
+          text: [
+            `${request.agent} asked for ${Math.round(request.requestedMs / 60_000)} more minutes of budget on`,
+            `${request.workId}: done ${request.evidence.done ?? "unstated"}; left ${request.evidence.left ?? "unstated"};`,
+            `head ${request.evidence.head ?? "unstated"}. The works of ${request.agent} keep waiting until a person decides.`,
+          ].join(" "),
+          messageId: `budget-request:${request.requestId}`,
+        });
+        store.markBudgetRequestNotified(request.requestId);
+      } catch (error) {
+        this.log("error", "budget request notice failed; will retry", { requestId: request.requestId, error: errorText(error) });
+      }
+    }
   }
 
   private async observe(work: WorkRecord): Promise<void> {

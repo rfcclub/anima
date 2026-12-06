@@ -500,9 +500,13 @@ export class WorkStore {
         needs_person INTEGER NOT NULL DEFAULT 0,
         granted_by TEXT,
         filed_at TEXT NOT NULL,
-        decided_at TEXT
+        decided_at TEXT,
+        notified_at TEXT
       )
     `);
+    // A record written before the notice column existed has never told anyone, so a person is told once, now.
+    const requestColumns = (this.db.query("PRAGMA table_info(budget_requests)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!requestColumns.includes("notified_at")) this.db.run("ALTER TABLE budget_requests ADD COLUMN notified_at TEXT");
     this.db.run("CREATE INDEX IF NOT EXISTS idx_budget_requests_agent ON budget_requests(agent, status)");
     // A stored record written before #776 still carries a per-work allowance. It is dropped here, once, so no
     // record keeps an allowance it never had; the rest of the record is unchanged.
@@ -793,6 +797,22 @@ export class WorkStore {
   getBudgetRequest(requestId: string): BudgetRequest | null {
     const r = this.db.query("SELECT * FROM budget_requests WHERE request_id = ?").get(requestId) as Row | null;
     return r ? this.toBudgetRequest(r) : null;
+  }
+
+  /**
+   * Pending requests a person must decide that nobody has told a person about yet (rfcclub/anima#776). A request the
+   * automatic rule declined stays listed here until `markBudgetRequestNotified`, so a later tick cannot tell the owner
+   * the same request twice. The work keeps waiting meanwhile; only the notice is done.
+   */
+  budgetRequestsNeedingPerson(): BudgetRequest[] {
+    return (this.db.query(
+      "SELECT * FROM budget_requests WHERE status = 'pending' AND needs_person = 1 AND notified_at IS NULL ORDER BY filed_at, rowid",
+    ).all() as Row[]).map((r) => this.toBudgetRequest(r));
+  }
+
+  /** Records that a person was told about a request, so no later tick tells them again. */
+  markBudgetRequestNotified(requestId: string): void {
+    this.db.run("UPDATE budget_requests SET notified_at = ? WHERE request_id = ?", [this.stamp(), requestId]);
   }
 
   /**
