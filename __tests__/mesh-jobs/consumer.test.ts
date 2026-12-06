@@ -482,6 +482,91 @@ describe("MeshJobConsumer: a job pinned to another author", () => {
     expect(lines.some((line) => line.startsWith("error mesh job claim cannot be released"))).toBe(true);
   });
 
+  /** The same queue on a port whose `release` itself refuses (the lease already gone, the port erroring). */
+  class ThrowingReleaseJobs extends QueueJobs {
+    override async release(claimId: string): Promise<MeshClaim> {
+      this.calls.push(`release:${claimId}`);
+      throw new Error("release endpoint down");
+    }
+  }
+
+  // lumina's review: the not-eligible claim goes through `release` when the port has it, and a `release` that throws
+  // must not turn it into a failed claim on the job pinned to another author: the release error is logged instead.
+  test("a not-eligible claim whose release throws is logged, never reported failed", async () => {
+    const jobs = new ThrowingReleaseJobs();
+    const t = turn();
+    const lines: string[] = [];
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github: github([review()]), runTurn: t.run,
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000, work: pinnedWork, now: () => CLAIM_AT,
+      log: (level, message) => lines.push(`${level} ${message}`),
+    });
+    await c.tick();
+    // The release was attempted, its failure is visible, and no failed claim landed on the pinned job.
+    expect(jobs.calls).toContain("release:claim-1");
+    expect(lines.some((line) => line.startsWith("error mesh job release failed"))).toBe(true);
+    expect(jobs.reports).toEqual([{ claimId: "claim-2", report: { outcome: "done", evidenceRef: review().url } }]);
+    // The release failure does not stop the tick from reaching the job meant for this worker.
+    expect(jobs.calls).toContain("getJob:next-job");
+  });
+
+  /** A port with no `release` that keeps offering the job it already skipped, as a gateway without a skipped set can. */
+  class NoReleaseReofferJobs implements JobsPort {
+    readonly offered: string[] = [];
+    readonly reports: Array<{ claimId: string; report: MeshJobReport }> = [];
+    private n = 0;
+    async pending() { return 3; }
+    async claim() {
+      // Always the job pinned to another author: the worker can never run it and can never let go of it cleanly.
+      const claim = { ...CLAIM, id: `claim-${++this.n}`, jobId: "pinned-job" };
+      this.offered.push(claim.id);
+      return claim;
+    }
+    async getJob(id: string) { return job({ id, type: "start-work", workRef: "w0000000009.abc1234" }); }
+    async heartbeat() { return CLAIM; }
+    async report(claimId: string, report: MeshJobReport) { this.reports.push({ claimId, report }); return CLAIM; }
+  }
+
+  // lumina's review: the claim held on a no-release port is offered again when the worker loops. It must not become a
+  // failed claim on the pinned job, and the tick must still end: the queue's own count bounds the scan.
+  test("a no-release port re-offering the held claim neither fails it nor loops forever", async () => {
+    const jobs = new NoReleaseReofferJobs();
+    const t = turn();
+    const lines: string[] = [];
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github: github([review()]), runTurn: t.run,
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000, work: pinnedWork, now: () => CLAIM_AT,
+      log: (level, message) => lines.push(`${level} ${message}`),
+    });
+    await c.tick();
+    // The scan ends once the queue's count is spent instead of claiming the un-runnable job forever.
+    expect(jobs.offered).toHaveLength(4);
+    // Not one of those claims is reported failed: the pinned author can still run that job.
+    expect(jobs.reports).toEqual([]);
+    expect(lines.filter((line) => line.startsWith("info mesh job re-offered after a skip"))).toHaveLength(3);
+    expect(lines.filter((line) => line.startsWith("error mesh job claim cannot be released"))).toHaveLength(4);
+    // No turn ran: the worker never got a job it may run.
+    expect(t.calls).toHaveLength(0);
+  });
+
+  // lumina's review: `mustRelease` is opt-in. A work handler that hands its own claim back ("release") keeps the old
+  // behaviour on a port without `release`: the claim is reported failed, not left to expire.
+  test("a work handler's own release on a no-release port still reports the claim failed", async () => {
+    const jobs = new NoReleaseJobs();
+    const t = turn();
+    const lines: string[] = [];
+    const handler = { async run(): Promise<{ kind: "release" }> { return { kind: "release" }; } };
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github: github([review()]), runTurn: t.run,
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000, work: handler, now: () => CLAIM_AT,
+      log: (level, message) => lines.push(`${level} ${message}`),
+    });
+    await c.tick();
+    // The old behaviour, unchanged: the claim is reported failed and the tick stops there.
+    expect(jobs.reports).toEqual([{ claimId: "claim-1", report: { outcome: "failed" } }]);
+    expect(lines.some((line) => line.startsWith("error mesh job claim cannot be released"))).toBe(false);
+  });
+
   test("the skipped claim is released before the next job runs, not after it", async () => {
     const jobs = new QueueJobs();
     let releasedWhileRunning: string[] | null = null;

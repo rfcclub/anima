@@ -201,7 +201,8 @@ export class MeshJobConsumer {
   private async runWorkClaim(worker: Worker, claim: MeshClaim, job: MeshJob): Promise<boolean> {
     if (!this.options.work) {
       this.log("info", "mesh work job handed back: work jobs are not enabled here", { agent: worker.agent, claimId: claim.id });
-      await this.handBack(worker, claim);
+      // No `mustRelease`: the worker could have run this job, the consumer just cannot; a failed claim is fine here.
+      await this.handBack(worker, claim, {});
       return false;
     }
     let outcome: WorkOutcome;
@@ -217,7 +218,9 @@ export class MeshJobConsumer {
     }
     if (outcome.kind === "lease-lost") return false;
     if (outcome.kind === "release") {
-      await this.handBack(worker, claim);
+      // No `mustRelease`: the work handler chose to hand the claim back (not a not-eligible claim), so a port without
+      // `release` keeps reporting it failed, exactly as before (lumina's review).
+      await this.handBack(worker, claim, {});
       return false;
     }
     if (outcome.kind === "not-eligible") {
@@ -237,11 +240,14 @@ export class MeshJobConsumer {
   }
 
   /**
-   * Release the claim and, unless `backoff` is false, stay away from the queue for the backoff. A port without
-   * `release` reports failed, as before — except for a claim the worker may not run (`mustRelease`): a failed claim
-   * on a job pinned to another author could cost that author the work, so such a claim is never reported failed. With
-   * no `release` capability it is left to expire instead, and the missing capability is logged (anima#716, lumina's
-   * review).
+   * Release the claim and, unless `backoff` is false, stay away from the queue for the backoff.
+   *
+   * A port without `release` reports the claim failed, as before: this stays the default for every hand-back the
+   * worker itself decided on (`release`, work jobs not enabled here), so the change below is opt-in for one case only
+   * (lumina's review). `mustRelease` marks that one case — a claim the worker may *not* run because the work is pinned
+   * to another author. A failed claim recorded on such a job could cost that author the work, so it is never reported
+   * failed: with no `release` capability it is left to expire and the missing capability is logged (anima#716,
+   * lumina's review).
    */
   private async handBack(worker: Worker, claim: MeshClaim, options: { backoff?: boolean; mustRelease?: boolean } = {}): Promise<void> {
     if (options.backoff !== false) this.cooldownUntil.set(worker.agent, this.now() + (this.options.releaseBackoffMs ?? 30_000));
