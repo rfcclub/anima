@@ -38,7 +38,7 @@ export interface GitHubReader {
     headSha: string; state: "open" | "closed"; merged: boolean; title: string; body: string; author: string;
   }>;
   diff(repo: string, n: number): Promise<string>;
-  issue(repo: string, n: number): Promise<{ title: string; body: string }>;
+  issue(repo: string, n: number): Promise<{ title: string; body: string; labels?: string[] }>;
   reviews(repo: string, n: number): Promise<PullRequestReview[]>;
   /** Issue snapshot with comments; required for review-intent jobs. */
   issueState?(repo: string, n: number): Promise<IssueState>;

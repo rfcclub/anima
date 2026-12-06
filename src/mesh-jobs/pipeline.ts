@@ -23,6 +23,7 @@ import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
+import { ASSIGNED_LABEL } from "../work/approval";
 
 const DAY_MS = 24 * 3_600_000;
 /** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
@@ -317,6 +318,17 @@ async function recoverQueuedWork(
   }
 }
 
+/** Whether the issue's current labels leave it to the lane: readable, and not given directly to an agent. */
+async function issueIsLaneEligible(gh: GhRunner, repo: string, issue: number): Promise<boolean> {
+  try {
+    const raw = await gh(["api", `repos/${repo}/issues/${issue}`, "--jq", "[.labels[].name]"]);
+    const names = JSON.parse(raw) as unknown;
+    return Array.isArray(names) && names.every((name) => typeof name === "string") && !names.includes(ASSIGNED_LABEL);
+  } catch {
+    return false;
+  }
+}
+
 /** Confirm a blocked issue is still approved, not parked, and has no merged closing PR. Any incomplete response fails closed. */
 async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, digest: string, label: string): Promise<boolean> {
   const [owner, name] = repo.split("/");
@@ -333,6 +345,7 @@ async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, di
     return !parsed.errors && current?.state === "OPEN" && typeof current.body === "string" && issueDigest(current.body) === digest &&
       Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false && labels.nodes.some((entry) => entry.name === label) &&
       !labels.nodes.some((entry) => entry.name === PARKED_LABEL) &&
+      !labels.nodes.some((entry) => entry.name === ASSIGNED_LABEL) &&
       Array.isArray(prs?.nodes) && prs.pageInfo?.hasNextPage === false && prs.nodes.every((entry) => entry.merged === false);
   } catch {
     return false;
@@ -455,6 +468,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
         Number.isInteger(issue?.number) && issue.number > 0
         && (issue.labels ?? []).some((label) => label?.name === config.issueLabel)
         && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
+        && !(issue.labels ?? []).some((label) => label?.name === ASSIGNED_LABEL)
         && (config.notBefore === undefined
           || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore)));
     } catch {
@@ -507,6 +521,12 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     // issue changes the digest and is the only way to ask for a new attempt.
     if (records.some((record) => record.approvedDigest === digest)) {
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
+      continue;
+    }
+    // The list above is a snapshot; the owner may have given the issue to an agent since it was read. Read the labels
+    // again right before the first enqueue and fail closed when they cannot be read.
+    if (!(await issueIsLaneEligible(deps.gh, repo, issue.number))) {
+      log("info", "issue dispatch skipped: assigned directly or labels unreadable", { repo, issue: issue.number });
       continue;
     }
     try {
