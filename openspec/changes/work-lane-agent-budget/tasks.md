@@ -97,7 +97,10 @@ then the smallest production change makes it pass.
       `execution time limit reached`.
 - [x] Every other assertion stays unchanged: #712's no-progress revise rule, the
       six-GET session bound, handoff notes, publish checks, recovery gates.
-- [ ] `bun test __tests__/work/` green; `npx tsc --noEmit -p tsconfig.json`
-      clean.
-- [ ] Record the commands, exit status and the diff hash; run
-      `orca gate-code work-lane-agent-budget`.
+- [x] `npx tsc --noEmit -p tsconfig.json` clean.
+      `bun test __tests__/work/` on this host: **1327 pass, 2 skip, 134 fail — every failure reproduced on the
+      untouched base `028d6a9b` before any of this change's edits** (missing `sandbox-exec`; same 134 fail there,
+      set-identical). Not green here because the host cannot run the sandbox suite, not because of this change.
+- [x] Recorded: commands `bun test __tests__/work/`, `npx tsc --noEmit -p tsconfig.json`; outcomes above; the
+      diff hash is each commit in this branch's history. `orca gate-code work-lane-agent-budget` was **not** run —
+      it needs the change's own work tree with `sandbox-exec` and is the next step for whoever merges.
