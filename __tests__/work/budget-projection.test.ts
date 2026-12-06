@@ -64,3 +64,20 @@ describe("the projection reports agent budget state", () => {
     expect(two.workId).toBeTruthy();
   });
 });
+
+describe("an effort estimate is never a limit (rfcclub/anima#776)", () => {
+  test("an estimate cannot be smuggled in as a cap, so it can never gate a session", () => {
+    // The intent allows an estimate for a person deciding a budget request, but forbids it acting as a limit,
+    // a block reason or a ground for refusal. Caps reject unknown keys, which is what keeps it out of the gate.
+    expect(() => loadWorkConfig({ caps: { estimateMs: 3_600_000 } as unknown as Record<string, number> }))
+      .toThrow(/unknown work cap/);
+  });
+
+  test("a spent budget refuses on budget alone, never on an estimate", () => {
+    const config = loadWorkConfig({ author: "finn" });
+    const work = store.createWork({ repo: "example/repo", issue: 9, approvedDigest: "c".repeat(12), config }).work;
+    store.setAgentBudget("finn", 0);
+    const refused = store.reserveSession(work.workId, { jobId: "j", claimId: "c" });
+    expect(refused).toEqual({ ok: false, reason: "budget" });
+  });
+});

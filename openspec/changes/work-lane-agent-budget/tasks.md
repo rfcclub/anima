@@ -14,7 +14,7 @@ then the smallest production change makes it pass.
       Fails today on the `remaining <= 0` branch.
 - [x] RED: charging a session decrements `agent_budgets.remaining_ms` by its
       `execMs` and never sets `state = 'blocked'`.
-- [ ] RED: two reservers racing on the same agent cannot both spend the last
+- [x] RED: two reservers racing on the same agent cannot both spend the last
       grant — one reserves, one gets `{ ok: false, reason: "budget" }`, and the
       work stays in a resumable state.
 - [x] Implement: `agent_budgets` + `agent_budget_grants` tables in `migrate`;
@@ -83,7 +83,7 @@ then the smallest production change makes it pass.
       and rejects non-positive or non-integer values.
 - [x] RED: the projection reports each agent's remaining budget, open requests
       and waiting works.
-- [ ] RED: an effort estimate on an issue or work is never a cap, never a block
+- [x] RED: an effort estimate on an issue or work is never a cap, never a block
       reason, and never grounds a refusal.
 - [x] Implement: relax `checkCaps` to the new shape, add the validated budget
       config, extend the projection.
