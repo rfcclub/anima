@@ -81,6 +81,9 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     readCost: deps.readSessionCost ?? sessionCostReader(),
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
     ...(deps.baseSha ? { baseSha: deps.baseSha } : {}),
+    // Each session counts from the checkpoint the session before it left, so an earlier session's commits are never
+    // charged to this one; the first session falls back to the work base above.
+    sessionStart: (workId, sessionNo) => deps.store.sessionStartSha(workId, sessionNo),
     log: deps.log,
   });
   const recoveredSessions: Array<{ workId: string; sessionId: string; no: number }> = [];

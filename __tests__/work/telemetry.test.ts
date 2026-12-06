@@ -183,6 +183,56 @@ describe("a session leaves exactly one telemetry record (AC-1, AC-4)", () => {
     expect(logs).toEqual([]);
   });
 
+  test("each session counts only its own commits and files, from the checkpoint the session before it left", () => {
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK }).work;
+    const BASE = "b".repeat(40);
+    const CHECKPOINT = "c".repeat(40);
+    const record = createSessionTelemetryRecorder({
+      store,
+      // A tree read whose numbers depend on the base it is asked about: the work base sees the first session's one
+      // commit and one file, the first session's checkpoint sees nothing new.
+      read: (_tree, args) => {
+        const range = args[args.length - 1]!;
+        if (args[0] === "rev-list") return range.startsWith(`${BASE}..`) ? "1\n" : "0\n";
+        if (args[0] === "diff") return range.startsWith(`${BASE}..`) ? "1\t0\tsrc/a.ts\n" : "";
+        throw new Error(`unexpected git ${args.join(" ")}`);
+      },
+      baseSha: () => BASE,
+      sessionStart: (workId, no) => store.sessionStartSha(workId, no),
+    });
+
+    // Session one: from the work's base, so its own one commit and one file are its record.
+    const first = endedSession();
+    expect(record({ work, session: first, adapter: "loop", kind: "start-work" })).toMatchObject({ commits: 1, filesChanged: 1 });
+    store.recordStop({
+      sessionId: first.sessionId, workId: WORK, adapter: "loop", stopCause: "done", cessation: "proven",
+      cessationCheck: null, head: CHECKPOINT, status: "", evidence: "unavailable", trusted: true, interrupted: false,
+    });
+
+    // Session two: from session one's checkpoint, so it reports its own (empty) change set, not session one's again.
+    const second = endedSession(WORK, "loop", "c2", 30_000);
+    expect(record({ work, session: second, adapter: "loop", kind: "revise" })).toMatchObject({ commits: 0, filesChanged: 0 });
+  });
+
+  test("a session after an untrusted checkpoint reports unknown tree facts, never the whole work's", () => {
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK }).work;
+    const record = createSessionTelemetryRecorder({
+      store, read: tree(), baseSha: () => "b".repeat(40),
+      sessionStart: (workId, no) => store.sessionStartSha(workId, no),
+    });
+
+    const first = endedSession();
+    // No trusted checkpoint: the host cannot say where session two started, so it says nothing.
+    store.recordStop({
+      sessionId: first.sessionId, workId: WORK, adapter: "loop", stopCause: "done", cessation: "proven",
+      cessationCheck: null, head: "c".repeat(40), status: "", evidence: "unavailable", trusted: false, interrupted: false,
+    });
+    expect(record({ work, session: first, adapter: "loop", kind: "start-work" })).toMatchObject({ commits: 2, filesChanged: 2 });
+
+    const second = endedSession(WORK, "loop", "c2", 30_000);
+    expect(record({ work, session: second, adapter: "loop", kind: "revise" })).toMatchObject({ commits: null, filesChanged: null });
+  });
+
   test("a session ending twice still leaves one record, and the record is read back unchanged", async () => {
     const record = createSessionTelemetryRecorder({ store });
     const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK }).work;
@@ -315,9 +365,10 @@ describe("a work leaves one current outcome record (AC-2)", () => {
     expect(blocked.reason).toBe("approval changed");
     expect(blocked.sessions).toBe(1);
 
-    // Recovery: the work goes back to a runnable state and spends one more session.
+    // Recovery: the work goes back to a runnable state and spends one more session. Its blocked snapshot is stale the
+    // moment it runs again, so nothing claims the work has ended while it is in fact still going.
     store.setState(WORK, "checkpointed");
-    expect(store.getOutcomeTelemetry(WORK)!.state).toBe("blocked");
+    expect(store.getOutcomeTelemetry(WORK)).toBeNull();
     expect(store.recordSessionTelemetry(session({ sessionId: endedSession(WORK, "loop", "c2", 30_000).sessionId, no: 2, wallMs: 30_000, costUsd: 0.25 }))).toBe(true);
     store.setState(WORK, "accepted");
 
@@ -325,6 +376,51 @@ describe("a work leaves one current outcome record (AC-2)", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ state: "accepted", reason: null, sessions: 2, wallMs: 90_000 });
     expect(rows[0]!.costUsd).toBeCloseTo(0.75, 6);
+  });
+
+  test("a work that recovers from blocked is not reported blocked while it runs again", () => {
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
+    expect(store.recordSessionTelemetry(session({ sessionId: endedSession().sessionId }))).toBe(true);
+    store.setState(WORK, "blocked", "approval changed");
+    expect(store.getOutcomeTelemetry(WORK)!.state).toBe("blocked");
+    expect(readLaneReport(dbPath).outcomes.blocked).toBe(1);
+
+    // Recovery through the state choke point: the work is in review again, so the blocked snapshot no longer holds.
+    store.setState(WORK, "in-review");
+    expect(store.getOutcomeTelemetry(WORK)).toBeNull();
+    expect(store.listOutcomeTelemetry()).toEqual([]);
+    expect(readLaneReport(dbPath).outcomes.blocked).toBe(0);
+  });
+
+  test("a limit continuation and a new session each drop the stale blocked outcome too", () => {
+    // Two direct state updates bypass `setState`: a limit continuation and a session reservation. Both put the work
+    // back to runnable, so a blocked outcome left behind must go as well.
+    store.createWork({
+      repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: WORK,
+      config: loadWorkConfig({ caps: { maxSessions: 1, sessionWallMs: 1000, workWallMs: 1000 } }),
+    });
+    const reserved = store.reserveSession(WORK, { jobId: "j", claimId: "c1" }, "loop");
+    if (!reserved.ok) throw new Error(reserved.reason);
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1000, stopCause: "deadline" });
+    store.recordStop({
+      sessionId: reserved.session.sessionId, workId: WORK, adapter: "loop", stopCause: "deadline", cessation: "proven",
+      cessationCheck: null, head: HEAD, status: "", evidence: "unavailable", trusted: true, interrupted: false,
+    });
+    const spent = store.getWork(WORK)!;
+    expect(store.reserveSession(WORK, { jobId: "j2", claimId: "c2" }, "loop")).toEqual({ ok: false, reason: "sessions" });
+    expect(store.getOutcomeTelemetry(WORK)!.state).toBe("blocked");
+
+    const continued = store.continueAfterLimit({
+      workId: WORK, root: spent.root, generation: spent.generation, sessionId: reserved.session.sessionId,
+      jobType: "start-work", state: "blocked",
+    });
+    expect(continued!.state).toBe("checkpointed");
+    expect(store.getOutcomeTelemetry(WORK)).toBeNull();
+    expect(readLaneReport(dbPath).outcomes.blocked).toBe(0);
+
+    // The next reservation is a fresh run of the same work: still no stale outcome while it runs.
+    expect(store.reserveSession(WORK, { jobId: "j3", claimId: "c3" }, "loop").ok).toBe(true);
+    expect(store.getOutcomeTelemetry(WORK)).toBeNull();
   });
 
   test("a session whose telemetry write failed still counts, with its cost from the cost ledger", () => {
@@ -372,6 +468,31 @@ describe("a work leaves one current outcome record (AC-2)", () => {
     const report = readLaneReport(dbPath);
     expect(report.outcomes).toMatchObject({ accepted: 0, blocked: 0, closed: 1 });
     expect(report.perAuthor.find((a) => a.key === "finn")!.works).toBe(1);
+  });
+
+  test("an outcome record that cannot be written is logged and the work transition stands", () => {
+    // A work store whose outcome table refuses every write: the failure must leave a diagnostic, not vanish.
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
+    store.close();
+    const raw = new Database(dbPath);
+    raw.run("CREATE TRIGGER refuse_outcomes BEFORE INSERT ON work_outcomes BEGIN SELECT RAISE(ABORT, 'outcome write refused'); END");
+    raw.run("CREATE TRIGGER refuse_outcome_updates BEFORE UPDATE ON work_outcomes BEGIN SELECT RAISE(ABORT, 'outcome write refused'); END");
+    raw.close();
+    const logs: string[] = [];
+    store = WorkStore.open(dbPath, {
+      rootBase: root, now: () => clock, log: (level, message) => logs.push(`${level} ${message}`),
+    });
+
+    // The transition is unchanged: the work is accepted and its state event is written.
+    store.setState(WORK, "accepted");
+    expect(store.getWork(WORK)!.state).toBe("accepted");
+    expect(store.listEvents(WORK).some((e) => e.kind === "state")).toBe(true);
+    expect(store.getOutcomeTelemetry(WORK)).toBeNull();
+    expect(logs).toContain("error work outcome telemetry could not be written");
+
+    // The closed-outcome path reports the failure to its caller and logs it too.
+    expect(store.recordClosedOutcome(WORK, "pull request closed without merge")).toBe(false);
+    expect(logs.filter((line) => line === "error work outcome telemetry could not be written")).toHaveLength(2);
   });
 
   test("a blocked reason is a bounded code, never raw error or model text", () => {

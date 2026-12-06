@@ -191,7 +191,11 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
   const { config, log } = input;
   // The outcome totals fall back to the cost ledger for any session whose telemetry row is missing, so a failed
   // telemetry write never shrinks a work's recorded cost (rfcclub/anima#715).
-  const store = WorkStore.open(undefined, { readSessionCost: sessionCostReader() });
+  const store = WorkStore.open(undefined, {
+    readSessionCost: sessionCostReader(),
+    // A telemetry write that does not land is reported here and nowhere else: the work's own transition stands.
+    log,
+  });
   const sessionStore = new SessionStore(join(defaultStateDir(), "sessions.db"));
   const sessionManager = new SessionManager({ store: sessionStore, maxTokens: 200_000 });
   const loader = new AgentLoader({ roomsDir: defaultRoomsDir() });

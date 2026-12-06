@@ -95,6 +95,12 @@ export interface SessionTelemetryDeps {
   read?: TreeRead;
   /** The commit the work branched from; `null` when the host has no trusted record of it. */
   baseSha?: (work: WorkRecord) => string | null;
+  /**
+   * The commit a session started from: the trusted stop head of the session before it, so each session counts only
+   * its own commits and files (rfcclub/anima#715). `{ ok: true, sha: null }` means the work's own base; `{ ok: false }`
+   * means that boundary cannot be trusted, and the session records no tree facts rather than the whole work's.
+   */
+  sessionStart?: (workId: string, sessionNo: number) => { ok: true; sha: string | null } | { ok: false };
   log?: ConsumerLog;
 }
 
@@ -113,7 +119,7 @@ export function createSessionTelemetryRecorder(
       const started = Date.parse(input.session.startedAt);
       const ended = input.session.endedAt ? Date.parse(input.session.endedAt) : Date.now();
       const wallMs = Number.isFinite(started) && Number.isFinite(ended) ? Math.max(0, ended - started) : 0;
-      const diff = treeDiff(deps, input.work);
+      const diff = treeDiff(deps, input.work, input.session.no);
       const record: SessionTelemetry = {
         sessionId: input.session.sessionId,
         workId: input.work.workId,
@@ -164,12 +170,20 @@ function safeCost(
   }
 }
 
-/** Commits and changed paths from the recorded base to the current head; names are counted, never stored. */
-function treeDiff(deps: SessionTelemetryDeps, work: WorkRecord): { commits: number | null; files: number } | null {
+/**
+ * Commits and changed paths this session added, from its own starting point to the current head; names are counted,
+ * never stored. The starting point is the trusted stop head of the previous session, so the first session's work is
+ * never re-charged to every later one; when that boundary cannot be trusted the diff is unknown, not cumulative.
+ */
+function treeDiff(
+  deps: SessionTelemetryDeps, work: WorkRecord, sessionNo: number,
+): { commits: number | null; files: number } | null {
   if (!deps.read) return null;
   let base: string | null;
   try {
-    base = deps.baseSha?.(work) ?? null;
+    const boundary = deps.sessionStart?.(work.workId, sessionNo);
+    if (boundary && !boundary.ok) return null;
+    base = boundary?.sha ?? deps.baseSha?.(work) ?? null;
   } catch {
     return null;
   }

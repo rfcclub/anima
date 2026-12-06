@@ -198,6 +198,11 @@ export interface StoreOptions {
    * Absent, an unrecorded session contributes no cost, exactly as an unobserved fact.
    */
   readSessionCost?: (workId: string, sessionNo: number) => { costUsd: number } | null;
+  /**
+   * Where a telemetry write failure is reported. Telemetry never fails a transition or a session, so a write that
+   * does not land would otherwise be invisible: the caller's result is unchanged and only this log records the loss.
+   */
+  log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
 }
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -382,11 +387,13 @@ export class WorkStore {
   private readonly now: () => number;
   private readonly rootBase: string;
   private readonly readSessionCost: ((workId: string, sessionNo: number) => { costUsd: number } | null) | null;
+  private readonly log: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
 
   private constructor(private readonly db: Database, options: StoreOptions) {
     this.now = options.now ?? Date.now;
     this.rootBase = options.rootBase ?? process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
     this.readSessionCost = options.readSessionCost ?? null;
+    this.log = options.log ?? (() => {});
     this.migrate();
   }
 
@@ -642,18 +649,52 @@ export class WorkStore {
     this.db.run("UPDATE works SET state = ?, blocked_reason = ?, updated_at = ? WHERE work_id = ?", [state, reason, this.stamp(), workId]);
     this.writeEvent(workId, "state", { state, reason });
     // Telemetry (rfcclub/anima#715) rides along the one transition choke point. It is additive and never affects the
-    // transition: a failure here is invisible to the caller, and a later transition replaces the stored outcome.
+    // transition: a failure is logged and the caller's result is unchanged, and a later transition replaces the row.
     try {
       this.recordOutcomeIfTerminal(workId, state, reason);
-    } catch {
-      /* telemetry never fails a state change */
+    } catch (error) {
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, error);
     }
   }
 
-  /** The outcome of a work that has ended, or nothing while it runs; a later end replaces the stored row. */
+  /**
+   * The outcome of a work that has ended, or nothing while it runs. A terminal state writes the current row; a
+   * transition back to a nonterminal state (a recovery) removes an earlier terminal row, so a work that runs again
+   * is never reported as ended. Only `running`/`checkpointed`/`in-review`/`revising`/`queued` clear it: an accepted
+   * work has ended for good and keeps its record.
+   */
   private recordOutcomeIfTerminal(workId: string, state: WorkState, reason: string | null): void {
-    if (state !== "accepted" && state !== "blocked") return;
-    this.recordEndedOutcome(workId, state, reason);
+    if (state === "closed") return;
+    if (state !== "accepted" && state !== "blocked") {
+      this.clearOutcome(workId);
+      return;
+    }
+    if (!this.recordEndedOutcome(workId, state, reason)) {
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, null);
+    }
+  }
+
+  /**
+   * Removes the outcome row of a work that is running again. A `closed` row is final (the pull request closed
+   * without merge) and is kept: only a stale `blocked` snapshot is cleared by a recovery. Never throws.
+   */
+  private clearOutcome(workId: string): void {
+    try {
+      this.db.run("DELETE FROM work_outcomes WHERE work_id = ? AND state = 'blocked'", [workId]);
+    } catch (error) {
+      this.logTelemetryFailure("work outcome telemetry could not be cleared", workId, error);
+    }
+  }
+
+  /** Reports a telemetry write that did not land. Never throws: a log is all a failed record can leave behind. */
+  private logTelemetryFailure(message: string, workId: string, error: unknown): void {
+    try {
+      this.log("error", message, {
+        workId, ...(error === null ? {} : { error: error instanceof Error ? error.message : String(error) }),
+      });
+    } catch {
+      /* a logger that throws must not fail the transition either */
+    }
   }
 
   /**
@@ -663,8 +704,11 @@ export class WorkStore {
    */
   recordClosedOutcome(workId: string, reason: string | null): boolean {
     try {
-      return this.recordEndedOutcome(workId, "closed", reason);
-    } catch {
+      if (this.recordEndedOutcome(workId, "closed", reason)) return true;
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, null);
+      return false;
+    } catch (error) {
+      this.logTelemetryFailure("work outcome telemetry could not be written", workId, error);
       return false;
     }
   }
@@ -785,6 +829,8 @@ export class WorkStore {
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [no, w.generation + 1, this.stamp(), workId],
       );
+      // A work that starts a session is running again: a blocked outcome left by an earlier attempt is stale.
+      this.clearOutcome(workId);
       this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs });
       return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
     })();
@@ -868,6 +914,24 @@ export class WorkStore {
     return r ? toStop(r) : null;
   }
 
+  /**
+   * The commit a session started from (rfcclub/anima#715): the trusted stop head of the session just before it, so a
+   * session's commits and files are its own and not every earlier session's again. The first session has no earlier
+   * stop, so the caller supplies the work's recorded base. `null` when the boundary cannot be established: an earlier
+   * session with no trusted checkpoint means the session's own start is unknown, and unknown is reported, not a guess.
+   */
+  sessionStartSha(workId: string, sessionNo: number): { ok: true; sha: string | null } | { ok: false } {
+    if (sessionNo <= 1) return { ok: true, sha: null };
+    const previous = this.db
+      .query("SELECT session_id FROM work_sessions WHERE work_id = ? AND no = ?")
+      .get(workId, sessionNo - 1) as { session_id: string } | null;
+    if (!previous) return { ok: false };
+    const stop = this.getStop(previous.session_id);
+    // A stop that is untrusted, interrupted or carries no commit id leaves no usable boundary.
+    if (!stop || !stop.trusted || stop.interrupted || !/^[0-9a-f]{40}$/i.test(stop.head)) return { ok: false };
+    return { ok: true, sha: stop.head.toLowerCase() };
+  }
+
   /** The work's latest ended session, whether or not it has a stop record. */
   latestEndedSession(workId: string): SessionRecord | null {
     const r = this.db.query("SELECT * FROM work_sessions WHERE work_id = ? AND ended_at IS NOT NULL ORDER BY no DESC LIMIT 1").get(workId) as Row | null;
@@ -945,6 +1009,8 @@ export class WorkStore {
           caps.maxSessions <= work.sessionsUsed || this.wallSpent(work, caps.workWallMs)) return null;
       this.db.run("UPDATE works SET state = 'checkpointed', blocked_reason = NULL, caps_json = ?, updated_at = ? WHERE work_id = ?",
         [JSON.stringify(caps), this.stamp(), work.workId]);
+      // The work runs again, so its earlier blocked outcome is stale: clear it on this direct transition too.
+      this.clearOutcome(work.workId);
       this.writeEvent(work.workId, "limit-continuation", { n: continuations.length + 1, stopCause: latest.stopCause,
         sessionId: latest.sessionId, baseCaps, previousCaps: work.caps, caps });
       return this.mustGet(work.workId);
@@ -1017,6 +1083,8 @@ export class WorkStore {
         "UPDATE works SET state = 'checkpointed', blocked_reason = NULL, caps_json = ?, updated_at = ? WHERE work_id = ?",
         [JSON.stringify(caps), this.stamp(), work.workId],
       );
+      // Operator recovery puts the work back to runnable: its blocked outcome no longer describes it.
+      this.clearOutcome(work.workId);
       this.writeEvent(work.workId, "operator-recovery", {
         previousReason: work.blockedReason, previousCaps: work.caps, caps, base: input.base,
         removedGenerated,
