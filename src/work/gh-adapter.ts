@@ -38,6 +38,11 @@ function parseList(text: string): any[] {
 }
 
 function toPr(raw: any, repo: string): PullRequestInfo {
+  if (!raw || (raw.state !== "open" && raw.state !== "closed") ||
+      (raw.merged_at !== null && (typeof raw.merged_at !== "string" ||
+        !Number.isFinite(Date.parse(raw.merged_at)) || raw.state !== "closed"))) {
+    throw new Error("GitHub returned an incomplete pull request state");
+  }
   return {
     repo: String(raw.base?.repo?.full_name ?? repo),
     number: Number(raw.number),

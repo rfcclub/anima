@@ -15,7 +15,7 @@ import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/
 import { issueDigest12 } from "../../src/work/approval";
 import type { PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
 import type { GitHubReader, JobsPort } from "../../src/mesh-jobs/consumer";
-import type { MeshClaim, MeshJob } from "../../src/mesh-jobs/client";
+import type { MeshClaim, MeshJob, MeshJobDetails } from "../../src/mesh-jobs/client";
 
 const BODY = "Intent body v1";
 const DIGEST = issueDigest12(BODY);
@@ -45,10 +45,28 @@ class Gh implements WorkGitHub {
 
 class Mesh implements MeshEnqueuer {
   byKey = new Map<string, { id: string; input: Record<string, any> }>();
+  readonly producer = "owner@mesh";
   async enqueue(input: Record<string, any>) {
     let job = this.byKey.get(input.idempotencyKey);
     if (!job) { job = { id: `job-${this.byKey.size + 1}`, input }; this.byKey.set(input.idempotencyKey, job); }
     return { id: job.id };
+  }
+  async getJob(id: string): Promise<MeshJobDetails> {
+    const job = [...this.byKey.values()].find((entry) => entry.id === id);
+    if (!job) throw new Error("job not found");
+    return {
+      id, enqueuer: this.producer, type: job.input.type, target: job.input.target,
+      slots: job.input.slots, eligible: job.input.eligible, excluded: job.input.excluded,
+      state: "queued", expiresAt: job.input.expiresAt, createdAt: 1_000_000,
+      claims: [], workRef: job.input.workRef,
+    };
+  }
+  retrySession() {
+    return {
+      enqueuer: this.producer,
+      getJob: (id: string) => this.getJob(id),
+      enqueue: (input: Record<string, unknown>) => this.enqueue(input),
+    };
   }
   async confirm() {}
   jobs(type: string) { return [...this.byKey.values()].filter((j) => j.input.type === type); }
@@ -128,6 +146,8 @@ test("a revise session that did push a new commit goes back to review on the new
   await handler([DONE]).run({ worker: "finn", ...claimAndJob("start-work", 1) });
   github.reviewList = [{ id: 1, state: "CHANGES_REQUESTED", commitId: HEAD1, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "https://github.com/rfcclub/anima/pull/12#pullrequestreview-1", submittedAt: "2026-10-22T13:00:00Z" }];
   await reconciler.tick();
+  expect(mesh.jobs("revise").length).toBe(1);
+  expect(store.getWork(WORK_ID)!.state).toBe("revising");
   const outcome = await handler([DONE], () => { github.current = { ...github.current, headSha: HEAD2 }; })
     .run({ worker: "finn", ...claimAndJob("revise", 2) });
   expect(outcome).toMatchObject({ kind: "report", report: { outcome: "done" } });

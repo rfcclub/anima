@@ -18,6 +18,7 @@ import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from 
 import { isCleanStopStatus } from "./generated-excludes";
 import type { QuarantinedFile } from "./quarantine";
 import { rereviewNoticeKey } from "./rereview";
+import type { ReviewerChoice } from "./review-assignees";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -53,10 +54,18 @@ export interface OutboxEntry {
   workId: string;
   purpose: "review" | "revise" | "confirm" | "contact" | "owner-notice";
   payload: unknown;
-  status: "pending" | "done";
+  status: "pending" | "done" | "superseded";
   attempts: number;
   retryAt: number;
   lastError: string | null;
+}
+
+/** One Mesh deduplication namespace, durably pinned before a dispatch. */
+export interface DispatchBinding {
+  version: 1;
+  producer: string;
+  key: string;
+  jobId?: string;
 }
 
 export interface SessionRecord {
@@ -999,28 +1008,140 @@ export class WorkStore {
     this.writeEvent(workId, "pull-request", { number: pr.number, head: pr.head });
   }
 
+  /** Apply terminal PR evidence only while the observed work snapshot is still current. */
+  settleObservedWork(
+    expected: WorkRecord,
+    pr: { number: number; head: string },
+    decision: { kind: "blocked"; reason: string } | { kind: "accepted"; approvals: number[] },
+  ): boolean {
+    return this.db.transaction(() => {
+      const current = this.getWork(expected.workId);
+      if (!current || current.generation !== expected.generation || current.state !== expected.state ||
+          current.prNumber !== expected.prNumber || current.prHead !== expected.prHead) return false;
+
+      if (decision.kind === "blocked") {
+        this.setState(expected.workId, "blocked", decision.reason);
+        this.writeEvent(expected.workId, "not-accepted", { reason: decision.reason, number: pr.number });
+      } else {
+        this.setState(expected.workId, "accepted");
+        this.writeEvent(expected.workId, "accepted", { number: pr.number, head: pr.head, approvals: decision.approvals });
+        const jobIds = this.listEvents(expected.workId)
+          .filter((event) => event.kind === "job-reported")
+          .map((event) => (event.detail as { jobId?: string }).jobId)
+          .filter((id): id is string => typeof id === "string");
+        this.enqueueOutbox({ key: `confirm:${expected.workId}`, workId: expected.workId, purpose: "confirm", payload: { jobIds: [...new Set(jobIds)] } });
+      }
+      return true;
+    }).immediate();
+  }
+
+  /** Commit the verified head and its review intent together, retiring superseded pending dispatches. */
+  recordReviewHead(work: WorkRecord, pr: { number: number; head: string; url: string }, reopen: boolean): boolean {
+    return this.db.transaction(() => {
+      const current = this.getWork(work.workId);
+      if (!current || current.generation !== work.generation || current.state !== work.state ||
+          current.prNumber !== work.prNumber || current.prHead !== work.prHead) return false;
+
+      const head = pr.head.toLowerCase();
+      const moved = current.prNumber === pr.number && current.prHead !== null &&
+        current.prHead.toLowerCase() !== head;
+      if (current.prNumber !== pr.number || current.prHead !== head || current.prUrl !== pr.url) {
+        this.recordPullRequest(work.workId, { ...pr, head });
+      }
+      if (reopen) this.setState(work.workId, "in-review");
+      const retired: string[] = [];
+      for (const entry of this.listOutbox(work.workId)) {
+        if (entry.status !== "pending" || entry.purpose === "confirm") continue;
+        const target = entry.payload as { number?: number; head?: string } | null;
+        if (target?.number !== pr.number || typeof target.head !== "string" || target.head.toLowerCase() === head) continue;
+        this.completeOutbox(entry.key, "superseded");
+        retired.push(entry.key);
+      }
+      if (retired.length) this.writeEvent(work.workId, "head-jobs-retired", { head, keys: retired });
+      const legacyKey = `review:work:${work.workId}:${pr.number}@${head}`;
+      const previous = this.listOutbox(work.workId).filter((entry) => {
+        const target = entry.payload as { number?: number; head?: string } | null;
+        return entry.purpose === "review" && target?.number === pr.number &&
+          typeof target.head === "string" && target.head.toLowerCase() === head;
+      }).at(-1);
+      if (!previous) {
+        this.enqueueOutbox({
+          key: `review:${work.workId}:${pr.number}@${head}`, workId: work.workId, purpose: "review",
+          payload: { repo: work.repo, number: pr.number, head, bindingVersion: 1 },
+        });
+      } else if (moved || previous.status === "superseded") {
+        const payload = previous.payload as {
+          bindingVersion?: number; dispatchBinding?: DispatchBinding; previousBinding?: DispatchBinding;
+          previousUnknown?: boolean; previousUnsent?: boolean; dispatchKey?: string; previousDispatchKey?: string;
+          assignment?: unknown; skipped?: unknown;
+        };
+        const previousBinding = payload.dispatchBinding ?? payload.previousBinding;
+        const previousUnknown = payload.bindingVersion !== 1 || payload.previousUnknown === true;
+        this.enqueueOutbox({
+          key: `review:${work.workId}:${pr.number}@${head}:return:${randomBytes(12).toString("hex")}`,
+          workId: work.workId, purpose: "review",
+          payload: { repo: work.repo, number: pr.number, head, bindingVersion: 1,
+            previousDispatchKey: payload.dispatchKey ?? payload.previousDispatchKey ?? legacyKey,
+            ...(previousBinding ? { previousBinding } : {}),
+            ...(previousBinding && Array.isArray(payload.assignment) ? { assignment: payload.assignment } : {}),
+            ...(previousBinding && Array.isArray(payload.skipped) ? { skipped: payload.skipped } : {}),
+            ...(previousUnknown ? { previousUnknown: true } : !previousBinding ? { previousUnsent: true } : {}),
+          },
+        });
+      }
+      return true;
+    }).immediate();
+  }
+
   setStartJob(workId: string, jobId: string): void {
     this.db.run("UPDATE works SET start_job_id = COALESCE(start_job_id, ?), updated_at = ? WHERE work_id = ?", [jobId, this.stamp(), workId]);
   }
 
-  /** Returns false when an operation with this key already exists (done or pending). */
+  /** A superseded, unsent operation may become current again if the pull request returns to its head. */
   enqueueOutbox(entry: { key: string; workId: string; purpose: OutboxEntry["purpose"]; payload: unknown }): boolean {
     const r = this.db.run(
-      "INSERT OR IGNORE INTO work_outbox (key, work_id, purpose, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+      `INSERT INTO work_outbox (key, work_id, purpose, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)
+       ON CONFLICT(key) DO UPDATE SET status = 'pending', attempts = 0, retry_at = 0, last_error = NULL, done_at = NULL,
+         payload_json = CASE WHEN work_outbox.purpose = excluded.purpose AND work_outbox.purpose IN ('review', 'revise')
+           THEN json_set(json_patch(work_outbox.payload_json,
+             json_remove(excluded.payload_json, '$.bindingVersion', '$.dispatchBinding', '$.previousBinding',
+               '$.previousDispatchKey', '$.previousUnknown', '$.previousUnsent')),
+             '$.previousDispatchKey', COALESCE(json_extract(work_outbox.payload_json, '$.previousDispatchKey'),
+               CASE WHEN work_outbox.purpose = 'review' THEN json_extract(work_outbox.payload_json, '$.dispatchBinding.key') END))
+           ELSE excluded.payload_json END
+       WHERE work_outbox.status = 'superseded'`,
       [entry.key, entry.workId, entry.purpose, JSON.stringify(redact(entry.payload)), this.stamp()],
     );
     return r.changes > 0;
   }
 
+  /** Do not race a head's pending review or another backfill while reserving a replacement slot. */
+  enqueueReviewBackfill(expected: WorkRecord, entry: { key: string; payload: unknown }): boolean {
+    return this.db.transaction(() => {
+      const current = this.getWork(expected.workId);
+      if (!current || current.generation !== expected.generation || current.state !== expected.state ||
+          !["in-review", "revising"].includes(current.state) || current.prNumber !== expected.prNumber ||
+          current.prHead?.toLowerCase() !== expected.prHead?.toLowerCase()) return false;
+      const pending = this.listOutbox(expected.workId).some((item) => {
+        const target = item.payload as { number?: number; head?: string } | null;
+        return item.purpose === "review" && item.status === "pending" &&
+          target?.number === current.prNumber && target.head?.toLowerCase() === current.prHead?.toLowerCase();
+      });
+      if (pending) return false;
+      return this.enqueueOutbox({ key: entry.key, payload: entry.payload, workId: expected.workId, purpose: "review" });
+    }).immediate();
+  }
+
   /**
    * Replace a still-pending operation's payload (rfcclub/anima#736). The review job's chosen reviewers are written
    * here before the enqueue is attempted, so a retry sends the same eligible list the queue may already hold.
-   * Returns false when the entry is gone or already done: an operation that crossed the boundary is never rewritten.
+   * The expected payload fences a concurrent dispatch binding or assignment made after the caller read the row.
+   * A gone, changed, or completed entry is never rewritten.
    */
-  setOutboxPayload(key: string, payload: unknown): boolean {
+  setOutboxPayload(key: string, expected: unknown, payload: unknown): boolean {
     const r = this.db.run(
-      "UPDATE work_outbox SET payload_json = ? WHERE key = ? AND status = 'pending'",
-      [JSON.stringify(redact(payload)), key],
+      "UPDATE work_outbox SET payload_json = ? WHERE key = ? AND status = 'pending' AND payload_json = ?",
+      [JSON.stringify(redact(payload)), key, JSON.stringify(redact(expected))],
     );
     return r.changes > 0;
   }
@@ -1033,8 +1154,107 @@ export class WorkStore {
     return (this.db.query("SELECT * FROM work_outbox WHERE work_id = ? ORDER BY created_at, rowid").all(workId) as Row[]).map(toOutbox);
   }
 
-  completeOutbox(key: string): void {
-    this.db.run("UPDATE work_outbox SET status = 'done', done_at = ?, last_error = NULL WHERE key = ?", [this.stamp(), key]);
+  /** Compare-and-swap a dispatch binding without losing a concurrent head transition. */
+  setDispatchBinding(key: string, expected: DispatchBinding | undefined, binding: DispatchBinding, allowSuperseded = false): boolean {
+    const row = this.db.query("SELECT * FROM work_outbox WHERE key = ? AND purpose IN ('review', 'revise')").get(key) as Row | null;
+    if (!row || (row.status !== 'pending' && !(allowSuperseded && row.status === 'superseded'))) return false;
+    const payload = toOutbox(row).payload as Record<string, unknown>;
+    if (payload.bindingVersion !== 1 || JSON.stringify(payload.dispatchBinding ?? undefined) !== JSON.stringify(expected)) return false;
+    return this.db.run(
+      "UPDATE work_outbox SET payload_json = ? WHERE key = ? AND status = ? AND payload_json = ?",
+      [JSON.stringify(redact({ ...payload, dispatchBinding: binding })), key, row.status as string, row.payload_json as string],
+    ).changes > 0;
+  }
+
+  /** Save the effective Mesh key only if no competing sender has advanced this pending row. */
+  setPendingReviewDispatchKey(key: string, dispatchKey: string, expectedDispatchKey: string | undefined): boolean {
+    const row = this.db.query("SELECT * FROM work_outbox WHERE key = ? AND purpose = 'review' AND status = 'pending'").get(key) as Row | null;
+    if (!row) return false;
+    const payload = toOutbox(row).payload as Record<string, unknown>;
+    if (payload.dispatchKey !== expectedDispatchKey) return false;
+    return this.db.run(
+      "UPDATE work_outbox SET payload_json = ? WHERE key = ? AND purpose = 'review' AND status = 'pending' AND payload_json = ?",
+      [JSON.stringify(redact({ ...payload, dispatchKey })), key, row.payload_json as string],
+    ).changes > 0;
+  }
+
+  completeOutbox(key: string, status: "done" | "superseded" = "done"): void {
+    this.db.run("UPDATE work_outbox SET status = ?, done_at = ?, last_error = NULL WHERE key = ? AND status = 'pending'", [status, this.stamp(), key]);
+  }
+
+  /** Record and finish a review only if its work and outbox entry survived the gateway read. */
+  completeVerifiedReview(input: {
+    expected: WorkRecord; eventSeq: number; key: string; target: { repo: string; number: number; head: string };
+    expectedPayload: unknown;
+    binding: DispatchBinding; assignment?: ReviewerChoice; authorMeshId: string | null; authorLogin: string | null;
+  }): boolean {
+    return this.db.transaction(() => {
+      const { expected, eventSeq, key, target, binding, assignment } = input;
+      const current = this.getWork(expected.workId);
+      if (!binding.jobId || !current || current.generation !== expected.generation || current.state !== expected.state ||
+          current.repo !== expected.repo || current.author !== expected.author || current.approvedDigest !== expected.approvedDigest ||
+          current.repo.toLowerCase() !== target.repo.toLowerCase() || current.prNumber !== target.number ||
+          current.prHead?.toLowerCase() !== target.head.toLowerCase() ||
+          (this.listEvents(expected.workId).at(-1)?.seq ?? 0) !== eventSeq) return false;
+      const entry = this.listOutbox(expected.workId).find((candidate) => candidate.key === key);
+      const payload = entry?.payload as {
+        repo?: string; number?: number; head?: string; bindingVersion?: number; dispatchBinding?: DispatchBinding;
+        assignment?: ReviewerChoice["chosen"]; skipped?: ReviewerChoice["skipped"];
+      } | undefined;
+      if (entry?.status !== "pending" || entry.purpose !== "review" ||
+          JSON.stringify(entry.payload) !== JSON.stringify(redact(input.expectedPayload)) ||
+          payload?.repo?.toLowerCase() !== target.repo.toLowerCase() || payload.number !== target.number ||
+          payload.head?.toLowerCase() !== target.head.toLowerCase() || payload.bindingVersion !== 1 ||
+          JSON.stringify(payload.dispatchBinding) !== JSON.stringify(binding) ||
+          (assignment && (JSON.stringify(payload.assignment) !== JSON.stringify(assignment.chosen) ||
+            JSON.stringify(payload.skipped ?? []) !== JSON.stringify(assignment.skipped)))) return false;
+      this.recordRereviewJob({
+        jobId: binding.jobId, repo: target.repo, number: target.number, head: target.head,
+        authorMeshId: input.authorMeshId, authorLogin: input.authorLogin,
+      });
+      const recorded = this.listEvents(expected.workId).some((event) =>
+        event.kind === "review-assignment" && (event.detail as { key?: string } | null)?.key === key);
+      if (assignment && !recorded) this.writeEvent(expected.workId, "review-assignment", {
+        head: target.head, number: target.number, chosen: assignment.chosen, skipped: assignment.skipped,
+        key, jobId: binding.jobId,
+      });
+      this.completeOutbox(key);
+      return true;
+    }).immediate();
+  }
+
+  /** Record a verified revision and complete only the outbox operation that requested it. */
+  completeVerifiedRevision(
+    expected: WorkRecord,
+    key: string,
+    target: { repo: string; number: number; head: string },
+    binding: DispatchBinding,
+  ): boolean {
+    return this.db.transaction(() => {
+      const current = this.getWork(expected.workId);
+      if (!binding.jobId || !current || current.generation !== expected.generation || current.state !== expected.state ||
+          current.repo !== expected.repo || current.approvedDigest !== expected.approvedDigest ||
+          current.repo.toLowerCase() !== target.repo.toLowerCase() || current.prNumber !== target.number ||
+          current.prHead?.toLowerCase() !== target.head.toLowerCase()) return false;
+      const entry = this.listOutbox(expected.workId).find((candidate) => candidate.key === key);
+      const payload = entry?.payload as {
+        repo?: string; number?: number; head?: string; bindingVersion?: number; dispatchBinding?: DispatchBinding;
+      } | undefined;
+      if (entry?.status !== "pending" || entry.purpose !== "revise" ||
+          payload?.repo?.toLowerCase() !== target.repo.toLowerCase() || payload.number !== target.number ||
+          payload.head?.toLowerCase() !== target.head.toLowerCase() || payload.bindingVersion !== 1 ||
+          JSON.stringify(payload.dispatchBinding) !== JSON.stringify(binding)) return false;
+      const recorded = this.listEvents(expected.workId).some((event) => {
+        const detail = event.detail as { jobId?: string; head?: string } | null;
+        return event.kind === "revise-dispatched" && detail?.jobId === binding.jobId &&
+          detail?.head?.toLowerCase() === target.head.toLowerCase();
+      });
+      if (!recorded) this.writeEvent(expected.workId, "revise-dispatched", {
+        jobId: binding.jobId, head: target.head, number: target.number,
+      });
+      this.completeOutbox(key);
+      return true;
+    }).immediate();
   }
 
   retryOutbox(key: string, retryAtMs: number, error: string): void {

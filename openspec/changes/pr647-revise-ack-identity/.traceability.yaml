@@ -1,0 +1,21 @@
+scenarios:
+  - scenario: acknowledge-only-the-matching-revise-job-a-job-for-an-earlier-pull-request-is-returned
+    test: __tests__/work/reconciler.test.ts
+    assertion: "current-head reconciliation > a replacement PR at the same head cannot claim the earlier PR's revision"
+    status: passing
+  - scenario: acknowledge-only-the-matching-revise-job-a-matching-job-is-returned
+    test: __tests__/work/reconciler.test.ts
+    assertion: 'current-head reconciliation > a lost revision response is recovered only within the recorded producer namespace'
+    status: passing
+  - scenario: acknowledge-only-the-matching-revise-job-the-job-cannot-temporarily-be-read
+    test: __tests__/work/reconciler.test.ts
+    assertion: 'current-head reconciliation > a revision lookup that temporarily fails recovers using the pinned job'
+    status: passing
+  - scenario: acknowledge-only-the-matching-revise-job-the-job-is-inconsistent
+    test: __tests__/work/reconciler.test.ts
+    assertion: 'current-head reconciliation > a returned revision with an inconsistent work reference remains pending'
+    status: passing
+  - scenario: acknowledge-only-the-matching-revise-job-the-outbox-target-changes-during-lookup
+    test: __tests__/work/reconciler.test.ts
+    assertion: 'current-head reconciliation > a replacement outbox entry is not completed by an earlier revision lookup'
+    status: passing

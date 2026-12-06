@@ -97,13 +97,108 @@ describe("reconciler acceptance", () => {
     return { github, mesh, reconciler };
   }
 
+  test("a checkpointed work accepts an approved merged PR and stops observing it", async () => {
+    const { github, mesh, reconciler } = rig();
+    store.setState(workId, "checkpointed");
+    github.current = pr({ state: "closed", merged: true });
+    github.list = [rev()];
+    let lookups = 0;
+    const read = github.pullRequest.bind(github);
+    github.pullRequest = async () => { lookups++; return read(); };
+    await reconciler.tick();
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("accepted");
+    expect(mesh.confirmed).toEqual(["job-start", "job-revise"]);
+    expect(lookups).toBe(1);
+  });
+
+  test("a checkpointed work blocks an unapproved merged PR and stops observing it", async () => {
+    const { github, mesh, reconciler } = rig();
+    store.setState(workId, "checkpointed");
+    github.current = pr({ state: "closed", merged: true });
+    let lookups = 0;
+    const read = github.pullRequest.bind(github);
+    github.pullRequest = async () => { lookups++; return read(); };
+    await reconciler.tick();
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(store.getWork(workId)!.blockedReason).toContain("needs reconciliation");
+    expect(mesh.confirmed).toEqual([]);
+    expect(lookups).toBe(1);
+  });
+
+  test("a checkpointed work blocks a PR closed without merge and stops observing it", async () => {
+    const { github, mesh, reconciler } = rig();
+    store.setState(workId, "checkpointed");
+    github.current = pr({ state: "closed", merged: false });
+    let lookups = 0;
+    const read = github.pullRequest.bind(github);
+    github.pullRequest = async () => { lookups++; return read(); };
+    await reconciler.tick();
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(store.getWork(workId)!.blockedReason).toContain("closed without merge");
+    expect(mesh.confirmed).toEqual([]);
+    expect(lookups).toBe(1);
+  });
+
+  test("checkpointed settlement does not overwrite a work resumed during the review lookup", async () => {
+    const { github, mesh, reconciler } = rig();
+    store.setState(workId, "checkpointed");
+    github.current = pr({ state: "closed", merged: true });
+    let reviewReads = 0;
+    github.reviews = async () => {
+      reviewReads++;
+      store.setState(workId, "running");
+      return [rev()];
+    };
+    await reconciler.tick();
+    expect(reviewReads).toBe(1);
+    expect(store.getWork(workId)!.state).toBe("running");
+    expect(mesh.confirmed).toEqual([]);
+  });
+
+  test("checkpointed settlement does not overwrite a changed recorded head", async () => {
+    const { github, mesh, reconciler } = rig();
+    store.setState(workId, "checkpointed");
+    github.current = pr({ state: "closed", merged: true });
+    github.reviews = async () => {
+      store.recordPullRequest(workId, { number: 12, head: OLD, url: "https://github.com/rfcclub/anima/pull/12" });
+      return [rev()];
+    };
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("checkpointed");
+    expect(store.getWork(workId)!.prHead).toBe(OLD);
+    expect(mesh.confirmed).toEqual([]);
+
+    // Once the concurrent change stops, a fresh observation can settle the merged pull request.
+    github.reviews = async () => [rev()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("accepted");
+    expect(mesh.confirmed).toEqual(["job-start", "job-revise"]);
+  });
+
+  test("checkpointed settlement retries an unavailable review lookup without changing the work", async () => {
+    const { github, mesh, reconciler } = rig();
+    store.setState(workId, "checkpointed");
+    github.current = pr({ state: "closed", merged: true });
+    github.reviews = async () => { throw new Error("reviews unavailable"); };
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("checkpointed");
+    expect(mesh.confirmed).toEqual([]);
+    github.reviews = async () => [rev()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("accepted");
+    expect(mesh.confirmed).toEqual(["job-start", "job-revise"]);
+  });
+
   test("a merge with an independent approval accepts the work and confirms every reported job", async () => {
     const { github, mesh, reconciler } = rig();
     github.current = pr({ state: "closed", merged: true });
     github.list = [rev()];
     await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("accepted");
-    expect(mesh.confirmed.sort()).toEqual(["job-revise", "job-start"]);
+    expect(mesh.confirmed).toEqual(["job-start", "job-revise"]);
   });
 
   test("a merge with only the author's approval is flagged for reconciliation, not accepted, and nothing is confirmed", async () => {
@@ -149,7 +244,7 @@ describe("reconciler acceptance", () => {
     clock += 61_000;
     await reconciler.tick();
     expect(store.listOutbox(workId).find((o) => o.purpose === "confirm")!.status).toBe("done");
-    expect(mesh.confirmed.sort()).toEqual(["job-revise", "job-start"]);
+    expect(mesh.confirmed).toEqual(["job-start", "job-revise"]);
     expect(mesh.enqueued).toBe(0);
   });
 

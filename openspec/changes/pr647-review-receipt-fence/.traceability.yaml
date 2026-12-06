@@ -1,0 +1,17 @@
+scenarios:
+  - scenario: review-receipt-fence-replacement-row-during-job-lookup
+    test: __tests__/work/reconciler.test.ts
+    assertion: 'current-head reconciliation > a replacement review entry is not completed or recorded by an earlier job lookup'
+    status: passing
+  - scenario: review-receipt-fence-state-cycle-during-job-lookup
+    test: __tests__/work/reconciler.test.ts
+    assertion: 'current-head reconciliation > a work state cycle during review job lookup cannot record a stale receipt'
+    status: passing
+  - scenario: review-receipt-fence-payload-changes-during-job-lookup
+    test: __tests__/work/reconciler.test.ts
+    assertion: 'current-head reconciliation > a changed review payload during job lookup remains pending'
+    status: passing
+  - scenario: review-receipt-fence-stable-review-receipt
+    test: __tests__/work/review-assignees.test.ts
+    assertion: "the review job's eligible list > a failed enqueue keeps the chosen list, so the retry sends the same one and records it once"
+    status: passing
