@@ -11,6 +11,7 @@ import { buildSystemPrompt, buildSystemPromptFromPlan, injectIdentityAnchor } fr
 import type { LoadedAgent } from "../agents/loader";
 import { realCartridgePolicies } from "../agents/incarnation-adapter";
 import { resolveExecutionPlan } from "../cartridge/activation";
+import { cartridgeCompositionPath, planWriteScopes } from "../cartridge/composition";
 import { CartridgeLoader } from "../cartridge/loader";
 import type { CartridgeEntry, CartridgeRegistry } from "../cartridge/registry";
 import { executeRetrievalPlan } from "../cartridge/retrieval";
@@ -74,9 +75,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
     if (!Array.isArray(agent.sessionContextFiles)) throw new Error("loaded boot context is required");
 
     const cartridges = agent.config.cartridges ?? {};
-    const requiresExecutionPlan = Boolean(
-      cartridges.universal?.length || cartridges.defaults?.length || cartridges.defaultRole,
-    );
+    const requiresExecutionPlan = cartridgeCompositionPath(agent.config.cartridges) === "execution-plan";
     const { executionPlan, entries } = await this.resolveExecutionPlan(request, cartridges, requiresExecutionPlan);
     if (!agent.substrateAdapter || !agent.substrateViewLayer) {
       throw new Error("substrate adapter and view layer must be configured together");
@@ -219,13 +218,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
 
 function writeScopes(plan: ExecutionPlan | null, entries: CartridgeEntry[]): RuntimeProjection["writeScopes"] {
   if (!plan) return [...DEFAULT_WRITE_SCOPES];
-  const byName = new Map(entries.map((entry) => [entry.name, entry]));
-  const active = [plan.interactionPersona, plan.workingRole, plan.task]
-    .filter((block): block is NonNullable<typeof block> => Boolean(block))
-    .map((block) => byName.get(block.name)?.memory)
-    .filter((policy): policy is NonNullable<typeof policy> => Boolean(policy));
-  if (active.length === 0) return [...DEFAULT_WRITE_SCOPES];
-  return active[0].writeScopes.filter((scope) => active.slice(1).every((policy) => policy.writeScopes.includes(scope)));
+  return planWriteScopes(plan, entries);
 }
 
 function cartridgeVersions(plan: ExecutionPlan | null): Record<string, string> {

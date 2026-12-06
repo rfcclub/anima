@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, writeFile, readdir } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { previewCartridgeComposition } from "../../src/cartridge/preview";
@@ -33,6 +33,20 @@ async function setup() {
   return root;
 }
 
+/** Sorted path -> content snapshot: catches new, removed and modified files regardless of readdir order. */
+async function snapshot(root: string, prefix = ""): Promise<Array<[string, string]>> {
+  const entries: Array<[string, string]> = [];
+  for (const name of (await readdir(join(root, prefix))).sort()) {
+    const relative = prefix ? `${prefix}/${name}` : name;
+    const bodies = await readdir(join(root, relative)).then(
+      () => snapshot(root, relative),
+      async () => [[relative, await readFile(join(root, relative), "utf8")] as [string, string]],
+    );
+    entries.push(...bodies);
+  }
+  return entries.sort(([a], [b]) => a.localeCompare(b));
+}
+
 const roomYaml = (agent: string) => `
 identity:
   name: ${agent}
@@ -59,6 +73,7 @@ describe("cartridge preview", () => {
     const rooms = join(root, "rooms", "cleo");
     await mkdir(rooms, { recursive: true });
     const config = loadRoomConfig(roomYaml("cleo"));
+    const before = await snapshot(root);
 
     const preview = await previewCartridgeComposition({
       agent: "cleo",
@@ -89,7 +104,45 @@ describe("cartridge preview", () => {
       { field: "cartridges.universal", name: "missing-kernel" },
     ]);
 
-    // Nothing was created.
-    expect(await readdir(root)).toEqual(["cartridges", "rooms"]);
+    const after = await snapshot(root);
+    // Nothing was written.
+    expect(after).toEqual(before);
+  });
+
+  const previewFor = async (block: string, message = "hello") => {
+    const root = await setup();
+    const config = loadRoomConfig(roomYaml("cleo").replace(/cartridges:[\s\S]*$/, block));
+    return previewCartridgeComposition({
+      agent: "cleo",
+      config,
+      registry: new CartridgeRegistry({ projectRoot: root, globalRoot: "/nonexistent", colonyRoot: "/nonexistent" }),
+      loader: new CartridgeLoader(),
+      mode: "edit",
+      message,
+    });
+  };
+
+  test("a room without the block previews the same composition on both sides", async () => {
+    const preview = await previewFor("");
+    expect(preview.honored).toEqual(preview.ignored);
+    expect(preview.honored.blocks.map((b) => b.name)).toContain("house-style");
+  });
+
+  test("a block with only budgetTokens keeps the legacy composition, as the runtime does", async () => {
+    // Only `budgetTokens` does not name a cartridge, so both surfaces stay on legacy activation.
+    const preview = await previewFor("cartridges:\n  budgetTokens: 2000\n");
+    expect(preview.honored.blocks.map((b) => b.name)).toEqual(preview.ignored.blocks.map((b) => b.name));
+    expect(preview.honored.blocks.map((b) => b.name)).toContain("house-style");
+    expect(preview.honored.writeScopes).toEqual(preview.ignored.writeScopes);
+    expect(preview.warnings).toEqual([]);
+  });
+
+  test("empty universal and defaults lists keep the legacy composition", async () => {
+    const preview = await previewFor("cartridges:\n  universal: []\n  defaults: []\n  defaultRole: programming\n");
+    // defaultRole still names a cartridge, so the execution plan is the configured path.
+    expect(preview.honored.blocks.map((b) => b.name)).toContain("programming");
+
+    const empty = await previewFor("cartridges:\n  universal: []\n  defaults: []\n");
+    expect(empty.honored).toEqual(empty.ignored);
   });
 });

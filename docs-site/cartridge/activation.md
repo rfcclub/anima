@@ -9,7 +9,7 @@ Activation decides which cartridges go into the prompt for a turn. `AgentSession
 
 Both are in `src/cartridge/activation.ts`. Neither runs when `continuity.identityRuntime` is enabled.
 
-`loadRoomConfig()` keeps the `cartridges:` block, so a room that sets `universal`, `defaults` or `defaultRole` takes the execution-plan path. A room without the block uses legacy activation exactly as before, and `selfSelect`, `taskPatterns` and `budgetTokens` in the block reach legacy activation too.
+`loadRoomConfig()` keeps the `cartridges:` block, so a room that sets `universal`, `defaults` or `defaultRole` takes the execution-plan path. A room without the block uses legacy activation exactly as before, and `selfSelect`, `taskPatterns` and `budgetTokens` in the block reach legacy activation too. The decision lives in `cartridgeCompositionPath()` (`src/cartridge/composition.ts`) and is shared by the session, the projection compiler and `anima cartridge preview`, so all three agree — including on empty `universal`/`defaults` lists, which name no cartridge and keep legacy activation. The same module holds the write-scope intersection both surfaces apply to the write guard.
 
 Values in the block that name nothing are reported when the room loads: `universal`, `defaults` and `defaultRole` names that match no cartridge in any tier, and a `selfSelect` that is neither a cartridge name nor a category. To see the effect before deploying, run [`anima cartridge preview`](../cli/reference.md#cartridge).
 

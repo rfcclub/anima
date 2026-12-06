@@ -1,15 +1,20 @@
 import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { readdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { CartridgeRegistry, validateEntry } from "./registry";
 import { CartridgeLoader } from "./loader";
 import { previewCartridgeComposition, type CartridgePreview } from "./preview";
-import { loadRoomConfig, type PermissionMode } from "../config/types";
+import type { PermissionMode } from "../config/types";
+import { AgentLoader } from "../agents/loader";
 
 export interface CartridgeCliOptions {
+  /** Cartridge project root; defaults to the runtime's `resolve(roomsDir, "..")`. */
   projectRoot?: string;
   globalRoot?: string;
   colonyRoot?: string;
+  /** Rooms directory; defaults to `ANIMA_ROOMS_DIR` or `~/.anima/rooms` exactly like `AgentLoader`. */
+  roomsDir?: string;
   write?: (s: string) => void;
   error?: (s: string) => void;
 }
@@ -26,7 +31,7 @@ export async function runCartridgeCli(argv: string[], opts: CartridgeCliOptions 
   const [sub, name] = argv;
 
   if (sub === "preview") {
-    return previewCommand(argv.slice(1), projectRoot, write, error);
+    return previewCommand(argv.slice(1), opts, write, error);
   }
 
   if (sub === "validate") {
@@ -106,7 +111,7 @@ function parsePreviewArgs(args: string[]): { parsed?: PreviewArgs; error?: strin
 
 async function previewCommand(
   args: string[],
-  projectRoot: string,
+  opts: CartridgeCliOptions,
   write: (s: string) => void,
   error: (s: string) => void,
 ): Promise<number> {
@@ -122,17 +127,33 @@ async function previewCommand(
     return 1;
   }
 
-  const configPath = join(projectRoot, "rooms", agent, "config.yaml");
-  if (!existsSync(configPath)) {
-    error(`room config not found: ${configPath}\n`);
+  // Same room resolver as the runtime: ANIMA_ROOMS_DIR or ~/.anima/rooms, never an
+  // implicit ./rooms in whatever directory the command happens to run from.
+  const roomsDir = resolve(
+    opts.roomsDir ?? process.env.ANIMA_ROOMS_DIR ?? join(homedir(), ".anima", "rooms"),
+  );
+
+  let config;
+  try {
+    // Read-only lookup: no boot actions, no substrate, no memory.
+    config = await new AgentLoader({ roomsDir, log: () => {} }).loadConfig(agent);
+  } catch (err) {
+    if (err instanceof Error && err.name === "RoomNotFoundError") {
+      error(`room config not found: ${join(roomsDir, agent, "config.yaml")}\n`);
+      return 1;
+    }
+    error(`${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
   }
 
-  const config = loadRoomConfig(await readFile(configPath, "utf8"));
   const preview = await previewCartridgeComposition({
     agent,
     config,
-    registry: new CartridgeRegistry({ projectRoot }),
+    registry: new CartridgeRegistry({
+      projectRoot: opts.projectRoot ?? resolve(roomsDir, ".."),
+      globalRoot: opts.globalRoot,
+      colonyRoot: opts.colonyRoot,
+    }),
     loader: new CartridgeLoader(),
     mode: parsed!.mode,
     message: parsed!.message,
@@ -146,10 +167,10 @@ function formatPreview(preview: CartridgePreview): string {
   const lines: string[] = [
     `agent: ${preview.agent}`,
     "",
-    "## cartridges block ignored (today)",
+    "## cartridges block ignored (legacy activation, no block values)",
     ...formatComposition(preview.ignored),
     "",
-    "## cartridges block honored (after the fix)",
+    "## cartridges block honored (the path this room config selects)",
     ...formatComposition(preview.honored),
   ];
   if (preview.warnings.length > 0) {

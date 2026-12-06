@@ -24,6 +24,7 @@ import type { TrustDomain } from "../evaluation/trust-system";
 import { buildToolDefinitions } from "../tools/definitions";
 import { McpManager } from "../mcp/manager";
 import { resolveActivation, resolveExecutionPlan } from "../cartridge/activation";
+import { cartridgeCompositionPath, planWriteScopes } from "../cartridge/composition";
 import { guardMemoryStore, DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import type { ScopedMemoryStore } from "../memory/scoped-store";
 import { DefaultPromptAssembler } from "../substrate/default-prompt-assembler";
@@ -561,7 +562,7 @@ export class AgentSession {
         const allEntries = await this.cartridgeRegistry.list(options.agent.name);
         const cartridgesConfig = options.agent.config.cartridges ?? {};
 
-        if (!runtimeEnabled && (cartridgesConfig.universal || cartridgesConfig.defaults || cartridgesConfig.defaultRole)) {
+        if (cartridgeCompositionPath(options.agent.config.cartridges) === "execution-plan") {
           executionPlan = await resolveExecutionPlan(this.cartridgeRegistry, this.cartridgeLoader, allEntries, {
             mode,
             message: options.message,
@@ -578,19 +579,7 @@ export class AgentSession {
           for (const event of executionPlan.events) {
             this.append(options.agent.name, { ...event, sessionId } as Record<string, unknown> & { type: string; sessionId: string });
           }
-          {
-            const planEntryMap = new Map(allEntries.map(e => [e.name, e]));
-            const personaMem = executionPlan.interactionPersona ? planEntryMap.get(executionPlan.interactionPersona.name)?.memory : undefined;
-            const roleMem = executionPlan.workingRole ? planEntryMap.get(executionPlan.workingRole.name)?.memory : undefined;
-            const taskMem = executionPlan.task ? planEntryMap.get(executionPlan.task.name)?.memory : undefined;
-            const policies = [personaMem, roleMem, taskMem].filter(Boolean) as Array<{ writeScopes: import("../memory/contract").MemoryScope[] }>;
-            if (policies.length > 0) {
-              const intersected = policies[0].writeScopes.filter(s => policies.slice(1).every(p => p.writeScopes.includes(s)));
-              guardEntry = { name: "execution-plan", memory: { writeScopes: intersected } };
-            } else {
-              guardEntry = { name: "execution-plan", memory: { writeScopes: [...DEFAULT_WRITE_SCOPES] } };
-            }
-          }
+          guardEntry = { name: "execution-plan", memory: { writeScopes: planWriteScopes(executionPlan, allEntries) } };
         } else {
           activation = await resolveActivation(this.cartridgeRegistry, {
             entries: allEntries,

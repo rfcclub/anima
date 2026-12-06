@@ -172,7 +172,7 @@ Implemented in `src/cartridge/cli.ts`. It scans the colony (`~/agora`), global (
 - `list` prints `<scope>/<category>/<name>` and the file path for each cartridge.
 - `validate` reports files with missing frontmatter, locked memory write scopes and over-budget cartridges, then prints a count per scope. It exits with `1` if anything failed.
 - `expand <name>` prints the cartridge with its guides, rules and persona inlined.
-- `preview <agent>` reads the room config and lists the cartridge blocks, token estimate and memory write scopes twice: with the `cartridges:` block ignored (today's behaviour) and with it honored. It also lists every value in the block that names no cartridge. It is read-only: no session event, memory or file is written.
+- `preview <agent>` reads the room config through the same resolver as the runtime (`ANIMA_ROOMS_DIR`, else `~/.anima/rooms`) and lists the cartridge blocks, token estimate and memory write scopes twice: the composition the room's config selects today, and the same turn with every value in the block honored. Both sides follow the runtime's path decision, so a block that names no cartridge shows the legacy composition on both. It also lists every value in the block that names no cartridge. It is read-only: no session event, memory or file is written.
 
 ### /cartridge {#cartridge-slash}
 

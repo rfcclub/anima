@@ -7,6 +7,7 @@ import { AgentSession } from "../src/agents/session";
 import { AnimaProjectionCompiler } from "../src/identity-runtime/anima-projection-compiler";
 import { CartridgeLoader } from "../src/cartridge/loader";
 import { CartridgeRegistry } from "../src/cartridge/registry";
+import { previewCartridgeComposition } from "../src/cartridge/preview";
 import { JsonlStore } from "../src/memory/jsonl-store";
 import { NullMemoryAdapter } from "../src/memory/null-adapter";
 import type { Provider, ProviderRequest, ProviderResponse } from "../src/providers/interface";
@@ -154,6 +155,69 @@ describe("a room config's cartridges block reaches the prompt", () => {
     const warning = logs.find((entry) => entry.msg === "config defaultRole references cartridge that does not exist");
     expect(warning).toBeDefined();
     expect(warning!.fields).toEqual(expect.objectContaining({ agent: "dana", defaultRole: "programmer" }));
+  });
+
+  test("preview describes the prompt the session actually composes", async () => {
+    await writeCartridge("kernel.md", "category: craft\nkind: kernel\nname: shared-kernel", "SHARED KERNEL BODY");
+    await writeCartridge("warmth.md", "category: think\nkind: persona\nname: warmth", "WARMTH BODY");
+    await writeCartridge("programming.md", "category: craft\nkind: role\nname: programming\ntriggers:\n  task: [fix]", "PROGRAMMING BODY");
+
+    const blocks = {
+      absent: "",
+      legacyOnly: "cartridges:\n  budgetTokens: 2000\n",
+      emptyLists: "cartridges:\n  universal: []\n  defaults: []\n",
+      plan: "cartridges:\n  universal: [shared-kernel]\n  defaultRole: programming\n",
+    };
+
+    for (const [label, block] of Object.entries(blocks)) {
+      const agent = await new AgentLoader({ roomsDir, log: () => {} }).load(
+        await (async () => {
+          await writeRoom(label, block);
+          return label;
+        })(),
+      );
+      const registry = new CartridgeRegistry({
+        projectRoot: tempDir,
+        globalRoot: "/nonexistent",
+        colonyRoot: "/nonexistent",
+      });
+
+      const requests: ProviderRequest[] = [];
+      const session = new AgentSession({
+        store: new JsonlStore(join(tempDir, `store-${label}`)),
+        provider: provider(requests),
+        cartridgeLoader: new CartridgeLoader(),
+        cartridgeRegistry: registry,
+        log: () => {},
+      });
+      await session.run({ agent, message: "hello", mode: "plan", sessionId: `parity-${label}` });
+
+      const preview = await previewCartridgeComposition({
+        agent: label,
+        config: agent.config,
+        registry,
+        loader: new CartridgeLoader(),
+        mode: "plan",
+        message: "hello",
+      });
+
+      // The honored side of the preview must name exactly the cartridge blocks the
+      // session puts in the prompt; on the legacy path that includes the shared kernel.
+      for (const composition of [preview.honored]) {
+        for (const cartridge of composition.blocks) {
+          const present = requests[0].system.includes(cartridge.content.trim())
+            || requests[0].system.includes(`## Cartridge: ${cartridge.scope}/${cartridge.category}/${cartridge.name}`);
+          expect({ label, name: cartridge.name, present }).toEqual({ label, name: cartridge.name, present: true });
+        }
+      }
+      if (label === "absent" || label === "legacyOnly" || label === "emptyLists") {
+        expect(preview.honored.blocks.map((b) => b.name)).toContain("shared-kernel");
+        expect(requests[0].system).toContain("SHARED KERNEL BODY");
+        expect(requests[0].system).not.toContain("## Universal: shared-kernel");
+      } else {
+        expect(requests[0].system).toContain("## Universal: shared-kernel");
+      }
+    }
   });
 
   test("a room with no cartridges block behaves as before", async () => {

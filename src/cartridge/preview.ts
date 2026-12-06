@@ -1,7 +1,7 @@
 import type { CartridgesConfig, PermissionMode } from "../config/types";
 import type { MemoryScope } from "../memory/contract";
-import { DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import { resolveActivation, resolveExecutionPlan } from "./activation";
+import { activatedWriteScopes, cartridgeCompositionPath, planWriteScopes } from "./composition";
 import { CartridgeLoader, CARTRIDGE_CATEGORIES } from "./loader";
 import type { CartridgeEntry, CartridgeRegistry } from "./registry";
 import { estimateTokens } from "./registry";
@@ -22,9 +22,9 @@ export interface PreviewWarning {
 
 export interface CartridgePreview {
   agent: string;
-  /** Composition with today's behaviour — the `cartridges` block ignored (legacy activation). */
+  /** The composition this room's config selects on the legacy surface — the block with today's meaning. */
   ignored: PreviewComposition;
-  /** Composition once the block takes effect (execution plan). */
+  /** The composition the same turn gets once every block value is honored. */
   honored: PreviewComposition;
   warnings: PreviewWarning[];
 }
@@ -42,30 +42,35 @@ export interface PreviewCartridgeCompositionOptions {
 /**
  * Read-only comparison of the two cartridge paths for one agent, message and
  * mode: the composition the agent gets today (block ignored, legacy
- * activation) and the one it gets once the `cartridges` block is honored
- * (execution plan). Reads the registry and expands cartridges in memory; it
- * writes no session event, memory or file.
+ * activation) and the one it gets once the `cartridges` block is honored.
+ *
+ * The honored side follows the same path decision as the session and the
+ * projection compiler (`cartridgeCompositionPath`): a block that names no
+ * cartridge keeps legacy activation, so the two sides agree for a room the
+ * block does not switch. Reads the registry and expands cartridges in memory;
+ * it writes no session event, memory or file.
  */
 export async function previewCartridgeComposition(
   options: PreviewCartridgeCompositionOptions,
 ): Promise<CartridgePreview> {
   const entries = await options.registry.list(options.agent);
-  const config = options.config.cartridges ?? {};
-  const honored = await honoredComposition(options, entries);
+  const config = options.config.cartridges;
 
   return {
     agent: options.agent,
-    ignored: await ignoredComposition(options, entries),
-    honored,
-    warnings: collectWarnings(config, entries),
+    ignored: await legacyComposition(options, entries, undefined),
+    honored: cartridgeCompositionPath(config) === "execution-plan"
+      ? await planComposition(options, entries, config ?? {})
+      : await legacyComposition(options, entries, config),
+    warnings: collectWarnings(config ?? {}, entries),
   };
 }
 
-async function honoredComposition(
+async function planComposition(
   options: PreviewCartridgeCompositionOptions,
   entries: CartridgeEntry[],
+  config: CartridgesConfig,
 ): Promise<PreviewComposition> {
-  const config = options.config.cartridges ?? {};
   const plan = await resolveExecutionPlan(
     options.registry as CartridgeRegistry,
     options.loader,
@@ -91,9 +96,10 @@ async function honoredComposition(
   };
 }
 
-async function ignoredComposition(
+async function legacyComposition(
   options: PreviewCartridgeCompositionOptions,
   entries: CartridgeEntry[],
+  config: CartridgesConfig | undefined,
 ): Promise<PreviewComposition> {
   // The block ignored means no agent preferences reach legacy activation either.
   const activation = await resolveActivation(options.registry as CartridgeRegistry, {
@@ -101,14 +107,17 @@ async function ignoredComposition(
     loader: options.loader,
     mode: options.mode,
     message: options.message,
+    agentCartridgeConfig: config
+      ? { selfSelect: config.selfSelect, taskPatterns: config.taskPatterns }
+      : undefined,
+    budgetTokens: config?.budgetTokens,
   });
 
   const blocks = [...activation.base, ...(activation.active ? [activation.active] : [])];
-  const entry = activation.entry;
   return {
     blocks,
     estimatedTokens: blocks.reduce((sum, block) => sum + estimateTokens(block.content), 0),
-    writeScopes: entry?.memory?.writeScopes ? [...entry.memory.writeScopes] : [...DEFAULT_WRITE_SCOPES],
+    writeScopes: activatedWriteScopes(activation.entry),
   };
 }
 
@@ -124,17 +133,6 @@ function planBlocks(plan: ExecutionPlan): CartridgeBlock[] {
   if (plan.project) blocks.push(plan.project);
   if (plan.task) blocks.push(plan.task);
   return blocks;
-}
-
-/** Same intersection the session and the projection compiler apply to the write guard. */
-function planWriteScopes(plan: ExecutionPlan, entries: CartridgeEntry[]): MemoryScope[] {
-  const byName = new Map(entries.map((entry) => [entry.name, entry]));
-  const active = [plan.interactionPersona, plan.workingRole, plan.task]
-    .filter((block): block is CartridgeBlock => Boolean(block))
-    .map((block) => byName.get(block.name)?.memory)
-    .filter((policy): policy is { writeScopes: MemoryScope[] } => Boolean(policy));
-  if (active.length === 0) return [...DEFAULT_WRITE_SCOPES];
-  return active[0].writeScopes.filter((scope) => active.slice(1).every((policy) => policy.writeScopes.includes(scope)));
 }
 
 function collectWarnings(config: CartridgesConfig, entries: CartridgeEntry[]): PreviewWarning[] {
