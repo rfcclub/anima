@@ -211,6 +211,27 @@ describe("four-eyes", () => {
     expect((calls.find((c) => c.method === "PATCH")!.body as { body: string }).body).toContain("- [x] Approve");
   });
 
+  test("a second reviewer records its own decision on the box the first one ticked (#780)", async () => {
+    route("GET", /\/issues\/56$/, { user: { login: "example-author" } });
+    route("GET", /\/issues\/56\/comments/, [{ id: 42, body: "<!-- orca-approve -->\n- [x] Approve\n\n<!-- anima-review-approval:abcdef123456 by:cleo-gotako[bot] -->" }]);
+    route("PATCH", /\/issues\/comments\/42$/, { id: 42 });
+    const out = await run("finn", { action: "approve_intent", repo: "rfcclub/anima", issue: 56 });
+    expect(out).toContain("ok");
+    expect((calls.find((c) => c.method === "PATCH")!.body as { body: string }).body).toContain("- [x] Approve");
+  });
+
+  test("an agent cannot apply the approval label itself, and nothing is created (#780)", async () => {
+    const out = await run("finn", { action: "issue_create", repo: "rfcclub/anima", title: "t", body: "b", labels: ["orca:intent", "Orca:Approved"] });
+    expect(out).toContain("only the Orca workflow applies orca:approved");
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/issues"))).toBe(false);
+  });
+
+  test("an issue created with other labels is still created", async () => {
+    route("POST", /\/repos\/rfcclub\/anima\/issues$/, { number: 9, html_url: "u" }, 201);
+    const out = await run("finn", { action: "issue_create", repo: "rfcclub/anima", title: "t", body: "b", labels: ["orca:intent"] });
+    expect(out).toContain("ok");
+  });
+
   test("SC four-eyes: approving an intent the same App authored is refused", async () => {
     route("GET", /\/issues\/56$/, { user: { login: "finn-gotako[bot]" } });
     const out = await run("finn", { action: "approve_intent", repo: "rfcclub/anima", issue: 56 });
