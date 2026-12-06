@@ -144,10 +144,11 @@ describe("identity (WL-1)", () => {
 });
 
 describe("sessions and caps (WL-9)", () => {
-  test("three sessions are reserved and the fourth is refused with the work blocked", () => {
+  test("sessions keep being reserved past the old per-work count while the agent has budget", () => {
     const s = open();
     const w = create(s).work;
-    for (let i = 1; i <= 3; i++) {
+    // rfcclub/anima#776: the per-work session count is gone; the agent's budget is the allowance.
+    for (let i = 1; i <= 4; i++) {
       const r = s.reserveSession(w.workId, { jobId: "j1", claimId: `c${i}` });
       expect(r.ok).toBe(true);
       if (r.ok) {
@@ -155,34 +156,46 @@ describe("sessions and caps (WL-9)", () => {
         s.closeSession(r.session.sessionId, { iterations: 1, execMs: 1000, stopCause: "max_reached" });
       }
     }
-    const fourth = s.reserveSession(w.workId, { jobId: "j1", claimId: "c4" });
-    expect(fourth.ok).toBe(false);
-    if (!fourth.ok) expect(fourth.reason).toBe("sessions");
-    expect(s.getWork(w.workId)!.state).toBe("blocked");
-    expect(s.getWork(w.workId)!.blockedReason).toContain("sessions");
-    expect(s.getWork(w.workId)!.sessionsUsed).toBe(3);
+    const work = s.getWork(w.workId)!;
+    expect(work.state).not.toBe("blocked");
+    expect(work.blockedReason).toBe(null);
+    expect(work.sessionsUsed).toBe(4);
   });
 
-  test("a reservation carries the iteration limit and a deadline bounded by the remaining work time", () => {
+  test("a reservation carries the iteration limit and a deadline bounded by what the agent may spend", () => {
     const s = open();
     const w = create(s).work;
     const r1 = s.reserveSession(w.workId, { jobId: "j", claimId: "c1" });
     expect(r1.ok && r1.maxIterations).toBe(5);
     expect(r1.ok && r1.deadlineMs).toBe(10 * 60_000);
     if (r1.ok) s.closeSession(r1.session.sessionId, { iterations: 5, execMs: 25 * 60_000, stopCause: "max_reached" });
+    // One session is the bound now: the wall no longer shrinks the next deadline.
     const r2 = s.reserveSession(w.workId, { jobId: "j", claimId: "c2" });
-    expect(r2.ok && r2.deadlineMs).toBe(5 * 60_000);
+    expect(r2.ok && r2.deadlineMs).toBe(10 * 60_000);
+    // Close it, so the work is reservable again rather than left running.
+    if (r2.ok) s.closeSession(r2.session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "max_reached" });
+    // An agent with less budget than one session gets the smaller of the two as its deadline.
+    s.setAgentBudget(w.author, 3 * 60_000);
+    const r3 = s.reserveSession(w.workId, { jobId: "j", claimId: "c3" });
+    expect(r3.ok).toBe(true);
+    if (r3.ok) expect(r3.deadlineMs).toBe(3 * 60_000);
+    // With nothing left, the reservation is refused for budget rather than blocked.
+    if (r3.ok) s.closeSession(r3.session.sessionId, { iterations: 1, execMs: 3 * 60_000, stopCause: "deadline" });
+    const r4 = s.reserveSession(w.workId, { jobId: "j", claimId: "c4" });
+    expect(r4.ok).toBe(false);
+    if (!r4.ok) expect(r4.reason).toBe("budget");
   });
 
-  test("when the work wall time is spent no session starts and the work is blocked", () => {
+  test("a spent agent budget refuses with reason budget and leaves the work open", () => {
     const s = open();
     const w = create(s).work;
     const r1 = s.reserveSession(w.workId, { jobId: "j", claimId: "c1" });
     if (r1.ok) s.closeSession(r1.session.sessionId, { iterations: 5, execMs: 30 * 60_000, stopCause: "deadline" });
+    s.setAgentBudget(w.author, 0);
     const r2 = s.reserveSession(w.workId, { jobId: "j", claimId: "c2" });
     expect(r2.ok).toBe(false);
-    if (!r2.ok) expect(r2.reason).toBe("time");
-    expect(s.getWork(w.workId)!.state).toBe("blocked");
+    if (!r2.ok) expect(r2.reason).toBe("budget");
+    expect(s.getWork(w.workId)!.state).not.toBe("blocked");
   });
 
   test("closing a session adds its iterations and time to the work counters", () => {
@@ -260,10 +273,11 @@ describe("durability across restart", () => {
     expect(b.recoverOpenSessions().length).toBe(0);
   });
 
-  test("recovering after a reclaim does not give a fourth session", () => {
+  test("a session reclaimed after a crash is charged to the agent, so recovery grants no free work", () => {
     const path = tempDb();
     const a = open(path);
     const w = create(a).work;
+    const before = a.agentBudget(w.author).remainingMs;
     for (let i = 0; i < 2; i++) {
       const r = a.reserveSession(w.workId, { jobId: "j", claimId: `c${i}` });
       if (r.ok) a.closeSession(r.session.sessionId, { iterations: 1, execMs: 1000, stopCause: "max_reached" });
@@ -271,9 +285,11 @@ describe("durability across restart", () => {
     a.reserveSession(w.workId, { jobId: "j", claimId: "c-open" }); // left open when the process dies
     a.close();
     const b = open(path);
-    b.recoverOpenSessions();
-    const r = b.reserveSession(w.workId, { jobId: "j", claimId: "c9" });
-    expect(r.ok).toBe(false);
+    const recovered = b.recoverOpenSessions();
+    expect(recovered.length).toBe(1);
+    // The recovered session is charged in full; rfcclub/anima#776 removed the per-work session ceiling, so the
+    // guard against free work is the debit, not a count.
+    expect(b.agentBudget(w.author).remainingMs).toBeLessThan(before - 2_000);
   });
 });
 
