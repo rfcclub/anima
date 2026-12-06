@@ -139,6 +139,12 @@ export type ReserveResult =
 
 export type BudgetRequestStatus = "pending" | "granted" | "refused";
 
+/**
+ * Who granted a request, by kind (rfcclub/anima#776): the automatic rule, an orchestrating agent (bounded by
+ * `orchestratorGrantMax`), or a person (unbounded). The requesting agent is never any of them.
+ */
+export type GrantRole = "auto" | "orchestrator" | "owner";
+
 /** Evidence an agent files with a budget request (rfcclub/anima#776): what is done, what is left, the head it stopped on. */
 export interface BudgetEvidence {
   done: string | null;
@@ -509,12 +515,15 @@ export class WorkStore {
         granted_by TEXT,
         filed_at TEXT NOT NULL,
         decided_at TEXT,
-        notified_at TEXT
+        notified_at TEXT,
+        granted_role TEXT
       )
     `);
     // A record written before the notice column existed has never told anyone, so a person is told once, now.
     const requestColumns = (this.db.query("PRAGMA table_info(budget_requests)").all() as Array<{ name: string }>).map((c) => c.name);
     if (!requestColumns.includes("notified_at")) this.db.run("ALTER TABLE budget_requests ADD COLUMN notified_at TEXT");
+    // Who granted, by role: an orchestrating agent's grants are bounded, a person's are not (rfcclub/anima#776).
+    if (!requestColumns.includes("granted_role")) this.db.run("ALTER TABLE budget_requests ADD COLUMN granted_role TEXT");
     this.db.run("CREATE INDEX IF NOT EXISTS idx_budget_requests_agent ON budget_requests(agent, status)");
     // A stored record written before #776 still carries a per-work allowance. It is dropped here, once, so no
     // record keeps an allowance it never had; the rest of the record is unchanged.
@@ -863,9 +872,11 @@ export class WorkStore {
 
   /**
    * Grants a request and extends the agent's budget by the granted amount. The granter is recorded; the requesting
-   * agent never grants its own. Returns the granted request, or throws when it is no longer pending.
+   * agent never grants its own. An orchestrating agent may grant only as many requests as the deployment allows
+   * (`orchestratorGrantMax`); anything beyond that goes to a person (`role: "owner"`). Returns the granted request,
+   * or throws when it is no longer pending or the granter has no grant left.
    */
-  grantBudgetRequest(requestId: string, input: { grantedBy: string; grantMs?: number }): BudgetRequest {
+  grantBudgetRequest(requestId: string, input: { grantedBy: string; grantMs?: number; role?: GrantRole }): BudgetRequest {
     return this.db.transaction(() => {
       const request = this.getBudgetRequest(requestId);
       if (!request) throw new Error(`budget request ${requestId} not found`);
@@ -873,11 +884,16 @@ export class WorkStore {
       if (input.grantedBy.trim() === "" || input.grantedBy === request.agent) {
         throw new Error("budget grant refused: the requesting agent cannot grant its own budget");
       }
+      // Past the orchestrating agent's own allowance only a person (the owner) may grant (#776).
+      const role: GrantRole = input.role ?? "orchestrator";
+      if (role === "orchestrator" && this.countConsecutiveGrantsBy(request.agent, requestId, "orchestrator") >= this.budget.orchestratorGrantMax) {
+        throw new Error("budget grant refused: only the owner may grant beyond the orchestrating agent's allowance");
+      }
       const grantMs = input.grantMs ?? request.requestedMs;
       this.ensureBudget(request.agent);
       this.db.run("UPDATE agent_budgets SET granted_ms = granted_ms + ?, updated_at = ? WHERE agent = ?", [grantMs, this.stamp(), request.agent]);
-      this.db.run("UPDATE budget_requests SET status = 'granted', granted_by = ?, decided_at = ? WHERE request_id = ?",
-        [input.grantedBy, this.stamp(), requestId]);
+      this.db.run("UPDATE budget_requests SET status = 'granted', granted_by = ?, granted_role = ?, decided_at = ? WHERE request_id = ?",
+        [input.grantedBy, role, this.stamp(), requestId]);
       this.writeEvent(request.workId, "budget-granted", { requestId, agent: request.agent, grantMs, grantedBy: input.grantedBy });
       return this.getBudgetRequest(requestId)!;
     })();
@@ -914,7 +930,7 @@ export class WorkStore {
         this.db.run("UPDATE budget_requests SET needs_person = 1 WHERE request_id = ?", [requestId]);
         return this.getBudgetRequest(requestId)!;
       }
-      return this.grantBudgetRequest(requestId, { grantedBy: "auto" });
+      return this.grantBudgetRequest(requestId, { grantedBy: "auto", role: "auto" });
     })();
   }
 
@@ -933,14 +949,24 @@ export class WorkStore {
     return priorHead !== head;
   }
 
+  /** Grants of this agent's earlier requests by one granter, in one run, so a granter cannot exceed what it may give. */
+  private countConsecutiveGrantsBy(agent: string, requestId: string, grantedBy: string): number {
+    const row = this.db.query(
+      `SELECT COUNT(*) AS n FROM budget_requests
+       WHERE agent = ? AND status = 'granted' AND granted_role = ?
+         AND rowid < (SELECT rowid FROM budget_requests WHERE request_id = ?)`,
+    ).get(agent, grantedBy, requestId) as { n: number };
+    return row.n;
+  }
+
   /** How many grants immediately before now were automatic for this agent and work, so the run cannot exceed the cap. */
   private countConsecutiveAutoGrants(agent: string, workId: string): number {
     const rows = this.db.query(
-      "SELECT status, granted_by FROM budget_requests WHERE agent = ? AND work_id = ? ORDER BY rowid DESC",
-    ).all(agent, workId) as Array<{ status: string; granted_by: string | null }>;
+      "SELECT status, granted_role FROM budget_requests WHERE agent = ? AND work_id = ? ORDER BY rowid DESC",
+    ).all(agent, workId) as Array<{ status: string; granted_role: string | null }>;
     let count = 0;
     for (const row of rows) {
-      if (row.status === "granted" && row.granted_by === "auto") count++;
+      if (row.status === "granted" && row.granted_role === "auto") count++;
       else if (row.status === "granted") break;
       else if (row.status === "refused") break;
     }

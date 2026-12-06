@@ -124,6 +124,35 @@ describe("the automatic grant rule", () => {
   });
 });
 
+describe("who may grant, and how often", () => {
+  test("the requesting agent never grants its own budget", () => {
+    const workId = newWork("wbudget00013");
+    spend(workId, store.agentBudget("finn")!.grantedMs, 1);
+    const request = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "x", left: "y", head: HEAD } })!;
+    expect(() => store.grantBudgetRequest(request.requestId, { grantedBy: "finn" })).toThrow(/cannot grant its own/i);
+    expect(store.getBudgetRequest(request.requestId)!.status).toBe("pending");
+  });
+
+  test("an orchestrating agent grants at most the configured number; after that a person decides", () => {
+    const workId = newWork("wbudget00014");
+    // Each round spends what is left, so the agent is out of budget again and asks once more.
+    const ask = (n: number) => {
+      spend(workId, Math.max(1, store.agentBudget("finn").remainingMs), n);
+      return store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+        evidence: { done: "x", left: "y", head: null } })!;
+    };
+    for (let n = 1; n <= store.budget.orchestratorGrantMax; n++) {
+      expect(store.grantBudgetRequest(ask(n).requestId, { grantedBy: "orchestrator" }).status).toBe("granted");
+    }
+    const beyond = ask(9);
+    // The orchestrating agent's allowance is spent: only a person may grant this one.
+    expect(() => store.grantBudgetRequest(beyond.requestId, { grantedBy: "orchestrator" })).toThrow(/owner|person/i);
+    expect(store.getBudgetRequest(beyond.requestId)!.status).toBe("pending");
+    expect(store.grantBudgetRequest(beyond.requestId, { grantedBy: "owner", role: "owner" }).status).toBe("granted");
+  });
+});
+
 describe("a work's estimate is not a limit", () => {
   test("an estimate above the agent's remaining budget does not refuse a session", () => {
     const workId = newWork("wbudget00010");
