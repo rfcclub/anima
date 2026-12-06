@@ -14,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { DEFAULT_BUDGET, hasLegacyAllowance, loadWorkConfig, parseStoredCaps, type BudgetConfig, type WorkCaps, type WorkConfig } from "./config";
+import { hasLegacyAllowance, loadWorkConfig, parseStoredCaps, type BudgetConfig, type WorkCaps, type WorkConfig } from "./config";
 import { isCleanStopStatus } from "./generated-excludes";
 import type { QuarantinedFile } from "./quarantine";
 import { rereviewNoticeKey } from "./rereview";
@@ -173,6 +173,11 @@ export interface StoreOptions {
   /** Base of the per-work roots; defaults to `ANIMA_WORK_ROOT` or `~/.anima/work`. */
   rootBase?: string;
   now?: () => number;
+  /**
+   * The deployment's budget rules (rfcclub/anima#776): the grant a new agent starts with, the automatic ceiling and
+   * its limits. Absent, an agent starts with the approved defaults.
+   */
+  budget?: Partial<BudgetConfig>;
 }
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -307,10 +312,13 @@ export function noProgressReason(maxStalledRounds: number): string {
 export class WorkStore {
   private readonly now: () => number;
   private readonly rootBase: string;
+  /** The deployment's grant and automatic-rule bounds; never attached to a work (rfcclub/anima#776). */
+  readonly budget: BudgetConfig;
 
   private constructor(private readonly db: Database, options: StoreOptions) {
     this.now = options.now ?? Date.now;
     this.rootBase = options.rootBase ?? process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
+    this.budget = loadWorkConfig({ budget: options.budget ?? {} }).budget;
     this.migrate();
   }
 
@@ -745,7 +753,7 @@ export class WorkStore {
   // ---- agent budget (rfcclub/anima#776) ---------------------------------------
 
   /** The agent's budget row, created with the default grant on first use. Never attached to a work. */
-  private ensureBudget(agent: string, grantMs = DEFAULT_BUDGET.defaultGrantMs): void {
+  private ensureBudget(agent: string, grantMs = this.budget.defaultGrantMs): void {
     this.db.run(
       "INSERT OR IGNORE INTO agent_budgets (agent, granted_ms, spent_ms, updated_at) VALUES (?, ?, 0, ?)",
       [agent, grantMs, this.stamp()],
@@ -826,7 +834,7 @@ export class WorkStore {
     if (pending) return this.toBudgetRequest(pending);
     const requestId = id("br");
     const evidence: BudgetEvidence = { done: null, left: null, head: w.prHead };
-    const requestedMs = Number.isSafeInteger(estimateMs) && (estimateMs as number) > 0 ? (estimateMs as number) : DEFAULT_BUDGET.defaultGrantMs;
+    const requestedMs = Number.isSafeInteger(estimateMs) && (estimateMs as number) > 0 ? (estimateMs as number) : this.budget.defaultGrantMs;
     this.db.run(
       `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
        VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)`,
@@ -894,7 +902,7 @@ export class WorkStore {
    * ceiling, is marked as needing a person and left pending. Nothing is granted twice; a request that already left
    * `pending` is returned unchanged.
    */
-  autoDecideBudgetRequest(requestId: string, budget: BudgetConfig = DEFAULT_BUDGET): BudgetRequest {
+  autoDecideBudgetRequest(requestId: string, budget: BudgetConfig = this.budget): BudgetRequest {
     return this.db.transaction(() => {
       const request = this.getBudgetRequest(requestId);
       if (!request) throw new Error(`budget request ${requestId} not found`);

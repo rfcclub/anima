@@ -196,7 +196,7 @@ export function shouldContinueAfterLimit(store: WorkStore, input: PublishFallbac
 
 export async function createProductionWorkRuntime(input: ProductionWorkInput): Promise<WorkRuntime> {
   const { config, log } = input;
-  const store = WorkStore.open();
+  const store = WorkStore.open(undefined, config.budget ? { budget: config.budget } : {});
   const sessionStore = new SessionStore(join(defaultStateDir(), "sessions.db"));
   const sessionManager = new SessionManager({ store: sessionStore, maxTokens: 200_000 });
   const loader = new AgentLoader({ roomsDir: defaultRoomsDir() });

@@ -147,6 +147,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       externalAdapter: config.externalAdapter,
       ...(config.provider && config.model ? { provider: config.provider, model: config.model } : {}),
       ...(config.caps !== undefined ? { caps: config.caps } : {}),
+      ...(config.budget !== undefined ? { budget: config.budget } : {}),
     }),
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
     now: deps.now,

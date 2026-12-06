@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { loadWorkConfig, type WorkCaps } from "../work/config";
+import { loadWorkConfig, type BudgetConfig, type WorkCaps } from "../work/config";
 
 /** One ANIMA agent. It works as its mesh ID, with the credential of its current enrollment (rfcclub/anima#103). */
 export interface MeshJobsWorker {
@@ -34,6 +34,8 @@ export interface MeshJobsWorkConfig {
   hostPublish: boolean;
   /** Optional limits for new works; omitted limits use the work defaults. */
   caps?: Partial<WorkCaps>;
+  /** The budget granted to each agent (rfcclub/anima#776); omitted values use the work defaults. */
+  budget?: Partial<BudgetConfig>;
   /** The GitHub login the author's pull requests and reviews carry. */
   authorActor: string;
   authorMeshId: string;
@@ -167,7 +169,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "budget", "externalAdapter", "hostPublish", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -288,6 +290,16 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
       fail("caps");
     }
   }
+  let budget: Partial<BudgetConfig> | undefined;
+  if (raw.budget !== undefined) {
+    if (typeof raw.budget !== "object" || raw.budget === null || Array.isArray(raw.budget)) fail("budget");
+    budget = raw.budget as Partial<BudgetConfig>;
+    try {
+      loadWorkConfig({ budget });
+    } catch {
+      fail("budget");
+    }
+  }
   const authorActor = text("authorActor");
   const authorMeshId = meshId("authorMeshId");
   const enqueuer = name("enqueuer");
@@ -339,7 +351,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
 
   const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean,
+    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean,
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl, staleChangeRequestMs,
     ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
     rereviewFirstDeadlineMs: ms("rereviewFirstDeadlineMs", 15 * 60_000, 60_000),
