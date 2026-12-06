@@ -23,6 +23,7 @@ import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
+import { DEFAULT_REVISE_STALL_MS, reviseInProgress } from "../work/revise-stall";
 
 const DAY_MS = 24 * 3_600_000;
 /** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
@@ -215,7 +216,7 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
 export interface IssueDispatchDeps {
   config: PipelineConfig;
   work: MeshJobsWorkConfig;
-  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins">>;
+  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "listSessions" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins">>;
   mesh: Pick<MeshJobsClient, "enqueue"> & Partial<Pick<MeshJobsClient, "getJob">>;
   gh: GhRunner;
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice outside the lane. */
@@ -357,11 +358,23 @@ function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: n
  * Whether the author group has a revision waiting or running (rfcclub/anima#712). Reserving a revision changes the
  * work to running, so keep its priority while the session executes. The pre-dispatch reconcile has checked blocked
  * works against the current PR and recovery evidence; a work still blocked cannot be treated as runnable.
+ *
+ * A `revising` work whose revise job has gone silent past the stall limit is not in progress (rfcclub/anima#781): the
+ * reconciler parks it, but the poll must not defer an approval for it in the window before that tick.
  */
-function reviseWaiting(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): boolean {
+function reviseWaiting(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig, now: number): boolean {
   const authors = new Set([work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]);
-  return store.listWorks().some((record) =>
-    record.prNumber !== null && authors.has(record.author) && (record.state === "revising" || record.state === "running"));
+  const limit = work.reviseStallMs ?? DEFAULT_REVISE_STALL_MS;
+  return store.listWorks().some((record) => {
+    if (record.prNumber === null || !authors.has(record.author)) return false;
+    if (record.state !== "revising" && record.state !== "running") return false;
+    // Without event history the stall is unknowable: fail closed and keep deferring.
+    if (!store.listEvents) return true;
+    // A `running` work is a claimed revision whose session was reserved; only an open reservation past its own
+    // deadline is stale, so a live claim keeps its priority while a dead writer stops holding the poll.
+    return reviseInProgress(record, store.listEvents(record.workId),
+      store.listSessions ? store.listSessions(record.workId) : undefined, now, limit);
+  });
 }
 
 /** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
@@ -525,7 +538,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       continue;
     }
     // Open pull requests come first (rfcclub/anima#712): the deferred approval stays queued and starts on a later poll.
-    if (reviseWaiting(store, work)) {
+    if (reviseWaiting(store, work, now())) {
       log("info", "issue dispatch deferred: the author has a pull request waiting for changes", { repo, issue: issue.number });
       continue;
     }

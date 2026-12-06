@@ -18,6 +18,7 @@ import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from 
 import { isCleanStopStatus } from "./generated-excludes";
 import type { QuarantinedFile } from "./quarantine";
 import { rereviewNoticeKey } from "./rereview";
+import { stalledWork, type ReviseStall } from "./revise-stall";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -1167,6 +1168,52 @@ export class WorkStore {
       this.setState(input.workId, input.next,
         input.next === "blocked" ? "revision job cannot run; recovery required" : undefined);
       return true;
+    }).immediate();
+  }
+
+  /**
+   * Park a work whose revise job has gone silent (rfcclub/anima#781).
+   *
+   * The candidate is re-evaluated inside the write transaction from the work's own events and sessions, and it must
+   * still be the very job (and, for a claimed one, the very session) the caller found silent: a `revise-dispatched`
+   * event appended after the caller's read names a different job, and a progress event makes the job fresh, so
+   * neither parks anything. State, generation and head alone would not bind the event history, which can advance
+   * without touching the work row (rfcclub/anima#781 review).
+   *
+   * Both phases are covered. An unclaimed job left the work `revising`; a claimed one moved it to `running` when its
+   * session was reserved. Parking a `running` work bumps the generation, so the writer that reserved the stale session
+   * is fenced out of writing a state or a report afterwards: the row is parked, and a second attempt is the operator's
+   * decision, not a late writer's. Nothing is enqueued, because the first job may still run; nothing is charged here.
+   */
+  parkStalledRevision(input: {
+    workId: string; limitMs: number; now: number; reason: string;
+    expected: {
+      state: "revising" | "running"; generation: number; number: number; head: string;
+      jobId: string; sessionId?: string;
+    };
+  }): ReviseStall | null {
+    return this.db.transaction((): ReviseStall | null => {
+      const work = this.getWork(input.workId);
+      const expected = input.expected;
+      if (!work || (work.state !== "revising" && work.state !== "running") || work.state !== expected.state ||
+          work.generation !== expected.generation || work.prNumber !== expected.number ||
+          work.prHead?.toLowerCase() !== expected.head.toLowerCase() ||
+          (work.state === "running" && !work.prHead)) return null;
+      const events = this.listEvents(input.workId);
+      const sessions = this.listSessions(input.workId);
+      const stall = stalledWork(work, events, sessions, input.now, input.limitMs);
+      // The stall must still name the very job, head and session the caller found silent.
+      if (!stall || stall.jobId !== expected.jobId || stall.head.toLowerCase() !== expected.head.toLowerCase() ||
+          stall.number !== expected.number || (stall.sessionId ?? undefined) !== expected.sessionId) return null;
+      this.writeEvent(input.workId, "revise-stalled", {
+        jobId: stall.jobId, head: stall.head, number: stall.number, elapsedMs: stall.elapsedMs,
+        ...(stall.sessionId ? { sessionId: stall.sessionId } : {}),
+      });
+      if (work.state === "running") {
+        this.db.run("UPDATE works SET generation = generation + 1, updated_at = ? WHERE work_id = ?", [this.stamp(), input.workId]);
+      }
+      this.setState(input.workId, "blocked", input.reason);
+      return stall;
     }).immediate();
   }
 

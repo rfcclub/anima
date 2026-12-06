@@ -160,6 +160,36 @@ describe("loadMeshJobsConfig", () => {
     });
   });
 
+  describe("work.reviseStallMs", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn",
+        base: "master", reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], ...extra,
+      },
+    });
+
+    test("absent means two hours", () => {
+      write(work());
+      expect(loadMeshJobsConfig(path)!.work!.reviseStallMs).toBe(7_200_000);
+    });
+
+    test("an accepted deadline is kept", () => {
+      write(work({ reviseStallMs: 900_000 }));
+      expect(loadMeshJobsConfig(path)!.work!.reviseStallMs).toBe(900_000);
+    });
+
+    test.each([
+      ["a string", "7200000"],
+      ["below the minimum", 59_999],
+      ["above the maximum", 7 * 24 * 3_600_000 + 1],
+      ["not an integer", 60_000.5],
+    ])("%s is rejected", (_name, value) => {
+      write(work({ reviseStallMs: value }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.reviseStallMs/);
+    });
+  });
+
   describe("work.fallback", () => {
     const work = (extra: Record<string, unknown> = {}) => valid({
       workers: [{ agent: "finn" }],
