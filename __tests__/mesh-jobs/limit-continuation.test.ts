@@ -19,7 +19,7 @@ afterEach(() => { store.close(); rmSync(root, { recursive: true, force: true });
 
 function stopped(issue = 7, blocked = false, trusted = true, author = "worker") {
   const work = store.createWork({ repo: "example/repo", issue, approvedDigest: digest,
-    config: loadWorkConfig({ author, caps: { maxSessions: 1, workWallMs: 1000, sessionWallMs: 1000 } }) }).work;
+    config: loadWorkConfig({ author, caps: { sessionWallMs: 1000 } }) }).work;
   const reserved = store.reserveSession(work.workId, { jobId: `old-${issue}`, claimId: `claim-${issue}` });
   if (!reserved.ok) throw new Error(reserved.reason);
   store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1000, stopCause: "deadline" });
@@ -114,7 +114,9 @@ describe("Slice 1 checkpointed work dispatch", () => {
     const work = stopped(7, true);
     const { mesh, enqueued } = gateway("expired");
     expect(await dispatch(mesh)).toBe(1);
-    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed", caps: { maxSessions: 2 } });
+    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed" });
+    // A work carries no allowance any more: the continuation only re-arms it, and the agent's budget decides the session.
+    expect(store.getWork(work.workId)?.blockedReason).toBeNull();
     expect(enqueued).toHaveLength(1);
   });
 
