@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat as statFile, writeFile } from "node:fs/promises";
 import { basename, join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { Database } from "bun:sqlite";
@@ -36,9 +36,27 @@ export interface CrossAgentLink {
  * Crash recovery via `.dream-state.json` in the rooms staging dir.
  * Cross-agent links are written LAST, after all per-agent processing.
  */
+/**
+ * The second read the stability check makes. Injectable so a test can decide exactly what the "after" state is,
+ * instead of racing a real write against the first read (rfcclub/anima#761 review, lumina).
+ */
+export interface StabilityProbe {
+  (configPath: string): Promise<{ text: string; mtimeMs: number }>;
+}
+
+/** Read the file as it is now; the default probe. */
+const probeNow: StabilityProbe = async (configPath) => {
+  const mtimeMs = (await statFile(configPath)).mtimeMs;
+  return { text: await readFile(configPath, "utf-8"), mtimeMs };
+};
+
 export class DeepDream {
   /** Use the host's path rules; injectable to exercise both native path styles. */
-  constructor(private readonly roomBasename: typeof basename = basename) {}
+  constructor(
+    private readonly roomBasename: typeof basename = basename,
+    /** The stability re-read; injected by tests that must control the "after" state deterministically. */
+    private readonly probe: StabilityProbe = probeNow,
+  ) {}
 
   /**
    * Run the deep dream for all agents under `roomsDir`.
@@ -190,7 +208,7 @@ export class DeepDream {
 
     // Phase 2: Fallback — read recent memories from the agent's store
     const agentName = this.roomBasename(agentDir);
-    const routing = await readDedicatedStoreRouting(agentDir, agentName);
+    const routing = await readDedicatedStoreRouting(agentDir, agentName, this.probe);
     if (routing.kind === "dedicated") {
       return this.readDedicatedMemoriesAsBeams(routing.dbPath, agentName, dates);
     }
@@ -478,18 +496,50 @@ type DedicatedStoreRouting =
  * that declares `memory.dedicatedStore` but cannot be parsed or lacks a usable
  * `dbPath` reports `invalid` instead of quietly meaning "not routed".
  */
+/** A plain YAML mapping: not null, and not a sequence or scalar that merely has typeof "object". */
+function isMapping(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Whether `text` is what the file holds right now. A second read that disagrees means the first one landed inside a
+ * write, so the caller must fail closed instead of acting on a document half on disk (rfcclub/anima#746 review).
+ */
+async function stableRead(
+  configPath: string,
+  text: string,
+  mtimeMs: number,
+  probe: StabilityProbe,
+): Promise<boolean> {
+  try {
+    const again = await probe(configPath);
+    // Both the bytes and the modification time must agree. Comparing bytes alone would accept a file that was
+    // rewritten and then restored to its old text between the two reads, which is exactly the mid-write case the
+    // check exists for (rfcclub/anima#761 review, aura).
+    return again.text === text && again.mtimeMs === mtimeMs;
+  } catch {
+    // Gone or unreadable: not a stable empty document, whatever it was when first read.
+    return false;
+  }
+}
+
 async function readDedicatedStoreRouting(
   agentDir: string,
   agentName: string,
+  probe: StabilityProbe,
 ): Promise<DedicatedStoreRouting> {
   const configPath = join(agentDir, "config.yaml");
   if (!existsSync(configPath)) return { kind: "none" };
 
+  let text: string;
+  let mtimeMs: number;
   let parsed: unknown;
   try {
+    mtimeMs = (await statFile(configPath)).mtimeMs;
+    text = await readFile(configPath, "utf-8");
     // Explicit core schema: local room configs are plain YAML data, and the
     // default loader must never be able to construct arbitrary objects.
-    parsed = yaml.load(await readFile(configPath, "utf-8"), {
+    parsed = yaml.load(text, {
       schema: yaml.CORE_SCHEMA,
     });
   } catch (err) {
@@ -500,17 +550,34 @@ async function readDedicatedStoreRouting(
       }`,
     };
   }
-  if (typeof parsed !== "object" || parsed === null) {
-    return { kind: "invalid", reason: `${configPath} is not a YAML object` };
+  // An empty file or one holding only comments loads as null, and a bare `memory:` key loads its block as null.
+  // Neither names a store, so both are "no dedicated store" (rfcclub/anima#746) — but the town UI rewrites this same
+  // file in place, so an empty read can also be a document caught mid-write. `stableEmpty` tells those apart and fails
+  // closed on the second: taking the legacy branch then could read a pre-retirement store that is still on disk.
+  if (parsed === null || parsed === undefined) {
+    if (!(await stableRead(configPath, text, mtimeMs, probe))) {
+      return { kind: "invalid", reason: `${configPath} changed while it was read (a write in progress)` };
+    }
+    return { kind: "none" };
+  }
+  if (!isMapping(parsed)) {
+    return { kind: "invalid", reason: `${configPath} is not a YAML mapping` };
   }
   const memory = (parsed as Record<string, unknown>)["memory"];
+  if (memory === null) {
+    // A bare `memory:` key is a truncated document just as easily as a deliberate one: same stability check.
+    if (!(await stableRead(configPath, text, mtimeMs, probe))) {
+      return { kind: "invalid", reason: `${configPath} changed while it was read (a write in progress)` };
+    }
+    return { kind: "none" };
+  }
   if (memory === undefined) return { kind: "none" };
-  if (typeof memory !== "object" || memory === null) {
+  if (!isMapping(memory)) {
     return { kind: "invalid", reason: `${configPath} has a non-object memory block` };
   }
   const dedicated = (memory as Record<string, unknown>)["dedicatedStore"];
   if (dedicated === undefined) return { kind: "none" };
-  if (typeof dedicated !== "object" || dedicated === null) {
+  if (!isMapping(dedicated)) {
     return { kind: "invalid", reason: `${configPath} has a non-object memory.dedicatedStore` };
   }
   const owner = (dedicated as Record<string, unknown>)["agent"];

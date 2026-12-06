@@ -13,7 +13,7 @@ export async function handleSetConfig(req: Request, agentName: string, deps?: UI
   try { body = await req.json(); } catch { return json({ error: "invalid_json" }, 400); }
   if (!body.model) return json({ error: "model_required" }, 400);
 
-  const { readFile: rf, writeFile: wf } = await import("node:fs/promises");
+  const { readFile: rf, rename: renameFile, rm: rmFile, writeFile: wf } = await import("node:fs/promises");
   const configPath = join(roomsDir, agentName, "config.yaml");
   try {
     const content = await rf(configPath, "utf-8");
@@ -29,7 +29,18 @@ export async function handleSetConfig(req: Request, agentName: string, deps?: UI
     if (providerId) {
       updated = updated.replace(/(^provider:\s*\n(?:.*\n)*?  type:\s*).+/m, `$1${providerId}`);
     }
-    await wf(configPath, updated, "utf-8");
+    // Published atomically: `writeFile` truncates first, so a concurrent reader (the deep-dream store routing) could
+    // see an empty document with an unchanged mtime and take it for a room that declares nothing (rfcclub/anima#761
+    // review, lumina). A temp file in the same directory + rename leaves a reader with the whole old document or the
+    // whole new one, never a truncated window.
+    const tmp = `${configPath}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      await wf(tmp, updated, { encoding: "utf-8", mode: 0o600 });
+      await renameFile(tmp, configPath);
+    } catch (error) {
+      await rmFile(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
     return json({ ok: true, model: modelId, provider: providerId });
   } catch (e) {
     return json({ error: String(e) }, 500);
