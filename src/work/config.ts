@@ -107,6 +107,9 @@ export interface WorkConfigInput {
  * loading while a work no longer carries an allowance; the budget is what bounds an agent.
  */
 export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
+  if (input.caps !== undefined && (typeof input.caps !== "object" || input.caps === null || Array.isArray(input.caps))) {
+    throw new RangeError("work caps must be an object");
+  }
   const givenCaps = input.caps ?? {};
   for (const key of Object.keys(givenCaps)) {
     if ((LEGACY_CAP_KEYS as readonly string[]).includes(key)) continue;
