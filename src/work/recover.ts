@@ -9,6 +9,67 @@ import type { WorkRecord, WorkStore } from "./store";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 
+/**
+ * The read-only checkpoint check an operator recovery and the #712 re-arm share.
+ *
+ * `base` is the independently verified base SHA of an operator recovery. Without it (the re-arm) the checks that only
+ * mean something against that base — a work-writable graft and the ancestry from the original base — are skipped,
+ * because no claim about descent is made; the checkpoint, the recorded pull request and the branch must still match
+ * the tree, and the tree contents must equal the checkpoint.
+ */
+export function checkRecoveryCheckpoint(
+  deps: { store: WorkStore; read: TreeRead }, current: WorkRecord, base: string | null,
+): { ok: true } | { ok: false; reason: string } {
+  try {
+    const session = deps.store.latestEndedSession(current.workId);
+    const stop = session && deps.store.getStop(session.sessionId);
+    if (!stop) throw new Error("checkpoint is unavailable");
+    const tree = join(current.root, "tree");
+    const head = deps.read(tree, ["rev-parse", "HEAD"]).trim().toLowerCase();
+    if (head !== stop.head.toLowerCase()) throw new RecoveryTreeError("tree head differs from the checkpoint");
+    if (base !== null && head !== base) {
+      // A work-writable graft can make unrelated commits appear to be descendants.
+      try {
+        lstatSync(join(current.root, "git", "info", "grafts"));
+        throw new RecoveryTreeError("Git grafts prevent verifying the original base");
+      } catch (error) {
+        if (error instanceof RecoveryTreeError) throw error;
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw new RecoveryTreeError("Git history cannot be verified");
+        }
+      }
+      try {
+        deps.read(tree, ["merge-base", "--is-ancestor", base, head]);
+      } catch {
+        throw new RecoveryTreeError("the operator-supplied base is not an ancestor of the checkpoint, or history cannot be verified");
+      }
+    }
+    if (base === null || head !== base) {
+      if (typeof current.prNumber !== "number" || !Number.isSafeInteger(current.prNumber) ||
+          current.prNumber < 1 || !current.prHead || current.prHead.toLowerCase() !== head) {
+        throw new RecoveryTreeError("recorded PR head is missing or differs from the checkpoint");
+      }
+      const branch = `refs/heads/${current.branch}`;
+      let actualBranch: string;
+      let branchHead: string;
+      try {
+        actualBranch = deps.read(tree, ["symbolic-ref", "--quiet", "HEAD"]).trim();
+        branchHead = deps.read(tree, ["rev-parse", "--verify", `${branch}^{commit}`]).trim().toLowerCase();
+      } catch {
+        throw new RecoveryTreeError("work branch head cannot be verified");
+      }
+      if (actualBranch !== branch || branchHead !== head) {
+        throw new RecoveryTreeError("checkpoint is not the current work branch head");
+      }
+    }
+    verifyRecoveryTree(tree, head, deps.read);
+  } catch (error) {
+    if (error instanceof RecoveryTreeError) return { ok: false, reason: `recovery refused: ${error.message}` };
+    return { ok: false, reason: "recovery refused: work tree, Git index, or checkpoint contents cannot be verified" };
+  }
+  return { ok: true };
+}
+
 /** Recover a blocked work, without starting a session or dispatching a job. */
 export async function recoverWork(
   deps: { store: WorkStore; read: TreeRead },

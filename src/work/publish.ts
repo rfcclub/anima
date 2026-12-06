@@ -49,8 +49,8 @@ export type Guard = () => void | Promise<void>;
 export type DraftPrArgs = { title: unknown; body: unknown };
 export type Publisher = ((work: WorkRecord, args: Record<string, unknown>, guard?: Guard) => Promise<string>) & {
   openDraftPr(work: WorkRecord, args: DraftPrArgs, guard?: Guard): Promise<string>;
-  /** Pushes the host's staging repository as it is; only the host can choose this, the model cannot (#392). */
-  pushHostStaged(work: WorkRecord, guard?: Guard): Promise<string>;
+  /** Pushes the exact host-created commit from its staging repository; the model cannot choose this path (#392). */
+  pushHostStaged(work: WorkRecord, expectedCommit: string, guard?: Guard, expectedHead?: string): Promise<string>;
   /**
    * Pushes the work's own branch and reports the commit the host staged for that push, which is the commit that
    * landed on the branch: evidence is collected against it, not against a second read of the branch (#726).
@@ -135,7 +135,7 @@ export function createPublisher(deps: PublisherDeps): Publisher {
     return { output: out, sha: staged.sha };
   }
   publish.pushWorkBranch = pushWorkBranch;
-  publish.pushHostStaged = async (work, guard = () => {}) => {
+  publish.pushHostStaged = async (work, expectedCommit, guard = () => {}, expectedHead) => {
     try {
       await guard();
     } catch (error) {
@@ -147,7 +147,8 @@ export function createPublisher(deps: PublisherDeps): Publisher {
     } catch (error) {
       return `Error: could not stage the host branch for pushing: ${error instanceof Error ? error.message : String(error)}`;
     }
-    return handle({ action: "push", repo: work.repo, branch: work.branch, dir: staged.dir }, context(work, staged.dir, guard));
+    return handle({ action: "push", repo: work.repo, branch: work.branch, dir: staged.dir, expectedCommit,
+      ...(expectedHead === undefined ? {} : { expectedHead }) }, context(work, staged.dir, guard));
   };
   return publish;
 

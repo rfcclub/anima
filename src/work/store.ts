@@ -135,7 +135,7 @@ export interface CreateWorkResult {
 
 export type ReserveResult =
   | { ok: true; session: SessionRecord; maxIterations: number; deadlineMs: number }
-  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" };
+  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" | "stalled" };
 
 export interface StoreOptions {
   /** Base of the per-work roots; defaults to `ANIMA_WORK_ROOT` or `~/.anima/work`. */
@@ -263,6 +263,14 @@ const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "r
 
 /** A block written when a work reached its time or session limit; only such a block may be continued. */
 export const LIMIT_BLOCK_REASON = /^(?:execution time limit reached|sessions exhausted \(\d+ of \d+ used\))(?:; publish fallback declined: .*)?$/;
+
+/** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
+export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
+
+/** Records the no-progress block with the reason the reconciler recognizes (rfcclub/anima#712). */
+export function noProgressReason(maxStalledRounds: number): string {
+  return `no progress in ${maxStalledRounds} revise rounds`;
+}
 
 export class WorkStore {
   private readonly now: () => number;
@@ -544,19 +552,36 @@ export class WorkStore {
     return work.prNumber === null && wallMs <= work.execMsUsed;
   }
 
-  /** Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent. */
-  reserveSession(workId: string, claim: { jobId: string; claimId: string }, adapter?: string, graceMs = 0): ReserveResult {
+  /**
+   * Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent.
+   *
+   * Once a pull request is recorded the work is in review (rfcclub/anima#712): maxSessions no longer bounds it,
+   * because a review round spends the same allowance as the first pass and a few rounds exhaust it. What bounds it
+   * instead is progress — consecutive revise rounds that end without a new pull request head.
+   */
+  reserveSession(
+    workId: string, claim: { jobId: string; claimId: string }, adapter?: string, graceMs = 0,
+    kind: "start-work" | "revise" = "start-work",
+  ): ReserveResult {
     return this.db.transaction((): ReserveResult => {
       const w = this.getWork(workId);
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
-      if (w.sessionsUsed >= w.caps.maxSessions) {
+      const revise = kind === "revise" || w.prNumber !== null;
+      if (!revise && w.sessionsUsed >= w.caps.maxSessions) {
         this.blockIfOpen(workId, `sessions exhausted (${w.caps.maxSessions} of ${w.caps.maxSessions} used)`);
         return { ok: false, reason: "sessions" };
       }
+      if (revise) {
+        const stalled = this.countEventsSince(workId, "revise-round-stalled", "pull-request");
+        if (stalled >= w.caps.maxStalledRounds) {
+          this.blockIfOpen(workId, noProgressReason(w.caps.maxStalledRounds));
+          return { ok: false, reason: "stalled" };
+        }
+      }
       // A work that has recorded a pull request is in review or revising. Its revise sessions are bounded by
-      // sessionWallMs and maxSessions, not by the running total workWallMs, which bounds the start-work sessions
-      // before the first publish. (#379: the wall was spent by review rounds and stranded the PR.)
+      // sessionWallMs, not by the running total workWallMs, which bounds the start-work sessions before the first
+      // publish. (#379: the wall was spent by review rounds and stranded the PR.)
       const remaining = w.prNumber !== null ? w.caps.sessionWallMs : w.caps.workWallMs - w.execMsUsed;
       if (remaining <= 0) {
         this.blockIfOpen(workId, "execution time limit reached");
@@ -574,7 +599,7 @@ export class WorkStore {
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [no, w.generation + 1, this.stamp(), workId],
       );
-      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs });
+      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead });
       return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
     })();
   }
@@ -590,6 +615,38 @@ export class WorkStore {
       this.charge(s.workId, result.iterations, result.execMs);
       this.demoteRunning(s.workId);
       this.writeEvent(s.workId, "session-closed", { no: s.no, stopCause: result.stopCause, iterations: result.iterations, execMs: result.execMs });
+    })();
+  }
+
+  /**
+   * Records whether a revise round made progress, once its publication outcome is known (rfcclub/anima#712).
+   *
+   * The round made progress only when the work's verified pull request head differs from the head reserved when the
+   * session started; a duplicate observation of the same head is one round, not two. The work is blocked after
+   * `maxStalledRounds` consecutive rounds without a new head.
+   *
+   * Never called from `closeSession`: the last allowed round can still publish a new head after the session ends, so
+   * the consumer calls this after the host publish and the evidence collection.
+   */
+  recordRoundProgress(sessionId: string): void {
+    this.db.transaction(() => {
+      const s = this.getSession(sessionId);
+      if (!s || !s.endedAt) return;
+      const w = this.getWork(s.workId);
+      if (!w || w.prNumber === null) return;
+      const events = this.listEvents(s.workId);
+      // One round is counted once, however often the caller asks.
+      if (events.some((event) => event.kind === "revise-round-counted" && (event.detail as { sessionId?: string }).sessionId === sessionId)) return;
+      const reserved = events.find((event) => event.kind === "session-reserved" && (event.detail as { no?: number }).no === s.no);
+      const reservedHead = ((reserved?.detail as { head?: string | null } | undefined)?.head ?? null)?.toLowerCase() ?? null;
+      const head = w.prHead?.toLowerCase() ?? null;
+      this.writeEvent(s.workId, "revise-round-counted", { no: s.no, sessionId, reservedHead, head });
+      // The reserved head is the only honest comparison; without heads on both sides nothing is claimed either way.
+      if (!reservedHead || !head || head !== reservedHead) return;
+      this.writeEvent(s.workId, "revise-round-stalled", { no: s.no, sessionId, head });
+      if (this.countEventsSince(s.workId, "revise-round-stalled", "pull-request") >= w.caps.maxStalledRounds) {
+        this.blockIfOpen(s.workId, noProgressReason(w.caps.maxStalledRounds));
+      }
     })();
   }
 
@@ -994,6 +1051,62 @@ export class WorkStore {
 
   // ---- pull request and outbox -------------------------------------------------
 
+  /** Event sequence also detects a state change that returned to the same visible values. */
+  latestEventSequence(workId: string): number {
+    const row = this.db.query("SELECT COALESCE(MAX(seq), 0) AS seq FROM work_events WHERE work_id = ?")
+      .get(workId) as { seq: number };
+    return row.seq;
+  }
+
+  private matchesObservation(expected: WorkRecord, eventSeq: number, number: number): boolean {
+    const current = this.getWork(expected.workId);
+    return Boolean(current && current.state === expected.state && current.blockedReason === expected.blockedReason &&
+      current.generation === expected.generation && current.author === expected.author &&
+      current.approvedDigest === expected.approvedDigest && current.repo === expected.repo &&
+      current.prNumber === expected.prNumber && current.prNumber === number && current.prHead === expected.prHead &&
+      this.latestEventSequence(expected.workId) === eventSeq);
+  }
+
+  /** Record a moved head and its review intent only if the observed work is still current. */
+  recordObservedHead(input: {
+    expected: WorkRecord; eventSeq: number; pr: { number: number; head: string; url: string };
+    review: { key: string; payload: unknown };
+  }): boolean {
+    return this.db.transaction(() => {
+      const { expected, eventSeq, pr, review } = input;
+      if (!this.matchesObservation(expected, eventSeq, pr.number)) return false;
+      this.recordPullRequest(expected.workId, pr);
+      this.setState(expected.workId, "in-review");
+      this.enqueueOutbox({ ...review, workId: expected.workId, purpose: "review" });
+      return true;
+    }).immediate();
+  }
+
+  /** Settle terminal PR evidence without replacing a newer work decision. */
+  settleObservedWork(input: {
+    expected: WorkRecord; eventSeq: number; pr: { number: number; head: string };
+    decision: { kind: "blocked"; reason: string } | { kind: "accepted"; approvals: number[] };
+  }): boolean {
+    return this.db.transaction(() => {
+      const { expected, eventSeq, pr, decision } = input;
+      if (!this.matchesObservation(expected, eventSeq, pr.number)) return false;
+      if (decision.kind === "blocked") {
+        if (expected.state === "blocked" && expected.blockedReason === decision.reason) return true;
+        this.setState(expected.workId, "blocked", decision.reason);
+        this.writeEvent(expected.workId, "not-accepted", { reason: decision.reason, number: pr.number });
+      } else {
+        this.setState(expected.workId, "accepted");
+        this.writeEvent(expected.workId, "accepted", { number: pr.number, head: pr.head, approvals: decision.approvals });
+        const jobIds = this.listEvents(expected.workId)
+          .filter((event) => event.kind === "job-reported")
+          .map((event) => (event.detail as { jobId?: string }).jobId)
+          .filter((id): id is string => typeof id === "string");
+        this.enqueueOutbox({ key: `confirm:${expected.workId}`, workId: expected.workId, purpose: "confirm", payload: { jobIds: [...new Set(jobIds)] } });
+      }
+      return true;
+    }).immediate();
+  }
+
   recordPullRequest(workId: string, pr: { number: number; head: string; url: string }): void {
     this.db.run("UPDATE works SET pr_number = ?, pr_head = ?, pr_url = ?, updated_at = ? WHERE work_id = ?", [pr.number, pr.head, pr.url, this.stamp(), workId]);
     this.writeEvent(workId, "pull-request", { number: pr.number, head: pr.head });
@@ -1010,6 +1123,51 @@ export class WorkStore {
       [entry.key, entry.workId, entry.purpose, JSON.stringify(redact(entry.payload)), this.stamp()],
     );
     return r.changes > 0;
+  }
+
+  /** Commit a re-arm only if the evidence read before remote calls still describes the same blocked work. */
+  rearmRevision(input: {
+    workId: string; generation: number; number: number; head: string; blockedReason: string | null;
+    eventSeq: number; outboxSnapshot: string; reviews: number[];
+    operation?: { key: string; payload: unknown };
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "blocked" || work.generation !== input.generation ||
+          work.prNumber !== input.number || work.prHead?.toLowerCase() !== input.head.toLowerCase() ||
+          work.blockedReason !== input.blockedReason ||
+          (this.listEvents(input.workId).at(-1)?.seq ?? 0) !== input.eventSeq ||
+          JSON.stringify(this.listOutbox(input.workId)) !== input.outboxSnapshot) return false;
+      if (input.operation && !this.enqueueOutbox({
+        key: input.operation.key, workId: input.workId, purpose: "revise", payload: input.operation.payload,
+      })) return false;
+      this.setState(input.workId, "revising");
+      this.writeEvent(input.workId, "re-armed", { head: input.head, reviews: input.reviews, previousReason: input.blockedReason });
+      return true;
+    }).immediate();
+  }
+
+  /** Applies a reconciler observation only while the work and its revision evidence are still unchanged. */
+  settleUnrunnableRevision(input: {
+    workId: string; author: string; generation: number; number: number; head: string;
+    eventSeq: number; outboxSnapshot: string; jobIds: string[]; next: "blocked" | "in-review";
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "revising" || work.author !== input.author || work.generation !== input.generation ||
+          work.prNumber !== input.number || work.prHead?.toLowerCase() !== input.head.toLowerCase() ||
+          (this.listEvents(input.workId).at(-1)?.seq ?? 0) !== input.eventSeq ||
+          JSON.stringify(this.listOutbox(input.workId)) !== input.outboxSnapshot) return false;
+      for (const session of this.listSessions(input.workId)) {
+        if (session.endedAt === null) return false;
+        if (!input.jobIds.includes(session.jobId)) continue;
+        const stop = this.getStop(session.sessionId);
+        if (session.endedUnknown || !stop?.trusted || stop.interrupted || stop.cessation !== "proven") return false;
+      }
+      this.setState(input.workId, input.next,
+        input.next === "blocked" ? "revision job cannot run; recovery required" : undefined);
+      return true;
+    }).immediate();
   }
 
   /**

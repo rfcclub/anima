@@ -429,6 +429,29 @@ describe("the review job's eligible list", () => {
     expect(chosen.find((c) => c.meshId === "rev4@anima")).toMatchObject({ reserved: true });
   });
 
+  test("a moved head lifts a limit block and backfills only its own failed review", async () => {
+    const ctx = make(seeded(11));
+    await newHead(1, ctx);
+    const old = ctx.mesh.reviewJobs()[0]!;
+    ctx.mesh.jobsById.get(old.id)!.claims.push({ worker: old.input.eligible[0]!, state: "failed" });
+    store.setState(workId, "blocked", "sessions exhausted (2 of 2 used)");
+
+    await newHead(2, ctx);
+    expect(store.getWork(workId)!.state).toBe("in-review");
+    expect(ctx.mesh.reviewJobs()).toHaveLength(2);
+    const current = ctx.mesh.reviewJobs()[1]!;
+    expect(current.input.target.headSha).toBe(head(2));
+    expect(ctx.mesh.reviewJobs().filter((job) => job.input.idempotencyKey.startsWith("review-backfill:"))).toHaveLength(0);
+
+    ctx.mesh.jobsById.get(current.id)!.claims.push({ worker: current.input.eligible[0]!, state: "failed" });
+    clock += 61_000;
+    await ctx.reconciler.tick();
+    const replacement = ctx.mesh.reviewJobs()[2]!;
+    expect(ctx.mesh.reviewJobs()).toHaveLength(3);
+    expect(replacement.input.target.headSha).toBe(head(2));
+    expect(replacement.input.idempotencyKey).toStartWith("review-backfill:");
+  });
+
   test("a chosen reviewer whose claim died is replaced from the free reviewers, and is never asked again", async () => {
     const ctx = make(seeded(11));
     await newHead(1, ctx);

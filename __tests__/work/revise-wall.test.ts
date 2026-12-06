@@ -24,10 +24,10 @@ beforeEach(() => {
 });
 afterEach(() => store.close());
 
-function newWork(workId: string, maxSessions = 9): string {
+function newWork(workId: string, maxSessions = 9, maxStalledRounds = 3): string {
   store.createWork({
     repo: "rfcclub/anima", issue: 7, approvedDigest: "d".repeat(12), workId,
-    config: loadWorkConfig({ caps: { maxSessions, workWallMs: WORK_WALL, sessionWallMs: SESSION_WALL } }),
+    config: loadWorkConfig({ caps: { maxSessions, maxStalledRounds, workWallMs: WORK_WALL, sessionWallMs: SESSION_WALL } }),
   });
   return workId;
 }
@@ -70,19 +70,21 @@ describe("the running work wall and published pull requests", () => {
     expect(store.getWork(workId)).toMatchObject({ state: "blocked", blockedReason: "execution time limit reached" });
   });
 
-  test("4. a work with a recorded PR and maxSessions used is still refused as sessions", () => {
+  test("4. a work with a recorded PR and maxSessions used still reserves a revise session (anima #712)", () => {
     const workId = newWork("wrevise0004", 2);
     spend(workId, 1_000, 1);
     publish(workId);
     spend(workId, 1_000, 2);
     store.setState(workId, "revising");
-    const next = store.reserveSession(workId, { jobId: "job-3", claimId: "claim-3" });
-    expect(next).toMatchObject({ ok: false, reason: "sessions" });
-    expect(store.getWork(workId)!.blockedReason).toContain("sessions exhausted");
+    // The session cap bounds the start-work sessions before the first publish; a review round no longer spends it.
+    const next = store.reserveSession(workId, { jobId: "job-3", claimId: "claim-3" }, undefined, 0, "revise");
+    expect(next.ok).toBe(true);
+    expect(store.getWork(workId)!.state).toBe("running");
   });
 
   test("5. review rounds past the wall keep the work reviewable", () => {
-    const workId = newWork("wrevise0005");
+    // This test is about the wall: give plenty of rounds without progress before the no-progress block can fire.
+    const workId = newWork("wrevise0005", 9, 99);
     spend(workId, 600_000, 1);
     spend(workId, 179_000, 2);
     publish(workId);

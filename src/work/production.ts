@@ -187,8 +187,9 @@ export function shouldContinueAfterLimit(store: WorkStore, input: PublishFallbac
   input.guard?.();
   if (input.kind === "revise") {
     const current = store.getWork(input.work.workId);
-    // Once a PR exists, revision reservations use the session cap, even if the first-run wall is spent.
-    if (!current || current.prNumber === null || current.sessionsUsed >= current.caps.maxSessions) return false;
+    // A revise publishes onto the open pull request, whose session count no longer ends the work (#712): only the
+    // recorded pull request matters here, not the allowance the start-work used.
+    if (!current || current.prNumber === null) return false;
   }
   return readLimitHandoff(store, input.work) !== undefined;
 }

@@ -229,7 +229,6 @@ describe("publishCommittedWork: host publish of an uncommitted tree", () => {
     for (const input of [
       { ...hostInput, limitTerminal: false },
       { ...hostInput, limitTerminal: undefined },
-      { ...hostInput, kind: "revise" as const },
       { ...hostInput, stopCause: "done" as const },
       { ...hostInput, stopCause: "failed" as const },
     ]) {
@@ -238,6 +237,37 @@ describe("publishCommittedWork: host publish of an uncommitted tree", () => {
       expect(await publishCommittedWork(d, input as never)).toEqual({ published: false, reason: "working tree is not clean" });
       expect(h.calls).toHaveLength(0);
     }
+  });
+
+  test("SC-034 a revise at its deadline hands the dirty tree to the host publish, which pushes onto the open pull request", async () => {
+    const h = host({ published: true, sha: "c".repeat(40), prOutput: "", checks: ["tests"] });
+    const { deps: d } = deps({
+      hostPublish: h.hostPublish, findPullRequest: async () => ({ number: 12 }), git: (_c, args) => dirty(args) ?? "",
+    });
+    const result = await publishCommittedWork(d, {
+      ...hostInput, kind: "revise", work: work({ prNumber: 12, prHead: OLD }),
+    });
+
+    expect(result).toEqual({ published: true, pushedSha: "c".repeat(40), host: { sha: "c".repeat(40), prOutput: "", checks: ["tests"] } });
+    // A revise has its pull request already: that must not stop the host publish.
+    expect(h.calls).toEqual([{ stopCause: "deadline", issueTitle: "Intent", guard: true }]);
+  });
+
+  test("a revise that is neither at a deadline nor at max_reached does not use the host publish", async () => {
+    const h = host({ published: true, sha: "c".repeat(40), prOutput: "", checks: [] });
+    const { deps: d } = deps({ hostPublish: h.hostPublish, git: (_c, args) => dirty(args) ?? "" });
+    expect(await publishCommittedWork(d, { ...hostInput, kind: "revise", stopCause: "done", work: work({ prNumber: 12, prHead: OLD }) }))
+      .toEqual({ published: false, reason: "working tree is not clean" });
+    expect(h.calls).toHaveLength(0);
+  });
+
+  test("a revise without a recorded pull request head is declined, never handed to a host publish that would throw", async () => {
+    const h = host({ published: true, sha: "c".repeat(40), prOutput: "", checks: [] });
+    const { deps: d } = deps({ hostPublish: h.hostPublish, git: (_c, args) => dirty(args) ?? "" });
+    const result = await publishCommittedWork(d, { ...hostInput, kind: "revise", work: work({ prNumber: 12, prHead: null }) });
+
+    expect(result).toEqual({ published: false, reason: "a revise needs the recorded pull request head" });
+    expect(h.calls).toHaveLength(0);
   });
 
   test("SC-025 an existing pull request is not a decline and the host publish does not run", async () => {

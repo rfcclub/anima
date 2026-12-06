@@ -12,7 +12,7 @@ describe("loadWorkConfig", () => {
     expect(c.author).toBe("finn");
     expect(c.provider).toBe("agnes");
     expect(c.model).toBe("agnes-3.0-flash");
-    expect(c.caps).toEqual({ maxSessions: 3, maxContinuations: 2, maxIterationsPerSession: 5, sessionWallMs: 10 * 60_000, workWallMs: 30 * 60_000 });
+    expect(c.caps).toEqual({ maxSessions: 3, maxContinuations: 2, maxStalledRounds: 3, maxIterationsPerSession: 5, sessionWallMs: 10 * 60_000, workWallMs: 30 * 60_000 });
     expect(c.caps).toEqual(DEFAULT_CAPS);
   });
 
@@ -73,7 +73,17 @@ describe("Slice 1 continuation caps", () => {
   test("Slice 1 defaults the continuation cap and reads legacy persisted caps", () => {
     expect(loadWorkConfig().caps).toMatchObject({ maxContinuations: 2 });
     const legacy = { maxSessions: 3, maxIterationsPerSession: 5, sessionWallMs: 600_000, workWallMs: 1_800_000 };
-    expect(parseStoredCaps(JSON.stringify(legacy))).toEqual({ ...legacy, maxContinuations: 2 });
+    expect(parseStoredCaps(JSON.stringify(legacy))).toEqual({ ...legacy, maxContinuations: 2, maxStalledRounds: 3 });
+  });
+
+  test("the no-progress cap defaults and is read from legacy persisted caps", () => {
+    expect(loadWorkConfig().caps.maxStalledRounds).toBe(3);
+    const legacy = { maxSessions: 3, maxContinuations: 2, maxIterationsPerSession: 5, sessionWallMs: 600_000, workWallMs: 1_800_000 };
+    expect(parseStoredCaps(JSON.stringify(legacy)).maxStalledRounds).toBe(3);
+  });
+
+  test.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])("rejects invalid no-progress cap %s", (value) => {
+    expect(() => loadWorkConfig({ caps: { maxStalledRounds: value } } as never)).toThrow(RangeError);
   });
 
   test.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])("Slice 1 rejects invalid continuation cap %s", (value) => {
