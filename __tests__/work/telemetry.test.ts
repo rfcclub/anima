@@ -19,7 +19,7 @@ import { issueDigest12 } from "../../src/work/approval";
 import { loadWorkConfig } from "../../src/work/config";
 import { TokenLedger } from "../../src/cost/ledger";
 import type { PricingConfig } from "../../src/cost/pricing";
-import { buildLaneReport, createSessionTelemetryRecorder, readLaneReport, sessionCostReader } from "../../src/work/telemetry";
+import { buildLaneReport, createSessionTelemetryRecorder, formatLaneReport, readLaneReport, sessionCostReader } from "../../src/work/telemetry";
 import type { TreeRead } from "../../src/work/stops";
 
 const BODY = "Intent body v1";
@@ -618,5 +618,88 @@ describe("the lane report with nothing recorded", () => {
     const rows = telemetryOf();
     expect(rows).toHaveLength(1);
     expect(rows[0]!.stopCause).toBe("done");
+  });
+});
+
+describe("a session's cost is unknown when the ledger is not complete (AC-1, AC-3)", () => {
+  const call = (l: TokenLedger, callId: string, coverage: "complete" | "partial" | "unknown", latencyMs: number, details: unknown[] = []) =>
+    l.recordCall({
+      callId, agentId: "finn", sessionId: "s", backend: "claude", startedAt: "2026-01-01T00:00:00.000Z",
+      latencyMs, status: "ok", coverage, details: details as never,
+      work: { workId: WORK, jobId: "job-1", claimId: "claim-1", sessionNo: 1 },
+    });
+  const detail = { model: "claude-sonnet-4-6", inputTokens: 400, outputTokens: 80, cacheReadTokens: 0, cacheWriteTokens: 0 };
+
+  test("a call with unknown coverage and no usage rows makes the session total unknown, never zero", () => {
+    const l = new TokenLedger(new Database(costPath));
+    call(l, "u1", "unknown", 700);
+    const cost = sessionCostReader(costPath, () => PRICES)(WORK, 1)!;
+    // The latency column still measures the call; what it used was never reported.
+    expect(cost).toMatchObject({ complete: false, modelCalls: 1, modelMs: 700 });
+    expect(cost.inputTokens).toBeNull();
+    expect(cost.outputTokens).toBeNull();
+    expect(cost.costUsd).toBeNull();
+  });
+
+  test("a mixed session is not a subtotal of its complete calls", () => {
+    const l = new TokenLedger(new Database(costPath));
+    call(l, "c1", "complete", 1000, [detail]);
+    call(l, "p2", "partial", 500, [detail]);
+    const cost = sessionCostReader(costPath, () => PRICES)(WORK, 1)!;
+    expect(cost.complete).toBe(false);
+    expect(cost.modelCalls).toBe(2);
+    expect(cost.inputTokens).toBeNull();
+    expect(cost.costUsd).toBeNull();
+  });
+
+  test("a complete ledger reports complete totals, so an observed zero stays an observed zero", () => {
+    ledger();
+    expect(sessionCostReader(costPath, () => PRICES)(WORK, 1)).toMatchObject({
+      complete: true, modelCalls: 2, inputTokens: 800, outputTokens: 160,
+    });
+  });
+
+  test("an incomplete session records null tokens and cost, and the report says its cost is unknown", () => {
+    const l = new TokenLedger(new Database(costPath));
+    call(l, "u1", "unknown", 700);
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
+    const record = createSessionTelemetryRecorder({ store, readCost: sessionCostReader(costPath, () => PRICES) });
+    const ended = endedSession();
+    const row = record({ work: store.getWork(WORK)!, session: ended, adapter: "loop", kind: "start-work" })!;
+    expect(row).toMatchObject({ modelCalls: 1, modelMs: 700, inputTokens: null, outputTokens: null, costUsd: null });
+    expect(store.getSessionTelemetry(ended.sessionId)!.costUsd).toBeNull();
+
+    const report = buildLaneReport([store.getSessionTelemetry(ended.sessionId)!], []);
+    const loop = report.perAdapter[0]!;
+    expect(loop.unknownCostSessions).toBe(1);
+    // A report never presents an unmeasured session as a definite zero.
+    expect(formatLaneReport(report)).toContain("cost unknown (1 session without a complete ledger)");
+    expect(formatLaneReport(report)).not.toContain("$0.0000");
+  });
+
+  test("a group whose usage is incomplete does not print a subtotal of tokens as the group's total", () => {
+    const l = new TokenLedger(new Database(costPath));
+    call(l, "c1", "complete", 1000, [detail]);
+    call(l, "u2", "unknown", 500);
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
+    const record = createSessionTelemetryRecorder({ store, readCost: sessionCostReader(costPath, () => PRICES) });
+    const first = endedSession();
+    record({ work: store.getWork(WORK)!, session: first, adapter: "loop", kind: "start-work" });
+    const report = buildLaneReport([store.getSessionTelemetry(first.sessionId)!], []);
+    const text = formatLaneReport(report);
+    // The one measured call's 400/80 is not the group's usage: the other call never reported what it used.
+    expect(text).not.toContain("400 in / 80 out tokens");
+    expect(text).toContain("tokens unknown (1 session without complete usage)");
+  });
+
+  test("a group with a complete ledger still prints its measured cost", () => {
+    ledger();
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: WORK });
+    const record = createSessionTelemetryRecorder({ store, readCost: sessionCostReader(costPath, () => PRICES) });
+    const ended = endedSession();
+    record({ work: store.getWork(WORK)!, session: ended, adapter: "loop", kind: "start-work" });
+    const report = buildLaneReport([store.getSessionTelemetry(ended.sessionId)!], []);
+    expect(report.perAdapter[0]!.unknownCostSessions).toBe(0);
+    expect(formatLaneReport(report)).toContain("$0.0048");
   });
 });

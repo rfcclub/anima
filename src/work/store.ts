@@ -197,7 +197,7 @@ export interface StoreOptions {
    * telemetry record is missing or carries no cost, so a failed telemetry write cannot shrink a work's outcome.
    * Absent, an unrecorded session contributes no cost, exactly as an unobserved fact.
    */
-  readSessionCost?: (workId: string, sessionNo: number) => { costUsd: number } | null;
+  readSessionCost?: (workId: string, sessionNo: number) => { costUsd: number | null } | null;
   /**
    * Where a telemetry write failure is reported. Telemetry never fails a transition or a session, so a write that
    * does not land would otherwise be invisible: the caller's result is unchanged and only this log records the loss.
@@ -386,7 +386,7 @@ export const LIMIT_BLOCK_REASON = /^(?:execution time limit reached|sessions exh
 export class WorkStore {
   private readonly now: () => number;
   private readonly rootBase: string;
-  private readonly readSessionCost: ((workId: string, sessionNo: number) => { costUsd: number } | null) | null;
+  private readonly readSessionCost: ((workId: string, sessionNo: number) => { costUsd: number | null } | null) | null;
   private readonly log: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
 
   private constructor(private readonly db: Database, options: StoreOptions) {
@@ -747,10 +747,14 @@ export class WorkStore {
     const bySession = new Map(sessions.map((row) => [row.sessionId, row]));
     let wallMs = 0;
     const costs: number[] = [];
+    let costUnknown = false;
     for (const session of ledger) {
       wallMs += sessionWallMs(session);
       const cost = bySession.get(session.sessionId)?.costUsd ?? this.readCost(session);
-      if (cost !== null) costs.push(cost);
+      // A session whose usage the ledger could not state leaves the work's total unknown: the sum of the others would
+      // be a subtotal passed off as the work's cost (rfcclub/anima#715).
+      if (cost === null) costUnknown = true;
+      else costs.push(cost);
     }
     return this.recordOutcomeTelemetry({
       workId,
@@ -760,7 +764,7 @@ export class WorkStore {
       at: merge ?? this.stamp(),
       sessions: ledger.length,
       wallMs,
-      costUsd: costs.length === 0 ? null : Math.round(costs.reduce((sum, v) => sum + v, 0) * 10000) / 10000,
+      costUsd: costs.length === 0 || costUnknown ? null : Math.round(costs.reduce((sum, v) => sum + v, 0) * 10000) / 10000,
       approvalToPrMs: elapsed(created, pr),
       approvalToMergeMs: merge ? elapsed(created, merge) : null,
       reviewRounds: events.filter((event) => event.kind === "changes-requested").length,
