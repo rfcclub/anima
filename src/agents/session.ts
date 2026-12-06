@@ -24,7 +24,7 @@ import type { TrustDomain } from "../evaluation/trust-system";
 import { buildToolDefinitions } from "../tools/definitions";
 import { McpManager } from "../mcp/manager";
 import { resolveActivation, resolveExecutionPlan } from "../cartridge/activation";
-import { cartridgeCompositionPath, planWriteScopes } from "../cartridge/composition";
+import { cartridgeCompositionPath, legacyActivationPreferences, planPreferences, planWriteScopes } from "../cartridge/composition";
 import { guardMemoryStore, DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import type { ScopedMemoryStore } from "../memory/scoped-store";
 import { DefaultPromptAssembler } from "../substrate/default-prompt-assembler";
@@ -574,12 +574,7 @@ export class AgentSession {
             mode,
             message: options.message,
             identity: options.agent.name,
-            selfSelect: cartridgesConfig.selfSelect,
-            defaultRole: cartridgesConfig.defaultRole,
-            defaults: cartridgesConfig.defaults,
-            universal: cartridgesConfig.universal,
-            taskPatterns: cartridgesConfig.taskPatterns,
-            budgetTokens: cartridgesConfig.budgetTokens,
+            ...planPreferences(cartridgesConfig),
             cartridgeOverride: options.cartridgeOverride,
             recentTasks: this.recentTasksFromEvents(recentEvents),
           });
@@ -594,11 +589,7 @@ export class AgentSession {
             mode,
             message: options.message,
             cartridgeOverride: options.cartridgeOverride,
-            agentCartridgeConfig: {
-              selfSelect: cartridgesConfig.selfSelect,
-              taskPatterns: cartridgesConfig.taskPatterns,
-            },
-            budgetTokens: cartridgesConfig.budgetTokens,
+            ...legacyActivationPreferences(cartridgesConfig),
           });
           for (const event of activation.events) {
             this.append(options.agent.name, { ...event, sessionId } as Record<string, unknown> & { type: string; sessionId: string });

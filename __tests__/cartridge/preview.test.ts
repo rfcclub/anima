@@ -33,18 +33,23 @@ async function setup() {
   return root;
 }
 
-/** Sorted path -> content snapshot: catches new, removed and modified files regardless of readdir order. */
+/**
+ * Path -> content snapshot, sorted by path with a code-unit comparison.
+ * `readdir` order is not stable across platforms, and locale collation is not
+ * either, so the snapshot sorts explicitly and asserts contents, not order.
+ */
 async function snapshot(root: string, prefix = ""): Promise<Array<[string, string]>> {
   const entries: Array<[string, string]> = [];
-  for (const name of (await readdir(join(root, prefix))).sort()) {
-    const relative = prefix ? `${prefix}/${name}` : name;
-    const bodies = await readdir(join(root, relative)).then(
-      () => snapshot(root, relative),
-      async () => [[relative, await readFile(join(root, relative), "utf8")] as [string, string]],
-    );
-    entries.push(...bodies);
+  const dirents = await readdir(join(root, prefix), { withFileTypes: true });
+  for (const dirent of dirents) {
+    const relative = prefix ? `${prefix}/${dirent.name}` : dirent.name;
+    if (dirent.isDirectory()) {
+      entries.push(...await snapshot(root, relative));
+    } else if (dirent.isFile()) {
+      entries.push([relative, await readFile(join(root, relative), "utf8")]);
+    }
   }
-  return entries.sort(([a], [b]) => a.localeCompare(b));
+  return entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 const roomYaml = (agent: string) => `

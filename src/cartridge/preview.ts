@@ -1,7 +1,7 @@
 import type { CartridgesConfig, PermissionMode } from "../config/types";
 import type { MemoryScope } from "../memory/contract";
 import { resolveActivation, resolveExecutionPlan } from "./activation";
-import { activatedWriteScopes, cartridgeCompositionPath, planWriteScopes } from "./composition";
+import { activatedWriteScopes, cartridgeCompositionPath, legacyActivationPreferences, planPreferences, planWriteScopes } from "./composition";
 import { CartridgeLoader, CARTRIDGE_CATEGORIES } from "./loader";
 import type { CartridgeEntry, CartridgeRegistry } from "./registry";
 import { estimateTokens } from "./registry";
@@ -79,12 +79,7 @@ async function planComposition(
       mode: options.mode,
       message: options.message,
       identity: options.agent,
-      selfSelect: config.selfSelect,
-      defaultRole: config.defaultRole,
-      defaults: config.defaults,
-      universal: config.universal,
-      taskPatterns: config.taskPatterns,
-      budgetTokens: config.budgetTokens,
+      ...planPreferences(config),
       recentTasks: options.recentTasks,
     },
   );
@@ -101,16 +96,13 @@ async function legacyComposition(
   entries: CartridgeEntry[],
   config: CartridgesConfig | undefined,
 ): Promise<PreviewComposition> {
-  // The block ignored means no agent preferences reach legacy activation either.
+  // No config (the ignored side) means no agent preferences reach activation.
   const activation = await resolveActivation(options.registry as CartridgeRegistry, {
     entries,
     loader: options.loader,
     mode: options.mode,
     message: options.message,
-    agentCartridgeConfig: config
-      ? { selfSelect: config.selfSelect, taskPatterns: config.taskPatterns }
-      : undefined,
-    budgetTokens: config?.budgetTokens,
+    ...legacyActivationPreferences(config),
   });
 
   const blocks = [...activation.base, ...(activation.active ? [activation.active] : [])];

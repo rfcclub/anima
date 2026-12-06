@@ -127,6 +127,16 @@ export class AgentLoader {
     this.log = options.log ?? structuredLog;
   }
 
+  /**
+   * The rooms directory this loader reads: the explicit override, `ANIMA_ROOMS_DIR`,
+   * or `~/.anima/rooms`. Exposed so a read-only consumer (such as
+   * `anima cartridge preview`) resolves the same deployed rooms instead of
+   * guessing at a checkout-relative path.
+   */
+  resolveRoomsDir(): string {
+    return this.roomsDir;
+  }
+
   /** Read runtime configuration without executing boot actions or loading substrate and memory. */
   async loadConfig(name: string): Promise<RoomConfig> {
     const configPath = join(this.roomsDir, name, "config.yaml");

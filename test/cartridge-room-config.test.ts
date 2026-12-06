@@ -25,8 +25,8 @@ afterEach(async () => {
   await rm(tempDir, { recursive: true, force: true });
 });
 
-async function writeCartridge(file: string, frontmatter: string, body: string): Promise<void> {
-  const dir = join(tempDir, "cartridges", "shared");
+async function writeCartridge(file: string, frontmatter: string, body: string, scope = "shared"): Promise<void> {
+  const dir = join(tempDir, "cartridges", scope);
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, file), `---\ntype: cartridge\n${frontmatter}\n---\n\n${body}\n`);
 }
@@ -243,5 +243,52 @@ describe("a room config's cartridges block reaches the prompt", () => {
     await session.run({ agent, message: "hello", mode: "plan", sessionId: "plain-room" });
 
     expect(requests[0].system).toContain("## Cartridge: shared/think/warmth");
+  });
+});
+
+describe("preview parity on the legacy path", () => {
+  test("a legacy-only block passes selfSelect, taskPatterns and budgetTokens to both sides", async () => {
+    await writeCartridge("warmth.md", "category: think\nkind: persona\nname: warmth", "WARMTH BODY");
+    await writeCartridge("coding.md", "category: craft\nkind: role\nname: coding", "CODING BODY", "pluggable");
+
+    // No universal/defaults/defaultRole: the room stays on legacy activation, but the
+    // other block values still change the composition, so both sides must apply them.
+    await writeRoom("legacy-options",
+      "cartridges:\n  selfSelect: craft\n  taskPatterns:\n    craft: [fix]\n  budgetTokens: 2000\n");
+
+    const agent = await new AgentLoader({ roomsDir, log: () => {} }).load("legacy-options");
+    const registry = new CartridgeRegistry({
+      projectRoot: tempDir,
+      globalRoot: "/nonexistent",
+      colonyRoot: "/nonexistent",
+    });
+
+    const requests: ProviderRequest[] = [];
+    const session = new AgentSession({
+      store: new JsonlStore(join(tempDir, "store-legacy")),
+      provider: provider(requests),
+      cartridgeLoader: new CartridgeLoader(),
+      cartridgeRegistry: registry,
+      log: () => {},
+    });
+    await session.run({ agent, message: "hello", mode: "plan", sessionId: "legacy-options" });
+
+    const preview = await previewCartridgeComposition({
+      agent: "legacy-options",
+      config: agent.config,
+      registry,
+      loader: new CartridgeLoader(),
+      mode: "plan",
+      message: "hello",
+    });
+
+    // The honored side applies selfSelect/taskPatterns/budgetTokens, and the session
+    // applies the same values on its legacy branch, so the two must agree.
+    expect(preview.honored.blocks.map((b) => b.name)).toContain("coding");
+    expect(requests[0].system).toContain("CODING BODY");
+    expect(preview.honored.writeScopes).toEqual(preview.ignored.writeScopes);
+
+    // The ignored side is the block disabled entirely, so selfSelect cannot reach it.
+    expect(preview.ignored.blocks.map((b) => b.name)).not.toContain("coding");
   });
 });

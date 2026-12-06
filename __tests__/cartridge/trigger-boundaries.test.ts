@@ -107,3 +107,13 @@ describe("shipped triggers keep the inflected forms they relied on", () => {
     expect(loader.resolveLayer("role", entries, { mode: "plan", message: "run the tests" })[0]?.entry.name).toBe("programming");
   });
 });
+
+describe("a trigger that starts with punctuation is bounded only after it", () => {
+  test("'.ts' matches a file suffix but not a longer extension", () => {
+    const loader = new CartridgeLoader();
+    const entries = [entry("typescript", "language", { task: [".ts"] })];
+
+    expect(loader.resolveLayer("language", entries, { mode: "edit", message: "fix file.ts" })).toHaveLength(1);
+    expect(loader.resolveLayer("language", entries, { mode: "edit", message: "fix file.tsx" })).toHaveLength(0);
+  });
+});

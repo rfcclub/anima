@@ -11,7 +11,7 @@ import { buildSystemPrompt, buildSystemPromptFromPlan, injectIdentityAnchor } fr
 import type { LoadedAgent } from "../agents/loader";
 import { realCartridgePolicies } from "../agents/incarnation-adapter";
 import { resolveExecutionPlan } from "../cartridge/activation";
-import { cartridgeCompositionPath, planWriteScopes } from "../cartridge/composition";
+import { cartridgeCompositionPath, planPreferences, planWriteScopes } from "../cartridge/composition";
 import { CartridgeLoader } from "../cartridge/loader";
 import type { CartridgeEntry, CartridgeRegistry } from "../cartridge/registry";
 import { executeRetrievalPlan } from "../cartridge/retrieval";
@@ -153,12 +153,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
         mode: request.mode,
         message: request.message,
         identity: request.identity,
-        selfSelect: cartridges.selfSelect,
-        defaultRole: cartridges.defaultRole,
-        defaults: cartridges.defaults,
-        universal: cartridges.universal,
-        taskPatterns: cartridges.taskPatterns,
-        budgetTokens: cartridges.budgetTokens,
+        ...planPreferences(cartridges),
         cartridgeOverride: request.cartridgeOverride,
         recentTasks: recentTasksFromEvents(this.options.recentEvents ?? []),
       },

@@ -2,6 +2,7 @@ import type { CartridgesConfig } from "../config/types";
 import type { MemoryScope } from "../memory/contract";
 import { DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import type { CartridgeEntry } from "./registry";
+import type { ActivationInput, ExecutionPlanInput } from "./activation";
 import type { ExecutionPlan } from "./types";
 
 /**
@@ -45,4 +46,30 @@ export function planWriteScopes(plan: ExecutionPlan, entries: CartridgeEntry[]):
 /** Write scopes without a plan: the activated cartridge's policy, else the defaults. */
 export function activatedWriteScopes(entry: CartridgeEntry | undefined): MemoryScope[] {
   return entry?.memory?.writeScopes ? [...entry.memory.writeScopes] : [...DEFAULT_WRITE_SCOPES];
+}
+
+/** The `cartridges` values legacy activation reads, as its two preference inputs. */
+export function legacyActivationPreferences(
+  cartridges: CartridgesConfig | undefined,
+): Pick<ActivationInput, "agentCartridgeConfig" | "budgetTokens"> {
+  return {
+    agentCartridgeConfig: cartridges
+      ? { selfSelect: cartridges.selfSelect, taskPatterns: cartridges.taskPatterns }
+      : undefined,
+    budgetTokens: cartridges?.budgetTokens,
+  };
+}
+
+/** The `cartridges` values execution-plan resolution reads, so every surface passes the same ones. */
+export function planPreferences(
+  cartridges: CartridgesConfig | undefined,
+): Pick<ExecutionPlanInput, "selfSelect" | "defaultRole" | "defaults" | "universal" | "taskPatterns" | "budgetTokens"> {
+  return {
+    selfSelect: cartridges?.selfSelect,
+    defaultRole: cartridges?.defaultRole,
+    defaults: cartridges?.defaults,
+    universal: cartridges?.universal,
+    taskPatterns: cartridges?.taskPatterns,
+    budgetTokens: cartridges?.budgetTokens,
+  };
 }

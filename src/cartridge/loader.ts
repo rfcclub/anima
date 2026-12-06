@@ -215,10 +215,28 @@ export class CartridgeLoader {
 
 const WORD_CHAR = "\\p{L}\\p{N}_";
 
-/** Whole-word match, Unicode aware: "ts" matches "fix the ts module" and "file.ts", not "points" or "file.tsx". */
+/**
+ * Whole-word match, Unicode aware: "ts" matches "fix the ts module" and "file.ts",
+ * not "points" or "file.tsx".
+ *
+ * The boundary is only required on an edge that is itself a word character, so a
+ * trigger such as ".ts" matches "file.ts" (preceded there by a word character)
+ * while "c++" still matches "use c++ here".
+ */
 export function matchesWholeWord(message: string, word: string): boolean {
   const trimmed = word.trim();
   if (trimmed.length === 0) return false;
   const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<![${WORD_CHAR}])${escaped}(?![${WORD_CHAR}])`, "iu").test(message);
+  const codePoints = [...trimmed];
+  const startsWithWord = isWordChar(codePoints[0]);
+  const endsWithWord = isWordChar(codePoints[codePoints.length - 1]);
+  const prefix = startsWithWord ? `(?<![${WORD_CHAR}])` : "";
+  const suffix = endsWithWord ? `(?![${WORD_CHAR}])` : "";
+  return new RegExp(`${prefix}${escaped}${suffix}`, "iu").test(message);
+}
+
+const WORD_CHAR_RE = new RegExp(`^[${WORD_CHAR}]$`, "u");
+
+function isWordChar(char: string | undefined): boolean {
+  return char !== undefined && WORD_CHAR_RE.test(char);
 }

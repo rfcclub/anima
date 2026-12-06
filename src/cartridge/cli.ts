@@ -1,6 +1,5 @@
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { CartridgeRegistry, validateEntry } from "./registry";
 import { CartridgeLoader } from "./loader";
@@ -127,16 +126,16 @@ async function previewCommand(
     return 1;
   }
 
-  // Same room resolver as the runtime: ANIMA_ROOMS_DIR or ~/.anima/rooms, never an
-  // implicit ./rooms in whatever directory the command happens to run from.
-  const roomsDir = resolve(
-    opts.roomsDir ?? process.env.ANIMA_ROOMS_DIR ?? join(homedir(), ".anima", "rooms"),
-  );
+  // Same room resolver as the runtime, and the same loader instance that resolves
+  // it: ANIMA_ROOMS_DIR or ~/.anima/rooms, never an implicit ./rooms in whatever
+  // directory the command happens to run from.
+  const agentLoader = new AgentLoader({ roomsDir: opts.roomsDir, log: () => {} });
+  const roomsDir = agentLoader.resolveRoomsDir();
 
   let config;
   try {
     // Read-only lookup: no boot actions, no substrate, no memory.
-    config = await new AgentLoader({ roomsDir, log: () => {} }).loadConfig(agent);
+    config = await agentLoader.loadConfig(agent);
   } catch (err) {
     if (err instanceof Error && err.name === "RoomNotFoundError") {
       error(`room config not found: ${join(roomsDir, agent, "config.yaml")}\n`);
