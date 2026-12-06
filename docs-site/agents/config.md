@@ -196,6 +196,6 @@ cartridges:
 
 `AgentSession` reads these keys to build the [ExecutionPlan](../api/execution-plan.md).
 
-::: warning Known issue: the cartridges block doesn't reach the session
-`loadRoomConfig()` builds a new object with only the keys listed above and **drops `cartridges`**. `AgentSession` reads `config.cartridges`, so it always gets an empty object. In practice, `universal`, `defaults`, `defaultRole`, `selfSelect`, `budgetTokens` and `taskPatterns` in `config.yaml` have no effect right now, and every turn uses the single-slot activation path with no agent preferences. This needs a code fix.
-:::
+`loadRoomConfig()` validates the block and keeps it: a wrong value type is a configuration error that names the field (`cartridges.universal`, `cartridges.budgetTokens`, ...). A room without the block behaves exactly as before.
+
+A value that names no cartridge is reported as a warning when the room loads, with the agent, the field and the name. Use `anima cartridge preview <agent> --message "<text>" --mode <mode>` to read both compositions (block ignored and honored) before deploying.

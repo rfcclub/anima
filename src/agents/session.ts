@@ -24,6 +24,7 @@ import type { TrustDomain } from "../evaluation/trust-system";
 import { buildToolDefinitions } from "../tools/definitions";
 import { McpManager } from "../mcp/manager";
 import { resolveActivation, resolveExecutionPlan } from "../cartridge/activation";
+import { cartridgeCompositionPath, legacyActivationPreferences, planPreferences, planWriteScopes } from "../cartridge/composition";
 import { guardMemoryStore, DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import type { ScopedMemoryStore } from "../memory/scoped-store";
 import { DefaultPromptAssembler } from "../substrate/default-prompt-assembler";
@@ -556,52 +557,39 @@ export class AgentSession {
     let executionPlan: Awaited<ReturnType<typeof resolveExecutionPlan>> | null = null;
     let guardEntry: { name: string; memory?: { writeScopes: import("../memory/contract").MemoryScope[] } } | undefined;
 
-    if (!runtimeEnabled && this.cartridgeLoader && this.cartridgeRegistry) {
+    // Cartridge activation runs in the session only when the identity runtime is
+    // off and both cartridge dependencies are configured. With the runtime on,
+    // AnimaProjectionCompiler owns composition; without a loader or registry
+    // there is nothing to resolve against. Hoisting the dependencies keeps both
+    // guards visible at the decision point and narrows them for the calls below.
+    const cartridgeLoader = this.cartridgeLoader;
+    const cartridgeRegistry = this.cartridgeRegistry;
+    if (!runtimeEnabled && cartridgeLoader && cartridgeRegistry) {
       try {
-        const allEntries = await this.cartridgeRegistry.list(options.agent.name);
-        const cartridgesConfig = (options.agent.config as any).cartridges || {};
+        const allEntries = await cartridgeRegistry.list(options.agent.name);
+        const cartridgesConfig = options.agent.config.cartridges ?? {};
 
-        if (!runtimeEnabled && (cartridgesConfig.universal || cartridgesConfig.defaults || cartridgesConfig.defaultRole)) {
-          executionPlan = await resolveExecutionPlan(this.cartridgeRegistry, this.cartridgeLoader, allEntries, {
+        if (cartridgeCompositionPath(options.agent.config.cartridges) === "execution-plan") {
+          executionPlan = await resolveExecutionPlan(cartridgeRegistry, cartridgeLoader, allEntries, {
             mode,
             message: options.message,
             identity: options.agent.name,
-            selfSelect: cartridgesConfig.selfSelect,
-            defaultRole: cartridgesConfig.defaultRole,
-            defaults: cartridgesConfig.defaults,
-            universal: cartridgesConfig.universal,
-            budgetTokens: cartridgesConfig.budgetTokens,
+            ...planPreferences(cartridgesConfig),
             cartridgeOverride: options.cartridgeOverride,
             recentTasks: this.recentTasksFromEvents(recentEvents),
           });
           for (const event of executionPlan.events) {
             this.append(options.agent.name, { ...event, sessionId } as Record<string, unknown> & { type: string; sessionId: string });
           }
-          {
-            const planEntryMap = new Map(allEntries.map(e => [e.name, e]));
-            const personaMem = executionPlan.interactionPersona ? planEntryMap.get(executionPlan.interactionPersona.name)?.memory : undefined;
-            const roleMem = executionPlan.workingRole ? planEntryMap.get(executionPlan.workingRole.name)?.memory : undefined;
-            const taskMem = executionPlan.task ? planEntryMap.get(executionPlan.task.name)?.memory : undefined;
-            const policies = [personaMem, roleMem, taskMem].filter(Boolean) as Array<{ writeScopes: import("../memory/contract").MemoryScope[] }>;
-            if (policies.length > 0) {
-              const intersected = policies[0].writeScopes.filter(s => policies.slice(1).every(p => p.writeScopes.includes(s)));
-              guardEntry = { name: "execution-plan", memory: { writeScopes: intersected } };
-            } else {
-              guardEntry = { name: "execution-plan", memory: { writeScopes: [...DEFAULT_WRITE_SCOPES] } };
-            }
-          }
+          guardEntry = { name: "execution-plan", memory: { writeScopes: planWriteScopes(executionPlan, allEntries) } };
         } else {
-          activation = await resolveActivation(this.cartridgeRegistry, {
+          activation = await resolveActivation(cartridgeRegistry, {
             entries: allEntries,
-            loader: this.cartridgeLoader,
+            loader: cartridgeLoader,
             mode,
             message: options.message,
             cartridgeOverride: options.cartridgeOverride,
-            agentCartridgeConfig: {
-              selfSelect: cartridgesConfig.selfSelect,
-              taskPatterns: cartridgesConfig.taskPatterns,
-            },
-            budgetTokens: cartridgesConfig.budgetTokens,
+            ...legacyActivationPreferences(cartridgesConfig),
           });
           for (const event of activation.events) {
             this.append(options.agent.name, { ...event, sessionId } as Record<string, unknown> & { type: string; sessionId: string });
