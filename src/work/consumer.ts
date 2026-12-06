@@ -174,12 +174,12 @@ function hasCheckpoint(store: WorkStore, workId: string, sessionId: string): boo
     (event.detail as { sessionId?: unknown } | null)?.sessionId === sessionId);
 }
 
-/** The limit reason the block path writes, worded as `LIMIT_BLOCK_REASON` expects it (it may be continued). */
-function limitReason(store: WorkStore, workId: string): string {
-  const latest = store.getWork(workId);
-  return latest && latest.execMsUsed >= latest.caps.workWallMs
-    ? "execution time limit reached"
-    : `sessions exhausted (${latest?.sessionsUsed ?? 0} of ${latest?.caps.maxSessions ?? 0} used)`;
+/**
+ * A block reason for a lane checkpoint that could not be continued. It is no longer a spent per-work allowance
+ * (rfcclub/anima#776): the work waits for its agent's budget, or for a person to look at the checkpoint.
+ */
+function limitReason(_store: WorkStore, _workId: string): string {
+  return "limit checkpoint needs reconciliation";
 }
 
 /** A caught error's text, for a block reason or a log line. */
@@ -379,7 +379,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       job.type === "revise" ? "revise" : "start-work");
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
-      return failed;
+      // A spent agent budget leaves the work in its non-terminal state and files a request; the job is released so a
+      // later claim runs it once the budget is granted (rfcclub/anima#776). Every other refusal is final for this job.
+      return reserved.reason === "budget" ? { kind: "release" } : failed;
     }
 
     // The stop record (AC-8) for every session end. A record that cannot be written blocks the work; the caller
@@ -481,9 +483,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     // consecutive rounds without a new head bound the work. Its session end is still terminal for the host publish,
     // which commits the remaining changes onto the pull request branch, though.
     const reviseLimit = job.type === "revise" && closedWork?.prNumber != null;
+    const budgetSpent = Boolean(closedWork) && store.agentBudget(closedWork!.author).remainingMs <= 0;
     const limitTerminal = (result.stopCause === "deadline" || result.stopCause === "max_reached") && Boolean(closedWork) &&
-      (reviseLimit || (job.type === "start-work" &&
-        (closedWork!.execMsUsed >= closedWork!.caps.workWallMs || closedWork!.sessionsUsed >= closedWork!.caps.maxSessions)));
+      (reviseLimit || (job.type === "start-work" && budgetSpent));
     // The host fallback publishes under the same lease as the session did, so the heartbeat runs until it is done.
     // A decline is remembered per work for a start-work's one terminal attempt; every revise round tries again (#712).
     const priorLimitDecline = job.type === "start-work" && store.listEvents(work.workId).some((event, index, events) =>
@@ -531,22 +533,25 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       if (error instanceof StaleGenerationError) return failed;
       return null;
     };
-    const blockIfExhaustedWithoutPr = async (): Promise<WorkOutcome | null> => {
+    // When a session ends with the agent's budget spent and no pull request, the work is unfinished: it waits in its
+    // non-terminal state (a request is filed by the next refused reservation) instead of being blocked (#776).
+    const waitForBudgetWithoutPr = async (): Promise<WorkOutcome | null> => {
       const current = store.getWork(work.workId);
       if (!checkExhaustion || !deps.findPublishedPr || !current || current.state !== "checkpointed" ||
-          current.sessionsUsed < current.caps.maxSessions) return null;
+          store.agentBudget(current.author).remainingMs > 0) return null;
       try {
         await settledGuard();
         const hasPr = await deps.findPublishedPr(current.repo, current.branch);
         await settledGuard();
         if (hasPr) return null;
         const latest = store.getWork(work.workId);
-        if (!latest || latest.state !== "checkpointed" || latest.sessionsUsed < latest.caps.maxSessions) return null;
-        return blockWork(work.workId, `sessions exhausted (${latest.sessionsUsed} of ${latest.caps.maxSessions} used)`);
+        if (!latest || latest.state !== "checkpointed" || store.agentBudget(latest.author).remainingMs > 0) return null;
+        store.appendEvent(work.workId, "budget-waiting", { agent: latest.author });
+        return { kind: "release" };
       } catch (error) {
         const outcome = fenced(error);
         if (outcome) return outcome;
-        log("error", "could not check pull request before blocking exhausted work", {
+        log("error", "could not check pull request before waiting for budget", {
           workId: work.workId, error: error instanceof Error ? error.message : String(error),
         });
         return null;
@@ -556,7 +561,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     // #682: a start-work that reaches a work limit keeps whatever it left uncommitted. The host commits the tree on
     // the work's own branch (it never pushes and opens no pull request) and the work is continued, bounded by
     // `maxContinuations`; only when no continuation is left does the old block path below own the work.
-    const dirtyLimitStop = job.type === "start-work" && limitTerminal && result.cessation === "proven" &&
+    const dirtyLimitStop = job.type === "start-work" && result.cessation === "proven" &&
       (result.stopCause === "deadline" || result.stopCause === "max_reached") &&
       dirtyBeyondGenerated(store.getStop(reserved.session.sessionId));
     const continueInput = {
@@ -725,10 +730,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             return { kind: "report", report: { outcome: "done", evidenceRef: evidence.url } };
           }
           if (hasPublishedPr === false) {
-            const latest = store.getWork(work.workId);
-            const limit = latest && latest.execMsUsed >= latest.caps.workWallMs
-              ? "execution time limit reached"
-              : `sessions exhausted (${latest?.sessionsUsed ?? 0} of ${latest?.caps.maxSessions ?? 0} used)`;
+            const limit = "agent budget spent";
             store.appendEvent(work.workId, "limit-terminal-declined", { limit, reason });
             if (fallback.hostPushed) {
               // SC-027: only now is the absence of a pull request confirmed (an unknown lookup or an existing PR never
@@ -747,17 +749,22 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
               generation: reserved.session.generation, sessionId: reserved.session.sessionId,
               jobType: isRevise ? "revise" : "start-work", state: "checkpointed" });
             if (continued) return { kind: "release" };
+            // No continuation: a spent agent budget waits in the non-terminal state rather than blocking the work.
+            if (store.agentBudget(work.author).remainingMs <= 0) {
+              store.appendEvent(work.workId, "budget-waiting", { agent: work.author, reason });
+              return { kind: "release" };
+            }
             return blockWork(work.workId, `${limit}; publish fallback declined: ${reason}`);
           }
         }
-        const exhausted = await blockIfExhaustedWithoutPr();
+        const exhausted = await waitForBudgetWithoutPr();
         if (exhausted) return exhausted;
       } catch (error) {
         log("error", "work publish fallback failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
         // A writer that no longer holds the work must not carry on to report or block it.
         const outcome = fenced(error);
         if (outcome) return outcome;
-        const exhausted = await blockIfExhaustedWithoutPr();
+        const exhausted = await waitForBudgetWithoutPr();
         if (exhausted) return exhausted;
       } finally {
         clearInterval(heartbeat);
@@ -771,7 +778,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
     } else if (checkExhaustion) {
       try {
-        const exhausted = await blockIfExhaustedWithoutPr();
+        const exhausted = await waitForBudgetWithoutPr();
         if (exhausted) return exhausted;
       } finally {
         clearInterval(heartbeat);

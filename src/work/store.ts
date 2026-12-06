@@ -14,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from "./config";
+import { DEFAULT_BUDGET, hasLegacyAllowance, loadWorkConfig, parseStoredCaps, type BudgetConfig, type WorkCaps, type WorkConfig } from "./config";
 import { isCleanStopStatus } from "./generated-excludes";
 import type { QuarantinedFile } from "./quarantine";
 import { rereviewNoticeKey } from "./rereview";
@@ -135,7 +135,39 @@ export interface CreateWorkResult {
 
 export type ReserveResult =
   | { ok: true; session: SessionRecord; maxIterations: number; deadlineMs: number }
-  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" | "stalled" };
+  | { ok: false; reason: "no-work" | "state" | "stalled" | "budget" };
+
+export type BudgetRequestStatus = "pending" | "granted" | "refused";
+
+/** Evidence an agent files with a budget request (rfcclub/anima#776): what is done, what is left, the head it stopped on. */
+export interface BudgetEvidence {
+  done: string | null;
+  left: string | null;
+  /** The pull request head (or the commit) the agent stopped on; a new head since the last grant is progress. */
+  head: string | null;
+}
+
+export interface BudgetRequest {
+  requestId: string;
+  workId: string;
+  agent: string;
+  requestedMs: number;
+  evidence: BudgetEvidence;
+  status: BudgetRequestStatus;
+  /** True once the automatic rule declined: a person must decide. */
+  needsPerson: boolean;
+  /** Who granted it ("auto", an orchestrating agent, the owner); null while pending or refused. */
+  grantedBy: string | null;
+  filedAt: string;
+  decidedAt: string | null;
+}
+
+export interface AgentBudget {
+  agent: string;
+  grantedMs: number;
+  spentMs: number;
+  remainingMs: number;
+}
 
 export interface StoreOptions {
   /** Base of the per-work roots; defaults to `ANIMA_WORK_ROOT` or `~/.anima/work`. */
@@ -447,6 +479,37 @@ export class WorkStore {
     if (!jobColumns.includes("no_alternate")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN no_alternate INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.includes("author_mesh_id")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_mesh_id TEXT");
     if (!jobColumns.includes("author_login")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_login TEXT");
+    // Budget is granted to an agent, not to a work (rfcclub/anima#776).
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS agent_budgets (
+        agent TEXT PRIMARY KEY,
+        granted_ms INTEGER NOT NULL,
+        spent_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    // One row per request an agent files when its budget is spent and its work is unfinished.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS budget_requests (
+        request_id TEXT PRIMARY KEY,
+        work_id TEXT NOT NULL REFERENCES works(work_id),
+        agent TEXT NOT NULL,
+        requested_ms INTEGER NOT NULL,
+        evidence_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        needs_person INTEGER NOT NULL DEFAULT 0,
+        granted_by TEXT,
+        filed_at TEXT NOT NULL,
+        decided_at TEXT
+      )
+    `);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_budget_requests_agent ON budget_requests(agent, status)");
+    // A stored record written before #776 still carries a per-work allowance. It is dropped here, once, so no
+    // record keeps an allowance it never had; the rest of the record is unchanged.
+    for (const row of this.db.query("SELECT work_id, caps_json FROM works").all() as Array<{ work_id: string; caps_json: string }>) {
+      if (!hasLegacyAllowance(row.caps_json)) continue;
+      this.db.run("UPDATE works SET caps_json = ? WHERE work_id = ?", [JSON.stringify(parseStoredCaps(row.caps_json)), row.work_id]);
+    }
     const sessionColumns = (this.db.query("PRAGMA table_info(work_sessions)").all() as Array<{ name: string }>).map((c) => c.name);
     if (!sessionColumns.includes("adapter")) this.db.run("ALTER TABLE work_sessions ADD COLUMN adapter TEXT");
     // Extra time past the deadline the executor may use for the handoff task; charged in full if the host crashes.
@@ -542,25 +605,18 @@ export class WorkStore {
     return this.mustGet(workId).state;
   }
 
-  // ---- sessions and caps -------------------------------------------------------
+  // ---- sessions and agent budget ----------------------------------------------
 
   /**
-   * The running work wall is spent. It never applies once a pull request is recorded (see reserveSession), and
-   * recovery and retry use the same rule so the three gates cannot disagree.
-   */
-  private wallSpent(work: WorkRecord, wallMs: number): boolean {
-    return work.prNumber === null && wallMs <= work.execMsUsed;
-  }
-
-  /**
-   * Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent.
+   * Reserves and counts a session before it starts. A work carries no session-count or total-time allowance
+   * (rfcclub/anima#776): what is checked is the budget of the agent that carries it. A refusal leaves the work in
+   * its non-terminal state and files one budget request, so the agent's works wait instead of ending.
    *
-   * Once a pull request is recorded the work is in review (rfcclub/anima#712): maxSessions no longer bounds it,
-   * because a review round spends the same allowance as the first pass and a few rounds exhaust it. What bounds it
-   * instead is progress — consecutive revise rounds that end without a new pull request head.
+   * One session is still bounded in time by `sessionWallMs`, and a work with an open pull request is bounded by
+   * progress: consecutive revise rounds that end without a new head (`maxStalledRounds`).
    */
   reserveSession(
-    workId: string, claim: { jobId: string; claimId: string }, adapter?: string, graceMs = 0,
+    workId: string, claim: { jobId: string; claimId: string; estimateMs?: number }, adapter?: string, graceMs = 0,
     kind: "start-work" | "revise" = "start-work",
   ): ReserveResult {
     return this.db.transaction((): ReserveResult => {
@@ -568,10 +624,6 @@ export class WorkStore {
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
       const revise = kind === "revise" || w.prNumber !== null;
-      if (!revise && w.sessionsUsed >= w.caps.maxSessions) {
-        this.blockIfOpen(workId, `sessions exhausted (${w.caps.maxSessions} of ${w.caps.maxSessions} used)`);
-        return { ok: false, reason: "sessions" };
-      }
       if (revise) {
         const stalled = this.countEventsSince(workId, "revise-round-stalled", "pull-request");
         if (stalled >= w.caps.maxStalledRounds) {
@@ -579,15 +631,13 @@ export class WorkStore {
           return { ok: false, reason: "stalled" };
         }
       }
-      // A work that has recorded a pull request is in review or revising. Its revise sessions are bounded by
-      // sessionWallMs, not by the running total workWallMs, which bounds the start-work sessions before the first
-      // publish. (#379: the wall was spent by review rounds and stranded the PR.)
-      const remaining = w.prNumber !== null ? w.caps.sessionWallMs : w.caps.workWallMs - w.execMsUsed;
-      if (remaining <= 0) {
-        this.blockIfOpen(workId, "execution time limit reached");
-        return { ok: false, reason: "time" };
+      // The estimate a work may carry is shown to a person deciding a request; it never refuses a session (#776).
+      const budget = this.agentBudget(w.author)!;
+      if (budget.remainingMs <= 0) {
+        this.fileBudgetRequest(w, claim.estimateMs);
+        return { ok: false, reason: "budget" };
       }
-      const deadlineMs = Math.min(w.caps.sessionWallMs, remaining);
+      const deadlineMs = Math.min(w.caps.sessionWallMs, budget.remainingMs);
       const no = w.sessionsUsed + 1;
       const sessionId = id("s");
       this.db.run(
@@ -599,7 +649,7 @@ export class WorkStore {
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [no, w.generation + 1, this.stamp(), workId],
       );
-      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead });
+      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead, agent: w.author });
       return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
     })();
   }
@@ -613,6 +663,7 @@ export class WorkStore {
         [this.stamp(), result.stopCause, result.iterations, result.execMs, sessionId],
       );
       this.charge(s.workId, result.iterations, result.execMs);
+      this.chargeBudget(this.mustGet(s.workId).author, result.execMs);
       this.demoteRunning(s.workId);
       this.writeEvent(s.workId, "session-closed", { no: s.no, stopCause: result.stopCause, iterations: result.iterations, execMs: result.execMs });
     })();
@@ -668,6 +719,7 @@ export class WorkStore {
           [this.stamp(), w.caps.maxIterationsPerSession, chargedMs, s.sessionId],
         );
         this.charge(s.workId, w.caps.maxIterationsPerSession, chargedMs);
+        this.chargeBudget(w.author, chargedMs);
         this.demoteRunning(s.workId);
         this.writeEvent(s.workId, "session-recovered", { no: s.no, chargedMs, outcome: "unknown" });
       }
@@ -684,6 +736,187 @@ export class WorkStore {
 
   private demoteRunning(workId: string): void {
     this.db.run("UPDATE works SET state = 'checkpointed', updated_at = ? WHERE work_id = ? AND state = 'running'", [this.stamp(), workId]);
+  }
+
+  // ---- agent budget (rfcclub/anima#776) ---------------------------------------
+
+  /** The agent's budget row, created with the default grant on first use. Never attached to a work. */
+  private ensureBudget(agent: string, grantMs = DEFAULT_BUDGET.defaultGrantMs): void {
+    this.db.run(
+      "INSERT OR IGNORE INTO agent_budgets (agent, granted_ms, spent_ms, updated_at) VALUES (?, ?, 0, ?)",
+      [agent, grantMs, this.stamp()],
+    );
+  }
+
+  /** The agent's remaining budget, in session execution time. A missing agent is created with the default grant. */
+  agentBudget(agent: string): AgentBudget {
+    this.ensureBudget(agent);
+    const r = this.db.query("SELECT agent, granted_ms, spent_ms FROM agent_budgets WHERE agent = ?").get(agent) as Row;
+    const grantedMs = r.granted_ms as number;
+    const spentMs = r.spent_ms as number;
+    return { agent, grantedMs, spentMs, remainingMs: Math.max(0, grantedMs - spentMs) };
+  }
+
+  /** Every agent with a budget row, for the status surface. */
+  listAgentBudgets(): AgentBudget[] {
+    return (this.db.query("SELECT agent, granted_ms, spent_ms FROM agent_budgets ORDER BY agent").all() as Row[])
+      .map((r) => ({ agent: r.agent as string, grantedMs: r.granted_ms as number, spentMs: r.spent_ms as number,
+        remainingMs: Math.max(0, (r.granted_ms as number) - (r.spent_ms as number)) }));
+  }
+
+  private chargeBudget(agent: string, execMs: number): void {
+    this.ensureBudget(agent);
+    this.db.run("UPDATE agent_budgets SET spent_ms = spent_ms + ?, updated_at = ? WHERE agent = ?", [Math.max(0, Math.floor(execMs)), this.stamp(), agent]);
+  }
+
+  private toBudgetRequest(r: Row): BudgetRequest {
+    return {
+      requestId: r.request_id as string,
+      workId: r.work_id as string,
+      agent: r.agent as string,
+      requestedMs: r.requested_ms as number,
+      evidence: JSON.parse(r.evidence_json as string) as BudgetEvidence,
+      status: r.status as BudgetRequestStatus,
+      needsPerson: (r.needs_person as number) === 1,
+      grantedBy: (r.granted_by as string | null) ?? null,
+      filedAt: r.filed_at as string,
+      decidedAt: (r.decided_at as string | null) ?? null,
+    };
+  }
+
+  /** Every budget request filed by an agent, newest first. */
+  listBudgetRequests(agent: string): BudgetRequest[] {
+    return (this.db.query("SELECT * FROM budget_requests WHERE agent = ? ORDER BY filed_at DESC, rowid DESC").all(agent) as Row[])
+      .map((r) => this.toBudgetRequest(r));
+  }
+
+  getBudgetRequest(requestId: string): BudgetRequest | null {
+    const r = this.db.query("SELECT * FROM budget_requests WHERE request_id = ?").get(requestId) as Row | null;
+    return r ? this.toBudgetRequest(r) : null;
+  }
+
+  /**
+   * Files one request when a session is refused because the agent's budget is spent. Idempotent per work: a work
+   * whose budget is still spent does not file a second pending request. The estimate is carried as evidence the
+   * person deciding may read; it is never a limit, a block reason or a ground for refusing a session.
+   */
+  private fileBudgetRequest(w: WorkRecord, estimateMs?: number): BudgetRequest {
+    const pending = this.db.query("SELECT * FROM budget_requests WHERE work_id = ? AND status = 'pending' ORDER BY filed_at DESC LIMIT 1")
+      .get(w.workId) as Row | null;
+    if (pending) return this.toBudgetRequest(pending);
+    const requestId = id("br");
+    const evidence: BudgetEvidence = { done: null, left: null, head: w.prHead };
+    const requestedMs = Number.isSafeInteger(estimateMs) && (estimateMs as number) > 0 ? (estimateMs as number) : DEFAULT_BUDGET.defaultGrantMs;
+    this.db.run(
+      `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)`,
+      [requestId, w.workId, w.author, requestedMs, JSON.stringify(redact(evidence)), this.stamp()],
+    );
+    this.writeEvent(w.workId, "budget-requested", { requestId, agent: w.author, requestedMs, estimateMs: estimateMs ?? null });
+    return this.getBudgetRequest(requestId)!;
+  }
+
+  /** Files a budget request with the evidence the agent collected (what is done, what is left, the head it stopped on). */
+  requestBudget(input: { workId: string; agent: string; requestedMs: number; evidence: BudgetEvidence }): BudgetRequest {
+    const w = this.mustGet(input.workId);
+    if (w.author !== input.agent) throw new Error(`budget request refused: ${input.agent} does not carry ${input.workId}`);
+    if (!Number.isSafeInteger(input.requestedMs) || input.requestedMs <= 0) {
+      throw new RangeError(`budget request amount must be a positive integer, got ${String(input.requestedMs)}`);
+    }
+    const requestId = id("br");
+    this.db.run(
+      `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)`,
+      [requestId, input.workId, input.agent, input.requestedMs, JSON.stringify(redact(input.evidence)), this.stamp()],
+    );
+    this.writeEvent(input.workId, "budget-requested", { requestId, agent: input.agent, requestedMs: input.requestedMs });
+    return this.getBudgetRequest(requestId)!;
+  }
+
+  /**
+   * Grants a request and extends the agent's budget by the granted amount. The granter is recorded; the requesting
+   * agent never grants its own. Returns the granted request, or throws when it is no longer pending.
+   */
+  grantBudgetRequest(requestId: string, input: { grantedBy: string; grantMs?: number }): BudgetRequest {
+    return this.db.transaction(() => {
+      const request = this.getBudgetRequest(requestId);
+      if (!request) throw new Error(`budget request ${requestId} not found`);
+      if (request.status !== "pending") throw new Error(`budget request ${requestId} is ${request.status}`);
+      if (input.grantedBy.trim() === "" || input.grantedBy === request.agent) {
+        throw new Error("budget grant refused: the requesting agent cannot grant its own budget");
+      }
+      const grantMs = input.grantMs ?? request.requestedMs;
+      this.ensureBudget(request.agent);
+      this.db.run("UPDATE agent_budgets SET granted_ms = granted_ms + ?, updated_at = ? WHERE agent = ?", [grantMs, this.stamp(), request.agent]);
+      this.db.run("UPDATE budget_requests SET status = 'granted', granted_by = ?, decided_at = ? WHERE request_id = ?",
+        [input.grantedBy, this.stamp(), requestId]);
+      this.writeEvent(request.workId, "budget-granted", { requestId, agent: request.agent, grantMs, grantedBy: input.grantedBy });
+      return this.getBudgetRequest(requestId)!;
+    })();
+  }
+
+  /** Refuses a request without ending the work: its works keep waiting and stay listed with the reason. */
+  refuseBudgetRequest(requestId: string, input: { refusedBy: string; reason?: string }): BudgetRequest {
+    return this.db.transaction(() => {
+      const request = this.getBudgetRequest(requestId);
+      if (!request) throw new Error(`budget request ${requestId} not found`);
+      if (request.status !== "pending") throw new Error(`budget request ${requestId} is ${request.status}`);
+      this.db.run("UPDATE budget_requests SET status = 'refused', granted_by = ?, decided_at = ? WHERE request_id = ?",
+        [input.refusedBy, this.stamp(), requestId]);
+      this.writeEvent(request.workId, "budget-refused", { requestId, refusedBy: input.refusedBy, reason: input.reason ?? null });
+      return this.getBudgetRequest(requestId)!;
+    })();
+  }
+
+  /**
+   * The automatic grant rule (rfcclub/anima#776): a request that shows progress since the previous grant and stays
+   * within the ceiling is granted here, up to `autoGrantMax` in a row. A request without progress, or above the
+   * ceiling, is marked as needing a person and left pending. Nothing is granted twice; a request that already left
+   * `pending` is returned unchanged.
+   */
+  autoDecideBudgetRequest(requestId: string, budget: BudgetConfig = DEFAULT_BUDGET): BudgetRequest {
+    return this.db.transaction(() => {
+      const request = this.getBudgetRequest(requestId);
+      if (!request) throw new Error(`budget request ${requestId} not found`);
+      if (request.status !== "pending") return request;
+      const withinCeiling = request.requestedMs <= budget.ceilingMs;
+      const progress = this.requestShowsProgress(request);
+      const autoGrants = this.countConsecutiveAutoGrants(request.agent, request.workId);
+      if (!withinCeiling || !progress || autoGrants >= budget.autoGrantMax) {
+        this.db.run("UPDATE budget_requests SET needs_person = 1 WHERE request_id = ?", [requestId]);
+        return this.getBudgetRequest(requestId)!;
+      }
+      return this.grantBudgetRequest(requestId, { grantedBy: "auto" });
+    })();
+  }
+
+  /**
+   * Progress since the previous grant: a head the agent stopped on that differs from the head the previous granted
+   * request reported. With no previous grant, a head on the evidence is progress; without a head nothing is claimed.
+   */
+  private requestShowsProgress(request: BudgetRequest): boolean {
+    const head = request.evidence.head?.toLowerCase() ?? null;
+    if (!head) return false;
+    const previous = this.db.query(
+      "SELECT evidence_json FROM budget_requests WHERE work_id = ? AND status = 'granted' AND rowid < (SELECT rowid FROM budget_requests WHERE request_id = ?) ORDER BY rowid DESC LIMIT 1",
+    ).get(request.workId, request.requestId) as { evidence_json: string } | null;
+    if (!previous) return true;
+    const priorHead = (JSON.parse(previous.evidence_json) as BudgetEvidence).head?.toLowerCase() ?? null;
+    return priorHead !== head;
+  }
+
+  /** How many grants immediately before now were automatic for this agent and work, so the run cannot exceed the cap. */
+  private countConsecutiveAutoGrants(agent: string, workId: string): number {
+    const rows = this.db.query(
+      "SELECT status, granted_by FROM budget_requests WHERE agent = ? AND work_id = ? ORDER BY rowid DESC",
+    ).all(agent, workId) as Array<{ status: string; granted_by: string | null }>;
+    let count = 0;
+    for (const row of rows) {
+      if (row.status === "granted" && row.granted_by === "auto") count++;
+      else if (row.status === "granted") break;
+      else if (row.status === "refused") break;
+    }
+    return count;
   }
 
   // ---- stop records (rfcclub/anima#238 slice 5) -------------------------------------------
@@ -766,7 +999,12 @@ export class WorkStore {
     return this.continuationDecision(input) !== null;
   }
 
-  /** Grant one original allowance after the current trusted terminal limit stop. The caller holds the work lock. */
+  /**
+   * Re-arms a work that a per-work allowance used to end (rfcclub/anima#776). Such a block is not terminal any more:
+   * the work returns to `checkpointed` once, for a trusted, proven, uninterrupted limit stop, and the next session is
+   * decided by the agent's budget. Nothing is added to any allowance: a work no longer carries one. The caller holds
+   * the work lock and has already run the recovery tree checks.
+   */
   continueAfterLimit(input: {
     workId: string; root: string; generation: number; sessionId: string;
     jobType: "start-work" | "revise"; state: "checkpointed" | "blocked";
@@ -774,51 +1012,37 @@ export class WorkStore {
     return this.db.transaction(() => {
       const decision = this.continuationDecision(input);
       if (!decision) return null;
-      const { work, latest, caps, continuations } = decision;
-      this.db.run("UPDATE works SET state = 'checkpointed', blocked_reason = NULL, caps_json = ?, updated_at = ? WHERE work_id = ?",
-        [JSON.stringify(caps), this.stamp(), work.workId]);
-      this.writeEvent(work.workId, "limit-continuation", { n: continuations.length + 1, stopCause: latest.stopCause,
-        sessionId: latest.sessionId, baseCaps: decision.baseCaps, previousCaps: work.caps, caps });
+      const { work, latest } = decision;
+      this.db.run("UPDATE works SET state = 'checkpointed', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
+        [this.stamp(), work.workId]);
+      this.writeEvent(work.workId, "limit-continuation", { stopCause: latest.stopCause, sessionId: latest.sessionId,
+        previousReason: work.blockedReason });
       return this.mustGet(work.workId);
     }).immediate();
   }
 
-  /** The continuation predicate: everything a grant needs, or null when the work may not continue. Writes nothing. */
+  /** The continuation predicate: everything a re-arm needs, or null when the work may not continue. Writes nothing. */
   private continuationDecision(input: {
     workId: string; root: string; generation: number; sessionId: string;
     jobType: "start-work" | "revise"; state: "checkpointed" | "blocked";
-  }): { work: WorkRecord; latest: SessionRecord; caps: WorkCaps; baseCaps: WorkCaps; continuations: WorkEvent[] } | null {
-    {
-      const work = this.getWork(input.workId);
-      if (!work || input.jobType !== "start-work" || work.prNumber !== null || work.state !== input.state ||
-          work.root !== input.root || work.generation !== input.generation) return null;
-      // A trusted old stop must not undo a later block for another reason.
-      if (work.state === "blocked" && !LIMIT_BLOCK_REASON.test(work.blockedReason ?? "")) return null;
-      if (work.sessionsUsed < work.caps.maxSessions && !this.wallSpent(work, work.caps.workWallMs)) return null;
-      const sessions = this.listSessions(work.workId);
-      const latest = sessions.at(-1);
-      if (sessions.length !== work.sessionsUsed || sessions.some((session, i) => session.no !== i + 1 || session.endedAt === null) ||
-          !latest || latest.sessionId !== input.sessionId || latest.endedUnknown || latest.generation !== work.generation ||
-          (latest.stopCause !== "deadline" && latest.stopCause !== "max_reached")) return null;
-      const stop = this.getStop(latest.sessionId);
-      if (!stop || stop.workId !== work.workId || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
-          stop.stopCause !== latest.stopCause) return null;
-      const continuations = this.listEvents(work.workId).filter((event) => event.kind === "limit-continuation");
-      if (continuations.length >= work.caps.maxContinuations || continuations.some((event) =>
-          (event.detail as { sessionId?: unknown } | null)?.sessionId === latest.sessionId)) return null;
-      let baseCaps: WorkCaps;
-      try {
-        const first = continuations[0]?.detail as { baseCaps?: unknown } | undefined;
-        baseCaps = first ? parseStoredCaps(JSON.stringify(first.baseCaps)) : work.caps;
-      } catch {
-        return null;
-      }
-      const caps = { ...work.caps, maxSessions: work.caps.maxSessions + baseCaps.maxSessions,
-        workWallMs: work.caps.workWallMs + baseCaps.workWallMs };
-      if (!Number.isSafeInteger(caps.maxSessions) || !Number.isSafeInteger(caps.workWallMs) ||
-          caps.maxSessions <= work.sessionsUsed || this.wallSpent(work, caps.workWallMs)) return null;
-      return { work, latest, caps, baseCaps, continuations };
-    }
+  }): { work: WorkRecord; latest: SessionRecord } | null {
+    const work = this.getWork(input.workId);
+    if (!work || input.jobType !== "start-work" || work.state !== input.state ||
+        work.root !== input.root || work.generation !== input.generation) return null;
+    // A trusted old stop must not undo a later block for another reason.
+    if (work.state === "blocked" && !LIMIT_BLOCK_REASON.test(work.blockedReason ?? "")) return null;
+    const sessions = this.listSessions(work.workId);
+    const latest = sessions.at(-1);
+    if (sessions.length !== work.sessionsUsed || sessions.some((session, i) => session.no !== i + 1 || session.endedAt === null) ||
+        !latest || latest.sessionId !== input.sessionId || latest.endedUnknown || latest.generation !== work.generation ||
+        (latest.stopCause !== "deadline" && latest.stopCause !== "max_reached")) return null;
+    const stop = this.getStop(latest.sessionId);
+    if (!stop || stop.workId !== work.workId || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
+        stop.stopCause !== latest.stopCause) return null;
+    // One re-arm per trusted limit stop.
+    const continuations = this.listEvents(work.workId).filter((event) => event.kind === "limit-continuation");
+    if (continuations.some((event) => (event.detail as { sessionId?: unknown } | null)?.sessionId === latest.sessionId)) return null;
+    return { work, latest };
   }
 
   /**
@@ -899,10 +1123,9 @@ export class WorkStore {
         const planned = input.plan(work, { status: stop.status, dest });
         if (!planned.ok) throw new Error(planned.reason);
 
-        // Every cap check runs before anything is removed: a refused recovery must not delete a byte.
+        // A work carries no session-count or time allowance any more (#776), so recovery only rebuilds the caps a work
+        // still holds; the tree checks are what decide, and they run before anything is removed.
         const caps = loadWorkConfig({ caps: { ...work.caps, ...input.caps } }).caps;
-        if (caps.maxSessions <= work.sessionsUsed) throw new Error("recovery refused: session limit is already exhausted");
-        if (this.wallSpent(work, caps.workWallMs)) throw new Error("recovery refused: execution time limit is already exhausted");
 
         const applied = input.apply(planned.removed, planned.quarantine, dest);
         if (!applied.ok) throw new Error(applied.reason);
@@ -951,9 +1174,6 @@ export class WorkStore {
           stop.stopCause === "unknown" || stop.stopCause === "interrupted" || stop.stopCause !== latest.stopCause ||
           stop.head.toLowerCase() !== input.head || !isCleanStopStatus(stop.status)) {
         throw new Error("retry refused: there is no matching trusted, stopped checkpoint");
-      }
-      if (work.caps.maxSessions <= work.sessionsUsed || this.wallSpent(work, work.caps.workWallMs)) {
-        throw new Error("retry refused: work budget is exhausted");
       }
       const events = this.listEvents(work.workId);
       const recovery = events.filter((event) => event.kind === "operator-recovery").at(-1);
