@@ -54,20 +54,26 @@ describe("the running work wall and published pull requests", () => {
     if (next.ok) expect(next.deadlineMs).toBe(SESSION_WALL);
   });
 
-  test("2. a work with no recorded PR and 1_700_000 ms used gets only the remaining 100_000 ms", () => {
+  test("2. a work with no recorded PR reserves a full session while its agent has budget", () => {
     const workId = newWork("wrevise0002");
     spend(workId, 1_700_000, 1);
+    // rfcclub/anima#776: workWallMs no longer shrinks the deadline; one session is the bound.
     const next = store.reserveSession(workId, { jobId: "job-2", claimId: "claim-2" });
     expect(next.ok).toBe(true);
-    if (next.ok) expect(next.deadlineMs).toBe(100_000);
+    if (next.ok) expect(next.deadlineMs).toBe(SESSION_WALL);
   });
 
-  test("3. a work with no recorded PR and the whole wall used is refused as time", () => {
+  test("3. a work with no recorded PR past the whole wall still reserves, and a spent agent budget refuses", () => {
     const workId = newWork("wrevise0003");
     spend(workId, WORK_WALL, 1);
     const next = store.reserveSession(workId, { jobId: "job-2", claimId: "claim-2" });
-    expect(next).toMatchObject({ ok: false, reason: "time" });
-    expect(store.getWork(workId)).toMatchObject({ state: "blocked", blockedReason: "execution time limit reached" });
+    expect(next.ok).toBe(true);
+    expect(store.getWork(workId)!.state).not.toBe("blocked");
+    // The guard that replaced the wall: an agent with nothing left cannot reserve, and the work is not blocked.
+    if (next.ok) store.closeSession(next.session.sessionId, { iterations: 1, execMs: 0, stopCause: "max_reached" });
+    store.setAgentBudget("finn", 0);
+    expect(store.reserveSession(workId, { jobId: "job-3", claimId: "claim-3" })).toEqual({ ok: false, reason: "budget" });
+    expect(store.getWork(workId)!.state).not.toBe("blocked");
   });
 
   test("4. a work with a recorded PR and maxSessions used still reserves a revise session (anima #712)", () => {

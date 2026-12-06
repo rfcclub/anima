@@ -56,12 +56,14 @@ describe("a work with an open pull request is not ended by the session count", (
     expect(store.getWork(workId)!.state).not.toBe("blocked");
   });
 
-  test("2. a start-work with no recorded pull request is still refused at maxSessions", () => {
+  test("2. a start-work with no recorded pull request keeps reserving while the agent has budget", () => {
     const workId = newWork("w712a000002", { maxSessions: 1 });
     spend(workId, 1, "start-work");
+    // rfcclub/anima#776: the per-work session count is gone; a work is bounded by its agent's budget.
     const next = store.reserveSession(workId, { jobId: "job-2", claimId: "claim-2" }, undefined, 0, "start-work");
-    expect(next).toMatchObject({ ok: false, reason: "sessions" });
-    expect(store.getWork(workId)!.blockedReason).toContain("sessions exhausted");
+    expect(next.ok).toBe(true);
+    expect(store.getWork(workId)!.state).not.toBe("blocked");
+    expect(store.getWork(workId)!.blockedReason).toBe(null);
   });
 });
 
