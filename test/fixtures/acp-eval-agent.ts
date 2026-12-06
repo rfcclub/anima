@@ -24,8 +24,10 @@ function fixtureHost(): AcpHost {
         content: { type: "text", text: "first chunk " },
       });
       if (request.prompt.includes("edit")) {
-        // A tool that the scripted policy gate refuses: the client is asked,
-        // and the answer is recorded but never widens the scripted policy.
+        // A scripted stand-in for a tool the policy gate would stop: the client
+        // is asked, and its answer is only allowed to end the turn early. This
+        // fixture enforces no policy of its own; the adapter forwards an offered
+        // choice and nothing here turns that choice into a tool run.
         const decision = await request.requestPermission({
           toolCall: { toolCallId: "fixture-tool-1", title: "write a file", kind: "edit" },
           options: [

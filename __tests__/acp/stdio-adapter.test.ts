@@ -234,7 +234,14 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     expect(updates[0].params.update.content?.text).toContain("<path>");
   });
 
-  test("permission requests are projected, so a denied tool stays denied and no private path is sent", async () => {
+  test("a policy-denied tool is only offered denial options, and no private path is sent", async () => {
+    // The host here stands in for a turn whose policy gate already denied the
+    // tool. It therefore offers *only* denial options, and it reports the
+    // denial itself: the client's answer is never what decides this turn. What
+    // the adapter guarantees is narrower than "policy is enforced" — it can
+    // only forward an option the request itself listed (see the unoffered-id
+    // test), so the client cannot invent the allow this host never offered.
+    const answers: string[] = [];
     const asking = host({
       prompt: async (request) => {
         const decision = await request.requestPermission({
@@ -246,12 +253,13 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
           },
           options: [
             { optionId: "reject", name: "Reject", kind: "reject_once" },
-            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "reject-always", name: "Reject always", kind: "reject_always" },
           ],
         });
-        // A client "Allow" is the answer to the existing policy gate's request:
-        // it never widens the policy, so a denied tool stays denied.
-        return { stopReason: decision.outcome.optionId === "allow" ? "end_turn" : "refusal" };
+        answers.push(decision.outcome.optionId ?? decision.outcome.outcome);
+        // Independent of the client's answer: the gate said no, so the turn is
+        // a refusal. Nothing the client can say turns this into an `end_turn`.
+        return { stopReason: "refusal" };
       },
     });
     const { dispatch, idle, out, adapter } = harness(asking);
@@ -270,13 +278,16 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     expect(Object.keys(ask.params.toolCall).sort()).toEqual(["kind", "title", "toolCallId"]);
     expect(ask.params.options.every((option) => Object.keys(option).sort().join(",") === "kind,name,optionId")).toBe(true);
     expect(ask.params.toolCall.title).toContain("<path>");
+    // No allow option is offered at all, because the gate denied the tool. The
+    // only answers a client can give are denials.
+    expect(ask.params.options.map((option) => option.kind)).toEqual(["reject_once", "reject_always"]);
 
-    // The client rejects the tool. The host's policy decision is what the turn
-    // reports: a client answer can only choose among the options that the
-    // existing gate offered, it cannot widen them.
+    // The client rejects the tool; the host had already decided the refusal.
     await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "reject" } } }));
     await idle();
+    expect(answers).toEqual(["reject"]);
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 12, result: { stopReason: "refusal" } });
+    expect(out.at(-1)).not.toEqual({ jsonrpc: "2.0", id: 12, result: { stopReason: "end_turn" } });
   });
 
   test("a throwing host.cancel does not break the read loop", async () => {
