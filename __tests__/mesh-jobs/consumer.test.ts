@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
 import { findReview, MeshJobConsumer, parseReviewText, type GitHubReader, type IssueState, type JobsPort, type PullRequestReview, type TurnRunner } from "../../src/mesh-jobs/consumer";
+import { approvalMarker, intentRevision, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
 
 const CLAIM_AT = Date.parse("2026-10-14T01:00:00.000Z");
 const HEAD = "abc1234def5678abc1234def5678abc1234def56";
@@ -336,16 +337,20 @@ describe("MeshJobConsumer: intent review", () => {
   const BUTTON = "<!-- orca-approve -->\n- [ ] Approve\n\nA reviewer ticks the box above to approve this issue as the intent of record.";
   const BUTTON_URL = "https://github.com/rfcclub/anima/issues/7#issuecomment-1";
 
-  function intentState(ticked: boolean, labels = ["orca:intent"], authorLogin = "rfcclub"): IssueState {
+  /** The workflow's box, ticked or not, carrying `marker` when the reviewer recorded an approval on it. */
+  function intentState(ticked: boolean, labels = ["orca:intent"], authorLogin = "rfcclub", marker = ""): IssueState {
     return {
       title: "Intent", body: "INTENT", labels, authorLogin,
       comments: [{
         id: 1, author: "github-actions[bot]", url: BUTTON_URL,
-        body: BUTTON.replace("- [ ] Approve", ticked ? "- [x] Approve" : "- [ ] Approve"),
+        body: `${BUTTON.replace("- [ ] Approve", ticked ? "- [x] Approve" : "- [ ] Approve")}${marker ? `\n\n${marker}` : ""}`,
         updatedAt: ticked ? "2026-10-14T01:03:00Z" : "2026-10-14T00:59:00Z",
       }],
     };
   }
+
+  /** This reviewer's own approval of the revision of the text it read, as the tool writes it (#780). */
+  const ownApproval = approvalMarker(intentRevision("Intent", "INTENT"), "jade-gotako[bot]");
 
   function intentJob(): MeshJob {
     return job({ type: "review-intent", target: { repo: "rfcclub/anima", kind: "issue", number: 7 } });
@@ -362,19 +367,53 @@ describe("MeshJobConsumer: intent review", () => {
     };
   }
 
-  test("a ticked approval box at or after the claim is evidence; the agent is told to approve", async () => {
+  test("this reviewer's own approval marker on the box is the evidence; the agent is told to approve", async () => {
     const jobs = new FakeJobs(); jobs.jobResult = intentJob();
     const t = turn();
-    await consumer(jobs, intentGitHub([intentState(false), intentState(true, ["orca:intent", "orca:approved"])]), t, {
+    await consumer(jobs, intentGitHub([intentState(false), intentState(true, ["orca:intent"], "rfcclub", ownApproval)]), t, {
       intentReviewers: [{ agent: "jade", login: "jade-gotako[bot]" }],
     }).c.tick();
     expect(t.calls[0]!.message).toContain("action=approve_intent");
     expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: BUTTON_URL }]);
   });
 
-  test("the workflow label is required, not just a ticked box", async () => {
+  test("a ticked box is not evidence of this reviewer's decision: only its own marker is (#780)", async () => {
     const jobs = new FakeJobs(); jobs.jobResult = intentJob();
     await consumer(jobs, intentGitHub([intentState(false), intentState(true)]), turn(), {
+      intentReviewers: [{ agent: "jade", login: "jade-gotako[bot]" }],
+    }).c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+  });
+
+  test("the first reviewer's not-ready ends the revision: the job is done and the reason is on the issue", async () => {
+    const jobs = new FakeJobs(); jobs.jobResult = intentJob();
+    const objectionState: IssueState = {
+      ...intentState(false),
+      comments: [{
+        id: 9, author: "jade-gotako[bot]", url: "https://github.com/rfcclub/anima/issues/7#issuecomment-9",
+        body: `Not ready: no concrete change.\n\n${revisionMarker(intentRevision("Intent", "INTENT"))}`,
+        updatedAt: "2026-10-14T01:03:00Z",
+      }],
+    };
+    await consumer(jobs, intentGitHub([intentState(false), objectionState]), turn(), {
+      intentReviewers: [{ agent: "jade", login: "jade-gotako[bot]" }],
+    }).c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: "https://github.com/rfcclub/anima/issues/7#issuecomment-9" }]);
+  });
+
+  test("another reviewer's approval is not this reviewer's evidence", async () => {
+    const jobs = new FakeJobs(); jobs.jobResult = intentJob();
+    const other = approvalMarker(intentRevision("Intent", "INTENT"), "pia-gotako[bot]");
+    await consumer(jobs, intentGitHub([intentState(false), intentState(true, ["orca:intent"], "rfcclub", other)]), turn(), {
+      intentReviewers: [{ agent: "jade", login: "jade-gotako[bot]" }],
+    }).c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+  });
+
+  test("an approval recorded for older text is not evidence for the current revision", async () => {
+    const jobs = new FakeJobs(); jobs.jobResult = intentJob();
+    const stale = approvalMarker(intentRevision("Intent", "an earlier body"), "jade-gotako[bot]");
+    await consumer(jobs, intentGitHub([intentState(false), intentState(true, ["orca:intent"], "rfcclub", stale)]), turn(), {
       intentReviewers: [{ agent: "jade", login: "jade-gotako[bot]" }],
     }).c.tick();
     expect(jobs.reports).toEqual([{ outcome: "failed" }]);

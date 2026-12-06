@@ -18,6 +18,7 @@ import {
   type PipelineConfig,
 } from "../../src/mesh-jobs/pipeline";
 import { issueDigest12 } from "../../src/work/approval";
+import { approvalMarker, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { HIGH_PRIORITY, HIGH_PRIORITY_LABEL, hasHighPriority } from "../../src/work/priority";
 import { WorkStore, type WorkRecord } from "../../src/work/store";
@@ -745,21 +746,24 @@ describe("dispatchApprovedIssues", () => {
 });
 
 describe("intent review dispatch", () => {
-  test("buildIntentReviewJob is one job per revision for the independent reviewers only", () => {
+  test("buildIntentReviewJob is one job per revision and reviewer, for that reviewer only", () => {
     const job = buildIntentReviewJob({
       repo: "rfcclub/anima", issue: 7, revision: "abcdef123456",
-      reviewerMeshIds: ["cleo@anima", "pia@anima"], authorMeshId: WORK.authorMeshId, now: 1_000,
+      reviewerMeshIds: ["cleo@anima"], reviewerMeshId: "cleo@anima",
+      authorMeshId: WORK.authorMeshId, now: 1_000,
     });
     expect(job).toMatchObject({
       type: "review-intent",
       target: { repo: "rfcclub/anima", kind: "issue", number: 7 },
       slots: 1,
-      eligible: ["cleo@anima", "pia@anima"],
+      eligible: ["cleo@anima"],
       excluded: [WORK.authorMeshId],
-      idempotencyKey: "intent:rfcclub/anima#7@abcdef123456",
+      // The reviewer is part of the key: the next reviewer is a new job, a replay is the same one (#780).
+      idempotencyKey: "intent:rfcclub/anima#7@abcdef123456:cleo@anima",
     });
+    // The revision is the one the review tool writes into every decision marker.
     expect(intentRevision("title", "body")).toBe(
-      createHash("sha256").update(JSON.stringify(["title", "body"])).digest("hex").slice(0, 12),
+      createHash("sha256").update("title\nbody").digest("hex").slice(0, 12),
     );
   });
 
@@ -775,16 +779,136 @@ describe("intent review dispatch", () => {
     expect(enqueued[0]).toMatchObject({ type: "review-intent", target: { repo: "rfcclub/anima", kind: "issue", number: 7 } });
   });
 
-  test("an intent authored by a configured reviewer excludes that reviewer", async () => {
+  test("an intent authored by a configured reviewer is never offered to that reviewer", async () => {
+    const OTHER = {
+      ...WORK,
+      reviewers: [
+        { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+        { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+      ],
+    };
     const enqueued: Array<Record<string, any>> = [];
     const authored = { ...issue(7, "body", ["orca:intent"]), author: { login: "cleo-gotako[bot]" } };
     await dispatchIntentReviews({
-      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
       gh: async () => JSON.stringify([authored]),
       log: () => {},
     });
+    // One reviewer at a time, and the author's own account is not one: pia is dispatched, cleo is not.
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.eligible).toEqual(["pia-anima-cab0dbd4@host-1"]);
     expect(enqueued[0]!.excluded).toEqual(["finn-anima-cab0dbd4@host-1", "cleo-anima-cab0dbd4@host-1"]);
+  });
+
+  test("an intent whose only reviewer authored it is not dispatched at all", async () => {
+    const enqueued: unknown[] = [];
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: async () => JSON.stringify([{ ...issue(7, "body", ["orca:intent"]), author: { login: "cleo-gotako[bot]" } }]),
+      log: () => {},
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+  });
+
+  // Reviewing is sequential and stops early (#780): a revision gets one reviewer at a time, and one "not ready"
+  // ends it. The gh fake answers the issue list first, then the comments of that issue, as the CLI does.
+  function decisionGh(options: {
+    author?: string; title?: string; body?: string; comments?: string[];
+  }) {
+    const listed = [JSON.stringify([{ ...issue(7, options.body ?? "body", ["orca:intent"]), title: options.title ?? "issue 7", ...(options.author ? { author: { login: options.author } } : {}) }])];
+    const comments = (options.comments ?? []).join("\n");
+    return async (args: string[]) => (args[0] === "issue" ? listed[0]! : comments);
+  }
+
+  test("one reviewer is dispatched at a time; nobody else until that reviewer answers", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const enqueued: Array<Record<string, any>> = [];
+    await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: decisionGh({}),
+      log: () => {},
+    });
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.eligible).toEqual(["cleo-anima-cab0dbd4@host-1"]);
+  });
+
+  test("after one approval the second reviewer is the next job, keyed by that reviewer", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const enqueued: Array<Record<string, any>> = [];
+    const revision = intentRevision("issue 7", "body");
+    await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: decisionGh({ comments: [JSON.stringify({ id: 1, user: { login: "github-actions[bot]" }, body: `<!-- orca-approve -->\n- [x] Approve\n\n${approvalMarker(revision, "cleo-gotako[bot]")}`, html_url: "u" })] }),
+      log: () => {},
+    });
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.eligible).toEqual(["pia-anima-cab0dbd4@host-1"]);
+    expect(enqueued[0]!.idempotencyKey).toBe(`intent:rfcclub/anima#7@${revision}:pia-anima-cab0dbd4@host-1`);
+  });
+
+  test("the first not-ready verdict ends the revision: no other reviewer is dispatched", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const enqueued: unknown[] = [];
+    const logs: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+    const revision = intentRevision("issue 7", "body");
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: decisionGh({ comments: [JSON.stringify({ id: 2, user: { login: "cleo-gotako[bot]" }, body: `Not ready: a problem statement, not a concrete change.\n\n${revisionMarker(revision)}` })] }),
+      log: (level, message, fields) => logs.push({ message, fields }),
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.find((line) => line.message === "intent review finished for this revision")?.fields?.reason).toBe("not-ready");
+  });
+
+  test("an edit after a not-ready starts again with exactly one reviewer", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const enqueued: Array<Record<string, any>> = [];
+    const oldRevision = intentRevision("issue 7", "body");
+    await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: decisionGh({ body: "body edited", comments: [JSON.stringify({ id: 2, user: { login: "cleo-gotako[bot]" }, body: `Not ready: unclear scope.\n\n${revisionMarker(oldRevision)}` })] }),
+      log: () => {},
+    });
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.eligible).toEqual(["cleo-anima-cab0dbd4@host-1"]);
+    expect(enqueued[0]!.idempotencyKey).toBe(`intent:rfcclub/anima#7@${intentRevision("issue 7", "body edited")}:cleo-anima-cab0dbd4@host-1`);
+  });
+
+  test("a quorum of approvals ends the revision: nobody is dispatched", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const enqueued: unknown[] = [];
+    const revision = intentRevision("issue 7", "body");
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: decisionGh({ comments: [JSON.stringify({ id: 1, user: { login: "github-actions[bot]" }, body: `<!-- orca-approve -->\n- [x] Approve\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}` })] }),
+      log: () => {},
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
   });
 
   test("does not re-review an already approved intent", async () => {

@@ -1,0 +1,260 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+import {
+  approvalMarker,
+  APPROVAL_BOX_MARKER,
+  INTENT_QUORUM,
+  intentRevision,
+  revisionMarker,
+  TICKED_BOX,
+  UNTICKED_BOX,
+  type IntentComment,
+} from "../../src/mesh-jobs/intent-quorum";
+import {
+  ACTORS_PATH,
+  eventFromPayload,
+  runOrcaIssue,
+  type IssuePort,
+  type WorkflowEvent,
+  type WorkflowIssue,
+} from "../../.github/scripts/orca-issue";
+
+const BUTTON = `${APPROVAL_BOX_MARKER}\n${UNTICKED_BOX}\n\nA reviewer ticks the box above to approve this issue as the intent of record.`;
+const LABEL = "orca:approved";
+const OPTIONS = { label: LABEL, botLogin: "github-actions[bot]" };
+const ACTORS = "reviewers:\n  - login: cleo-gotako[bot]\n    kind: agent\n  - login: pia-gotako[bot]\n    kind: agent\n";
+
+/** An in-memory issue: the workflow's writes land here, so a second run sees them and must change nothing. */
+class FakePort implements IssuePort {
+  commentsList: IntentComment[] = [];
+  labels: string[];
+  writes: string[] = [];
+  private nextId = 100;
+  constructor(readonly record: WorkflowIssue, comments: IntentComment[] = [], private readonly actors = ACTORS) {
+    this.labels = [...record.labels];
+    this.commentsList = comments;
+  }
+  private snapshot(): WorkflowIssue { return { ...this.record, labels: [...this.labels] }; }
+  async issue() { return this.snapshot(); }
+  async comments() { return this.commentsList.map((comment) => ({ ...comment })); }
+  async defaultBranchFile(path: string) { return path === ACTORS_PATH ? this.actors : null; }
+  async createComment(_number: number, body: string) {
+    this.writes.push(`comment:${body.split("\n")[0]}`);
+    this.commentsList.push({ id: this.nextId++, body, author: "github-actions[bot]" });
+  }
+  async addLabel(_number: number, label: string) { this.writes.push(`add:${label}`); if (!this.labels.includes(label)) this.labels.push(label); }
+  async removeLabel(_number: number, label: string) { this.writes.push(`remove:${label}`); this.labels = this.labels.filter((name) => name !== label); }
+}
+
+function issueOf(overrides: Partial<WorkflowIssue> = {}): WorkflowIssue {
+  return { number: 7, title: "Intent", body: "BODY", labels: ["orca:intent"], author: "rfcclub", state: "open", ...overrides };
+}
+
+const revisionOf = (issue: WorkflowIssue) => intentRevision(issue.title, issue.body);
+const opened = (number = 7): WorkflowEvent => ({ kind: "issue", number, sender: "rfcclub" });
+
+describe("orca issue workflow: the approval label", () => {
+  test("an opened intent gets one approval button, and no label", async () => {
+    const port = new FakePort(issueOf());
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.commentsList.filter((comment) => comment.body.includes(APPROVAL_BOX_MARKER))).toHaveLength(1);
+    expect(port.labels).toEqual(["orca:intent"]);
+  });
+
+  test("the button is posted once, however many events arrive", async () => {
+    const port = new FakePort(issueOf());
+    await runOrcaIssue(port, opened(), OPTIONS);
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.commentsList.filter((comment) => comment.body.includes(APPROVAL_BOX_MARKER))).toHaveLength(1);
+  });
+
+  test("one reviewer approval applies nothing: the label needs the quorum", async () => {
+    const issue = issueOf();
+    const port = new FakePort(issue, [{
+      id: 1, author: "github-actions[bot]",
+      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revisionOf(issue), "cleo-gotako[bot]")}`,
+    }]);
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).toEqual(["orca:intent"]);
+    expect(port.writes.filter((write) => write.startsWith("add:"))).toEqual([]);
+  });
+
+  test(`${INTENT_QUORUM} independent approvals of the current revision apply the label within one run`, async () => {
+    const issue = issueOf();
+    const revision = revisionOf(issue);
+    const port = new FakePort(issue, [{
+      id: 1, author: "github-actions[bot]",
+      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
+    }]);
+    const steps = await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).toContain(LABEL);
+    expect(steps.some((step) => step.step === "apply")).toBe(true);
+  });
+
+  test("an approval of an older revision never counts for the current text", async () => {
+    const issue = issueOf();
+    const port = new FakePort(issue, [{
+      id: 1, author: "github-actions[bot]",
+      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(intentRevision("Intent", "OLDER"), "cleo-gotako[bot]")}\n\n${approvalMarker(intentRevision("Intent", "OLDER"), "pia-gotako[bot]")}`,
+    }]);
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).not.toContain(LABEL);
+  });
+
+  test("the intent's author never counts toward its quorum", async () => {
+    const issue = issueOf({ author: "cleo-gotako[bot]" });
+    const revision = revisionOf(issue);
+    const port = new FakePort(issue, [{
+      id: 1, author: "github-actions[bot]",
+      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
+    }]);
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).not.toContain(LABEL);
+  });
+
+  test("an account outside the actor list approves nothing", async () => {
+    const issue = issueOf();
+    const revision = revisionOf(issue);
+    const port = new FakePort(issue, [{
+      id: 1, author: "github-actions[bot]",
+      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "eve-gotako[bot]")}`,
+    }]);
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).not.toContain(LABEL);
+  });
+
+  test("a lookalike button posted by anyone else records no approval", async () => {
+    const issue = issueOf();
+    const revision = revisionOf(issue);
+    const port = new FakePort(issue, [{
+      id: 1, author: "someone-with-write-access",
+      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
+    }]);
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).not.toContain(LABEL);
+  });
+
+  test("an issue body cannot forge an approval: markers are read from comments, by the workflow's box only", async () => {
+    const issue = issueOf({
+      body: `BODY\n\n${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(intentRevision("Intent", "BODY\n\nx"), "cleo-gotako[bot]")}`,
+    });
+    const port = new FakePort(issue);
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).not.toContain(LABEL);
+  });
+});
+
+describe("orca issue workflow: an edit after approval", () => {
+  async function approved(): Promise<FakePort> {
+    const issue = issueOf();
+    const revision = revisionOf(issue);
+    const port = new FakePort(issue, [{
+      id: 1, author: "github-actions[bot]",
+      body: `${BUTTON.replace(UNTICKED_BOX, TICKED_BOX)}\n\n${approvalMarker(revision, "cleo-gotako[bot]")}\n\n${approvalMarker(revision, "pia-gotako[bot]")}`,
+    }]);
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).toContain(LABEL);
+    return port;
+  }
+
+  test("the workflow's own label is withdrawn for the new revision, and the label no longer authorises work", async () => {
+    const port = await approved();
+    port.record.body = "BODY, edited";
+    const steps = await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).not.toContain(LABEL);
+    expect(steps.some((step) => step.step === "withdraw")).toBe(true);
+  });
+
+  test("the withdrawal happens once, and after it the new revision waits for its own reviewers", async () => {
+    const port = await approved();
+    port.record.body = "BODY, edited";
+    await runOrcaIssue(port, opened(), OPTIONS);
+    const removals = port.writes.filter((write) => write.startsWith("remove:")).length;
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.writes.filter((write) => write.startsWith("remove:")).length).toBe(removals);
+  });
+
+  test("a label the owner applied by hand is never withdrawn by the workflow", async () => {
+    // No applied marker anywhere: the label came from a person, and the owner's choice always wins.
+    const port = new FakePort(issueOf({ labels: ["orca:intent", LABEL] }), [{
+      id: 1, author: "github-actions[bot]", body: BUTTON.replace(UNTICKED_BOX, TICKED_BOX),
+    }]);
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).toContain(LABEL);
+    expect(port.writes.filter((write) => write.startsWith("remove:"))).toEqual([]);
+  });
+});
+
+describe("orca issue workflow: events and safety", () => {
+  test("an event from the bot itself is ignored, so its own comment does not loop", async () => {
+    const port = new FakePort(issueOf());
+    const steps = await runOrcaIssue(port, { kind: "issue", number: 7, sender: "github-actions[bot]" }, OPTIONS);
+    expect(steps).toEqual([{ step: "skipped", reason: "bot", issue: 7 }]);
+    expect(port.writes).toEqual([]);
+  });
+
+  test("only the payload's issue number is used, never its text", () => {
+    const event = eventFromPayload("issue_comment", {
+      issue: { number: 7, title: "IGNORED", body: "IGNORED" },
+      comment: { id: 3, body: BUTTON },
+      sender: { login: "someone" },
+      changes: { body: { from: BUTTON } },
+      repository: { full_name: "evil/other" },
+    });
+    expect(event).toEqual({
+      kind: "comment-edited", number: 7, commentId: 3, sender: "someone",
+      body: BUTTON, previousBody: BUTTON,
+    });
+  });
+
+  test("a push event is not an issue event", () => {
+    expect(eventFromPayload("push", { issue: { number: 7 } })).toBeNull();
+  });
+
+  test("a comment edit that is not the button's tick is ignored", async () => {
+    const port = new FakePort(issueOf());
+    const steps = await runOrcaIssue(port, {
+      kind: "comment-edited", number: 7, commentId: 1, sender: "cleo-gotako[bot]",
+      previousBody: "just a comment", body: "just a comment, edited",
+    }, OPTIONS);
+    expect(steps).toEqual([{ step: "skipped", reason: "not-a-button-edit", issue: 7 }]);
+  });
+
+  test("a not-ready comment is recorded on the issue by the tool; the workflow neither approves nor removes the label", async () => {
+    const issue = issueOf();
+    const port = new FakePort(issue, [{
+      id: 1, author: "github-actions[bot]", body: BUTTON,
+    }, {
+      id: 2, author: "cleo-gotako[bot]", body: `Not ready: no concrete change.\n\n${revisionMarker(revisionOf(issue))}`,
+    }]);
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).toEqual(["orca:intent"]);
+    expect(port.writes.filter((write) => write.startsWith("remove:"))).toEqual([]);
+  });
+});
+
+describe("the workflow file itself", () => {
+  const file = resolve(import.meta.dir, "../../.github/workflows/orca-issue.yml");
+  const workflow = () => Bun.YAML.parse(readFileSync(file, "utf8")) as any;
+
+  test("runs on the issue events, from the default branch, with only the permissions it needs", () => {
+    const wf = workflow();
+    expect(wf.on.issues.types).toEqual(["opened", "edited", "reopened"]);
+    expect(wf.on.issue_comment.types).toEqual(["edited"]);
+    expect(wf.on.pull_request_target).toBeUndefined();
+    expect(wf.permissions).toEqual({ contents: "read", issues: "write" });
+  });
+
+  test("every action is pinned to a full commit SHA", () => {
+    const wf = workflow();
+    for (const step of wf.jobs.orca.steps.filter((s: any) => s.uses)) expect(step.uses).toMatch(/@[a-f0-9]{40}$/);
+  });
+
+  test("no event field is interpolated into a shell command", () => {
+    const wf = workflow();
+    const runs = wf.jobs.orca.steps.map((s: any) => s.run ?? "").join("\n");
+    expect(runs).not.toContain("github.event");
+  });
+});

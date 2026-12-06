@@ -7,6 +7,7 @@ import registry from "../../data/github-apps.json";
 import { canonicalize, isPathInside } from "./policy-enforcer";
 import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-budget";
 import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
+import { APPROVAL_BOX_MARKER, APPROVAL_LABEL, approvalMarker, revisionMarker, TICKED_BOX, UNTICKED_BOX, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
 
 export interface GithubDeps {
   fetch: typeof fetch;
@@ -146,14 +147,11 @@ function duplicateMatch(override: DuplicateMatch | undefined): DuplicateMatch {
   return process.env[DUPLICATE_MATCH_ENV] === "exact" ? "exact" : "normalized";
 }
 
-/** Hidden marker the tool appends to an intent-review comment: which revision of the issue it was written for. */
+/**
+ * The hidden markers an intent-review comment carries are shared with the repository workflow and the dispatcher
+ * (rfcclub/anima#780): the same text means the same decision everywhere, and only this tool ever writes one.
+ */
 const REVISION_MARKER_ANY = /<!--\s*anima-review-(?:rev|approval):[0-9a-f]+(?:\s+by:\S+)?\s*-->/g;
-const revisionMarker = (revision: string): string => `<!-- anima-review-rev:${revision} -->`;
-/** Written on the box we tick: which revision, and which reviewer ticked it. One verdict per reviewer, not per issue. */
-const approvalMarker = (revision: string, login: string): string => `<!-- anima-review-approval:${revision} by:${login} -->`;
-
-/** The author of the approval box (the Orca workflow); a comment by anyone else is not the box. */
-const WORKFLOW_LOGIN = "github-actions[bot]";
 
 const DUPLICATE_WINDOW_ENV = "ANIMA_REVIEW_DUPLICATE_WINDOW_MS";
 /** The duplicate window: the dependency override, else the environment (1 minute to 24 hours), else one hour. */
@@ -318,6 +316,11 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
     switch (action) {
       case "issue_create": {
         target = String(args.title ?? "");
+        // The approval label is the workflow's alone (rfcclub/anima#780): an agent asking for it is refused, so no
+        // issue can be born approved and no issue body can forge an approval.
+        if (Array.isArray(args.labels) && args.labels.some((label) => String(label).trim().toLowerCase() === APPROVAL_LABEL)) {
+          throw new ToolError("Error: only the Orca workflow applies " + APPROVAL_LABEL + "; an agent cannot approve an intent");
+        }
         const token = await getToken();
         const body: Record<string, unknown> = { title: args.title, body: args.body };
         if (Array.isArray(args.labels)) body.labels = args.labels;
@@ -553,9 +556,13 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         if (issue.user?.login === ownLogin) throw new ToolError("Error: four-eyes: cannot approve an intent authored by the same App");
         if (budget?.revision && await priorVerdictForRevision(token, n, budget.revision)) throw new ToolError(REVISION_RECORDED(n), "verdict-recorded");
         const comments = must(await gh("GET", `/repos/${repo}/issues/${n}/comments?per_page=100`, token), "comments lookup") as Array<{ id: number; body: string }>;
-        const box = comments.find((c) => c.body.includes("<!-- orca-approve -->") && c.body.includes("- [ ] Approve"));
-        if (!box) throw new ToolError("Error: no unticked Approve box found on this issue");
-        must(await gh("PATCH", `/repos/${repo}/issues/comments/${box.id}`, token, { body: `${box.body.replace("- [ ] Approve", "- [x] Approve")}${budget?.revision ? `\n\n${approvalMarker(budget.revision, ownLogin)}` : ""}` }), "approve");
+        // The box is one comment: the first approval ticks it, a later reviewer only adds its own marker (rfcclub/anima#780).
+        const box = comments.find((c) => c.body.includes(APPROVAL_BOX_MARKER));
+        if (!box) throw new ToolError("Error: no Approve box found on this issue");
+        const marker = budget?.revision ? approvalMarker(budget.revision, ownLogin) : "";
+        const addMarker = marker !== "" && !box.body.includes(marker);
+        const body = box.body.replace(UNTICKED_BOX, TICKED_BOX) + (addMarker ? `\n\n${marker}` : "");
+        must(await gh("PATCH", `/repos/${repo}/issues/comments/${box.id}`, token, { body }), "approve");
         if (holdsVerdict) { budgets.commit(agentName); holdsVerdict = false; }
         return finish(true, JSON.stringify({ status: "ok", issue: n }));
       }
