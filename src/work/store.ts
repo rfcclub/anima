@@ -14,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from "./config";
+import { loadWorkConfig, parseStoredCaps, DEFAULT_BUDGET, type BudgetConfig, type WorkCaps, type WorkConfig } from "./config";
 import { isCleanStopStatus } from "./generated-excludes";
 import type { QuarantinedFile } from "./quarantine";
 import { rereviewNoticeKey } from "./rereview";
@@ -57,6 +57,20 @@ export interface OutboxEntry {
   attempts: number;
   retryAt: number;
   lastError: string | null;
+}
+
+/** One agent's request for more budget (rfcclub/anima#776): what was done, what is left, what is asked for. */
+export interface BudgetRequest {
+  id: number;
+  agent: string;
+  workId: string;
+  done: string;
+  remaining: string;
+  askedMs: number;
+  status: "open" | "granted" | "refused";
+  decisionBy: string | null;
+  createdAt: string;
+  decidedAt: string | null;
 }
 
 export interface SessionRecord {
@@ -135,7 +149,7 @@ export interface CreateWorkResult {
 
 export type ReserveResult =
   | { ok: true; session: SessionRecord; maxIterations: number; deadlineMs: number }
-  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" | "stalled" };
+  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" | "stalled" | "budget" };
 
 export interface StoreOptions {
   /** Base of the per-work roots; defaults to `ANIMA_WORK_ROOT` or `~/.anima/work`. */
@@ -256,6 +270,19 @@ function toOutbox(r: Row): OutboxEntry {
     key: r.key as string, workId: r.work_id as string, purpose: r.purpose as OutboxEntry["purpose"],
     payload: JSON.parse(r.payload_json as string), status: r.status as OutboxEntry["status"],
     attempts: r.attempts as number, retryAt: r.retry_at as number, lastError: (r.last_error as string | null) ?? null,
+  };
+}
+
+type RequestRow = {
+  id: number; agent: string; work_id: string; done: string; remaining: string;
+  asked_ms: number; status: string; decision_by: string | null; created_at: string; decided_at: string | null;
+};
+
+function toRequest(r: RequestRow): BudgetRequest {
+  return {
+    id: r.id, agent: r.agent, workId: r.work_id, done: r.done, remaining: r.remaining,
+    askedMs: r.asked_ms, status: r.status as BudgetRequest["status"],
+    decisionBy: r.decision_by, createdAt: r.created_at, decidedAt: r.decided_at,
   };
 }
 
@@ -418,6 +445,46 @@ export class WorkStore {
       )
     `);
     this.db.run("CREATE INDEX IF NOT EXISTS idx_rereview_notices_head ON rereview_notices(repo, number, head)");
+    // Agent-held execution budget (rfcclub/anima#776): a work carries no session-count or total-time allowance;
+    // an agent's budget is granted, spent by charging sessions, and replenished by a recorded grant.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS agent_budgets (
+        agent TEXT PRIMARY KEY,
+        remaining_ms INTEGER NOT NULL,
+        granted_ms INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS agent_budget_grants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent TEXT NOT NULL,
+        ms INTEGER NOT NULL,
+        granted_by TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    `);
+    // One open request per agent (rfcclub/anima#776): what was done, what is left, what is asked for. A refused or
+    // unanswered request leaves the agent's works waiting, never terminal.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS agent_budget_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent TEXT NOT NULL,
+        work_id TEXT NOT NULL,
+        done TEXT NOT NULL,
+        remaining TEXT NOT NULL,
+        asked_ms INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        decision_by TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+      )
+    `);
+    // At most one open request per agent, enforced by the store rather than by caller discipline.
+    this.db.run(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_budget_request_open ON agent_budget_requests(agent) WHERE status = 'open'",
+    );
     // A notice is recorded before it is sent (`delivered_at` null) and marked delivered only once the mesh took it,
     // so a send that failed is retried on a later tick instead of being lost (rfcclub/anima#730).
     const noticeColumns = (this.db.query("PRAGMA table_info(rereview_notices)").all() as Array<{ name: string }>).map((c) => c.name);
@@ -553,11 +620,12 @@ export class WorkStore {
   }
 
   /**
-   * Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent.
+   * Reserves and counts a session before it starts.
    *
-   * Once a pull request is recorded the work is in review (rfcclub/anima#712): maxSessions no longer bounds it,
-   * because a review round spends the same allowance as the first pass and a few rounds exhaust it. What bounds it
-   * instead is progress — consecutive revise rounds that end without a new pull request head.
+   * A work carries no session-count or total-time allowance (rfcclub/anima#776): what bounds it is its agent's
+   * budget plus the bounds of one session. A refusal for budget leaves the work where it is — it is not blocked,
+   * because running out of budget says nothing about the work. A work with a pull request is still bounded by the
+   * no-progress rule (rfcclub/anima#712).
    */
   reserveSession(
     workId: string, claim: { jobId: string; claimId: string }, adapter?: string, graceMs = 0,
@@ -568,10 +636,6 @@ export class WorkStore {
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
       const revise = kind === "revise" || w.prNumber !== null;
-      if (!revise && w.sessionsUsed >= w.caps.maxSessions) {
-        this.blockIfOpen(workId, `sessions exhausted (${w.caps.maxSessions} of ${w.caps.maxSessions} used)`);
-        return { ok: false, reason: "sessions" };
-      }
       if (revise) {
         const stalled = this.countEventsSince(workId, "revise-round-stalled", "pull-request");
         if (stalled >= w.caps.maxStalledRounds) {
@@ -579,15 +643,10 @@ export class WorkStore {
           return { ok: false, reason: "stalled" };
         }
       }
-      // A work that has recorded a pull request is in review or revising. Its revise sessions are bounded by
-      // sessionWallMs, not by the running total workWallMs, which bounds the start-work sessions before the first
-      // publish. (#379: the wall was spent by review rounds and stranded the PR.)
-      const remaining = w.prNumber !== null ? w.caps.sessionWallMs : w.caps.workWallMs - w.execMsUsed;
-      if (remaining <= 0) {
-        this.blockIfOpen(workId, "execution time limit reached");
-        return { ok: false, reason: "time" };
-      }
-      const deadlineMs = Math.min(w.caps.sessionWallMs, remaining);
+      // The agent, not the work, holds the allowance. A refusal here must not block: the work waits for a grant.
+      const budget = this.spendableBudget(w.author);
+      if (budget <= 0) return { ok: false, reason: "budget" };
+      const deadlineMs = Math.min(w.caps.sessionWallMs, budget);
       const no = w.sessionsUsed + 1;
       const sessionId = id("s");
       this.db.run(
@@ -680,6 +739,135 @@ export class WorkStore {
       "UPDATE works SET iterations_used = iterations_used + ?, exec_ms_used = exec_ms_used + ?, updated_at = ? WHERE work_id = ?",
       [iterations, execMs, this.stamp(), workId],
     );
+    // The allowance is the agent's (rfcclub/anima#776). A work's counters are telemetry now; the spend is here.
+    const w = this.getWork(workId);
+    if (w && execMs > 0) this.debitAgentBudget(w.author, execMs);
+  }
+
+  // ---- agent budget (rfcclub/anima#776) ---------------------------------------------------
+
+  /** Reads an agent's budget, seeding the default grant on first sight. */
+  agentBudget(agent: string): { remainingMs: number; grantedMs: number } {
+    const row = this.db.query("SELECT remaining_ms, granted_ms FROM agent_budgets WHERE agent = ?").get(agent) as
+      | { remaining_ms: number; granted_ms: number } | null;
+    if (row) return { remainingMs: row.remaining_ms, grantedMs: row.granted_ms };
+    return this.grantAgentBudget(agent, DEFAULT_BUDGET.defaultGrantMs, "system", "default");
+  }
+
+  /** How much this agent may still spend on one session; zero means its budget is spent. */
+  private spendableBudget(agent: string): number {
+    return Math.max(0, this.agentBudget(agent).remainingMs);
+  }
+
+  /** Sets an agent's remaining budget outright. Used by tests and by an operator; grants are recorded separately. */
+  setAgentBudget(agent: string, remainingMs: number): void {
+    if (!Number.isSafeInteger(remainingMs) || remainingMs < 0) throw new RangeError("agent budget must be a non-negative integer");
+    this.db.run(
+      `INSERT INTO agent_budgets (agent, remaining_ms, granted_ms, updated_at) VALUES (?, ?, 0, ?)
+       ON CONFLICT(agent) DO UPDATE SET remaining_ms = excluded.remaining_ms, updated_at = excluded.updated_at`,
+      [agent, remainingMs, this.stamp()],
+    );
+  }
+
+  /** Adds a grant to an agent's budget and records who granted it (rfcclub/anima#776). */
+  grantAgentBudget(agent: string, ms: number, grantedBy: string, reason: string): { remainingMs: number; grantedMs: number } {
+    if (!Number.isSafeInteger(ms) || ms <= 0) throw new RangeError("a grant must be a positive integer");
+    if (!grantedBy) throw new RangeError("a grant needs a granting identity");
+    if (grantedBy === agent) throw new RangeError("an agent cannot grant its own budget");
+    const existing = this.db.query("SELECT remaining_ms, granted_ms FROM agent_budgets WHERE agent = ?").get(agent) as
+      | { remaining_ms: number; granted_ms: number } | null;
+    const remaining = (existing?.remaining_ms ?? 0) + ms;
+    const granted = (existing?.granted_ms ?? 0) + ms;
+    if (existing) {
+      this.db.run("UPDATE agent_budgets SET remaining_ms = ?, granted_ms = ?, updated_at = ? WHERE agent = ?",
+        [remaining, granted, this.stamp(), agent]);
+    } else {
+      this.db.run("INSERT INTO agent_budgets (agent, remaining_ms, granted_ms, updated_at) VALUES (?, ?, ?, ?)",
+        [agent, remaining, granted, this.stamp()]);
+    }
+    this.db.run("INSERT INTO agent_budget_grants (agent, ms, granted_by, reason, created_at) VALUES (?, ?, ?, ?, ?)",
+      [agent, ms, grantedBy, reason, this.stamp()]);
+    return { remainingMs: remaining, grantedMs: granted };
+  }
+
+  private debitAgentBudget(agent: string, ms: number): void {
+    this.agentBudget(agent);
+    this.db.run("UPDATE agent_budgets SET remaining_ms = MAX(0, remaining_ms - ?), updated_at = ? WHERE agent = ?",
+      [ms, this.stamp(), agent]);
+  }
+
+  // ---- budget requests (rfcclub/anima#776) -------------------------------------------------
+
+  /**
+   * Records a spent budget as an open request. Idempotent: while one request is open for the agent, a second call
+   * leaves the first untouched (the unique index enforces it). The work is not touched here — it is already
+   * non-terminal, and this is what keeps it that way.
+   */
+  fileBudgetRequest(input: { agent: string; workId: string; done: string; remaining: string; askedMs: number }): BudgetRequest {
+    if (!Number.isSafeInteger(input.askedMs) || input.askedMs <= 0) throw new RangeError("a request must ask for a positive integer");
+    const open = this.openBudgetRequest(input.agent);
+    if (open) return open;
+    this.db.run(
+      `INSERT INTO agent_budget_requests (agent, work_id, done, remaining, asked_ms, status, created_at)
+       VALUES (?, ?, ?, ?, ?, 'open', ?)`,
+      [input.agent, input.workId, input.done, input.remaining, input.askedMs, this.stamp()],
+    );
+    return this.openBudgetRequest(input.agent)!;
+  }
+
+  openBudgetRequest(agent: string): BudgetRequest | null {
+    const r = this.db.query("SELECT * FROM agent_budget_requests WHERE agent = ? AND status = 'open' ORDER BY id DESC LIMIT 1")
+      .get(agent) as RequestRow | null;
+    return r ? toRequest(r) : null;
+  }
+
+  listBudgetRequests(agent: string): BudgetRequest[] {
+    const rows = this.db.query("SELECT * FROM agent_budget_requests WHERE agent = ? ORDER BY id").all(agent) as RequestRow[];
+    return rows.map(toRequest);
+  }
+
+  /** Closes a request with its decision. A grant is recorded separately by `grantAgentBudget`. */
+  decideBudgetRequest(id: number, status: "granted" | "refused", by: string): void {
+    if (!by) throw new RangeError("a decision needs a decider");
+    const r = this.db.query("SELECT * FROM agent_budget_requests WHERE id = ?").get(id) as RequestRow | null;
+    if (!r) throw new RangeError(`budget request ${id} not found`);
+    if (r.status !== "open") throw new RangeError(`budget request ${id} is already ${r.status}`);
+    if (by === r.agent) throw new RangeError("an agent cannot decide its own budget request");
+    this.db.run("UPDATE agent_budget_requests SET status = ?, decision_by = ?, decided_at = ? WHERE id = ?",
+      [status, by, this.stamp(), id]);
+  }
+
+  /**
+   * Decides an open request by the automatic rule (rfcclub/anima#776): progress since the request was filed,
+   * within the ceiling, and not past the configured number of automatic grants in a row. Writes nothing on a
+   * needs-person answer — the request stays open for a person, and the works stay waiting.
+   */
+  evaluateBudgetRequest(
+    id: number, rule: Pick<BudgetConfig, "ceilingMs" | "autoGrantsInARow">,
+  ): { kind: "granted"; by: string; ms: number } | { kind: "needs-person"; reason: "no-progress" | "above-ceiling" | "auto-grants-exhausted" } {
+    const r = this.db.query("SELECT * FROM agent_budget_requests WHERE id = ?").get(id) as RequestRow | null;
+    if (!r || r.status !== "open") throw new RangeError(`budget request ${id} is not open`);
+    if (r.asked_ms > rule.ceilingMs) return { kind: "needs-person", reason: "above-ceiling" };
+    // Progress is read from the store, not from the request text: a pull-request event for the requesting
+    // agent's work recorded after the request was filed.
+    const filedAt = Date.parse(r.created_at);
+    const works = this.db.query("SELECT work_id FROM works WHERE author = ?").all(r.agent) as Array<{ work_id: string }>;
+    const progressed = works.some((w) => this.listEvents(w.work_id).some((event) =>
+      event.kind === "pull-request" && Date.parse(event.at) >= filedAt));
+    if (!progressed) return { kind: "needs-person", reason: "no-progress" };
+    // Consecutive automatic grants for this agent, counting back from the most recent. The limit is inlined
+    // because bun:sqlite rejects a bound parameter in LIMIT (datatype mismatch).
+    const window = Math.max(1, Math.floor(rule.autoGrantsInARow));
+    const grants = this.db.query(
+      `SELECT reason FROM agent_budget_grants WHERE agent = ? ORDER BY id DESC LIMIT ${window}`,
+    ).all(r.agent) as Array<{ reason: string }>;
+    const consecutive = grants.findIndex((g) => g.reason !== "auto:progress");
+    if ((consecutive === -1 ? grants.length : consecutive) >= rule.autoGrantsInARow) {
+      return { kind: "needs-person", reason: "auto-grants-exhausted" };
+    }
+    this.grantAgentBudget(r.agent, r.asked_ms, "system:auto", "auto:progress");
+    this.decideBudgetRequest(id, "granted", "system:auto");
+    return { kind: "granted", by: "system:auto", ms: r.asked_ms };
   }
 
   private demoteRunning(workId: string): void {

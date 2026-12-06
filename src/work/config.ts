@@ -19,12 +19,36 @@ export interface WorkCaps {
   workWallMs: number;
 }
 
+/**
+ * Execution budget held by an agent rather than by a work (rfcclub/anima#776). The unit is session execution
+ * time: a work keeps only the bounds of one session, and running out of budget asks for more instead of
+ * ending the work.
+ */
+export interface BudgetConfig {
+  /** Budget an agent is granted the first time it is asked to run. */
+  defaultGrantMs: number;
+  /** The most one request may ask for without a person deciding. */
+  ceilingMs: number;
+  /** Automatic grants allowed in a row after each other before a person is needed. */
+  autoGrantsInARow: number;
+  /** Grants one orchestrating agent may approve without the owner, after the automatic ones stop. */
+  orchestratorGrants: number;
+}
+
+export const DEFAULT_BUDGET: Readonly<BudgetConfig> = Object.freeze({
+  defaultGrantMs: 5 * 60 * 60_000,
+  ceilingMs: 5 * 60 * 60_000,
+  autoGrantsInARow: 3,
+  orchestratorGrants: 2,
+});
+
 export interface WorkConfig {
   author: string;
   provider: string;
   model: string;
   externalAdapter: "off" | "low";
   caps: WorkCaps;
+  budget: BudgetConfig;
 }
 
 export const DEFAULT_CAPS: Readonly<WorkCaps> = Object.freeze({
@@ -73,6 +97,21 @@ export interface WorkConfigInput {
   model?: string;
   externalAdapter?: "off" | "low";
   caps?: Partial<WorkCaps>;
+  budget?: Partial<BudgetConfig>;
+}
+
+function checkBudget(given: Partial<BudgetConfig>): BudgetConfig {
+  const BUDGET_KEYS = Object.keys(DEFAULT_BUDGET) as Array<keyof BudgetConfig>;
+  for (const key of Object.keys(given)) {
+    if (!(BUDGET_KEYS as string[]).includes(key)) throw new RangeError(`unknown work budget field ${key}`);
+  }
+  const out = { ...DEFAULT_BUDGET, ...given } as BudgetConfig;
+  for (const key of BUDGET_KEYS) {
+    if (!Number.isSafeInteger(out[key]) || out[key] <= 0) {
+      throw new RangeError(`work budget ${key} must be a finite positive integer, got ${String(out[key])}`);
+    }
+  }
+  return out;
 }
 
 /** Builds a complete, validated config. Omitted fields take the defaults; supplied ones must be valid. */
@@ -90,6 +129,7 @@ export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
     model: checkName("model", input.model ?? DEFAULT_AUTHOR.model),
     externalAdapter,
     caps,
+    budget: checkBudget(input.budget ?? {}),
   };
 }
 
