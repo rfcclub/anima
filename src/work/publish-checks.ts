@@ -2,6 +2,15 @@ import type { ChangedFile } from "./publish-snapshot";
 import { scanSecrets } from "./publish-secrets";
 
 export type CheckName = "no-change" | "outside-repo" | "denied-path" | "too-large" | "secret-found";
+
+/** The checks a judge run reports on success: the path and size checks above, then the tests and the second snapshot. */
+export type ReportedCheck = CheckName | "tests" | "tree-unchanged";
+
+/**
+ * The checks `checkChange` performs when it returns ok, in the order it runs them. It is reported with a published
+ * work, so it is defined here, next to the code that runs them, rather than by a caller guessing (rfcclub/anima#712).
+ */
+export const CHANGE_CHECKS: readonly CheckName[] = ["no-change", "outside-repo", "denied-path", "too-large", "secret-found"];
 export type CheckOutcome = { ok: true } | { ok: false; check: CheckName; detail: string };
 
 const GENERATED_NAME = ".orca-verify.json";

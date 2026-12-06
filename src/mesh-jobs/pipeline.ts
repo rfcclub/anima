@@ -222,6 +222,8 @@ export interface IssueDispatchDeps {
   notify?: RereviewNotify;
   log: ConsumerLog;
   now?: () => number;
+  /** Refresh work states before deciding which author has a runnable revision. */
+  beforeIssueDispatch?: () => Promise<void>;
   /**
    * Per-repository backoff for the outside-lane re-review poll (rfcclub/anima#730): a failing `gh` call is retried
    * with a growing delay instead of on every tick. The pipeline owns one map for its lifetime.
@@ -351,6 +353,17 @@ function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: n
   return now - last < DAY_MS;
 }
 
+/**
+ * Whether the author group has a revision waiting or running (rfcclub/anima#712). Reserving a revision changes the
+ * work to running, so keep its priority while the session executes. The pre-dispatch reconcile has checked blocked
+ * works against the current PR and recovery evidence; a work still blocked cannot be treated as runnable.
+ */
+function reviseWaiting(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): boolean {
+  const authors = new Set([work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]);
+  return store.listWorks().some((record) =>
+    record.prNumber !== null && authors.has(record.author) && (record.state === "revising" || record.state === "running"));
+}
+
 /** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
 function mayContinue(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
   if (!LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") || !existsSync(record.root)) return false;
@@ -432,6 +445,8 @@ async function recoverCheckpointedWork(
 /** One poll. Returns the number of jobs the gateway accepted (a replay counts as zero for logging). */
 export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<number> {
   const { config, work, store, mesh, gh, log } = deps;
+  // Do not guess whether a blocked revision is runnable. An error aborts this poll and is reported by the caller.
+  await deps.beforeIssueDispatch?.();
   const now = deps.now ?? Date.now;
   const startedAt = now();
   let dispatched = 0;
@@ -507,6 +522,11 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     // issue changes the digest and is the only way to ask for a new attempt.
     if (records.some((record) => record.approvedDigest === digest)) {
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
+      continue;
+    }
+    // Open pull requests come first (rfcclub/anima#712): the deferred approval stays queued and starts on a later poll.
+    if (reviseWaiting(store, work)) {
+      log("info", "issue dispatch deferred: the author has a pull request waiting for changes", { repo, issue: issue.number });
       continue;
     }
     try {
@@ -849,6 +869,7 @@ export interface StartPipelineOptions {
   gh?: GhRunner;
   store?: WorkStore;
   now?: () => number;
+  beforeIssueDispatch?: () => Promise<void>;
 }
 
 /** Starts the poller when its config exists. Never throws; returns null when it is off. */
@@ -896,7 +917,7 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
       if (running) return;
       running = true;
       try {
-        const deps = { config, work, store, mesh, gh, log, now: options.now, ...(notify ? { notify } : {}) };
+        const deps = { config, work, store, mesh, gh, log, now: options.now, beforeIssueDispatch: options.beforeIssueDispatch, ...(notify ? { notify } : {}) };
         await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps)]);
         // Started, not awaited: the lane dispatch above is what a tick owes; the notice poll keeps its own cadence.
         void pollRereviews(deps);
