@@ -42,7 +42,8 @@ describe("projection", () => {
     expect(item).toMatchObject({
       workId: w.workId, repo: "rfcclub/anima", issue: w.issue, author: "finn", model: "agnes-3.0-flash", state: "in-review",
       pr: { number: 12, url: "https://github.com/rfcclub/anima/pull/12" },
-      caps: { sessionsUsed: 1, maxSessions: 3, iterationsUsed: 4, execMsUsed: 90_000, workWallMs: 30 * 60_000 },
+      usage: { sessionsUsed: 1, iterationsUsed: 4, execMsUsed: 90_000 },
+      budget: { agent: "finn", grantedMs: 5 * 3_600_000, spentMs: 90_000, remainingMs: 5 * 3_600_000 - 90_000, openRequests: [], waitingWorks: [w.workId] },
     });
     expect(item.lastProgress?.kind).toBe("state"); // the move to review is the latest thing that happened
     expect(item.blockedReason).toBeNull();
@@ -109,21 +110,30 @@ function reserve(workId: string): string {
 describe("describeWork", () => {
   const base = {
     workId: "w1", repo: "a/x", issue: 7, author: "finn", provider: "agnes", model: "agnes-3.0-flash", state: "checkpointed" as const,
-    blockedReason: null, pr: null, caps: { sessionsUsed: 1, maxSessions: 3, iterationsUsed: 5, execMsUsed: 90_000, workWallMs: 1_800_000 },
+    blockedReason: null, pr: null, usage: { sessionsUsed: 1, iterationsUsed: 5, execMsUsed: 90_000 },
+    budget: { agent: "finn", grantedMs: 5 * 3_600_000, spentMs: 90_000, remainingMs: 5 * 3_600_000 - 90_000, openRequests: [], waitingWorks: [] },
     lastProgress: { at: "2026-10-22T12:00:00.000Z", kind: "session-closed" }, events: [],
   };
 
-  test("title, state, caps and progress in words", () => {
+  test("title, state, usage, budget and progress in words", () => {
     const d = describeWork(base);
     expect(d.title).toBe("a/x#7");
     expect(d.stateLabel).toBe("checkpointed");
-    expect(d.capsLine).toBe("sessions 1/3 · time 1m30s of 30m");
+    // A work carries no allowance: only what it used is shown, next to the budget of the agent that carries it.
+    expect(d.usageLine).toBe("sessions 1 · time 1m30s · agent finn: 5h left of 5h");
     expect(d.progressLine).toContain("session-closed");
   });
 
+  test("a pending request that needs a person is named on the budget line", () => {
+    const d = describeWork({ ...base, budget: { ...base.budget!, spentMs: 5 * 3_600_000, remainingMs: 0,
+      openRequests: [{ requestId: "r1", requestedMs: 5 * 3_600_000, status: "pending", needsPerson: true, grantedBy: null, filedAt: "2026-10-22T12:00:00.000Z" }],
+      waitingWorks: ["w1"] } });
+    expect(d.usageLine).toContain("agent finn: 0s left of 5h · 1 open request (needs a person) · waiting: 1");
+  });
+
   test("a blocked work leads with its reason, and a pull request becomes a link", () => {
-    const d = describeWork({ ...base, state: "blocked", blockedReason: "sessions exhausted (3 of 3 used)", pr: { number: 12, url: "https://github.com/a/x/pull/12", head: "a".repeat(40) } });
-    expect(d.blockedLine).toBe("Blocked: sessions exhausted (3 of 3 used)");
+    const d = describeWork({ ...base, state: "blocked", blockedReason: "safety check failed: tree is dirty", pr: { number: 12, url: "https://github.com/a/x/pull/12", head: "a".repeat(40) } });
+    expect(d.blockedLine).toBe("Blocked: safety check failed: tree is dirty");
     expect(d.prLink).toEqual({ label: "PR #12", url: "https://github.com/a/x/pull/12" });
   });
 

@@ -14,6 +14,8 @@ export interface WorkDescription {
 
 function duration(ms: number): string {
   const total = Math.max(0, Math.round(ms / 1000));
+  // Budgets are hours, sessions are minutes: whole hours keep the line short at the scale a grant has.
+  if (total >= 3_600) return `${Math.round(total / 3_600)}h`;
   const m = Math.floor(total / 60);
   const s = total % 60;
   if (m === 0) return `${s}s`;
