@@ -557,13 +557,20 @@ export class AgentSession {
     let executionPlan: Awaited<ReturnType<typeof resolveExecutionPlan>> | null = null;
     let guardEntry: { name: string; memory?: { writeScopes: import("../memory/contract").MemoryScope[] } } | undefined;
 
-    if (!runtimeEnabled && this.cartridgeLoader && this.cartridgeRegistry) {
+    // Cartridge activation runs in the session only when the identity runtime is
+    // off and both cartridge dependencies are configured. With the runtime on,
+    // AnimaProjectionCompiler owns composition; without a loader or registry
+    // there is nothing to resolve against. Hoisting the dependencies keeps both
+    // guards visible at the decision point and narrows them for the calls below.
+    const cartridgeLoader = this.cartridgeLoader;
+    const cartridgeRegistry = this.cartridgeRegistry;
+    if (!runtimeEnabled && cartridgeLoader && cartridgeRegistry) {
       try {
-        const allEntries = await this.cartridgeRegistry.list(options.agent.name);
+        const allEntries = await cartridgeRegistry.list(options.agent.name);
         const cartridgesConfig = options.agent.config.cartridges ?? {};
 
         if (cartridgeCompositionPath(options.agent.config.cartridges) === "execution-plan") {
-          executionPlan = await resolveExecutionPlan(this.cartridgeRegistry, this.cartridgeLoader, allEntries, {
+          executionPlan = await resolveExecutionPlan(cartridgeRegistry, cartridgeLoader, allEntries, {
             mode,
             message: options.message,
             identity: options.agent.name,
@@ -581,9 +588,9 @@ export class AgentSession {
           }
           guardEntry = { name: "execution-plan", memory: { writeScopes: planWriteScopes(executionPlan, allEntries) } };
         } else {
-          activation = await resolveActivation(this.cartridgeRegistry, {
+          activation = await resolveActivation(cartridgeRegistry, {
             entries: allEntries,
-            loader: this.cartridgeLoader,
+            loader: cartridgeLoader,
             mode,
             message: options.message,
             cartridgeOverride: options.cartridgeOverride,
