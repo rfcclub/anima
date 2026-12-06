@@ -1694,7 +1694,7 @@ describe("Slice 1 terminal limit continuation", () => {
 });
 
 describe("Slice 1 continuation bounds", () => {
-  test("Slice 1 repeated terminal stops get exactly two fresh allowances, then block", async () => {
+  test("Slice 1 repeated terminal stops keep releasing while the agent has budget, then wait", async () => {
     const config = loadWorkConfig({ caps: { maxSessions: 1, sessionWallMs: 500, workWallMs: 500 } });
     const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config }).work;
     const executor = new FakeExecutor();
@@ -1712,10 +1712,13 @@ describe("Slice 1 continuation bounds", () => {
       const claim = (await jobs.claim())!;
       outcomes.push(await handler.run({ worker: config.author, claim, job, jobs }));
     }
-    expect(outcomes.map((result) => result.kind)).toEqual(["release", "release", "report"]);
+    // rfcclub/anima#776: the per-work continuation counter is gone. A trusted terminal stop releases while the
+    // agent has budget, however many rounds it takes.
+    expect(outcomes.map((result) => result.kind)).toEqual(["release", "release", "release"]);
     expect(fallbackCalls).toBe(3);
-    expect(store.getWork(work.workId)).toMatchObject({ state: "blocked", caps: { maxSessions: 3, workWallMs: 1500 } });
-    expect(store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation")).toHaveLength(2);
+    expect(store.getWork(work.workId).state).not.toBe("blocked");
+    // Three terminal stops, three continuations: the old ceiling of two is what this change removes.
+    expect(store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation")).toHaveLength(3);
   });
 
   test("Slice 1 lease loss during the PR check writes no continuation or block", async () => {

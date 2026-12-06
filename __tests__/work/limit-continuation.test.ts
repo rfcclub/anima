@@ -79,9 +79,12 @@ describe("Slice 1 continuation refusal boundaries", () => {
     expect(store.listEvents(work.workId)).toEqual(events);
   });
 
-  test("Slice 1 two grants use the first allowance and a third stop cannot receive another", () => {
+  test("Slice 1 a limit stop continues while the agent has budget, and stops when it does not", () => {
     const { work, session } = stopped();
+    // rfcclub/anima#776: the old per-work continuation counter is gone. What bounds a continuation now is whether
+    // the work's agent can still spend budget.
     let current = continueWork(work, session.sessionId)!;
+    expect(current).not.toBeNull();
     for (let n = 2; n <= 3; n++) {
       const next = store.reserveSession(work.workId, { jobId: "job", claimId: `claim-${n}` });
       expect(next.ok).toBe(true);
@@ -91,11 +94,12 @@ describe("Slice 1 continuation refusal boundaries", () => {
         cessation: "proven", cessationCheck: null, head: "a".repeat(40), status: "", evidence: "unavailable", trusted: true, interrupted: false });
       current = store.getWork(work.workId)!;
       const result = continueWork(current, next.session.sessionId);
-      if (n === 2) {
-        expect(result).toMatchObject({ caps: { maxSessions: 3, workWallMs: 3000 } });
-        current = result!;
-      } else expect(result).toBeNull();
+      expect(result).not.toBeNull();
+      current = result!;
     }
-    expect(store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation")).toHaveLength(2);
+    // The agent's budget is spent: the next continuation is refused and the work keeps its block.
+    store.setAgentBudget(current.author, 0);
+    const next = store.reserveSession(work.workId, { jobId: "job", claimId: "claim-after" });
+    expect(next).toEqual({ ok: false, reason: "budget" });
   });
 });

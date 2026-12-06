@@ -65,11 +65,22 @@ CREATE TABLE agent_budget_requests (
 - A refused or unanswered request leaves the works waiting and listed; the request stays visible with its status. Nothing terminal.
 - A grant wakes the waiting work through the existing revise/start-work enqueue, continuing from the last handoff commit — no operator command.
 
-### 4. Re-arm of old allowance blocks, once
+### 4. Legacy allowance blocks under the new rule
 
-- The `LIMIT_BLOCK_REASON` blocks already have a proven, tree-checked re-arm path (`rearmBlocked`), but it requires an open PR with a standing review change. This change adds one thing: a blocked-for-allowance work **without** a PR is also eligible once, behind the same `checkRecoveryCheckpoint` gates (proven trusted limit stop, clean tree record, tree equal to the checkpoint, under the work lock).
-- One-time is enforced by a `re-armed-budget` work event: a second attempt sees the event and refuses. A work that fails the tree checks is listed with the failing check (existing `re-arm-refused` event), not forced.
-- Unproven stops never re-arm anything (unchanged; `checkRecoveryCheckpoint` throws).
+Probing the code corrected the premise this section first carried. A work blocked for an allowance **without** a
+pull request already has a proven, tree-checked resume path: `continueAfterLimit` (used by `recoverCheckpointedWork`
+in `src/mesh-jobs/pipeline.ts`). What actually keeps such a work blocked is that path's gate on
+`caps.maxContinuations` — a counter from the per-work allowance model this change removes. A work that spent its
+two continuations stays blocked for good even though its agent has budget.
+
+- `continuationDecision` no longer counts continuations against `maxContinuations`. A continuation is refused when
+  the work's agent has no spendable budget, and when the same session already received one (unchanged).
+- `caps` still accrue on each continuation; they are telemetry now and gate nothing.
+- The existing `rearmBlocked` path for a blocked work **with** a pull request and a standing review change is
+  untouched (#712).
+- The tree gates are unchanged: `continueAfterLimit` keeps its trusted, proven, uninterrupted stop requirement and
+  the checkpoint/session/generation checks. An unproven stop still resumes nothing.
+- `maxContinuations` stays in `WorkCaps` so stored records keep parsing; it no longer bounds anything.
 
 ### 5. Records, config and reporting
 

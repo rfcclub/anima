@@ -992,8 +992,12 @@ export class WorkStore {
       if (!stop || stop.workId !== work.workId || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
           stop.stopCause !== latest.stopCause) return null;
       const continuations = this.listEvents(work.workId).filter((event) => event.kind === "limit-continuation");
-      if (continuations.length >= work.caps.maxContinuations || continuations.some((event) =>
+      // One continuation per session; a second call for the same session is not a new grant.
+      if (continuations.some((event) =>
           (event.detail as { sessionId?: unknown } | null)?.sessionId === latest.sessionId)) return null;
+      // The continuation counter belonged to the per-work allowance this change removes (rfcclub/anima#776). What
+      // bounds a continuation now is whether its agent can still spend; an agent with no budget waits for a grant.
+      if (this.spendableBudget(work.author) <= 0) return null;
       let baseCaps: WorkCaps;
       try {
         const first = continuations[0]?.detail as { baseCaps?: unknown } | undefined;
