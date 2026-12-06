@@ -108,9 +108,9 @@ describe("work caps (WC)", () => {
 
   test("invalid caps are refused without exposing their values", () => {
     const secret = "CAPS-SECRET";
+    // rfcclub/anima#776 dropped the sessionWallMs <= workWallMs ordering, so those two cases are no longer refused.
     for (const value of [null, [], secret, 7, { extra: secret }, { maxSessions: 0 },
-      { maxIterationsPerSession: -1 }, { maxSessions: 1.5 }, { sessionWallMs: 0 }, { workWallMs: 0 }, { sessionWallMs: secret },
-      { sessionWallMs: 1_800_001 }, { workWallMs: 999 }]) {
+      { maxIterationsPerSession: -1 }, { maxSessions: 1.5 }, { sessionWallMs: 0 }, { workWallMs: 0 }, { sessionWallMs: secret }]) {
       try { config(value); throw new Error("expected refusal"); }
       catch (error) {
         expect((error as Error).message).toBe("mesh jobs config: invalid work.caps");

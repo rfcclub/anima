@@ -49,8 +49,10 @@ describe("loadWorkConfig", () => {
     expect(() => loadWorkConfig({ model: "" })).toThrow(RangeError);
   });
 
-  test("a per-session wall limit above the per-work wall limit is rejected", () => {
-    expect(() => loadWorkConfig({ caps: { sessionWallMs: 40 * 60_000 } })).toThrow(RangeError);
+  test("a per-session wall limit above the per-work wall limit is allowed (#776)", () => {
+    // workWallMs no longer bounds a work, so ordering the two has no meaning left (rfcclub/anima#776).
+    const c = loadWorkConfig({ caps: { sessionWallMs: 40 * 60_000 } });
+    expect(c.caps.sessionWallMs).toBe(40 * 60_000);
   });
 });
 

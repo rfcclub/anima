@@ -36,6 +36,19 @@ export interface WorkProjection {
   works: ProjectedWork[];
 }
 
+/** One agent's budget state for the status surface (rfcclub/anima#776). */
+export interface ProjectedAgentBudget {
+  agent: string;
+  remainingMs: number;
+  grantedMs: number;
+  openRequest: { workId: string; askedMs: number; createdAt: string } | null;
+  /**
+   * Works waiting for a grant: this agent's non-terminal works while a request is open. Without a request a queued
+   * work is merely not started yet, not waiting on budget (rfcclub/anima#776).
+   */
+  waitingWorks: string[];
+}
+
 export interface ProjectionOptions {
   maxWorks?: number;
   maxEvents?: number;
@@ -111,4 +124,41 @@ export function readWorkProjection(dbPath: string = resolveWorkDbPath(), options
 
 function safeParse(text: string): unknown {
   try { return JSON.parse(text); } catch { return {}; }
+}
+
+/**
+ * The read-only per-agent budget view (rfcclub/anima#776): remaining and granted budget, the agent's open
+ * request if any, and its works that are waiting for a grant rather than finished. Read-only, bounded by the
+ * store's own tables; nothing here grants or decides anything.
+ */
+export function readAgentBudgets(dbPath: string = resolveWorkDbPath()): ProjectedAgentBudget[] {
+  if (dbPath === ":memory:" || !existsSync(dbPath)) return [];
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const tables = (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((t) => t.name);
+    if (!tables.includes("agent_budgets")) return [];
+    const budgets = db.query("SELECT agent, remaining_ms, granted_ms FROM agent_budgets ORDER BY agent").all() as
+      Array<{ agent: string; remaining_ms: number; granted_ms: number }>;
+    const open = tables.includes("agent_budget_requests")
+      ? (db.query("SELECT agent, work_id, asked_ms, created_at FROM agent_budget_requests WHERE status = 'open' ORDER BY id").all() as
+          Array<{ agent: string; work_id: string; asked_ms: number; created_at: string }>)
+      : [];
+    const waiting = tables.includes("works")
+      ? (db.query("SELECT author, work_id FROM works WHERE state IN ('queued', 'checkpointed') ORDER BY created_at").all() as
+          Array<{ author: string; work_id: string }>)
+      : [];
+    return budgets.map((b): ProjectedAgentBudget => {
+      const request = open.find((r) => r.agent === b.agent) ?? null;
+      return {
+        agent: b.agent,
+        remainingMs: b.remaining_ms,
+        grantedMs: b.granted_ms,
+        openRequest: request ? { workId: request.work_id, askedMs: request.asked_ms, createdAt: request.created_at } : null,
+        // Waiting on budget only while a request is open; a queued work with no request is just not started yet.
+        waitingWorks: request ? waiting.filter((w) => w.author === b.agent).map((w) => w.work_id) : [],
+      };
+    });
+  } finally {
+    db.close();
+  }
 }

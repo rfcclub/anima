@@ -77,9 +77,8 @@ function checkCaps(caps: WorkCaps): WorkCaps {
   if (out.sessionWallMs > MAX_SESSION_WALL_MS) {
     throw new RangeError(`work cap sessionWallMs exceeds the timer maximum (${MAX_SESSION_WALL_MS} ms)`);
   }
-  if (out.sessionWallMs > out.workWallMs) {
-    throw new RangeError(`work cap sessionWallMs (${out.sessionWallMs}) exceeds workWallMs (${out.workWallMs})`);
-  }
+  // rfcclub/anima#776: workWallMs no longer bounds a work, so the ordering constraint between it and
+  // sessionWallMs has no meaning. Both stay validated as positive integers for stored-record compatibility.
   return out;
 }
 
