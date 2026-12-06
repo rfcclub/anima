@@ -1,5 +1,9 @@
 name: Orca Issue
 
+# Install: copy this file to `.github/workflows/orca-issue.yml` (rfcclub/anima#780). That path is `humanOnly`
+# in data/pr-review-policy.json, so it is installed by the owner through a reviewed pull request, and the workflow
+# then runs from the default branch.
+#
 # The only writer of the intent approval label and of the single approval-button comment.
 #
 # `issues` and `issue_comment` events run this workflow file from the DEFAULT branch, never code from a pull

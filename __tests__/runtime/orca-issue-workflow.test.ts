@@ -256,7 +256,7 @@ describe("orca issue workflow: events and safety", () => {
 });
 
 describe("the workflow file itself", () => {
-  const file = resolve(import.meta.dir, "../../.github/workflows/orca-issue.yml");
+  const file = resolve(import.meta.dir, "../../openspec/orca-issue.workflow.yml");
   const workflow = () => Bun.YAML.parse(readFileSync(file, "utf8")) as any;
 
   test("runs on the issue events, from the default branch, with only the permissions it needs", () => {
