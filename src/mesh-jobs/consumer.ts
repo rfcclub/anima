@@ -146,7 +146,7 @@ export class MeshJobConsumer {
           // stops this worker from re-claiming them in this tick (rfcclub/anima#723 review). A released skipped claim
           // can be offered again by the gateway, which does not know this worker's skipped set; it is then held and
           // the scan goes on, so the job meant for this worker is still reached (lumina's review).
-          while (held.length > 0) await this.handBack(worker, held.shift()!, { backoff: false });
+          while (held.length > 0) await this.handBack(worker, held.shift()!, { backoff: false, mustRelease: true });
           const claimedAt = this.now();
           this.log("info", "mesh job claimed", { agent: worker.agent, jobId: claim.jobId, claimId: claim.id });
           if ((await this.runClaim(worker, claim, claimedAt)) === "handled") return;
@@ -155,7 +155,7 @@ export class MeshJobConsumer {
         }
       } finally {
         // Hand every skipped claim back once the tick is done, so the author the job is pinned to can claim it.
-        for (const claim of held) await this.handBack(worker, claim, { backoff: false });
+        for (const claim of held) await this.handBack(worker, claim, { backoff: false, mustRelease: true });
       }
     } catch (error) {
       this.log("error", "mesh job tick failed", { agent: worker.agent, error: errorText(error) });
@@ -238,10 +238,19 @@ export class MeshJobConsumer {
 
   /**
    * Release the claim and, unless `backoff` is false, stay away from the queue for the backoff. A port without
-   * `release` reports failed, as before.
+   * `release` reports failed, as before — except for a claim the worker may not run (`mustRelease`): a failed claim
+   * on a job pinned to another author could cost that author the work, so such a claim is never reported failed. With
+   * no `release` capability it is left to expire instead, and the missing capability is logged (anima#716, lumina's
+   * review).
    */
-  private async handBack(worker: Worker, claim: MeshClaim, options: { backoff?: boolean } = {}): Promise<void> {
+  private async handBack(worker: Worker, claim: MeshClaim, options: { backoff?: boolean; mustRelease?: boolean } = {}): Promise<void> {
     if (options.backoff !== false) this.cooldownUntil.set(worker.agent, this.now() + (this.options.releaseBackoffMs ?? 30_000));
+    if (options.mustRelease && !worker.jobs.release) {
+      this.log("error", "mesh job claim cannot be released: the port has no release capability", {
+        agent: worker.agent, claimId: claim.id, jobId: claim.jobId,
+      });
+      return;
+    }
     try {
       if (worker.jobs.release) await worker.jobs.release(claim.id);
       else await worker.jobs.report(claim.id, { outcome: "failed" });

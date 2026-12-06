@@ -445,6 +445,43 @@ describe("MeshJobConsumer: a job pinned to another author", () => {
     expect(jobs.calls.some((call) => call === "report:claim-1")).toBe(false);
   });
 
+  /** The same queue on a port with no `release`: the claim cannot be handed back safely. */
+  class NoReleaseJobs implements JobsPort {
+    readonly released: string[] = [];
+    readonly reports: Array<{ claimId: string; report: MeshJobReport }> = [];
+    readonly lines: string[] = [];
+    private readonly queued: Array<{ job: MeshJob; claim: MeshClaim }>;
+    constructor() {
+      this.queued = [
+        { job: job({ id: "pinned-job", type: "start-work", workRef: "w0000000009.abc1234" }), claim: { ...CLAIM, id: "claim-1", jobId: "pinned-job" } },
+        { job: job({ id: "next-job" }), claim: { ...CLAIM, id: "claim-2", jobId: "next-job" } },
+      ];
+    }
+    async pending() { return this.queued.length; }
+    async claim() { return this.queued.shift()?.claim ?? null; }
+    async getJob(id: string) { return job({ id, ...(id === "pinned-job" ? { type: "start-work" as const, workRef: "w0000000009.abc1234" } : {}) }); }
+    async heartbeat() { return CLAIM; }
+    async report(claimId: string, report: MeshJobReport) { this.reports.push({ claimId, report }); return CLAIM; }
+  }
+
+  // lumina's review: a port without `release` must not turn a not-eligible claim into a failed claim — a failed claim
+  // on the job could cost the pinned author the work, the exact harm this change avoids. The claim is left to expire.
+  test("a port with no release never records a not-eligible claim as failed", async () => {
+    const jobs = new NoReleaseJobs();
+    const t = turn();
+    const lines: string[] = [];
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }], github: github([review()]), runTurn: t.run,
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000, work: pinnedWork, now: () => CLAIM_AT,
+      log: (level, message) => lines.push(`${level} ${message}`),
+    });
+    await c.tick();
+    // No failed claim against the job pinned to another author.
+    expect(jobs.reports).toEqual([{ claimId: "claim-2", report: { outcome: "done", evidenceRef: review().url } }]);
+    // The tick says why it could not hand the claim back, so the missing capability is visible.
+    expect(lines.some((line) => line.startsWith("error mesh job claim cannot be released"))).toBe(true);
+  });
+
   test("the skipped claim is released before the next job runs, not after it", async () => {
     const jobs = new QueueJobs();
     let releasedWhileRunning: string[] | null = null;
