@@ -359,17 +359,21 @@ export class AcpStdioAdapter {
   private async cancel(message: RpcMessage): Promise<void> {
     const params = (message.params ?? {}) as { sessionId?: unknown };
     const session = typeof params.sessionId === "string" ? this.sessions.get(params.sessionId) : undefined;
-    if (!session) return;
-    // Settle an outstanding permission prompt first: a turn blocked on the
-    // client's answer must not outlive the cancel.
-    this.cancelPendingPermissions(session);
-    session.controller?.abort();
-    try {
-      await this.host.cancel(session.id);
-    } catch {
-      // A failing host cancel must not end the read loop or leave the turn stuck.
+    if (session) {
+      // Settle an outstanding permission prompt first: a turn blocked on the
+      // client's answer must not outlive the cancel.
+      this.cancelPendingPermissions(session);
+      session.controller?.abort();
+      try {
+        await this.host.cancel(session.id);
+      } catch {
+        // A failing host cancel must not end the read loop or leave the turn stuck.
+      }
     }
-    // `session/cancel` is a notification in ACP; it has no reply even when it carries an id.
+    // `session/cancel` is a notification in ACP and normally carries no id. A
+    // client that sends it as a request is waiting for a reply, so answer it:
+    // otherwise that client hangs even though the turn was cancelled.
+    if (message.id !== undefined && message.id !== null) this.writeResult(message.id, {});
   }
 
   private cancelPendingPermissions(session: Session): void {
@@ -380,7 +384,7 @@ export class AcpStdioAdapter {
 
   private requestPermission(session: Session, request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
     const id = this.nextRequestId();
-    return new Promise<AcpPermissionOutcome>((resolve) => {
+    return new Promise<AcpPermissionOutcome>((resolve, reject) => {
       const pending: PendingPermission = {
         settle: (outcome) => {
           this.pending.delete(id);
@@ -390,9 +394,17 @@ export class AcpStdioAdapter {
       session.pendingPermissions.add(pending);
       this.pending.set(id, (message) => {
         session.pendingPermissions.delete(pending);
-        // Only a well-formed answer is accepted; anything else is a cancel.
+        this.pending.delete(id);
+        // An error answer is a protocol violation, not a decline: fail the turn
+        // rather than inventing a `cancelled` outcome the client never sent.
+        if (message.error) {
+          reject(new Error("the client answered the permission request with an error"));
+          return;
+        }
         const result = message.result as AcpPermissionOutcome | undefined;
-        resolve(result?.outcome ? result : CANCELLED);
+        // A well-formed answer is passed through; only the documented outcome
+        // field is kept, and an answer without one is a cancel.
+        resolve(result?.outcome ? { outcome: result.outcome } : CANCELLED);
       });
       this.writeNotification("session/request_permission", { sessionId: session.id, ...projectPermission(request) }, id);
     });

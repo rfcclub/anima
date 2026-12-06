@@ -316,3 +316,124 @@ describe("ACP is off unless the flag names one agent", () => {
     expect(acpEnabled({ ANIMA_ACP_AGENT: "../agent-a" })).toBe(false);
   });
 });
+
+describe("ACP stdio adapter: a client that breaks the protocol is not read as a cancel", () => {
+  test("session/cancel that carries an id gets a JSON-RPC reply instead of hanging", async () => {
+    const slow = host({
+      prompt: async (request) => {
+        await new Promise<void>((resolve) => {
+          if (request.signal.aborted) return resolve();
+          request.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { stopReason: "cancelled" };
+      },
+    });
+    const { dispatch, idle, request, out } = harness(slow);
+    await request(41, "session/new", {});
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 42, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    await Bun.sleep(0);
+    // A client that sends `session/cancel` as a request waits for a reply.
+    dispatch({ jsonrpc: "2.0", id: 43, method: "session/cancel", params: { sessionId: "s-1" } });
+    await idle();
+    const cancelReply = out.find((line) => line.id === 43);
+    expect(cancelReply).toBeDefined();
+    expect(cancelReply).toHaveProperty("result");
+    expect(cancelReply).not.toHaveProperty("error");
+    // The turn it cancelled still ends with its own reply.
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 42, result: { stopReason: "cancelled" } });
+  });
+
+  test("an error answer to session/request_permission fails the turn instead of looking like a cancel", async () => {
+    const replies: Array<{ outcome: { outcome: string } }> = [];
+    const asking = host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-1", title: "write file", kind: "edit" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        replies.push(decision);
+        return { stopReason: "end_turn" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 44, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 45, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    await Bun.sleep(0);
+    const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
+    expect(ask).toBeDefined();
+    // A JSON-RPC error answer is a protocol violation, not "the user declined".
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, error: { code: -32603, message: "client exploded" } }));
+    await idle();
+    // The turn surfaces the failure; it is not reported as an end or a cancel.
+    const turnReply = out.find((line) => line.id === 45) as { result?: { stopReason?: string }; error?: { code: number } };
+    expect(turnReply.result).toBeUndefined();
+    expect(turnReply.error?.code).toBe(-32603);
+    expect(JSON.stringify(out)).not.toContain("client exploded");
+    // The host never got a synthetic "cancelled" answer to treat as a decline.
+    expect(replies).toEqual([]);
+  });
+
+  test("a client rejection is the final outcome of the prompt, never an allow", async () => {
+    const rejected: string[] = [];
+    const asking = host({
+      prompt: async (request) => {
+        const decision = await request.requestPermission({
+          toolCall: { toolCallId: "t-3", title: "write file", kind: "edit" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        rejected.push(decision.outcome.optionId ?? decision.outcome.outcome);
+        return { stopReason: decision.outcome.optionId === "allow" ? "end_turn" : "refusal" };
+      },
+    });
+    const { dispatch, idle, out, adapter } = harness(asking);
+    await dispatch({ jsonrpc: "2.0", id: 46, method: "session/new", params: {} });
+    await idle();
+    dispatch({ jsonrpc: "2.0", id: 47, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    await Bun.sleep(0);
+    const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "reject" } } }));
+    await idle();
+    expect(rejected).toEqual(["reject"]);
+    expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 47, result: { stopReason: "refusal" } });
+    expect(out.at(-1)).not.toEqual({ jsonrpc: "2.0", id: 47, result: { stopReason: "end_turn" } });
+  });
+});
+
+describe("ACP stdio adapter: a client-supplied working directory is never mapped or echoed", () => {
+  const REFUSED = [
+    "/home/user/substrate/agent-a",
+    "/srv/secrets/keys",
+    "/Users/user/.ssh",
+    "/Users/user/.config/anima",
+  ];
+
+  for (const cwd of REFUSED) {
+    test(`session/new refuses a cwd naming ${cwd.split("/").pop()}`, async () => {
+      const { send, out } = harness(host());
+      await send({ jsonrpc: "2.0", id: 70, method: "session/new", params: { cwd, mcpServers: [] } });
+      const reply = out.at(-1) as { error?: { code: number; message: string }; result?: unknown };
+      expect(reply.error?.code).toBe(-32602);
+      expect(reply.result).toBeUndefined();
+      // The refusal does not repeat the path or the segment the client sent.
+      const frame = JSON.stringify(reply);
+      expect(frame).not.toContain(cwd);
+      for (const segment of cwd.split("/").filter(Boolean)) expect(frame).not.toContain(segment);
+    });
+  }
+});
+
+describe("ACP is off unless the flag names a bare agent", () => {
+  test("a path-like or empty value is not an agent", () => {
+    expect(acpEnabled({ ANIMA_ACP_AGENT: "" })).toBe(false);
+    expect(acpEnabled({ ANIMA_ACP_AGENT: ".agent" })).toBe(false);
+    expect(acpEnabled({ ANIMA_ACP_AGENT: "../agent-a" })).toBe(false);
+  });
+});
