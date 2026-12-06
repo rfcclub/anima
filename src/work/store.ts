@@ -663,9 +663,11 @@ export class WorkStore {
    * transition back to a nonterminal state (a recovery) removes an earlier terminal row, so a work that runs again
    * is never reported as ended. Only `running`/`checkpointed`/`in-review`/`revising`/`queued` clear it: an accepted
    * work has ended for good and keeps its record.
+   *
+   * `closed` is not a work state, so it never arrives here: the closed outcome is written by `recordClosedOutcome`
+   * when the reconciler sees the pull request closed without merge, keeping the work's own `blocked` state.
    */
   private recordOutcomeIfTerminal(workId: string, state: WorkState, reason: string | null, at?: string): void {
-    if (state === "closed") return;
     if (state !== "accepted" && state !== "blocked") {
       this.clearOutcome(workId);
       return;
@@ -1383,8 +1385,17 @@ export class WorkStore {
   }
 
   /**
-   * Writes a work's current outcome, replacing an earlier one. A recoverable `blocked` snapshot is not final, so the
-   * stored row always describes where the work stands now; a later accepted or closed result overwrites it.
+   * Writes a work's current outcome, replacing an earlier one.
+   *
+   * The row is the work's **current terminal outcome**, never a history of terminal transitions: `blocked` is
+   * recoverable and `clearOutcome` deletes it as soon as the work is runnable again (a transition back, a new session,
+   * a limit continuation, an operator recovery), while `accepted` and `closed` are final and a later row may only
+   * replace them with the true current result. Reporting therefore reads this row, not the transition log, so a work
+   * that recovered from a block is never reported blocked while it runs again.
+   *
+   * Reasons are bounded codes produced by `boundedReason` (the clause before the first colon, lowercased, 60 characters
+   * at most), so raw error text or anything a model wrote can never be persisted here.
+   *
    * Returns false when the write failed, never throwing into the transition that produced it.
    */
   recordOutcomeTelemetry(record: WorkOutcomeTelemetry): boolean {

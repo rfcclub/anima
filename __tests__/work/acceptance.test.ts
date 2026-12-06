@@ -4,6 +4,10 @@
  */
 
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { WorkStore } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
@@ -104,6 +108,73 @@ describe("reconciler acceptance", () => {
     await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("accepted");
     expect(mesh.confirmed.sort()).toEqual(["job-revise", "job-start"]);
+  });
+
+  test("the accepted outcome is stamped at the acceptance event, and measures approval to merge", async () => {
+    // Every stamp advances by a second, so the row can only carry the acceptance event's instant if it reads that
+    // event rather than whichever event (the `state` event) happens to be last.
+    const ticking = WorkStore.open(":memory:", { rootBase: "/w", now: () => (clock += 1_000) });
+    try {
+      const id = ticking.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work.workId;
+      clock += 3_600_000;
+      ticking.recordPullRequest(id, { number: 12, head: HEAD, url: "https://github.com/rfcclub/anima/pull/12" });
+      ticking.setState(id, "in-review");
+      ticking.appendEvent(id, "job-reported", { jobId: "job-start", type: "start-work" });
+
+      const github = new GH();
+      github.current = pr({ state: "closed", merged: true });
+      github.list = [rev()];
+      await new Reconciler({ store: ticking, github, mesh: new Mesh(), config, now: () => clock }).tick();
+
+      const events = ticking.listEvents(id);
+      const accepted = events.filter((event) => event.kind === "accepted").at(-1)!;
+      // The store measures the wait from the `created` event, so the test does too.
+      const created = Date.parse(events.find((event) => event.kind === "created")!.at);
+      const outcome = ticking.getOutcomeTelemetry(id)!;
+      expect(outcome.state).toBe("accepted");
+      // The row records the acceptance itself, not the instant of some later event or transition.
+      expect(outcome.at).toBe(accepted.at);
+      expect(outcome.approvalToMergeMs).toBe(Date.parse(accepted.at) - created);
+      // The rejecting fact for this assertion: the last event is the state transition, at a later instant.
+      expect(events.at(-1)!.at).not.toBe(accepted.at);
+    } finally {
+      ticking.close();
+    }
+  });
+
+  test("a telemetry write that fails during acceptance is logged and the work is still accepted", async () => {
+    // A file database so another connection can refuse every outcome write, as a broken table would.
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "accept-telemetry-")));
+    const path = join(dir, "work.db");
+    const logs: string[] = [];
+    const open = () => WorkStore.open(path, {
+      rootBase: dir, now: () => clock, log: (level, message) => logs.push(`${level} ${message}`),
+    });
+    let fileStore = open();
+    const id = fileStore.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work.workId;
+    fileStore.recordPullRequest(id, { number: 12, head: HEAD, url: "https://github.com/rfcclub/anima/pull/12" });
+    fileStore.setState(id, "in-review");
+    fileStore.close();
+
+    const raw = new Database(path);
+    raw.run("CREATE TRIGGER refuse_outcomes BEFORE INSERT ON work_outcomes BEGIN SELECT RAISE(ABORT, 'outcome write refused'); END");
+    raw.run("CREATE TRIGGER refuse_outcome_updates BEFORE UPDATE ON work_outcomes BEGIN SELECT RAISE(ABORT, 'outcome write refused'); END");
+    raw.close();
+
+    fileStore = open();
+    try {
+      const github = new GH();
+      github.current = pr({ state: "closed", merged: true });
+      github.list = [rev()];
+      await new Reconciler({ store: fileStore, github, mesh: new Mesh(), config, now: () => clock }).tick();
+      // The lifecycle is unchanged: the work is accepted and its state event is written.
+      expect(fileStore.getWork(id)!.state).toBe("accepted");
+      expect(fileStore.listEvents(id).some((event) => event.kind === "state")).toBe(true);
+      expect(fileStore.getOutcomeTelemetry(id)).toBeNull();
+      expect(logs).toContain("error work outcome telemetry could not be written");
+    } finally {
+      fileStore.close();
+    }
   });
 
   test("a merge with only the author's approval is flagged for reconciliation, not accepted, and nothing is confirmed", async () => {
