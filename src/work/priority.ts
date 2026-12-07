@@ -9,6 +9,15 @@ export const HIGH_PRIORITY_LABEL = "orca:high-priority";
 /** Mesh job priority of a labelled item; the queue claims higher values first (start-work -10, review 0). */
 export const HIGH_PRIORITY = 100;
 
+/**
+ * Mesh job priority of a pinned revise job: strictly above HIGH_PRIORITY so a backlog of high-priority
+ * start-work issues never delays an author's open pull request revision on the gateway queue.
+ */
+export const PINNED_REVISE_PRIORITY = 200;
+
+/** Priority of a pinned revise whose pull request also carries orca:high-priority (outranks unlabelled revises). */
+export const HIGH_PINNED_REVISE_PRIORITY = 300;
+
 type LabelLike = string | { name?: unknown } | null | undefined;
 
 /** Whether a GitHub label list (names or `{ name }` objects) carries the high-priority label. */
