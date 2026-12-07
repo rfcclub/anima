@@ -156,9 +156,19 @@ function readBudgets(
       status: q.status as ProjectedBudgetRequest["status"], needsPerson: (q.needs_person as number) === 1,
       grantedBy: (q.granted_by as string | null) ?? null, filedAt: q.filed_at as string,
     }));
-    const waitingWorks = (db.query(
+    // A waiting work is one that is not running and cannot run for want of budget, not every non-running work: a
+    // queued or in-review work whose agent still has budget and no open request is not waiting on a grant, and
+    // labeling it so misleads an operator about which works need one (rfcclub/anima#776 review). The agent is out of
+    // spendable balance when its grant is spent or an open session holds all of it; a work also waits when it has an
+    // open request of its own.
+    const remainingMs = Math.max(0, row.granted_ms - row.spent_ms - (row.held_ms ?? 0));
+    const workRows = db.query(
       "SELECT work_id FROM works WHERE author = ? AND state NOT IN ('accepted', 'blocked', 'running') ORDER BY created_at LIMIT 20",
-    ).all(agent) as Array<{ work_id: string }>).map((w) => w.work_id);
+    ).all(agent) as Array<{ work_id: string }>;
+    const requestedWork = (workId: string): boolean => tables.includes("budget_requests") &&
+      db.query("SELECT 1 FROM budget_requests WHERE work_id = ? AND status = 'pending' LIMIT 1").get(workId) !== null;
+    const waitingWorks = (remainingMs <= 0 ? workRows : workRows.filter((w) => requestedWork(w.work_id)))
+      .map((w) => w.work_id);
     // An open session holds its whole bound, so the balance an operator reads is what is neither spent nor held —
     // exactly what the store itself reports (`agentBudget`), never an overstatement of spendable budget (#776 review).
     const heldMs = row.held_ms ?? 0;

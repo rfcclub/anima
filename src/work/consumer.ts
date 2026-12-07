@@ -87,6 +87,12 @@ export interface WorkHandlerDeps {
    * last session, or the commit and pull request head that session stopped on. Absent: the work's own recorded head.
    */
   budgetEvidence?: (work: WorkRecord) => { done: string | null; left: string | null; head: string | null };
+  /**
+   * The HEAD of the work's tree as the session is about to start (rfcclub/anima#776 review): the baseline an automatic
+   * budget grant is proven against. Read-only. Absent: no baseline is recorded, and the automatic rule treats a later
+   * claim as unproven rather than inferring progress from a head that may predate the grant.
+   */
+  readStartHead?: (work: WorkRecord) => string | null;
   config?: WorkConfig;
   /** Agents that may carry works besides `config.author`; each work is pinned to the one that first claims it. */
   authors?: string[];
@@ -396,7 +402,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     // A refused reservation files the budget request with the evidence the agent collected, so the person (or the
     // automatic rule) decides on what was actually done, never on an estimate (#776).
     const evidence = deps.budgetEvidence?.(work);
-    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, ...(evidence ? { evidence } : {}) },
+    const startHead = deps.readStartHead?.(work) ?? null;
+    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, head: startHead, ...(evidence ? { evidence } : {}) },
       adapter, executor.handoffGraceMs ?? 0, job.type === "revise" ? "revise" : "start-work");
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });

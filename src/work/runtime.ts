@@ -14,7 +14,7 @@ import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
 import type { RereviewNotify } from "./rereview";
 import type { StopRecord, WorkRecord, WorkStore } from "./store";
-import { checkContinuation, createStopRecorder, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "./stops";
+import { checkContinuation, createStopRecorder, readWorkHead, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "./stops";
 
 export interface WorkRuntimeDeps {
   store: WorkStore;
@@ -146,6 +146,9 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       return stop;
     } } : {}),
     ...(deps.treeRead ? { continuation: (work: WorkRecord) => checkContinuation(deps.store, work, deps.treeRead!) } : {}),
+    // The tree's own HEAD as the session starts is the baseline an automatic budget grant is proven against; without a
+    // readable tree no baseline is claimed, and a later request is treated as unproven (#776 review).
+    ...(deps.treeRead ? { readStartHead: (work: WorkRecord) => readWorkHead(deps.treeRead!, work) } : {}),
     authors: (config.extraAuthors ?? []).map((extra) => extra.agent),
     maxConcurrentWorks: config.maxConcurrentWorks,
     config: loadWorkConfig({

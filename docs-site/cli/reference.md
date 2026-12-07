@@ -197,12 +197,14 @@ anima work budget <grant|refuse> <requestId> --by <granter> [--ms <n>] [--owner]
 (`sessionWallMs`, `maxIterationsPerSession`, `maxStalledRounds`). A per-work session count or total time is no longer a
 cap (anima#776): budget is granted to an agent, so `--caps maxSessions=...` is accepted for an older config and dropped.
 
-`budget list` prints each agent's remaining grant, its open requests and the works waiting on it. `budget grant` and
-`budget refuse` decide one filed request; `--by` records who decided and the requesting agent is refused as its own
-granter. `--owner` marks the decision as a person's, which is required once the orchestrating agent's own grant
-allowance is used up. A refusal is recorded as a decision on that request, never as another open one: its works keep
-waiting, and a later claim files a fresh request that goes to a person, so a refusal is never overridden by the
-automatic rule.
+`budget list` prints each agent's remaining grant, its open requests and the works waiting on it. A work is listed as
+waiting when it cannot run for want of budget — its agent has no spendable balance, or the work has an open request —
+not merely because it is not running. `budget grant` and `budget refuse` decide one filed request; `--by` records who
+decided and the requesting agent is refused as its own granter. `--owner` marks the decision as a person's, which is
+required once the orchestrating agent's own grant allowance is used up. A refusal is recorded as a decision on that
+request, never as another open one: its works keep waiting. Nothing ran since the refusal, so the next request goes to
+a person and is never granted automatically behind the decision; once the agent has run again since the refusal, a new
+request is decided on its own evidence like any other.
 
 ### seed
 

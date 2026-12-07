@@ -43,7 +43,9 @@ describe("projection", () => {
       workId: w.workId, repo: "rfcclub/anima", issue: w.issue, author: "finn", model: "agnes-3.0-flash", state: "in-review",
       pr: { number: 12, url: "https://github.com/rfcclub/anima/pull/12" },
       usage: { sessionsUsed: 1, iterationsUsed: 4, execMsUsed: 90_000 },
-      budget: { agent: "finn", grantedMs: 5 * 3_600_000, spentMs: 90_000, remainingMs: 5 * 3_600_000 - 90_000, openRequests: [], waitingWorks: [w.workId] },
+      // The agent still has budget and there is no open request: this work is not waiting on budget, whatever its
+      // state (#776 review).
+      budget: { agent: "finn", grantedMs: 5 * 3_600_000, spentMs: 90_000, remainingMs: 5 * 3_600_000 - 90_000, openRequests: [], waitingWorks: [] },
     });
     expect(item.lastProgress?.kind).toBe("state"); // the move to review is the latest thing that happened
     expect(item.blockedReason).toBeNull();
@@ -156,6 +158,46 @@ describe("api", () => {
       expect(body.works.length).toBe(1);
     } finally {
       delete process.env.ANIMA_WORK_DB;
+    }
+  });
+});
+
+describe("the status surface lists only works actually waiting on budget (#776 review)", () => {
+  test("a non-running work whose agent has budget and no open request is not listed as waiting", () => {
+    const w = mk();
+    store.agentBudget("finn"); // the agent has a budget row, and it is untouched
+    expect(store.getWork(w.workId)!.state).toBe("queued");
+    const item = readWorkProjection(path).works.find((x) => x.workId === w.workId)!;
+    expect(item.budget).toMatchObject({ remainingMs: 5 * 3_600_000, openRequests: [], waitingWorks: [] });
+  });
+
+  test("a work with an open request is listed as waiting, and so is every work of a spent agent", () => {
+    // A store whose whole grant is one bounded session, so spending that session exhausts the agent.
+    const smallPath = path.replace(/\.db$/, "-waiting.db");
+    const small = WorkStore.open(smallPath, { rootBase: join(dir, "waiting-roots"),
+      budget: { defaultGrantMs: 600_000, ceilingMs: 600_000 } });
+    try {
+      const create = (workId: string, issue: number) => small.createWork({ repo: "rfcclub/anima", issue,
+        approvedDigest: "d".repeat(12), workId, config: loadWorkConfig({ author: "finn", caps: { sessionWallMs: 600_000 } }) }).work;
+      small.agentBudget("finn"); // the ledger row the status surface reads exists once the agent is known
+      const first = create("wwaiting001", 992);
+      small.requestSpentBudget(first.workId, { done: null, left: null, head: null });
+      create("wwaiting002", 993);
+      // The agent still has budget, but `first` has a pending request: only it waits.
+      let item = readWorkProjection(smallPath).works.find((x) => x.workId === first.workId)!;
+      expect(item.budget!.remainingMs).toBeGreaterThan(0);
+      expect(item.budget!.openRequests).toHaveLength(1);
+      expect(item.budget!.waitingWorks).toEqual([first.workId]);
+
+      // Spend the whole grant: now every non-running work of the agent waits for a grant.
+      const r = small.reserveSession("wwaiting002", { jobId: "j", claimId: "c" });
+      expect(r.ok).toBe(true);
+      if (r.ok) small.closeSession(r.session.sessionId, { iterations: 1, execMs: r.session.heldMs, stopCause: "done" });
+      item = readWorkProjection(smallPath).works.find((x) => x.workId === "wwaiting002")!;
+      expect(item.budget!.remainingMs).toBe(0);
+      expect(new Set(item.budget!.waitingWorks)).toEqual(new Set([first.workId, "wwaiting002"]));
+    } finally {
+      small.close();
     }
   });
 });

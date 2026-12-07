@@ -700,7 +700,7 @@ export class WorkStore {
    */
   reserveSession(
     workId: string,
-    claim: { jobId: string; claimId: string; estimateMs?: number; evidence?: BudgetEvidence },
+    claim: { jobId: string; claimId: string; estimateMs?: number; evidence?: BudgetEvidence; head?: string | null },
     adapter?: string, graceMs = 0,
     kind: "start-work" | "revise" = "start-work",
   ): ReserveResult {
@@ -747,7 +747,12 @@ export class WorkStore {
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [no, w.generation + 1, this.stamp(), workId],
       );
-      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead, agent: w.author });
+      // `head` is the work's recorded pull request head, which the revise round compares against. `startHead` is the
+      // tree's own HEAD when the session started: the only honest baseline for a work without a pull request, and the
+      // one an automatic budget grant is proven against (rfcclub/anima#776 review).
+      this.writeEvent(workId, "session-reserved", {
+        no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead, startHead: claim.head ?? null, agent: w.author,
+      });
       return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
     })();
   }
@@ -969,8 +974,11 @@ export class WorkStore {
     if (open) return open;
     const last = this.db.query("SELECT * FROM budget_requests WHERE work_id = ? ORDER BY filed_at DESC, rowid DESC LIMIT 1")
       .get(w.workId) as Row | null;
-    // A new request behind a refusal goes to a person: the automatic rule must not grant what someone already refused.
-    const needsPerson = last?.status === "refused" ? 1 : 0;
+    // A refusal is a decision on that request only, and it holds until the agent shows it moved on: nothing ran since
+    // the refusal means nothing new to judge, so the fresh request goes to a person (the automatic rule must not grant
+    // what someone already refused). A session reserved or a grant made after the refusal is progress, and the fresh
+    // request is then decided on its own evidence like any other (rfcclub/anima#776 review).
+    const needsPerson = last?.status === "refused" && !this.progressSinceDecision(w.workId, last.request_id as string) ? 1 : 0;
     const requestId = id("br");
     const shown: BudgetEvidence = {
       done: evidence?.done ?? null,
@@ -1005,6 +1013,19 @@ export class WorkStore {
    */
   requestSpentBudget(workId: string, evidence?: BudgetEvidence, estimateMs?: number): BudgetRequest {
     return this.fileBudgetRequest(this.mustGet(workId), evidence, estimateMs);
+  }
+
+  /**
+   * Whether the work moved on after the decision on a request: a session was reserved, or budget was granted, since
+   * that `budget-refused` event. It is what lets a refusal hold only until the agent runs again (rfcclub/anima#776).
+   */
+  private progressSinceDecision(workId: string, requestId: string): boolean {
+    const events = this.listEvents(workId);
+    const decided = events.find((event) => event.kind === "budget-refused" &&
+      (event.detail as { requestId?: unknown } | null)?.requestId === requestId);
+    if (!decided) return false;
+    return events.some((event) => event.seq > decided.seq &&
+      (event.kind === "session-reserved" || event.kind === "budget-granted"));
   }
 
   /**
@@ -1122,11 +1143,13 @@ export class WorkStore {
   /**
    * Progress since the previous grant: a head the agent stopped on that differs from the head it started from.
    *
-   * With a previous grant the baseline is the head that granted request reported. Without one the baseline is the head
-   * recorded when this work's last session was reserved, because that is the only head a grant is known to predate; a
-   * work that never reserved a session under a grant proves nothing, so a first request with no such baseline goes to a
-   * person rather than being granted on a head that may predate the agent's grant (rfcclub/anima#776 review). Without a
-   * head on the evidence nothing is claimed either way.
+   * With a previous grant the baseline is the head that granted request reported. Without one the baseline is the
+   * tree's own HEAD when this work's last session was reserved (`startHead`), because that is the only head a grant is
+   * known to predate. The pull request head is never that baseline: a work without a pull request records none, and a
+   * no-commit session there would report its unchanged base HEAD and be mistaken for progress (rfcclub/anima#776
+   * review). A work that reserved no starting HEAD proves nothing either, so a first request with no baseline goes to a
+   * person rather than being granted on a head that may predate the agent's grant. Without a head on the evidence
+   * nothing is claimed either way.
    */
   private requestShowsProgress(request: BudgetRequest): boolean {
     const head = request.evidence.head?.toLowerCase() ?? null;
@@ -1143,9 +1166,10 @@ export class WorkStore {
       "SELECT detail_json FROM work_events WHERE work_id = ? AND kind = 'session-reserved' ORDER BY seq DESC LIMIT 1",
     ).get(request.workId) as { detail_json: string } | null;
     if (!reserved) return false;
-    const baselineHead = ((JSON.parse(reserved.detail_json) as { head?: string | null }).head ?? null)?.toLowerCase() ?? null;
-    // A work reserved with no head (no pull request yet) has a real baseline: a head reported now is new.
-    return baselineHead !== head;
+    // The tree's starting HEAD, never the pull request head: without it the baseline is unknown, and an unknown
+    // baseline is unproven rather than progress (#776 review).
+    const baselineHead = ((JSON.parse(reserved.detail_json) as { startHead?: string | null }).startHead ?? null)?.toLowerCase() ?? null;
+    return baselineHead !== null && baselineHead !== head;
   }
 
   /**

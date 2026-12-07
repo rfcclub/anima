@@ -77,8 +77,13 @@ export function readBudgetReport(store: WorkStore, agent?: string): BudgetReport
     ? [...new Set(store.listAgentBudgets().map((budget) => budget.agent))].flatMap((name) => store.listBudgetRequests(name))
     : store.listBudgetRequests(agent)
   ).filter((request) => request.status === "pending");
+  // A waiting work is one that cannot run for want of budget, not every non-running work: a queued or in-review
+  // work whose agent still has spendable budget and no open request is not waiting on a grant (#776 review).
   const waitingWorks = store.listWorks()
-    .filter((work) => (agent === undefined || work.author === agent) && work.state !== "accepted" && work.state !== "blocked" && work.state !== "running")
+    .filter((work) => (agent === undefined || work.author === agent) &&
+      work.state !== "accepted" && work.state !== "blocked" && work.state !== "running" &&
+      (store.agentBudget(work.author).remainingMs <= 0 ||
+        store.listBudgetRequests(work.author).some((request) => request.workId === work.workId && request.status === "pending")))
     .map((work) => ({ workId: work.workId, agent: work.author, reason: work.prNumber === null ? "unfinished, waiting for its agent's budget" : "open pull request, waiting for its agent's budget" }));
   return { budgets, openRequests, waitingWorks };
 }
