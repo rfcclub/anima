@@ -1,4 +1,4 @@
-import { accessSync, constants, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { join, sep } from "node:path";
 import { MAX_MANIFEST_BYTES, PLUGIN_CAPABILITIES, PLUGIN_ID_RE, parsePluginManifest, type PluginCapability, type PluginManifest } from "./manifest";
 
@@ -52,7 +52,7 @@ export function loadEnabledPlugins(opts: LoadPluginsOptions): LoadPluginsResult 
 
   const granted = new Set<PluginCapability>();
   for (const cap of opts.grantedCapabilities) if (VALID_CAPS.has(cap)) granted.add(cap);
-  const reserved = opts.reservedTools ?? DEFAULT_RESERVED_TOOLS;
+  const reserved = opts.reservedTools ? new Set([...DEFAULT_RESERVED_TOOLS, ...opts.reservedTools]) : DEFAULT_RESERVED_TOOLS;
   const seenIds = new Set<string>();
   const seenTools = new Set<string>();
 
@@ -69,16 +69,30 @@ export function loadEnabledPlugins(opts: LoadPluginsOptions): LoadPluginsResult 
     } catch { skip(rawId, "missing-plugin-dir"); continue; }
     if (dirReal !== expectedDir) { skip(rawId, "plugin-dir-outside-root"); continue; }
 
-    const manifestPath = join(dirReal, "manifest.json");
-    let mStat;
-    try { mStat = lstatSync(manifestPath); } catch { skip(rawId, "manifest-missing"); continue; }
-    if (mStat.isSymbolicLink()) { skip(rawId, "manifest-symlink"); continue; }
-    if (!mStat.isFile()) { skip(rawId, "manifest-unreadable"); continue; }
-    if (mStat.nlink !== 1) { skip(rawId, "manifest-hardlinked"); continue; }
-    if (mStat.size > MAX_MANIFEST_BYTES) { skip(rawId, "manifest-too-large"); continue; }
-
-    let rawText: string;
-    try { rawText = readFileSync(manifestPath, "utf8"); } catch { skip(rawId, "manifest-unreadable"); continue; }
+    let rawText: string | null = null;
+    let fd: number;
+    try { fd = openSync(join(dirReal, "manifest.json"), constants.O_RDONLY | constants.O_NOFOLLOW); }
+    catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      skip(rawId, code === "ELOOP" ? "manifest-symlink" : code === "ENOENT" ? "manifest-missing" : "manifest-unreadable");
+      continue;
+    }
+    try {
+      const fStat = fstatSync(fd);
+      if (!fStat.isFile()) { skip(rawId, "manifest-unreadable"); continue; }
+      if (fStat.nlink !== 1) { skip(rawId, "manifest-hardlinked"); continue; }
+      if (fStat.size > MAX_MANIFEST_BYTES) { skip(rawId, "manifest-too-large"); continue; }
+      const buf = Buffer.allocUnsafe(MAX_MANIFEST_BYTES + 1);
+      let total = 0;
+      while (total < buf.length) {
+        const n = readSync(fd, buf, total, buf.length - total, null);
+        if (n === 0) break;
+        total += n;
+      }
+      if (total > MAX_MANIFEST_BYTES) { skip(rawId, "manifest-too-large"); continue; }
+      rawText = buf.subarray(0, total).toString("utf8");
+    } catch { skip(rawId, "manifest-unreadable"); continue; }
+    finally { closeSync(fd); }
     const parsed = parsePluginManifest(rawText, rawId);
     if (!parsed.ok) { skip(rawId, parsed.code === "manifest-too-large" ? "manifest-too-large" : "invalid-manifest", parsed.code); continue; }
 

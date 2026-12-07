@@ -164,6 +164,23 @@ test("[AC-1] returns no-op on empty enabled list and loads valid plugin with can
     for (const badId of ["proto-prop", "ctor-prop", "prototype-prop"]) {
       expect(logs.find((l) => l.pluginId === badId)).toEqual({ pluginId: badId, reason: "invalid-manifest", detail: "invalid-parameters" });
     }
+
+    // Exact 16 KiB boundary: 16384 bytes loads; 16385 bytes is rejected as manifest-too-large.
+    const exactBase = JSON.stringify(validBase("exact-16k"));
+    const padExact = 16 * 1024 - Buffer.byteLength(exactBase, "utf8");
+    writePlugin(root, "exact-16k", { manifest: exactBase + " ".repeat(padExact) });
+    const overBase = JSON.stringify(validBase("over-16k"));
+    const padOver = 16 * 1024 + 1 - Buffer.byteLength(overBase, "utf8");
+    writePlugin(root, "over-16k", { manifest: overBase + " ".repeat(padOver) });
+    const boundLogs: Array<{ pluginId: string; reason: string; detail?: string }> = [];
+    const boundRes = loadEnabledPlugins({
+      pluginsDir: root,
+      enabled: ["exact-16k", "over-16k"],
+      grantedCapabilities: ["workTreeRead"],
+      log: (e) => boundLogs.push(e),
+    });
+    expect(boundRes.loaded.map((p) => p.manifest.id)).toEqual(["exact-16k"]);
+    expect(boundRes.skipped).toEqual([{ pluginId: "over-16k", reason: "manifest-too-large" }]);
     const serialized = JSON.stringify(logs);
     expect(serialized).not.toContain(root);
     expect(serialized).not.toContain(outside);
@@ -300,4 +317,21 @@ test("[AC-1] returns no-op on empty enabled list and loads valid plugin with can
     expect(logs.find((l) => l.pluginId === "hits-builtin")).toEqual({ pluginId: "hits-builtin", reason: "tool-collision", detail: "bash" });
     expect(logs.find((l) => l.pluginId === "hits-codemap")).toEqual({ pluginId: "hits-codemap", reason: "tool-collision", detail: "code_map" });
     expect(logs.find((l) => l.pluginId === "hits-prev")).toEqual({ pluginId: "hits-prev", reason: "tool-collision", detail: "custom_scan" });
+
+    // Caller-supplied reservedTools must EXTEND (never replace) DEFAULT_RESERVED_TOOLS.
+    withTools("hits-custom-reserved", ["custom_reserved"]);
+    withTools("ok-custom", ["other_ok"]);
+    const extLogs: Array<{ pluginId: string; reason: string; detail?: string }> = [];
+    const extRes = loadEnabledPlugins({
+      pluginsDir: root,
+      enabled: ["hits-builtin", "hits-custom-reserved", "ok-custom"],
+      grantedCapabilities: ["workTreeRead"],
+      reservedTools: new Set(["custom_reserved"]),
+      log: (e) => extLogs.push(e),
+    });
+    expect(extRes.loaded.map((p) => p.manifest.id)).toEqual(["ok-custom"]);
+    expect(extLogs).toEqual([
+      { pluginId: "hits-builtin", reason: "tool-collision", detail: "bash" },
+      { pluginId: "hits-custom-reserved", reason: "tool-collision", detail: "custom_reserved" },
+    ]);
 });
