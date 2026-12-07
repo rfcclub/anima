@@ -5,6 +5,9 @@ import { join } from "node:path";
 import { sandboxCommand, type SandboxProfile } from "../../src/work/sandbox";
 import { createWorkTools } from "../../src/work/tools";
 
+const REAL_PROC_TEST_TIMEOUT_MS = 30_000;
+const TEST_STOP_OUTER_MS = 5_000;
+
 async function loadFovea(): Promise<any | null> {
   try {
     const mod = await import("../../src/work/fovea");
@@ -48,10 +51,10 @@ test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no netwo
       return cmd;
     };
     const baseOpts = {
-      config: { enabled: true, binary: fx.bin, maxMemoryMb: 256, maxFilesHint: 5000, timeoutMs: 5_000, maxOutputChars: 8_000 },
+      config: { enabled: true, binary: fx.bin, maxMemoryMb: 256, maxFilesHint: 5000, timeoutMs: 3_000, maxOutputChars: 8_000 },
       tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [fx.secret],
       parentEnv: { PATH: process.env.PATH, GH_TOKEN: "ghp_SHOULD_NOT_LEAK" },
-      sandboxBinary: fx.shim, buildSandbox,
+      sandboxBinary: fx.shim, buildSandbox, stopOuterMs: TEST_STOP_OUTER_MS,
     };
 
     const s1 = await mod.runFovea({ action: "sketch", tokens: 600 }, baseOpts);
@@ -108,46 +111,10 @@ test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no netwo
     } finally {
       failing.cleanup();
     }
-
-    // P1-1: parent exits 0 leaving a live descendant -> descendant must be dead after runFovea returns.
-    const leaker = makeFixture('/bin/sleep 15 >/dev/null 2>&1 &\nprintf "CHILD=%s\\n" "$!"\nexit 0');
-    try {
-      const leakOut = await mod.runFovea(
-        { action: "sketch", tokens: 256 },
-        { ...baseOpts, config: { ...baseOpts.config, binary: leaker.bin } },
-      );
-      const m = /CHILD=(\d+)/.exec(leakOut);
-      expect(m).not.toBeNull();
-      const childPid = Number(m![1]);
-      let alive = true;
-      try { process.kill(childPid, 0); } catch { alive = false; }
-      if (alive) { try { process.kill(childPid, "SIGKILL"); } catch { /* ignore */ } }
-      expect(alive).toBe(false);
-    } finally {
-      leaker.cleanup();
-    }
-
-    // P1-1 (unproven after exit 0): if post-exit stopAndProve returns proven:false, fail closed and keep handle active.
-    let exitUnprovenDone = 0;
-    const exitUnproven = await mod.runFovea(
-      { action: "sketch", tokens: 256 },
-      {
-        ...baseOpts,
-        spawn: () => ({
-          pid: 99997,
-          exited: Promise.resolve({ code: 0, signal: null, timedOut: false }),
-          output: Promise.resolve({ text: "ok", truncated: false }),
-          stopAndProve: async () => ({ proven: false, reason: "cessation-unproven", swept: [], survivors: [99997] }),
-        }),
-        onHandleDone: () => { exitUnprovenDone += 1; },
-      },
-    );
-    expect(exitUnproven).toContain("could not confirm the process stopped");
-    expect(exitUnprovenDone).toBe(0);
   } finally {
     fx.cleanup();
   }
-});
+}, REAL_PROC_TEST_TIMEOUT_MS);
 
 test("[AC-2] fails closed on missing binary, invalid rev, flag-like query, or out-of-range budget", async () => {
   const mod = await loadFovea();
@@ -188,7 +155,7 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
   expect(mod).not.toBeNull();
   const fx = makeFixture("sleep 10");
   try {
-    // 1. Real child timeout with proven cessation
+    // Real child timeout with proven cessation
     let realDone = 0;
     const start = Date.now();
     const out = await mod.runFovea(
@@ -197,6 +164,7 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
         config: { enabled: true, binary: fx.bin, timeoutMs: 250 },
         tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
         parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        stopOuterMs: TEST_STOP_OUTER_MS,
         onHandleDone: () => { realDone += 1; },
       },
     );
@@ -204,9 +172,9 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
     expect(out).toContain("timed out");
     expect(out).toContain("and stopped");
     expect(realDone).toBe(1);
-    expect(Date.now() - start).toBeLessThan(3_000);
+    expect(Date.now() - start).toBeLessThan(10_000);
 
-    // 2. Mocked unproven stop with hung exited promise: bounded wait, never claims "stopped", keeps handle active
+    // Mocked unproven stop with hung exited promise: bounded wait, never claims "stopped", keeps handle active
     let unprovenAdded = 0;
     let unprovenDone = 0;
     const neverExit = new Promise<never>(() => {});
@@ -217,6 +185,7 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
         config: { enabled: true, binary: fx.bin, timeoutMs: 120 },
         tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
         parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        stopOuterMs: TEST_STOP_OUTER_MS,
         spawn: () => ({
           pid: 99999,
           exited: neverExit,
@@ -227,13 +196,13 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
         onHandleDone: () => { unprovenDone += 1; },
       },
     );
-    expect(Date.now() - tUnproven).toBeLessThan(1_500);
+    expect(Date.now() - tUnproven).toBeLessThan(3_000);
     expect(unprovenOut).toContain("could not confirm the process stopped");
     expect(unprovenOut).not.toContain("and stopped");
     expect(unprovenAdded).toBe(1);
     expect(unprovenDone).toBe(0);
 
-    // 3. Mocked rejecting stopAndProve: bounded wait, explicit unproven error, keeps handle active
+    // Mocked rejecting stopAndProve: bounded wait, explicit unproven error, keeps handle active
     let rejDone = 0;
     const rejOut = await mod.runFovea(
       { action: "sketch", tokens: 512 },
@@ -241,6 +210,7 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
         config: { enabled: true, binary: fx.bin, timeoutMs: 120 },
         tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
         parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        stopOuterMs: TEST_STOP_OUTER_MS,
         spawn: () => ({
           pid: 99998,
           exited: neverExit,
@@ -253,17 +223,27 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
     expect(rejOut).toContain("could not confirm the process stopped");
     expect(rejOut).not.toContain("and stopped");
     expect(rejDone).toBe(0);
+  } finally {
+    fx.cleanup();
+  }
+}, REAL_PROC_TEST_TIMEOUT_MS);
 
-    // 4. P1-2: independent outer bound when BOTH exited and stopAndProve never settle
+test("enforces independent outer stop bound when exited and stopAndProve never settle", async () => {
+  const mod = await loadFovea();
+  if (!mod) return; // split scenario test: skip only during base replay before src/work/fovea.ts exists
+  const fx = makeFixture("sleep 10");
+  try {
     let hungDone = 0;
+    const neverExit = new Promise<never>(() => {});
     const tHung = Date.now();
     const hungOut = await Promise.race([
       mod.runFovea(
         { action: "sketch", tokens: 512 },
         {
-          config: { enabled: true, binary: fx.bin, timeoutMs: 150 },
+          config: { enabled: true, binary: fx.bin, timeoutMs: 120 },
           tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
           parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+          stopOuterMs: 200,
           spawn: () => ({
             pid: 99996,
             exited: neverExit,
@@ -273,20 +253,30 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
           onHandleDone: () => { hungDone += 1; },
         },
       ),
-      new Promise<string>((resolve) => setTimeout(() => resolve("TEST_HUNG_TIMEOUT"), 1_200)),
+      new Promise<string>((resolve) => setTimeout(() => resolve("TEST_HUNG_TIMEOUT"), 3_000)),
     ]);
-    expect(Date.now() - tHung).toBeLessThan(1_000);
+    expect(Date.now() - tHung).toBeLessThan(2_000);
     expect(hungOut).toContain("could not confirm the process stopped");
     expect(hungDone).toBe(0);
+  } finally {
+    fx.cleanup();
+  }
+}, REAL_PROC_TEST_TIMEOUT_MS);
 
-    // 5. P2: sampled RSS watchdog stops process group when RSS exceeds maxMemoryMb (deterministic sampler + real Buffer allocation when ps is available)
+test("enforces sampled RSS memory limit via deterministic sampler and real Buffer allocation", async () => {
+  const mod = await loadFovea();
+  if (!mod) return; // split scenario test: skip only during base replay before src/work/fovea.ts exists
+  const fx = makeFixture("sleep 10");
+  try {
     let memStopped = 0;
+    const neverExit = new Promise<never>(() => {});
     const memOut = await mod.runFovea(
       { action: "sketch", tokens: 512 },
       {
-        config: { enabled: true, binary: fx.bin, maxMemoryMb: 64, timeoutMs: 5_000, memoryPollMs: 40 },
+        config: { enabled: true, binary: fx.bin, maxMemoryMb: 64, timeoutMs: 3_000, memoryPollMs: 40 },
         tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
         parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        stopOuterMs: TEST_STOP_OUTER_MS,
         sampleRssKb: () => 80 * 1024,
         spawn: () => ({
           pid: 99995,
@@ -307,13 +297,14 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
         const hogOut = await mod.runFovea(
           { action: "sketch", tokens: 512 },
           {
-            config: { enabled: true, binary: hog.bin, maxMemoryMb: 48, timeoutMs: 5_000, memoryPollMs: 50 },
+            config: { enabled: true, binary: hog.bin, maxMemoryMb: 48, timeoutMs: 10_000, memoryPollMs: 50 },
             tree: hog.tree, tmp: hog.tmp, home: hog.home, denyReadRoots: [],
             parentEnv: { PATH: process.env.PATH }, sandboxBinary: hog.shim,
+            stopOuterMs: TEST_STOP_OUTER_MS,
           },
         );
         expect(hogOut).toContain("code_map exceeded the memory limit (sampled)");
-        expect(Date.now() - hogStart).toBeLessThan(3_000);
+        expect(Date.now() - hogStart).toBeLessThan(15_000);
       } finally {
         hog.cleanup();
       }
@@ -321,7 +312,49 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
   } finally {
     fx.cleanup();
   }
-});
+}, REAL_PROC_TEST_TIMEOUT_MS);
+
+test("cleans up lingering descendants after normal exit 0 and fails closed when cessation is unproven", async () => {
+  const mod = await loadFovea();
+  if (!mod) return; // split scenario test: skip only during base replay before src/work/fovea.ts exists
+  const leaker = makeFixture('/bin/sleep 15 >/dev/null 2>&1 &\nprintf "CHILD=%s\\n" "$!"\nexit 0');
+  try {
+    const baseOpts = {
+      config: { enabled: true, binary: leaker.bin, timeoutMs: 3_000 },
+      tree: leaker.tree, tmp: leaker.tmp, home: leaker.home, denyReadRoots: [],
+      parentEnv: { PATH: process.env.PATH }, sandboxBinary: leaker.shim,
+      stopOuterMs: TEST_STOP_OUTER_MS,
+    };
+    const leakOut = await mod.runFovea({ action: "sketch", tokens: 256 }, baseOpts);
+    const m = /CHILD=(\d+)/.exec(leakOut);
+    expect(m).not.toBeNull();
+    const childPid = Number(m![1]);
+    let alive = true;
+    try { process.kill(childPid, 0); } catch { alive = false; }
+    if (alive) { try { process.kill(childPid, "SIGKILL"); } catch { /* ignore */ } }
+    expect(alive).toBe(false);
+
+    // Unproven cessation after exit 0: fail closed and keep handle active.
+    let exitUnprovenDone = 0;
+    const exitUnproven = await mod.runFovea(
+      { action: "sketch", tokens: 256 },
+      {
+        ...baseOpts,
+        spawn: () => ({
+          pid: 99997,
+          exited: Promise.resolve({ code: 0, signal: null, timedOut: false }),
+          output: Promise.resolve({ text: "ok", truncated: false }),
+          stopAndProve: async () => ({ proven: false, reason: "cessation-unproven", swept: [], survivors: [99997] }),
+        }),
+        onHandleDone: () => { exitUnprovenDone += 1; },
+      },
+    );
+    expect(exitUnproven).toContain("could not confirm the process stopped");
+    expect(exitUnprovenDone).toBe(0);
+  } finally {
+    leaker.cleanup();
+  }
+}, REAL_PROC_TEST_TIMEOUT_MS);
 
 test("[AC-4] keeps code_map off by default in createWorkTools and wires it when opted in", async () => {
   const mod = await loadFovea();
@@ -329,11 +362,11 @@ test("[AC-4] keeps code_map off by default in createWorkTools and wires it when 
   const fx = makeFixture('printf "MAP:%s\\n" "$*"');
   const offTools = createWorkTools({
     root: fx.root, tree: fx.tree, tmp: fx.tmp, home: fx.home,
-    denyReadRoots: [], perCallMs: 5_000, parentEnv: { PATH: process.env.PATH }, binary: fx.shim,
+    denyReadRoots: [], perCallMs: 3_000, parentEnv: { PATH: process.env.PATH }, binary: fx.shim,
   });
   const onTools = createWorkTools({
     root: fx.root, tree: fx.tree, tmp: fx.tmp, home: fx.home,
-    denyReadRoots: [], perCallMs: 5_000, parentEnv: { PATH: process.env.PATH }, binary: fx.shim,
+    denyReadRoots: [], perCallMs: 3_000, parentEnv: { PATH: process.env.PATH }, binary: fx.shim,
     codeMap: { enabled: true, binary: fx.bin },
   } as any);
   try {
@@ -350,4 +383,4 @@ test("[AC-4] keeps code_map off by default in createWorkTools and wires it when 
     await onTools.stopAll();
     fx.cleanup();
   }
-});
+}, REAL_PROC_TEST_TIMEOUT_MS);

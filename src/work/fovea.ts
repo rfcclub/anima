@@ -49,6 +49,8 @@ export interface RunFoveaOptions {
   denyReadRoots: string[];
   parentEnv: Record<string, string | undefined>;
   perCallMs?: number;
+  /** Independent outer settle bound for `stopAndProve` in ms (default 1500, clamped 50-10000). */
+  stopOuterMs?: number;
   sandboxBinary?: string;
   buildSandbox?: typeof sandboxCommand;
   spawn?: typeof spawnSession;
@@ -66,7 +68,10 @@ const MAX_TIMEOUT_MS = 60_000;
 const DEFAULT_MEMORY_MB = 512;
 const DEFAULT_MEMORY_POLL_MS = 100;
 const STOP_GRACE_MS = 200;
-const STOP_OUTER_MS = 500;
+/** Default outer settle bound: >1s headroom over ~420ms real stopAndProve on macOS while still bounding stalled handles. */
+const DEFAULT_STOP_OUTER_MS = 1_500;
+const MIN_STOP_OUTER_MS = 50;
+const MAX_STOP_OUTER_MS = 10_000;
 const DEFAULT_MAX_FILES = 8_000;
 const DEFAULT_MAX_OUTPUT_CHARS = 24_000;
 const MAX_QUERY_CHARS = 256;
@@ -167,7 +172,7 @@ export function sampleProcessGroupRssKb(pgid: number): number | null {
   }
 }
 
-function boundedStopAndProve(handle: SessionHandle, graceMs = STOP_GRACE_MS, outerMs = STOP_OUTER_MS): Promise<StopResult | null> {
+function boundedStopAndProve(handle: SessionHandle, graceMs = STOP_GRACE_MS, outerMs = DEFAULT_STOP_OUTER_MS): Promise<StopResult | null> {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (res: StopResult | null) => {
@@ -194,6 +199,7 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
   const memoryPollMs = clampInt(opts.config.memoryPollMs, DEFAULT_MEMORY_POLL_MS, 25, 500);
   const maxFilesHint = clampInt(opts.config.maxFilesHint, DEFAULT_MAX_FILES, 100, 50_000);
   const maxOutputChars = clampInt(opts.config.maxOutputChars, DEFAULT_MAX_OUTPUT_CHARS, 256, 60_000);
+  const stopOuterMs = clampInt(opts.stopOuterMs, DEFAULT_STOP_OUTER_MS, MIN_STOP_OUTER_MS, MAX_STOP_OUTER_MS);
   const captureChars = Math.min(maxOutputChars, built.tokens * 6);
   const deadlineMs = clampInt(
     Math.min(opts.config.timeoutMs ?? DEFAULT_TIMEOUT_MS, opts.perCallMs ?? MAX_TIMEOUT_MS),
@@ -232,7 +238,7 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
   const triggerStop = (reason: StopReason) => {
     if (!state.stopReason) state.stopReason = reason;
     if (!state.stopSettled) {
-      state.stopSettled = boundedStopAndProve(handle);
+      state.stopSettled = boundedStopAndProve(handle, STOP_GRACE_MS, stopOuterMs);
       void state.stopSettled.then((r) => state.releaseStop?.(r));
     }
   };
@@ -267,7 +273,7 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
       handle.output,
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 300)),
     ]);
-    const cleanup = await boundedStopAndProve(handle);
+    const cleanup = await boundedStopAndProve(handle, STOP_GRACE_MS, stopOuterMs);
     if (cleanup?.proven !== true) {
       state.keepHandleActive = true;
       return "Error: code_map could not confirm the process stopped";
