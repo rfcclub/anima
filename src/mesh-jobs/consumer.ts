@@ -493,6 +493,10 @@ export class MeshJobConsumer {
       const evidenceOf = () => live(this.options.github.reviews(repo, number))
         .then((reviews) => findReview(reviews, worker.agent, headSha, claimedAt));
       const evidence = await evidenceOf();
+      if (lease.lost) {
+        this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
+        return "lease-lost";
+      }
       if (evidence) return { outcome: "done", evidenceRef: evidence.url };
 
       // A timed-out turn always fails as a timeout: text it happened to write before the abort is not a review the
@@ -514,6 +518,10 @@ export class MeshJobConsumer {
         return "lease-lost";
       }
       const current = await live(this.options.github.pullRequest(repo, number));
+      if (lease.lost) {
+        this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id, before: "postReview" });
+        return "lease-lost";
+      }
       if (!sameHead(current.headSha, headSha)) {
         return failed("stale-head", { jobHead: headSha, prHead: current.headSha, before: "postReview" });
       }
@@ -531,6 +539,10 @@ export class MeshJobConsumer {
         return failed("tool-error", { tool: "anima_github", error: redactSecrets(errorText(error)) });
       }
       const posted = await evidenceOf();
+      if (lease.lost) {
+        this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
+        return "lease-lost";
+      }
       if (posted) return { outcome: "done", evidenceRef: posted.url };
       return failed("review-not-posted", { posted: "review tool accepted the text but no review is on the head" });
     } catch (error) {
@@ -676,7 +688,7 @@ export class MeshJobConsumer {
         if (watch.lost) return false;
         try {
           await worker.jobs.heartbeat(claim.id);
-          return true;
+          return !watch.lost;
         } catch (error) {
           // Fail closed on any unconfirmed lease (409, timeout, 5xx, or transport failure) so postReview
           // never runs without a confirmed live lease (#793).

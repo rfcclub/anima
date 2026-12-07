@@ -1310,4 +1310,65 @@ describe("work-pinned-job-eligibility (#716)", () => {
       srv.stop(true);
     }
   });
+
+  test("overlapping periodic heartbeat loss while alive() is in flight prevents postReview and report (#793 round 7)", async () => {
+    const head = "4".repeat(40);
+    const claimObj: MeshClaim = {
+      id: "claim-ov-1", jobId: "job-ov-1", worker: "cleo@anima",
+      state: "active", leaseExpiresAt: Date.now() + 60_000, evidenceRef: null,
+    };
+    const jobObj: MeshJob = {
+      id: "job-ov-1", enqueuer: "queue@anima", type: "review",
+      target: { repo: "rfcclub/anima", kind: "pr", number: 51, headSha: head },
+      slots: 1, expiresAt: Date.now() + 60_000, state: "queued", createdAt: 1,
+    };
+
+    let claimed = false;
+    let hbCalls = 0;
+    let posts = 0;
+    const reports: MeshJobReport[] = [];
+    const overlapPort: JobsPort = {
+      pending: async () => (claimed ? 0 : 1),
+      claim: async () => {
+        if (claimed) return null;
+        claimed = true;
+        return claimObj;
+      },
+      getJob: async () => jobObj,
+      heartbeat: async () => {
+        hbCalls += 1;
+        if (hbCalls === 1) {
+          // On-demand alive() heartbeat: stays in flight while periodic heartbeat fires and loses the lease.
+          await new Promise((r) => setTimeout(r, 60));
+          return claimObj;
+        }
+        // Overlapping periodic heartbeat marks watch.lost = true while call 1 is still pending.
+        throw new LeaseLostError(409, "lease-lost");
+      },
+      report: async (_id, report) => {
+        reports.push(report);
+        return { ...claimObj, state: "reported" };
+      },
+    };
+
+    const consumer = new MeshJobConsumer({
+      workers: [{ agent: "cleo", jobs: overlapPort }],
+      github: {
+        pullRequest: async () => ({ headSha: head, state: "open", merged: false, title: "PR 51", body: "", author: "europa[bot]" }),
+        diff: async () => "diff --git a/a b/a\n",
+        issue: async () => ({ title: "", body: "" }),
+        reviews: async () => [],
+      },
+      runTurn: async () => ({ finalText: "Reviewer: cleo\nCOMMENT\nNo findings" }),
+      postReview: async () => { posts += 1; },
+      heartbeatMs: 15,
+      turnTimeoutMs: 5_000,
+    });
+
+    await consumer.tick();
+
+    expect(hbCalls).toBeGreaterThanOrEqual(2);
+    expect(posts).toBe(0);
+    expect(reports).toEqual([]);
+  });
 });
