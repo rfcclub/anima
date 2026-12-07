@@ -901,9 +901,10 @@ export class WorkStore {
   /**
    * Files one request when a session is refused because the agent's budget is spent (rfcclub/anima#776).
    *
-   * Idempotent per work across job reclaims: while a request is pending the same row is returned, and a refused
-   * request stands until the work shows progress after the refusal (`session-reserved` or `budget-granted`), so a
-   * reclaimed job does not file a second request behind a decision that already refused one.
+   * Idempotent per work across job reclaims: while a request is pending the same row is returned, so a reclaim asks
+   * nothing new behind a decision still waiting. A refused request is a decision, not an open request: the next
+   * reservation of the waiting work files a fresh one (rfcclub/anima#776 review), which is marked as needing a person
+   * because a person's refusal is never overridden by the automatic rule.
    *
    * The evidence is what the agent can show (commits, the head it stopped on, what is left); the estimate a work may
    * carry is never carried as the amount asked for, because it is not a budget and never a reason to refuse.
@@ -912,9 +913,8 @@ export class WorkStore {
     const last = this.db.query("SELECT * FROM budget_requests WHERE work_id = ? ORDER BY filed_at DESC, rowid DESC LIMIT 1")
       .get(w.workId) as Row | null;
     if (last?.status === "pending") return this.toBudgetRequest(last);
-    if (last?.status === "refused" && !this.progressSinceDecision(w.workId, last.request_id as string)) {
-      return this.toBudgetRequest(last);
-    }
+    // A new request behind a refusal goes to a person: the automatic rule must not grant what someone already refused.
+    const needsPerson = last?.status === "refused" ? 1 : 0;
     const requestId = id("br");
     const shown: BudgetEvidence = {
       done: evidence?.done ?? null,
@@ -924,21 +924,11 @@ export class WorkStore {
     const requestedMs = Number.isSafeInteger(estimateMs) && (estimateMs as number) > 0 ? (estimateMs as number) : this.budget.defaultGrantMs;
     this.db.run(
       `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)`,
-      [requestId, w.workId, w.author, requestedMs, JSON.stringify(redact(shown)), this.stamp()],
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      [requestId, w.workId, w.author, requestedMs, JSON.stringify(redact(shown)), needsPerson, this.stamp()],
     );
     this.writeEvent(w.workId, "budget-requested", { requestId, agent: w.author, requestedMs, estimateMs: estimateMs ?? null });
     return this.getBudgetRequest(requestId)!;
-  }
-
-  /** Whether the work did anything after the decision on a request: a session started, or budget was granted. */
-  private progressSinceDecision(workId: string, requestId: string): boolean {
-    const events = this.listEvents(workId);
-    const decided = events.find((event) => event.kind === "budget-refused" &&
-      (event.detail as { requestId?: unknown } | null)?.requestId === requestId);
-    if (!decided) return false;
-    return events.some((event) => event.seq > decided.seq &&
-      (event.kind === "session-reserved" || event.kind === "budget-granted"));
   }
 
   /**
@@ -1030,7 +1020,8 @@ export class WorkStore {
       // The limit is the agent's own ledger, not one work's request history: a work cannot buy extra automatic
       // grants by being a different work (rfcclub/anima#776 review).
       const autoGrants = this.countConsecutiveAutoGrants(request.agent);
-      if (!withinCeiling || !progress || autoGrants >= budget.autoGrantMax) {
+      // A request filed behind a refusal already went to a person; the rule leaves it there.
+      if (request.needsPerson || !withinCeiling || !progress || autoGrants >= budget.autoGrantMax) {
         this.db.run("UPDATE budget_requests SET needs_person = 1 WHERE request_id = ?", [requestId]);
         return this.getBudgetRequest(requestId)!;
       }

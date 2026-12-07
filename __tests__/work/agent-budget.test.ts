@@ -112,6 +112,23 @@ describe("the automatic grant rule", () => {
     expect(decided).toMatchObject({ status: "granted", grantedBy: "auto" });
   });
 
+  test("the automatic rule stops after autoGrantMax in a row and the next request needs a person", () => {
+    const workId = newWork("wbudget00029");
+    const ask = (n: number, head: string) => {
+      spend(workId, Math.max(1, store.agentBudget("finn").remainingMs), n);
+      return store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+        evidence: { done: `commit ${n}`, left: "more", head } })!;
+    };
+    // Each round stops on a new head, so every request shows progress and is granted without a person, up to the cap.
+    for (let n = 1; n <= store.budget.autoGrantMax; n++) {
+      const granted = store.autoDecideBudgetRequest(ask(n, (n % 16).toString(16).repeat(40)).requestId);
+      expect(granted).toMatchObject({ status: "granted", grantedBy: "auto", needsPerson: false });
+    }
+    const beyond = store.autoDecideBudgetRequest(ask(store.budget.autoGrantMax + 1, "f".repeat(40)).requestId);
+    expect(beyond).toMatchObject({ status: "pending", needsPerson: true });
+    expect(store.budgetRequestsNeedingPerson().map((r) => r.requestId)).toEqual([beyond.requestId]);
+  });
+
   test("no progress, or a request above the ceiling, waits for a person", () => {
     const workId = newWork("wbudget00008");
     spend(workId, store.agentBudget("finn")!.grantedMs, 1);
@@ -277,6 +294,22 @@ describe("the production lane files, decides and resumes (#776 review)", () => {
     expect(store.agentBudget("finn").heldMs).toBe(0);
   });
 
+  test("crash recovery is idempotent: a retried pass neither charges nor releases twice", () => {
+    const workId = newWork("wbudget00030");
+    const grant = store.agentBudget("finn").grantedMs;
+    const opened = store.reserveSession(workId, { jobId: "j", claimId: "c" });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    const recovered = store.recoverOpenSessions();
+    expect(recovered.map((s) => s.sessionId)).toEqual([opened.session.sessionId]);
+    const once = store.agentBudget("finn");
+    // A retried recovery finds no open session: the agent is not charged the bound a second time.
+    expect(store.recoverOpenSessions()).toEqual([]);
+    expect(store.agentBudget("finn")).toMatchObject({ grantedMs: once.grantedMs, spentMs: once.spentMs, heldMs: 0 });
+    expect(store.getSession(opened.session.sessionId)!.execMs).toBe(opened.deadlineMs);
+    expect(store.agentBudget("finn").remainingMs).toBe(grant - opened.deadlineMs);
+  });
+
   test("a request filed through the real handler is granted by the reconciler and the work resumes", async () => {
     const workId = newWork("wbudget00024");
     spend(workId, store.agentBudget("finn").grantedMs, 1);
@@ -344,15 +377,23 @@ describe("the production lane files, decides and resumes (#776 review)", () => {
     expect(store.reserveSession(workId, { jobId: "j4", claimId: "c4" })).toMatchObject({ ok: true });
   });
 
-  test("a refused request keeps the work waiting across job reclaims and is not filed again", () => {
+  test("a refused request is recorded as refused, keeps the work waiting, and a later claim may ask again", () => {
     const workId = newWork("wbudget00026");
     spend(workId, store.agentBudget("finn").grantedMs, 1);
     expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2" })).toMatchObject({ ok: false, reason: "budget" });
     const [request] = store.pendingBudgetRequests();
     store.refuseBudgetRequest(request!.requestId, { refusedBy: "owner", reason: "no" });
-    // A reclaim files nothing new: the refusal stands until the work shows progress after it.
+    // A refusal is a decision, not another open request: it is distinguishable from one still waiting.
+    expect(store.getBudgetRequest(request!.requestId)).toMatchObject({ status: "refused", needsPerson: false });
+    expect(store.pendingBudgetRequests()).toEqual([]);
+    expect(store.getWork(workId)!.state).not.toBe("blocked");
+    // A refusal is not a dead end: the next claim of the waiting work files a fresh request, which stays for a
+    // person (a refusal is never overridden by the automatic rule).
     expect(store.reserveSession(workId, { jobId: "j3", claimId: "c3" })).toMatchObject({ ok: false, reason: "budget" });
-    expect(store.listBudgetRequests("finn")).toHaveLength(1);
+    const [again] = store.pendingBudgetRequests();
+    expect(again).toBeDefined();
+    expect(again!.requestId).not.toBe(request!.requestId);
+    expect(store.autoDecideBudgetRequest(again!.requestId)).toMatchObject({ status: "pending", needsPerson: true });
     expect(store.getWork(workId)!.state).not.toBe("blocked");
   });
 });
