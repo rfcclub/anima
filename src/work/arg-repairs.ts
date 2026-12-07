@@ -129,6 +129,15 @@ export function toolSchemaDigest(def: ProviderToolDefinition): string {
   return createHash("sha256").update(canonicalJson({ name: def.name, parameters: def.parameters })).digest("hex");
 }
 
+/**
+ * Resolve the per-repository repair storage root from a work's directory.
+ * `WorkStore` places each work at `<workRootBase>/<owner>/<repo>/<workId>`, so
+ * repairs live under `<workRootBase>/<owner>/<repo>/repairs/` to isolate repositories.
+ */
+export function repairBaseDirForWork(workRoot: string): string {
+  return join(workRoot, "..", "repairs");
+}
+
 /** Normalize camelCase, snake_case, kebab-case, and case differences to a single comparison token. */
 function normalizeToken(raw: string): string {
   return raw
@@ -451,6 +460,26 @@ interface DefectCheck {
   ambiguous: boolean;
 }
 
+function matchesSchemaProp(value: unknown, prop: JsonSchemaProp | undefined, field: string): boolean {
+  if (value === undefined) return false;
+  if (prop?.type === "string") {
+    if (typeof value !== "string") return false;
+    if (PATH_FIELDS.has(field) && value.length === 0) return false;
+  } else if (prop?.type === "number") {
+    if (typeof value !== "number" || !Number.isFinite(value)) return false;
+  } else if (prop?.type === "integer") {
+    if (typeof value !== "number" || !Number.isInteger(value)) return false;
+  } else if (prop?.type === "boolean") {
+    if (typeof value !== "boolean") return false;
+  } else if (prop?.type === "array") {
+    if (!Array.isArray(value)) return false;
+  } else if (prop?.type === "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  }
+  if (Array.isArray(prop?.enum) && prop.enum.length > 0 && !prop.enum.includes(value)) return false;
+  return true;
+}
+
 function classifyShapeDefect(
   def: ProviderToolDefinition,
   args: Record<string, unknown>,
@@ -480,18 +509,23 @@ function classifyShapeDefect(
     }
     if (candidates.length === 1) {
       const target = candidates[0]!;
-      const otherMissingRequired = (schema.required ?? []).some((r) => r !== target && args[r] === undefined);
-      if (args[target] === undefined && !otherMissingRequired) {
-        defects.push({
-          kind: "key",
-          field: target,
-          spilled: key,
-          declared: target,
-          errorKind: "missing-required-key",
-          fingerprint: makeFingerprint(def.name, "key", target, key),
-        });
-      } else if (args[target] === undefined) {
-        ambiguous = true;
+      if (args[target] === undefined) {
+        const otherInvalidRequired = (schema.required ?? []).some(
+          (r) => r !== target && !matchesSchemaProp(args[r], props[r], r),
+        );
+        const spilledValid = matchesSchemaProp(args[key], props[target], target);
+        if (!otherInvalidRequired && spilledValid) {
+          defects.push({
+            kind: "key",
+            field: target,
+            spilled: key,
+            declared: target,
+            errorKind: "missing-required-key",
+            fingerprint: makeFingerprint(def.name, "key", target, key),
+          });
+        } else {
+          ambiguous = true;
+        }
       }
     }
   }
@@ -564,6 +598,15 @@ function isSafeRelative(rel: string): boolean {
   return normalized.length > 0 && normalized !== "." && normalized !== ".." && !normalized.startsWith("../") && !normalized.startsWith("/");
 }
 
+function isToolCallSuccess(result: string): boolean {
+  const trimmed = result.trim();
+  if (/^Error:/i.test(trimmed)) return false;
+  if (/(?:^|\n)(?:\[exit code [1-9]\d*\]|\[timed out after \d+s and stopped\]|\[aborted:[^\n]*\])$/.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
 function isSemanticFailure(result: string): boolean {
   if (/policy violation/i.test(result)) return true;
   if (/old_string not found/i.test(result)) return true;
@@ -585,7 +628,6 @@ function expectedWorkKeyError(tool: string, declared: string): string | null {
 }
 
 function matchesShapeRejection(toolName: string, result: string, defect: ShapeDefect): boolean {
-  if (isSemanticFailure(result)) return false;
   const trimmed = result.trim();
   const rejected = defect.kind === "path-form" ? (defect.rawValue ?? defect.spilled) : defect.spilled;
   if (trimmed === formatShapeRejection({ tool: toolName, kind: defect.kind, field: defect.field, rejected })) {
@@ -711,7 +753,7 @@ export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepai
         if (repairedArgs) {
           const repairedCall: ProviderToolCall = { ...call, arguments: JSON.stringify(repairedArgs) };
           const result = await tools.execute(repairedCall, signal);
-          const succeeded = !/^Error:/i.test(result.trim());
+          const succeeded = isToolCallSuccess(result);
           if (succeeded) {
             try {
               opts.store.recordHit(entry.id);
@@ -750,11 +792,6 @@ export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepai
 
     const result = await tools.execute(call, signal);
 
-    if (isSemanticFailure(result)) {
-      metrics.semanticExcluded += 1;
-      return result;
-    }
-
     if (check.defect && matchesShapeRejection(call.name, result, check.defect)) {
       if (failedFingerprints.has(check.defect.fingerprint)) {
         metrics.repeatedFingerprints += 1;
@@ -781,6 +818,11 @@ export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepai
       } catch {
         metrics.bookkeepingErrors += 1;
       }
+      return result;
+    }
+
+    if (isSemanticFailure(result)) {
+      metrics.semanticExcluded += 1;
     }
 
     return result;

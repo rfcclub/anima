@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LoopHostTools } from "../../src/agents/loop";
@@ -12,6 +12,7 @@ import { createPublisher } from "../../src/work/publish";
 import { WorkStore } from "../../src/work/store";
 import { createWorkTools } from "../../src/work/tools";
 import { MemoryRepairStore, formatRepairMetrics, wrapToolsWithArgRepairs } from "../../src/work/arg-repairs";
+import * as argRepairsMod from "../../src/work/arg-repairs";
 
 async function loadToolErrors(): Promise<any | null> {
   try {
@@ -199,6 +200,65 @@ test("executor runs stopAll and endSession even when repair summary event sink t
     expect(res?.stopCause).toBe("done");
     expect(res?.cessation).toBe("proven");
     expect(ended).toBe(1);
+  } finally {
+    workStore.close();
+    sessions.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("per-repo repair store path matches real WorkStore work.root layout and isolates repositories", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "arg-repairs-path-")));
+  const rootBase = join(dir, "roots");
+  const workStore = WorkStore.open(":memory:", { rootBase });
+  const sessions = new SessionStore(join(dir, "sessions.db"));
+  const manager = new SessionManager({ store: sessions, maxTokens: 200_000 });
+  try {
+    const { work: workA } = workStore.createWork({ repo: "rfcclub/anima", issue: 277, approvedDigest: "c".repeat(12), config: loadWorkConfig({ author: "finn" }) });
+    const { work: workB } = workStore.createWork({ repo: "otherorg/otherrepo", issue: 1, approvedDigest: "d".repeat(12), config: loadWorkConfig({ author: "finn" }) });
+    const expectedBaseA = join(rootBase, "rfcclub", "anima", "repairs");
+    const expectedBaseB = join(rootBase, "otherorg", "otherrepo", "repairs");
+    expect((argRepairsMod as any).repairBaseDirForWork?.(workA.root)).toBe(expectedBaseA);
+    expect((argRepairsMod as any).repairBaseDirForWork?.(workB.root)).toBe(expectedBaseB);
+
+    const reserved = workStore.reserveSession(workA.workId, { jobId: "job-path", claimId: "claim-path" });
+    if (!reserved.ok) throw new Error(`reserveSession failed: ${reserved.reason}`);
+    const ws = { root: workA.root, tree: join(workA.root, "tree"), tmp: join(workA.root, "tmp"), home: join(workA.root, "home") };
+    for (const d of [ws.tree, ws.tmp, ws.home]) mkdirSync(d, { recursive: true });
+    let turn = 0;
+    const fakeProvider: Provider = {
+      name: "fake",
+      async query() {
+        turn += 1;
+        if (turn === 1) {
+          return {
+            message: { role: "assistant", content: "open pr" },
+            tool_calls: [{ id: "tc-p1", name: "publish", arguments: JSON.stringify({ action: "open-pr" }) }],
+          };
+        }
+        return { message: { role: "assistant", content: '<DONE reason="done" />' } };
+      },
+    };
+    const adapter = loopAdapter({
+      store: workStore, sessionStore: sessions, sessionManager: manager,
+      createProvider: async () => fakeProvider,
+      loadIdentity: async () => ({ name: "finn", label: "Finn" }),
+      issue: async () => ({ title: "Test", body: "Body" }),
+      cloneSource: () => dir,
+      publish: async (_w, args) => `Error: unknown publish action ${JSON.stringify(String(args.action ?? ""))}; use push or open_pr`,
+      silentToolRepairs: true,
+      handoffTurns: 0,
+    });
+    await adapter.run({
+      work: workA, session: reserved.session, workspace: ws,
+      claim: { id: "claim-path", jobId: "job-path" } as any,
+      kind: "start", deadlineMs: 60_000, maxIterations: 4, signal: new AbortController().signal,
+    });
+
+    const expectedFileA = join(expectedBaseA, "finn", "work-tools-publish.json");
+    expect(existsSync(expectedFileA)).toBe(true);
+    expect(existsSync(join(rootBase, "repairs", "finn", "work-tools-publish.json"))).toBe(false);
+    expect(existsSync(join(expectedBaseB, "finn", "work-tools-publish.json"))).toBe(false);
   } finally {
     workStore.close();
     sessions.close();

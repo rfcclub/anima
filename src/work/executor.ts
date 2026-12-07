@@ -26,7 +26,7 @@ import type { WorkerAdapter, WorkerAdapterResult } from "./adapter";
 import type { WorkRecord, WorkStore } from "./store";
 import { HANDOFF_MAX_CHARS } from "./work-order";
 import { handoffFileName, inspectHandoffNote } from "./handoff-note";
-import { FileRepairStore, wrapToolsWithArgRepairs, type RepairStore, type RepairToolsResult } from "./arg-repairs";
+import { FileRepairStore, repairBaseDirForWork, wrapToolsWithArgRepairs, type RepairStore, type RepairToolsResult } from "./arg-repairs";
 
 export interface WorkIssue { title: string; body: string }
 
@@ -208,7 +208,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
       const tools: LoopHostTools = deps.silentToolRepairs
         ? (repairTools = wrapToolsWithArgRepairs(rawTools, {
             store: deps.repairStore ?? new FileRepairStore({
-              baseDir: join(work.root, "..", "repairs"),
+              baseDir: repairBaseDirForWork(work.root),
               agent: work.author,
               catalogId: deps.publish ? "work-tools-publish" : "work-tools",
             }),

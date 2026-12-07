@@ -225,6 +225,34 @@ test("[AC-1] learns unique key, enum, and path-form shape errors only on matchin
   await wrappedUnrelated.execute({ id: "u5", name: "read", arguments: JSON.stringify({ path: "file://src/a.ts" }) });
   await wrappedUnrelated.execute({ id: "u6", name: "read", arguments: JSON.stringify({ path: "file://src/a.ts" }) });
   expect(unrelatedStore.list()).toHaveLength(0);
+
+  // Finding A: mixed-defect call (another required arg has wrong type/empty, or spilled value has wrong type) must learn nothing.
+  const mixedStore = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const { tools: mixedTools } = makeFakeTools();
+  const wrappedMixed = mod.wrapToolsWithArgRepairs(mixedTools, { store: mixedStore, workTree: "/work/tree" });
+  await wrappedMixed.execute({ id: "m1", name: "edit", arguments: JSON.stringify({ path: 123, oldString: "a", new_string: "b" }) });
+  await wrappedMixed.execute({ id: "m2", name: "edit", arguments: JSON.stringify({ path: "", oldString: "a", new_string: "b" }) });
+  await wrappedMixed.execute({ id: "m3", name: "edit", arguments: JSON.stringify({ path: "src/a.ts", oldString: 123, new_string: "b" }) });
+  expect(mixedStore.list()).toHaveLength(0);
+
+  // Finding C: trusted validation rejection echoing a filename containing "ENOENT" still learns; genuine ENOENT execution error does not.
+  const enoentNameStore = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const { tools: enoentValTools } = makeFakeTools();
+  const wrappedEnoentVal = mod.wrapToolsWithArgRepairs(enoentValTools, { store: enoentNameStore, workTree: "/work/tree" });
+  await wrappedEnoentVal.execute({ id: "e1", name: "read", arguments: JSON.stringify({ path: "file://ENOENT.txt" }) });
+  expect(enoentNameStore.list()).toHaveLength(1);
+  expect(enoentNameStore.list()[0]?.spilled).toBe("file://");
+  expect(wrappedEnoentVal.snapshotMetrics().semanticExcluded).toBe(0);
+
+  const enoentExecStore = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const { tools: enoentExecTools } = makeFakeTools({
+    onExecute: () => "Error: ENOENT: no such file or directory, open 'file://ENOENT.txt'",
+  });
+  const wrappedEnoentExec = mod.wrapToolsWithArgRepairs(enoentExecTools, { store: enoentExecStore, workTree: "/work/tree" });
+  await wrappedEnoentExec.execute({ id: "e2", name: "read", arguments: JSON.stringify({ path: "file://ENOENT.txt" }) });
+  expect(enoentExecStore.list()).toHaveLength(0);
+  expect(wrappedEnoentExec.snapshotMetrics().semanticExcluded).toBe(1);
+
   // Tool definitions must remain completely untouched.
   expect(wrapped.definitions).toEqual(tools.definitions);
 });
@@ -467,6 +495,34 @@ test("[AC-6] repaired calls still pass through existing sandbox and policy gates
   const outOfTree = await wrapped.execute({ id: "p6", name: "read", arguments: JSON.stringify({ path: "file:///etc/x" }) });
   expect(outOfTree).toContain("Error:");
   expect(executed[executed.length - 1]?.args.path).toBe("file:///etc/x");
+
+  // Finding B: repaired bash calls ending in [exit code N], [timed out ...], or [aborted: ...] are not counted as success.
+  const bashStore = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const bashEvents: Array<Record<string, unknown>> = [];
+  const bashResults = [
+    "Error: bash needs a command (string)",
+    "tsc failed\n[exit code 3]",
+    "\n[timed out after 10s and stopped]",
+    "\n[aborted: stopped by the host]",
+    "ok\n",
+  ];
+  let bi = 0;
+  const { tools: bashTools } = makeFakeTools({ onExecute: () => bashResults[bi++]! });
+  const wrappedBash = mod.wrapToolsWithArgRepairs(bashTools, {
+    store: bashStore, workTree: "/work/tree", onRepair: (d: Record<string, unknown>) => bashEvents.push(d),
+  });
+  await wrappedBash.execute({ id: "b0", name: "bash", arguments: JSON.stringify({ Command: "echo hi" }) });
+  expect(bashStore.list()).toHaveLength(1);
+  expect(await wrappedBash.execute({ id: "b1", name: "bash", arguments: JSON.stringify({ Command: "exit 3" }) })).toBe("tsc failed\n[exit code 3]");
+  expect(await wrappedBash.execute({ id: "b2", name: "bash", arguments: JSON.stringify({ Command: "sleep 99" }) })).toBe("\n[timed out after 10s and stopped]");
+  expect(await wrappedBash.execute({ id: "b3", name: "bash", arguments: JSON.stringify({ Command: "sleep 99" }) })).toBe("\n[aborted: stopped by the host]");
+  expect(bashStore.list()[0]?.hits).toBe(0);
+  expect(wrappedBash.snapshotMetrics().applied).toBe(0);
+  expect(bashEvents.map((e) => e.succeeded)).toEqual([false, false, false]);
+  expect(await wrappedBash.execute({ id: "b4", name: "bash", arguments: JSON.stringify({ Command: "echo ok" }) })).toBe("ok\n");
+  expect(bashStore.list()[0]?.hits).toBe(1);
+  expect(wrappedBash.snapshotMetrics().applied).toBe(1);
+  expect(bashEvents[3]?.succeeded).toBe(true);
 
   // Saved row with matching identity + current digest but a different still-valid target ("push" instead of "open_pr") is refused and quarantined.
   const tdir = mkdtempSync(join(tmpdir(), "arg-repairs-ac6-"));

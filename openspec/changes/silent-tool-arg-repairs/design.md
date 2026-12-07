@@ -20,7 +20,7 @@ Introduce a self-contained module `src/work/arg-repairs.ts` and wire it transpar
    - **Rejection matching & semantic exclusion**: a candidate is recorded ONLY when the tool returns an exact structured validation rejection imported from the dependency-free `src/work/tool-errors.ts` module (`WORK_KEY_ERRORS`, `formatUnknownPublishAction`, `formatInvalidPathForm`, or `formatShapeRejection`) matching the call's actual defect (`tool`, `field`, and rejected value). Missing files (`ENOENT`) and non-zero exits are always semantic failures and never learnable, even with a path-form-looking value. In `src/work/tools.ts`, existing error literals and non-`file://` paths behave unchanged; the only behavior change in work tools is that `file://` URI paths fail fast at validation via `formatInvalidPathForm` instead of spawning a shell for `ENOENT`.
 
 3. **Bounded Local Store (`RepairTable` / `FileRepairStore`)**:
-   - Scoped strictly per `(agent, catalogId)` at `<workRootBase>/repairs/<agent>/<catalogId>.json` with mode `0o600` (or in-memory for tests). Never shared across agents or tenants.
+   - Scoped strictly per `(repo, agent, catalogId)` at `<workRootBase>/<owner>/<repo>/repairs/<agent>/<catalogId>.json` with mode `0o600` (resolved via `repairBaseDirForWork(work.root)` from `WorkStore`'s `<workRootBase>/<owner>/<repo>/<workId>` layout; or in-memory for tests). Never shared across repositories, agents, or tenants.
    - Documented human-editable JSON format (schema version `1`):
      ```json
      {
@@ -71,7 +71,7 @@ Introduce a self-contained module `src/work/arg-repairs.ts` and wire it transpar
 
 This change adds no SQLite or database schema migration (the work store schema is unchanged) and defaults `silentToolRepairs` to `false`. To roll back immediately:
 1. Set `silentToolRepairs: false` (or omit the key) in the work profile config (`mesh-jobs.json`), which disables all learning and repair application on the next session.
-2. Optionally delete the local JSON file(s) under `<workRootBase>/repairs/<agent>/<catalogId>.json`; no other state is affected.
+2. Optionally delete the per-repository local JSON file(s) under `<workRootBase>/<owner>/<repo>/repairs/<agent>/<catalogId>.json` (rollback plan: remove `<workRootBase>/*/*/repairs/` across all repositories; no down migration needed since no DB schema changed).
 3. Revert the PR commit cleanly with `git revert` if full code removal is desired.
 
 ## Limitations
