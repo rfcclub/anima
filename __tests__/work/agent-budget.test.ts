@@ -39,7 +39,7 @@ function newWork(workId: string, author = "finn"): string {
  * One session cannot spend past the bound it holds (#776 review), so spending a whole grant takes many bounded
  * sessions; this helper models that, exactly as the lane does.
  */
-function spend(workId: string, execMs: number, n: number, startHead?: string): void {
+function spend(workId: string, execMs: number, n: number, startHead?: string, endHead?: string): void {
   let left = execMs;
   for (let round = 0; left > 0 || round === 0; round++) {
     const k = `${n}-${round}`;
@@ -48,8 +48,19 @@ function spend(workId: string, execMs: number, n: number, startHead?: string): v
     if (!reserved.ok) throw new Error(`reserve ${k} refused: ${reserved.reason}`);
     const used = Math.min(left, reserved.session.heldMs);
     store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: used, stopCause: "done" });
+    // The host, not the agent, records the HEAD a session ended on; progress is only ever proven against that
+    // trusted record (#776 review).
+    if (endHead !== undefined) recordEnd(workId, reserved.session.sessionId, endHead);
     left -= used;
   }
+}
+
+/** The host's stop record for a session that ended on `head`: the only HEAD progress may be proven against. */
+function recordEnd(workId: string, sessionId: string, head: string): void {
+  store.recordStop({
+    sessionId, workId, adapter: "loop", stopCause: "done", cessation: "proven", cessationCheck: null,
+    head, status: "", evidence: "unavailable", trusted: true, interrupted: false,
+  });
 }
 
 describe("a work carries no per-work allowance", () => {
@@ -119,7 +130,8 @@ describe("a spent agent budget", () => {
 describe("the automatic grant rule", () => {
   test("progress since the previous grant is granted automatically up to the ceiling", () => {
     const workId = newWork("wbudget00007");
-    spend(workId, store.agentBudget("finn")!.grantedMs, 1, BASE);
+    // The host records the session ending on HEAD, so that is the head progress may be proven against.
+    spend(workId, store.agentBudget("finn")!.grantedMs, 1, BASE, HEAD);
     const request = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
       evidence: { done: "commit abc", left: "more", head: HEAD } })!;
     const decided = store.autoDecideBudgetRequest(request.requestId);
@@ -129,8 +141,9 @@ describe("the automatic grant rule", () => {
   test("the automatic rule stops after autoGrantMax in a row and the next request needs a person", () => {
     const workId = newWork("wbudget00029");
     const ask = (n: number, head: string) => {
-      // Every session records the HEAD it starts from, so each request is proven against a real baseline.
-      spend(workId, Math.max(1, store.agentBudget("finn").remainingMs), n, "0".repeat(40));
+      // Every session records the HEAD it starts from and the HEAD the host saw it end on, so each request is
+      // proven against a real baseline and a real, host-observed end.
+      spend(workId, Math.max(1, store.agentBudget("finn").remainingMs), n, "0".repeat(40), head);
       return store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
         evidence: { done: `commit ${n}`, left: "more", head } })!;
     };
@@ -349,7 +362,7 @@ describe("the production lane files, decides and resumes (#776 review)", () => {
 
   test("an automatic grant made by the reconciler lets the next reservation run without a command", async () => {
     const workId = newWork("wbudget00025");
-    spend(workId, store.agentBudget("finn").grantedMs, 1, BASE);
+    spend(workId, store.agentBudget("finn").grantedMs, 1, BASE, HEAD);
     store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
       evidence: { done: "commit abc", left: "tests", head: HEAD } });
     const reconciler = new Reconciler({
@@ -367,7 +380,7 @@ describe("the production lane files, decides and resumes (#776 review)", () => {
     const workId = newWork("wbudget00028");
     // The real lane path: a session spends the whole grant, and the next reservation is refused with the evidence an
     // agent can show (a head it stopped on), so the store itself files the request.
-    spend(workId, store.agentBudget("finn").grantedMs, 1, BASE);
+    spend(workId, store.agentBudget("finn").grantedMs, 1, BASE, HEAD);
     const refused = store.reserveSession(workId, { jobId: "j2", claimId: "c2",
       evidence: { done: "commit abc", left: "the tests", head: HEAD } });
     expect(refused).toMatchObject({ ok: false, reason: "budget" });
@@ -460,7 +473,7 @@ describe("an automatic grant needs proof of progress since the previous grant (#
 
   test("a first request reporting a head that differs from the recorded one is progress", () => {
     const workId = workWithPullRequest("wbudget00041", BASE);
-    spend(workId, store.agentBudget("finn")!.grantedMs, 1, BASE);
+    spend(workId, store.agentBudget("finn")!.grantedMs, 1, BASE, "c".repeat(40));
     const request = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
       evidence: { done: "commit abc", left: "more", head: "c".repeat(40) } })!;
     expect(store.autoDecideBudgetRequest(request.requestId)).toMatchObject({ status: "granted", grantedBy: "auto" });
@@ -585,7 +598,7 @@ describe("a work never has two open budget requests (#776 review)", () => {
 describe("an estimate is shown to a person, never asked for as budget (#776 review)", () => {
   test("a refusal on an exhausted budget asks for the default grant, not the work's estimate", () => {
     const workId = newWork("wbudget00050");
-    spend(workId, store.agentBudget("finn").grantedMs, 1, BASE);
+    spend(workId, store.agentBudget("finn").grantedMs, 1, BASE, HEAD);
     // The estimate is far above the ceiling: if it were used as the amount asked for, the request could never be
     // granted automatically, and a person would be asked to decide a number the work invented.
     const estimate = store.budget.ceilingMs + 60 * 60_000;
@@ -641,7 +654,8 @@ describe("a refusal is distinguishable from an active request (#776 review)", ()
 
     // A person grants it; the agent runs a bounded session from `before` and stops on a new head.
     store.grantBudgetRequest(behind!.requestId, { grantedBy: "owner", role: "owner" });
-    spend(workId, store.agentBudget("finn").remainingMs, 2, before);
+    // The post-refusal session ends on `after`, recorded by the host.
+    spend(workId, store.agentBudget("finn").remainingMs, 2, before, "d".repeat(40));
 
     // The agent filed nothing behind the grant yet: a fresh request that shows the new head is progress since the
     // refusal, so it is decided on its own evidence and granted, never held back by the older decision.
@@ -707,6 +721,38 @@ describe("a request filed behind a refusal never rides on pre-refusal evidence (
   });
 });
 
+describe("progress is the HEAD the host recorded, never a caller's hash (#776 review)", () => {
+  test("a post-refusal session that ended where it started cannot be cleared by a fabricated head", () => {
+    const workId = newWork("wbudget00070");
+    const before = "a".repeat(40);
+    store.recordPullRequest(workId, { number: 13, head: before, url: "https://example.test/pr/13" });
+    // One session spends the whole grant and the host records it stopping on `after`; the request is refused.
+    spend(workId, store.agentBudget("finn").grantedMs, 1, before, "c".repeat(40));
+    expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2",
+      evidence: { done: "commit", left: "more", head: "c".repeat(40) } })).toMatchObject({ ok: false, reason: "budget" });
+    const [refused] = store.pendingBudgetRequests();
+    store.refuseBudgetRequest(refused!.requestId, { refusedBy: "owner", reason: "not yet" });
+
+    // A person grants, and the agent does run again after the refusal, but commits nothing: the host records that
+    // session ending on the very HEAD it started from.
+    const other = newWork("wbudget00071");
+    const elsewhere = store.requestBudget({ workId: other, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: null, left: null, head: null } });
+    store.grantBudgetRequest(elsewhere.requestId, { grantedBy: "owner", role: "owner" });
+    const opened = store.reserveSession(workId, { jobId: "j3", claimId: "c3", head: before });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    store.closeSession(opened.session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "done" });
+    recordEnd(workId, opened.session.sessionId, before);
+
+    // Naming an unrelated hash clears nothing: progress is the HEAD the host observed, never a caller's hash.
+    const fabricated = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "commit xyz", left: "more", head: "e".repeat(40) } });
+    expect(fabricated.needsPerson).toBe(true);
+    expect(store.autoDecideBudgetRequest(fabricated.requestId)).toMatchObject({ status: "pending", needsPerson: true });
+  });
+});
+
 describe("progress is proven against the HEAD the session started from (#776 review)", () => {
   /** A store whose whole grant is one session's bound, so one bounded session spends it. */
   function smallStore() {
@@ -736,6 +782,22 @@ describe("progress is proven against the HEAD the session started from (#776 rev
     }
   });
 
+  test("a session that ended where it started is not progress, whatever head the request names", () => {
+    const workId = newWork("wbudget00069");
+    const start = "b".repeat(40);
+    // One bounded session runs from `start`, commits nothing, and the host records it ending on `start`.
+    const opened = store.reserveSession(workId, { jobId: "j1", claimId: "c1", head: start });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    store.closeSession(opened.session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "done" });
+    recordEnd(workId, opened.session.sessionId, start);
+
+    // An unrelated hash is a claim nobody verified: no ended session stopped on it, so it proves nothing.
+    const fabricated = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "commit xyz", left: "more", head: "e".repeat(40) } })!;
+    expect(store.autoDecideBudgetRequest(fabricated.requestId)).toMatchObject({ status: "pending", needsPerson: true });
+  });
+
   test("a commit on top of the starting HEAD is progress", () => {
     const small = smallStore();
     try {
@@ -745,6 +807,10 @@ describe("progress is proven against the HEAD the session started from (#776 rev
       expect(first.ok).toBe(true);
       if (!first.ok) return;
       small.closeSession(first.session.sessionId, { iterations: 1, execMs: first.session.heldMs, stopCause: "done" });
+      // The host records the session ending on the commit it made: that is the head progress is proven against.
+      small.recordStop({ sessionId: first.session.sessionId, workId, adapter: "loop", stopCause: "done",
+        cessation: "proven", cessationCheck: null, head: "c".repeat(40), status: "", evidence: "unavailable",
+        trusted: true, interrupted: false });
 
       const moved = small.requestBudget({ workId, agent: "finn", requestedMs: SESSION_WALL,
         evidence: { done: "commit abc", left: "more", head: "c".repeat(40) } })!;

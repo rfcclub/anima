@@ -1035,23 +1035,31 @@ export class WorkStore {
   }
 
   /**
-   * Whether a session that started after `afterSeq` and has already ended shows a new HEAD: the evidence's HEAD
-   * differs from the HEAD that session started from. A session that is only reserved proves nothing, and an unknown
-   * starting HEAD proves nothing either (rfcclub/anima#776 review).
+   * Whether a session that started after `afterSeq` has already ended on the very HEAD the request shows.
+   *
+   * The evidence must be the HEAD the host itself recorded when that session ended (its trusted stop record), never a
+   * hash the caller chose: any different hash is a claim nobody verified, and a session that ended where it started
+   * moved nothing. A session that is only reserved, an untrusted or missing stop record, and an unknown starting HEAD
+   * all prove nothing either, so they never count as progress (rfcclub/anima#776 review).
    */
   private endedSessionShowsProgressSince(workId: string, afterSeq: number, head: string | null): boolean {
     const shown = head?.toLowerCase() ?? null;
     if (!shown) return false;
-    const baseline = this.endedSessionStartHead(workId, afterSeq);
-    return baseline !== null && baseline !== shown;
+    const ended = this.endedSessionSince(workId, afterSeq);
+    if (!ended) return false;
+    const { startHead, endHead } = ended;
+    return startHead !== null && endHead !== null && endHead !== startHead && shown === endHead;
   }
 
   /**
-   * The HEAD the work's latest *ended* session started from, considering only sessions reserved at or after
-   * `afterSeq`; null when no such session ended or its starting HEAD was never recorded. A session that is still
-   * open is skipped: its reservation is not evidence of anything it has not shown yet (rfcclub/anima#776 review).
+   * The latest session reserved at or after `afterSeq` that has already ended, with the HEAD it started from and the
+   * HEAD the host recorded it ended on (its trusted stop record); null when no such session ended.
+   *
+   * A session that is still open is skipped: its reservation is not evidence of anything it has not shown yet. The
+   * ending HEAD is read from the stop record, never from what a caller reports, so a request cannot invent progress
+   * by naming an unrelated commit (rfcclub/anima#776 review).
    */
-  private endedSessionStartHead(workId: string, afterSeq = 0): string | null {
+  private endedSessionSince(workId: string, afterSeq = 0): { startHead: string | null; endHead: string | null } | null {
     const events = this.listEvents(workId);
     const closed = new Map<number, number>();
     for (const event of events) {
@@ -1059,7 +1067,8 @@ export class WorkStore {
       const no = (event.detail as { no?: unknown } | null)?.no;
       if (typeof no === "number" && !closed.has(no)) closed.set(no, event.seq);
     }
-    let baseline: string | null = null;
+    const sessions = new Map(this.listSessions(workId).map((s) => [s.no, s.sessionId]));
+    let latest: { startHead: string | null; endHead: string | null } | null = null;
     for (const event of events) {
       if (event.kind !== "session-reserved" || event.seq <= afterSeq) continue;
       const detail = event.detail as { no?: unknown; startHead?: string | null } | null;
@@ -1067,9 +1076,23 @@ export class WorkStore {
       if (typeof no !== "number") continue;
       const closedAt = closed.get(no);
       if (closedAt === undefined || closedAt <= event.seq) continue;
-      baseline = detail?.startHead?.toLowerCase() ?? null;
+      const sessionId = sessions.get(no);
+      latest = {
+        startHead: detail?.startHead?.toLowerCase() ?? null,
+        endHead: sessionId ? this.trustedEndHead(sessionId) : null,
+      };
     }
-    return baseline;
+    return latest;
+  }
+
+  /**
+   * The HEAD a session was recorded as ending on, from its stop record. Only a trusted, observed HEAD counts: a
+   * marker such as `unknown` or `untrusted`, an interrupted record, and a missing record all prove nothing.
+   */
+  private trustedEndHead(sessionId: string): string | null {
+    const stop = this.getStop(sessionId);
+    if (!stop || !stop.trusted || stop.interrupted) return null;
+    return /^[0-9a-f]{40}$/i.test(stop.head) ? stop.head.toLowerCase() : null;
   }
 
   /**
@@ -1191,35 +1214,32 @@ export class WorkStore {
   }
 
   /**
-   * Progress since the previous grant: a head the agent stopped on that differs from the head it started from.
+   * Progress since the previous grant: a HEAD the host recorded when a session ended, which differs from the HEAD that
+   * session started from and from the head the previous grant reported.
    *
-   * With a previous grant the baseline is the head that granted request reported. Without one the baseline is the
-   * tree's own HEAD when this work's last session was reserved (`startHead`), because that is the only head a grant is
-   * known to predate. The pull request head is never that baseline: a work without a pull request records none, and a
+   * The reported HEAD must be one the host itself observed at a session end (its trusted stop record) and must be the
+   * work's latest such end: a commit hash the caller chose proves nothing, and a session that ended where it started
+   * moved nothing. With a previous grant the baseline is the head that granted request reported; without one it is
+   * the tree's own HEAD when that session was reserved (`startHead`), because that is the only head a grant is known
+   * to predate. The pull request head is never that baseline: a work without a pull request records none, and a
    * no-commit session there would report its unchanged base HEAD and be mistaken for progress (rfcclub/anima#776
-   * review). A work that reserved no starting HEAD proves nothing either, so a first request with no baseline goes to a
-   * person rather than being granted on a head that may predate the agent's grant. Without a head on the evidence
-   * nothing is claimed either way.
+   * review). A work that recorded no baseline proves nothing either, so such a request goes to a person rather than
+   * being granted on a head that may predate the agent's grant.
    */
   private requestShowsProgress(request: BudgetRequest): boolean {
     const head = request.evidence.head?.toLowerCase() ?? null;
     if (!head) return false;
+    // Only a HEAD the host recorded at a session end counts, and only when that session moved (#776 review).
+    const ended = this.endedSessionSince(request.workId, 0);
+    if (!ended || ended.endHead === null || ended.endHead !== head) return false;
+    if (ended.startHead === null || ended.startHead === head) return false;
     const previous = this.db.query(
       "SELECT evidence_json FROM budget_requests WHERE work_id = ? AND status = 'granted' AND rowid < (SELECT rowid FROM budget_requests WHERE request_id = ?) ORDER BY rowid DESC LIMIT 1",
     ).get(request.workId, request.requestId) as { evidence_json: string } | null;
-    if (previous) {
-      // A granted request that reported no head proves nothing to compare against, so it is not progress either.
-      const priorHead = (JSON.parse(previous.evidence_json) as BudgetEvidence).head?.toLowerCase() ?? null;
-      return priorHead !== null && priorHead !== head;
-    }
-    const reserved = this.db.query(
-      "SELECT detail_json FROM work_events WHERE work_id = ? AND kind = 'session-reserved' ORDER BY seq DESC LIMIT 1",
-    ).get(request.workId) as { detail_json: string } | null;
-    if (!reserved) return false;
-    // The tree's starting HEAD, never the pull request head: without it the baseline is unknown, and an unknown
-    // baseline is unproven rather than progress (#776 review).
-    const baselineHead = ((JSON.parse(reserved.detail_json) as { startHead?: string | null }).startHead ?? null)?.toLowerCase() ?? null;
-    return baselineHead !== null && baselineHead !== head;
+    if (!previous) return true;
+    // A granted request that reported no head proves nothing to compare against, so it is not progress either.
+    const priorHead = (JSON.parse(previous.evidence_json) as BudgetEvidence).head?.toLowerCase() ?? null;
+    return priorHead !== null && priorHead !== head;
   }
 
   /**
