@@ -27,8 +27,6 @@ export const INTENT_QUORUM = 2;
 
 /** One reviewer's own approval record: `<!-- anima-approval:<revision> -->`, authored by that reviewer. */
 const APPROVAL_RECORD = /<!--\s*anima-approval:([0-9a-f]+)\s*-->/g;
-/** One reviewer's own "not ready" record for a revision: `<!-- anima-objection:<revision> -->`. */
-const OBJECTION_RECORD = /<!--\s*anima-objection:([0-9a-f]+)\s*-->/g;
 const LEGACY_APPROVAL_BY = /<!--\s*anima-review-approval:([0-9a-f]+)\s+by:(\S+)\s*-->/g;
 
 /** Hidden marker the tool appends to an intent-review verdict comment: which revision it was written for. */
