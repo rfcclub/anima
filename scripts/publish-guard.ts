@@ -203,12 +203,23 @@ export function runGuard(opts: GuardOptions): Finding[] {
   }
 
   // helper: scan content of every revision with git grep; returns unique "path:line:text" hits (revision stripped)
-  const grepAll = (flags: string[], pattern: string, stdinPatterns?: string, locale?: string, binary = false): string[] => {
+  // keyed: keep the revision in the key instead, as "<rev>:<path>...", for callers that compare the same path in
+  // different revisions. git grep prints a bare path when a call scans exactly one revision, so that case is keyed
+  // with the revision explicitly and the two calls below always produce comparable keys.
+  const grepAll = (flags: string[], pattern: string, stdinPatterns?: string, locale?: string, binary = false, keyed = false): string[] => {
     const hits = new Set<string>();
     for (let i = 0; i < scanRevs.length; i += 100) {
       const chunk = scanRevs.slice(i, i + 100);
       const args = ["grep", binary ? "-a" : "-I", ...flags, ...(stdinPatterns !== undefined ? ["-f", "-"] : ["-e", pattern]), ...chunk, "--", ":!node_modules"];
-      for (const l of git(repo, args, { input: stdinPatterns, okCodes: [0, 1], locale }).out.split("\n").filter(Boolean)) hits.add(l.replace(/^(HEAD|[0-9a-f]{40}):/, ""));
+      for (const l of git(repo, args, { input: stdinPatterns, okCodes: [0, 1], locale }).out.split("\n").filter(Boolean)) {
+        if (!keyed) hits.add(l.replace(/^(HEAD|[0-9a-f]{40}):/, ""));
+        else if (chunk.length === 1) {
+          // git grep already prefixes "<rev>:<path>" when the call scans exactly one revision; prepend only when it did not,
+          // so the key stays "<rev>:<path>" and the path survives as a bare path after the revision is stripped.
+          const rev = chunk[0]!;
+          hits.add(l.startsWith(rev + ":") ? l : rev + ":" + l);
+        } else hits.add(l);
+      }
     }
     return [...hits];
   };
@@ -228,10 +239,13 @@ export function runGuard(opts: GuardOptions): Finding[] {
   }
 
   // 3a. binary files are published as they are, so the privacy rules apply to them too (git grep -I skips them). Only the files that
-  // match in binary mode and not in text mode are reported here; the text pass above already covers the rest.
+  // match in binary mode and not in text mode are reported here; the text pass above already covers the rest. The comparison is per
+  // revision: a path that is text in one commit and binary in another must not lose the binary commit's matches, which is exactly
+  // what comparing bare paths did (a later text commit holding only benign matches silenced an older leak).
   const binaryOnly = (pattern: string): string[] => {
-    const text = new Set(grepAll(["-lE"], pattern));
-    return grepAll(["-lE"], pattern, undefined, undefined, true).filter((p) => !text.has(p));
+    const text = new Set(grepAll(["-lE"], pattern, undefined, undefined, false, true));
+    const binaryHits = grepAll(["-lE"], pattern, undefined, undefined, true, true).filter((p) => !text.has(p));
+    return [...new Set(binaryHits.map((p) => p.replace(/^(HEAD|[0-9a-f]{40}):/, "")))];
   };
   for (const p of binaryOnly(HOME_PATH)) add("error", "home-path", p, "absolute path of a real user directory inside a binary file");
   for (const p of binaryOnly("[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}")) add("error", "email", p, "an email-shaped string inside a binary file (cannot be inspected; remove it or list the file in .publish-guard-allow with a reason)");
