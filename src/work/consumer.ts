@@ -10,7 +10,7 @@
  */
 
 import { mkdirSync } from "node:fs";
-import { LeaseLostError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
+import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
 import { issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
@@ -436,7 +436,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           leaseLost = true;
           round.leaseLost = true;
           controller.abort();
-        } else if (error instanceof HeartbeatUnanswered) {
+        } else if (error instanceof HeartbeatUnanswered || error instanceof MeshJobsTimeoutError) {
           // Whether the lease still holds is unknown: stop writing, as for a lost lease.
           leaseLost = true;
           round.leaseLost = true;

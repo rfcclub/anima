@@ -186,12 +186,13 @@ export class MeshJobConsumer {
     // backs off, so a later tick can revisit the same prefix until drained or filtered gateway-side.
     const scanBudgetMs = Math.max(1, Math.min(this.options.heartbeatMs, 5_000));
     const scanDeadline = scanStart + scanBudgetMs;
-    const withDeadline = async <T>(promise: Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false }> => {
+    const handbackMs = Math.max(50, Math.min(scanBudgetMs, 2_000));
+    const withDeadline = async <T>(fn: () => Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false }> => {
       if (ms <= 0) return { ok: false };
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         return await Promise.race([
-          promise.then((value) => ({ ok: true as const, value })),
+          fn().then((value) => ({ ok: true as const, value })),
           new Promise<{ ok: false }>((resolve) => {
             timer = setTimeout(() => resolve({ ok: false }), ms);
           }),
@@ -218,8 +219,7 @@ export class MeshJobConsumer {
       }
       // Release in parallel with a bounded deadline so a stalled handback cannot delay a selected revise
       // past the lookahead budget; any unfinished release falls back to gateway lease expiry.
-      const handbackMs = Math.max(50, Math.min(scanBudgetMs, 2_000));
-      await withDeadline(Promise.allSettled(claims.map((c) => releaseOne(c))), handbackMs);
+      await withDeadline(() => Promise.allSettled(claims.map((c) => releaseOne(c))), handbackMs);
       return claims.length;
     };
     try {
@@ -231,21 +231,21 @@ export class MeshJobConsumer {
           return;
         }
         const pendingRes = deferred.length > 0
-          ? await withDeadline(worker.jobs.pending(), remaining)
+          ? await withDeadline(() => worker.jobs.pending(), remaining)
           : { ok: true as const, value: await worker.jobs.pending() };
         if (!pendingRes.ok || pendingRes.value <= 0) {
           if (!pendingRes.ok) this.log("info", "mesh job defer scan timed out on pending", { agent: worker.agent, deferred: deferred.length });
           await releaseDeferred(true);
           return;
         }
-        const claimPromise = worker.jobs.claim();
+        let claimPromise: Promise<MeshClaim | null> | null = null;
         const claimRes = deferred.length > 0
-          ? await withDeadline(claimPromise, scanDeadline - monoNow())
-          : { ok: true as const, value: await claimPromise };
+          ? await withDeadline(() => { claimPromise = worker.jobs.claim(); return claimPromise; }, scanDeadline - monoNow())
+          : { ok: true as const, value: await worker.jobs.claim() };
         if (!claimRes.ok) {
           // If the claim succeeded server-side after client timeout, release it best-effort when it arrives;
           // otherwise its slot expires at the gateway lease deadline.
-          void claimPromise.then((late) => { if (late) void releaseOne(late); }, () => {});
+          if (claimPromise) void (claimPromise as Promise<MeshClaim | null>).then((late) => { if (late) void releaseOne(late); }, () => {});
           this.log("info", "mesh job defer scan timed out on claim", { agent: worker.agent, deferred: deferred.length });
           await releaseDeferred(true);
           return;
@@ -261,7 +261,7 @@ export class MeshJobConsumer {
         let job: MeshJob;
         try {
           const jobRes = deferred.length > 0
-            ? await withDeadline(worker.jobs.getJob(claim.jobId), scanDeadline - monoNow())
+            ? await withDeadline(() => worker.jobs.getJob(claim.jobId), scanDeadline - monoNow())
             : { ok: true as const, value: await worker.jobs.getJob(claim.jobId) };
           if (!jobRes.ok) {
             inFlightClaim = null;
@@ -314,10 +314,10 @@ export class MeshJobConsumer {
         if (releasedCount > 0) {
           // Revalidate the selected claim's lease after deferred handback before executing.
           try {
-            const hbRes = await withDeadline(worker.jobs.heartbeat(claim.id), Math.max(50, Math.min(scanBudgetMs, 2_000)));
+            const hbRes = await withDeadline(() => worker.jobs.heartbeat(claim.id), handbackMs);
             if (!hbRes.ok) {
               this.log("error", "mesh job lease revalidation timed out", { agent: worker.agent, claimId: claim.id });
-              await releaseOne(claim);
+              await withDeadline(() => releaseOne(claim), handbackMs);
               return;
             }
           } catch (error) {
@@ -326,7 +326,7 @@ export class MeshJobConsumer {
               return;
             }
             this.log("error", "mesh job lease revalidation failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
-            await releaseOne(claim);
+            await withDeadline(() => releaseOne(claim), handbackMs);
             return;
           }
         }

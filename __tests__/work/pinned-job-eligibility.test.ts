@@ -1178,4 +1178,58 @@ describe("work-pinned-job-eligibility (#716)", () => {
     await consumer2.tick();
     expect(ran2).toEqual([]);
   });
+
+  test("ordinary start-work aborts as lease-lost when client heartbeat hits MeshJobsTimeoutError (#793 P1-b)", async () => {
+    const { MeshJobsClient } = await import("../../src/mesh-jobs/client");
+    const body = "ordinary issue 995";
+    const digest = issueDigest(body);
+    const cfg = loadWorkConfig({ workRoot: join(dir, "works-hb-timeout"), author: "europa" });
+
+    let signalAborted = false;
+    const executor: Executor = {
+      ready: async () => ({ ok: true }),
+      runSession: async (input): Promise<ExecutionResult> => {
+        await new Promise<void>((resolve) => {
+          if (input.signal.aborted) { signalAborted = true; resolve(); return; }
+          input.signal.addEventListener("abort", () => { signalAborted = true; resolve(); }, { once: true });
+          setTimeout(resolve, 400);
+        });
+        return { stopCause: signalAborted ? "aborted" : "max_reached", iterations: 1, execMs: 10, finalText: "", outputChars: 0 };
+      },
+    };
+    const handler = createWorkHandler({
+      store,
+      executor,
+      github: {
+        issue: async () => ({ title: "Issue 995", body }),
+        pullRequest: async () => { throw new Error("unused"); },
+        diff: async () => "",
+        reviews: async () => [],
+      },
+      config: cfg,
+      heartbeatMs: 30,
+      heartbeatTimeoutMs: 60_000, // watchdog is much longer than client timeout (40ms)
+    });
+
+    const stalledFetch: typeof fetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("request aborted")));
+      })) as unknown as typeof fetch;
+    const client = new MeshJobsClient("http://127.0.0.1:1", () => "cap-test", stalledFetch, 40);
+
+    const claim: MeshClaim = {
+      id: "claim-hb-1", jobId: "job-hb-1", worker: "europa@anima",
+      state: "active", leaseExpiresAt: Date.now() + 60_000, evidenceRef: null,
+    };
+    const job: MeshJob = {
+      id: "job-hb-1", enqueuer: "europa@anima", type: "start-work",
+      target: { repo: "rfcclub/anima", kind: "issue", number: 995 },
+      slots: 1, expiresAt: Date.now() + 60_000, state: "queued", createdAt: 1,
+      workRef: `w9950000001.${digest}`,
+    };
+
+    const outcome = await handler.run({ worker: "europa", claim, job, jobs: client });
+    expect(signalAborted).toBe(true);
+    expect(outcome).toEqual({ kind: "lease-lost" });
+  });
 });

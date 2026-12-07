@@ -87,7 +87,31 @@ describe("MeshJobsClient", () => {
       })) as unknown as typeof fetch;
     const bounded = new MeshJobsClient("http://127.0.0.1:1", () => CAP, stalledFetch, 50);
     const t0 = Date.now();
-    await expect(bounded.pending()).rejects.toThrow(/aborted/i);
+    await expect(bounded.pending()).rejects.toThrow(/timed out|aborted/i);
     expect(Date.now() - t0).toBeLessThan(1_000);
+  });
+
+  test("times out when 2xx headers arrive immediately but response body stalls on a real localhost server (#793 P1-a)", async () => {
+    let releaseStream: (() => void) | null = null;
+    next["/jobs/pending"] = () => new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("{\"count\":"));
+          releaseStream = () => { try { controller.close(); } catch { /* ignore */ } };
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+    const bounded = new MeshJobsClient(`http://127.0.0.1:${server.port}`, () => CAP, fetch, 100);
+    const t0 = Date.now();
+    try {
+      await expect(bounded.pending()).rejects.toThrow(/timed out/i);
+      expect(Date.now() - t0).toBeLessThan(600);
+    } finally {
+      releaseStream?.();
+    }
+    // Control: complete body returns normally.
+    next["/jobs/pending"] = () => Response.json({ count: 3 });
+    expect(await bounded.pending()).toBe(3);
   });
 });

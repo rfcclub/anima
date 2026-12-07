@@ -44,6 +44,13 @@ export class MeshJobsOfflineError extends Error {
   constructor() { super("mesh jobs worker is not online in Mesh"); }
 }
 
+/** Per-request client timeout expired before headers and body finished. */
+export class MeshJobsTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`mesh jobs gateway request timed out after ${timeoutMs}ms`);
+  }
+}
+
 /** Conservative per-request application timeout so stalled gateway calls cannot hang a worker tick. */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 
@@ -98,19 +105,43 @@ export class MeshJobsClient {
     if (body !== undefined) headers["content-type"] = "application/json";
     const bounded = Number.isFinite(this.requestTimeoutMs) && this.requestTimeoutMs > 0;
     const controller = bounded ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), this.requestTimeoutMs) : null;
+    let timedOut = false;
+    let onAbortReject: ((err: Error) => void) | null = null;
+    const abortRace = controller
+      ? new Promise<never>((_, reject) => { onAbortReject = reject; })
+      : null;
+    const timer = controller ? setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      onAbortReject?.(new MeshJobsTimeoutError(this.requestTimeoutMs));
+    }, this.requestTimeoutMs) : null;
     try {
-      const response = await this.fetchImpl(`${this.gatewayUrl}${path}`, {
-        method,
-        headers,
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        ...(controller ? { signal: controller.signal } : {}),
-      });
+      const response = await (abortRace
+        ? Promise.race([
+            this.fetchImpl(`${this.gatewayUrl}${path}`, {
+              method,
+              headers,
+              ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+              signal: controller!.signal,
+            }),
+            abortRace,
+          ])
+        : this.fetchImpl(`${this.gatewayUrl}${path}`, {
+            method,
+            headers,
+            ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+          }));
       if (response.status === 204) return null;
-      if (response.ok) return response.json();
-      const detail = (await response.text().catch(() => "")).slice(0, 200).split(capability).join("[redacted]");
+      if (response.ok) {
+        return await (abortRace ? Promise.race([response.json(), abortRace]) : response.json());
+      }
+      const rawText = await (abortRace ? Promise.race([response.text().catch(() => ""), abortRace]) : response.text().catch(() => ""));
+      const detail = rawText.slice(0, 200).split(capability).join("[redacted]");
       if (response.status === 409) throw new LeaseLostError(409, detail);
       throw new MeshJobsHttpError(response.status, detail);
+    } catch (error) {
+      if (timedOut) throw new MeshJobsTimeoutError(this.requestTimeoutMs);
+      throw error;
     } finally {
       if (timer) clearTimeout(timer);
     }
