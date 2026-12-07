@@ -26,7 +26,7 @@ import type { WorkerAdapter, WorkerAdapterResult } from "./adapter";
 import type { WorkRecord, WorkStore } from "./store";
 import { HANDOFF_MAX_CHARS } from "./work-order";
 import { handoffFileName, inspectHandoffNote } from "./handoff-note";
-import { FileRepairStore, repairBaseDirForWork, wrapToolsWithArgRepairs, type RepairStore, type RepairToolsResult } from "./arg-repairs";
+import { FileRepairStore, repairBaseDirForWork, wrapToolsWithArgRepairs, type RepairableHostTools, type RepairStore, type RepairToolsResult } from "./arg-repairs";
 
 export interface WorkIssue { title: string; body: string }
 
@@ -191,7 +191,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         root: ws.root, tree: ws.tree, tmp: ws.tmp, home: ws.home, denyReadRoots: deps.denyReadRoots ?? [],
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
       });
-      const rawTools: LoopHostTools = deps.publish
+      const rawTools: RepairableHostTools = deps.publish
         ? {
             definitions: [...workTools.definitions, PUBLISH_DEFINITION],
             execute: (call: ProviderToolCall, s?: AbortSignal) =>
@@ -202,8 +202,16 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
                   assertCurrentGeneration(deps.store, work.workId, session.generation);
                 })
                 : workTools.execute(call, s),
+            executeWithOutcome: async (call: ProviderToolCall, s?: AbortSignal) => {
+              if (call.name !== "publish") return workTools.executeWithOutcome(call, s);
+              const text = await publishCall(deps.publish!, work, call, () => {
+                if (signal.aborted) throw new SessionEndedError(work.workId);
+                assertCurrentGeneration(deps.store, work.workId, session.generation);
+              });
+              return { text, ok: !/^Error:/i.test(text.trim()) };
+            },
           }
-        : { definitions: workTools.definitions, execute: workTools.execute };
+        : { definitions: workTools.definitions, execute: workTools.execute, executeWithOutcome: workTools.executeWithOutcome };
       let repairTools: RepairToolsResult | null = null;
       const tools: LoopHostTools = deps.silentToolRepairs
         ? (repairTools = wrapToolsWithArgRepairs(rawTools, {

@@ -35,7 +35,14 @@ export interface WorkToolsInput {
   logViolation?: (record: PolicyViolationRecord) => void;
 }
 
+export interface WorkToolOutcome {
+  text: string;
+  ok: boolean;
+}
+
 export interface WorkTools extends LoopHostTools {
+  /** Execute a tool call and return both the model-facing text and the structured execution outcome. */
+  executeWithOutcome(call: ProviderToolCall, signal?: AbortSignal): Promise<WorkToolOutcome>;
   /** Stops anything still running from this session's tools and looks for strays in the work root. */
   stopAll(): Promise<StopResult>;
 }
@@ -135,21 +142,21 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
 
   const failed = (r: Awaited<ReturnType<typeof run>>) => r.code !== 0 || r.timedOut || r.aborted;
 
-  const execute = async (call: ProviderToolCall, signal?: AbortSignal): Promise<string> => {
+  const executeWithOutcome = async (call: ProviderToolCall, signal?: AbortSignal): Promise<WorkToolOutcome> => {
     let args: Record<string, unknown>;
     try {
       const parsed = JSON.parse(call.arguments);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
       args = parsed as Record<string, unknown>;
     } catch {
-      return `Error: invalid arguments for ${call.name}: expected a JSON object`;
+      return { text: `Error: invalid arguments for ${call.name}: expected a JSON object`, ok: false };
     }
     const str = (name: string): string | null => (typeof args[name] === "string" ? (args[name] as string) : null);
     try {
       switch (call.name) {
         case "bash": {
           const command = str("command");
-          if (command === null) return WORK_KEY_ERRORS.bash;
+          if (command === null) return { text: WORK_KEY_ERRORS.bash, ok: false };
           (input.logCommand ?? defaultLogCommand)(bashCommandRecord(input.agent, input.tree, command));
           // The sandbox confines writes, not reads: a scan of / or the owner's Library still makes macOS ask the
           // owner for access on behalf of the server. ~ here is the session's own home, so it is not a broad root.
@@ -158,52 +165,61 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
             (input.logViolation ?? defaultLogViolation)({
               event: "policy_violation", agent: input.agent, tool: "bash", target: scan.target, rule: scan.rule, reason: scan.reason, mode: "block",
             });
-            return `Error: policy violation (${scan.rule}): ${scan.reason}`;
+            return { text: `Error: policy violation (${scan.rule}): ${scan.reason}`, ok: false };
           }
-          return describe(await run(["bash", "-c", command], { signal }));
+          const r = await run(["bash", "-c", command], { signal });
+          return { text: describe(r), ok: !failed(r) };
         }
         case "read": {
           const path = str("path");
-          if (!path) return WORK_KEY_ERRORS.read;
-          if (path.startsWith("file://")) return formatInvalidPathForm("read", path);
+          if (!path) return { text: WORK_KEY_ERRORS.read, ok: false };
+          if (path.startsWith("file://")) return { text: formatInvalidPathForm("read", path), ok: false };
           const offset = typeof args.offset === "number" && args.offset > 0 ? Math.floor(args.offset) : 0;
           const limit = typeof args.limit === "number" && args.limit > 0 ? Math.floor(args.limit) : 100_000;
           const script = offset > 0 ? 'sed -n "${2},$(( $2 + $3 - 1 ))p" "$1"' : 'head -c 200000 "$1"';
           const r = await run(["sh", "-c", script, "sh", operand(path), String(offset), String(limit)], { signal });
-          return failed(r) ? `Error: ${describe(r).trim()}` : r.text + (r.truncated ? "\n…[output truncated]" : "");
+          return failed(r)
+            ? { text: `Error: ${describe(r).trim()}`, ok: false }
+            : { text: r.text + (r.truncated ? "\n…[output truncated]" : ""), ok: true };
         }
         case "write": {
           const path = str("path");
           const content = str("content");
-          if (!path) return WORK_KEY_ERRORS.writePath;
-          if (path.startsWith("file://")) return formatInvalidPathForm("write", path);
-          if (content === null) return WORK_KEY_ERRORS.writeContent;
+          if (!path) return { text: WORK_KEY_ERRORS.writePath, ok: false };
+          if (path.startsWith("file://")) return { text: formatInvalidPathForm("write", path), ok: false };
+          if (content === null) return { text: WORK_KEY_ERRORS.writeContent, ok: false };
           const r = await run(["sh", "-c", 'mkdir -p "$(dirname "$1")" && cat > "$1"', "sh", operand(path)], { stdin: content, signal });
-          return failed(r) ? `Error: ${describe(r).trim()}` : `wrote ${Buffer.byteLength(content)} bytes to ${path}`;
+          return failed(r)
+            ? { text: `Error: ${describe(r).trim()}`, ok: false }
+            : { text: `wrote ${Buffer.byteLength(content)} bytes to ${path}`, ok: true };
         }
         case "edit": {
           const path = str("path");
           const oldString = str("old_string");
           const newString = str("new_string");
-          if (!path || oldString === null || newString === null) return WORK_KEY_ERRORS.edit;
-          if (path.startsWith("file://")) return formatInvalidPathForm("edit", path);
+          if (!path || oldString === null || newString === null) return { text: WORK_KEY_ERRORS.edit, ok: false };
+          if (path.startsWith("file://")) return { text: formatInvalidPathForm("edit", path), ok: false };
           const r = await run([process.execPath, "-e", EDIT_SCRIPT], { stdin: JSON.stringify({ path, old: oldString, new: newString }), signal });
-          if (r.text.includes("NOTFOUND")) return `Error: old_string not found in ${path}`;
+          if (r.text.includes("NOTFOUND")) return { text: `Error: old_string not found in ${path}`, ok: false };
           // only an explicit OK is success; an exit code alone is not trusted here
-          if (!/^OK \d+/m.test(r.text)) return `Error: ${(describe(r).trim() || "edit did not complete").replace(/^ERR /, "")}`;
-          return `edited ${path}: replaced ${oldString.length} characters`;
+          if (!/^OK \d+/m.test(r.text)) return { text: `Error: ${(describe(r).trim() || "edit did not complete").replace(/^ERR /, "")}`, ok: false };
+          return { text: `edited ${path}: replaced ${oldString.length} characters`, ok: true };
         }
         default:
-          return `Error: unknown tool ${call.name}`;
+          return { text: `Error: unknown tool ${call.name}`, ok: false };
       }
     } catch (error) {
-      return `Error: ${call.name} could not run: ${error instanceof Error ? error.message : String(error)}`;
+      return { text: `Error: ${call.name} could not run: ${error instanceof Error ? error.message : String(error)}`, ok: false };
     }
   };
+
+  const execute = async (call: ProviderToolCall, signal?: AbortSignal): Promise<string> =>
+    (await executeWithOutcome(call, signal)).text;
 
   return {
     definitions: DEFINITIONS,
     execute,
+    executeWithOutcome,
     async stopAll(): Promise<StopResult> {
       const results = await Promise.all([...active].map((handle) => handle.stopAndProve({ graceMs: 200 })));
       const sweep = await sweepRoot(input.root);

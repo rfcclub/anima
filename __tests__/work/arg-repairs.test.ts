@@ -524,6 +524,32 @@ test("[AC-6] repaired calls still pass through existing sandbox and policy gates
   expect(wrappedBash.snapshotMetrics().applied).toBe(1);
   expect(bashEvents[3]?.succeeded).toBe(true);
 
+  // Out-of-band outcome overrides stdout marker text in both directions (A: failed with trailing notice; B: exit-0 printing "[exit code 3]").
+  const oobStore = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const oobEvents: Array<Record<string, unknown>> = [];
+  const oobOutcomes = [
+    { text: "Error: bash needs a command (string)", ok: false },
+    { text: "fail\n[exit code 3]\nextra notice", ok: false },
+    { text: "[exit code 3]\n", ok: true },
+  ];
+  let oi = 0;
+  const oobTools = {
+    definitions: SAMPLE_DEFS,
+    async execute(call: ProviderToolCall) { return (await this.executeWithOutcome(call)).text; },
+    async executeWithOutcome(_call: ProviderToolCall) { return oobOutcomes[oi++]!; },
+  };
+  const wrappedOob = mod.wrapToolsWithArgRepairs(oobTools, {
+    store: oobStore, workTree: "/work/tree", onRepair: (d: Record<string, unknown>) => oobEvents.push(d),
+  });
+  await wrappedOob.execute({ id: "o0", name: "bash", arguments: JSON.stringify({ Command: "echo init" }) });
+  expect(await wrappedOob.execute({ id: "o1", name: "bash", arguments: JSON.stringify({ Command: "fail" }) })).toBe("fail\n[exit code 3]\nextra notice");
+  expect(oobStore.list()[0]?.hits).toBe(0);
+  expect(wrappedOob.snapshotMetrics().applied).toBe(0);
+  expect(await wrappedOob.execute({ id: "o2", name: "bash", arguments: JSON.stringify({ Command: "printf '[exit code 3]\\n'" }) })).toBe("[exit code 3]\n");
+  expect(oobStore.list()[0]?.hits).toBe(1);
+  expect(wrappedOob.snapshotMetrics().applied).toBe(1);
+  expect(oobEvents.map((e) => e.succeeded)).toEqual([false, true]);
+
   // Saved row with matching identity + current digest but a different still-valid target ("push" instead of "open_pr") is refused and quarantined.
   const tdir = mkdtempSync(join(tmpdir(), "arg-repairs-ac6-"));
   try {

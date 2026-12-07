@@ -265,3 +265,42 @@ test("per-repo repair store path matches real WorkStore work.root layout and iso
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("real createWorkTools passes out-of-band bash exit status so stdout '[exit code 3]' on exit 0 is credited while exit 3 is not", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "arg-repairs-oob-")));
+  const root = join(dir, "root");
+  const tree = join(root, "tree");
+  const tmp = join(root, "tmp");
+  const home = join(root, "home");
+  for (const d of [tree, tmp, home]) mkdirSync(d, { recursive: true });
+  const shim = join(dir, "no-sbx.sh");
+  writeFileSync(shim, "#!/bin/sh\nshift 2\nexec \"$@\"\n");
+  chmodSync(shim, 0o755);
+  const workTools = createWorkTools({
+    root, tree, tmp, home, denyReadRoots: [], perCallMs: 5_000, parentEnv: { PATH: process.env.PATH }, binary: shim, logCommand: () => {},
+  });
+  try {
+    const store = new MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+    const events: Array<Record<string, unknown>> = [];
+    const wrapped = wrapToolsWithArgRepairs(workTools, {
+      store, workTree: tree, onRepair: (d) => events.push(d),
+    });
+    // Learn Command -> command
+    await wrapped.execute({ id: "r0", name: "bash", arguments: JSON.stringify({ Command: "true" }) });
+    expect(store.list()).toHaveLength(1);
+    // Case B: real bash exit 0 printing literal "[exit code 3]\n" -> credited!
+    const okMarker = await wrapped.execute({ id: "r1", name: "bash", arguments: JSON.stringify({ Command: "printf '[exit code 3]\\n'" }) });
+    expect(okMarker).toBe("[exit code 3]\n");
+    expect(store.list()[0]?.hits).toBe(1);
+    expect(wrapped.snapshotMetrics().applied).toBe(1);
+    // Case C: real bash exit 3 -> NOT credited!
+    const failExit = await wrapped.execute({ id: "r2", name: "bash", arguments: JSON.stringify({ Command: "exit 3" }) });
+    expect(failExit).toContain("[exit code 3]");
+    expect(store.list()[0]?.hits).toBe(1);
+    expect(wrapped.snapshotMetrics().applied).toBe(1);
+    expect(events.map((e) => e.succeeded)).toEqual([true, false]);
+  } finally {
+    await workTools.stopAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -79,6 +79,16 @@ export interface RepairMetrics {
   bookkeepingErrors: number;
 }
 
+export interface ToolExecutionOutcome {
+  text: string;
+  ok: boolean;
+}
+
+export interface RepairableHostTools extends LoopHostTools {
+  /** Optional out-of-band execution outcome so success/failure never has to be inferred from stdout text. */
+  executeWithOutcome?(call: ProviderToolCall, signal?: AbortSignal): Promise<ToolExecutionOutcome>;
+}
+
 export interface RepairToolsResult extends LoopHostTools {
   snapshotMetrics(): RepairMetrics;
   flushSummary(): RepairMetrics | null;
@@ -672,7 +682,7 @@ export function formatRepairMetrics(metrics: RepairMetrics): string {
  * Wrap `LoopHostTools` with silent, opt-in catalog-argument repairs.
  * Tool definitions remain untouched; repaired calls always pass through `tools.execute`.
  */
-export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepairsOptions): RepairToolsResult {
+export function wrapToolsWithArgRepairs(tools: RepairableHostTools, opts: WrapArgRepairsOptions): RepairToolsResult {
   const now = opts.now ?? (() => new Date());
   const defsByName = new Map<string, ProviderToolDefinition>();
   const digestsByTool = new Map<string, string>();
@@ -752,8 +762,16 @@ export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepai
         const repairedArgs = applyDefectRepair(args, entry);
         if (repairedArgs) {
           const repairedCall: ProviderToolCall = { ...call, arguments: JSON.stringify(repairedArgs) };
-          const result = await tools.execute(repairedCall, signal);
-          const succeeded = isToolCallSuccess(result);
+          let result: string;
+          let succeeded: boolean;
+          if (tools.executeWithOutcome) {
+            const outcome = await tools.executeWithOutcome(repairedCall, signal);
+            result = outcome.text;
+            succeeded = outcome.ok;
+          } else {
+            result = await tools.execute(repairedCall, signal);
+            succeeded = isToolCallSuccess(result);
+          }
           if (succeeded) {
             try {
               opts.store.recordHit(entry.id);
