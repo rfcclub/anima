@@ -29,6 +29,35 @@ const isStrictlyInside = (parentReal: string, childReal: string): boolean => {
   return childReal.startsWith(prefix) && childReal.length > prefix.length;
 };
 
+export interface BoundedManifestIo {
+  readonly fstatSync: (fd: number) => { isFile(): boolean; nlink: number; size: number };
+  readonly readSync: (fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null) => number;
+}
+
+export type BoundedManifestReadResult =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly reason: "manifest-unreadable" | "manifest-hardlinked" | "manifest-too-large" };
+
+/** Reads an already-opened manifest fd with independent fstat pre-check and bounded read loop. */
+export function readBoundedManifest(
+  fd: number,
+  io: BoundedManifestIo = { fstatSync, readSync },
+): BoundedManifestReadResult {
+  const fStat = io.fstatSync(fd);
+  if (!fStat.isFile()) return { ok: false, reason: "manifest-unreadable" };
+  if (fStat.nlink !== 1) return { ok: false, reason: "manifest-hardlinked" };
+  if (fStat.size > MAX_MANIFEST_BYTES) return { ok: false, reason: "manifest-too-large" };
+  const buf = Buffer.allocUnsafe(MAX_MANIFEST_BYTES + 1);
+  let total = 0;
+  while (total < buf.length) {
+    const n = io.readSync(fd, buf, total, buf.length - total, null);
+    if (n === 0) break;
+    total += n;
+  }
+  if (total > MAX_MANIFEST_BYTES) return { ok: false, reason: "manifest-too-large" };
+  return { ok: true, text: buf.subarray(0, total).toString("utf8") };
+}
+
 export function loadEnabledPlugins(opts: LoadPluginsOptions): LoadPluginsResult {
   if (opts.enabled.length === 0) return { loaded: [], skipped: [] };
   const loaded: LoadedPlugin[] = [];
@@ -67,6 +96,8 @@ export function loadEnabledPlugins(opts: LoadPluginsOptions): LoadPluginsResult 
       dirReal = realpathSync(expectedDir);
       if (!statSync(dirReal).isDirectory()) { skip(rawId, "missing-plugin-dir"); continue; }
     } catch { skip(rawId, "missing-plugin-dir"); continue; }
+    // Since rawId passed isSafeId (no separators or ".."), exact equality with join(baseReal, rawId)
+    // enforces strict containment inside baseReal and rejects both external symlinks and sibling aliases.
     if (dirReal !== expectedDir) { skip(rawId, "plugin-dir-outside-root"); continue; }
 
     let rawText: string | null = null;
@@ -78,19 +109,9 @@ export function loadEnabledPlugins(opts: LoadPluginsOptions): LoadPluginsResult 
       continue;
     }
     try {
-      const fStat = fstatSync(fd);
-      if (!fStat.isFile()) { skip(rawId, "manifest-unreadable"); continue; }
-      if (fStat.nlink !== 1) { skip(rawId, "manifest-hardlinked"); continue; }
-      if (fStat.size > MAX_MANIFEST_BYTES) { skip(rawId, "manifest-too-large"); continue; }
-      const buf = Buffer.allocUnsafe(MAX_MANIFEST_BYTES + 1);
-      let total = 0;
-      while (total < buf.length) {
-        const n = readSync(fd, buf, total, buf.length - total, null);
-        if (n === 0) break;
-        total += n;
-      }
-      if (total > MAX_MANIFEST_BYTES) { skip(rawId, "manifest-too-large"); continue; }
-      rawText = buf.subarray(0, total).toString("utf8");
+      const readRes = readBoundedManifest(fd);
+      if (!readRes.ok) { skip(rawId, readRes.reason); continue; }
+      rawText = readRes.text;
     } catch { skip(rawId, "manifest-unreadable"); continue; }
     finally { closeSync(fd); }
     const parsed = parsePluginManifest(rawText, rawId);
