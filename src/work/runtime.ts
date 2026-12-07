@@ -92,12 +92,10 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       ...(config.repoBases ? { repoBases: config.repoBases } : {}),
       authorActorByAgent: authorActorsByAgent(config),
       authorMeshIds: [config.authorMeshId, ...(config.extraAuthors ?? []).map((extra) => extra.meshId)],
-      ...((config.extraAuthors ?? []).length > 0 ? {
-        authorMeshIdByAgent: {
-          [config.author]: config.authorMeshId,
-          ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
-        },
-      } : {}),
+      authorMeshIdByAgent: {
+        [config.author]: config.authorMeshId,
+        ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
+      },
       reviewers: config.reviewers,
       externalReviewers: config.externalReviewers,
       ...(config.ownerMeshId ? { ownerMeshId: config.ownerMeshId } : {}),

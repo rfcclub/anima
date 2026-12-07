@@ -217,10 +217,11 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
 
       const existing = store.getWork(ref.workId);
-      // Another listed author owns this work: leave the job for it. Failing it would end a live work.
+      // Another listed author owns this work: report this worker's claim failed so Mesh never offers this
+      // job to this worker again while leaving the job queued for its pinned author (rfcclub/anima#716).
       if (existing && existing.author !== worker && authors.has(existing.author)) {
         log("info", "work job is pinned to another author", { agent: worker, workId: existing.workId, claimId: claim.id });
-        return { kind: "release" };
+        return { kind: "report", report: { outcome: "failed" }, retryClaim: true };
       }
       let work: WorkRecord;
       if (existing) {

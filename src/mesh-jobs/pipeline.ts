@@ -163,7 +163,7 @@ export function buildStartWorkJob(input: StartWorkJobInput): Record<string, unkn
     type: "start-work",
     target: { repo: input.repo, kind: "issue", number: input.issue },
     slots: 1,
-    eligible: [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
+    eligible: input.workId ? [input.authorMeshId] : [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
     priority: input.priority ?? -10,
     workRef: `${input.workId ?? `w${randomBytes(5).toString("hex")}`}.${input.digest}`,
     expiresAt: input.now + DAY_MS,
@@ -265,6 +265,15 @@ async function startJobIsDead(
 
 const REDISPATCH_EVENT = "start-job-redispatched";
 
+/** The mesh ID of the author a work is pinned to, or null if it cannot be resolved (rfcclub/anima#716). */
+function resolveAuthorMeshId(work: MeshJobsWorkConfig, agent: string): string | null {
+  const id = agent === work.author
+    ? work.authorMeshId
+    : work.extraAuthors?.find((author) => author.agent === agent)?.meshId;
+  const trimmed = id?.trim();
+  return trimmed ? trimmed : null;
+}
+
 /**
  * A work that was created for a start job but never ran (`queued`, no session) is orphaned when that job expires
  * unclaimed: the work stays queued and every later poll skips the issue. Returns true when the issue is handled here
@@ -282,9 +291,7 @@ async function recoverQueuedWork(
   }
   const attempts = listEvents.call(store, record.workId).filter((event) => event.kind === REDISPATCH_EVENT).length;
   const max = config.maxStartRedispatch ?? 2;
-  const authorMeshId = record.author === work.author
-    ? work.authorMeshId
-    : work.extraAuthors?.find((author) => author.agent === record.author)?.meshId;
+  const authorMeshId = resolveAuthorMeshId(work, record.author);
   if (!authorMeshId) {
     log("error", "start job recovery skipped: work author has no mesh ID", { repo, issue, workId: record.workId });
     return false;
@@ -379,9 +386,7 @@ async function recoverCheckpointedWork(
   const { store, mesh, config, work, log } = deps;
   if (!store.listEvents || !store.appendEvent || !store.setState || !store.latestEndedSession || !mesh.getJob ||
       (record.state === "blocked" && !store.continueAfterLimit)) return false;
-  const authorMeshId = record.author === work.author
-    ? work.authorMeshId
-    : work.extraAuthors?.find((author) => author.agent === record.author)?.meshId;
+  const authorMeshId = resolveAuthorMeshId(work, record.author);
   if (!authorMeshId) {
     log("error", "checkpoint recovery skipped: work author has no mesh ID", { repo, issue, workId: record.workId });
     return false;

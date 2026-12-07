@@ -17,7 +17,7 @@ export interface JobsPort {
 
 /** What a work handler decided about a claimed start-work or revise job. */
 export type WorkOutcome =
-  | { kind: "report"; report: MeshJobReport }
+  | { kind: "report"; report: MeshJobReport; retryClaim?: boolean }
   | { kind: "release" }
   | { kind: "lease-lost" };
 
@@ -168,12 +168,17 @@ export class MeshJobConsumer {
     if (this.now() < (this.cooldownUntil.get(worker.agent) ?? 0)) return;
     this.busy.add(worker.agent);
     try {
-      if ((await worker.jobs.pending()) <= 0) return;
-      const claim = await worker.jobs.claim();
-      if (!claim) return;
-      const claimedAt = this.now();
-      this.log("info", "mesh job claimed", { agent: worker.agent, jobId: claim.jobId, claimId: claim.id });
-      await this.runClaim(worker, claim, claimedAt);
+      const seenJobIds = new Set<string>();
+      for (let tries = 0; tries < 64; tries += 1) {
+        if ((await worker.jobs.pending()) <= 0) return;
+        const claim = await worker.jobs.claim();
+        if (!claim) return;
+        const claimedAt = this.now();
+        this.log("info", "mesh job claimed", { agent: worker.agent, jobId: claim.jobId, claimId: claim.id });
+        const retryNext = await this.runClaim(worker, claim, claimedAt);
+        if (!retryNext || seenJobIds.has(claim.jobId)) return;
+        seenJobIds.add(claim.jobId);
+      }
     } catch (error) {
       this.log("error", "mesh job tick failed", { agent: worker.agent, error: errorText(error) });
     } finally {
@@ -181,23 +186,22 @@ export class MeshJobConsumer {
     }
   }
 
-  private async runClaim(worker: Worker, claim: MeshClaim, claimedAt: number): Promise<void> {
+  private async runClaim(worker: Worker, claim: MeshClaim, claimedAt: number): Promise<boolean> {
     let report: MeshJobReport;
     try {
       const job = await worker.jobs.getJob(claim.jobId);
       if (job.type === "start-work" || job.type === "revise") {
-        await this.runWorkClaim(worker, claim, job);
-        return;
+        return await this.runWorkClaim(worker, claim, job);
       }
       const outcome = job.type === "review-intent"
         ? await this.runIntentReview(worker, claim, job, claimedAt)
         : await this.runReview(worker, claim, job, claimedAt);
-      if (outcome === "lease-lost") return;
+      if (outcome === "lease-lost") return false;
       report = outcome;
     } catch (error) {
       if (error instanceof LeaseLostError) {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
-        return;
+        return false;
       }
       this.log("error", "mesh job failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
       report = { outcome: "failed" };
@@ -208,13 +212,14 @@ export class MeshJobConsumer {
     } catch (error) {
       this.log("error", "mesh job report failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
     }
+    return false;
   }
 
-  private async runWorkClaim(worker: Worker, claim: MeshClaim, job: MeshJob): Promise<void> {
+  private async runWorkClaim(worker: Worker, claim: MeshClaim, job: MeshJob): Promise<boolean> {
     if (!this.options.work) {
       this.log("info", "mesh work job handed back: work jobs are not enabled here", { agent: worker.agent, claimId: claim.id });
       await this.handBack(worker, claim);
-      return;
+      return false;
     }
     let outcome: WorkOutcome;
     try {
@@ -222,21 +227,23 @@ export class MeshJobConsumer {
     } catch (error) {
       if (error instanceof LeaseLostError) {
         this.log("info", "mesh work lease lost", { agent: worker.agent, claimId: claim.id });
-        return;
+        return false;
       }
       this.log("error", "mesh work job failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
       outcome = { kind: "report", report: { outcome: "failed" } };
     }
-    if (outcome.kind === "lease-lost") return;
+    if (outcome.kind === "lease-lost") return false;
     if (outcome.kind === "release") {
       await this.handBack(worker, claim);
-      return;
+      return false;
     }
     try {
       await worker.jobs.report(claim.id, outcome.report);
       this.log("info", "mesh job reported", { agent: worker.agent, claimId: claim.id, outcome: outcome.report.outcome });
+      return outcome.retryClaim === true;
     } catch (error) {
       this.log("error", "mesh job report failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
+      return false;
     }
   }
 
