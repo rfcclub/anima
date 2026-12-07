@@ -30,6 +30,11 @@ const APPROVAL_RECORD = /<!--\s*anima-approval:([0-9a-f]+)\s*-->/g;
 /** One reviewer's own "not ready" record for a revision: `<!-- anima-objection:<revision> -->`. */
 const OBJECTION_RECORD = /<!--\s*anima-objection:([0-9a-f]+)\s*-->/g;
 const LEGACY_APPROVAL_BY = /<!--\s*anima-review-approval:([0-9a-f]+)\s+by:(\S+)\s*-->/g;
+/** Whether a body carries any decision marker at all: these two are the stateless copies of the record patterns. */
+const ANY_APPROVAL_RECORD = /<!--\s*anima-approval:[0-9a-f]+\s*-->/;
+const ANY_OBJECTION_RECORD = /<!--\s*anima-objection:[0-9a-f]+\s*-->/;
+/** Any review evidence at all: a decision record, a legacy `by:` record, or the tool's revision marker. */
+const ANY_REVIEW_TRACE = /<!--\s*anima-(?:review-approval:[0-9a-f]+\s+by:\S+|review-rev:[0-9a-f]+)/;
 
 /** Hidden marker the tool appends to an intent-review verdict comment: which revision it was written for. */
 export const revisionMarker = (revision: string): string => `<!-- anima-review-rev:${revision} -->`;
@@ -267,11 +272,14 @@ export function workApproved(input: {
   if (ownerGranted(input.comments, input.revision)) return true;
   if (workflowApplied(input.comments, input.revision)) return true;
   if (evaluateRevision(input).status === "approved") return true;
-  // A label with no workflow history at all is the owner's own hand label: before the workflow was installed that was
-  // the only way a label got there, and an agent cannot apply one. An issue carrying the workflow's own approval box
-  // is one it is watching, and one where it has recorded a transition is one it has acted on: there the label must
-  // name this exact revision, so an edit between the workflow's last look and the work poll authorises nothing.
-  return labelTransitions(input.comments).length === 0 && !input.comments.some(isApprovalBox);
+  // A label on an issue with no trace of the review process at all is the owner's own hand label: before the
+  // workflow was installed that was the only way a label got there, and an agent cannot apply one. One trace — the
+  // workflow's approval box, a label transition it recorded, or any reviewer's decision record — means the issue went
+  // through review, so from then on the label must name this exact revision. That is what stops an edit between the
+  // workflow's last look and the work poll from authorising work nobody approved.
+  return labelTransitions(input.comments).length === 0 && !input.comments.some((comment) =>
+    isApprovalBox(comment) || ANY_APPROVAL_RECORD.test(comment.body) || ANY_OBJECTION_RECORD.test(comment.body)
+    || ANY_REVIEW_TRACE.test(comment.body));
 }
 
 /**
