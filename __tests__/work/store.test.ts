@@ -174,8 +174,13 @@ describe("sessions and the agent's budget (WL-9, #776)", () => {
   test("a spent agent budget leaves the work waiting and files one request, never blocking it", () => {
     const s = open();
     const w = create(s).work;
-    const r1 = s.reserveSession(w.workId, { jobId: "j", claimId: "c1" });
-    if (r1.ok) s.closeSession(r1.session.sessionId, { iterations: 5, execMs: s.agentBudget("finn").grantedMs, stopCause: "deadline" });
+    // One session never spends past the time bound it holds (#776 review), so the whole grant takes many sessions.
+    for (let n = 0; s.agentBudget("finn").remainingMs > 0; n++) {
+      const r = s.reserveSession(w.workId, { jobId: "j", claimId: `c${n}` });
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      s.closeSession(r.session.sessionId, { iterations: 1, execMs: r.session.heldMs, stopCause: "deadline" });
+    }
     const r2 = s.reserveSession(w.workId, { jobId: "j", claimId: "c2" });
     expect(r2.ok).toBe(false);
     if (!r2.ok) expect(r2.reason).toBe("budget");

@@ -17,7 +17,7 @@ import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
 import { checkRecoveryCheckpoint } from "./recover";
-import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type OutboxEntry, type WorkRecord, type WorkStore } from "./store";
+import { LEGACY_ALLOWANCE_BLOCK_REASON, LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type OutboxEntry, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 
@@ -762,9 +762,11 @@ export class Reconciler {
    * its current head, is eligible again (rfcclub/anima#712): it gets the same one revise round per head an in-review
    * work gets, so the review is answered instead of new work starting.
    *
-   * The gates an operator recovery passes hold here unchanged: only a proven, trusted, uninterrupted limit stop
-   * with a clean tree record re-arms, and the tree must still equal that checkpoint under the work lock. A stop
-   * nobody proved, or a tree that moved since, leaves the work blocked for a person to look at.
+   * The gates an operator recovery passes hold here unchanged: only a proven, trusted, uninterrupted stop with a
+   * clean tree record re-arms, and the tree must still equal that checkpoint under the work lock. A stop nobody
+   * proved, or a tree that moved since, leaves the work blocked for a person to look at. A block only an older
+   * deployment's per-work allowance wrote accepts a normal `done` stop too: that allowance was charged when a session
+   * was *reserved*, so the session it ended had already pushed its pull request.
    */
   private async rearmBlocked(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
     const { store, github, config, read } = this.deps;
@@ -775,7 +777,7 @@ export class Reconciler {
     const reviews = await github.reviews(work.repo, pr.number);
     const reviewerLogins = [...config.reviewers.map((r) => r.login), ...(config.externalReviewers ?? [])];
     const standing = readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins }).standingChanges;
-    if (!read || !this.limitCheckpoint(work)) return;
+    if (!read || !this.recoverableCheckpoint(work)) return;
     // An allowance block on a work whose pull request is still open is not final, with or without a change request
     // (rfcclub/anima#776): once its tree passes the recovery checks it is watched again, so the merge or a later
     // review can finish it. Nothing is dispatched here, and a tree that fails the checks stays blocked and listed.
@@ -822,7 +824,7 @@ export class Reconciler {
       }
       const latestReviews = await github.reviews(current.repo, pr.number);
       const latestStanding = readReviews(latestReviews, { head: pr.headSha, authorActor, reviewerLogins }).standingChanges;
-      if (latestStanding.length === 0 || !this.limitCheckpoint(current) || !checkRecoveryCheckpoint({ store, read }, current, null).ok) {
+      if (latestStanding.length === 0 || !this.recoverableCheckpoint(current) || !checkRecoveryCheckpoint({ store, read }, current, null).ok) {
         throw new Error("review or checkpoint changed during re-arm");
       }
       const reviewsNow = latestStanding.map((review) => review.id);
@@ -958,9 +960,37 @@ export class Reconciler {
     const { store } = this.deps;
     const session = store.latestEndedSession(work.workId);
     const stop = session && store.getStop(session.sessionId);
-    return Boolean(session && stop && stop.trusted && stop.cessation === "proven" && !stop.interrupted &&
-      stop.status.trim() === "" && stop.stopCause === session.stopCause &&
+    return Boolean(session && stop && this.provenStop(session, stop) &&
       (session.stopCause === "deadline" || session.stopCause === "max_reached"));
+  }
+
+  /**
+   * The same proof without the limit-stop part. A work blocked by the per-work allowance an older deployment carried
+   * reached that block when a session was *reserved*, so its last session may have ended normally (`done`) with its
+   * pull request already pushed (rfcclub/anima#776). Only a trusted, proven, uninterrupted stop with an empty status
+   * still qualifies: an unproven or untrusted session stop never re-arms a work.
+   */
+  private provenCheckpoint(work: WorkRecord): boolean {
+    const { store } = this.deps;
+    const session = store.latestEndedSession(work.workId);
+    const stop = session && store.getStop(session.sessionId);
+    return Boolean(session && stop && this.provenStop(session, stop));
+  }
+
+  /** What both checkpoint proofs share: a stop that is trusted, proven, uninterrupted and says the tree is clean. */
+  private provenStop(session: SessionRecord, stop: StopRecord): boolean {
+    return stop.trusted && stop.cessation === "proven" && !stop.interrupted &&
+      stop.status.trim() === "" && stop.stopCause === session.stopCause;
+  }
+
+  /**
+   * Whether this work's block may be recovered behind the tree checks at all. A lane limit needs the limit stop it
+   * was written for; a block only an older per-work allowance wrote accepts any proven stop, because it ended a work
+   * whose last session had already finished what it was doing. Every other block is not recoverable here.
+   */
+  private recoverableCheckpoint(work: WorkRecord): boolean {
+    if (this.limitCheckpoint(work)) return true;
+    return LEGACY_ALLOWANCE_BLOCK_REASON.test(work.blockedReason ?? "") && this.provenCheckpoint(work);
   }
 
   private queueReview(work: WorkRecord, number: number, head: string): void {

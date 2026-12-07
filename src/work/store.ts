@@ -327,6 +327,14 @@ const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "r
 export const LIMIT_BLOCK_REASON =
   /^(?:execution time limit reached|sessions exhausted \(\d+ of \d+ used\)|agent budget spent after \d+ sessions? and \d+ s; limit checkpoint needs reconciliation)(?:; publish fallback declined: .*)?$/;
 
+/**
+ * The two forms only an older deployment's per-work allowance wrote (rfcclub/anima#776). They stay readable so an
+ * existing block can be re-armed once behind the recovery checks; the block may name a session count that ran out
+ * when a session was *reserved*, so the stop that follows it need not be a limit stop.
+ */
+export const LEGACY_ALLOWANCE_BLOCK_REASON =
+  /^(?:execution time limit reached|sessions exhausted \(\d+ of \d+ used\))(?:; publish fallback declined: .*)?$/;
+
 /** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
 export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
 
