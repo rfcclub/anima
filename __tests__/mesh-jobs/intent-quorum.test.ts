@@ -10,6 +10,11 @@ import {
   parseActorLogins,
   quorumReached,
   revisionMarker,
+  ownerGrantLabelMarker,
+  ownerVetoLabelMarker,
+  appliedLabelMarker,
+  withdrawnLabelMarker,
+  workApproved,
   type IntentComment,
 } from "../../src/mesh-jobs/intent-quorum";
 
@@ -166,6 +171,163 @@ describe("intent label: the workflow applies it, a quorum or an owner removes it
   test("a label the owner applied by hand is never withdrawn by the workflow", () => {
     expect(labelAction({ ...base, labels: ["orca:approved"], comments: [], revision: REV_A }))
       .toEqual({ action: "none", reason: "owner-label" });
+  });
+
+  const workflowNote = (marker: string): IntentComment => ({ id: 8, author: BOT, body: `note\n\n${marker}` });
+
+  test("the workflow's own withdrawal for an edited text is not repeated, but a fresh quorum applies the label", () => {
+    // The workflow applied the label for REV_A, the intent was edited to REV_B, so the workflow withdrew its own
+    // label and recorded that. The withdrawal is the workflow's, not the owner's, so the new revision's reviewers can
+    // still approve it: the label is applied once more rather than the revision stalling for ever.
+    const comments: IntentComment[] = [
+      ...twoApprovals,
+      workflowNote(appliedLabelMarker(REV_A)),
+      workflowNote(withdrawnLabelMarker(REV_B)),
+    ];
+    expect(labelAction({ ...base, labels: ["orca:intent"], comments, revision: REV_B }))
+      .toEqual({ action: "none", reason: "no-quorum" });
+    const requorum: IntentComment[] = [...comments, approvalOf(REV_B, REVIEWERS[0]!), approvalOf(REV_B, REVIEWERS[1]!)];
+    expect(labelAction({ ...base, labels: ["orca:intent"], comments: requorum, revision: REV_B }))
+      .toEqual({ action: "apply", revision: REV_B, approvers: [REVIEWERS[0]!, REVIEWERS[1]!] });
+  });
+
+  test("the owner's removal is durable: a later run does not restore the label, even at quorum", () => {
+    // The owner removed the label by hand (its authenticated transition), and the reviewers approve afterwards.
+    const comments: IntentComment[] = [
+      ...twoApprovals,
+      workflowNote(appliedLabelMarker(REV_A)),
+      workflowNote(ownerVetoLabelMarker(REV_B)),
+      approvalOf(REV_B, REVIEWERS[0]!), approvalOf(REV_B, REVIEWERS[1]!),
+    ];
+    expect(labelAction({ ...base, labels: ["orca:intent"], comments, revision: REV_B }))
+      .toEqual({ action: "none", reason: "owner-veto" });
+  });
+
+  test("the owner removing a workflow-applied label records a veto that always wins", () => {
+    const comments: IntentComment[] = [
+      ...twoApprovals,
+      workflowNote(appliedLabelMarker(REV_A)),
+      workflowNote(ownerVetoLabelMarker(REV_A)),
+    ];
+    expect(labelAction({ ...base, labels: ["orca:intent"], comments, revision: REV_A }))
+      .toEqual({ action: "none", reason: "owner-veto" });
+    // The quorum does not restore it either.
+    expect(labelAction({ ...base, labels: ["orca:intent"], comments, revision: REV_A }))
+      .not.toEqual({ action: "apply", revision: REV_A, approvers: [REVIEWERS[0]!, REVIEWERS[1]!] });
+  });
+
+  test("a label the owner re-applied after a workflow grant is the owner's own and is never withdrawn", () => {
+    // Grant for REV_A, the workflow withdrew it for REV_B, then the owner applied it again for REV_B.
+    const comments: IntentComment[] = [
+      ...twoApprovals,
+      workflowNote(appliedLabelMarker(REV_A)),
+      workflowNote(withdrawnLabelMarker(REV_B)),
+      workflowNote(ownerGrantLabelMarker(REV_B)),
+    ];
+    expect(labelAction({ ...base, labels: ["orca:approved"], comments, revision: REV_B }))
+      .toEqual({ action: "none", reason: "owner-label" });
+    // An edit after that leaves an owner's label: it is not the workflow's to withdraw.
+    expect(labelAction({ ...base, labels: ["orca:approved"], comments, revision: "ccccccccdddd" }))
+      .not.toMatchObject({ action: "withdraw" });
+  });
+
+  test("a label left behind by an edit authorises no work for the new revision", () => {
+    // The workflow applied the label for REV_A; the issue was then edited to REV_B, whose quorum is not there yet.
+    const comments: IntentComment[] = [
+      ...twoApprovals,
+      workflowNote(appliedLabelMarker(REV_A)),
+    ];
+    const input = { comments, authorLogin: "rfcclub", reviewers: REVIEWERS, labelled: true };
+    expect(workApproved({ ...input, revision: REV_A })).toBe(true);
+    expect(workApproved({ ...input, revision: REV_B })).toBe(false);
+  });
+
+  test("the owner's own grant, or a fresh quorum, admits work for the new revision", () => {
+    const comments: IntentComment[] = [workflowNote(appliedLabelMarker(REV_A))];
+    const input = { comments, authorLogin: "rfcclub", reviewers: REVIEWERS, labelled: true };
+    expect(workApproved({ ...input, revision: REV_B })).toBe(false);
+    const granted = [...comments, workflowNote(ownerGrantLabelMarker(REV_B))];
+    expect(workApproved({ ...input, comments: granted, revision: REV_B })).toBe(true);
+    const requorum = [...comments, approvalOf(REV_B, REVIEWERS[0]!), approvalOf(REV_B, REVIEWERS[1]!)];
+    expect(workApproved({ ...input, comments: requorum, revision: REV_B })).toBe(true);
+    // An owner veto on the revision still refuses it, whatever the quorum says.
+    const vetoed = [...requorum, workflowNote(ownerVetoLabelMarker(REV_B))];
+    expect(workApproved({ ...input, comments: vetoed, revision: REV_B })).toBe(false);
+  });
+});
+
+describe("intent label: the owner's own choice is durable provenance (#780)", () => {
+  const base = {
+    label: "orca:approved", authorLogin: "rfcclub", reviewers: REVIEWERS,
+    title: "Intent", body: "BODY",
+  };
+  const twoApprovals: IntentComment[] = [approvalOf(REV_A, REVIEWERS[0]!), approvalOf(REV_A, REVIEWERS[1]!)];
+  const applied: IntentComment = { id: 5, author: BOT, body: `Approved.\n\n<!-- anima-intent-approved:${REV_A} -->` };
+
+  test("the owner removed the label: a replay does not restore it", () => {
+    const vote = (kind: "veto" | "grant"): IntentComment => ({ id: 6, author: BOT, body: kind === "veto"
+      ? `Removed by hand.\n\n${ownerVetoLabelMarker(REV_A)}`
+      : `Applied by hand.\n\n${ownerGrantLabelMarker(REV_A)}` });
+    const removed = [...twoApprovals, applied, vote("veto")];
+    expect(labelAction({ ...base, labels: [], comments: removed, revision: REV_A }))
+      .toEqual({ action: "none", reason: "owner-veto" });
+  });
+
+  test("the owner re-applied the label after the workflow already withdrew one: it is never withdrawn again", () => {
+    const withdrawn: IntentComment = { id: 7, author: BOT, body: `Changed.\n\n<!-- anima-intent-unapproved:${REV_A} -->` };
+    const grant: IntentComment = { id: 8, author: BOT, body: `By hand.\n\n${ownerGrantLabelMarker(REV_A)}` };
+    // An older workflow grant exists, and the owner then applied the label for this revision by hand.
+    expect(labelAction({ ...base, labels: ["orca:approved"], comments: [applied, withdrawn, grant], revision: REV_A }))
+      .toEqual({ action: "none", reason: "owner-label" });
+  });
+
+  test("an edit after the owner's own grant leaves the owner's label alone: the workflow never withdraws it", () => {
+    // The owner's label for REV_A is still on the issue after an edit to REV_B. The workflow does not touch a label
+    // the owner applied; the new revision simply authorises no work until it is approved (see workApproved below).
+    const grant: IntentComment = { id: 8, author: BOT, body: `By hand.\n\n${ownerGrantLabelMarker(REV_A)}` };
+    expect(labelAction({ ...base, labels: ["orca:approved"], comments: [grant], revision: REV_B }))
+      .toEqual({ action: "none", reason: "owner-label" });
+  });
+});
+
+describe("work admission: the label must name this revision (#780)", () => {
+  const base = { authorLogin: "rfcclub", reviewers: REVIEWERS, labelled: true };
+
+  test("a label on an issue the workflow never touched is the owner's hand label", () => {
+    // Where the workflow is not installed, the only way a label gets on an issue is the owner applying it by hand.
+    expect(workApproved({ ...base, comments: [], revision: REV_A })).toBe(true);
+  });
+
+  test("once the workflow is watching the issue, the label must name this revision", () => {
+    // The workflow posts its approval box on every intent it sees. From then on a label with no evidence for this
+    // exact text starts nothing: an edit can land after the workflow's last look.
+    expect(workApproved({ ...base, comments: [box()], revision: REV_A })).toBe(false);
+    const older = [box(), { id: 9, author: BOT, body: `note\n\n${appliedLabelMarker(REV_B)}` }];
+    expect(workApproved({ ...base, comments: older, revision: REV_A })).toBe(false);
+    expect(workApproved({ ...base, comments: older, revision: REV_B })).toBe(true);
+  });
+
+  test("a quorum on this text admits the work", () => {
+    const comments = [approvalOf(REV_A, REVIEWERS[0]!), approvalOf(REV_A, REVIEWERS[1]!)];
+    expect(workApproved({ ...base, comments, revision: REV_A })).toBe(true);
+  });
+
+  test("the workflow's own grant for this text admits the work; for older text it does not", () => {
+    const applied: IntentComment[] = [{ id: 5, author: BOT, body: `Approved.\n\n<!-- anima-intent-approved:${REV_A} -->` }];
+    expect(workApproved({ ...base, comments: applied, revision: REV_A })).toBe(true);
+    expect(workApproved({ ...base, comments: applied, revision: REV_B })).toBe(false);
+  });
+
+  test("the owner's revision-scoped grant admits the work, and its veto refuses it", () => {
+    const grant: IntentComment[] = [{ id: 8, author: BOT, body: `By hand.\n\n${ownerGrantLabelMarker(REV_A)}` }];
+    expect(workApproved({ ...base, comments: grant, revision: REV_A })).toBe(true);
+    const veto: IntentComment[] = [...grant, { id: 9, author: BOT, body: `Off.\n\n${ownerVetoLabelMarker(REV_A)}` }];
+    expect(workApproved({ ...base, comments: veto, revision: REV_A })).toBe(false);
+  });
+
+  test("no label, no work, whatever the evidence", () => {
+    const comments = [approvalOf(REV_A, REVIEWERS[0]!), approvalOf(REV_A, REVIEWERS[1]!)];
+    expect(workApproved({ ...base, comments, revision: REV_A, labelled: false })).toBe(false);
   });
 });
 

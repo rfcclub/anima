@@ -236,6 +236,15 @@ describe("four-eyes", () => {
     expect(out).toContain("ok");
   });
 
+  test("a lookalike approval box posted by another account is not the workflow's box: nothing is written (#780)", async () => {
+    route("GET", /\/issues\/56$/, { user: { login: "example-author" } });
+    route("GET", /\/issues\/56\/comments/, [{ id: 42, user: { login: "someone" }, body: "<!-- orca-approve -->\n- [ ] Approve\n\nlookalike" }]);
+    const out = await run("finn", { action: "approve_intent", repo: "rfcclub/anima", issue: 56 });
+    expect(out).toContain("no Approve box");
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/issues/56/comments"))).toBe(false);
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+  });
+
   test("SC four-eyes: approving an intent the same App authored is refused", async () => {
     route("GET", /\/issues\/56$/, { user: { login: "finn-gotako[bot]" } });
     const out = await run("finn", { action: "approve_intent", repo: "rfcclub/anima", issue: 56 });

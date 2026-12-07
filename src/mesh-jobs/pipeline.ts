@@ -14,8 +14,8 @@ import { join } from "node:path";
 
 import { MeshJobsClient } from "./client";
 import {
-  evaluateRevision, INTENT_QUORUM, intentRevision as reviewIntentRevision, labelApprovesRevision,
-  nextIntentReviewer, type IntentComment,
+  evaluateRevision, INTENT_QUORUM, intentRevision as reviewIntentRevision, nextIntentReviewer,
+  workApproved, type IntentComment,
 } from "./intent-quorum";
 import { spawnGh, type GhRunner } from "./github";
 import type { ConsumerLog } from "./consumer";
@@ -494,7 +494,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     try {
       raw = await gh([
         "issue", "list", "--repo", repo, "--state", "open", "--label", config.issueLabel,
-        "--json", "number,body,labels,createdAt", "--limit", "100",
+        "--json", "number,title,body,author,labels,createdAt", "--limit", "100",
       ]);
     } catch (error) {
       log("error", "issue dispatch poll failed", { repo, error: errorText(error) });
@@ -522,6 +522,27 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     const high = hasHighPriority(issue.labels);
     const priority = high ? HIGH_PRIORITY : undefined;
     const digest = issueDigest(issue.body);
+    // The label names no text, so it authorises work only together with evidence bound to the revision read here
+    // (rfcclub/anima#780): a quorum of independent reviewers on this title and body, the workflow's own grant for it,
+    // or the owner's. An edit that lands after the workflow's last look leaves a label that starts nothing.
+    let evidence: IntentComment[];
+    try {
+      evidence = await readIssueComments(gh, repo, issue.number);
+    } catch (error) {
+      log("error", "issue approval evidence read failed", { repo, issue: issue.number, error: errorText(error) });
+      continue;
+    }
+    const currentRevision = intentRevision(String(issue.title ?? ""), issue.body);
+    const approved = workApproved({
+      comments: evidence, revision: currentRevision, authorLogin: String(issue.author?.login ?? ""),
+      reviewers: work.reviewers.map((reviewer) => reviewer.login), labelled: true,
+    });
+    if (!approved) {
+      log("info", "issue dispatch skipped: the label does not cover this revision", {
+        repo, issue: issue.number, revision: currentRevision,
+      });
+      continue;
+    }
     const records = store.listWorks().filter((record) =>
       record.repo.toLowerCase() === repo.toLowerCase() && record.issue === issue.number);
     let open = records.filter((record) => ACTIVE_STATES.has(record.state));

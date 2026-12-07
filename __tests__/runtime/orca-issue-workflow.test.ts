@@ -222,6 +222,13 @@ describe("orca issue workflow: events and safety", () => {
     });
   });
 
+  test("an event on a closed issue is skipped by its own number, not an undefined variable", async () => {
+    const port = new FakePort(issueOf({ state: "closed" }));
+    const steps = await runOrcaIssue(port, opened(), OPTIONS);
+    expect(steps).toEqual([{ step: "skipped", reason: "nothing-to-do", issue: 7 }]);
+    expect(port.writes).toEqual([]);
+  });
+
   test("a push event is not an issue event", () => {
     expect(eventFromPayload("push", { issue: { number: 7 } })).toBeNull();
   });

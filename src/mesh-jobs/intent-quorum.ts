@@ -199,10 +199,13 @@ const appliedMarker = (revision: string): string => `<!-- anima-intent-approved:
 const APPLIED_ANY = /<!--\s*anima-intent-approved:([0-9a-f]+)\s*-->/g;
 /** The workflow noted it withdrew its label for a revision: it does not withdraw again for the same text. */
 const withdrawnMarker = (revision: string): string => `<!-- anima-intent-unapproved:${revision} -->`;
+const WITHDRAWN_ANY = /<!--\s*anima-intent-unapproved:([0-9a-f]+)\s*-->/g;
 /** The owner removed the label by hand for this revision: a durable veto the workflow never overrides. */
 const ownerVetoMarker = (revision: string): string => `<!-- anima-intent-owner-veto:${revision} -->`;
+const OWNER_VETO_ANY = /<!--\s*anima-intent-owner-veto:([0-9a-f]+)\s*-->/g;
 /** The owner applied the label by hand for this revision: the owner's own grant, kept as its own provenance. */
 const ownerGrantMarker = (revision: string): string => `<!-- anima-intent-owner-grant:${revision} -->`;
+const OWNER_GRANT_ANY = /<!--\s*anima-intent-owner-grant:([0-9a-f]+)\s*-->/g;
 
 export const appliedLabelMarker = appliedMarker;
 export const withdrawnLabelMarker = withdrawnMarker;
@@ -218,21 +221,6 @@ export function workflowApplied(comments: readonly IntentComment[], revision: st
   return workflowNote(comments, appliedMarker(revision));
 }
 
-/** All revisions the workflow applied the approval label for, in order, once each. */
-export function workflowAppliedRevisions(comments: readonly IntentComment[]): string[] {
-  const out: string[] = [];
-  for (const comment of comments) {
-    if (comment.author.toLowerCase() !== WORKFLOW_LOGIN) continue;
-    for (const match of comment.body.matchAll(APPLIED_ANY)) if (!out.includes(match[1]!)) out.push(match[1]!);
-  }
-  return out;
-}
-
-/** True when the workflow already withdrew its label for this revision. */
-export function workflowWithdrew(comments: readonly IntentComment[], revision: string): boolean {
-  return workflowNote(comments, withdrawnMarker(revision));
-}
-
 /** True when the owner removed the approval label for this revision; that removal always wins. */
 export function ownerVetoed(comments: readonly IntentComment[], revision: string): boolean {
   return workflowNote(comments, ownerVetoMarker(revision));
@@ -243,15 +231,47 @@ export function ownerGranted(comments: readonly IntentComment[], revision: strin
   return workflowNote(comments, ownerGrantMarker(revision));
 }
 
-/** Whether the label is evidence of approval for `revision`: the owner's grant, or the workflow's own grant there. */
-export function labelApprovesRevision(input: {
+/** Every label transition the workflow has recorded, in the order GitHub returns the comments. */
+function labelTransitions(comments: readonly IntentComment[]): Array<{ kind: "applied" | "withdrew" | "grant" | "veto"; revision: string }> {
+  const out: Array<{ kind: "applied" | "withdrew" | "grant" | "veto"; revision: string }> = [];
+  for (const comment of comments) {
+    if (comment.author.toLowerCase() !== WORKFLOW_LOGIN) continue;
+    for (const match of comment.body.matchAll(APPLIED_ANY)) out.push({ kind: "applied", revision: match[1]! });
+    for (const match of comment.body.matchAll(WITHDRAWN_ANY)) out.push({ kind: "withdrew", revision: match[1]! });
+    for (const match of comment.body.matchAll(OWNER_GRANT_ANY)) out.push({ kind: "grant", revision: match[1]! });
+    for (const match of comment.body.matchAll(OWNER_VETO_ANY)) out.push({ kind: "veto", revision: match[1]! });
+  }
+  return out;
+}
+
+/**
+ * Whether work may start for this exact revision of the intent (rfcclub/anima#780): the label alone names no text, so
+ * it authorises work only together with evidence bound to this revision — a quorum of independent reviewers on this
+ * text, the workflow's own grant for it, or the owner's revision-scoped grant. A label the workflow applied for an
+ * older revision and has not withdrawn yet therefore starts nothing after an edit.
+ *
+ * The one label that needs no marker of its own is the owner's hand label on an issue where the workflow has recorded
+ * nothing yet: before it was installed that was the only way a label got there, and an agent can never apply one. As
+ * soon as the workflow records any transition on the issue, a label must name this exact revision — the owner's own
+ * hand transitions are recorded as their own per-revision grants.
+ */
+export function workApproved(input: {
   comments: readonly IntentComment[];
   revision: string;
+  authorLogin: string;
+  reviewers: readonly string[];
   labelled: boolean;
 }): boolean {
   if (!input.labelled) return false;
+  if (ownerVetoed(input.comments, input.revision)) return false;
   if (ownerGranted(input.comments, input.revision)) return true;
-  return workflowApplied(input.comments, input.revision);
+  if (workflowApplied(input.comments, input.revision)) return true;
+  if (evaluateRevision(input).status === "approved") return true;
+  // A label with no workflow history at all is the owner's own hand label: before the workflow was installed that was
+  // the only way a label got there, and an agent cannot apply one. An issue carrying the workflow's own approval box
+  // is one it is watching, and one where it has recorded a transition is one it has acted on: there the label must
+  // name this exact revision, so an edit between the workflow's last look and the work poll authorises nothing.
+  return labelTransitions(input.comments).length === 0 && !input.comments.some(isApprovalBox);
 }
 
 /**
@@ -284,19 +304,32 @@ export function labelAction(input: {
     comments, revision, authorLogin: input.authorLogin, reviewers: input.reviewers,
   });
   const labelled = input.labels.includes(label);
-  // The owner's own choices come first, in both directions.
-  if (ownerVetoed(comments, revision)) return { action: "none", reason: "owner-veto" };
-  if (ownerGranted(comments, revision)) return { action: "none", reason: "owner-label" };
+  const transitions = labelTransitions(comments);
+  // Only this revision's own transitions can decide what the label means now; one for another text says nothing
+  // about this one (rfcclub/anima#780).
+  const last = transitions.filter((entry) => entry.revision === revision).at(-1) ?? null;
+  // The owner's own choices come first, in both directions, and they are recorded per revision.
+  if (last?.kind === "veto") return { action: "none", reason: "owner-veto" };
+  if (last?.kind === "grant") return { action: "none", reason: "owner-label" };
   if (decision.status === "approved") {
     return labelled ? { action: "none", reason: "already-approved" } : { action: "apply", revision, approvers: decision.approvals };
   }
+  // Nothing to reconsider when no label is on: the revision simply waits for its quorum.
   if (!labelled) return { action: "none", reason: "no-quorum" };
-  // A label with nothing of the workflow's behind it came from a person: the owner's choice always wins.
-  if (workflowApplied(comments, revision)) return { action: "none", reason: "already-approved" };
-  const applied = workflowAppliedRevisions(comments).filter((older) => older !== revision);
-  if (applied.length === 0) return { action: "none", reason: "owner-label" };
-  if (workflowWithdrew(comments, revision)) return { action: "none", reason: "withdrawn" };
-  return { action: "withdraw", revision, previous: applied[applied.length - 1]! };
+  // The label the workflow withdrew for this very text is not one it applies again for the same text.
+  if (last?.kind === "withdrew") return { action: "none", reason: "withdrawn" };
+  // The workflow already applied the label for this very text: the quorum has not shrunk, so this label is its own and
+  // stays. A label that disappeared after the workflow applied it for this revision was removed by hand: it is not
+  // restored, because only a person can remove a label and the owner's removal always wins.
+  if (last?.kind === "applied") return { action: "none", reason: "already-approved" };
+  // The label is older than this text only when the latest transition the workflow saw is its own grant for an older
+  // revision. Anything after that — a grant, a veto, or a withdrawal — means a person owns the label as it stands now,
+  // so the workflow never touches it.
+  const overall = transitions.at(-1);
+  if (overall?.kind === "applied" && overall.revision !== revision) {
+    return { action: "withdraw", revision, previous: overall.revision };
+  }
+  return { action: "none", reason: "owner-label" };
 }
 
 /**

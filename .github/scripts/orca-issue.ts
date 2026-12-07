@@ -154,7 +154,7 @@ export async function runOrcaIssue(
   }
 
   const issue = await port.issue(event.number);
-  if (issue.state !== "open") return [{ step: "skipped", reason: "nothing-to-do", issue: event.number }];
+  if (issue.state !== "open") return [{ step: "skipped", reason: "nothing-to-do", issue: issue.number }];
   await ensureButton(port, issue, options.label, steps);
   const fresh = steps.some((entry) => entry.step === "button") ? await port.issue(event.number) : issue;
   await reconcileLabel(port, fresh, options, steps);

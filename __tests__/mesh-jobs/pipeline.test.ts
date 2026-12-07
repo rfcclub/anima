@@ -220,6 +220,51 @@ describe("dispatchApprovedIssues", () => {
     expect(enqueued[0]!.eligible).toEqual([WORK.authorMeshId, "jade@anima"]);
   });
 
+  test("a label left behind by an edit starts nothing for the new revision (#780)", async () => {
+    // The workflow applied the label for an older title+body; the issue was then edited and its new revision has no
+    // quorum. The label is still on the issue, but it names no text, so no work is dispatched for what is there now.
+    const newer = intentRevision("issue 7", "new body");
+    const older = intentRevision("issue 7", "body");
+    const comments = [
+      { id: 1, author: "cleo-gotako[bot]", body: `Approved.\n\n${approvalMarker(older)}`, url: "u1" },
+      { id: 2, author: "github-actions[bot]", body: `Approved by the quorum.\n\n<!-- anima-intent-approved:${older} -->`, url: "u2" },
+    ].map((c) => JSON.stringify({ id: c.id, user: { login: c.author }, body: c.body, html_url: c.url })).join("\n");
+    const enqueued: unknown[] = [];
+    const logs = logLines();
+    const count = await dispatchApprovedIssues({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
+      gh: async (args) => (args[0] === "issue" ? JSON.stringify([issue(7, "new body")]) : comments),
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((line) => line.message === "issue dispatch skipped: the label does not cover this revision")).toBe(true);
+    expect(newer).not.toBe(older);
+  });
+
+  test("a quorum on the exact title and body dispatches the work", async () => {
+    const revision = intentRevision("issue 7", "body");
+    const comments = [
+      { id: 1, author: "cleo-gotako[bot]", body: `Approved.\n\n${approvalMarker(revision)}`, url: "u1" },
+    ].map((c) => JSON.stringify({ id: c.id, user: { login: c.author }, body: c.body, html_url: c.url })).join("\n");
+    const enqueued: unknown[] = [];
+    const count = await dispatchApprovedIssues({
+      config: CONFIG, work: { ...WORK, reviewers: [
+        { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+        { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+      ] }, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
+      gh: async (args) => (args[0] === "issue" ? JSON.stringify([issue(7, "body")])
+        : [comments, JSON.stringify({ id: 2, user: { login: "pia-gotako[bot]" }, body: `Approved.\n\n${approvalMarker(revision)}`, html_url: "u2" })].join("\n")),
+      log: () => {},
+      now: () => 1_000,
+    });
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(1);
+  });
+
   test("skips an issue whose work is still active", async () => {
     const enqueued: unknown[] = [];
     const count = await dispatchApprovedIssues({
