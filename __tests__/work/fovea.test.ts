@@ -842,6 +842,53 @@ test("returns abort error when signal aborts after handle.exited while output or
     );
     expect(out4).toBe("Error: code_map aborted and stopped");
     expect(stopCalls4).toBe(1);
+
+    // Case 5: synchronous throw from stopAndProve must settle both stop promise and stopGate as unproven (never hang).
+    let doneCalls5 = 0;
+    const ac5a = new AbortController();
+    ac5a.abort();
+    const out5a = await Promise.race([
+      mod.runFovea(
+        { action: "sketch", tokens: 512 },
+        {
+          config: { enabled: true, binary: fx.bin, timeoutMs: 5_000 },
+          tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+          parentEnv: {}, sandboxBinary: fx.shim,
+          signal: ac5a.signal,
+          stopOuterMs: 500,
+          spawn: () => ({
+            pid: 55555, pgid: 55555,
+            exited: new Promise(() => {}),
+            output: new Promise(() => {}),
+            stopAndProve: () => { throw new Error("sync stop failure on abort"); },
+          }),
+          onHandleDone: () => { doneCalls5 += 1; },
+        },
+      ),
+      new Promise<string>((r) => setTimeout(() => r("HUNG"), 300)),
+    ]);
+    expect(out5a).toBe("Error: code_map aborted; could not confirm the process stopped");
+    const out5b = await Promise.race([
+      mod.runFovea(
+        { action: "sketch", tokens: 512 },
+        {
+          config: { enabled: true, binary: fx.bin, timeoutMs: 5_000 },
+          tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+          parentEnv: {}, sandboxBinary: fx.shim,
+          stopOuterMs: 500,
+          spawn: () => ({
+            pid: 55556, pgid: 55556,
+            exited: Promise.resolve({ code: 0, signal: null, timedOut: false, aborted: false }),
+            output: Promise.resolve({ text: "ok", truncated: false }),
+            stopAndProve: () => { throw new Error("sync stop failure post-exit"); },
+          }),
+          onHandleDone: () => { doneCalls5 += 1; },
+        },
+      ),
+      new Promise<string>((r) => setTimeout(() => r("HUNG"), 300)),
+    ]);
+    expect(out5b).toBe("Error: code_map could not confirm the process stopped");
+    expect(doneCalls5).toBe(0);
   } finally {
     fx.cleanup();
   }

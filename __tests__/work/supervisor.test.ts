@@ -185,10 +185,12 @@ describe("processesInRoot and sweepRoot fail closed on lsof overflow and read er
       expect(found).toEqual([stray.pid]);
 
       // 2. Same record placed after > 16 MiB of stdout must fail closed (null / checked=false / proven=false).
+      const invokedFile = join(root, "lsof-invoked");
       writeFileSync(
         lsofScript,
         [
           "#!/bin/sh",
+          `echo 1 >> "${invokedFile}"`,
           "dd if=/dev/zero bs=1048576 count=17 2>/dev/null | tr '\\0' 'x'",
           `printf '\\np%s\\nn%s\\n' "${stray.pid}" "${tree}"`,
         ].join("\n") + "\n",
@@ -203,9 +205,11 @@ describe("processesInRoot and sweepRoot fail closed on lsof overflow and read er
       expect(sweep.checked).toBe(false);
       expect(alive(stray.pid)).toBe(true);
 
-      const handle = spawnSession({ argv: ["/bin/sleep", "30"], cwd: tree, env: { PATH: prevPath } });
+      writeFileSync(invokedFile, "", "utf8");
+      const handle = spawnSession({ argv: ["/bin/sleep", "30"], cwd: tree, root, env: { PATH: prevPath } });
       handles.push(handle);
       const stop = await handle.stopAndProve({ graceMs: 100 });
+      expect(readFileSync(invokedFile, "utf8").trim().length).toBeGreaterThan(0);
       expect(stop.proven).toBe(false);
     } finally {
       process.env.PATH = prevPath;

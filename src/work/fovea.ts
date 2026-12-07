@@ -253,7 +253,11 @@ function boundedStopAndProve(handle: SessionHandle, graceMs = STOP_GRACE_MS, out
       resolve(res);
     };
     const cap = setTimeout(() => finish(null), outerMs);
-    handle.stopAndProve({ graceMs }).then(finish, () => finish(null));
+    try {
+      Promise.resolve(handle.stopAndProve({ graceMs })).then(finish, () => finish(null));
+    } catch {
+      finish(null);
+    }
   });
 }
 
@@ -315,10 +319,11 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
     if (!state.stopSettled) {
       let resolveStop!: (res: StopResult | null) => void;
       state.stopSettled = new Promise<StopResult | null>((resolve) => { resolveStop = resolve; });
-      void boundedStopAndProve(handle, STOP_GRACE_MS, stopOuterMs).then((r) => {
+      const settle = (r: StopResult | null) => {
         resolveStop(r);
         state.releaseStop?.(r);
-      });
+      };
+      void boundedStopAndProve(handle, STOP_GRACE_MS, stopOuterMs).then(settle, () => settle(null));
     }
     return state.stopSettled;
   };
