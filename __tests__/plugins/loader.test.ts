@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 
@@ -205,28 +205,72 @@ test("[AC-1] returns no-op on empty enabled list and loads valid plugin with can
     });
     const symDir = writePlugin(root, "symlink-entry", { skipEntrypointFile: true });
     symlinkSync(outsideExec, join(symDir, "bin", "run.sh"));
+    // Sibling-prefix escape: plugin "p" has symlink sub -> ../p_evil (startsWith(dirReal) without sep would miss this).
+    const pEvilDir = join(root, "p_evil");
+    mkdirSync(pEvilDir, { recursive: true });
+    const pEvilExec = join(pEvilDir, "evil.sh");
+    writeFileSync(pEvilExec, "#!/bin/sh\necho evil\n", "utf8");
+    chmodSync(pEvilExec, 0o755);
+    const pDir = writePlugin(root, "p", {
+      skipEntrypointFile: true,
+      manifest: { id: "p", version: "1.0.0", entrypoint: "sub/evil.sh", tools: [makeTool("p_tool")], capabilities: ["workTreeRead"] },
+    });
+    symlinkSync("../p_evil", join(pDir, "sub"));
+    // Hardlinked entrypoint and hardlinked manifest from outside (nlink === 2).
+    const hlEntryDir = writePlugin(root, "hardlink-entry", { skipEntrypointFile: true });
+    linkSync(outsideExec, join(hlEntryDir, "bin", "run.sh"));
+    const hlManDir = writePlugin(root, "hardlink-manifest");
+    const extHlManifest = join(outside, "hl-manifest.json");
+    writeFileSync(extHlManifest, JSON.stringify({
+      id: "hardlink-manifest", version: "1.0.0", entrypoint: "bin/run.sh",
+      tools: [makeTool("hl_man_tool")], capabilities: ["workTreeRead"],
+    }), "utf8");
+    rmSync(join(hlManDir, "manifest.json"));
+    linkSync(extHlManifest, join(hlManDir, "manifest.json"));
     const extPluginDir = writePlugin(outside, "symlink-dir");
     symlinkSync(extPluginDir, join(root, "symlink-dir"));
+    symlinkSync(join(root, "ok-sibling"), join(root, "alias-dir"));
     writePlugin(root, "non-exec", { execMode: 0o644 });
 
     const logs: Array<{ pluginId: string; reason: string; detail?: string }> = [];
     const res = loadEnabledPlugins({
       pluginsDir: root,
-      enabled: ["ok-sibling", "needs-write", "traversal-entry", "symlink-entry", "symlink-dir", "non-exec"],
+      enabled: [
+        "ok-sibling", "needs-write", "traversal-entry", "symlink-entry", "p",
+        "hardlink-entry", "hardlink-manifest", "symlink-dir", "alias-dir", "non-exec",
+      ],
       grantedCapabilities: ["workTreeRead"],
       log: (e) => logs.push(e),
     });
 
     expect(res.loaded.map((p) => p.manifest.id)).toEqual(["ok-sibling"]);
-    expect(res.skipped.map((s) => s.pluginId).sort()).toEqual(["needs-write", "non-exec", "symlink-dir", "symlink-entry", "traversal-entry"]);
+    expect(res.skipped.map((s) => s.pluginId).sort()).toEqual([
+      "alias-dir", "hardlink-entry", "hardlink-manifest", "needs-write", "non-exec",
+      "p", "symlink-dir", "symlink-entry", "traversal-entry",
+    ]);
     expect(logs.find((l) => l.pluginId === "needs-write")).toEqual({ pluginId: "needs-write", reason: "capability-not-granted", detail: "workTreeWrite" });
-    expect(logs.find((l) => l.pluginId === "symlink-entry")?.reason).toBe("entrypoint-outside-plugin-dir");
-    expect(logs.find((l) => l.pluginId === "symlink-dir")?.reason).toBe("plugin-dir-outside-root");
-    expect(logs.find((l) => l.pluginId === "non-exec")?.reason).toBe("entrypoint-not-executable");
+    expect(logs.find((l) => l.pluginId === "traversal-entry")).toEqual({ pluginId: "traversal-entry", reason: "invalid-manifest", detail: "invalid-entrypoint" });
+    expect(logs.find((l) => l.pluginId === "symlink-entry")).toEqual({ pluginId: "symlink-entry", reason: "entrypoint-outside-plugin-dir" });
+    expect(logs.find((l) => l.pluginId === "p")).toEqual({ pluginId: "p", reason: "entrypoint-outside-plugin-dir" });
+    expect(logs.find((l) => l.pluginId === "hardlink-entry")).toEqual({ pluginId: "hardlink-entry", reason: "entrypoint-hardlinked" });
+    expect(logs.find((l) => l.pluginId === "hardlink-manifest")).toEqual({ pluginId: "hardlink-manifest", reason: "manifest-hardlinked" });
+    expect(logs.find((l) => l.pluginId === "symlink-dir")).toEqual({ pluginId: "symlink-dir", reason: "plugin-dir-outside-root" });
+    expect(logs.find((l) => l.pluginId === "alias-dir")).toEqual({ pluginId: "alias-dir", reason: "plugin-dir-outside-root" });
+    expect(logs.find((l) => l.pluginId === "non-exec")).toEqual({ pluginId: "non-exec", reason: "entrypoint-not-executable" });
     const serialized = JSON.stringify(logs);
     expect(serialized).not.toContain(root);
     expect(serialized).not.toContain(outside);
     expect(serialized).not.toContain("/");
+
+    // Throwing log sink must not abort loading or drop skipped records.
+    const resilient = loadEnabledPlugins({
+      pluginsDir: root,
+      enabled: ["needs-write", "ok-sibling"],
+      grantedCapabilities: ["workTreeRead"],
+      log: () => { throw new Error("sink down"); },
+    });
+    expect(resilient.loaded.map((p) => p.manifest.id)).toEqual(["ok-sibling"]);
+    expect(resilient.skipped).toEqual([{ pluginId: "needs-write", reason: "capability-not-granted", detail: "workTreeWrite" }]);
   });
 
   test("[AC-4] skips plugins with reserved built-in or duplicate tool names while keeping valid plugins loaded", async () => {

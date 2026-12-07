@@ -6,9 +6,10 @@ export const DEFAULT_RESERVED_TOOLS: ReadonlySet<string> = new Set(["bash", "rea
 
 export type PluginSkipReason =
   | "plugins-dir-unavailable" | "invalid-plugin-id" | "duplicate-plugin-id" | "missing-plugin-dir"
-  | "plugin-dir-outside-root" | "manifest-missing" | "manifest-symlink" | "manifest-too-large"
-  | "manifest-unreadable" | "invalid-manifest" | "capability-not-granted" | "entrypoint-missing"
-  | "entrypoint-outside-plugin-dir" | "entrypoint-not-executable" | "tool-collision";
+  | "plugin-dir-outside-root" | "manifest-missing" | "manifest-symlink" | "manifest-hardlinked"
+  | "manifest-too-large" | "manifest-unreadable" | "invalid-manifest" | "capability-not-granted"
+  | "entrypoint-missing" | "entrypoint-outside-plugin-dir" | "entrypoint-hardlinked"
+  | "entrypoint-not-executable" | "tool-collision";
 
 export interface PluginSkipLog { readonly pluginId: string; readonly reason: PluginSkipReason; readonly detail?: string; }
 export interface LoadedPlugin { readonly manifest: PluginManifest; readonly resolvedPluginDir: string; readonly resolvedEntrypoint: string; }
@@ -37,7 +38,7 @@ export function loadEnabledPlugins(opts: LoadPluginsOptions): LoadPluginsResult 
       ? { pluginId: isSafeId(rawId) ? rawId : "<invalid>", reason }
       : { pluginId: isSafeId(rawId) ? rawId : "<invalid>", reason, detail };
     skipped.push(entry);
-    opts.log?.(entry);
+    try { opts.log?.(entry); } catch { /* swallow throwing log sink */ }
   };
 
   let baseReal: string;
@@ -66,13 +67,14 @@ export function loadEnabledPlugins(opts: LoadPluginsOptions): LoadPluginsResult 
       dirReal = realpathSync(expectedDir);
       if (!statSync(dirReal).isDirectory()) { skip(rawId, "missing-plugin-dir"); continue; }
     } catch { skip(rawId, "missing-plugin-dir"); continue; }
-    if (!isStrictlyInside(baseReal, dirReal) || dirReal !== expectedDir) { skip(rawId, "plugin-dir-outside-root"); continue; }
+    if (dirReal !== expectedDir) { skip(rawId, "plugin-dir-outside-root"); continue; }
 
     const manifestPath = join(dirReal, "manifest.json");
     let mStat;
     try { mStat = lstatSync(manifestPath); } catch { skip(rawId, "manifest-missing"); continue; }
     if (mStat.isSymbolicLink()) { skip(rawId, "manifest-symlink"); continue; }
     if (!mStat.isFile()) { skip(rawId, "manifest-unreadable"); continue; }
+    if (mStat.nlink !== 1) { skip(rawId, "manifest-hardlinked"); continue; }
     if (mStat.size > MAX_MANIFEST_BYTES) { skip(rawId, "manifest-too-large"); continue; }
 
     let rawText: string;
@@ -87,7 +89,9 @@ export function loadEnabledPlugins(opts: LoadPluginsOptions): LoadPluginsResult 
     try { entryReal = realpathSync(join(dirReal, parsed.manifest.entrypoint)); } catch { skip(rawId, "entrypoint-missing"); continue; }
     if (!isStrictlyInside(dirReal, entryReal)) { skip(rawId, "entrypoint-outside-plugin-dir"); continue; }
     try {
-      if (!statSync(entryReal).isFile()) { skip(rawId, "entrypoint-not-executable"); continue; }
+      const eStat = statSync(entryReal);
+      if (!eStat.isFile()) { skip(rawId, "entrypoint-not-executable"); continue; }
+      if (eStat.nlink !== 1) { skip(rawId, "entrypoint-hardlinked"); continue; }
       accessSync(entryReal, constants.X_OK);
     } catch { skip(rawId, "entrypoint-not-executable"); continue; }
 
