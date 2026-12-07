@@ -102,6 +102,7 @@ export async function readBoundedStream(
   stream: ReadableStream<Uint8Array> | null,
   maxBytes: number,
   onOverflow: () => void,
+  signal?: AbortSignal,
 ): Promise<BoundedStreamResult> {
   if (!stream) return { text: "", truncated: false, failed: false };
   const reader = stream.getReader();
@@ -109,6 +110,13 @@ export async function readBoundedStream(
   let total = 0;
   let truncated = false;
   let failed = false;
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -124,8 +132,9 @@ export async function readBoundedStream(
       total += value.byteLength;
     }
   } catch {
-    if (!truncated) failed = true;
+    if (!truncated && !signal?.aborted) failed = true;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     reader.releaseLock();
   }
   const merged = new Uint8Array(total);
@@ -149,16 +158,21 @@ export function createBunCommandRunner(spawnFn?: ProcessSpawner): CommandRunner 
     } catch {
       return { exitCode: null, stdout: "", stderr: "", error: "spawn failed" };
     }
+    const controller = new AbortController();
     const kill = () => {
       try { proc.kill(); } catch { /* already exited */ }
     };
-    const timer = setTimeout(() => { timedOut = true; kill(); }, req.timeoutMs);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+      controller.abort();
+    }, req.timeoutMs);
     try {
       const stdoutStream = proc.stdout && typeof proc.stdout !== "number" ? proc.stdout : null;
       const stderrStream = proc.stderr && typeof proc.stderr !== "number" ? proc.stderr : null;
       const [out, err, exitCode] = await Promise.all([
-        readBoundedStream(stdoutStream, req.maxOutputBytes, kill),
-        readBoundedStream(stderrStream, req.maxOutputBytes, kill),
+        readBoundedStream(stdoutStream, req.maxOutputBytes, kill, controller.signal),
+        readBoundedStream(stderrStream, req.maxOutputBytes, kill, controller.signal),
         proc.exited,
       ]);
       const truncated = out.truncated || err.truncated;

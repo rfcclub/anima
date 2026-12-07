@@ -248,6 +248,20 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
     { uid: 501, run: syntheticRunner },
   );
   expect(streamErrSnap.ports[0]?.status).toBe("unknown");
+
+  // Real spawner: child exits immediately while grandchild holds stdout/stderr open -> must settle at deadline.
+  const realRunner = mod!.createBunCommandRunner!();
+  const started = Date.now();
+  const timed = await realRunner({
+    command: "sh",
+    args: ["-c", "echo listening; sleep 3 & exit 0"],
+    timeoutMs: 300,
+    maxOutputBytes: 4096,
+  });
+  const elapsed = Date.now() - started;
+  expect(timed.timedOut).toBe(true);
+  expect(timed.exitCode).toBeNull();
+  expect(elapsed).toBeLessThan(1500);
 });
 
 test("[AC-3] exact launchd PID renders owner label, deduplicates IPv4/IPv6, and passes pure checks", async () => {
