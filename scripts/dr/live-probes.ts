@@ -47,7 +47,7 @@ export type CommandRunner = (req: CommandRequest) => Promise<CommandResult> | Co
 
 export type PortObservation =
   | { status: "complete"; probe: PortProbe }
-  | { status: "unknown"; port: number; reason: string };
+  | { status: "unknown"; port: number; configuredPort?: string; reason: string };
 
 export interface LiveProbeOptions {
   run?: CommandRunner;
@@ -84,8 +84,13 @@ const VALID_LABEL_RE = /^[A-Za-z0-9._-]{1,255}$/;
 const VALID_PORT_RE = /^\d+$/;
 const KNOWN_LSOF_FIELDS = new Set(["c", "t", "P", "T"]);
 const IPV4_ENDPOINT_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d+)$/;
-const IPV6_ENDPOINT_RE = /^\[([0-9a-fA-F:]+)\]:(\d+)$/;
+const IPV6_ENDPOINT_RE = /^\[([0-9a-fA-F:]+)(?:%[A-Za-z0-9._-]{1,32})?\]:(\d+)$/;
 const WILDCARD_ENDPOINT_RE = /^\*:(\d+)$/;
+const MAX_CONFIGURED_PORT_CHARS = 64;
+
+function sanitizeConfiguredPort(raw: string): string {
+  return raw.replace(/[^\x20-\x7e]/g, "?").slice(0, MAX_CONFIGURED_PORT_CHARS);
+}
 
 function isValidLabel(label: string): boolean {
   return VALID_LABEL_RE.test(label) && !label.includes("..");
@@ -227,20 +232,21 @@ interface ParsedListener {
 }
 
 function matchesListeningPort(endpoint: string, expectedPort: number): boolean {
+  const expected = String(expectedPort);
   const v4 = IPV4_ENDPOINT_RE.exec(endpoint);
   if (v4) {
     for (let i = 1; i <= 4; i++) {
       if (Number(v4[i]) > 255) return false;
     }
-    return Number(v4[5]) === expectedPort;
+    return v4[5] === expected;
   }
   const v6 = IPV6_ENDPOINT_RE.exec(endpoint);
   if (v6) {
-    return v6[1]!.includes(":") && Number(v6[2]) === expectedPort;
+    return v6[1]!.includes(":") && v6[2] === expected;
   }
   const wild = WILDCARD_ENDPOINT_RE.exec(endpoint);
   if (wild) {
-    return Number(wild[1]) === expectedPort;
+    return wild[1] === expected;
   }
   return false;
 }
@@ -365,7 +371,7 @@ export async function collectLiveProbes(
   for (const [rawPort, ownerLabel] of Object.entries(config.ports)) {
     const port = parseValidPort(rawPort);
     if (port === null) {
-      ports.push({ status: "unknown", port: 0, reason: "invalid port" });
+      ports.push({ status: "unknown", port: 0, configuredPort: sanitizeConfiguredPort(rawPort), reason: "invalid port" });
       continue;
     }
     if (!isValidLabel(ownerLabel)) {

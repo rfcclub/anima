@@ -144,6 +144,11 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
     "-iTCP:4011": ok("p100\nf20\nn127.0.0.1:9999\n"), // mismatched port
     "-iTCP:4012": ok("p100\nf20\nn127.0.0.1:4012\nf21\n"), // partial tail (trailing f without n)
     "-iTCP:4014": { exitCode: null, stdout: "", stderr: "", timedOut: true, exitedBeforeTimeout: true },
+    "-iTCP:4015": ok("p100\nf20\nn[fe80::1%]:4015\n"), // empty IPv6 zone id
+    "-iTCP:4016": ok("p100\nf20\nn[fe80::1%en\x07]:4016\n"), // control char in IPv6 zone id
+    "-iTCP:4017": ok("p100\nf20\nn[fe80::1%en 0]:4017\n"), // space in IPv6 zone id
+    "-iTCP:4018": ok("p100\nf20\nn[fe80::1%en0:4018\n"), // missing closing bracket
+    "-iTCP:4019": ok(`p100\nf20\nn[fe80::1%${"a".repeat(33)}]:4019\n`), // zone id > 32 chars
   };
 
   const snap = await collectLiveProbes(
@@ -163,6 +168,11 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
         "4011": "com.example.svc",
         "4012": "com.example.svc",
         "4014": "com.example.svc",
+        "4015": "com.example.svc",
+        "4016": "com.example.svc",
+        "4017": "com.example.svc",
+        "4018": "com.example.svc",
+        "4019": "com.example.svc",
       },
     },
     {
@@ -181,7 +191,7 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
   );
 
   const lsofCalls = calls.filter((c) => c.command === "lsof");
-  expect(lsofCalls).toHaveLength(13);
+  expect(lsofCalls).toHaveLength(18);
   for (const call of lsofCalls) {
     expect(call.args).toContain("-nP");
     expect(call.args).toContain("-sTCP:LISTEN");
@@ -291,6 +301,7 @@ test("[AC-3] exact launchd PID renders owner label, deduplicates IPv4/IPv6, and 
       ports: {
         "13541": "com.example.gateway",
         "13542": "com.example.gateway",
+        "13543": "com.example.gateway",
       },
     },
     {
@@ -301,6 +312,9 @@ test("[AC-3] exact launchd PID renders owner label, deduplicates IPv4/IPv6, and 
         }
         if (req.args.includes("-iTCP:13542")) {
           return ok("p4242\nf23\nn*:13542\n");
+        }
+        if (req.args.includes("-iTCP:13543")) {
+          return ok("p4242\nf24\nn[fe80::1%en0]:13543\n");
         }
         return ok("p4242\nf21\nn127.0.0.1:13541\nf22\nn[::1]:13541\n");
       },
@@ -313,13 +327,21 @@ test("[AC-3] exact launchd PID renders owner label, deduplicates IPv4/IPv6, and 
   expect(checkCrashLoop(snap.launchd, 10_000, { crashRuns: 5, crashWindowMinutes: 10 }, {}).results).toEqual([
     { id: "launchd.crashloop", subject: "com.example.gateway", status: "pass" },
   ]);
-  expect(snap.ports).toHaveLength(2);
+  expect(snap.ports).toHaveLength(3);
   expect(snap.ports.every((p) => p.status === "complete")).toBe(true);
+  expect(snap.ports[2]).toEqual({
+    status: "complete",
+    probe: { port: 13543, listeners: ["com.example.gateway pid=4242 (IPv6)"] },
+  });
   expect(
-    checkPorts({ "13541": "com.example.gateway", "13542": "com.example.gateway" }, completeProbes(snap.ports)),
+    checkPorts(
+      { "13541": "com.example.gateway", "13542": "com.example.gateway", "13543": "com.example.gateway" },
+      completeProbes(snap.ports),
+    ),
   ).toEqual([
     { id: "port.owner", subject: "13541", status: "pass" },
     { id: "port.owner", subject: "13542", status: "pass" },
+    { id: "port.owner", subject: "13543", status: "pass" },
   ]);
 });
 
@@ -478,4 +500,56 @@ test("[AC-6] invalid labels or ports are rejected or marked unknown before invok
   expect(snap.launchd.every((p) => p.output === null)).toBe(true);
   expect(snap.ports).toHaveLength(4);
   expect(snap.ports.every((p) => p.status === "unknown")).toBe(true);
+  const invalidEntries = snap.ports.filter((p) => p.status === "unknown" && p.reason === "invalid port");
+  expect(invalidEntries.map((p) => (p.status === "unknown" ? p.configuredPort : undefined)).sort()).toEqual([
+    "0",
+    "70000",
+    "notaport",
+  ]);
+
+  // Mixed invalid + valid ports: invalid entries stay identifiable (sanitized, length-capped, printable-only)
+  // while valid ports still probe and pass unaffected.
+  const mixedCalls: CommandRequest[] = [];
+  const longBadPort = "x".repeat(90);
+  const mixed = await collectLiveProbes(
+    {
+      owned: ["com.example.svc"],
+      ports: {
+        "70abc": "com.example.svc",
+        "4001": "com.example.svc",
+        "bad\nport\x1b[31m": "com.example.svc",
+        [longBadPort]: "com.example.svc",
+      },
+    },
+    {
+      uid: 501,
+      run: async (req) => {
+        mixedCalls.push(req);
+        if (req.command === "launchctl") {
+          return ok("gui/501/com.example.svc = {\n\tstate = running\n\tpid = 777\n}\n");
+        }
+        return ok("p777\nf10\nn127.0.0.1:4001\n");
+      },
+    },
+  );
+  expect(mixedCalls.filter((c) => c.command === "lsof")).toHaveLength(1);
+  const goodObs = mixed.ports.find((p) => p.status === "complete");
+  expect(goodObs).toEqual({ status: "complete", probe: { port: 4001, listeners: ["com.example.svc pid=777 (IPv4)"] } });
+  expect(checkPorts({ "70abc": "com.example.svc", "4001": "com.example.svc" }, completeProbes(mixed.ports))).toEqual([
+    { id: "port.owner", subject: "4001", status: "pass" },
+  ]);
+  const badObs = mixed.ports.filter((p) => p.status === "unknown");
+  expect(badObs).toHaveLength(3);
+  expect(badObs).toContainEqual({ status: "unknown", port: 0, configuredPort: "70abc", reason: "invalid port" });
+  for (const obs of badObs) {
+    if (obs.status === "unknown") {
+      expect(typeof obs.configuredPort).toBe("string");
+      expect(obs.configuredPort!.length).toBeGreaterThan(0);
+      expect(obs.configuredPort!.length).toBeLessThanOrEqual(64);
+      expect(/^[\x20-\x7e]+$/.test(obs.configuredPort!)).toBe(true);
+    }
+  }
+  const ctrlObs = badObs.find((p) => p.status === "unknown" && p.configuredPort?.startsWith("bad"));
+  expect(ctrlObs?.status === "unknown" ? ctrlObs.configuredPort : "").not.toContain("\n");
+  expect(ctrlObs?.status === "unknown" ? ctrlObs.configuredPort : "").not.toContain("\x1b");
 });
