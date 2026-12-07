@@ -298,7 +298,11 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
           onTurn: (_i, output, loopSignal) => { if (loopSignal.type === "none" && loopSignal.reason === output) lastError = output; },
         });
       } finally {
-        repairTools?.flushSummary();
+        try {
+          repairTools?.flushSummary();
+        } catch {
+          // Summary observability must never block tool cleanup or session closure.
+        }
         // whatever happened, nothing the tools started may outlive the session
         try {
           stop = await workTools.stopAll();

@@ -12,6 +12,7 @@ import { bashCommandRecord, defaultLogCommand, defaultLogViolation, type PolicyV
 import { checkBroadScan } from "../tools/policy-enforcer";
 import { sandboxCommand, sanitizedEnv, SANDBOX_BINARY } from "./sandbox";
 import { spawnSession, sweepRoot, type SessionHandle, type StopResult } from "./supervisor";
+import { formatInvalidPathForm, WORK_KEY_ERRORS } from "./tool-errors";
 
 export interface WorkToolsInput {
   root: string;
@@ -148,7 +149,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
       switch (call.name) {
         case "bash": {
           const command = str("command");
-          if (command === null) return "Error: bash needs a command (string)";
+          if (command === null) return WORK_KEY_ERRORS.bash;
           (input.logCommand ?? defaultLogCommand)(bashCommandRecord(input.agent, input.tree, command));
           // The sandbox confines writes, not reads: a scan of / or the owner's Library still makes macOS ask the
           // owner for access on behalf of the server. ~ here is the session's own home, so it is not a broad root.
@@ -163,7 +164,8 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
         }
         case "read": {
           const path = str("path");
-          if (!path) return "Error: read needs a path (string)";
+          if (!path) return WORK_KEY_ERRORS.read;
+          if (path.startsWith("file://")) return formatInvalidPathForm("read", path);
           const offset = typeof args.offset === "number" && args.offset > 0 ? Math.floor(args.offset) : 0;
           const limit = typeof args.limit === "number" && args.limit > 0 ? Math.floor(args.limit) : 100_000;
           const script = offset > 0 ? 'sed -n "${2},$(( $2 + $3 - 1 ))p" "$1"' : 'head -c 200000 "$1"';
@@ -173,8 +175,9 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
         case "write": {
           const path = str("path");
           const content = str("content");
-          if (!path) return "Error: write needs a path (string)";
-          if (content === null) return "Error: write needs content (string)";
+          if (!path) return WORK_KEY_ERRORS.writePath;
+          if (path.startsWith("file://")) return formatInvalidPathForm("write", path);
+          if (content === null) return WORK_KEY_ERRORS.writeContent;
           const r = await run(["sh", "-c", 'mkdir -p "$(dirname "$1")" && cat > "$1"', "sh", operand(path)], { stdin: content, signal });
           return failed(r) ? `Error: ${describe(r).trim()}` : `wrote ${Buffer.byteLength(content)} bytes to ${path}`;
         }
@@ -182,7 +185,8 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
           const path = str("path");
           const oldString = str("old_string");
           const newString = str("new_string");
-          if (!path || oldString === null || newString === null) return "Error: edit needs path, old_string and new_string (strings)";
+          if (!path || oldString === null || newString === null) return WORK_KEY_ERRORS.edit;
+          if (path.startsWith("file://")) return formatInvalidPathForm("edit", path);
           const r = await run([process.execPath, "-e", EDIT_SCRIPT], { stdin: JSON.stringify({ path, old: oldString, new: newString }), signal });
           if (r.text.includes("NOTFOUND")) return `Error: old_string not found in ${path}`;
           // only an explicit OK is success; an exit code alone is not trusted here

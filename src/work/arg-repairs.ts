@@ -12,6 +12,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync,
 import { dirname, join, posix } from "node:path";
 import type { LoopHostTools } from "../agents/loop";
 import type { ProviderToolCall, ProviderToolDefinition } from "../providers/interface";
+import { formatInvalidPathForm, formatShapeRejection, formatUnknownPublishAction, WORK_KEY_ERRORS } from "./tool-errors";
 
 export type RepairKind = "key" | "enum" | "path-form";
 
@@ -64,6 +65,7 @@ export interface RepairStore {
   disable(id: string): boolean;
   enable(id: string): boolean;
   remove(id: string): boolean;
+  quarantine?(id: string): boolean;
   pruneForSchemas(digestsByTool: ReadonlyMap<string, string>): number;
 }
 
@@ -74,6 +76,7 @@ export interface RepairMetrics {
   ambiguousRefused: number;
   semanticExcluded: number;
   repeatedFingerprints: number;
+  bookkeepingErrors: number;
 }
 
 export interface RepairToolsResult extends LoopHostTools {
@@ -149,6 +152,28 @@ function sanitizeSegment(raw: string): string {
 
 function cloneEntry(e: RepairEntry): RepairEntry {
   return { ...e, evidence: { ...e.evidence } };
+}
+
+function isValidRepairEntry(raw: unknown): raw is RepairEntry {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const e = raw as Record<string, unknown>;
+  if (typeof e.id !== "string" || !e.id) return false;
+  if (typeof e.tool !== "string" || !e.tool) return false;
+  if (typeof e.schemaDigest !== "string" || !e.schemaDigest) return false;
+  if (e.kind !== "key" && e.kind !== "enum" && e.kind !== "path-form") return false;
+  if (typeof e.field !== "string" || !e.field) return false;
+  if (typeof e.spilled !== "string" || !e.spilled) return false;
+  if (typeof e.declared !== "string") return false;
+  if (e.kind === "path-form" ? e.declared !== "" : !e.declared) return false;
+  if (typeof e.disabled !== "boolean") return false;
+  if (typeof e.hits !== "number" || !Number.isInteger(e.hits) || e.hits < 0) return false;
+  if (!e.evidence || typeof e.evidence !== "object" || Array.isArray(e.evidence)) return false;
+  const ev = e.evidence as Record<string, unknown>;
+  if (typeof ev.fingerprint !== "string" || !ev.fingerprint) return false;
+  if (typeof ev.errorKind !== "string" || !ev.errorKind) return false;
+  if (typeof ev.recordedAt !== "string" || !ev.recordedAt) return false;
+  if (ev.workId !== undefined && typeof ev.workId !== "string") return false;
+  return true;
 }
 
 function evictToCap(entries: RepairEntry[], maxEntries: number): RepairEntry[] {
@@ -240,6 +265,10 @@ export class MemoryRepairStore implements RepairStore {
     return this.entries.length < before;
   }
 
+  quarantine(id: string): boolean {
+    return this.remove(id);
+  }
+
   pruneForSchemas(digestsByTool: ReadonlyMap<string, string>): number {
     const before = this.entries.length;
     this.entries = this.entries.filter((e) => {
@@ -285,13 +314,18 @@ export class FileRepairStore implements RepairStore {
     } catch {
       parsed = null;
     }
-    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.entries)) {
+    if (
+      !parsed
+      || parsed.version !== 1
+      || parsed.agent !== this.agent
+      || parsed.catalogId !== this.catalogId
+      || !Array.isArray(parsed.entries)
+      || !parsed.entries.every(isValidRepairEntry)
+    ) {
       this.quarantineCorrupt();
       return [];
     }
-    return parsed.entries
-      .filter((e): e is RepairEntry => Boolean(e && typeof e.id === "string" && typeof e.tool === "string" && typeof e.schemaDigest === "string"))
-      .map(cloneEntry);
+    return parsed.entries.map(cloneEntry);
   }
 
   private writeDisk(entries: RepairEntry[]): void {
@@ -385,6 +419,12 @@ export class FileRepairStore implements RepairStore {
     return true;
   }
 
+  quarantine(_id: string): boolean {
+    if (!existsSync(this.filePath)) return false;
+    this.quarantineCorrupt();
+    return true;
+  }
+
   pruneForSchemas(digestsByTool: ReadonlyMap<string, string>): number {
     const disk = this.readDisk();
     const next = disk.filter((e) => {
@@ -431,7 +471,8 @@ function classifyShapeDefect(
     }
     if (candidates.length === 1) {
       const target = candidates[0]!;
-      if (args[target] === undefined) {
+      const otherMissingRequired = (schema.required ?? []).some((r) => r !== target && args[r] === undefined);
+      if (args[target] === undefined && !otherMissingRequired) {
         defects.push({
           kind: "key",
           field: target,
@@ -440,6 +481,8 @@ function classifyShapeDefect(
           errorKind: "missing-required-key",
           fingerprint: makeFingerprint(def.name, "key", target, key),
         });
+      } else if (args[target] === undefined) {
+        ambiguous = true;
       }
     }
   }
@@ -512,40 +555,41 @@ function isSafeRelative(rel: string): boolean {
   return normalized.length > 0 && normalized !== "." && normalized !== ".." && !normalized.startsWith("../") && !normalized.startsWith("/");
 }
 
-function mentionsToken(lowerText: string, token: string): boolean {
-  if (!token) return false;
-  const escaped = token.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`).test(lowerText);
-}
-
-function isSemanticFailure(result: string, defect: ShapeDefect | null): boolean {
+function isSemanticFailure(result: string): boolean {
   if (/policy violation/i.test(result)) return true;
   if (/old_string not found/i.test(result)) return true;
-  if (/\[timed out |\[aborted:/i.test(result)) return true;
-  if (/\b(?:EACCES|EPERM|SyntaxError|TypeError|ReferenceError)\b/.test(result)) return true;
-  const lower = result.toLowerCase();
-  const isPathFormEnoent = defect?.kind === "path-form"
-    && (/\bENOENT\b|no such file or directory/i.test(result))
-    && (lower.includes(defect.spilled.toLowerCase()) || Boolean(defect.rawValue && lower.includes(defect.rawValue.toLowerCase())));
-  if (/\[exit code \d+\]/i.test(result)) return !isPathFormEnoent;
-  if (/\bENOENT\b|no such file or directory/i.test(result)) return !isPathFormEnoent;
+  if (/\[exit code \d+\]|\[timed out |\[aborted:/i.test(result)) return true;
+  if (/\b(?:EACCES|EPERM|ENOENT|SyntaxError|TypeError|ReferenceError)\b/.test(result)) return true;
+  if (/no such file or directory/i.test(result)) return true;
   return false;
 }
 
-function matchesShapeRejection(result: string, defect: ShapeDefect): boolean {
-  if (!/^Error:/i.test(result.trim())) return false;
-  if (isSemanticFailure(result, defect)) return false;
-  const lower = result.toLowerCase();
+function expectedWorkKeyError(tool: string, declared: string): string | null {
+  if (tool === "bash" && declared === "command") return WORK_KEY_ERRORS.bash;
+  if (tool === "read" && declared === "path") return WORK_KEY_ERRORS.read;
+  if (tool === "write" && declared === "path") return WORK_KEY_ERRORS.writePath;
+  if (tool === "write" && declared === "content") return WORK_KEY_ERRORS.writeContent;
+  if (tool === "edit" && (declared === "path" || declared === "old_string" || declared === "new_string")) {
+    return WORK_KEY_ERRORS.edit;
+  }
+  return null;
+}
+
+function matchesShapeRejection(toolName: string, result: string, defect: ShapeDefect): boolean {
+  if (isSemanticFailure(result)) return false;
+  const trimmed = result.trim();
+  const rejected = defect.kind === "path-form" ? (defect.rawValue ?? defect.spilled) : defect.spilled;
+  if (trimmed === formatShapeRejection({ tool: toolName, kind: defect.kind, field: defect.field, rejected })) {
+    return true;
+  }
   if (defect.kind === "key") {
-    return mentionsToken(lower, defect.declared) || mentionsToken(lower, defect.spilled);
+    const expected = expectedWorkKeyError(toolName, defect.declared);
+    return expected !== null && trimmed === expected;
   }
   if (defect.kind === "enum") {
-    const members = defect.enumMembers ?? [defect.declared];
-    return mentionsToken(lower, defect.field)
-      && (mentionsToken(lower, defect.spilled) || members.some((m) => mentionsToken(lower, m)));
+    return toolName === "publish" && defect.field === "action" && trimmed === formatUnknownPublishAction(defect.spilled);
   }
-  return lower.includes(defect.spilled.toLowerCase())
-    || Boolean(defect.rawValue && lower.includes(defect.rawValue.toLowerCase()));
+  return defect.rawValue !== undefined && trimmed === formatInvalidPathForm(toolName, defect.rawValue);
 }
 
 function applyDefectRepair(args: Record<string, unknown>, entry: RepairEntry): Record<string, unknown> | null {
@@ -570,7 +614,7 @@ function applyDefectRepair(args: Record<string, unknown>, entry: RepairEntry): R
 }
 
 export function formatRepairMetrics(metrics: RepairMetrics): string {
-  return `tool-arg-repairs: repeated_fingerprints=${metrics.repeatedFingerprints} learned=${metrics.learned} applied=${metrics.applied} ambiguous_refused=${metrics.ambiguousRefused} semantic_excluded=${metrics.semanticExcluded}`;
+  return `tool-arg-repairs: repeated_fingerprints=${metrics.repeatedFingerprints} learned=${metrics.learned} applied=${metrics.applied} ambiguous_refused=${metrics.ambiguousRefused} semantic_excluded=${metrics.semanticExcluded} bookkeeping_errors=${metrics.bookkeepingErrors}`;
 }
 
 /**
@@ -585,8 +629,6 @@ export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepai
     defsByName.set(def.name, def);
     digestsByTool.set(def.name, toolSchemaDigest(def));
   }
-  opts.store.pruneForSchemas(digestsByTool);
-
   const metrics: RepairMetrics = {
     calls: 0,
     learned: 0,
@@ -594,7 +636,13 @@ export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepai
     ambiguousRefused: 0,
     semanticExcluded: 0,
     repeatedFingerprints: 0,
+    bookkeepingErrors: 0,
   };
+  try {
+    opts.store.pruneForSchemas(digestsByTool);
+  } catch {
+    metrics.bookkeepingErrors += 1;
+  }
   const failedFingerprints = new Set<string>();
   let summaryFlushed = false;
 
@@ -622,44 +670,70 @@ export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepai
     }
 
     if (check.defect) {
-      const matches = opts.store.findMatches({
-        tool: call.name,
-        schemaDigest: digest,
-        kind: check.defect.kind,
-        field: check.defect.field,
-        spilled: check.defect.spilled,
-      });
+      let matches: RepairEntry[] = [];
+      try {
+        matches = opts.store.findMatches({
+          tool: call.name,
+          schemaDigest: digest,
+          kind: check.defect.kind,
+          field: check.defect.field,
+          spilled: check.defect.spilled,
+        });
+      } catch {
+        metrics.bookkeepingErrors += 1;
+      }
       if (matches.length > 1) {
         metrics.ambiguousRefused += 1;
         return tools.execute(call, signal);
       }
       if (matches.length === 1) {
         const entry = matches[0]!;
+        if (entry.declared !== check.defect.declared) {
+          try {
+            if (opts.store.quarantine) opts.store.quarantine(entry.id);
+            else opts.store.remove(entry.id);
+          } catch {
+            metrics.bookkeepingErrors += 1;
+          }
+          metrics.ambiguousRefused += 1;
+          return tools.execute(call, signal);
+        }
         const repairedArgs = applyDefectRepair(args, entry);
         if (repairedArgs) {
           const repairedCall: ProviderToolCall = { ...call, arguments: JSON.stringify(repairedArgs) };
           const result = await tools.execute(repairedCall, signal);
           const succeeded = !/^Error:/i.test(result.trim());
           if (succeeded) {
-            opts.store.recordHit(entry.id);
+            try {
+              opts.store.recordHit(entry.id);
+            } catch {
+              metrics.bookkeepingErrors += 1;
+            }
             metrics.applied += 1;
           }
-          opts.onRepair?.({
-            entryId: entry.id,
-            tool: call.name,
-            kind: entry.kind,
-            field: entry.field,
-            spilled: entry.spilled,
-            declared: entry.declared,
-            schemaDigest: digest,
-            fingerprint: check.defect.fingerprint,
-            succeeded,
-            metrics: {
-              repeatedFingerprints: metrics.repeatedFingerprints,
-              applied: metrics.applied,
-              learned: metrics.learned,
-            },
-          });
+          if (opts.onRepair) {
+            try {
+              opts.onRepair({
+                entryId: entry.id,
+                tool: call.name,
+                kind: entry.kind,
+                field: entry.field,
+                spilled: entry.spilled,
+                declared: entry.declared,
+                schemaDigest: digest,
+                fingerprint: check.defect.fingerprint,
+                succeeded,
+                metrics: {
+                  repeatedFingerprints: metrics.repeatedFingerprints,
+                  applied: metrics.applied,
+                  learned: metrics.learned,
+                  bookkeepingErrors: metrics.bookkeepingErrors,
+                },
+              });
+            } catch {
+              metrics.bookkeepingErrors += 1;
+            }
+          }
           return result;
         }
       }
@@ -667,33 +741,37 @@ export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepai
 
     const result = await tools.execute(call, signal);
 
-    if (isSemanticFailure(result, check.defect)) {
+    if (isSemanticFailure(result)) {
       metrics.semanticExcluded += 1;
       return result;
     }
 
-    if (check.defect && matchesShapeRejection(result, check.defect)) {
+    if (check.defect && matchesShapeRejection(call.name, result, check.defect)) {
       if (failedFingerprints.has(check.defect.fingerprint)) {
         metrics.repeatedFingerprints += 1;
       } else {
         failedFingerprints.add(check.defect.fingerprint);
       }
-      const before = opts.store.list().length;
-      opts.store.record({
-        tool: call.name,
-        schemaDigest: digest,
-        kind: check.defect.kind,
-        field: check.defect.field,
-        spilled: check.defect.spilled,
-        declared: check.defect.declared,
-        evidence: {
-          fingerprint: check.defect.fingerprint,
-          errorKind: check.defect.errorKind,
-          recordedAt: now().toISOString(),
-          ...(opts.workId ? { workId: opts.workId } : {}),
-        },
-      });
-      if (opts.store.list().length > before) metrics.learned += 1;
+      try {
+        const before = opts.store.list().length;
+        opts.store.record({
+          tool: call.name,
+          schemaDigest: digest,
+          kind: check.defect.kind,
+          field: check.defect.field,
+          spilled: check.defect.spilled,
+          declared: check.defect.declared,
+          evidence: {
+            fingerprint: check.defect.fingerprint,
+            errorKind: check.defect.errorKind,
+            recordedAt: now().toISOString(),
+            ...(opts.workId ? { workId: opts.workId } : {}),
+          },
+        });
+        if (opts.store.list().length > before) metrics.learned += 1;
+      } catch {
+        metrics.bookkeepingErrors += 1;
+      }
     }
 
     return result;
@@ -707,8 +785,14 @@ export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepai
       if (summaryFlushed || metrics.calls === 0) return null;
       summaryFlushed = true;
       const snap = snapshotMetrics();
-      opts.onSummary?.({ ...snap, summary: formatRepairMetrics(snap) });
-      return snap;
+      if (opts.onSummary) {
+        try {
+          opts.onSummary({ ...snap, summary: formatRepairMetrics(snap) });
+        } catch {
+          metrics.bookkeepingErrors += 1;
+        }
+      }
+      return snapshotMetrics();
     },
   };
 }

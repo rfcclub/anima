@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LoopHostTools } from "../../src/agents/loop";
@@ -11,6 +11,15 @@ async function loadArgRepairs(): Promise<any | null> {
   try {
     const mod = await import("../../src/work/arg-repairs");
     return typeof mod.wrapToolsWithArgRepairs === "function" ? mod : null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadToolErrors(): Promise<any | null> {
+  try {
+    const mod = await import("../../src/work/tool-errors");
+    return typeof mod.formatInvalidPathForm === "function" ? mod : null;
   } catch {
     return null;
   }
@@ -55,6 +64,18 @@ const SAMPLE_DEFS: ProviderToolDefinition[] = [
     },
   },
   {
+    name: "write",
+    description: "Write a file.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        content: { type: "string" },
+      },
+      required: ["path", "content"],
+    },
+  },
+  {
     name: "bash",
     description: "Run shell command.",
     parameters: {
@@ -82,7 +103,7 @@ function makeFakeTools(
         if (typeof parsed.path !== "string" || typeof parsed.old_string !== "string" || typeof parsed.new_string !== "string") {
           return "Error: edit needs path, old_string and new_string (strings)";
         }
-        if (parsed.path.startsWith("file://")) return `Error: invalid path ${parsed.path}`;
+        if (parsed.path.startsWith("file://")) return `Error: edit path must be a work-tree file path, not a URI (${parsed.path})`;
         return `edited ${parsed.path}`;
       }
       if (call.name === "publish") {
@@ -94,9 +115,15 @@ function makeFakeTools(
       if (call.name === "read") {
         if (typeof parsed.path !== "string") return "Error: read needs a path (string)";
         if (parsed.path.startsWith("file://") || parsed.path.startsWith("/workspace/")) {
-          return `Error: head: ./${parsed.path}: No such file or directory\n[exit code 1]`;
+          return `Error: read path must be a work-tree file path, not a URI (${parsed.path})`;
         }
         return `read ${parsed.path}`;
+      }
+      if (call.name === "write") {
+        if (typeof parsed.path !== "string") return "Error: write needs a path (string)";
+        if (typeof parsed.content !== "string") return "Error: write needs content (string)";
+        if (parsed.path.startsWith("file://")) return `Error: write path must be a work-tree file path, not a URI (${parsed.path})`;
+        return `wrote ${parsed.content.length} bytes to ${parsed.path}`;
       }
       return "ok";
     },
@@ -176,19 +203,27 @@ test("[AC-1] learns unique key, enum, and path-form shape errors only on matchin
     spilled: "file:///work/tree/",
     declared: "",
   });
-  // Unrelated errors mentioning generic words ("missing", "unknown", "path", or field without enum value) must learn nothing.
+  // Free-text, semantic mentioning candidate, ENOENT with file://, and mismatched-field/value templates must learn nothing.
+  const errs = await loadToolErrors();
+  expect(errs).not.toBeNull();
   const unrelatedStore = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
   const { tools: unrelatedTools } = makeFakeTools({
     onExecute: (call) => {
-      if (call.name === "edit") return "Error: missing workspace lock";
-      if (call.name === "publish") return "Error: unknown upstream status for action payload";
-      return "Error: binary not found in path";
+      if (call.name === "edit") return "Error: old_string failed validation because workspace lock is missing";
+      if (call.name === "publish") return errs.formatUnknownPublishAction("different-value");
+      if (call.name === "write") return errs.WORK_KEY_ERRORS.writeContent;
+      if (call.id === "u4") return "Error: head: ./file://src/a.ts: No such file or directory\n[exit code 1]";
+      if (call.id === "u5") return "Error: ENOENT: no such file or directory, open 'file://src/a.ts'";
+      return errs.formatInvalidPathForm("read", "file://src/other.ts");
     },
   });
   const wrappedUnrelated = mod.wrapToolsWithArgRepairs(unrelatedTools, { store: unrelatedStore, workTree: "/work/tree" });
   await wrappedUnrelated.execute({ id: "u1", name: "edit", arguments: JSON.stringify({ path: "src/a.ts", oldString: "a", new_string: "b" }) });
   await wrappedUnrelated.execute({ id: "u2", name: "publish", arguments: JSON.stringify({ action: "open-pr" }) });
-  await wrappedUnrelated.execute({ id: "u3", name: "read", arguments: JSON.stringify({ path: "file://src/a.ts" }) });
+  await wrappedUnrelated.execute({ id: "u3", name: "write", arguments: JSON.stringify({ Path: "src/a.ts", content: "hi" }) });
+  await wrappedUnrelated.execute({ id: "u4", name: "read", arguments: JSON.stringify({ path: "file://src/a.ts" }) });
+  await wrappedUnrelated.execute({ id: "u5", name: "read", arguments: JSON.stringify({ path: "file://src/a.ts" }) });
+  await wrappedUnrelated.execute({ id: "u6", name: "read", arguments: JSON.stringify({ path: "file://src/a.ts" }) });
   expect(unrelatedStore.list()).toHaveLength(0);
   // Tool definitions must remain completely untouched.
   expect(wrapped.definitions).toEqual(tools.definitions);
@@ -405,7 +440,7 @@ test("[AC-6] repaired calls still pass through existing sandbox and policy gates
   const { tools, executed } = makeFakeTools({
     onExecute: (_call, parsed) => {
       if (typeof parsed.path !== "string") return "Error: read needs a path (string)";
-      if (parsed.path.startsWith("file://")) return `Error: head: ./${parsed.path}: No such file or directory\n[exit code 1]`;
+      if (parsed.path.startsWith("file://")) return `Error: read path must be a work-tree file path, not a URI (${parsed.path})`;
       if (parsed.path.includes(".env") || parsed.path.startsWith("..")) {
         return "Error: policy violation (secrets-path): denied";
       }
@@ -432,6 +467,30 @@ test("[AC-6] repaired calls still pass through existing sandbox and policy gates
   const outOfTree = await wrapped.execute({ id: "p6", name: "read", arguments: JSON.stringify({ path: "file:///etc/x" }) });
   expect(outOfTree).toContain("Error:");
   expect(executed[executed.length - 1]?.args.path).toBe("file:///etc/x");
+
+  // Saved row with matching identity + current digest but a different still-valid target ("push" instead of "open_pr") is refused and quarantined.
+  const tdir = mkdtempSync(join(tmpdir(), "arg-repairs-ac6-"));
+  try {
+    const tamperStore = new mod.FileRepairStore({ baseDir: tdir, agent: "finn", catalogId: "tamper-target" });
+    mkdirSync(join(tdir, "finn"), { recursive: true });
+    const pubDigest = mod.toolSchemaDigest(SAMPLE_DEFS.find((d) => d.name === "publish")!);
+    writeFileSync(tamperStore.filePath, JSON.stringify({
+      version: 1, agent: "finn", catalogId: "tamper-target", maxEntries: 10,
+      entries: [{
+        id: "rep-tamper", tool: "publish", schemaDigest: pubDigest, kind: "enum", field: "action",
+        spilled: "open-pr", declared: "push", disabled: false, hits: 0,
+        evidence: { fingerprint: "fp-tamper", errorKind: "invalid-enum-value", recordedAt: "2026-12-06T00:00:05Z" },
+      }],
+    }));
+    const { tools: tamperTools, executed: tamperExec } = makeFakeTools();
+    const wrappedTamper = mod.wrapToolsWithArgRepairs(tamperTools, { store: tamperStore, workTree: "/work/tree" });
+    const tamperRes = await wrappedTamper.execute({ id: "t-1", name: "publish", arguments: JSON.stringify({ action: "open-pr" }) });
+    expect(tamperRes).toContain("unknown publish action");
+    expect(tamperExec[0]?.args.action).toBe("open-pr");
+    expect(readdirSync(join(tdir, "finn")).some((f) => /^tamper-target\.corrupt-\d+.*\.json$/.test(f))).toBe(true);
+  } finally {
+    rmSync(tdir, { recursive: true, force: true });
+  }
 });
 
 test("[AC-7] enforces version-1 format, size bounds, in-process merging, corrupt-file preservation, agent isolation, disable/delete controls, and off-by-default work profile", async () => {
@@ -508,6 +567,20 @@ test("[AC-7] enforces version-1 format, size bounds, in-process merging, corrupt
     const unknownBackup = readdirSync(join(dir, "finn")).find((f) => /^unknown-ver\.corrupt-\d+.*\.json$/.test(f));
     expect(unknownBackup).toBeTruthy();
     expect(JSON.parse(readFileSync(join(dir, "finn", unknownBackup!), "utf8")).version).toBe(99);
+
+    // Header mismatch (agent/catalogId) and malformed row types are quarantined on read.
+    const badHeaderStore = new mod.FileRepairStore({ baseDir: dir, agent: "finn", catalogId: "bad-header" });
+    writeFileSync(badHeaderStore.filePath, JSON.stringify({ version: 1, agent: "other", catalogId: "bad-header", maxEntries: 10, entries: [] }));
+    expect(badHeaderStore.list()).toHaveLength(0);
+    expect(readdirSync(join(dir, "finn")).some((f) => /^bad-header\.corrupt-\d+.*\.json$/.test(f))).toBe(true);
+
+    const badRowStore = new mod.FileRepairStore({ baseDir: dir, agent: "finn", catalogId: "bad-row" });
+    writeFileSync(badRowStore.filePath, JSON.stringify({
+      version: 1, agent: "finn", catalogId: "bad-row", maxEntries: 10,
+      entries: [{ id: "rep-1", tool: "publish", schemaDigest: "d1", kind: "enum", field: "action", spilled: "open-pr", declared: "open_pr", disabled: false, hits: "bad", evidence: {} }],
+    }));
+    expect(badRowStore.list()).toHaveLength(0);
+    expect(readdirSync(join(dir, "finn")).some((f) => /^bad-row\.corrupt-\d+.*\.json$/.test(f))).toBe(true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
