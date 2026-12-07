@@ -16,11 +16,13 @@
  * launchctl print format note:
  * Top-level service fields (`\tpid = N`, `\tstate = ...`) appear at exactly one leading tab
  * while nested blocks are indented at two or more tabs (`\t\t...`). This format was observed
- * on live macOS `launchctl print` output for running jobs; nested lines are stripped before
- * PID parsing and before handing output to `checkLaunchd`/`checkCrashLoop`.
+ * on live macOS `launchctl print` output for running jobs. `LaunchdProbe.output` preserves the
+ * exact raw stdout on exit 0 (AC-1), while `LaunchdProbe.parsed` carries the single strict
+ * top-level view (`parseLaunchdTopLevel` in `checks.ts`) used by both `checkLaunchd` and
+ * port-ownership mapping.
  */
 
-import type { LaunchdProbe, PortProbe } from "./checks.ts";
+import { parseLaunchdTopLevel, type LaunchdProbe, type ParsedLaunchdStatus, type PortProbe } from "./checks.ts";
 import type { Config } from "./config.ts";
 
 export interface CommandRequest {
@@ -80,8 +82,6 @@ const SIGKILL_SETTLE_MS = 100;
 const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
 const VALID_LABEL_RE = /^[A-Za-z0-9._-]{1,255}$/;
 const VALID_PORT_RE = /^\d+$/;
-const LAUNCHD_TOP_LEVEL_LINE_RE = /^\t(?!\s).+$/;
-const LAUNCHD_TOP_LEVEL_PID_RE = /^\tpid\s*=\s*(\d+)\s*$/;
 const KNOWN_LSOF_FIELDS = new Set(["c", "t", "P", "T"]);
 const IPV4_ENDPOINT_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d+)$/;
 const IPV6_ENDPOINT_RE = /^\[([0-9a-fA-F:]+)\]:(\d+)$/;
@@ -95,24 +95,6 @@ function parseValidPort(raw: string): number | null {
   if (!VALID_PORT_RE.test(raw)) return null;
   const port = Number(raw);
   return Number.isSafeInteger(port) && port >= 1 && port <= 65535 ? port : null;
-}
-
-function extractLaunchdTopLevel(output: string): string {
-  const lines = output.split(/\r?\n/).filter((line) => LAUNCHD_TOP_LEVEL_LINE_RE.test(line));
-  return lines.length > 0 ? `${lines.join("\n")}\n` : "";
-}
-
-function parseLaunchdPid(topLevelOutput: string): number | null {
-  let found: number | null = null;
-  for (const line of topLevelOutput.split(/\r?\n/)) {
-    const match = LAUNCHD_TOP_LEVEL_PID_RE.exec(line);
-    if (!match) continue;
-    if (found !== null) return null;
-    const pid = Number(match[1]);
-    if (!Number.isSafeInteger(pid) || pid <= 0) return null;
-    found = pid;
-  }
-  return found;
 }
 
 /**
@@ -341,7 +323,7 @@ export async function collectLiveProbes(
   const validUid = Number.isSafeInteger(uid) && uid >= 0;
 
   // 1. Probe configured owned launchd labels once per unique valid label.
-  const launchdCache = new Map<string, string | null>();
+  const launchdCache = new Map<string, { output: string; parsed: ParsedLaunchdStatus } | null>();
   const launchd: LaunchdProbe[] = [];
   for (const label of config.owned) {
     if (!isValidLabel(label) || !validUid) {
@@ -357,18 +339,18 @@ export async function collectLiveProbes(
       });
       const valid = !res.error && !res.failed && !res.timedOut && !res.truncated
         && res.exitCode === 0 && withinByteLimit(res, maxOutputBytes);
-      launchdCache.set(label, valid ? extractLaunchdTopLevel(res.stdout) : null);
+      launchdCache.set(label, valid ? { output: res.stdout, parsed: parseLaunchdTopLevel(res.stdout) } : null);
     }
-    launchd.push({ label, output: launchdCache.get(label) ?? null });
+    const cached = launchdCache.get(label) ?? null;
+    launchd.push(cached ? { label, output: cached.output, parsed: cached.parsed } : { label, output: null });
   }
 
-  // 2. Build exact label <-> PID ownership maps from the same launchd collection.
+  // 2. Build exact label <-> PID ownership maps from the same structured launchd view.
   const pidByLabel = new Map<string, number>();
   const labelsByPid = new Map<number, Set<string>>();
-  for (const [label, output] of launchdCache) {
-    if (output === null) continue;
-    const pid = parseLaunchdPid(output);
-    if (pid === null) continue;
+  for (const [label, cached] of launchdCache) {
+    if (cached === null || cached.parsed.ambiguous || cached.parsed.state !== "running" || cached.parsed.pid === null) continue;
+    const pid = cached.parsed.pid;
     pidByLabel.set(label, pid);
     let set = labelsByPid.get(pid);
     if (!set) {

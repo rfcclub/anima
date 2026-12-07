@@ -62,8 +62,9 @@ test("[AC-1] launchctl probes owned labels with read-only arg array, bounds, and
   expect(mod).not.toBeNull();
   const collectLiveProbes = mod!.collectLiveProbes;
   const calls: CommandRequest[] = [];
+  const rawOk = "gui/501/com.example.ok = {\n\tstate = running\n\tpid = 4100\n\truns = 2\n\tlast exit code = 0\n}\n";
   const responses: Record<string, CommandResult | Error> = {
-    "gui/501/com.example.ok": ok("gui/501/com.example.ok = {\n\tstate = running\n\tpid = 4100\n\truns = 2\n\tlast exit code = 0\n}\n"),
+    "gui/501/com.example.ok": ok(rawOk),
     "gui/501/com.example.nonzero": { exitCode: 113, stdout: "", stderr: "Could not find service" },
     "gui/501/com.example.timeout": { exitCode: null, stdout: "", stderr: "", timedOut: true },
     "gui/501/com.example.truncated": { exitCode: 0, stdout: "\tstate = running\n\tpid = 999\n", stderr: "", truncated: true },
@@ -106,8 +107,8 @@ test("[AC-1] launchctl probes owned labels with read-only arg array, bounds, and
     expect(call.maxOutputBytes).toBe(256);
     expect(call.command).not.toMatch(/sh$/);
   }
-  expect(snap.launchd).toEqual([
-    { label: "com.example.ok", output: "\tstate = running\n\tpid = 4100\n\truns = 2\n\tlast exit code = 0\n" },
+  expect(snap.launchd.map((p) => ({ label: p.label, output: p.output }))).toEqual([
+    { label: "com.example.ok", output: rawOk },
     { label: "com.example.nonzero", output: null },
     { label: "com.example.timeout", output: null },
     { label: "com.example.truncated", output: null },
@@ -365,6 +366,7 @@ test("[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yield
         "com.example.dupB",
         "com.example.nested",
         "com.example.multipid",
+        "com.example.pidzero",
       ],
       ports: {
         "5001": "com.example.healthy",
@@ -380,6 +382,7 @@ test("[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yield
         "5011": "com.example.healthy", // clean no-match exit 1 + unique PID -> complete empty
         "5012": "com.example.nested", // nested \t\tpid = 222 under state = waiting -> NOT owned
         "5013": "com.example.multipid", // multiple top-level \tpid lines -> no pid -> unknown
+        "5014": "com.example.pidzero", // state = waiting + pid = 0 -> NOT owned
       },
     },
     {
@@ -398,6 +401,9 @@ test("[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yield
           if (target === "gui/501/com.example.multipid") {
             return ok("gui/501/com.example.multipid = {\n\tstate = running\n\tpid = 100\n\tpid = 200\n}\n");
           }
+          if (target === "gui/501/com.example.pidzero") {
+            return ok("gui/501/com.example.pidzero = {\n\tstate = waiting\n\tpid = 0\n}\n");
+          }
         }
         if (req.args.includes("-iTCP:5001")) return ok("p111\nf9\nn127.0.0.1:5001\n");
         if (req.args.includes("-iTCP:5002")) return { exitCode: 1, stdout: "", stderr: "" };
@@ -412,6 +418,7 @@ test("[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yield
         if (req.args.includes("-iTCP:5011")) return { exitCode: 1, stdout: "", stderr: "" };
         if (req.args.includes("-iTCP:5012")) return ok("p222\nf9\nn127.0.0.1:5012\n");
         if (req.args.includes("-iTCP:5013")) return ok("p100\nf9\nn127.0.0.1:5013\n");
+        if (req.args.includes("-iTCP:5014")) return ok("p100\nf9\nn127.0.0.1:5014\n");
         return { exitCode: 1, stdout: "", stderr: "" };
       },
     },
@@ -426,12 +433,18 @@ test("[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yield
   expect(checkPorts({ "5011": "com.example.healthy" }, completeProbes([byPort.get(5011)!]))).toEqual([
     { id: "port.owner", subject: "5011", status: "fail", reason: "nothing listens" },
   ]);
-  // Nested \t\tstate=running and \t\tpid=222 must NOT reach checkLaunchd or establish ownership.
+  // AC-1 raw stdout preserved on LaunchdProbe.output, while strict structured view drives checkLaunchd:
+  // nested \t\tstate=running/\t\tpid=222, state=waiting+pid=0, and duplicate top-level pid must NOT pass.
   const nestedLaunchd = snap.launchd.find((p) => p.label === "com.example.nested")!;
-  expect(checkLaunchd([nestedLaunchd])).toEqual([
+  const multiPidLaunchd = snap.launchd.find((p) => p.label === "com.example.multipid")!;
+  const pidZeroLaunchd = snap.launchd.find((p) => p.label === "com.example.pidzero")!;
+  expect(nestedLaunchd.output).toBe("gui/501/com.example.nested = {\n\tstate = waiting\n\tproperties = {\n\t\tstate = running\n\t\tpid = 222\n\t}\n}\n");
+  expect(checkLaunchd([nestedLaunchd, multiPidLaunchd, pidZeroLaunchd])).toEqual([
     { id: "launchd.loaded", subject: "com.example.nested", status: "fail", reason: "not running" },
+    { id: "launchd.loaded", subject: "com.example.multipid", status: "unknown" },
+    { id: "launchd.loaded", subject: "com.example.pidzero", status: "fail", reason: "not running" },
   ]);
-  for (const unknownPort of [5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5012, 5013]) {
+  for (const unknownPort of [5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5012, 5013, 5014]) {
     expect(byPort.get(unknownPort)?.status).toBe("unknown");
   }
 });
