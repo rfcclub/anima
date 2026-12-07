@@ -963,14 +963,28 @@ describe("intent review dispatch", () => {
 
   test("does not re-review an already approved intent", async () => {
     const enqueued: unknown[] = [];
+    const errors: string[] = [];
+    const calls: string[][] = [];
+    const revision = intentRevision("issue 7", "body");
+    // The gh fake answers each call the way the CLI does: the issue list first, then one comment object per line. A
+    // well-formed comments answer is what keeps this test about the approved label rather than about a parse error
+    // that happens to skip the issue (#780).
+    const listed = JSON.stringify([{ ...issue(7, "body", ["orca:intent", "orca:approved"]), title: "issue 7" }]);
+    const comments = JSON.stringify({
+      id: 3, user: { login: "cleo-gotako[bot]" },
+      body: `Approved.\n\n${approvalMarker(revision, "cleo-gotako[bot]")}`, html_url: "u",
+    });
     const count = await dispatchIntentReviews({
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent", "orca:approved"])]),
-      log: () => {},
+      gh: async (args: string[]) => { calls.push(args); return args[0] === "issue" ? listed : comments; },
+      log: (level, message) => { if (level === "error") errors.push(message); },
     });
     expect(count).toBe(0);
     expect(enqueued).toHaveLength(0);
+    expect(errors).toEqual([]);
+    // The approved intent never even reaches the review decision: the label alone already says it is done.
+    expect(calls.filter((args) => args[0] !== "issue")).toEqual([]);
   });
 
   test("caps intent-review jobs per poll and honors the cutoff", async () => {

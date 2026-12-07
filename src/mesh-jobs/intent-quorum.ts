@@ -288,6 +288,10 @@ export function workApproved(input: {
  * Provenance is explicit and durable. The workflow applies the label from a quorum, records the revision it applied
  * it for, and never restores a label the owner removed (that removal is recorded, per revision, from the authenticated
  * label event). A label the owner applied is the owner's own grant and is never withdrawn.
+ *
+ * A label the workflow already applied is left alone only when its own last transition for this exact revision is
+ * that application. A label it applied for older text is not this revision's just because this revision also has a
+ * quorum: the workflow records this revision, so a stale label never survives a missed edit (rfcclub/anima#780).
  */
 export type LabelAction =
   | { action: "apply"; revision: string; approvers: string[] }
@@ -320,7 +324,20 @@ export function labelAction(input: {
   if (last?.kind === "veto") return { action: "none", reason: "owner-veto" };
   if (last?.kind === "grant") return { action: "none", reason: "owner-label" };
   if (decision.status === "approved") {
-    return labelled ? { action: "none", reason: "already-approved" } : { action: "apply", revision, approvers: decision.approvals };
+    if (!labelled) return { action: "apply", revision, approvers: decision.approvals };
+    // The quorum alone says nothing about the label that is on: a label is this revision's own only when the last
+    // transition the workflow recorded for this very revision is its own application of it (rfcclub/anima#780).
+    if (last?.kind === "applied") return { action: "none", reason: "already-approved" };
+    // The label on the issue is the workflow's own for an older revision when the last transition it recorded is that
+    // application. It now names text nobody approved, so it is applied again for the revision the quorum is on: the
+    // label write is idempotent, and what changes is the recorded provenance, which now names this revision. A stale
+    // label therefore never survives a quorum on the revision that replaced it, even when the edit event was missed.
+    const overall = transitions.at(-1);
+    if (overall?.kind === "applied" && overall.revision !== revision) {
+      return { action: "apply", revision, approvers: decision.approvals };
+    }
+    // No workflow transition for this revision: this label is the owner's own hand label.
+    return { action: "none", reason: "owner-label" };
   }
   // Nothing to reconsider when no label is on: the revision simply waits for its quorum.
   if (!labelled) return { action: "none", reason: "no-quorum" };

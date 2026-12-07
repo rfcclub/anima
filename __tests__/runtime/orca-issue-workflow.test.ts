@@ -189,6 +189,25 @@ describe("orca issue workflow: an edit after approval", () => {
     expect(port.writes.filter((write) => write.startsWith("remove:")).length).toBe(removals);
   });
 
+  test("a label the workflow applied for older text is re-recorded for the revision the quorum is on", async () => {
+    // The edit event was missed, so the label still names the old revision while the reviewers have approved the new
+    // one. The label is applied again for that revision in this single run, so it never keeps naming text nobody
+    // approved (rfcclub/anima#780).
+    const port = await approved();
+    port.record.body = "BODY, edited";
+    const revision = revisionOf(port.record);
+    port.commentsList.push(approvalOf(revision, "cleo-gotako[bot]"), approvalOf(revision, "pia-gotako[bot]"));
+    const steps = await runOrcaIssue(port, opened(), OPTIONS);
+    expect(steps.some((step) => step.step === "apply")).toBe(true);
+    expect(port.labels).toContain(LABEL);
+    // And a second run leaves it alone: the provenance now names this revision.
+    const writes = port.writes.length;
+    const again = await runOrcaIssue(port, opened(), OPTIONS);
+    expect(again.some((step) => step.step === "apply")).toBe(false);
+    expect(port.writes.length).toBe(writes);
+    expect(port.labels).toContain(LABEL);
+  });
+
   test("a label the owner applied by hand is never withdrawn by the workflow", async () => {
     // No applied marker anywhere: the label came from a person, and the owner's choice always wins.
     const port = new FakePort(issueOf({ labels: ["orca:intent", LABEL] }), [{

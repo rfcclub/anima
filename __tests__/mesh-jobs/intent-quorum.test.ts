@@ -148,9 +148,40 @@ describe("intent label: the workflow applies it, a quorum or an owner removes it
     expect(labelAction({ ...base, labels: [], comments, revision: REV_A })).toEqual({ action: "none", reason: "no-quorum" });
   });
 
-  test("a label already on the current quorum is left alone", () => {
-    expect(labelAction({ ...base, labels: ["orca:approved"], comments: twoApprovals, revision: REV_A }))
+  test("a label the workflow applied for this revision and the quorum still carries is left alone", () => {
+    const applied: IntentComment[] = [
+      ...twoApprovals,
+      { id: 5, author: BOT, body: `Approved by reviewers.\n\n${appliedLabelMarker(REV_A)}` },
+    ];
+    expect(labelAction({ ...base, labels: ["orca:approved"], comments: applied, revision: REV_A }))
       .toEqual({ action: "none", reason: "already-approved" });
+  });
+
+  test("a label carried over from an older revision is re-recorded for the revision that has the quorum", () => {
+    // The workflow applied the label for REV_A and missed the edit to REV_B; the reviewers have since approved
+    // REV_B. The label on the issue names REV_A, so it does not authorise work on REV_B: the quorum on REV_B is what
+    // the label must name, so the workflow records that revision as the one the label stands for (#780).
+    const comments: IntentComment[] = [
+      ...twoApprovals,
+      { id: 5, author: BOT, body: `Approved by reviewers.\n\n${appliedLabelMarker(REV_A)}` },
+      approvalOf(REV_B, REVIEWERS[0]!), approvalOf(REV_B, REVIEWERS[1]!),
+    ];
+    expect(labelAction({ ...base, labels: ["orca:approved"], comments, revision: REV_B }))
+      .toEqual({ action: "apply", revision: REV_B, approvers: [REVIEWERS[0]!, REVIEWERS[1]!] });
+    // With that provenance recorded, the same state is left alone.
+    const recorded: IntentComment[] = [
+      ...comments,
+      { id: 6, author: BOT, body: `Approved by reviewers.\n\n${appliedLabelMarker(REV_B)}` },
+    ];
+    expect(labelAction({ ...base, labels: ["orca:approved"], comments: recorded, revision: REV_B }))
+      .toEqual({ action: "none", reason: "already-approved" });
+  });
+
+  test("a quorum does not claim a label the workflow never applied: the owner's own label stays the owner's", () => {
+    // No workflow transition anywhere: the label came from the owner. A quorum must not turn it into the workflow's
+    // own, because then a later edit would let the workflow withdraw a label a person applied (#780).
+    expect(labelAction({ ...base, labels: ["orca:approved"], comments: [...twoApprovals], revision: REV_A }))
+      .toEqual({ action: "none", reason: "owner-label" });
   });
 
   test("an edit after approval withdraws the workflow's label, once", () => {
