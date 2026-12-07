@@ -1,0 +1,326 @@
+import { expect, test } from "bun:test";
+import { checkCrashLoop, checkLaunchd, checkPorts, type PortProbe } from "./checks.ts";
+
+interface CommandRequest {
+  command: string;
+  args: string[];
+  timeoutMs: number;
+  maxOutputBytes: number;
+}
+
+interface CommandResult {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+  truncated?: boolean;
+  error?: string;
+}
+
+type PortObservation =
+  | { status: "complete"; probe: PortProbe }
+  | { status: "unknown"; port: number; reason: string };
+
+type CollectFn = (
+  config: { owned: string[]; ports: Record<string, string> },
+  options?: {
+    run?: (req: CommandRequest) => Promise<CommandResult> | CommandResult;
+    uid?: number;
+    timeoutMs?: number;
+    maxOutputBytes?: number;
+  },
+) => Promise<{ launchd: { label: string; output: string | null }[]; ports: PortObservation[] }>;
+
+async function loadCollectLiveProbes(): Promise<CollectFn | null> {
+  try {
+    const mod = await import("./live-probes.ts");
+    return typeof mod.collectLiveProbes === "function" ? (mod.collectLiveProbes as CollectFn) : null;
+  } catch {
+    return null;
+  }
+}
+
+const ok = (stdout: string, stderr = ""): CommandResult => ({ exitCode: 0, stdout, stderr });
+
+const completeProbes = (obs: PortObservation[]): PortProbe[] =>
+  obs.flatMap((entry) => (entry.status === "complete" ? [entry.probe] : []));
+
+test("[AC-1] launchctl probes owned labels with read-only arg array, bounds, and null on failure", async () => {
+  const collectLiveProbes = await loadCollectLiveProbes();
+  expect(collectLiveProbes).not.toBeNull();
+  const calls: CommandRequest[] = [];
+  const responses: Record<string, CommandResult | Error> = {
+    "gui/501/com.example.ok": ok("state = running\npid = 4100\nruns = 2\nlast exit code = 0\n"),
+    "gui/501/com.example.nonzero": { exitCode: 113, stdout: "", stderr: "Could not find service" },
+    "gui/501/com.example.timeout": { exitCode: null, stdout: "", stderr: "", timedOut: true },
+    "gui/501/com.example.truncated": { exitCode: 0, stdout: "state = running\npid = 999\n", stderr: "", truncated: true },
+    "gui/501/com.example.oversize": ok("x".repeat(257)),
+    "gui/501/com.example.err": new Error("spawn EACCES"),
+  };
+
+  const snap = await collectLiveProbes!(
+    {
+      owned: [
+        "com.example.ok",
+        "com.example.nonzero",
+        "com.example.timeout",
+        "com.example.truncated",
+        "com.example.oversize",
+        "com.example.err",
+      ],
+      ports: {},
+    },
+    {
+      uid: 501,
+      timeoutMs: 2500,
+      maxOutputBytes: 256,
+      run: async (req) => {
+        calls.push(req);
+        const target = req.args[1] ?? "";
+        const reply = responses[target];
+        if (reply instanceof Error) throw reply;
+        return reply ?? { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    },
+  );
+
+  expect(calls).toHaveLength(6);
+  for (const call of calls) {
+    expect(call.command).toBe("launchctl");
+    expect(call.args[0]).toBe("print");
+    expect(call.args).toHaveLength(2);
+    expect(call.timeoutMs).toBe(2500);
+    expect(call.maxOutputBytes).toBe(256);
+    expect(call.command).not.toMatch(/sh$/);
+  }
+  expect(snap.launchd).toEqual([
+    { label: "com.example.ok", output: "state = running\npid = 4100\nruns = 2\nlast exit code = 0\n" },
+    { label: "com.example.nonzero", output: null },
+    { label: "com.example.timeout", output: null },
+    { label: "com.example.truncated", output: null },
+    { label: "com.example.oversize", output: null },
+    { label: "com.example.err", output: null },
+  ]);
+  expect(checkLaunchd(snap.launchd)).toEqual([
+    { id: "launchd.loaded", subject: "com.example.ok", status: "pass" },
+    { id: "launchd.loaded", subject: "com.example.nonzero", status: "unknown" },
+    { id: "launchd.loaded", subject: "com.example.timeout", status: "unknown" },
+    { id: "launchd.loaded", subject: "com.example.truncated", status: "unknown" },
+    { id: "launchd.loaded", subject: "com.example.oversize", status: "unknown" },
+    { id: "launchd.loaded", subject: "com.example.err", status: "unknown" },
+  ]);
+});
+
+test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation, and malformed output", async () => {
+  const collectLiveProbes = await loadCollectLiveProbes();
+  expect(collectLiveProbes).not.toBeNull();
+  const calls: CommandRequest[] = [];
+  const lsofByPort: Record<string, CommandResult | Error> = {
+    "-iTCP:4001": { exitCode: 1, stdout: "", stderr: "" }, // normal macOS lsof no-match
+    "-iTCP:4002": { exitCode: 1, stdout: "", stderr: "lsof: WARNING: secret-token-xyz permission denied" },
+    "-iTCP:4003": { exitCode: 2, stdout: "", stderr: "" },
+    "-iTCP:4004": { exitCode: null, stdout: "", stderr: "", timedOut: true },
+    "-iTCP:4005": { exitCode: 0, stdout: "p100\ncbun\nf20\nn127.0.0.1:4005\n", stderr: "", truncated: true },
+    "-iTCP:4006": ok("not-valid-lsof-output\n"),
+    "-iTCP:4007": new Error("ENOENT /usr/sbin/lsof secret-path"),
+    "-iTCP:4008": ok("p100\ncbun\nf20\n" + "n127.0.0.1:4008\n".repeat(30)),
+  };
+
+  const snap = await collectLiveProbes!(
+    {
+      owned: ["com.example.svc"],
+      ports: {
+        "4001": "com.example.svc",
+        "4002": "com.example.svc",
+        "4003": "com.example.svc",
+        "4004": "com.example.svc",
+        "4005": "com.example.svc",
+        "4006": "com.example.svc",
+        "4007": "com.example.svc",
+        "4008": "com.example.svc",
+      },
+    },
+    {
+      uid: 501,
+      timeoutMs: 3000,
+      maxOutputBytes: 256,
+      run: async (req) => {
+        calls.push(req);
+        if (req.command === "launchctl") return ok("state = running\npid = 100\n");
+        const portFlag = req.args.find((a) => a.startsWith("-iTCP:")) ?? "";
+        const reply = lsofByPort[portFlag];
+        if (reply instanceof Error) throw reply;
+        return reply ?? { exitCode: 1, stdout: "", stderr: "" };
+      },
+    },
+  );
+
+  const lsofCalls = calls.filter((c) => c.command === "lsof");
+  expect(lsofCalls).toHaveLength(8);
+  for (const call of lsofCalls) {
+    expect(call.args).toContain("-nP");
+    expect(call.args).toContain("-sTCP:LISTEN");
+    expect(call.timeoutMs).toBe(3000);
+    expect(call.maxOutputBytes).toBe(256);
+    expect(call.command).not.toMatch(/sh$/);
+  }
+
+  expect(snap.ports[0]).toEqual({ status: "complete", probe: { port: 4001, listeners: [] } });
+  expect(checkPorts({ "4001": "com.example.svc" }, completeProbes([snap.ports[0]!]))).toEqual([
+    { id: "port.owner", subject: "4001", status: "fail", reason: "nothing listens" },
+  ]);
+
+  for (const obs of snap.ports.slice(1)) {
+    expect(obs.status).toBe("unknown");
+    if (obs.status === "unknown") {
+      expect(obs.reason.length).toBeGreaterThan(0);
+      expect(obs.reason.length).toBeLessThanOrEqual(120);
+      expect(obs.reason).not.toContain("secret-token-xyz");
+      expect(obs.reason).not.toContain("secret-path");
+      expect(obs.reason).not.toContain("not-valid-lsof-output");
+    }
+  }
+});
+
+test("[AC-3] exact launchd PID renders owner label, deduplicates IPv4/IPv6, and passes pure checks", async () => {
+  const collectLiveProbes = await loadCollectLiveProbes();
+  expect(collectLiveProbes).not.toBeNull();
+  const snap = await collectLiveProbes!(
+    {
+      owned: ["com.example.gateway"],
+      ports: { "13541": "com.example.gateway" },
+    },
+    {
+      uid: 501,
+      run: async (req) => {
+        if (req.command === "launchctl") {
+          return ok("gui/501/com.example.gateway = {\n\tstate = running\n\tpid = 4242\n\truns = 3\n\tlast exit code = 0\n}\n");
+        }
+        return ok("p4242\ncbun\nf21\nn127.0.0.1:13541\nf22\nn[::1]:13541\n");
+      },
+    },
+  );
+
+  expect(checkLaunchd(snap.launchd)).toEqual([
+    { id: "launchd.loaded", subject: "com.example.gateway", status: "pass" },
+  ]);
+  expect(checkCrashLoop(snap.launchd, 10_000, { crashRuns: 5, crashWindowMinutes: 10 }, {}).results).toEqual([
+    { id: "launchd.crashloop", subject: "com.example.gateway", status: "pass" },
+  ]);
+  expect(snap.ports).toHaveLength(1);
+  expect(snap.ports[0]?.status).toBe("complete");
+  expect(checkPorts({ "13541": "com.example.gateway" }, completeProbes(snap.ports))).toEqual([
+    { id: "port.owner", subject: "13541", status: "pass" },
+  ]);
+});
+
+test("[AC-4] distinct foreign listener PIDs fail checkPorts for foreign-only and owner-plus-foreign", async () => {
+  const collectLiveProbes = await loadCollectLiveProbes();
+  expect(collectLiveProbes).not.toBeNull();
+  const snap = await collectLiveProbes!(
+    {
+      owned: ["com.example.svc"],
+      ports: {
+        "1526": "com.example.svc",
+        "1527": "com.example.svc",
+      },
+    },
+    {
+      uid: 501,
+      run: async (req) => {
+        if (req.command === "launchctl") return ok("state = running\npid = 700\n");
+        if (req.args.includes("-iTCP:1526")) return ok("p999\ncpython3\nf5\nn127.0.0.1:1526\n");
+        return ok("p700\ncbun\nf10\nn127.0.0.1:1527\np999\ncpython3\nf5\nn[::1]:1527\n");
+      },
+    },
+  );
+
+  expect(snap.ports.every((p) => p.status === "complete")).toBe(true);
+  expect(checkPorts({ "1526": "com.example.svc", "1527": "com.example.svc" }, completeProbes(snap.ports))).toEqual([
+    { id: "port.owner", subject: "1526", status: "fail", reason: "listener is not com.example.svc" },
+    { id: "port.owner", subject: "1527", status: "fail", reason: "foreign listener present" },
+  ]);
+});
+
+test("[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yields unknown without misreporting others", async () => {
+  const collectLiveProbes = await loadCollectLiveProbes();
+  expect(collectLiveProbes).not.toBeNull();
+  const snap = await collectLiveProbes!(
+    {
+      owned: [
+        "com.example.healthy",
+        "com.example.failed",
+        "com.example.nopid",
+        "com.example.dupA",
+        "com.example.dupB",
+      ],
+      ports: {
+        "5001": "com.example.healthy",
+        "5002": "com.example.failed",
+        "5003": "com.example.nopid",
+        "5004": "com.example.dupA",
+        "5005": "com.example.unconfigured",
+        "5006": "com.example.healthy",
+      },
+    },
+    {
+      uid: 501,
+      run: async (req) => {
+        if (req.command === "launchctl") {
+          const target = req.args[1];
+          if (target === "gui/501/com.example.healthy") return ok("state = running\npid = 111\n");
+          if (target === "gui/501/com.example.failed") return { exitCode: 1, stdout: "", stderr: "fail" };
+          if (target === "gui/501/com.example.nopid") return ok("state = waiting\n");
+          if (target === "gui/501/com.example.dupA") return ok("state = running\npid = 222\n");
+          if (target === "gui/501/com.example.dupB") return ok("state = running\npid = 222\n");
+        }
+        if (req.args.includes("-iTCP:5001")) return ok("p111\ncbun\nf9\nn127.0.0.1:5001\n");
+        if (req.args.includes("-iTCP:5002")) return { exitCode: 1, stdout: "", stderr: "" };
+        if (req.args.includes("-iTCP:5003")) return ok("p333\ncbun\nf9\nn127.0.0.1:5003\n");
+        if (req.args.includes("-iTCP:5004")) return ok("p222\ncbun\nf9\nn127.0.0.1:5004\n");
+        if (req.args.includes("-iTCP:5005")) return ok("p444\ncbun\nf9\nn127.0.0.1:5005\n");
+        if (req.args.includes("-iTCP:5006")) return ok("p111\ncbun\n"); // incomplete: missing socket name
+        return { exitCode: 1, stdout: "", stderr: "" };
+      },
+    },
+  );
+
+  const byPort = new Map(snap.ports.map((p) => [p.status === "complete" ? p.probe.port : p.port, p]));
+  expect(byPort.get(5001)?.status).toBe("complete");
+  expect(checkPorts({ "5001": "com.example.healthy" }, completeProbes([byPort.get(5001)!]))).toEqual([
+    { id: "port.owner", subject: "5001", status: "pass" },
+  ]);
+  for (const unknownPort of [5002, 5003, 5004, 5005, 5006]) {
+    expect(byPort.get(unknownPort)?.status).toBe("unknown");
+  }
+});
+
+test("[AC-6] invalid labels or ports are rejected or marked unknown before invoking any command", async () => {
+  const collectLiveProbes = await loadCollectLiveProbes();
+  expect(collectLiveProbes).not.toBeNull();
+  const calls: CommandRequest[] = [];
+  const snap = await collectLiveProbes!(
+    {
+      owned: ["com.example/bad", "bad label", "", "../escape"],
+      ports: {
+        "0": "com.example.valid",
+        "70000": "com.example.valid",
+        "notaport": "com.example.valid",
+        "8080": "bad/label",
+      },
+    },
+    {
+      uid: 501,
+      run: async (req) => {
+        calls.push(req);
+        return ok("");
+      },
+    },
+  );
+
+  expect(calls).toHaveLength(0);
+  expect(snap.launchd).toHaveLength(4);
+  expect(snap.launchd.every((p) => p.output === null)).toBe(true);
+  expect(snap.ports).toHaveLength(4);
+  expect(snap.ports.every((p) => p.status === "unknown")).toBe(true);
+});
