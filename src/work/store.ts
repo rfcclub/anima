@@ -553,6 +553,15 @@ export class WorkStore {
     // Who granted, by role: an orchestrating agent's grants are bounded, a person's are not (rfcclub/anima#776).
     if (!requestColumns.includes("granted_role")) this.db.run("ALTER TABLE budget_requests ADD COLUMN granted_role TEXT");
     this.db.run("CREATE INDEX IF NOT EXISTS idx_budget_requests_agent ON budget_requests(agent, status)");
+    // One work never has two open requests, and that is a property of the store, not of its callers (#776 review): an
+    // existing record is never rewritten or dropped, so this index is created only where the stored rows allow it. A
+    // record that already holds two pending rows for a work keeps them readable; the filing paths return the oldest
+    // (`openBudgetRequest`) and never add another.
+    try {
+      this.db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_budget_requests_one_open ON budget_requests(work_id) WHERE status = 'pending'");
+    } catch {
+      // An older record already holds more than one open request for a work; nothing is rewritten to satisfy the index.
+    }
     // A stored record written before #776 still carries a per-work allowance. It is dropped here, once, so no
     // record keeps an allowance it never had; the rest of the record is unchanged.
     for (const row of this.db.query("SELECT work_id, caps_json FROM works").all() as Array<{ work_id: string; caps_json: string }>) {
@@ -915,6 +924,14 @@ export class WorkStore {
     this.db.run("UPDATE budget_requests SET notified_at = ? WHERE request_id = ?", [this.stamp(), requestId]);
   }
 
+  /** The work's request that is still waiting on a decision, if any. The one place both filing paths agree on. */
+  private openBudgetRequest(workId: string): BudgetRequest | null {
+    const row = this.db.query(
+      "SELECT * FROM budget_requests WHERE work_id = ? AND status = 'pending' ORDER BY filed_at, rowid LIMIT 1",
+    ).get(workId) as Row | null;
+    return row ? this.toBudgetRequest(row) : null;
+  }
+
   /**
    * Files one request when a session is refused because the agent's budget is spent (rfcclub/anima#776).
    *
@@ -927,9 +944,12 @@ export class WorkStore {
    * carry is never carried as the amount asked for, because it is not a budget and never a reason to refuse.
    */
   private fileBudgetRequest(w: WorkRecord, evidence?: BudgetEvidence, estimateMs?: number): BudgetRequest {
+    // Any open request, not only the newest row: a decision that sorts after a still-open request by `filed_at` (a
+    // clock that stepped back between them) must not hide it and let this path file a second one (#776 review).
+    const open = this.openBudgetRequest(w.workId);
+    if (open) return open;
     const last = this.db.query("SELECT * FROM budget_requests WHERE work_id = ? ORDER BY filed_at DESC, rowid DESC LIMIT 1")
       .get(w.workId) as Row | null;
-    if (last?.status === "pending") return this.toBudgetRequest(last);
     // A new request behind a refusal goes to a person: the automatic rule must not grant what someone already refused.
     const needsPerson = last?.status === "refused" ? 1 : 0;
     const requestId = id("br");
@@ -939,11 +959,19 @@ export class WorkStore {
       head: evidence?.head ?? w.prHead,
     };
     const requestedMs = Number.isSafeInteger(estimateMs) && (estimateMs as number) > 0 ? (estimateMs as number) : this.budget.defaultGrantMs;
-    this.db.run(
-      `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
-      [requestId, w.workId, w.author, requestedMs, JSON.stringify(redact(shown)), needsPerson, this.stamp()],
-    );
+    try {
+      this.db.run(
+        `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        [requestId, w.workId, w.author, requestedMs, JSON.stringify(redact(shown)), needsPerson, this.stamp()],
+      );
+    } catch (error) {
+      // Another writer opened this work's request between the read and this insert; the unique index refuses the
+      // duplicate, and the row it already filed is the one open request. Only a genuine failure is rethrown.
+      const raced = this.openBudgetRequest(w.workId);
+      if (raced) return raced;
+      throw error;
+    }
     this.writeEvent(w.workId, "budget-requested", { requestId, agent: w.author, requestedMs, estimateMs: estimateMs ?? null });
     return this.getBudgetRequest(requestId)!;
   }
@@ -971,10 +999,8 @@ export class WorkStore {
       throw new RangeError(`budget request amount must be a positive integer, got ${String(input.requestedMs)}`);
     }
     return this.db.transaction((): BudgetRequest => {
-      const open = this.db.query(
-        "SELECT * FROM budget_requests WHERE work_id = ? AND status = 'pending' ORDER BY filed_at, rowid LIMIT 1",
-      ).get(input.workId) as Row | null;
-      if (open) return this.toBudgetRequest(open);
+      const open = this.openBudgetRequest(input.workId);
+      if (open) return open;
       const requestId = id("br");
       this.db.run(
         `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)

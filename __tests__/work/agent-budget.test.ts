@@ -509,4 +509,30 @@ describe("a work never has two open budget requests (#776 review)", () => {
     expect(store.listBudgetRequests("finn")).toHaveLength(1);
     expect(store.listBudgetRequests("finn")[0]).toMatchObject({ workId, status: "pending" });
   });
+
+  test("an open request is found even when a later-decided row sorts after it", () => {
+    // The refusal path must look for *any* open request, not only the newest row by `filed_at`. A decided row that
+    // sorts after a still-open one must not hide it, or each refusal files another pending request (#776 review).
+    const workId = newWork("wbudget00045");
+    const open = store.requestSpentBudget(workId, { done: null, left: null, head: HEAD });
+    (store as unknown as { db: { run: (sql: string, params: unknown[]) => void } }).db.run(
+      `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
+       VALUES ('br-decided-later', ?, 'finn', 1, '{}', 'refused', 0, '2099-01-01T00:00:00.000Z')`, [workId],
+    );
+    expect(store.requestSpentBudget(workId).requestId).toBe(open.requestId);
+    expect(store.listBudgetRequests("finn").filter((r) => r.status === "pending")).toHaveLength(1);
+  });
+
+  test("the store itself refuses a second open request for one work", () => {
+    // The invariant is the store's, not its callers': no path can open a second request behind a pending one, even
+    // one that writes the row directly (#776 review).
+    const workId = newWork("wbudget00046");
+    store.requestSpentBudget(workId, { done: null, left: null, head: HEAD });
+    const db = (store as unknown as { db: { run: (sql: string, params: unknown[]) => void } }).db;
+    expect(() => db.run(
+      `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
+       VALUES ('br-second-open', ?, 'finn', 1, '{}', 'pending', 0, '2099-01-01T00:00:00.000Z')`, [workId],
+    )).toThrow();
+    expect(store.listBudgetRequests("finn").filter((r) => r.status === "pending")).toHaveLength(1);
+  });
 });
