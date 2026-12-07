@@ -210,8 +210,9 @@ async function revisionApproval(
   issue: { title: string; body: string },
 ): Promise<"approved" | "not-approved" | "unavailable"> {
   const state = deps.github.issueState;
-  // A reader without the issue snapshot cannot establish the revision; the body digest check still applies.
-  if (!state) return "approved";
+  // A reader without the issue snapshot cannot establish the revision, and the label names no text: retiring the claim
+  // is the only fail-closed answer. "approved" here would start work on an edit nobody re-approved.
+  if (!state) return "unavailable";
   let snapshot: IssueState;
   try {
     snapshot = await state.call(deps.github, work.repo, work.issue);

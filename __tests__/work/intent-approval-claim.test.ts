@@ -131,3 +131,25 @@ test("a failed read of the approval evidence hands the claim back instead of spe
   expect(outcome).toEqual({ kind: "release" });
   expect(executor.ran).toBe(0);
 });
+
+test("a reader without the issue snapshot hands the claim back: an unproven approval never starts work (#780 review)", async () => {
+  // `issueState` is optional on GitHubReader. Treating its absence as "approved" was fail-open: the title could have
+  // been edited and nothing would have noticed. The claim is released so the read can be retried, like any other
+  // transient failure, and no session is spent.
+  const blind: GitHubReader = {
+    async pullRequest() { throw new Error("unused"); },
+    async diff() { return ""; },
+    async issue() { return { title: TITLE, body: BODY }; },
+    async reviews() { return []; },
+  };
+  const executor = new IdleExecutor();
+  const handler = createWorkHandler({
+    store, executor, github: blind, heartbeatMs: 10, now: () => 1_000_000,
+    intentReviewers: REVIEWERS, approvalLabel: APPROVAL,
+    collectEvidence: async () => ({ ok: false, reason: "no pull request" }),
+  });
+  const outcome = await handler.run({ worker: "finn", claim, job: job(), jobs: { pending: async () => 0 } as never });
+  expect(outcome).toEqual({ kind: "release" });
+  expect(executor.ran).toBe(0);
+  expect(store.getWork("wabc1234ef0")?.state).not.toBe("blocked");
+});

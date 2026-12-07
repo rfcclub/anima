@@ -857,7 +857,7 @@ describe("intent review dispatch", () => {
   test("buildIntentReviewJob is one job per revision and reviewer, for that reviewer only", () => {
     const job = buildIntentReviewJob({
       repo: "rfcclub/anima", issue: 7, revision: "abcdef123456",
-      reviewerMeshIds: ["cleo@anima"], reviewerMeshId: "cleo@anima",
+      reviewerMeshId: "cleo@anima",
       authorMeshId: WORK.authorMeshId, now: 1_000,
     });
     expect(job).toMatchObject({

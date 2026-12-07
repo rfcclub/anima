@@ -187,9 +187,8 @@ export interface IntentReviewJobInput {
   repo: string;
   issue: number;
   revision: string;
-  reviewerMeshIds: string[];
-  /** The one reviewer this job is offered to; its idempotency key includes it. */
-  reviewerMeshId?: string;
+  /** The one reviewer this job is offered to; it is also the job's eligible reviewer and part of its key. */
+  reviewerMeshId: string;
   authorMeshId: string;
   /** Mesh IDs that may not claim the job; defaults to the work author. */
   excludedMeshIds?: string[];
@@ -204,16 +203,17 @@ export interface IntentReviewJobInput {
  * not answered yet is the same job rather than a second one.
  */
 export function buildIntentReviewJob(input: IntentReviewJobInput): Record<string, unknown> {
-  const scope = input.reviewerMeshId ? `:${input.reviewerMeshId}` : "";
   return {
     type: "review-intent",
     target: { repo: input.repo, kind: "issue", number: input.issue },
     slots: 1,
-    eligible: input.reviewerMeshIds,
+    // The eligible list is derived from the one reviewer, never passed beside it: two sources for the same fact is how
+    // a job ends up offered to nobody (#780 review).
+    eligible: [input.reviewerMeshId],
     excluded: input.excludedMeshIds ?? [input.authorMeshId],
     priority: input.priority ?? 0,
     expiresAt: input.now + DAY_MS,
-    idempotencyKey: `intent:${input.repo}#${input.issue}@${input.revision}${scope}`,
+    idempotencyKey: `intent:${input.repo}#${input.issue}@${input.revision}:${input.reviewerMeshId}`,
   };
 }
 
@@ -697,7 +697,7 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
     ])];
     try {
       const job = await mesh.enqueue(buildIntentReviewJob({
-        repo, issue: issue.number, revision, reviewerMeshId: next.meshId, reviewerMeshIds: [next.meshId],
+        repo, issue: issue.number, revision, reviewerMeshId: next.meshId,
         authorMeshId: work.authorMeshId, excludedMeshIds: excluded, now: now(),
         ...(hasHighPriority(issue.labels) ? { priority: HIGH_PRIORITY } : {}),
       }));
