@@ -815,6 +815,33 @@ test("returns abort error when signal aborts after handle.exited while output or
     );
     expect(out3).toBe("Error: code_map aborted; could not confirm the process stopped");
     expect(doneCalls3).toBe(0);
+
+    // Case 4: abort fires while post-exit cleanup stopAndProve is already in flight -> must share one stop promise (stopAndProve called once).
+    const ac4 = new AbortController();
+    let stopCalls4 = 0;
+    const out4 = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        config: { enabled: true, binary: fx.bin, timeoutMs: 5_000 },
+        tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+        parentEnv: {}, sandboxBinary: fx.shim,
+        signal: ac4.signal,
+        stopOuterMs: 500,
+        spawn: () => ({
+          pid: 55554, pgid: 55554,
+          exited: Promise.resolve({ code: 0, signal: null, timedOut: false, aborted: false }),
+          output: Promise.resolve({ text: "ok", truncated: false }),
+          stopAndProve: async () => {
+            stopCalls4 += 1;
+            ac4.abort();
+            await new Promise((r) => setTimeout(r, 30));
+            return { proven: true, swept: [], survivors: [] };
+          },
+        }),
+      },
+    );
+    expect(out4).toBe("Error: code_map aborted and stopped");
+    expect(stopCalls4).toBe(1);
   } finally {
     fx.cleanup();
   }

@@ -311,12 +311,20 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
   } = { stopReason: null, stopSettled: null, releaseStop: null, keepHandleActive: false };
 
   const stopGate = new Promise<StopResult | null>((resolve) => { state.releaseStop = resolve; });
+  const ensureStop = (): Promise<StopResult | null> => {
+    if (!state.stopSettled) {
+      let resolveStop!: (res: StopResult | null) => void;
+      state.stopSettled = new Promise<StopResult | null>((resolve) => { resolveStop = resolve; });
+      void boundedStopAndProve(handle, STOP_GRACE_MS, stopOuterMs).then((r) => {
+        resolveStop(r);
+        state.releaseStop?.(r);
+      });
+    }
+    return state.stopSettled;
+  };
   const triggerStop = (reason: StopReason) => {
     if (!state.stopReason) state.stopReason = reason;
-    if (!state.stopSettled) {
-      state.stopSettled = boundedStopAndProve(handle, STOP_GRACE_MS, stopOuterMs);
-      void state.stopSettled.then((r) => state.releaseStop?.(r));
-    }
+    void ensureStop();
   };
   const maxMemoryKb = maxMemoryMb * 1024;
   const timer = setTimeout(() => triggerStop("timeout"), deadlineMs);
@@ -365,9 +373,7 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
       handle.output,
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 300)),
     ]);
-    const cleanup = state.stopSettled
-      ? await state.stopSettled
-      : await boundedStopAndProve(handle, STOP_GRACE_MS, stopOuterMs);
+    const cleanup = await ensureStop();
     const abortedAfterExit = state.stopReason === "abort" || opts.signal?.aborted === true;
     if (cleanup?.proven !== true) {
       state.keepHandleActive = true;
@@ -391,9 +397,7 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
   } catch (err) {
     clearTimeout(timer);
     clearInterval(memTimer);
-    const stop = state.stopSettled
-      ? await state.stopSettled
-      : await boundedStopAndProve(handle, STOP_GRACE_MS, stopOuterMs);
+    const stop = await ensureStop();
     const proven = stop?.proven === true;
     if (!proven) state.keepHandleActive = true;
     const suffix = proven ? " and stopped" : "; could not confirm the process stopped";

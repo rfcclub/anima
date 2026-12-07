@@ -126,6 +126,37 @@ function parseLsofCwdOutput(stdout: string, base: string): number[] {
   return [...new Set(pids)];
 }
 
+/** Hard cap on lsof stdout bytes; exceeding it fails closed (unproven) rather than silently truncating. */
+export const LSOF_MAX_STDOUT_BYTES = 16 * 1024 * 1024;
+
+/** Reads a stream up to `maxBytes`; returns null on overflow or read error so callers fail closed. */
+export async function readBoundedStream(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxBytes = LSOF_MAX_STDOUT_BYTES,
+  onOverflow?: () => void,
+): Promise<string | null> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          onOverflow?.();
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
 /** Pids whose working directory is inside `root`, or null when the check could not be made. */
 export async function processesInRoot(root: string, timeoutMs = LSOF_SWEEP_TIMEOUT_MS): Promise<number[] | null> {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return null;
@@ -154,27 +185,19 @@ export async function processesInRoot(root: string, timeoutMs = LSOF_SWEEP_TIMEO
       resolve("timeout");
     }, timeoutMs);
   });
-  const readAll = async (): Promise<string> => {
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total <= 16 * 1024 * 1024) chunks.push(value);
-      }
-    }
-    return Buffer.concat(chunks).toString("utf8");
-  };
   try {
     const raced = await Promise.race([
-      Promise.all([readAll().catch(() => ""), proc.exited.catch(() => -1)]),
+      Promise.all([
+        readBoundedStream(reader, LSOF_MAX_STDOUT_BYTES, () => {
+          try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+        }),
+        proc.exited.catch(() => -1),
+      ]),
       timeoutPromise,
     ]);
     if (raced === "timeout") return null;
     const [text, code] = raced;
-    if (proc.signalCode !== null || code === null || (code !== 0 && text.length === 0)) return null;
+    if (text === null || proc.signalCode !== null || code === null || (code !== 0 && text.length === 0)) return null;
     return parseLsofCwdOutput(text, base);
   } finally {
     if (timer) clearTimeout(timer);
