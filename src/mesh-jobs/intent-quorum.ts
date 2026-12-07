@@ -447,7 +447,11 @@ export function parseActorLogins(text: string): string[] {
     if (!inReviewers) continue;
     const entry = /^\s*-\s*(?:login:\s*)?([^\s{][^\s]*)\s*$/.exec(line);
     const named = /^\s*-\s*login:\s*(\S+)\s*$/.exec(line);
-    const login = named?.[1] ?? entry?.[1];
+    // YAML allows a scalar to be quoted (`- login: "cleo-gotako[bot]"`); the quotes are syntax, not part of the login,
+    // and a quote left in never matches the login GitHub reports (#780 review).
+    const unquote = (value: string | undefined): string | undefined =>
+      value?.replace(/^["']+/, "").replace(/["']+$/, "") || undefined;
+    const login = unquote(named?.[1]) ?? unquote(entry?.[1]);
     if (login && !out.some((seen) => seen.toLowerCase() === login.toLowerCase())) out.push(login);
   }
   return out;

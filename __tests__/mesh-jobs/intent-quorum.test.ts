@@ -484,4 +484,15 @@ describe("actors.yaml", () => {
     expect(parseActorLogins("")).toEqual([]);
     expect(parseActorLogins("reviewers: []")).toEqual([]);
   });
+
+  test("a quoted login is read without its quotes", () => {
+    const text = [
+      "reviewers:",
+      '  - login: "cleo-gotako[bot]"',
+      "    kind: agent",
+      "  - 'pia-gotako[bot]'",
+      "",
+    ].join("\n");
+    expect(parseActorLogins(text)).toEqual(["cleo-gotako[bot]", "pia-gotako[bot]"]);
+  });
 });
