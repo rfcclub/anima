@@ -178,6 +178,11 @@ export interface AgentBudget {
   heldMs: number;
   /** What the agent may still be granted: granted minus spent minus held. */
   remainingMs: number;
+  /**
+   * True when spending itself has used the whole grant. Only this is exhaustion; a zero `remainingMs` caused by an
+   * open session's hold is contention for balance the agent still has (rfcclub/anima#776 review).
+   */
+  exhausted: boolean;
 }
 
 export interface StoreOptions {
@@ -248,7 +253,13 @@ function toAgentBudget(r: Row): AgentBudget {
   const grantedMs = r.granted_ms as number;
   const spentMs = r.spent_ms as number;
   const heldMs = (r.held_ms as number | null) ?? 0;
-  return { agent: r.agent as string, grantedMs, spentMs, heldMs, remainingMs: Math.max(0, grantedMs - spentMs - heldMs) };
+  return {
+    agent: r.agent as string, grantedMs, spentMs, heldMs,
+    remainingMs: Math.max(0, grantedMs - spentMs - heldMs),
+    // Exhaustion is about spending alone. A hold that makes `remainingMs` zero is temporary contention: the balance
+    // is still the agent's and returns when the open session closes (rfcclub/anima#776 review).
+    exhausted: spentMs >= grantedMs,
+  };
 }
 
 function toSession(r: Row): SessionRecord {
@@ -705,7 +716,10 @@ export class WorkStore {
       // second work of the same agent cannot reserve against balance the first already holds (#776 review).
       const budget = this.agentBudget(w.author)!;
       if (budget.remainingMs <= 0) {
-        this.fileBudgetRequest(w, claim.evidence, claim.estimateMs);
+        // Only a spent grant is a reason to ask for more (rfcclub/anima#776 review). A zero balance caused entirely by
+        // an open session's hold is contention for balance the agent still has: the work waits for the job to be
+        // released, but no request is filed — the hold returns when that session closes, early or not.
+        if (budget.exhausted) this.fileBudgetRequest(w, claim.evidence, claim.estimateMs);
         return { ok: false, reason: "budget" };
       }
       // One session is bounded by `sessionWallMs` of working time plus the executor's handoff grace; the hold covers the

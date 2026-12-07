@@ -523,6 +523,47 @@ describe("a work never has two open budget requests (#776 review)", () => {
     expect(store.listBudgetRequests("finn").filter((r) => r.status === "pending")).toHaveLength(1);
   });
 
+  test("a balance held by an open session is contention, not exhaustion: no request is filed", () => {
+    // A grant of exactly one session's bound: the first work's open session holds all of it, so the second work's
+    // reservation finds a zero balance while nothing has been spent yet (#776 review).
+    const small = WorkStore.open(":memory:", { rootBase: mkdtempSync(join(tmpdir(), "agent-budget-contend-")),
+      budget: { defaultGrantMs: SESSION_WALL, ceilingMs: SESSION_WALL } });
+    try {
+      const mk = (workId: string, issue: number) => small.createWork({ repo: "rfcclub/anima", issue,
+        approvedDigest: "d".repeat(12), workId, config: loadWorkConfig({ author: "finn", caps: { sessionWallMs: SESSION_WALL } }) }).work.workId;
+      const first = mk("wbudget00047", 960);
+      const second = mk("wbudget00048", 961);
+      const opened = small.reserveSession(first, { jobId: "j1", claimId: "c1" });
+      expect(opened.ok).toBe(true);
+      // The balance is zero, but only because the open session holds it: the agent has not spent anything.
+      expect(small.agentBudget("finn")).toMatchObject({ remainingMs: 0, spentMs: 0, exhausted: false });
+
+      expect(small.reserveSession(second, { jobId: "j2", claimId: "c2",
+        evidence: { done: null, left: null, head: HEAD } })).toMatchObject({ ok: false, reason: "budget" });
+      // No request is filed for temporary contention: there is budget, it is just already reserved.
+      expect(small.listBudgetRequests("finn")).toHaveLength(0);
+
+      // The first session closes early and releases its hold, so the second work reserves without a grant.
+      if (opened.ok) small.closeSession(opened.session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "done" });
+      expect(small.agentBudget("finn").remainingMs).toBeGreaterThan(0);
+      expect(small.reserveSession(second, { jobId: "j3", claimId: "c3" })).toMatchObject({ ok: true });
+      // Still no request: the work never needed more budget than its agent had been granted.
+      expect(small.listBudgetRequests("finn")).toHaveLength(0);
+    } finally {
+      small.close();
+    }
+  });
+
+  test("a spent grant files the request even while a hold is released", () => {
+    // The opposite case, so the distinction is not simply "never file": spending the whole grant is exhaustion and
+    // does file the request, exactly as before.
+    const workId = newWork("wbudget00049");
+    spend(workId, store.agentBudget("finn").grantedMs, 1);
+    expect(store.agentBudget("finn")).toMatchObject({ remainingMs: 0, spentMs: store.agentBudget("finn").grantedMs, exhausted: true });
+    expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2" })).toMatchObject({ ok: false, reason: "budget" });
+    expect(store.listBudgetRequests("finn")).toHaveLength(1);
+  });
+
   test("the store itself refuses a second open request for one work", () => {
     // The invariant is the store's, not its callers': no path can open a second request behind a pending one, even
     // one that writes the row directly (#776 review).

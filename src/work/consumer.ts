@@ -506,7 +506,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     // consecutive rounds without a new head bound the work. Its session end is still terminal for the host publish,
     // which commits the remaining changes onto the pull request branch, though.
     const reviseLimit = job.type === "revise" && closedWork?.prNumber != null;
-    const budgetSpent = Boolean(closedWork) && store.agentBudget(closedWork!.author).remainingMs <= 0;
+    // Spending the grant is what makes a stop terminal for a start-work; a zero balance that only an open session of
+    // another work holds is contention, not exhaustion (rfcclub/anima#776 review).
+    const budgetSpent = Boolean(closedWork) && store.agentBudget(closedWork!.author).exhausted;
     const limitTerminal = (result.stopCause === "deadline" || result.stopCause === "max_reached") && Boolean(closedWork) &&
       (reviseLimit || (job.type === "start-work" && budgetSpent));
     // The host fallback publishes under the same lease as the session did, so the heartbeat runs until it is done.
@@ -561,14 +563,14 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     const waitForBudgetWithoutPr = async (): Promise<WorkOutcome | null> => {
       const current = store.getWork(work.workId);
       if (!checkExhaustion || !deps.findPublishedPr || !current || current.state !== "checkpointed" ||
-          store.agentBudget(current.author).remainingMs > 0) return null;
+          !store.agentBudget(current.author).exhausted) return null;
       try {
         await settledGuard();
         const hasPr = await deps.findPublishedPr(current.repo, current.branch);
         await settledGuard();
         if (hasPr) return null;
         const latest = store.getWork(work.workId);
-        if (!latest || latest.state !== "checkpointed" || store.agentBudget(latest.author).remainingMs > 0) return null;
+        if (!latest || latest.state !== "checkpointed" || !store.agentBudget(latest.author).exhausted) return null;
         store.requestSpentBudget(work.workId, deps.budgetEvidence?.(latest));
         store.appendEvent(work.workId, "budget-waiting", { agent: latest.author });
         return { kind: "release" };
