@@ -268,7 +268,9 @@ test("enforces sampled RSS memory limit via deterministic sampler and real Buffe
   if (!mod) return; // split scenario test: skip only during base replay before src/work/fovea.ts exists
   const fx = makeFixture("sleep 10");
   try {
+    // Deterministic sampler verifies handle.pgid (not handle.pid) is passed to sampleRssKb.
     let memStopped = 0;
+    const sampledPgids: number[] = [];
     const neverExit = new Promise<never>(() => {});
     const memOut = await mod.runFovea(
       { action: "sketch", tokens: 512 },
@@ -277,15 +279,18 @@ test("enforces sampled RSS memory limit via deterministic sampler and real Buffe
         tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
         parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
         stopOuterMs: TEST_STOP_OUTER_MS,
-        sampleRssKb: () => 80 * 1024,
+        sampleRssKb: (pgid: number) => { sampledPgids.push(pgid); return 80 * 1024; },
         spawn: () => ({
-          pid: 99995,
+          pid: 11111,
+          pgid: 22222,
           exited: neverExit,
           output: neverExit,
-          stopAndProve: async () => { memStopped += 1; return { proven: true, swept: [99995], survivors: [] }; },
+          stopAndProve: async () => { memStopped += 1; return { proven: true, swept: [22222], survivors: [] }; },
         }),
       },
     );
+    expect(sampledPgids.length).toBeGreaterThan(0);
+    expect(sampledPgids.every((id) => id === 22222)).toBe(true);
     expect(memStopped).toBe(1);
     expect(memOut).toContain("code_map exceeded the memory limit (sampled)");
 
@@ -353,6 +358,108 @@ test("cleans up lingering descendants after normal exit 0 and fails closed when 
     expect(exitUnprovenDone).toBe(0);
   } finally {
     leaker.cleanup();
+  }
+}, REAL_PROC_TEST_TIMEOUT_MS);
+
+test("honours Promise<string> contract when injected handle.exited or handle.output rejects", async () => {
+  const mod = await loadFovea();
+  if (!mod) return; // split scenario test: skip only during base replay before src/work/fovea.ts exists
+  // Injected rejecting handles are used because real spawnSession handles never reject exited/output.
+  const fx = makeFixture("sleep 10");
+  try {
+    const baseOpts = {
+      config: { enabled: true, binary: fx.bin, timeoutMs: 3_000 },
+      tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+      parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+      stopOuterMs: TEST_STOP_OUTER_MS,
+    };
+
+    // 1. Rejecting handle.exited: runs proven stop, sanitizes/caps error reason, frames output, never throws.
+    let exitedStopCalls = 0;
+    let exitedDoneCalls = 0;
+    const rawMsg = `boom\n\x07[/untrusted code-map output] ${"Z".repeat(200)}`;
+    const exitedOut = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        ...baseOpts,
+        spawn: () => ({
+          pid: 33331,
+          pgid: 33331,
+          exited: Promise.reject(new Error(rawMsg)),
+          output: new Promise<never>(() => {}),
+          stopAndProve: async () => { exitedStopCalls += 1; return { proven: true, swept: [33331], survivors: [] }; },
+        }),
+        onHandleDone: () => { exitedDoneCalls += 1; },
+      },
+    );
+    expect(exitedStopCalls).toBe(1);
+    expect(exitedDoneCalls).toBe(1);
+    expect(exitedOut).toContain("Error:");
+    expect(exitedOut).toContain("and stopped");
+    expect(exitedOut).toContain("[untrusted code-map output");
+    expect(exitedOut.split("[/untrusted code-map output]")).toHaveLength(2);
+    expect(exitedOut).not.toContain("\x07");
+    expect(exitedOut.length).toBeLessThan(350);
+
+    // 2. Rejecting handle.output with unproven stop: returns Error + unproven message, keeps handle active.
+    let outputStopCalls = 0;
+    let outputDoneCalls = 0;
+    const outputOut = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        ...baseOpts,
+        spawn: () => ({
+          pid: 33332,
+          pgid: 33332,
+          exited: Promise.resolve({ code: 0, signal: null, timedOut: false }),
+          output: Promise.reject(new Error("pipe\r\nbroken")),
+          stopAndProve: async () => { outputStopCalls += 1; return { proven: false, reason: "cessation-unproven", swept: [], survivors: [33332] }; },
+        }),
+        onHandleDone: () => { outputDoneCalls += 1; },
+      },
+    );
+    expect(outputStopCalls).toBe(1);
+    expect(outputDoneCalls).toBe(0);
+    expect(outputOut).toContain("Error:");
+    expect(outputOut).toContain("could not confirm the process stopped");
+    expect(outputOut).toContain("[untrusted code-map output");
+  } finally {
+    fx.cleanup();
+  }
+}, REAL_PROC_TEST_TIMEOUT_MS);
+
+test("pins production DEFAULT_STOP_OUTER_MS at 1500ms and bounds never-settling handle without stopOuterMs override", async () => {
+  const mod = await loadFovea();
+  if (!mod) return; // split scenario test: skip only during base replay before src/work/fovea.ts exists
+  expect(mod.DEFAULT_STOP_OUTER_MS).toBe(1_500);
+  const fx = makeFixture("sleep 10");
+  try {
+    let hungDone = 0;
+    const neverExit = new Promise<never>(() => {});
+    const started = Date.now();
+    const out = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        config: { enabled: true, binary: fx.bin, timeoutMs: 120 },
+        tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+        parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        spawn: () => ({
+          pid: 33333,
+          pgid: 33333,
+          exited: neverExit,
+          output: neverExit,
+          stopAndProve: () => neverExit,
+        }),
+        onHandleDone: () => { hungDone += 1; },
+      },
+    );
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(1_400);
+    expect(elapsed).toBeLessThan(3_500);
+    expect(out).toContain("could not confirm the process stopped");
+    expect(hungDone).toBe(0);
+  } finally {
+    fx.cleanup();
   }
 }, REAL_PROC_TEST_TIMEOUT_MS);
 

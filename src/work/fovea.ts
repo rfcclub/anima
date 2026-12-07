@@ -69,9 +69,10 @@ const DEFAULT_MEMORY_MB = 512;
 const DEFAULT_MEMORY_POLL_MS = 100;
 const STOP_GRACE_MS = 200;
 /** Default outer settle bound: >1s headroom over ~420ms real stopAndProve on macOS while still bounding stalled handles. */
-const DEFAULT_STOP_OUTER_MS = 1_500;
+export const DEFAULT_STOP_OUTER_MS = 1_500;
 const MIN_STOP_OUTER_MS = 50;
 const MAX_STOP_OUTER_MS = 10_000;
+const MAX_ERROR_REASON_CHARS = 80;
 const DEFAULT_MAX_FILES = 8_000;
 const DEFAULT_MAX_OUTPUT_CHARS = 24_000;
 const MAX_QUERY_CHARS = 256;
@@ -152,6 +153,12 @@ function frameUntrusted(body: string, truncated = false): string {
   return `${START_MARKER}\n${safeBody}${trunc}\n${END_MARKER}`;
 }
 
+function sanitizeErrorReason(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const cleaned = raw.replace(/[^\x20-\x7e]/g, " ").replace(/\s+/g, " ").trim().slice(0, MAX_ERROR_REASON_CHARS);
+  return cleaned || "process handle failed";
+}
+
 /**
  * Sum resident set size (KiB) of all processes in process group `pgid` via `ps`.
  * Returns `null` when `ps` is unavailable (e.g., restricted sandbox).
@@ -224,6 +231,8 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
   const spawn = opts.spawn ?? spawnSession;
   const sampleRss = opts.sampleRssKb ?? sampleProcessGroupRssKb;
   const handle = spawn({ argv, cwd: opts.tree, env, root: opts.root ?? opts.tree, captureChars });
+  void handle.exited.catch(() => {});
+  void handle.output.catch(() => {});
   opts.onHandle?.(handle);
 
   type StopReason = "timeout" | "memory" | "abort";
@@ -245,7 +254,7 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
   const maxMemoryKb = maxMemoryMb * 1024;
   const timer = setTimeout(() => triggerStop("timeout"), deadlineMs);
   const memTimer = setInterval(() => {
-    const rssKb = sampleRss(handle.pid);
+    const rssKb = sampleRss(handle.pgid);
     if (rssKb !== null && rssKb > maxMemoryKb) triggerStop("memory");
   }, memoryPollMs);
   const onAbort = () => triggerStop("abort");
@@ -288,6 +297,16 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
         : `Error: code_map failed (exit ${winner.exit.code})`;
     }
     return frameUntrusted(text, truncated);
+  } catch (err) {
+    clearTimeout(timer);
+    clearInterval(memTimer);
+    const stop = state.stopSettled
+      ? await state.stopSettled
+      : await boundedStopAndProve(handle, STOP_GRACE_MS, stopOuterMs);
+    const proven = stop?.proven === true;
+    if (!proven) state.keepHandleActive = true;
+    const suffix = proven ? " and stopped" : "; could not confirm the process stopped";
+    return `Error: code_map handle failed${suffix}\n${frameUntrusted(sanitizeErrorReason(err))}`;
   } finally {
     clearTimeout(timer);
     clearInterval(memTimer);
