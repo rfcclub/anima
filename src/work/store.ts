@@ -1662,6 +1662,13 @@ export class WorkStore {
           events.some((event) => event.kind === "session-reserved" && event.seq > recovery.seq)) {
         throw new Error(stalledRetry ? "retry refused: work has no unused revise-stalled event" : "retry refused: work has no unused operator recovery");
       }
+      if (stalledRetry) {
+        const detail = recovery.detail as { head?: unknown; jobId?: unknown } | null;
+        if (typeof detail?.head !== "string" || detail.head.toLowerCase() !== input.head.toLowerCase() ||
+            typeof detail?.jobId !== "string" || detail.jobId.toLowerCase() !== input.failedJobId.toLowerCase()) {
+          throw new Error("retry refused: failed job does not match the stalled revision");
+        }
+      }
       const key = stalledRetry
         ? `revise-retry:${work.workId}@${input.head}:stalled:${recovery.seq}`
         : `revise-retry:${work.workId}@${input.head}:recovery:${recovery.seq}`;
@@ -1910,7 +1917,63 @@ export class WorkStore {
     }).immediate();
   }
 
-  /** Idempotently records a late report on a stalled-parked work without altering its blocked state. */
+  /**
+   * Atomically closes a proven-abandoned running revision session as endedUnknown and parks the work as stalled.
+   * Caller must hold the work lock and have verified that Mesh holds no active claim on the session's job.
+   */
+  parkAbandonedRunningRevision(input: {
+    workId: string; author: string; generation: number; head: string;
+    sessionId: string; jobId: string; elapsedMs: number; eventSeq: number;
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "running" || work.author !== input.author || work.generation !== input.generation ||
+          (work.prHead ?? "").toLowerCase() !== input.head.toLowerCase() ||
+          (this.listEvents(input.workId).at(-1)?.seq ?? 0) !== input.eventSeq) return false;
+      const open = this.listSessions(input.workId).filter((session) => session.endedAt === null);
+      if (open.length !== 1 || open[0]!.sessionId !== input.sessionId || open[0]!.jobId !== input.jobId) return false;
+      const session = open[0]!;
+      const elapsed = this.now() - Date.parse(session.startedAt);
+      const chargedMs = session.deadlineMs + (elapsed > session.deadlineMs ? session.graceMs : 0);
+      this.db.run(
+        "UPDATE work_sessions SET ended_at = ?, stop_cause = 'unknown', iterations = ?, exec_ms = ?, ended_unknown = 1 WHERE session_id = ? AND ended_at IS NULL",
+        [this.stamp(), work.caps.maxIterationsPerSession, chargedMs, session.sessionId],
+      );
+      this.charge(work.workId, work.caps.maxIterationsPerSession, chargedMs);
+      this.writeEvent(work.workId, "session-recovered", {
+        no: session.no, chargedMs, outcome: "unknown", abandonedRunning: true,
+      });
+      this.setState(work.workId, "blocked", REVISE_STALLED_REASON);
+      this.writeEvent(work.workId, "revise-stalled", {
+        jobId: input.jobId, head: input.head, sessionId: input.sessionId, elapsedMs: input.elapsedMs, abandonedRunning: true,
+      });
+      return true;
+    }).immediate();
+  }
+
+  /** Atomically transitions a stalled-blocked work back to revising and records dispatch only if unchanged during enqueue. */
+  admitStalledRevisionRetry(input: {
+    workId: string; generation: number; number: number; head: string;
+    stalledSeq: number; jobId: string; outboxKey: string;
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "blocked" || work.blockedReason !== REVISE_STALLED_REASON ||
+          work.generation !== input.generation || work.prNumber !== input.number ||
+          (work.prHead ?? "").toLowerCase() !== input.head.toLowerCase()) return false;
+      const events = this.listEvents(input.workId);
+      const stalled = events.filter((event) => event.kind === "revise-stalled").at(-1);
+      if (!stalled || stalled.seq !== input.stalledSeq) return false;
+      if (events.some((event) => event.kind === "session-reserved" && event.seq > stalled.seq)) return false;
+      this.setState(input.workId, "revising");
+      this.writeEvent(input.workId, "revise-dispatched", {
+        jobId: input.jobId, head: input.head, number: input.number, outboxKey: input.outboxKey,
+      });
+      return true;
+    }).immediate();
+  }
+
+  /** Idempotently records a late claim or Mesh report on a stalled-parked work without altering its blocked state. */
   recordLateReviseReport(input: {
     workId: string; generation: number; jobId: string; head: string; jobState: string; outcome?: string;
   }): boolean {
@@ -1921,8 +1984,12 @@ export class WorkStore {
       const events = this.listEvents(input.workId);
       const stalled = events.filter((event) => event.kind === "revise-stalled").at(-1);
       if (!stalled) return false;
-      if (events.some((event) => event.kind === "revise-late-report" && event.seq > stalled.seq &&
-          (event.detail as { jobId?: unknown } | null)?.jobId === input.jobId)) return false;
+      const isLateClaim = input.jobState === "late-claim";
+      if (events.some((event) => {
+        if (event.kind !== "revise-late-report" || event.seq <= stalled.seq) return false;
+        const detail = event.detail as { jobId?: unknown; jobState?: unknown } | null;
+        return detail?.jobId === input.jobId && (detail?.jobState === "late-claim") === isLateClaim;
+      })) return false;
       this.writeEvent(input.workId, "revise-late-report", {
         jobId: input.jobId, head: input.head, jobState: input.jobState,
         ...(input.outcome ? { outcome: input.outcome } : {}),

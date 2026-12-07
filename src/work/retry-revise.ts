@@ -97,6 +97,13 @@ export async function requestRevisionRetry(deps: {
     if (!recovery) {
       throw new Error(workStalled ? "retry refused: no revise-stalled event recorded" : "retry refused: no operator recovery recorded");
     }
+    if (workStalled) {
+      const detail = recovery.detail as { head?: unknown; jobId?: unknown } | null;
+      if (typeof detail?.head !== "string" || detail.head.toLowerCase() !== head ||
+          typeof detail?.jobId !== "string" || detail.jobId.toLowerCase() !== input.failedJobId.toLowerCase()) {
+        throw new Error("retry refused: failed job does not match the stalled revision");
+      }
+    }
     return deps.store.enqueueRecoveredRevision({
       workId: work.workId, root: work.root, generation: work.generation, number: pr.number, head,
       recoverySeq: recovery.seq, failedJobId: input.failedJobId.toLowerCase(), reviewers,

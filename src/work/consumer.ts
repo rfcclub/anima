@@ -280,11 +280,19 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         work = created.work;
       }
       if (work.author !== worker) return failed;
-      const matchesRevision = (current: WorkRecord): boolean =>
-        job.target.kind === "pr" && job.target.repo.toLowerCase() === current.repo.toLowerCase() &&
-        job.target.number === current.prNumber && typeof job.target.headSha === "string" &&
-        Boolean(current.prHead) && job.target.headSha.toLowerCase() === current.prHead!.toLowerCase() &&
-        ref.digest === current.approvedDigest.slice(0, 12);
+      const matchesRevision = (current: WorkRecord): boolean => {
+        if (job.target.kind !== "pr" || job.target.repo.toLowerCase() !== current.repo.toLowerCase() ||
+            job.target.number !== current.prNumber || typeof job.target.headSha !== "string" ||
+            !current.prHead || job.target.headSha.toLowerCase() !== current.prHead.toLowerCase() ||
+            ref.digest !== current.approvedDigest.slice(0, 12)) return false;
+        const latestDispatched = store.listEvents(current.workId)
+          .filter((event) => event.kind === "revise-dispatched")
+          .map((event) => event.detail as { jobId?: unknown; head?: unknown } | null)
+          .filter((detail) => typeof detail?.jobId === "string" && typeof detail?.head === "string" &&
+            detail.head.toLowerCase() === current.prHead!.toLowerCase())
+          .at(-1);
+        return !latestDispatched || latestDispatched.jobId === job.id;
+      };
       if (job.type === "revise" && !matchesRevision(work)) {
         log("info", "revision refused: job does not match the recorded work and PR head", { workId: work.workId });
         return failed;
