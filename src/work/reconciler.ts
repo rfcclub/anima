@@ -401,15 +401,19 @@ export class Reconciler {
           job.target?.repo?.toLowerCase() !== work.repo.toLowerCase() || job.target.kind !== "pr" ||
           job.target.number !== pr.number || job.target.headSha?.toLowerCase() !== binding.head ||
           job.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` ||
-          !Array.isArray(job.eligible) || job.eligible.length !== 1 || typeof job.eligible[0] !== "string" ||
-          job.eligible[0].toLowerCase() !== author.toLowerCase() ||
-          !Array.isArray(job.claims) || job.claims.some((claim) =>
-            claim.jobId !== binding.id || typeof claim.worker !== "string" ||
-            claim.worker.toLowerCase() !== author.toLowerCase() || !["failed", "reported"].includes(claim.state))) return;
-      if (job.state === "queued" && (job.claims.length === 0 || job.claims.some((claim) => claim.state !== "failed"))) return;
-      if (job.state === "expired" && job.claims.some((claim) => claim.state !== "failed")) return;
+          !this.eligibleIncludesPinnedAuthor(job.eligible, author) ||
+          !Array.isArray(job.claims)) return;
+      const authorLower = author.toLowerCase();
+      if (job.claims.some((claim) =>
+        claim.jobId !== binding.id || typeof claim.worker !== "string" || !claim.worker ||
+        !["failed", "reported", "lost", "released"].includes(claim.state) ||
+        (claim.state === "reported" && claim.worker.toLowerCase() !== authorLower))) return;
+      if (job.state === "queued" && (
+        !job.claims.some((claim) => claim.worker.toLowerCase() === authorLower && claim.state === "failed") ||
+        job.claims.some((claim) => claim.state === "reported"))) return;
+      if (job.state === "expired" && job.claims.some((claim) => claim.state === "reported")) return;
       if ((job.state === "reported" || job.state === "completed") &&
-          (job.claims.length === 0 || job.claims.some((claim) => claim.state !== "reported"))) return;
+          !job.claims.some((claim) => claim.worker.toLowerCase() === authorLower && claim.state === "reported")) return;
       if (!["queued", "expired", "reported", "completed"].includes(job.state)) return;
     }
 
@@ -834,8 +838,8 @@ export class Reconciler {
         job.id !== jobId || job.enqueuer !== session.enqueuer || job.type !== "revise" || job.slots !== 1 ||
         job.target?.repo?.toLowerCase() !== work.repo.toLowerCase() || job.target.kind !== "pr" ||
         job.target.number !== work.prNumber || job.target.headSha?.toLowerCase() !== head.toLowerCase() ||
-        job.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` || !Array.isArray(job.eligible) ||
-        job.eligible.length !== 1 || job.eligible[0]?.toLowerCase() !== author.toLowerCase() ||
+        job.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` ||
+        !this.eligibleIncludesPinnedAuthor(job.eligible, author) ||
         !Array.isArray(job.excluded) || job.excluded.some((id) => id.toLowerCase() === author.toLowerCase()) ||
         !Array.isArray(job.claims)) throw new Error(`prior job ${jobId} does not match this revision`);
     for (const claim of job.claims) {
@@ -1097,6 +1101,23 @@ export class Reconciler {
       store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head: payload.head, number: payload.number,
         ...(isRearm ? { outboxKey: entry.key, producer: payload.rearm!.producer } : {}) });
     }
+  }
+
+  /**
+   * Whether a prior revise job's eligible list contains the pinned author and only configured authors.
+   * Accepts both pinned single-author jobs and legacy wide-eligibility jobs so terminal legacy rows can settle
+   * or be replaced by a pinned re-arm (rfcclub/anima#716).
+   */
+  private eligibleIncludesPinnedAuthor(eligible: unknown, author: string): boolean {
+    if (!Array.isArray(eligible) || eligible.length === 0) return false;
+    const authorLower = author.toLowerCase();
+    const known = new Set<string>([
+      authorLower,
+      ...this.deps.config.authorMeshIds.map((id) => id.toLowerCase()),
+      ...Object.values(this.deps.config.authorMeshIdByAgent ?? {}).map((id) => id.toLowerCase()),
+    ]);
+    return eligible.every((id) => typeof id === "string" && id.length > 0 && known.has(id.toLowerCase())) &&
+      eligible.some((id) => (id as string).toLowerCase() === authorLower);
   }
 
   /**

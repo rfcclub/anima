@@ -386,4 +386,270 @@ describe("work-pinned-job-eligibility (#716)", () => {
       { worker: "europa", issue: 682 },
     ]);
   });
+
+  test("issue poll enqueues newly approved work for idle authors while another author is revising, and the idle author runs it on tick", async () => {
+    const body711 = "issue 711";
+    const body714 = "issue 714";
+    const digest711 = issueDigest(body711);
+    const digest714 = issueDigest(body714);
+    const head = "b".repeat(40);
+
+    const cfgEuropa = loadWorkConfig({ workRoot: join(dir, "works"), author: "europa" });
+    const { work: w711 } = store.createWork({ repo: "rfcclub/anima", issue: 711, approvedDigest: digest711, config: cfgEuropa });
+    store.setState(w711.workId, "running");
+    store.recordPullRequest(w711.workId, { number: 711, head, url: "https://github.com/rfcclub/anima/pull/711" });
+    store.setState(w711.workId, "revising");
+
+    const queue = new RealisticMeshQueue();
+    const pipelineConfig: PipelineConfig = {
+      repos: ["rfcclub/anima"], reviewRepos: ["rfcclub/anima"], intervalMs: 300_000,
+      issueLabel: "orca:approved", intentLabel: "orca:intent", notBefore: 0,
+      maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3,
+    };
+    const multiWork: MeshJobsWorkConfig = {
+      author: "europa", authorActor: "europa[bot]", authorMeshId: "europa@anima",
+      enqueuer: "europa", base: "master",
+      extraAuthors: [{ agent: "maria", meshId: "maria@anima" }],
+      reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo[bot]" }],
+      releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "/tmp/{repo}",
+    };
+
+    let nextJobId = 0;
+    const dispatched = await dispatchApprovedIssues({
+      config: pipelineConfig,
+      work: multiWork,
+      store,
+      mesh: {
+        enqueue: async (input) => {
+          const id = `job-new-${++nextJobId}`;
+          const job: MeshJob & { eligible: string[] | null } = {
+            id,
+            enqueuer: "europa@anima",
+            type: input.type as MeshJob["type"],
+            target: input.target as MeshJob["target"],
+            slots: Number(input.slots),
+            expiresAt: Number(input.expiresAt),
+            state: "queued",
+            createdAt: 1_000,
+            workRef: String(input.workRef),
+            eligible: Array.isArray(input.eligible) ? (input.eligible as string[]) : null,
+          };
+          queue.enqueue(job);
+          return job;
+        },
+      },
+      gh: async () => JSON.stringify([{
+        number: 714, title: "issue 714", body: body714, createdAt: "2026-11-30T00:00:00Z",
+        labels: [{ name: "orca:approved" }],
+      }]),
+      log: () => {},
+      now: () => 1_000,
+    });
+
+    expect(dispatched).toBe(1);
+    expect(queue.jobs).toHaveLength(1);
+    expect(queue.jobs[0]!.eligible).toEqual(["maria@anima"]);
+    expect(queue.jobs[0]!.workRef).toMatch(new RegExp(`^w[0-9a-f]{10}\\.${digest714}$`));
+
+    const ran: Array<{ worker: string; issue: number }> = [];
+    const executor: Executor = {
+      ready: async () => ({ ok: true }),
+      runSession: async (input): Promise<ExecutionResult> => {
+        ran.push({ worker: input.work.author, issue: input.work.issue });
+        return { stopCause: "max_reached", iterations: 1, execMs: 10, finalText: "progress", outputChars: 8 };
+      },
+    };
+    const handler = createWorkHandler({
+      store,
+      executor,
+      github: {
+        issue: async (_repo, n) => ({ title: `Issue ${n}`, body: n === 714 ? body714 : body711 }),
+        pullRequest: async () => { throw new Error("unused"); },
+        diff: async () => "",
+        reviews: async () => [],
+      },
+      config: cfgEuropa,
+      authors: ["maria"],
+      heartbeatMs: 1000,
+    });
+    const consumer = new MeshJobConsumer({
+      workers: [
+        { agent: "europa", jobs: queue.portFor("europa@anima") },
+        { agent: "maria", jobs: queue.portFor("maria@anima") },
+      ],
+      github: { issue: async () => ({ title: "", body: "" }), pullRequest: async () => { throw new Error("unused"); }, diff: async () => "", reviews: async () => [] },
+      runTurn: async () => {},
+      heartbeatMs: 1000,
+      turnTimeoutMs: 5000,
+      work: handler,
+      now: () => 1_000,
+    });
+
+    await consumer.tick();
+    expect(ran).toEqual([{ worker: "maria", issue: 714 }]);
+  });
+
+  test("legacy wide-eligibility revise job that collected another author's failed claim and expired settles and re-arms cleanly, while active claims stay protected", async () => {
+    const head = "c".repeat(40);
+    const clock = 10_000;
+
+    // Case A: settlement (settleUnrunnableRevision) when change request is cleared and legacy wide job expired after non-pinned author failed.
+    const cfgA = loadWorkConfig({ workRoot: join(dir, "works-a"), author: "europa" });
+    const { work: workA } = store.createWork({ repo: "rfcclub/anima", issue: 720, approvedDigest: "aaaaaaaaaaaa", config: cfgA });
+    store.setState(workA.workId, "running");
+    store.recordPullRequest(workA.workId, { number: 720, head, url: "https://github.com/rfcclub/anima/pull/720" });
+    const keyA = `revise:${workA.workId}@${head}`;
+    store.enqueueOutbox({ key: keyA, workId: workA.workId, purpose: "revise", payload: { repo: "rfcclub/anima", number: 720, head } });
+    store.completeOutbox(keyA);
+    store.appendEvent(workA.workId, "revise-dispatched", { jobId: "legacy-wide-a", head, number: 720 });
+    store.setState(workA.workId, "revising");
+
+    const githubA: WorkGitHub = {
+      pullRequest: async () => ({
+        number: 720, state: "open", merged: false, headSha: head, headRef: workA.branch,
+        baseRef: "master", body: "Fixes #720", authorLogin: "europa[bot]", url: "https://github.com/rfcclub/anima/pull/720",
+      }),
+      reviews: async () => [],
+      mergePullRequest: async () => { throw new Error("unexpected merge"); },
+      checks: async () => [],
+      findPullRequest: async () => null,
+    };
+
+    // First verify an ACTIVE claim on the legacy wide job blocks settlement.
+    const activeMesh: MeshEnqueuer = {
+      enqueue: async () => { throw new Error("unexpected enqueue"); },
+      confirm: async () => {},
+      getJob: async (id) => ({
+        id, enqueuer: "queue@anima", type: "revise", state: "queued",
+        target: { repo: "rfcclub/anima", kind: "pr", number: 720, headSha: head },
+        slots: 1, eligible: ["europa@anima", "maria@anima"], excluded: [],
+        workRef: `${workA.workId}.aaaaaaaaaaaa`,
+        createdAt: clock - 1_000, expiresAt: clock + 60_000,
+        claims: [{ id: "c-act", jobId: id, worker: "maria@anima", state: "active", leaseExpiresAt: clock + 5_000, evidenceRef: null }],
+      }),
+    };
+    const reconcilerActive = new Reconciler({
+      store, github: githubA, mesh: activeMesh,
+      config: {
+        base: "master",
+        authorActorByAgent: { europa: "europa[bot]", maria: "maria[bot]" },
+        authorMeshIds: ["europa@anima", "maria@anima"],
+        authorMeshIdByAgent: { europa: "europa@anima", maria: "maria@anima" },
+        reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo[bot]" }],
+        retryBackoffMs: 60_000,
+      },
+      now: () => clock,
+    });
+    await reconcilerActive.tick();
+    expect(store.getWork(workA.workId)!.state).toBe("revising");
+
+    // Now the legacy wide job has expired with only maria's failed claim (europa never ran): it settles to in-review.
+    const expiredMesh: MeshEnqueuer = {
+      enqueue: async () => { throw new Error("unexpected enqueue"); },
+      confirm: async () => {},
+      getJob: async (id) => ({
+        id, enqueuer: "queue@anima", type: "revise", state: "expired",
+        target: { repo: "rfcclub/anima", kind: "pr", number: 720, headSha: head },
+        slots: 1, eligible: ["europa@anima", "maria@anima"], excluded: [],
+        workRef: `${workA.workId}.aaaaaaaaaaaa`,
+        createdAt: clock - 1_000, expiresAt: clock - 1,
+        claims: [{ id: "c-fail-b", jobId: id, worker: "maria@anima", state: "failed", leaseExpiresAt: clock - 1, evidenceRef: null }],
+      }),
+    };
+    const reconcilerExpired = new Reconciler({
+      store, github: githubA, mesh: expiredMesh,
+      config: {
+        base: "master",
+        authorActorByAgent: { europa: "europa[bot]", maria: "maria[bot]" },
+        authorMeshIds: ["europa@anima", "maria@anima"],
+        authorMeshIdByAgent: { europa: "europa@anima", maria: "maria@anima" },
+        reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo[bot]" }],
+        retryBackoffMs: 60_000,
+      },
+      now: () => clock,
+    });
+    await reconcilerExpired.tick();
+    expect(store.getWork(workA.workId)!.state).toBe("in-review");
+
+    // Case B: re-arm (rearmJobState) yields exactly one pinned replacement when an existing legacy wide revise job expired after B failed.
+    const cfgB = loadWorkConfig({ workRoot: join(dir, "works-b"), author: "europa" });
+    const { work: workB } = store.createWork({ repo: "rfcclub/anima", issue: 721, approvedDigest: "bbbbbbbbbbbb", config: cfgB });
+    mkdirSync(join(workB.root, "tree"), { recursive: true });
+    store.setState(workB.workId, "running");
+    store.recordPullRequest(workB.workId, { number: 721, head, url: "https://github.com/rfcclub/anima/pull/721" });
+    store.setState(workB.workId, "revising");
+    const resB = store.reserveSession(workB.workId, { jobId: "legacy-wide-b", claimId: "claim-b" }, undefined, 0, "revise");
+    expect(resB.ok).toBe(true);
+    if (!resB.ok) throw new Error("reserve failed");
+    store.setStartJob(workB.workId, "legacy-wide-b");
+    store.closeSession(resB.session.sessionId, { stopCause: "max_reached", iterations: 1, execMs: 100 });
+    store.recordStop({
+      workId: workB.workId, sessionId: resB.session.sessionId, adapter: "loop",
+      stopCause: "max_reached", cessation: "proven", cessationCheck: null,
+      head, status: "", evidence: "unavailable", trusted: true, interrupted: false,
+    });
+    store.setState(workB.workId, "blocked", "sessions exhausted (3 of 3 used)");
+    const keyB = `revise:${workB.workId}@${head}`;
+    store.enqueueOutbox({ key: keyB, workId: workB.workId, purpose: "revise", payload: { repo: "rfcclub/anima", number: 721, head } });
+    store.completeOutbox(keyB);
+    store.appendEvent(workB.workId, "revise-dispatched", { jobId: "legacy-wide-b", head, number: 721 });
+
+    const enqueuedB: Array<Record<string, unknown>> = [];
+    const githubB: WorkGitHub = {
+      pullRequest: async () => ({
+        repo: "rfcclub/anima", number: 721, state: "open", merged: false, headSha: head, headRef: workB.branch,
+        baseRef: "master", body: "Fixes #721", authorLogin: "europa[bot]", url: "https://github.com/rfcclub/anima/pull/721",
+      }),
+      reviews: async () => [{ authorLogin: "cleo[bot]", state: "CHANGES_REQUESTED", commitId: head, submittedAt: "2026-11-30T12:00:00Z" }],
+      mergePullRequest: async () => { throw new Error("unexpected merge"); },
+      checks: async () => [],
+      findPullRequest: async () => null,
+    };
+    const rearmMesh: MeshEnqueuer = {
+      enqueue: async (input) => { enqueuedB.push(input); return { id: "pinned-rearm-1" }; },
+      confirm: async () => {},
+      getJob: async (id) => ({
+        id, enqueuer: "queue@anima", type: "revise", state: "expired",
+        target: { repo: "rfcclub/anima", kind: "pr", number: 721, headSha: head },
+        slots: 1, eligible: ["europa@anima", "maria@anima"], excluded: [],
+        workRef: `${workB.workId}.bbbbbbbbbbbb`,
+        createdAt: clock - 1_000, expiresAt: clock - 1,
+        claims: [{ id: "c-fail-b2", jobId: id, worker: "maria@anima", state: "failed", leaseExpiresAt: clock - 1, evidenceRef: null }],
+      }),
+      retrySession: () => ({
+        enqueuer: "queue@anima",
+        getJob: async (id) => ({
+          id, enqueuer: "queue@anima", type: "revise", state: "expired",
+          target: { repo: "rfcclub/anima", kind: "pr", number: 721, headSha: head },
+          slots: 1, eligible: ["europa@anima", "maria@anima"], excluded: [],
+          workRef: `${workB.workId}.bbbbbbbbbbbb`,
+          createdAt: clock - 1_000, expiresAt: clock - 1,
+          claims: [{ id: "c-fail-b2", jobId: id, worker: "maria@anima", state: "failed", leaseExpiresAt: clock - 1, evidenceRef: null }],
+        }),
+        enqueue: async (input) => { enqueuedB.push(input); return { id: "pinned-rearm-1" }; },
+      }),
+    };
+    const reconcilerRearm = new Reconciler({
+      store, github: githubB, mesh: rearmMesh,
+      read: (_tree, args) => {
+        if (args[0] === "rev-parse") return `${head}\n`;
+        if (args[0] === "symbolic-ref") return `refs/heads/${workB.branch}\n`;
+        return "";
+      },
+      config: {
+        base: "master",
+        authorActorByAgent: { europa: "europa[bot]", maria: "maria[bot]" },
+        authorMeshIds: ["europa@anima", "maria@anima"],
+        authorMeshIdByAgent: { europa: "europa@anima", maria: "maria@anima" },
+        reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo[bot]" }],
+        retryBackoffMs: 60_000,
+      },
+      now: () => clock,
+    });
+    await reconcilerRearm.tick();
+
+    expect(enqueuedB).toHaveLength(1);
+    expect(enqueuedB[0]!.eligible).toEqual(["europa@anima"]);
+    expect(String(enqueuedB[0]!.idempotencyKey)).toBe(`revise-rearm:${workB.workId}@${head}:legacy-wide-b`);
+  });
 });

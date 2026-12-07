@@ -361,14 +361,21 @@ function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: n
 }
 
 /**
- * Whether the author group has a revision waiting or running (rfcclub/anima#712). Reserving a revision changes the
- * work to running, so keep its priority while the session executes. The pre-dispatch reconcile has checked blocked
- * works against the current PR and recovery evidence; a work still blocked cannot be treated as runnable.
+ * Configured authors that currently have no open PR waiting for or running a revision (rfcclub/anima#712, #716).
+ * Reserving a revision changes the work to running, so that author keeps priority while the session executes,
+ * while other idle authors in the pool remain eligible for newly approved issues.
  */
-function reviseWaiting(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): boolean {
-  const authors = new Set([work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]);
-  return store.listWorks().some((record) =>
-    record.prNumber !== null && authors.has(record.author) && (record.state === "revising" || record.state === "running"));
+function freeAuthorsForNewWork(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): Array<{ agent: string; meshId: string }> {
+  const busy = new Set(
+    store.listWorks()
+      .filter((record) => record.prNumber !== null && (record.state === "revising" || record.state === "running"))
+      .map((record) => record.author),
+  );
+  const configured = [
+    { agent: work.author, meshId: work.authorMeshId },
+    ...(work.extraAuthors ?? []).map((extra) => ({ agent: extra.agent, meshId: extra.meshId })),
+  ];
+  return configured.filter((entry) => !busy.has(entry.agent));
 }
 
 /** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
@@ -529,15 +536,18 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
       continue;
     }
-    // Open pull requests come first (rfcclub/anima#712): the deferred approval stays queued and starts on a later poll.
-    if (reviseWaiting(store, work)) {
+    // Open pull requests come first per author (rfcclub/anima#712, #716): only authors with no active revision
+    // are eligible for newly approved issues, and dispatch defers only when every configured author is busy.
+    const eligibleAuthors = freeAuthorsForNewWork(store, work);
+    if (eligibleAuthors.length === 0) {
       log("info", "issue dispatch deferred: the author has a pull request waiting for changes", { repo, issue: issue.number });
       continue;
     }
     try {
+      const [primary, ...extras] = eligibleAuthors;
       const base = {
-        repo, issue: issue.number, digest, authorMeshId: work.authorMeshId,
-        extraAuthorMeshIds: (work.extraAuthors ?? []).map((extra) => extra.meshId), now: now(),
+        repo, issue: issue.number, digest, authorMeshId: primary!.meshId,
+        extraAuthorMeshIds: extras.map((extra) => extra.meshId), now: now(),
         ...(priority === undefined ? {} : { priority }),
       };
       let job = await mesh.enqueue(buildStartWorkJob(base));
