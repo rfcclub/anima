@@ -31,11 +31,22 @@ function newWork(workId: string, author = "finn"): string {
   return workId;
 }
 
-/** Reserve and close one session that used `execMs`. */
+/**
+ * Reserves and closes sessions until `execMs` has been spent (at least one session).
+ *
+ * One session cannot spend past the bound it holds (#776 review), so spending a whole grant takes many bounded
+ * sessions; this helper models that, exactly as the lane does.
+ */
 function spend(workId: string, execMs: number, n: number): void {
-  const reserved = store.reserveSession(workId, { jobId: `job-${n}`, claimId: `claim-${n}` });
-  if (!reserved.ok) throw new Error(`reserve ${n} refused: ${reserved.reason}`);
-  store.closeSession(reserved.session.sessionId, { iterations: 1, execMs, stopCause: "done" });
+  let left = execMs;
+  for (let round = 0; left > 0 || round === 0; round++) {
+    const k = `${n}-${round}`;
+    const reserved = store.reserveSession(workId, { jobId: `job-${k}`, claimId: `claim-${k}` });
+    if (!reserved.ok) throw new Error(`reserve ${k} refused: ${reserved.reason}`);
+    const used = Math.min(left, reserved.session.heldMs);
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: used, stopCause: "done" });
+    left -= used;
+  }
 }
 
 describe("a work carries no per-work allowance", () => {
@@ -421,5 +432,67 @@ describe("the operator's decision path (#776 review)", () => {
   test("a request without --by is refused by the parser: a grant always records who made it", async () => {
     const { parseBudgetArgs } = await import("../../src/work/budget-cli");
     expect(() => parseBudgetArgs(["budget", "grant", "br1"])).toThrow(/--by/);
+  });
+});
+
+describe("an automatic grant needs proof of progress since the previous grant (#776 review)", () => {
+  /** A work that already has a pull request, so its head at reservation is a recorded, known baseline. */
+  function workWithPullRequest(workId: string, head: string): string {
+    newWork(workId);
+    store.recordPullRequest(workId, { number: 9, head, url: "https://example.test/pr/9" });
+    return workId;
+  }
+
+  test("a first request reporting the head the work already stood on is left for a person", () => {
+    const before = "b".repeat(40);
+    const workId = workWithPullRequest("wbudget00040", before);
+    spend(workId, store.agentBudget("finn")!.grantedMs, 1);
+    // Nothing new: the head on the evidence is the one the work had before the agent ran at all.
+    const request = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "nothing", left: "more", head: before } })!;
+    expect(store.autoDecideBudgetRequest(request.requestId)).toMatchObject({ status: "pending", needsPerson: true });
+    expect(store.agentBudget("finn").remainingMs).toBe(0);
+  });
+
+  test("a first request reporting a head that differs from the recorded one is progress", () => {
+    const workId = workWithPullRequest("wbudget00041", "b".repeat(40));
+    spend(workId, store.agentBudget("finn")!.grantedMs, 1);
+    const request = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "commit abc", left: "more", head: "c".repeat(40) } })!;
+    expect(store.autoDecideBudgetRequest(request.requestId)).toMatchObject({ status: "granted", grantedBy: "auto" });
+  });
+
+  test("a first request for a work that never ran under this grant is not proven progress", () => {
+    const workId = newWork("wbudget00042");
+    // No session was ever reserved, so a head on the evidence cannot have been produced by this agent's grant.
+    const request = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "x", left: "y", head: HEAD } })!;
+    expect(store.autoDecideBudgetRequest(request.requestId)).toMatchObject({ status: "pending", needsPerson: true });
+  });
+});
+
+describe("a session never spends past the balance it holds (#776 review)", () => {
+  test("a short balance shrinks the handoff grace, and the hold covers the whole hard stop", () => {
+    const grace = 120_000;
+    const remaining = 300_000;
+    const small = WorkStore.open(":memory:", { rootBase: mkdtempSync(join(tmpdir(), "agent-budget-grace-")),
+      budget: { defaultGrantMs: remaining, ceilingMs: remaining } });
+    try {
+      small.createWork({ repo: "rfcclub/anima", issue: 950, approvedDigest: "d".repeat(12), workId: "wbudget00043",
+        config: loadWorkConfig({ author: "finn", caps: { sessionWallMs: SESSION_WALL } }) });
+      const opened = small.reserveSession("wbudget00043", { jobId: "j", claimId: "c" }, undefined, grace);
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      // The whole bound the host can run — deadline plus grace — is held, and it fits in what the agent has.
+      expect(opened.session.heldMs).toBe(opened.deadlineMs + opened.session.graceMs);
+      expect(opened.session.heldMs).toBeLessThanOrEqual(remaining);
+      expect(opened.session.graceMs).toBeLessThanOrEqual(grace);
+      expect(small.agentBudget("finn").remainingMs).toBe(remaining - opened.session.heldMs);
+      // And the charge is capped at what was held, so the ledger cannot go past the grant.
+      small.closeSession(opened.session.sessionId, { iterations: 1, execMs: remaining * 10, stopCause: "done" });
+      expect(small.agentBudget("finn").spentMs).toBe(opened.session.heldMs);
+    } finally {
+      small.close();
+    }
   });
 });

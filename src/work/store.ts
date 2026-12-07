@@ -691,11 +691,14 @@ export class WorkStore {
         this.fileBudgetRequest(w, claim.evidence, claim.estimateMs);
         return { ok: false, reason: "budget" };
       }
-      // One session is bounded by `sessionWallMs` of working time plus the executor's handoff grace; the hold and the
-      // deadline cover both, so the grace is never spent against balance nobody reserved.
-      const grace = Math.max(0, Math.floor(graceMs));
+      // One session is bounded by `sessionWallMs` of working time plus the executor's handoff grace; the hold covers the
+      // whole hard stop, so the grace is never spent against balance nobody reserved. When the balance cannot cover
+      // both, the grace shrinks to what is left: a session is never admitted with a hard stop longer than its hold, or
+      // it could run past the agent's grant (rfcclub/anima#776 review).
+      const requestedGrace = Math.max(0, Math.floor(graceMs));
       const deadlineMs = Math.min(w.caps.sessionWallMs, budget.remainingMs);
-      const heldMs = Math.min(budget.remainingMs, deadlineMs + grace);
+      const grace = Math.min(requestedGrace, Math.max(0, budget.remainingMs - deadlineMs));
+      const heldMs = deadlineMs + grace;
       this.holdBudget(w.author, heldMs);
       const no = w.sessionsUsed + 1;
       const sessionId = id("s");
@@ -837,12 +840,18 @@ export class WorkStore {
     this.db.run("UPDATE agent_budgets SET held_ms = held_ms + ?, updated_at = ? WHERE agent = ?", [Math.max(0, Math.floor(heldMs)), this.stamp(), agent]);
   }
 
-  /** Release a session's hold exactly once, then charge what it actually used. */
+  /**
+   * Release a session's hold exactly once, then charge what it actually used — never more than the hold, so a session
+   * can never spend past the balance reserved for it (rfcclub/anima#776 review). A record written before the hold
+   * existed (`heldMs` 0) keeps its old charge, because there is no bound it could be capped at.
+   */
   private settleBudget(agent: string, heldMs: number, execMs: number): void {
     this.ensureBudget(agent);
+    const held = Math.max(0, Math.floor(heldMs));
+    const charged = held > 0 ? Math.min(Math.max(0, Math.floor(execMs)), held) : Math.max(0, Math.floor(execMs));
     this.db.run(
       "UPDATE agent_budgets SET held_ms = MAX(0, held_ms - ?), spent_ms = spent_ms + ?, updated_at = ? WHERE agent = ?",
-      [Math.max(0, Math.floor(heldMs)), Math.max(0, Math.floor(execMs)), this.stamp(), agent],
+      [held, charged, this.stamp(), agent],
     );
   }
 
@@ -1043,8 +1052,13 @@ export class WorkStore {
   }
 
   /**
-   * Progress since the previous grant: a head the agent stopped on that differs from the head the previous granted
-   * request reported. With no previous grant, a head on the evidence is progress; without a head nothing is claimed.
+   * Progress since the previous grant: a head the agent stopped on that differs from the head it started from.
+   *
+   * With a previous grant the baseline is the head that granted request reported. Without one the baseline is the head
+   * recorded when this work's last session was reserved, because that is the only head a grant is known to predate; a
+   * work that never reserved a session under a grant proves nothing, so a first request with no such baseline goes to a
+   * person rather than being granted on a head that may predate the agent's grant (rfcclub/anima#776 review). Without a
+   * head on the evidence nothing is claimed either way.
    */
   private requestShowsProgress(request: BudgetRequest): boolean {
     const head = request.evidence.head?.toLowerCase() ?? null;
@@ -1052,9 +1066,18 @@ export class WorkStore {
     const previous = this.db.query(
       "SELECT evidence_json FROM budget_requests WHERE work_id = ? AND status = 'granted' AND rowid < (SELECT rowid FROM budget_requests WHERE request_id = ?) ORDER BY rowid DESC LIMIT 1",
     ).get(request.workId, request.requestId) as { evidence_json: string } | null;
-    if (!previous) return true;
-    const priorHead = (JSON.parse(previous.evidence_json) as BudgetEvidence).head?.toLowerCase() ?? null;
-    return priorHead !== head;
+    if (previous) {
+      // A granted request that reported no head proves nothing to compare against, so it is not progress either.
+      const priorHead = (JSON.parse(previous.evidence_json) as BudgetEvidence).head?.toLowerCase() ?? null;
+      return priorHead !== null && priorHead !== head;
+    }
+    const reserved = this.db.query(
+      "SELECT detail_json FROM work_events WHERE work_id = ? AND kind = 'session-reserved' ORDER BY seq DESC LIMIT 1",
+    ).get(request.workId) as { detail_json: string } | null;
+    if (!reserved) return false;
+    const baselineHead = ((JSON.parse(reserved.detail_json) as { head?: string | null }).head ?? null)?.toLowerCase() ?? null;
+    // A work reserved with no head (no pull request yet) has a real baseline: a head reported now is new.
+    return baselineHead !== head;
   }
 
   /**

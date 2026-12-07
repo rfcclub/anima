@@ -1187,11 +1187,13 @@ describe("host publish fallback", () => {
 
   test("SC-024 a decline is work-scoped across generation 1 and 2 and operator recovery resets it", async () => {
     // The grant covers the helper's 100 ms session and one 60 s fake session exactly, so the tick's session is the
-    // one that spends it (rfcclub/anima#776: the agent's budget, not a per-work session count).
+    // one that spends it (rfcclub/anima#776: the agent's budget, not a per-work session count). One session is
+    // bounded by its deadline, so the wall is at least the 60 s the fake session really runs; the helper stops its
+    // first session early and is charged only what it used.
     const createCheckpointedAfterFirstReservation = (workId: string, repo: string) => {
       agentGrant(60_100);
       store.createWork({ repo, issue: 7, approvedDigest: DIGEST, workId,
-        config: loadWorkConfig({ caps: { sessionWallMs: 100 } }) });
+        config: loadWorkConfig({ caps: { sessionWallMs: 60_100 } }) });
       const first = store.reserveSession(workId, { jobId: "job-0", claimId: "claim-0" });
       expect(first.ok).toBe(true);
       if (!first.ok) throw new Error(first.reason);

@@ -460,7 +460,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         deadlineAborted = true;
         controller.abort();
       }
-    }, reserved.deadlineMs + Math.max(0, executor.handoffGraceMs ?? 0));
+      // The hard stop is the one the store admitted: a short balance shrinks the grace, and running past the stored
+      // bound would spend budget nobody held (#776 review).
+    }, reserved.deadlineMs + reserved.session.graceMs);
 
     // The round is counted only after its publication outcome is known (runOne), and only by the writer that owns it.
     round.sessionId = reserved.session.sessionId;
