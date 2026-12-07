@@ -24,6 +24,11 @@ export type WorkOutcome =
 /** Runs claimed start-work and revise jobs (anima#135). Review jobs never reach it. */
 export interface WorkJobHandler {
   run(input: { worker: string; claim: MeshClaim; job: MeshJob; jobs: JobsPort }): Promise<WorkOutcome>;
+  /**
+   * Returns true when this worker should defer a claimed job (e.g. a new-issue start-work while the worker
+   * already has a revising/running PR) and look for a runnable pinned job behind it before releasing (anima#716).
+   */
+  shouldDefer?(worker: string, job: MeshJob): boolean;
 }
 
 /** `authorType` is GitHub's `user.type`: "Bot" for a GitHub App, "User" for a person. */
@@ -167,29 +172,84 @@ export class MeshJobConsumer {
     if (this.busy.has(worker.agent)) return;
     if (this.now() < (this.cooldownUntil.get(worker.agent) ?? 0)) return;
     this.busy.add(worker.agent);
+    const seenJobIds = new Set<string>();
+    const deferred: MeshClaim[] = [];
+    const releaseDeferred = async (applyCooldown: boolean): Promise<void> => {
+      if (deferred.length === 0) return;
+      const claims = deferred.splice(0);
+      if (applyCooldown) {
+        this.cooldownUntil.set(worker.agent, this.now() + (this.options.releaseBackoffMs ?? 30_000));
+      }
+      for (const c of claims) {
+        try {
+          if (worker.jobs.release) await worker.jobs.release(c.id);
+          else await worker.jobs.report(c.id, { outcome: "failed" });
+          this.log("info", "mesh job claim handed back", { agent: worker.agent, claimId: c.id });
+        } catch (error) {
+          if (error instanceof LeaseLostError) continue;
+          this.log("error", "mesh job release failed", { agent: worker.agent, claimId: c.id, error: errorText(error) });
+        }
+      }
+    };
     try {
-      const seenJobIds = new Set<string>();
       for (let tries = 0; tries < 64; tries += 1) {
-        if ((await worker.jobs.pending()) <= 0) return;
+        if ((await worker.jobs.pending()) <= 0) {
+          await releaseDeferred(true);
+          return;
+        }
         const claim = await worker.jobs.claim();
-        if (!claim) return;
+        if (!claim) {
+          await releaseDeferred(true);
+          return;
+        }
         const claimedAt = this.now();
         this.log("info", "mesh job claimed", { agent: worker.agent, jobId: claim.jobId, claimId: claim.id });
-        const retryNext = await this.runClaim(worker, claim, claimedAt);
+        let job: MeshJob;
+        try {
+          job = await worker.jobs.getJob(claim.jobId);
+        } catch (error) {
+          await releaseDeferred(false);
+          if (error instanceof LeaseLostError) {
+            this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
+            return;
+          }
+          this.log("error", "mesh job failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
+          try {
+            await worker.jobs.report(claim.id, { outcome: "failed" });
+            this.log("info", "mesh job reported", { agent: worker.agent, claimId: claim.id, outcome: "failed" });
+          } catch (reportError) {
+            this.log("error", "mesh job report failed", { agent: worker.agent, claimId: claim.id, error: errorText(reportError) });
+          }
+          return;
+        }
+        if ((job.type === "start-work" || job.type === "revise") &&
+            this.options.work?.shouldDefer?.(worker.agent, job) === true) {
+          if (seenJobIds.has(claim.jobId)) {
+            deferred.push(claim);
+            await releaseDeferred(true);
+            return;
+          }
+          seenJobIds.add(claim.jobId);
+          deferred.push(claim);
+          continue;
+        }
+        await releaseDeferred(false);
+        const retryNext = await this.runLoadedClaim(worker, claim, job, claimedAt);
         if (!retryNext || seenJobIds.has(claim.jobId)) return;
         seenJobIds.add(claim.jobId);
       }
+      await releaseDeferred(true);
     } catch (error) {
+      await releaseDeferred(false);
       this.log("error", "mesh job tick failed", { agent: worker.agent, error: errorText(error) });
     } finally {
       this.busy.delete(worker.agent);
     }
   }
 
-  private async runClaim(worker: Worker, claim: MeshClaim, claimedAt: number): Promise<boolean> {
+  private async runLoadedClaim(worker: Worker, claim: MeshClaim, job: MeshJob, claimedAt: number): Promise<boolean> {
     let report: MeshJobReport;
     try {
-      const job = await worker.jobs.getJob(claim.jobId);
       if (job.type === "start-work" || job.type === "revise") {
         return await this.runWorkClaim(worker, claim, job);
       }

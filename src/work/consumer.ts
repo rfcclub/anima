@@ -204,7 +204,16 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   /** Consecutive temporary lookup failures recorded for this work since the last successful lookup. */
   const lookupRetries = (workId: string): number => store.countEventsSince(workId, LOOKUP_RETRY_EVENT, LOOKUP_RECOVERED_EVENT);
 
+  const hasRevisingPr = (worker: string): boolean => store.listWorks().some((record) =>
+    record.prNumber !== null && record.author === worker && (record.state === "revising" || record.state === "running"));
+
   const handler: WorkJobHandler = {
+    shouldDefer(worker, job) {
+      if (job.type !== "start-work" || !authors.has(worker)) return false;
+      const ref = parseWorkRef(job.workRef);
+      if (!ref || store.getWork(ref.workId)) return false;
+      return hasRevisingPr(worker);
+    },
     async run({ worker, claim, job, jobs }): Promise<WorkOutcome> {
       const ref = parseWorkRef(job.workRef);
       if (!ref) {
@@ -233,8 +242,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         }
         // An author with an open PR waiting for or running a revision leaves newly approved work for idle authors,
         // without failing the job so this author can still claim it once its own revision finishes (#712, #716).
-        if (store.listWorks().some((record) =>
-          record.prNumber !== null && record.author === worker && (record.state === "revising" || record.state === "running"))) {
+        if (hasRevisingPr(worker)) {
           log("info", "new work deferred: author has a pull request waiting for changes", { agent: worker, claimId: claim.id });
           return { kind: "release" };
         }
@@ -334,6 +342,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   };
 
   return {
+    shouldDefer: handler.shouldDefer,
     async run(input) {
       if (!authors.has(input.worker)) return handler.run(input);
       if (activeWorks >= maxConcurrentWorks) return { kind: "release" };
