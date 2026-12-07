@@ -79,4 +79,60 @@ describe("MeshJobsClient", () => {
     await expect(offline.pending()).rejects.toBeInstanceOf(MeshJobsOfflineError);
     expect(seen).toEqual([]);
   });
+
+  test("aborts a stalled gateway request when requestTimeoutMs expires (#793)", async () => {
+    const stalledFetch: typeof fetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("request aborted")));
+      })) as unknown as typeof fetch;
+    const bounded = new MeshJobsClient("http://127.0.0.1:1", () => CAP, stalledFetch, 50);
+    const t0 = Date.now();
+    await expect(bounded.pending()).rejects.toThrow(/timed out|aborted/i);
+    expect(Date.now() - t0).toBeLessThan(1_000);
+  });
+
+  test("times out when 2xx headers arrive immediately but response body stalls on a real localhost server (#793 P1-a)", async () => {
+    let releaseStream: (() => void) | null = null;
+    next["/jobs/pending"] = () => new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("{\"count\":"));
+          releaseStream = () => { try { controller.close(); } catch { /* ignore */ } };
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+    const bounded = new MeshJobsClient(`http://127.0.0.1:${server.port}`, () => CAP, fetch, 100);
+    const t0 = Date.now();
+    try {
+      await expect(bounded.pending()).rejects.toThrow(/timed out/i);
+      expect(Date.now() - t0).toBeLessThan(600);
+    } finally {
+      releaseStream?.();
+    }
+    // Control: complete body returns normally.
+    next["/jobs/pending"] = () => Response.json({ count: 3 });
+    expect(await bounded.pending()).toBe(3);
+  });
+
+  test("preserves LeaseLostError when a 409 response body stalls (#793 round 6 P1-1)", async () => {
+    let releaseStream: (() => void) | null = null;
+    next[`/jobs/claims/${CLAIM.id}/heartbeat`] = () => new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("lease-lost: "));
+          releaseStream = () => { try { controller.close(); } catch { /* ignore */ } };
+        },
+      }),
+      { status: 409 },
+    );
+    const bounded = new MeshJobsClient(`http://127.0.0.1:${server.port}`, () => CAP, fetch, 100);
+    const t0 = Date.now();
+    try {
+      await expect(bounded.heartbeat(CLAIM.id)).rejects.toBeInstanceOf(LeaseLostError);
+      expect(Date.now() - t0).toBeLessThan(600);
+    } finally {
+      releaseStream?.();
+    }
+  });
 });
