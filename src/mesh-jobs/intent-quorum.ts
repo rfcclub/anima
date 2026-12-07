@@ -30,11 +30,6 @@ const APPROVAL_RECORD = /<!--\s*anima-approval:([0-9a-f]+)\s*-->/g;
 /** One reviewer's own "not ready" record for a revision: `<!-- anima-objection:<revision> -->`. */
 const OBJECTION_RECORD = /<!--\s*anima-objection:([0-9a-f]+)\s*-->/g;
 const LEGACY_APPROVAL_BY = /<!--\s*anima-review-approval:([0-9a-f]+)\s+by:(\S+)\s*-->/g;
-/** Whether a body carries any decision marker at all: these two are the stateless copies of the record patterns. */
-const ANY_APPROVAL_RECORD = /<!--\s*anima-approval:[0-9a-f]+\s*-->/;
-const ANY_OBJECTION_RECORD = /<!--\s*anima-objection:[0-9a-f]+\s*-->/;
-/** Any review evidence at all: a decision record, a legacy `by:` record, or the tool's revision marker. */
-const ANY_REVIEW_TRACE = /<!--\s*anima-(?:review-approval:[0-9a-f]+\s+by:\S+|review-rev:[0-9a-f]+)/;
 
 /** Hidden marker the tool appends to an intent-review verdict comment: which revision it was written for. */
 export const revisionMarker = (revision: string): string => `<!-- anima-review-rev:${revision} -->`;
@@ -84,11 +79,13 @@ export function approvedLogins(comments: readonly IntentComment[], revision: str
 /** The URL of the comment that records `login`'s approval of `revision`, when there is one. */
 export function approvalRecord(comments: readonly IntentComment[], revision: string, login: string): IntentComment | null {
   const lower = login.toLowerCase();
+  // Both forms are matched case-insensitively on the login: the marker regex compares logins lower-cased, so a plain
+  // substring check for the legacy `by:` form must not be the stricter of the two (#780 review).
+  const legacyHere = (body: string): boolean =>
+    [...body.matchAll(LEGACY_APPROVAL_BY)].some((m) => m[1] === revision && m[2]!.toLowerCase() === lower);
   return comments.find((comment) => !isApprovalBox(comment)
     && comment.author.toLowerCase() === lower
-    && (comment.body.includes(approvalMarker(revision)) || comment.body.includes(`by:${login}`))
-    && (comment.body.includes(approvalMarker(revision))
-      || [...comment.body.matchAll(LEGACY_APPROVAL_BY)].some((m) => m[1] === revision && m[2]!.toLowerCase() === lower))) ?? null;
+    && (comment.body.includes(approvalMarker(revision)) || legacyHere(comment.body))) ?? null;
 }
 
 /**
@@ -255,10 +252,10 @@ function labelTransitions(comments: readonly IntentComment[]): Array<{ kind: "ap
  * text, the workflow's own grant for it, or the owner's revision-scoped grant. A label the workflow applied for an
  * older revision and has not withdrawn yet therefore starts nothing after an edit.
  *
- * The one label that needs no marker of its own is the owner's hand label on an issue where the workflow has recorded
- * nothing yet: before it was installed that was the only way a label got there, and an agent can never apply one. As
- * soon as the workflow records any transition on the issue, a label must name this exact revision — the owner's own
- * hand transitions are recorded as their own per-revision grants.
+ * The label alone never admits work: it names no text, and the comments that say who approved what can be removed.
+ * An owner's hand label is evidence through the workflow's own per-revision grant (`ownerGranted`), so nothing is lost
+ * by refusing a label with no review evidence at all: deleting the workflow's button (or its audit comment) does not
+ * turn the label into an approval (#780 review).
  */
 export function workApproved(input: {
   comments: readonly IntentComment[];
@@ -272,14 +269,12 @@ export function workApproved(input: {
   if (ownerGranted(input.comments, input.revision)) return true;
   if (workflowApplied(input.comments, input.revision)) return true;
   if (evaluateRevision(input).status === "approved") return true;
-  // A label on an issue with no trace of the review process at all is the owner's own hand label: before the
-  // workflow was installed that was the only way a label got there, and an agent cannot apply one. One trace — the
-  // workflow's approval box, a label transition it recorded, or any reviewer's decision record — means the issue went
-  // through review, so from then on the label must name this exact revision. That is what stops an edit between the
-  // workflow's last look and the work poll from authorising work nobody approved.
-  return labelTransitions(input.comments).length === 0 && !input.comments.some((comment) =>
-    isApprovalBox(comment) || ANY_APPROVAL_RECORD.test(comment.body) || ANY_OBJECTION_RECORD.test(comment.body)
-    || ANY_REVIEW_TRACE.test(comment.body));
+  // Nothing else admits work. A label is not evidence by itself: it names no text, and the comments that would say
+  // who approved what can be removed, so falling back to "the label is on and nothing contradicts it" would let a
+  // label with no review evidence at all start work — and let whoever can touch a label or a comment forge an
+  // approval (#780 review). An owner's own hand label is not lost by this: the workflow records that transition as a
+  // per-revision grant (`ownerGranted` above), which is evidence bound to the text it approves.
+  return false;
 }
 
 /**

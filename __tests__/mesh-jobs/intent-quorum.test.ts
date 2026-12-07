@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   approvedLogins,
   approvalMarker,
+  approvalRecord,
   INTENT_QUORUM,
   labelAction,
   nextIntentReviewer,
@@ -10,6 +11,7 @@ import {
   parseActorLogins,
   quorumReached,
   revisionMarker,
+  reviewerDecision,
   ownerGrantLabelMarker,
   ownerVetoLabelMarker,
   appliedLabelMarker,
@@ -64,6 +66,13 @@ describe("intent quorum: what a revision carries", () => {
   test("a marker naming another account records nothing: the comment's own author is the vote", () => {
     const comments = [{ id: 1, author: REVIEWERS[1]!, body: legacyBody(REV_A, REVIEWERS[0]!) }];
     expect(approvedLogins(comments, REV_A)).toEqual([]);
+  });
+
+  test("a legacy approval whose by: login differs in case from the stored login still counts (#780 review)", () => {
+    // The marker regex compares logins lower-cased; the record lookup must not be the stricter of the two.
+    const comments = [{ id: 1, author: REVIEWERS[0]!, body: legacyBody(REV_A, REVIEWERS[0]!.toUpperCase()) }];
+    expect(reviewerDecision(comments, REV_A, REVIEWERS[0]!)).toMatchObject({ verdict: "approved" });
+    expect(approvalRecord(comments, REV_A, REVIEWERS[0]!)).not.toBeNull();
   });
 
   test("only a reviewer's marked comment on this revision is an objection", () => {
@@ -324,9 +333,20 @@ describe("intent label: the owner's own choice is durable provenance (#780)", ()
 describe("work admission: the label must name this revision (#780)", () => {
   const base = { authorLogin: "rfcclub", reviewers: REVIEWERS, labelled: true };
 
-  test("a label on an issue the workflow never touched is the owner's hand label", () => {
-    // Where the workflow is not installed, the only way a label gets on an issue is the owner applying it by hand.
-    expect(workApproved({ ...base, comments: [], revision: REV_A })).toBe(true);
+  test("a bare label is never evidence, even with no comments at all (#780 review)", () => {
+    // The label names no text, and comments can be deleted. A label with no review evidence at all must not start
+    // work: otherwise deleting the workflow's button (or every comment) turns the label into an approval.
+    expect(workApproved({ ...base, comments: [], revision: REV_A })).toBe(false);
+    expect(workApproved({ ...base, comments: [], revision: REV_A, labelled: false })).toBe(false);
+  });
+
+  test("deleting the workflow's button does not turn a leftover label into an approval (#780 review)", () => {
+    // A quorum approved REV_A and the workflow applied the label; the button and the audit comment are then removed
+    // by hand, leaving the label and nothing else. The label still names no text, so it authorises no work.
+    expect(workApproved({ ...base, comments: [], revision: REV_A })).toBe(false);
+    // The owner's own hand label is still honoured through the workflow's recorded grant for this revision.
+    const grant: IntentComment[] = [{ id: 8, author: BOT, body: `By hand.\n\n${ownerGrantLabelMarker(REV_A)}` }];
+    expect(workApproved({ ...base, comments: grant, revision: REV_A })).toBe(true);
   });
 
   test("once the workflow is watching the issue, the label must name this revision", () => {

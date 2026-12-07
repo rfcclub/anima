@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { dispatchApprovedIssues, issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
+import { dispatchApprovedIssues, issueDigest, intentRevision, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
+import { ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import type { WorkRecord } from "../../src/work/store";
 
@@ -54,10 +55,17 @@ async function run(record?: WorkRecord, old?: {
           : { id: "old-job", state: old?.state ?? "expired", createdAt: 0 }) as never;
       },
     },
-    gh: async () => JSON.stringify([{
-      number: 7, title: "issue 7", body, createdAt: "2026-11-01T00:00:00Z",
-      labels: [{ name: "orca:approved" }],
-    }]),
+    gh: async (args) => (args[0] === "issue"
+      ? JSON.stringify([{
+        number: 7, title: "issue 7", body, createdAt: "2026-11-01T00:00:00Z",
+        labels: [{ name: "orca:approved" }],
+      }])
+      // The owner's hand label as the installed workflow records it: a per-revision grant, the only evidence a
+      // label alone carries once the workflow watches the issue (#780).
+      : JSON.stringify({
+        id: 900, user: { login: "github-actions[bot]" }, html_url: "u",
+        body: `By hand.\n\n${ownerGrantLabelMarker(intentRevision("issue 7", body))}`,
+      })),
     log: () => {}, now: () => 1_000,
   });
   return { count, events, inputs };

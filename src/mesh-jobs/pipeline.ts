@@ -140,8 +140,12 @@ export function issueDigest(body: string | null | undefined): string {
 
 /**
  * The revision key for an intent review: title+body, so an edited intent gets a fresh review. It is the same hash the
- * review tool writes into every decision marker (rfcclub/anima#780), so the dispatcher and the workflow read one
- * definition of "the current revision" from `intentRevision` in the review budget.
+ * review tool writes into every decision marker (`intentRevision` in the review budget, `${title}\n${body}`), so the
+ * dispatcher, the tool and the workflow read one definition of "the current revision" (rfcclub/anima#780).
+ *
+ * This deliberately uses the marker's own formula rather than a different encoding of the same fields: every decision
+ * that exists on GitHub was written by the tool, so any other formula would read those decisions as belonging to
+ * revision "nobody approved" and silently drop approvals that are still current.
  */
 export function intentRevision(title: string, body: string | null | undefined): string {
   return reviewIntentRevision(title, String(body ?? ""));
