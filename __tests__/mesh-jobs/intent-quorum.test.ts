@@ -4,6 +4,7 @@ import {
   approvedLogins,
   approvalMarker,
   objectionMarker,
+  noteMarker,
   approvalRecord,
   INTENT_QUORUM,
   labelAction,
@@ -84,6 +85,33 @@ describe("intent quorum: what a revision carries", () => {
     expect(objection(comments, REV_B, REVIEWERS)?.author).toBe(REVIEWERS[1]!);
     // A stranger's comment spends nobody's time.
     expect(objection([verdict(REV_A, "someone")], REV_A, REVIEWERS)).toBeNull();
+  });
+});
+
+describe("intent quorum: the objection a reviewer already left still stands", () => {
+  // Before the note marker existed, a reviewer's "not ready" was its own comment carrying only the revision marker.
+  // Those verdicts must keep ending their revision, or the upgrade would spend a second reviewer on a revision a
+  // reviewer had already rejected — the very waste rfcclub/anima#780 removes (#780 review).
+  const legacyVerdict = (revision: string, author: string): IntentComment => ({
+    id: 11, author, body: `Not ready: no concrete change.\n\n${revisionMarker(revision)}`,
+    url: "https://github.com/rfcclub/anima/issues/7#issuecomment-11",
+  });
+
+  test("a comment that only names the revision is that reviewer's not-ready", () => {
+    const comments = [legacyVerdict(REV_A, REVIEWERS[0]!)];
+    expect(objection(comments, REV_A, REVIEWERS)?.author).toBe(REVIEWERS[0]!);
+    expect(reviewerDecision(comments, REV_A, REVIEWERS[0]!)).toMatchObject({ verdict: "objection" });
+    const base = { reviewers: REVIEWERS.map((login, i) => ({ login, meshId: `r${i}` })), authorLogin: "rfcclub" };
+    expect(nextIntentReviewer({ ...base, comments, revision: REV_A })).toBeNull();
+  });
+
+  test("a new ordinary comment says so with its note marker, so it is no verdict", () => {
+    const note = (revision: string, author: string): IntentComment => ({
+      id: 12, author, body: `Which scope did you mean?\n\n${revisionMarker(revision)}\n${noteMarker(revision)}`,
+    });
+    const comments = [note(REV_A, REVIEWERS[0]!)];
+    expect(objection(comments, REV_A, REVIEWERS)).toBeNull();
+    expect(reviewerDecision(comments, REV_A, REVIEWERS[0]!)).toBeNull();
   });
 });
 

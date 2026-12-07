@@ -61,6 +61,10 @@ interface DecisionEntry {
  * GitHub attributes the comment to: an approval marker counts only on the approving account's own comment, and a
  * legacy `by:` marker only when its login is that comment's author. A comment with neither marker is an ordinary
  * comment, never a verdict: a reviewer asking a question must not end the revision (#780 review).
+ *
+ * A comment that names this revision and does not say it is an ordinary note (no `noteMarker`) is a "not ready": that
+ * is the shape every verdict had before the note marker existed, so this keeps a rejection already on an issue ending
+ * its revision instead of spending a second reviewer on it (#780 review).
  */
 function commentVerdict(comment: IntentComment, revision: string): "approved" | "objection" | null {
   if (isApprovalBox(comment)) return null;
@@ -69,7 +73,8 @@ function commentVerdict(comment: IntentComment, revision: string): "approved" | 
     (match) => match[1] === revision && match[2]!.toLowerCase() === comment.author.trim().toLowerCase(),
   );
   if (comment.body.includes(approvalMarker(revision)) || legacy) return "approved";
-  if (comment.body.includes(objectionMarker(revision))) return "objection";
+  if (comment.body.includes(noteMarker(revision))) return null;
+  if (comment.body.includes(objectionMarker(revision)) || comment.body.includes(revisionMarker(revision))) return "objection";
   return null;
 }
 
