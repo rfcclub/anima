@@ -12,6 +12,12 @@
  * listener exists and on errors (e.g. permission denied or invalid flags). A clean no-match
  * is accepted ONLY when the expected owner's launchd PID is uniquely known AND exitCode is
  * 1 or 0 with empty stdout, empty stderr, and no timeout, truncation, or stream/exec error.
+ *
+ * launchctl print format note:
+ * Top-level service fields (`\tpid = N`, `\tstate = ...`) appear at exactly one leading tab
+ * while nested blocks are indented at two or more tabs (`\t\t...`). This format was observed
+ * on live macOS `launchctl print` output for running jobs; nested lines are stripped before
+ * PID parsing and before handing output to `checkLaunchd`/`checkCrashLoop`.
  */
 
 import type { LaunchdProbe, PortProbe } from "./checks.ts";
@@ -29,6 +35,7 @@ export interface CommandResult {
   stdout: string;
   stderr: string;
   timedOut?: boolean;
+  exitedBeforeTimeout?: boolean;
   truncated?: boolean;
   failed?: boolean;
   error?: string;
@@ -62,16 +69,19 @@ interface SpawnedProcess {
   stdout: ReadableStream<Uint8Array> | number | null | undefined;
   stderr: ReadableStream<Uint8Array> | number | null | undefined;
   exited: Promise<number>;
-  kill(): void;
+  kill(signal?: number | NodeJS.Signals): void;
 }
 
 export type ProcessSpawner = (cmd: string[], opts: { stdin: "ignore"; stdout: "pipe"; stderr: "pipe" }) => SpawnedProcess;
 
 const DEFAULT_TIMEOUT_MS = 5_000;
+const KILL_GRACE_MS = 200;
+const SIGKILL_SETTLE_MS = 100;
 const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
 const VALID_LABEL_RE = /^[A-Za-z0-9._-]{1,255}$/;
 const VALID_PORT_RE = /^\d+$/;
-const LAUNCHD_PID_RE = /^\s*pid\s*=\s*(\d+)\s*$/m;
+const LAUNCHD_TOP_LEVEL_LINE_RE = /^\t(?!\s).+$/;
+const LAUNCHD_TOP_LEVEL_PID_RE = /^\tpid\s*=\s*(\d+)\s*$/;
 const KNOWN_LSOF_FIELDS = new Set(["c", "t", "P", "T"]);
 const IPV4_ENDPOINT_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d+)$/;
 const IPV6_ENDPOINT_RE = /^\[([0-9a-fA-F:]+)\]:(\d+)$/;
@@ -87,11 +97,22 @@ function parseValidPort(raw: string): number | null {
   return Number.isSafeInteger(port) && port >= 1 && port <= 65535 ? port : null;
 }
 
-function parseLaunchdPid(output: string): number | null {
-  const match = LAUNCHD_PID_RE.exec(output);
-  if (!match) return null;
-  const pid = Number(match[1]);
-  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+function extractLaunchdTopLevel(output: string): string {
+  const lines = output.split(/\r?\n/).filter((line) => LAUNCHD_TOP_LEVEL_LINE_RE.test(line));
+  return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+}
+
+function parseLaunchdPid(topLevelOutput: string): number | null {
+  let found: number | null = null;
+  for (const line of topLevelOutput.split(/\r?\n/)) {
+    const match = LAUNCHD_TOP_LEVEL_PID_RE.exec(line);
+    if (!match) continue;
+    if (found !== null) return null;
+    const pid = Number(match[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+    found = pid;
+  }
+  return found;
 }
 
 /**
@@ -146,12 +167,16 @@ export async function readBoundedStream(
   return { text: new TextDecoder().decode(merged), truncated, failed };
 }
 
-/** Read-only Bun subprocess runner (no shell, enforced deadline, output cap, and pipe-error detection). */
+/** Read-only Bun subprocess runner (no shell, enforced deadline with SIGKILL escalation, output cap, and pipe-error detection). */
 export function createBunCommandRunner(spawnFn?: ProcessSpawner): CommandRunner {
   const spawn: ProcessSpawner = spawnFn
     ?? ((cmd, opts) => Bun.spawn(cmd, opts) as unknown as SpawnedProcess);
   return async (req: CommandRequest): Promise<CommandResult> => {
     let timedOut = false;
+    let exitedResolved = false;
+    let exitedBeforeTimeout = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
     let proc: SpawnedProcess;
     try {
       proc = spawn([req.command, ...req.args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
@@ -159,21 +184,40 @@ export function createBunCommandRunner(spawnFn?: ProcessSpawner): CommandRunner 
       return { exitCode: null, stdout: "", stderr: "", error: "spawn failed" };
     }
     const controller = new AbortController();
-    const kill = () => {
-      try { proc.kill(); } catch { /* already exited */ }
+    let releaseExitWait: ((code: number | null) => void) | null = null;
+    const boundedExitGate = new Promise<number | null>((resolve) => { releaseExitWait = resolve; });
+    const exitedDone = proc.exited.then(
+      (code) => { exitedResolved = true; return code; },
+      () => { exitedResolved = true; return null; },
+    );
+    const kill = (signal?: number | NodeJS.Signals) => {
+      try { proc.kill(signal); } catch { /* already exited */ }
     };
     const timer = setTimeout(() => {
+      exitedBeforeTimeout = exitedResolved;
       timedOut = true;
       kill();
       controller.abort();
+      if (exitedResolved) {
+        releaseExitWait?.(null);
+        return;
+      }
+      graceTimer = setTimeout(() => {
+        if (!exitedResolved) {
+          kill("SIGKILL");
+          settleTimer = setTimeout(() => releaseExitWait?.(null), SIGKILL_SETTLE_MS);
+        } else {
+          releaseExitWait?.(null);
+        }
+      }, KILL_GRACE_MS);
     }, req.timeoutMs);
     try {
       const stdoutStream = proc.stdout && typeof proc.stdout !== "number" ? proc.stdout : null;
       const stderrStream = proc.stderr && typeof proc.stderr !== "number" ? proc.stderr : null;
       const [out, err, exitCode] = await Promise.all([
-        readBoundedStream(stdoutStream, req.maxOutputBytes, kill, controller.signal),
-        readBoundedStream(stderrStream, req.maxOutputBytes, kill, controller.signal),
-        proc.exited,
+        readBoundedStream(stdoutStream, req.maxOutputBytes, () => kill(), controller.signal),
+        readBoundedStream(stderrStream, req.maxOutputBytes, () => kill(), controller.signal),
+        Promise.race([exitedDone, boundedExitGate]),
       ]);
       const truncated = out.truncated || err.truncated;
       const failed = !timedOut && !truncated && (out.failed || err.failed);
@@ -182,12 +226,15 @@ export function createBunCommandRunner(spawnFn?: ProcessSpawner): CommandRunner 
         stdout: out.text,
         stderr: err.text,
         timedOut,
+        ...(timedOut ? { exitedBeforeTimeout } : {}),
         truncated,
         failed,
         ...(failed ? { error: "stream read failed" } : {}),
       };
     } finally {
       clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      if (settleTimer) clearTimeout(settleTimer);
     }
   };
 }
@@ -310,7 +357,7 @@ export async function collectLiveProbes(
       });
       const valid = !res.error && !res.failed && !res.timedOut && !res.truncated
         && res.exitCode === 0 && withinByteLimit(res, maxOutputBytes);
-      launchdCache.set(label, valid ? res.stdout : null);
+      launchdCache.set(label, valid ? extractLaunchdTopLevel(res.stdout) : null);
     }
     launchd.push({ label, output: launchdCache.get(label) ?? null });
   }
@@ -366,7 +413,14 @@ export async function collectLiveProbes(
       timeoutMs,
       maxOutputBytes,
     });
-    if (res.timedOut) { ports.push({ status: "unknown", port, reason: "lsof timed out" }); continue; }
+    if (res.timedOut) {
+      ports.push({
+        status: "unknown",
+        port,
+        reason: res.exitedBeforeTimeout ? "lsof exited but its output pipe stayed open" : "lsof timed out",
+      });
+      continue;
+    }
     if (res.failed) { ports.push({ status: "unknown", port, reason: "lsof stream read failed" }); continue; }
     if (res.error) { ports.push({ status: "unknown", port, reason: "lsof execution failed" }); continue; }
     if (res.truncated || !withinByteLimit(res, maxOutputBytes)) {

@@ -13,6 +13,7 @@ interface CommandResult {
   stdout: string;
   stderr: string;
   timedOut?: boolean;
+  exitedBeforeTimeout?: boolean;
   truncated?: boolean;
   failed?: boolean;
   error?: string;
@@ -62,10 +63,10 @@ test("[AC-1] launchctl probes owned labels with read-only arg array, bounds, and
   const collectLiveProbes = mod!.collectLiveProbes;
   const calls: CommandRequest[] = [];
   const responses: Record<string, CommandResult | Error> = {
-    "gui/501/com.example.ok": ok("state = running\npid = 4100\nruns = 2\nlast exit code = 0\n"),
+    "gui/501/com.example.ok": ok("gui/501/com.example.ok = {\n\tstate = running\n\tpid = 4100\n\truns = 2\n\tlast exit code = 0\n}\n"),
     "gui/501/com.example.nonzero": { exitCode: 113, stdout: "", stderr: "Could not find service" },
     "gui/501/com.example.timeout": { exitCode: null, stdout: "", stderr: "", timedOut: true },
-    "gui/501/com.example.truncated": { exitCode: 0, stdout: "state = running\npid = 999\n", stderr: "", truncated: true },
+    "gui/501/com.example.truncated": { exitCode: 0, stdout: "\tstate = running\n\tpid = 999\n", stderr: "", truncated: true },
     "gui/501/com.example.oversize": ok("x".repeat(257)),
     "gui/501/com.example.err": new Error("spawn EACCES"),
   };
@@ -106,7 +107,7 @@ test("[AC-1] launchctl probes owned labels with read-only arg array, bounds, and
     expect(call.command).not.toMatch(/sh$/);
   }
   expect(snap.launchd).toEqual([
-    { label: "com.example.ok", output: "state = running\npid = 4100\nruns = 2\nlast exit code = 0\n" },
+    { label: "com.example.ok", output: "\tstate = running\n\tpid = 4100\n\truns = 2\n\tlast exit code = 0\n" },
     { label: "com.example.nonzero", output: null },
     { label: "com.example.timeout", output: null },
     { label: "com.example.truncated", output: null },
@@ -132,7 +133,7 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
     "-iTCP:4001": { exitCode: 1, stdout: "", stderr: "" }, // normal macOS lsof no-match
     "-iTCP:4002": { exitCode: 1, stdout: "", stderr: "lsof: WARNING: secret-token-xyz permission denied" },
     "-iTCP:4003": { exitCode: 2, stdout: "", stderr: "" },
-    "-iTCP:4004": { exitCode: null, stdout: "", stderr: "", timedOut: true },
+    "-iTCP:4004": { exitCode: null, stdout: "", stderr: "", timedOut: true, exitedBeforeTimeout: false },
     "-iTCP:4005": { exitCode: 0, stdout: "p100\nf20\nn127.0.0.1:4005\n", stderr: "", truncated: true },
     "-iTCP:4006": ok("not-valid-lsof-output\n"),
     "-iTCP:4007": new Error("ENOENT /usr/sbin/lsof secret-path"),
@@ -141,6 +142,7 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
     "-iTCP:4010": ok("p100\nf20\nn127.0.0.1:4010\nn[::1]:4010\n"), // two n records under one f
     "-iTCP:4011": ok("p100\nf20\nn127.0.0.1:9999\n"), // mismatched port
     "-iTCP:4012": ok("p100\nf20\nn127.0.0.1:4012\nf21\n"), // partial tail (trailing f without n)
+    "-iTCP:4014": { exitCode: null, stdout: "", stderr: "", timedOut: true, exitedBeforeTimeout: true },
   };
 
   const snap = await collectLiveProbes(
@@ -159,6 +161,7 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
         "4010": "com.example.svc",
         "4011": "com.example.svc",
         "4012": "com.example.svc",
+        "4014": "com.example.svc",
       },
     },
     {
@@ -167,7 +170,7 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
       maxOutputBytes: 256,
       run: async (req) => {
         calls.push(req);
-        if (req.command === "launchctl") return ok("state = running\npid = 100\n");
+        if (req.command === "launchctl") return ok("gui/501/com.example.svc = {\n\tstate = running\n\tpid = 100\n}\n");
         const portFlag = req.args.find((a) => a.startsWith("-iTCP:")) ?? "";
         const reply = lsofByPort[portFlag];
         if (reply instanceof Error) throw reply;
@@ -177,7 +180,7 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
   );
 
   const lsofCalls = calls.filter((c) => c.command === "lsof");
-  expect(lsofCalls).toHaveLength(12);
+  expect(lsofCalls).toHaveLength(13);
   for (const call of lsofCalls) {
     expect(call.args).toContain("-nP");
     expect(call.args).toContain("-sTCP:LISTEN");
@@ -205,6 +208,12 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
     }
   }
 
+  // Distinct timeout reasons: process still running vs exited with pipe held open.
+  const port4004 = snap.ports.find((p) => p.status === "unknown" && p.port === 4004);
+  const port4014 = snap.ports.find((p) => p.status === "unknown" && p.port === 4014);
+  expect(port4004).toEqual({ status: "unknown", port: 4004, reason: "lsof timed out" });
+  expect(port4014).toEqual({ status: "unknown", port: 4014, reason: "lsof exited but its output pipe stayed open" });
+
   // Synthetic stream read error after a valid prefix chunk, with child exit 0, must fail closed.
   expect(typeof mod!.readBoundedStream).toBe("function");
   expect(typeof mod!.createBunCommandRunner).toBe("function");
@@ -229,7 +238,7 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
     if (cmd[0] === "launchctl") {
       return {
         stdout: new ReadableStream({
-          start(c) { c.enqueue(new TextEncoder().encode("state = running\npid = 100\n")); c.close(); },
+          start(c) { c.enqueue(new TextEncoder().encode("gui/501/com.example.svc = {\n\tstate = running\n\tpid = 100\n}\n")); c.close(); },
         }),
         stderr: new ReadableStream({ start(c) { c.close(); } }),
         exited: Promise.resolve(0),
@@ -249,19 +258,26 @@ test("[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation
   );
   expect(streamErrSnap.ports[0]?.status).toBe("unknown");
 
-  // Real spawner: child exits immediately while grandchild holds stdout/stderr open -> must settle at deadline.
+  // P1-A: a child that traps SIGTERM must be escalated to SIGKILL and settle within deadline + grace, leaving no stray process.
   const realRunner = mod!.createBunCommandRunner!();
-  const started = Date.now();
-  const timed = await realRunner({
-    command: "sh",
-    args: ["-c", "echo listening; sleep 3 & exit 0"],
-    timeoutMs: 300,
+  const trapStart = Date.now();
+  const trapped = await realRunner({
+    command: process.execPath,
+    args: ["-e", "process.on('SIGTERM', () => {}); console.log(process.pid); setTimeout(() => {}, 1700);"],
+    timeoutMs: 400,
     maxOutputBytes: 4096,
   });
-  const elapsed = Date.now() - started;
-  expect(timed.timedOut).toBe(true);
-  expect(timed.exitCode).toBeNull();
-  expect(elapsed).toBeLessThan(1500);
+  const trapElapsed = Date.now() - trapStart;
+  expect(trapped.timedOut).toBe(true);
+  expect(trapped.exitCode).toBeNull();
+  expect(trapped.exitedBeforeTimeout).toBe(false);
+  expect(trapElapsed).toBeLessThan(1200);
+  const trappedPid = Number(trapped.stdout.trim());
+  if (Number.isInteger(trappedPid) && trappedPid > 0) {
+    let alive = true;
+    try { process.kill(trappedPid, 0); } catch { alive = false; }
+    expect(alive).toBe(false);
+  }
 });
 
 test("[AC-3] exact launchd PID renders owner label, deduplicates IPv4/IPv6, and passes pure checks", async () => {
@@ -321,7 +337,7 @@ test("[AC-4] distinct foreign listener PIDs fail checkPorts for foreign-only and
     {
       uid: 501,
       run: async (req) => {
-        if (req.command === "launchctl") return ok("state = running\npid = 700\n");
+        if (req.command === "launchctl") return ok("gui/501/com.example.svc = {\n\tstate = running\n\tpid = 700\n}\n");
         if (req.args.includes("-iTCP:1526")) return ok("p999\nf5\nn127.0.0.1:1526\n");
         return ok("p700\nf10\nn127.0.0.1:1527\np999\nf5\nn[::1]:1527\n");
       },
@@ -347,6 +363,8 @@ test("[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yield
         "com.example.nopid",
         "com.example.dupA",
         "com.example.dupB",
+        "com.example.nested",
+        "com.example.multipid",
       ],
       ports: {
         "5001": "com.example.healthy",
@@ -360,6 +378,8 @@ test("[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yield
         "5009": "com.example.dupA", // clean no-match exit 1 + shared PID -> unknown
         "5010": "com.example.dupA", // clean no-match exit 0 + shared PID -> unknown
         "5011": "com.example.healthy", // clean no-match exit 1 + unique PID -> complete empty
+        "5012": "com.example.nested", // nested \t\tpid = 222 under state = waiting -> NOT owned
+        "5013": "com.example.multipid", // multiple top-level \tpid lines -> no pid -> unknown
       },
     },
     {
@@ -367,11 +387,17 @@ test("[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yield
       run: async (req) => {
         if (req.command === "launchctl") {
           const target = req.args[1];
-          if (target === "gui/501/com.example.healthy") return ok("state = running\npid = 111\n");
+          if (target === "gui/501/com.example.healthy") return ok("gui/501/com.example.healthy = {\n\tstate = running\n\tpid = 111\n}\n");
           if (target === "gui/501/com.example.failed") return { exitCode: 1, stdout: "", stderr: "fail" };
-          if (target === "gui/501/com.example.nopid") return ok("state = waiting\n");
-          if (target === "gui/501/com.example.dupA") return ok("state = running\npid = 222\n");
-          if (target === "gui/501/com.example.dupB") return ok("state = running\npid = 222\n");
+          if (target === "gui/501/com.example.nopid") return ok("gui/501/com.example.nopid = {\n\tstate = waiting\n}\n");
+          if (target === "gui/501/com.example.dupA") return ok("gui/501/com.example.dupA = {\n\tstate = running\n\tpid = 222\n}\n");
+          if (target === "gui/501/com.example.dupB") return ok("gui/501/com.example.dupB = {\n\tstate = running\n\tpid = 222\n}\n");
+          if (target === "gui/501/com.example.nested") {
+            return ok("gui/501/com.example.nested = {\n\tstate = waiting\n\tproperties = {\n\t\tstate = running\n\t\tpid = 222\n\t}\n}\n");
+          }
+          if (target === "gui/501/com.example.multipid") {
+            return ok("gui/501/com.example.multipid = {\n\tstate = running\n\tpid = 100\n\tpid = 200\n}\n");
+          }
         }
         if (req.args.includes("-iTCP:5001")) return ok("p111\nf9\nn127.0.0.1:5001\n");
         if (req.args.includes("-iTCP:5002")) return { exitCode: 1, stdout: "", stderr: "" };
@@ -384,6 +410,8 @@ test("[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yield
         if (req.args.includes("-iTCP:5009")) return { exitCode: 1, stdout: "", stderr: "" };
         if (req.args.includes("-iTCP:5010")) return ok("");
         if (req.args.includes("-iTCP:5011")) return { exitCode: 1, stdout: "", stderr: "" };
+        if (req.args.includes("-iTCP:5012")) return ok("p222\nf9\nn127.0.0.1:5012\n");
+        if (req.args.includes("-iTCP:5013")) return ok("p100\nf9\nn127.0.0.1:5013\n");
         return { exitCode: 1, stdout: "", stderr: "" };
       },
     },
@@ -398,7 +426,12 @@ test("[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yield
   expect(checkPorts({ "5011": "com.example.healthy" }, completeProbes([byPort.get(5011)!]))).toEqual([
     { id: "port.owner", subject: "5011", status: "fail", reason: "nothing listens" },
   ]);
-  for (const unknownPort of [5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010]) {
+  // Nested \t\tstate=running and \t\tpid=222 must NOT reach checkLaunchd or establish ownership.
+  const nestedLaunchd = snap.launchd.find((p) => p.label === "com.example.nested")!;
+  expect(checkLaunchd([nestedLaunchd])).toEqual([
+    { id: "launchd.loaded", subject: "com.example.nested", status: "fail", reason: "not running" },
+  ]);
+  for (const unknownPort of [5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5012, 5013]) {
     expect(byPort.get(unknownPort)?.status).toBe("unknown");
   }
 });
