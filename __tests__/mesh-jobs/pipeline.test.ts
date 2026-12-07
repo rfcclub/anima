@@ -265,6 +265,23 @@ describe("dispatchApprovedIssues", () => {
     expect(enqueued).toHaveLength(1);
   });
 
+  test("an issue that lost the approval label starts nothing, even with no review trace (#780)", async () => {
+    // The poll lists issues by the label, but the label can be gone by the time the dispatch decides: the owner's
+    // own hand label is the one approval that needs no review trace, so a missing label must not be assumed present.
+    const enqueued: unknown[] = [];
+    const logs = logLines();
+    const count = await dispatchApprovedIssues({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
+      gh: async (args) => (args[0] === "issue" ? JSON.stringify([issue(7, "body", ["orca:intent"])]) : ""),
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((line) => line.message === "issue dispatch skipped: the label does not cover this revision")).toBe(true);
+  });
+
   test("skips an issue whose work is still active", async () => {
     const enqueued: unknown[] = [];
     const count = await dispatchApprovedIssues({

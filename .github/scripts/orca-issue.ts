@@ -51,6 +51,11 @@ export interface IssuePort {
   comments(number: number): Promise<IntentComment[]>;
   /** The file's text on the default branch, or null when it does not exist. */
   defaultBranchFile(path: string): Promise<string | null>;
+  /**
+   * The repository owner's login, as GitHub itself reports it. Only this account's hand on the approval label is an
+   * owner action; anyone else with labeling access can add or remove any label, and that must not become one (#780).
+   */
+  repositoryOwner(): Promise<string>;
   createComment(number: number, body: string): Promise<void>;
   addLabel(number: number, label: string): Promise<void>;
   removeLabel(number: number, label: string): Promise<void>;
@@ -62,8 +67,12 @@ export type WorkflowEvent =
   | { kind: "comment-edited"; number: number; commentId: number; sender: string; previousBody: string; body: string }
   /** A new comment: a reviewer's own decision record is posted as its own comment, so this is its signal. */
   | { kind: "comment-created"; number: number; sender: string }
-  /** The owner applied or removed the label by hand; the authenticated actor is the event's sender. */
-  | { kind: "label"; number: number; sender: string; applied: boolean };
+  /**
+   * A label transition on the issue. The label name and the authenticated sender come from the payload, but neither is
+   * trusted on its own: the handler compares the sender with the repository owner the API reports and the name with
+   * the one label this workflow owns (rfcclub/anima#780).
+   */
+  | { kind: "label"; number: number; sender: string; applied: boolean; label: string };
 
 export interface WorkflowOptions {
   /** The label the workflow applies and withdraws. */
@@ -74,7 +83,11 @@ export interface WorkflowOptions {
 
 export type WorkflowStep =
   | { step: "button" | "apply" | "withdraw" | "owner"; issue: number }
-  | { step: "skipped"; reason: "bot" | "not-a-button-edit" | "nothing-to-do"; issue: number };
+  | {
+    step: "skipped";
+    reason: "bot" | "not-a-button-edit" | "nothing-to-do" | "not-owner" | "not-approval-label";
+    issue: number;
+  };
 
 function isOwnBot(login: string, botLogin: string): boolean {
   return login === botLogin || login === WORKFLOW_LOGIN;
@@ -141,7 +154,15 @@ export async function runOrcaIssue(
     }
   }
   if (event.kind === "label") {
-    // The owner's own label transitions are recorded per revision, from the authenticated actor GitHub names, so a
+    // Only the repository owner's own hand on the approval label is a grant or a veto. Anyone else with labeling
+    // access can touch any label, and an unrelated label transition says nothing about an approval, so both are
+    // refused before anything is recorded: otherwise any such account could forge a durable owner action (#780).
+    if (event.label !== options.label) return [{ step: "skipped", reason: "not-approval-label", issue: event.number }];
+    const owner = await port.repositoryOwner();
+    if (!owner || event.sender.toLowerCase() !== owner.toLowerCase()) {
+      return [{ step: "skipped", reason: "not-owner", issue: event.number }];
+    }
+    // Now the owner's label transitions are recorded per revision, from the authenticated actor GitHub names, so a
     // later run can never restore a label the owner removed or withdraw one the owner applied (#780).
     const issue = await port.issue(event.number);
     const revision = intentRevision(issue.title, issue.body);
@@ -216,6 +237,14 @@ function githubPort(repo: string, token: string): IssuePort {
       const file = (await response.json()) as { content?: string; encoding?: string };
       return Buffer.from(String(file.content ?? ""), "base64").toString("utf8");
     },
+    async repositoryOwner() {
+      const response = await fetch(`${API}/repos/${repo}`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "anima-orca-issue" },
+      });
+      if (response.status >= 300) throw new Error(`GitHub answered ${response.status} for the repository owner`);
+      const repository = (await response.json()) as { owner?: { login?: unknown } };
+      return String(repository.owner?.login ?? "");
+    },
     async createComment(number, body) { await call("POST", `/issues/${number}/comments`, { body }); },
     async addLabel(number, label) { await call("POST", `/issues/${number}/labels`, { labels: [label] }); },
     async removeLabel(number, label) { await call("DELETE", `/issues/${number}/labels/${encodeURIComponent(label)}`); },
@@ -228,7 +257,10 @@ export function eventFromPayload(eventName: string, payload: any): WorkflowEvent
   if (!Number.isInteger(number) || number <= 0) return null;
   const sender = String(payload?.sender?.login ?? "");
   if (eventName === "issues" && (payload?.action === "labeled" || payload?.action === "unlabeled")) {
-    return { kind: "label", number, sender, applied: payload.action === "labeled" };
+    return {
+      kind: "label", number, sender, applied: payload.action === "labeled",
+      label: String(payload?.label?.name ?? ""),
+    };
   }
   if (eventName === "issues") return { kind: "issue", number, sender };
   if (eventName === "issue_comment") {

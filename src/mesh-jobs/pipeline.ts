@@ -503,9 +503,11 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
 
     let issues: GitHubIssue[];
     try {
+      // The label is not re-checked here: the query above already asked for it, and the approval decision below
+      // reads the issue's own labels, so a listing that answered with an item the label no longer matches starts
+      // nothing instead of authorising a job on an assumption (rfcclub/anima#780).
       issues = (JSON.parse(raw) as GitHubIssue[]).filter((issue) =>
         Number.isInteger(issue?.number) && issue.number > 0
-        && (issue.labels ?? []).some((label) => label?.name === config.issueLabel)
         && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
         && (config.notBefore === undefined
           || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore)));
@@ -572,9 +574,13 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       continue;
     }
     const currentRevision = intentRevision(String(issue.title ?? ""), issue.body);
+    // Whether the label is on is read from the issue, never assumed: a poll that raced the owner's removal, or a
+    // listing that answered with an item the filter no longer matches, must not authorise work the label does not
+    // cover (rfcclub/anima#780).
     const approved = workApproved({
       comments: evidence, revision: currentRevision, authorLogin: String(issue.author?.login ?? ""),
-      reviewers: work.reviewers.map((reviewer) => reviewer.login), labelled: true,
+      reviewers: work.reviewers.map((reviewer) => reviewer.login),
+      labelled: (issue.labels ?? []).some((label) => label?.name === config.issueLabel),
     });
     if (!approved) {
       log("info", "issue dispatch skipped: the label does not cover this revision", {

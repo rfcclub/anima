@@ -7,6 +7,8 @@ import {
   APPROVAL_BOX_MARKER,
   INTENT_QUORUM,
   intentRevision,
+  ownerGrantLabelMarker,
+  ownerVetoLabelMarker,
   revisionMarker,
   TICKED_BOX,
   UNTICKED_BOX,
@@ -37,12 +39,17 @@ class FakePort implements IssuePort {
   labels: string[];
   writes: string[] = [];
   private nextId = 100;
-  constructor(readonly record: WorkflowIssue, comments: IntentComment[] = [], private readonly actors = ACTORS) {
+  constructor(
+    readonly record: WorkflowIssue, comments: IntentComment[] = [], private readonly actors = ACTORS,
+    /** The repository owner, as GitHub's own API reports it: the only account whose label event is a hand choice. */
+    private readonly owner = "rfcclub",
+  ) {
     this.labels = [...record.labels];
     this.commentsList = comments;
   }
   private snapshot(): WorkflowIssue { return { ...this.record, labels: [...this.labels] }; }
   async issue() { return this.snapshot(); }
+  async repositoryOwner() { return this.owner; }
   async comments() { return this.commentsList.map((comment) => ({ ...comment })); }
   async defaultBranchFile(path: string) { return path === ACTORS_PATH ? this.actors : null; }
   async createComment(_number: number, body: string) {
@@ -271,6 +278,52 @@ describe("orca issue workflow: events and safety", () => {
     await runOrcaIssue(port, opened(), OPTIONS);
     expect(port.labels).toEqual(["orca:intent"]);
     expect(port.writes.filter((write) => write.startsWith("remove:"))).toEqual([]);
+  });
+});
+
+describe("orca issue workflow: the owner's hand label transitions", () => {
+  const LABEL_EVENT = (applied: boolean, sender = "rfcclub"): WorkflowEvent =>
+    ({ kind: "label", number: 7, sender, applied, label: LABEL });
+
+  test("the owner's own grant is recorded for this revision and the label is left alone", async () => {
+    const port = new FakePort(issueOf({ labels: ["orca:intent", LABEL] }));
+    const steps = await runOrcaIssue(port, LABEL_EVENT(true), OPTIONS);
+    expect(steps).toEqual([{ step: "owner", issue: 7 }]);
+    expect(port.commentsList.some((comment) => comment.body.includes(ownerGrantLabelMarker(revisionOf(port.record))))).toBe(true);
+    expect(port.writes.filter((write) => write.startsWith("remove:"))).toEqual([]);
+  });
+
+  test("a label applied by someone other than the owner records nothing", async () => {
+    // Only the repository owner's hand on the approval label is a grant. A maintainer with labeling access can add
+    // any label; that must not become a durable owner action the workflow then obeys forever (#780).
+    const port = new FakePort(issueOf({ labels: ["orca:intent", LABEL] }));
+    const steps = await runOrcaIssue(port, LABEL_EVENT(true, "some-maintainer"), OPTIONS);
+    expect(steps).toEqual([{ step: "skipped", reason: "not-owner", issue: 7 }]);
+    expect(port.writes).toEqual([]);
+  });
+
+  test("another label added or removed by the owner records nothing", async () => {
+    // A label event on any other label (a triage label, a bot's own label) is not a hand approval. Recording it as a
+    // veto would let an unrelated label remove freeze the approval for this revision forever.
+    const port = new FakePort(issueOf({ labels: ["orca:intent"] }));
+    const steps = await runOrcaIssue(port, { kind: "label", number: 7, sender: "rfcclub", applied: true, label: "triage" }, OPTIONS);
+    expect(steps).toEqual([{ step: "skipped", reason: "not-approval-label", issue: 7 }]);
+    expect(port.writes).toEqual([]);
+  });
+
+  test("the owner's removal is recorded as the veto for this revision", async () => {
+    const port = new FakePort(issueOf({ labels: ["orca:intent"] }));
+    await runOrcaIssue(port, LABEL_EVENT(false), OPTIONS);
+    expect(port.commentsList.some((comment) => comment.body.includes(ownerVetoLabelMarker(revisionOf(port.record))))).toBe(true);
+    expect(port.writes.filter((write) => write.startsWith("add:"))).toEqual([]);
+  });
+
+  test("the payload carries the label name and the sender, and only those are trusted", () => {
+    const event = eventFromPayload("issues", {
+      action: "labeled", issue: { number: 7, title: "IGNORED" },
+      label: { name: LABEL }, sender: { login: "rfcclub" }, repository: { full_name: "evil/other" },
+    });
+    expect(event).toEqual({ kind: "label", number: 7, sender: "rfcclub", applied: true, label: LABEL });
   });
 });
 
