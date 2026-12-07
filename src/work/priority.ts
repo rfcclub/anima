@@ -10,10 +10,11 @@ export const HIGH_PRIORITY_LABEL = "orca:high-priority";
 export const HIGH_PRIORITY = 100;
 
 /**
- * Mesh job priority of a pinned revise job enqueued from now on: strictly above HIGH_PRIORITY so a backlog of
- * high-priority start-work issues does not delay an author's open pull request revision on the gateway queue.
- * Limit: a revise job that was already queued at priority 0 keeps it (the gateway returns the original row for
- * the same idempotency key), so for those only the bounded lookahead in the job consumer applies until they expire.
+ * Mesh job priority of a pinned revise job row created by the updated producer: strictly above HIGH_PRIORITY so a
+ * backlog of high-priority start-work issues does not delay an author's open pull request revision on the gateway queue.
+ * Limit: a re-enqueue with the same producer and idempotency key returns the original row with its original priority,
+ * so rows created before this change keep it (0, or 100 for a high-priority pull request). For those only the bounded
+ * lookahead in the job consumer applies, and it does not guarantee that the revise is reached on every tick.
  */
 export const PINNED_REVISE_PRIORITY = 200;
 
