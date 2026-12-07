@@ -23,8 +23,9 @@ import { acquireWorkLock } from "./supervisor";
 
 /** Above start-work jobs (-10): a pull request that is waiting for its author is finished before new work starts. */
 /**
- * Pinned revise jobs sit strictly above HIGH_PRIORITY (100) so even a large backlog of high-priority
- * start-work issues cannot delay an author's open pull request revision on Mesh.
+ * Pinned revise jobs enqueued from now on sit strictly above HIGH_PRIORITY (100), so a large backlog of
+ * high-priority start-work issues does not delay an author's open pull request revision on Mesh. A revise job
+ * queued earlier at priority 0 is not raised (see PINNED_REVISE_PRIORITY).
  */
 export const REVISE_PRIORITY = PINNED_REVISE_PRIORITY;
 
