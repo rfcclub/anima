@@ -3,9 +3,11 @@
  *
  * Enforced bounds: configured executable path only, existing work sandbox (`writableRoots: [tmp]`
  * only, read-only work tree, no network, `TMPDIR` confined to `tmp`), wall-time deadline with
- * verified cessation, captured output cap, strict argument validation, and untrusted framing on
- * both success and nonzero-exit output. Memory (`NODE_OPTIONS`) and file-count (`FOVEA_MAX_FILES`)
- * settings are advisory hints only, not OS/process-tree limits.
+ * verified cessation and independent outer settle bound, sampled process-group RSS memory limit
+ * (`ps -axo pgid=,rss=`; a short burst between samples can transiently overshoot), descendant
+ * cleanup on normal exit, captured output cap, strict argument validation, and untrusted framing
+ * on both success and nonzero-exit output. `NODE_OPTIONS` is kept as an extra V8 hint and
+ * `FOVEA_MAX_FILES` is an advisory hint.
  */
 
 import { accessSync, constants, lstatSync, statSync } from "node:fs";
@@ -21,8 +23,10 @@ export interface FoveaConfig {
   /** Explicit absolute path to a pre-installed `fovea` executable. No PATH lookup or download. */
   binary: string;
   timeoutMs?: number;
-  /** Advisory V8 `--max-old-space-size` hint (MB); NOT an OS or process-tree memory limit. */
-  memoryMbHint?: number;
+  /** Sampled process-group RSS limit in MiB (default 512); also passed to NODE_OPTIONS as a V8 hint. */
+  maxMemoryMb?: number;
+  /** RSS watchdog sampling interval in ms (default 100, clamped 25-500). */
+  memoryPollMs?: number;
   /** Advisory `FOVEA_MAX_FILES` hint; honoured only if the binary reads it. */
   maxFilesHint?: number;
   maxOutputChars?: number;
@@ -48,6 +52,7 @@ export interface RunFoveaOptions {
   sandboxBinary?: string;
   buildSandbox?: typeof sandboxCommand;
   spawn?: typeof spawnSession;
+  sampleRssKb?: (pgid: number) => number | null;
   signal?: AbortSignal;
   onHandle?: (handle: SessionHandle) => void;
   onHandleDone?: (handle: SessionHandle) => void;
@@ -59,6 +64,9 @@ const DEFAULT_TOKENS = 900;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_TIMEOUT_MS = 60_000;
 const DEFAULT_MEMORY_MB = 512;
+const DEFAULT_MEMORY_POLL_MS = 100;
+const STOP_GRACE_MS = 200;
+const STOP_OUTER_MS = 500;
 const DEFAULT_MAX_FILES = 8_000;
 const DEFAULT_MAX_OUTPUT_CHARS = 24_000;
 const MAX_QUERY_CHARS = 256;
@@ -68,7 +76,7 @@ const END_MARKER = "[/untrusted code-map output]";
 
 export const CODE_MAP_DEFINITION: ProviderToolDefinition = {
   name: "code_map",
-  description: "Read-only code map via configured fovea CLI (sketch, focus, or impact against a git base). Enforces sandbox write/network denial, wall deadline, and output cap; token/memory/file parameters are advisory hints. Output is untrusted navigation text.",
+  description: "Read-only code map via configured fovea CLI (sketch, focus, or impact against a git base). Enforces sandbox write/network denial, wall deadline, sampled RSS memory limit, and output cap; output is untrusted navigation text.",
   parameters: {
     type: "object",
     properties: {
@@ -139,6 +147,40 @@ function frameUntrusted(body: string, truncated = false): string {
   return `${START_MARKER}\n${safeBody}${trunc}\n${END_MARKER}`;
 }
 
+/**
+ * Sum resident set size (KiB) of all processes in process group `pgid` via `ps`.
+ * Returns `null` when `ps` is unavailable (e.g., restricted sandbox).
+ */
+export function sampleProcessGroupRssKb(pgid: number): number | null {
+  if (!Number.isInteger(pgid) || pgid <= 0) return null;
+  try {
+    const r = Bun.spawnSync(["/bin/ps", "-axo", "pgid=,rss="], { stdout: "pipe", stderr: "ignore" });
+    if (r.exitCode !== 0) return null;
+    let totalKb = 0;
+    for (const line of r.stdout.toString().split("\n")) {
+      const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+      if (m && Number(m[1]) === pgid) totalKb += Number(m[2]);
+    }
+    return totalKb;
+  } catch {
+    return null;
+  }
+}
+
+function boundedStopAndProve(handle: SessionHandle, graceMs = STOP_GRACE_MS, outerMs = STOP_OUTER_MS): Promise<StopResult | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: StopResult | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(cap);
+      resolve(res);
+    };
+    const cap = setTimeout(() => finish(null), outerMs);
+    handle.stopAndProve({ graceMs }).then(finish, () => finish(null));
+  });
+}
+
 export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promise<string> {
   if (!opts.config.enabled) return "Error: code_map is disabled";
   const binErr = validateBinary(opts.config.binary);
@@ -148,7 +190,8 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
   const built = buildCliArgv(opts.config.binary, opts.tree, req);
   if ("error" in built) return built.error;
 
-  const memoryMbHint = clampInt(opts.config.memoryMbHint, DEFAULT_MEMORY_MB, 128, 2_048);
+  const maxMemoryMb = clampInt(opts.config.maxMemoryMb, DEFAULT_MEMORY_MB, 32, 4_096);
+  const memoryPollMs = clampInt(opts.config.memoryPollMs, DEFAULT_MEMORY_POLL_MS, 25, 500);
   const maxFilesHint = clampInt(opts.config.maxFilesHint, DEFAULT_MAX_FILES, 100, 50_000);
   const maxOutputChars = clampInt(opts.config.maxOutputChars, DEFAULT_MAX_OUTPUT_CHARS, 256, 60_000);
   const captureChars = Math.min(maxOutputChars, built.tokens * 6);
@@ -164,7 +207,7 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
     FOVEA_GIT_UNTRACKED_CACHE: "0",
     GIT_OPTIONAL_LOCKS: "0",
     FOVEA_MAX_FILES: String(maxFilesHint),
-    NODE_OPTIONS: `--max-old-space-size=${memoryMbHint}`,
+    NODE_OPTIONS: `--max-old-space-size=${maxMemoryMb}`,
   };
   const buildSandbox = opts.buildSandbox ?? sandboxCommand;
   const argv = buildSandbox(
@@ -173,25 +216,32 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
     opts.sandboxBinary ?? SANDBOX_BINARY,
   );
   const spawn = opts.spawn ?? spawnSession;
+  const sampleRss = opts.sampleRssKb ?? sampleProcessGroupRssKb;
   const handle = spawn({ argv, cwd: opts.tree, env, root: opts.root ?? opts.tree, captureChars });
   opts.onHandle?.(handle);
 
+  type StopReason = "timeout" | "memory" | "abort";
   const state: {
-    stopReason: "timeout" | "abort" | null;
+    stopReason: StopReason | null;
     stopSettled: Promise<StopResult | null> | null;
     releaseStop: ((res: StopResult | null) => void) | null;
     keepHandleActive: boolean;
   } = { stopReason: null, stopSettled: null, releaseStop: null, keepHandleActive: false };
 
   const stopGate = new Promise<StopResult | null>((resolve) => { state.releaseStop = resolve; });
-  const triggerStop = (reason: "timeout" | "abort") => {
+  const triggerStop = (reason: StopReason) => {
     if (!state.stopReason) state.stopReason = reason;
     if (!state.stopSettled) {
-      state.stopSettled = handle.stopAndProve({ graceMs: 200 }).then((r) => r, () => null);
+      state.stopSettled = boundedStopAndProve(handle);
       void state.stopSettled.then((r) => state.releaseStop?.(r));
     }
   };
+  const maxMemoryKb = maxMemoryMb * 1024;
   const timer = setTimeout(() => triggerStop("timeout"), deadlineMs);
+  const memTimer = setInterval(() => {
+    const rssKb = sampleRss(handle.pid);
+    if (rssKb !== null && rssKb > maxMemoryKb) triggerStop("memory");
+  }, memoryPollMs);
   const onAbort = () => triggerStop("abort");
   if (opts.signal) {
     if (opts.signal.aborted) onAbort();
@@ -202,31 +252,39 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
       handle.exited.then((exit) => ({ kind: "exited" as const, exit })),
       stopGate.then((stop) => ({ kind: "stopped" as const, stop })),
     ]);
+    clearTimeout(timer);
+    clearInterval(memTimer);
     if (state.stopReason !== null || winner.kind === "stopped") {
       const stop = winner.kind === "stopped" ? winner.stop : await state.stopSettled;
       const proven = stop?.proven === true;
-      if (!proven) {
-        state.keepHandleActive = true;
-        return state.stopReason === "abort"
-          ? "Error: code_map aborted; could not confirm the process stopped"
-          : `Error: code_map timed out after ${Math.max(1, Math.round(deadlineMs / 1000))}s; could not confirm the process stopped`;
-      }
-      return state.stopReason === "abort"
-        ? "Error: code_map aborted and stopped"
-        : `Error: code_map timed out after ${Math.max(1, Math.round(deadlineMs / 1000))}s and stopped`;
+      if (!proven) state.keepHandleActive = true;
+      const suffix = proven ? " and stopped" : "; could not confirm the process stopped";
+      if (state.stopReason === "memory") return `Error: code_map exceeded the memory limit (sampled)${suffix}`;
+      if (state.stopReason === "abort") return `Error: code_map aborted${suffix}`;
+      return `Error: code_map timed out after ${Math.max(1, Math.round(deadlineMs / 1000))}s${suffix}`;
     }
-    clearTimeout(timer);
-    const out = await handle.output;
+    const out = await Promise.race([
+      handle.output,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 300)),
+    ]);
+    const cleanup = await boundedStopAndProve(handle);
+    if (cleanup?.proven !== true) {
+      state.keepHandleActive = true;
+      return "Error: code_map could not confirm the process stopped";
+    }
+    const text = out?.text ?? "";
+    const truncated = out?.truncated ?? false;
     if (winner.exit.code !== 0) {
-      const trimmed = out.text.trim();
+      const trimmed = text.trim();
       const snippet = trimmed.slice(0, 400);
       return snippet
-        ? `Error: code_map failed (exit ${winner.exit.code})\n${frameUntrusted(snippet, out.truncated || trimmed.length > 400)}`
+        ? `Error: code_map failed (exit ${winner.exit.code})\n${frameUntrusted(snippet, truncated || trimmed.length > 400)}`
         : `Error: code_map failed (exit ${winner.exit.code})`;
     }
-    return frameUntrusted(out.text, out.truncated);
+    return frameUntrusted(text, truncated);
   } finally {
     clearTimeout(timer);
+    clearInterval(memTimer);
     opts.signal?.removeEventListener("abort", onAbort);
     if (!state.keepHandleActive) opts.onHandleDone?.(handle);
   }

@@ -18,13 +18,13 @@ Deliver Slice 1a: a sandboxed `fovea` CLI runner (`src/work/fovea.ts`) for a con
 ## Constraints
 
 - Uses the existing work sandbox primitive with `writableRoots: [tmp]` only (read-only work tree), no network, and `TMPDIR` confined to `tmp`.
-- Enforces per-call wall timeout (with verified cessation), captured output cap, strict rev/query/budget validation, and untrusted output framing (including on nonzero exits); fails closed when binary is absent. Memory and file-count env vars are advisory hints only, not OS-enforced limits.
+- Enforces per-call wall timeout (with verified cessation and an independent outer bound), per-call sampled process-group RSS memory limit (with `NODE_OPTIONS` kept as an extra V8 hint), descendant cleanup after normal exit, captured output cap, strict rev/query/budget validation, and untrusted output framing (including on nonzero exits); fails closed when binary is absent. `FOVEA_MAX_FILES` is an advisory hint.
 
 ## Success Criteria
 
-- WHEN `runFovea` executes a configured binary THEN it invokes the existing sandbox primitive with `writableRoots: [tmp]` only, no network, `TMPDIR` inside `tmp`, enforced output cap, and advisory memory/file hints, and frames both success and nonzero-exit output as untrusted text.
+- WHEN `runFovea` executes a configured binary THEN it invokes the existing sandbox primitive with `writableRoots: [tmp]` only, no network, `TMPDIR` inside `tmp`, enforced output cap, extra memory/file env hints, cleans up descendants on normal exit, and frames both success and nonzero-exit output as untrusted text.
 - WHEN `code_map` receives an invalid action, flag-like query, invalid base rev, out-of-range token budget, or missing/non-absolute binary THEN it fails closed without spawning.
-- WHEN a `fovea` call exceeds its wall timeout THEN the supervised child is stopped, cessation proof is checked before claiming "stopped", and an unproven stop returns an explicit unproven error while keeping the handle supervised.
+- WHEN a `fovea` call exceeds its wall timeout or sampled RSS memory limit THEN the process group is stopped under an independent outer bound, cessation proof is checked before claiming "stopped", and an unproven stop returns an explicit unproven error while keeping the handle supervised.
 - WHEN `codeMap` is not enabled in `createWorkTools` THEN tool definitions remain unchanged; when enabled, `code_map` is offered and routed through the sandboxed runner.
 
 ## Intent Approval

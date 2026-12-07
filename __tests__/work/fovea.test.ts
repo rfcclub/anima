@@ -31,7 +31,7 @@ function makeFixture(scriptBody: string) {
   return { dir, root, tree, tmp, home, secret, shim, bin, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no network, output cap, advisory hints, and untrusted output framing", async () => {
+test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no network, output cap, descendant cleanup, and untrusted output framing", async () => {
   const mod = await loadFovea();
   expect(mod).not.toBeNull();
   const fx = makeFixture([
@@ -48,7 +48,7 @@ test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no netwo
       return cmd;
     };
     const baseOpts = {
-      config: { enabled: true, binary: fx.bin, memoryMbHint: 256, maxFilesHint: 5000, timeoutMs: 5_000, maxOutputChars: 8_000 },
+      config: { enabled: true, binary: fx.bin, maxMemoryMb: 256, maxFilesHint: 5000, timeoutMs: 5_000, maxOutputChars: 8_000 },
       tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [fx.secret],
       parentEnv: { PATH: process.env.PATH, GH_TOKEN: "ghp_SHOULD_NOT_LEAK" },
       sandboxBinary: fx.shim, buildSandbox,
@@ -108,6 +108,42 @@ test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no netwo
     } finally {
       failing.cleanup();
     }
+
+    // P1-1: parent exits 0 leaving a live descendant -> descendant must be dead after runFovea returns.
+    const leaker = makeFixture('/bin/sleep 15 >/dev/null 2>&1 &\nprintf "CHILD=%s\\n" "$!"\nexit 0');
+    try {
+      const leakOut = await mod.runFovea(
+        { action: "sketch", tokens: 256 },
+        { ...baseOpts, config: { ...baseOpts.config, binary: leaker.bin } },
+      );
+      const m = /CHILD=(\d+)/.exec(leakOut);
+      expect(m).not.toBeNull();
+      const childPid = Number(m![1]);
+      let alive = true;
+      try { process.kill(childPid, 0); } catch { alive = false; }
+      if (alive) { try { process.kill(childPid, "SIGKILL"); } catch { /* ignore */ } }
+      expect(alive).toBe(false);
+    } finally {
+      leaker.cleanup();
+    }
+
+    // P1-1 (unproven after exit 0): if post-exit stopAndProve returns proven:false, fail closed and keep handle active.
+    let exitUnprovenDone = 0;
+    const exitUnproven = await mod.runFovea(
+      { action: "sketch", tokens: 256 },
+      {
+        ...baseOpts,
+        spawn: () => ({
+          pid: 99997,
+          exited: Promise.resolve({ code: 0, signal: null, timedOut: false }),
+          output: Promise.resolve({ text: "ok", truncated: false }),
+          stopAndProve: async () => ({ proven: false, reason: "cessation-unproven", swept: [], survivors: [99997] }),
+        }),
+        onHandleDone: () => { exitUnprovenDone += 1; },
+      },
+    );
+    expect(exitUnproven).toContain("could not confirm the process stopped");
+    expect(exitUnprovenDone).toBe(0);
   } finally {
     fx.cleanup();
   }
@@ -147,7 +183,7 @@ test("[AC-2] fails closed on missing binary, invalid rev, flag-like query, or ou
   }
 });
 
-test("[AC-3] enforces per-call timeout, verifies cessation proof, and keeps unproven handles active", async () => {
+test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound, and cessation proof", async () => {
   const mod = await loadFovea();
   expect(mod).not.toBeNull();
   const fx = makeFixture("sleep 10");
@@ -217,6 +253,71 @@ test("[AC-3] enforces per-call timeout, verifies cessation proof, and keeps unpr
     expect(rejOut).toContain("could not confirm the process stopped");
     expect(rejOut).not.toContain("and stopped");
     expect(rejDone).toBe(0);
+
+    // 4. P1-2: independent outer bound when BOTH exited and stopAndProve never settle
+    let hungDone = 0;
+    const tHung = Date.now();
+    const hungOut = await Promise.race([
+      mod.runFovea(
+        { action: "sketch", tokens: 512 },
+        {
+          config: { enabled: true, binary: fx.bin, timeoutMs: 150 },
+          tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+          parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+          spawn: () => ({
+            pid: 99996,
+            exited: neverExit,
+            output: neverExit,
+            stopAndProve: () => neverExit,
+          }),
+          onHandleDone: () => { hungDone += 1; },
+        },
+      ),
+      new Promise<string>((resolve) => setTimeout(() => resolve("TEST_HUNG_TIMEOUT"), 1_200)),
+    ]);
+    expect(Date.now() - tHung).toBeLessThan(1_000);
+    expect(hungOut).toContain("could not confirm the process stopped");
+    expect(hungDone).toBe(0);
+
+    // 5. P2: sampled RSS watchdog stops process group when RSS exceeds maxMemoryMb (deterministic sampler + real Buffer allocation when ps is available)
+    let memStopped = 0;
+    const memOut = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        config: { enabled: true, binary: fx.bin, maxMemoryMb: 64, timeoutMs: 5_000, memoryPollMs: 40 },
+        tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+        parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        sampleRssKb: () => 80 * 1024,
+        spawn: () => ({
+          pid: 99995,
+          exited: neverExit,
+          output: neverExit,
+          stopAndProve: async () => { memStopped += 1; return { proven: true, swept: [99995], survivors: [] }; },
+        }),
+      },
+    );
+    expect(memStopped).toBe(1);
+    expect(memOut).toContain("code_map exceeded the memory limit (sampled)");
+
+    // Real process Buffer allocation reproduction (runs whenever host ps is permitted)
+    if (typeof mod.sampleProcessGroupRssKb === "function" && mod.sampleProcessGroupRssKb(process.pid) !== null) {
+      const hog = makeFixture(`exec "${process.execPath}" -e "const b = Buffer.alloc(96 * 1024 * 1024, 1); setTimeout(() => console.log(b.length), 10000);"`);
+      try {
+        const hogStart = Date.now();
+        const hogOut = await mod.runFovea(
+          { action: "sketch", tokens: 512 },
+          {
+            config: { enabled: true, binary: hog.bin, maxMemoryMb: 48, timeoutMs: 5_000, memoryPollMs: 50 },
+            tree: hog.tree, tmp: hog.tmp, home: hog.home, denyReadRoots: [],
+            parentEnv: { PATH: process.env.PATH }, sandboxBinary: hog.shim,
+          },
+        );
+        expect(hogOut).toContain("code_map exceeded the memory limit (sampled)");
+        expect(Date.now() - hogStart).toBeLessThan(3_000);
+      } finally {
+        hog.cleanup();
+      }
+    }
   } finally {
     fx.cleanup();
   }
