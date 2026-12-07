@@ -856,9 +856,16 @@ describe("work-pinned-job-eligibility (#716)", () => {
     } as MeshJob & { eligible: string[] | null; priority: number });
 
     const ran: Array<{ worker: string; kind: string; issue: number }> = [];
+    let releasedBeforeRevise = false;
+    let failedBeforeRevise = -1;
     const executor: Executor = {
       ready: async () => ({ ok: true }),
       runSession: async (input): Promise<ExecutionResult> => {
+        if (input.kind === "revise") {
+          // Deferred start-work claim must already be RELEASED (not failed) before revise executes.
+          releasedBeforeRevise = queue.releases.some((r) => r.jobId === "job-714-high" && r.worker === "europa@anima");
+          failedBeforeRevise = queue.reports.filter((r) => r.jobId === "job-714-high").length;
+        }
         ran.push({ worker: input.work.author, kind: input.kind, issue: input.work.issue });
         return { stopCause: "max_reached", iterations: 1, execMs: 10, finalText: "progress", outputChars: 8 };
       },
@@ -890,6 +897,8 @@ describe("work-pinned-job-eligibility (#716)", () => {
     await europaConsumer.tick();
 
     expect(ran).toEqual([{ worker: "europa", kind: "revise", issue: 711 }]);
+    expect(releasedBeforeRevise).toBe(true);
+    expect(failedBeforeRevise).toBe(0);
     expect(store.listWorks().some((w) => w.issue === 714)).toBe(false);
 
     // Maria polls next and gets the priority-100 new issue cleanly.
@@ -908,5 +917,147 @@ describe("work-pinned-job-eligibility (#716)", () => {
       { worker: "europa", kind: "revise", issue: 711 },
       { worker: "maria", kind: "start-work", issue: 714 },
     ]);
+  });
+
+  test("if shouldDefer throws, the just-acquired claim is released rather than leaked (#793 Rina)", async () => {
+    const queue = new RealisticMeshQueue();
+    queue.enqueue({
+      id: "job-throw-1", enqueuer: "europa@anima", type: "start-work",
+      target: { repo: "rfcclub/anima", kind: "issue", number: 730 },
+      slots: 1, expiresAt: 999_999, state: "queued", createdAt: 1,
+      workRef: `w7300000001.${issueDigest("issue 730")}`,
+      eligible: ["europa@anima"],
+    });
+
+    const consumer = new MeshJobConsumer({
+      workers: [{ agent: "europa", jobs: queue.portFor("europa@anima") }],
+      github: { issue: async () => ({ title: "", body: "" }), pullRequest: async () => { throw new Error("unused"); }, diff: async () => "", reviews: async () => [] },
+      runTurn: async () => {},
+      heartbeatMs: 1_000,
+      turnTimeoutMs: 5_000,
+      work: {
+        shouldDefer: () => { throw new Error("SQLITE_BUSY"); },
+        run: async () => { throw new Error("should not execute"); },
+      },
+      now: () => 1_000,
+    });
+
+    await consumer.tick();
+
+    expect(queue.releases).toEqual([{ claimId: "claim-1", worker: "europa@anima", jobId: "job-throw-1" }]);
+    expect(queue.reports).toEqual([]);
+    expect(queue.claims.filter((c) => c.state === "active")).toEqual([]);
+  });
+
+  test("defer lookahead stops at its wall-clock scan budget and releases held claims (#793 Rina)", async () => {
+    const queue = new RealisticMeshQueue();
+    for (let i = 1; i <= 10; i += 1) {
+      queue.enqueue({
+        id: `job-scan-${i}`, enqueuer: "europa@anima", type: "start-work",
+        target: { repo: "rfcclub/anima", kind: "issue", number: 800 + i },
+        slots: 1, expiresAt: 999_999, state: "queued", createdAt: i,
+        workRef: `w80000000${String(i).padStart(2, "0")}.${issueDigest(`issue ${800 + i}`)}`,
+        eligible: ["europa@anima"],
+      });
+    }
+
+    let clock = 1_000;
+    let deferCalls = 0;
+    const consumer = new MeshJobConsumer({
+      workers: [{ agent: "europa", jobs: queue.portFor("europa@anima") }],
+      github: { issue: async () => ({ title: "", body: "" }), pullRequest: async () => { throw new Error("unused"); }, diff: async () => "", reviews: async () => [] },
+      runTurn: async () => {},
+      heartbeatMs: 1_000,
+      turnTimeoutMs: 5_000,
+      work: {
+        shouldDefer: () => {
+          deferCalls += 1;
+          clock += 600; // exceeds 1000ms scan budget after 2 deferred claims
+          return true;
+        },
+        run: async () => { throw new Error("should not execute"); },
+      },
+      now: () => clock,
+    });
+
+    await consumer.tick();
+
+    expect(deferCalls).toBe(2);
+    expect(queue.releases).toHaveLength(2);
+    expect(queue.claims.filter((c) => c.state === "active")).toEqual([]);
+  });
+
+  test("revising author reaches its pinned revise on tick 1 even behind 64 priority-100 start-work jobs (#793 Coda cap probe)", async () => {
+    const body711 = "issue 711";
+    const digest711 = issueDigest(body711);
+    const head = "1".repeat(40);
+
+    const cfgEuropa = loadWorkConfig({ workRoot: join(dir, "works-64"), author: "europa" });
+    const { work: w711 } = store.createWork({ repo: "rfcclub/anima", issue: 711, approvedDigest: digest711, config: cfgEuropa });
+    store.setState(w711.workId, "running");
+    store.recordPullRequest(w711.workId, { number: 711, head, url: "https://github.com/rfcclub/anima/pull/711" });
+    store.setState(w711.workId, "revising");
+
+    const queue = new RealisticMeshQueue();
+    for (let i = 1; i <= 64; i += 1) {
+      queue.enqueue({
+        id: `job-high-${i}`, enqueuer: "europa@anima", type: "start-work",
+        target: { repo: "rfcclub/anima", kind: "issue", number: 900 + i },
+        slots: 1, expiresAt: 999_999, state: "queued", createdAt: i,
+        workRef: `w90000000${String(i).padStart(2, "0")}.${issueDigest(`issue ${900 + i}`)}`,
+        eligible: ["europa@anima", "maria@anima"],
+        priority: 100,
+      } as MeshJob & { eligible: string[] | null; priority: number });
+    }
+    queue.enqueue({
+      id: "job-711-revise-after-64", enqueuer: "europa@anima", type: "revise",
+      target: { repo: "rfcclub/anima", kind: "pr", number: 711, headSha: head },
+      slots: 1, expiresAt: 999_999, state: "queued", createdAt: 65,
+      workRef: `${w711.workId}.${digest711}`,
+      eligible: ["europa@anima"],
+      priority: 0,
+    } as MeshJob & { eligible: string[] | null; priority: number });
+
+    const ran: Array<{ worker: string; kind: string; issue: number }> = [];
+    let releasedCountBeforeRevise = 0;
+    const executor: Executor = {
+      ready: async () => ({ ok: true }),
+      runSession: async (input): Promise<ExecutionResult> => {
+        if (input.kind === "revise") {
+          releasedCountBeforeRevise = queue.releases.length;
+        }
+        ran.push({ worker: input.work.author, kind: input.kind, issue: input.work.issue });
+        return { stopCause: "max_reached", iterations: 1, execMs: 10, finalText: "progress", outputChars: 8 };
+      },
+    };
+    const handler = createWorkHandler({
+      store,
+      executor,
+      github: {
+        issue: async (_repo, n) => ({ title: `Issue ${n}`, body: n === 711 ? body711 : `issue ${n}` }),
+        pullRequest: async () => ({ headSha: head, state: "open", merged: false, title: "PR 711", body: "Fixes #711", author: "europa[bot]" }),
+        diff: async () => "",
+        reviews: async () => [],
+      },
+      config: cfgEuropa,
+      authors: ["maria"],
+      heartbeatMs: 1_000,
+    });
+
+    const europaConsumer = new MeshJobConsumer({
+      workers: [{ agent: "europa", jobs: queue.portFor("europa@anima") }],
+      github: { issue: async () => ({ title: "", body: "" }), pullRequest: async () => { throw new Error("unused"); }, diff: async () => "", reviews: async () => [] },
+      runTurn: async () => {},
+      heartbeatMs: 1_000,
+      turnTimeoutMs: 5_000,
+      work: handler,
+      now: () => 1_000,
+    });
+
+    await europaConsumer.tick();
+
+    expect(ran).toEqual([{ worker: "europa", kind: "revise", issue: 711 }]);
+    expect(releasedCountBeforeRevise).toBe(64);
+    expect(queue.reports.filter((r) => r.jobId.startsWith("job-high-"))).toEqual([]);
   });
 });

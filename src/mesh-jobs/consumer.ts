@@ -174,6 +174,15 @@ export class MeshJobConsumer {
     this.busy.add(worker.agent);
     const seenJobIds = new Set<string>();
     const deferred: MeshClaim[] = [];
+    // Track any newly acquired claim until ownership passes to `deferred` or `runLoadedClaim`,
+    // so an unexpected throw (e.g. SQLite error inside `shouldDefer`) never leaks an active claim.
+    let inFlightClaim: MeshClaim | null = null;
+    const scanStart = this.now();
+    // Bound deferred lookahead by wall time (<= one heartbeat, max 5 s) plus the seenJobIds duplicate guard
+    // rather than a fixed job-count cap, so a large burst of higher-priority start-work jobs never strands a
+    // pinned revise behind them while held claims stay well under lease expiry. If the wall-clock budget is
+    // exhausted, held claims are released, the cap is logged, and the worker backs off.
+    const scanBudgetMs = Math.max(1, Math.min(this.options.heartbeatMs, 5_000));
     const releaseDeferred = async (applyCooldown: boolean): Promise<void> => {
       if (deferred.length === 0) return;
       const claims = deferred.splice(0);
@@ -192,7 +201,12 @@ export class MeshJobConsumer {
       }
     };
     try {
-      for (let tries = 0; tries < 64; tries += 1) {
+      for (;;) {
+        if (deferred.length > 0 && this.now() - scanStart >= scanBudgetMs) {
+          this.log("info", "mesh job defer scan cap reached", { agent: worker.agent, deferred: deferred.length, elapsedMs: this.now() - scanStart });
+          await releaseDeferred(true);
+          return;
+        }
         if ((await worker.jobs.pending()) <= 0) {
           await releaseDeferred(true);
           return;
@@ -202,12 +216,14 @@ export class MeshJobConsumer {
           await releaseDeferred(true);
           return;
         }
+        inFlightClaim = claim;
         const claimedAt = this.now();
         this.log("info", "mesh job claimed", { agent: worker.agent, jobId: claim.jobId, claimId: claim.id });
         let job: MeshJob;
         try {
           job = await worker.jobs.getJob(claim.jobId);
         } catch (error) {
+          inFlightClaim = null;
           await releaseDeferred(false);
           if (error instanceof LeaseLostError) {
             this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
@@ -222,24 +238,39 @@ export class MeshJobConsumer {
           }
           return;
         }
-        if ((job.type === "start-work" || job.type === "revise") &&
-            this.options.work?.shouldDefer?.(worker.agent, job) === true) {
-          if (seenJobIds.has(claim.jobId)) {
+        if (job.type === "start-work" || job.type === "revise") {
+          let defer = false;
+          try {
+            defer = this.options.work?.shouldDefer?.(worker.agent, job) === true;
+          } catch (error) {
+            inFlightClaim = null;
             deferred.push(claim);
+            this.log("error", "mesh job defer check failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
             await releaseDeferred(true);
             return;
           }
-          seenJobIds.add(claim.jobId);
-          deferred.push(claim);
-          continue;
+          if (defer) {
+            inFlightClaim = null;
+            deferred.push(claim);
+            if (seenJobIds.has(claim.jobId)) {
+              await releaseDeferred(true);
+              return;
+            }
+            seenJobIds.add(claim.jobId);
+            continue;
+          }
         }
+        inFlightClaim = null;
         await releaseDeferred(false);
         const retryNext = await this.runLoadedClaim(worker, claim, job, claimedAt);
         if (!retryNext || seenJobIds.has(claim.jobId)) return;
         seenJobIds.add(claim.jobId);
       }
-      await releaseDeferred(true);
     } catch (error) {
+      if (inFlightClaim) {
+        deferred.push(inFlightClaim);
+        inFlightClaim = null;
+      }
       await releaseDeferred(false);
       this.log("error", "mesh job tick failed", { agent: worker.agent, error: errorText(error) });
     } finally {
