@@ -143,7 +143,11 @@ export function evaluateRevision(input: {
   const approvals = approvedLogins(input.comments, input.revision)
     .filter((login) => roster.has(login.toLowerCase()) && login.toLowerCase() !== author)
     .map((login) => roster.get(login.toLowerCase())!);
-  const found = objection(input.comments, input.revision, input.reviewers);
+  // The author is on the roster (openspec/actors.yaml lists the owner), but it is never dispatched for review and its
+  // approval never counts, so its "not ready" comment is no reviewer's objection: it must not end the revision and
+  // spend the one reviewer the text is entitled to (#780 review).
+  const reviewers = input.reviewers.filter((login) => login.toLowerCase() !== author);
+  const found = objection(input.comments, input.revision, reviewers);
   const objectionBy = found ? found.author : null;
   if (found) return { approvals, objectionBy, objectionComment: found, status: "not-ready", reason: "objection" };
   if (approvals.length >= INTENT_QUORUM) return { approvals, objectionBy: null, objectionComment: null, status: "approved", reason: "quorum" };

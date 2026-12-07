@@ -116,6 +116,22 @@ describe("intent quorum: one reviewer at a time", () => {
     const one = [approvalOf(REV_A, REVIEWERS[0]!)];
     expect(nextIntentReviewer({ ...base, comments: one, revision: REV_B })?.login).toBe(REVIEWERS[0]!);
   });
+
+  test("the author's own not-ready comment ends nothing: the author is never a reviewer (#780 review)", () => {
+    // The owner is on the reviewer roster (openspec/actors.yaml), so a "not ready" comment of its own carries the
+    // revision marker too. The author is never dispatched for review, so its verdict is no reviewer's objection: it
+    // must not spend the one reviewer this revision is entitled to.
+    const base = {
+      reviewers: [{ login: "rfcclub", meshId: "owner" }, ...REVIEWERS.map((login, i) => ({ login, meshId: `r${i}` }))],
+      authorLogin: "rfcclub",
+    };
+    const comments = [verdict(REV_A, "rfcclub")];
+    expect(nextIntentReviewer({ ...base, comments, revision: REV_A })?.login).toBe(REVIEWERS[0]!);
+    expect(labelAction({
+      label: "orca:approved", authorLogin: "rfcclub", reviewers: base.reviewers.map((r) => r.login),
+      title: "Intent", body: "BODY", labels: [], comments, revision: REV_A,
+    })).toEqual({ action: "none", reason: "no-quorum" });
+  });
 });
 
 describe("intent label: the workflow applies it, a quorum or an owner removes it", () => {
