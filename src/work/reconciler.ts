@@ -248,7 +248,30 @@ export class Reconciler {
     }
     await this.runOutbox();
     await this.escalateUnclaimedReviews();
+    // The automatic rule, then a notice for whatever needs a person, in the same pass: a request that shows progress
+    // is granted here and its works are runnable on the next dispatch without an operator command (rfcclub/anima#776).
+    this.evaluateBudgetRequests();
     await this.notifyBudgetRequests();
+  }
+
+  /**
+   * The production lane's evaluation of filed budget requests (rfcclub/anima#776): every pending request the rule has
+   * not looked at is decided exactly once. The provenance is already on the request — the agent's evidence with the
+   * head it stopped on, which is what progress is read from — and a grant extends the agent's ledger, so the works
+   * that were refused only for its budget reserve a session on the next claim with no further command.
+   */
+  private evaluateBudgetRequests(): void {
+    const { store } = this.deps;
+    for (const request of store.pendingBudgetRequests()) {
+      try {
+        const decided = store.autoDecideBudgetRequest(request.requestId);
+        this.log("info", "budget request decided", { requestId: request.requestId, agent: request.agent,
+          status: decided.status, needsPerson: decided.needsPerson });
+      } catch (error) {
+        // A request that cannot be decided is left pending and listed; the works keep waiting, never blocked.
+        this.log("error", "budget request evaluation failed; left pending", { requestId: request.requestId, error: errorText(error) });
+      }
+    }
   }
 
   /**
@@ -752,8 +775,14 @@ export class Reconciler {
     const reviews = await github.reviews(work.repo, pr.number);
     const reviewerLogins = [...config.reviewers.map((r) => r.login), ...(config.externalReviewers ?? [])];
     const standing = readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins }).standingChanges;
-    if (standing.length === 0) return;
     if (!read || !this.limitCheckpoint(work)) return;
+    // An allowance block on a work whose pull request is still open is not final, with or without a change request
+    // (rfcclub/anima#776): once its tree passes the recovery checks it is watched again, so the merge or a later
+    // review can finish it. Nothing is dispatched here, and a tree that fails the checks stays blocked and listed.
+    if (standing.length === 0) {
+      await this.liftLimitBlock(work, pr);
+      return;
+    }
     // The tree check reads Git; the lock keeps a supervisor from starting on the same work meanwhile. Absent lock or
     // read: nothing is proven, so nothing is re-armed.
     let lock: ReturnType<typeof acquireWorkLock>;
@@ -810,6 +839,44 @@ export class Reconciler {
         blockedReason: current.blockedReason, eventSeq, outboxSnapshot, reviews: reviewsNow, operation });
     } catch (error) {
       this.log("error", "blocked work re-arm deferred", { workId: work.workId, error: errorText(error) });
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * Lifts a block that only a spent per-work allowance wrote (rfcclub/anima#776), for a work whose pull request is
+   * still open and that no standing change request asks anything of. The same tree check an operator recovery and a
+   * re-arm use must pass; a tree that moved since the checkpoint leaves the work blocked with the reason recorded.
+   */
+  private async liftLimitBlock(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
+    const { store, read } = this.deps;
+    if (!read) return;
+    let lock: ReturnType<typeof acquireWorkLock>;
+    try {
+      lock = acquireWorkLock(work.root);
+    } catch (error) {
+      this.log("error", "limit block lift could not take the work lock", { workId: work.workId, error: errorText(error) });
+      return;
+    }
+    if (!lock) return;
+    try {
+      const current = store.getWork(work.workId);
+      if (!current || current.state !== "blocked" || current.generation !== work.generation ||
+          current.blockedReason !== work.blockedReason || current.prHead?.toLowerCase() !== pr.headSha.toLowerCase()) return;
+      const checkpoint = checkRecoveryCheckpoint({ store, read }, current, null);
+      if (!checkpoint.ok) {
+        this.log("info", "limit block not lifted: its tree fails the recovery checks", {
+          workId: work.workId, reason: checkpoint.reason,
+        });
+        store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
+        return;
+      }
+      const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
+      store.rearmOpenPullRequest({ workId: current.workId, generation: current.generation,
+        blockedReason: current.blockedReason, eventSeq });
+    } catch (error) {
+      this.log("error", "limit block lift deferred", { workId: work.workId, error: errorText(error) });
     } finally {
       lock.release();
     }

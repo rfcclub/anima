@@ -876,6 +876,16 @@ export class WorkStore {
     ).all() as Row[]).map((r) => this.toBudgetRequest(r));
   }
 
+  /**
+   * Pending requests the automatic rule has not looked at yet (rfcclub/anima#776). The production lane evaluates each
+   * of these once per request: a later tick never re-decides one, so a grant is never paid twice.
+   */
+  pendingBudgetRequests(): BudgetRequest[] {
+    return (this.db.query(
+      "SELECT * FROM budget_requests WHERE status = 'pending' AND evaluated_at IS NULL ORDER BY filed_at, rowid LIMIT 20",
+    ).all() as Row[]).map((r) => this.toBudgetRequest(r));
+  }
+
   /** Records that a person was told about a request, so no later tick tells them again. */
   markBudgetRequestNotified(requestId: string): void {
     this.db.run("UPDATE budget_requests SET notified_at = ? WHERE request_id = ?", [this.stamp(), requestId]);
@@ -1519,6 +1529,24 @@ export class WorkStore {
       })) return false;
       this.setState(input.workId, "revising");
       this.writeEvent(input.workId, "re-armed", { head: input.head, reviews: input.reviews, previousReason: input.blockedReason });
+      return true;
+    }).immediate();
+  }
+
+  /**
+   * Lift a per-work allowance block on a work whose pull request is still open (rfcclub/anima#776). The work goes back
+   * to `in-review` once its tree passed the recovery checks, so the reconciler watches the pull request again and the
+   * merge or a later review finishes it; no session is reserved here, so the agent's budget is untouched. Returns
+   * false when the work, its block or its recorded head changed since the decision.
+   */
+  rearmOpenPullRequest(input: { workId: string; generation: number; blockedReason: string | null; eventSeq: number }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "blocked" || work.generation !== input.generation ||
+          work.blockedReason !== input.blockedReason ||
+          (this.listEvents(input.workId).at(-1)?.seq ?? 0) !== input.eventSeq) return false;
+      this.setState(input.workId, "in-review");
+      this.writeEvent(input.workId, "limit-block-lifted", { head: work.prHead, previousReason: input.blockedReason });
       return true;
     }).immediate();
   }

@@ -31,6 +31,11 @@ export interface WorkRuntimeDeps {
   onTrustedStop?: (work: WorkRecord, stop: StopRecord) => void;
   /** Host checkpoint commit of a dirty limit stop (rfcclub/anima#682); absent keeps the old behavior. */
   checkpointCommit?: HostCheckpointCommit;
+  /**
+   * What an agent can show when its budget is spent and a session is refused (rfcclub/anima#776): the trusted handoff
+   * note of its last session, what is left in it, and the head it stopped on. Absent: the work's recorded PR head.
+   */
+  budgetEvidence?: (work: WorkRecord) => { done: string | null; left: string | null; head: string | null };
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice is sent. */
   notify?: RereviewNotify;
   /**
@@ -126,6 +131,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     collectEvidence: (workId, options) => reconciler.collectEvidence(workId, options),
     findPublishedPr: async (repo, branch) => (await deps.workGithub.findPullRequest(repo, branch)) !== null,
     validateRevision: validateRevisionFeedback(deps.workGithub, config, deps.store),
+    ...(deps.budgetEvidence ? { budgetEvidence: deps.budgetEvidence } : {}),
     ...(deps.publishFallback ? { publishFallback: deps.publishFallback } : {}),
     ...(deps.checkpointCommit ? { checkpointCommit: deps.checkpointCommit } : {}),
     ...(deps.treeRead ? {

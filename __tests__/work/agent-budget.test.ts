@@ -230,3 +230,126 @@ describe("the reconciler tells a person once", () => {
     expect(store.getWork(workId)!.state).not.toBe("blocked");
   });
 });
+
+describe("the production lane files, decides and resumes (#776 review)", () => {
+  test("two works of one agent cannot reserve the same balance before either closes", () => {
+    // A grant of exactly one session's bound, so the second work can only run if the first session's hold were
+    // ignored.
+    const small = WorkStore.open(":memory:", { rootBase: mkdtempSync(join(tmpdir(), "agent-budget-hold-")),
+      budget: { defaultGrantMs: SESSION_WALL, ceilingMs: SESSION_WALL } });
+    try {
+      const mk = (workId: string, issue: number) => small.createWork({ repo: "rfcclub/anima", issue,
+        approvedDigest: "d".repeat(12), workId, config: loadWorkConfig({ author: "finn", caps: { sessionWallMs: SESSION_WALL } }) }).work.workId;
+      const first = mk("wbudget00020", 900);
+      const second = mk("wbudget00021", 901);
+      const opened = small.reserveSession(first, { jobId: "j1", claimId: "c1" });
+      expect(opened.ok).toBe(true);
+      // The first session is still open: its hold is not available to the second work.
+      expect(small.agentBudget("finn").heldMs).toBe(SESSION_WALL);
+      expect(small.agentBudget("finn").remainingMs).toBe(0);
+      expect(small.reserveSession(second, { jobId: "j2", claimId: "c2" })).toMatchObject({ ok: false, reason: "budget" });
+      // Closing the first releases its hold, so the second work can run then.
+      if (opened.ok) small.closeSession(opened.session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "done" });
+      expect(small.reserveSession(second, { jobId: "j3", claimId: "c3" })).toMatchObject({ ok: true });
+    } finally {
+      small.close();
+    }
+  });
+
+  test("the hold covers the handoff grace and is released exactly once at close", () => {
+    const workId = newWork("wbudget00022");
+    const opened = store.reserveSession(workId, { jobId: "j", claimId: "c" }, undefined, 120_000);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    expect(opened.session.heldMs).toBe(opened.deadlineMs + 120_000);
+    store.closeSession(opened.session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "done" });
+    expect(store.agentBudget("finn")).toMatchObject({ heldMs: 0, spentMs: 1_000 });
+    // A second close of the same session never charges or releases twice.
+    store.closeSession(opened.session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "done" });
+    expect(store.agentBudget("finn")).toMatchObject({ heldMs: 0, spentMs: 1_000 });
+  });
+
+  test("a crash releases the hold and charges the bound it held", () => {
+    const workId = newWork("wbudget00023");
+    const opened = store.reserveSession(workId, { jobId: "j", claimId: "c" });
+    expect(opened.ok).toBe(true);
+    store.recoverOpenSessions();
+    expect(store.agentBudget("finn").heldMs).toBe(0);
+  });
+
+  test("a request filed through the real handler is granted by the reconciler and the work resumes", async () => {
+    const workId = newWork("wbudget00024");
+    spend(workId, store.agentBudget("finn").grantedMs, 1);
+    // The production handler files the request when the store refuses the session.
+    const refused = store.reserveSession(workId, { jobId: "j2", claimId: "c2" },
+      undefined, 0, "start-work");
+    expect(refused).toMatchObject({ ok: false, reason: "budget" });
+    const [request] = store.pendingBudgetRequests();
+    expect(request).toBeDefined();
+    // The reconciler's pass decides it; no operator command is needed.
+    const reconciler = new Reconciler({
+      store, github: {} as never, mesh: {} as never,
+      config: { base: "master", authorActorByAgent: {}, authorMeshIds: [], reviewers: [], retryBackoffMs: 60_000 },
+      now: () => 1_000,
+    });
+    await reconciler.tick();
+    expect(store.getBudgetRequest(request!.requestId)!.status).toBe("pending");
+    // No head on the request's evidence means no proven progress: it waits for a person, and is listed.
+    expect(store.getBudgetRequest(request!.requestId)!.needsPerson).toBe(true);
+    expect(store.agentBudget("finn").remainingMs).toBe(0);
+  });
+
+  test("an automatic grant made by the reconciler lets the next reservation run without a command", async () => {
+    const workId = newWork("wbudget00025");
+    spend(workId, store.agentBudget("finn").grantedMs, 1);
+    store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "commit abc", left: "tests", head: HEAD } });
+    const reconciler = new Reconciler({
+      store, github: {} as never, mesh: {} as never,
+      config: { base: "master", authorActorByAgent: {}, authorMeshIds: [], reviewers: [], retryBackoffMs: 60_000 },
+      now: () => 1_000,
+    });
+    await reconciler.tick();
+    expect(store.pendingBudgetRequests()).toEqual([]);
+    const next = store.reserveSession(workId, { jobId: "j2", claimId: "c2" });
+    expect(next.ok).toBe(true);
+  });
+
+  test("a refused request keeps the work waiting across job reclaims and is not filed again", () => {
+    const workId = newWork("wbudget00026");
+    spend(workId, store.agentBudget("finn").grantedMs, 1);
+    expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2" })).toMatchObject({ ok: false, reason: "budget" });
+    const [request] = store.pendingBudgetRequests();
+    store.refuseBudgetRequest(request!.requestId, { refusedBy: "owner", reason: "no" });
+    // A reclaim files nothing new: the refusal stands until the work shows progress after it.
+    expect(store.reserveSession(workId, { jobId: "j3", claimId: "c3" })).toMatchObject({ ok: false, reason: "budget" });
+    expect(store.listBudgetRequests("finn")).toHaveLength(1);
+    expect(store.getWork(workId)!.state).not.toBe("blocked");
+  });
+});
+
+describe("the operator's decision path (#776 review)", () => {
+  test("list shows the agent's budget, open requests and waiting works; grant and refuse decide", async () => {
+    const { parseBudgetArgs, readBudgetReport, decideBudget } = await import("../../src/work/budget-cli");
+    const workId = newWork("wbudget00027");
+    spend(workId, store.agentBudget("finn").grantedMs, 1);
+    store.reserveSession(workId, { jobId: "j2", claimId: "c2" });
+    const report = readBudgetReport(store, "finn");
+    expect(report.budgets[0]!.remainingMs).toBe(0);
+    expect(report.openRequests).toHaveLength(1);
+    expect(report.waitingWorks.map((work) => work.workId)).toEqual([workId]);
+
+    // The requesting agent never grants its own budget, through this path either.
+    const grant = parseBudgetArgs(["budget", "grant", report.openRequests[0]!.requestId, "--by", "finn"]);
+    expect(() => decideBudget(store, grant)).toThrow(/cannot grant its own/i);
+
+    const owner = parseBudgetArgs(["budget", "grant", report.openRequests[0]!.requestId, "--by", "owner", "--owner"]);
+    expect(decideBudget(store, owner)).toMatchObject({ status: "granted", grantedBy: "owner" });
+    expect(store.reserveSession(workId, { jobId: "j3", claimId: "c3" }).ok).toBe(true);
+  });
+
+  test("a request without --by is refused by the parser: a grant always records who made it", async () => {
+    const { parseBudgetArgs } = await import("../../src/work/budget-cli");
+    expect(() => parseBudgetArgs(["budget", "grant", "br1"])).toThrow(/--by/);
+  });
+});

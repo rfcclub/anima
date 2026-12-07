@@ -558,12 +558,29 @@ describe("a blocked work with a recorded pull request", () => {
     expect(refused?.detail).toMatchObject({ reason: expect.stringContaining("head differs") });
   });
 
-  test("stays blocked when the pull request is open but nothing asks for changes", async () => {
+  test("an open pull request with no change request lifts an old allowance block (#776)", async () => {
+    // A work blocked only because a per-work allowance ran out is not finished: with its tree passing the recovery
+    // checks it goes back to review, so the merge or a later review finishes it. No session runs and no revise job
+    // is enqueued for it.
     blockedWork();
     const { mesh, reconciler } = make();
     await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("in-review");
+    expect(mesh.jobs("revise")).toEqual([]);
+    expect(store.listEvents(workId).some((event) => event.kind === "limit-block-lifted")).toBe(true);
+  });
+
+  test("a legacy allowance block with an open pull request and a failing tree stays blocked and listed (#776)", async () => {
+    blockedWork();
+    const work = store.getWork(workId)!;
+    const { mesh, reconciler } = make(treeRead(HEAD2, work.branch));
+    await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("blocked");
     expect(mesh.jobs("revise")).toEqual([]);
+    const refused = store.listEvents(workId).find((event) => event.kind === "re-arm-refused");
+    expect(refused?.detail).toMatchObject({ reason: expect.stringContaining("head differs") });
+    // Once per tick, not once per check: the block is still the one written for the old allowance.
+    expect(store.getWork(workId)!.blockedReason).toBe("sessions exhausted (2 of 2 used)");
   });
 
   test("is not re-armed for a block that is not a session or time limit", async () => {

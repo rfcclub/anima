@@ -82,6 +82,11 @@ export interface WorkHandlerDeps {
   findPublishedPr?: (repo: string, branch: string) => Promise<boolean>;
   /** Recheck the standing review before a revision spends a work session. */
   validateRevision?: (work: WorkRecord) => Promise<{ ok: true } | { ok: false; reason: string }>;
+  /**
+   * What the agent can show a person deciding its budget request (rfcclub/anima#776): the trusted handoff note of its
+   * last session, or the commit and pull request head that session stopped on. Absent: the work's own recorded head.
+   */
+  budgetEvidence?: (work: WorkRecord) => { done: string | null; left: string | null; head: string | null };
   config?: WorkConfig;
   /** Agents that may carry works besides `config.author`; each work is pinned to the one that first claims it. */
   authors?: string[];
@@ -375,8 +380,11 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       const continuation = deps.continuation?.(work) ?? { ok: false as const, reason: "continuation check unavailable" };
       if (!continuation.ok) return blockWork(work.workId, continuation.reason);
     }
-    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter, executor.handoffGraceMs ?? 0,
-      job.type === "revise" ? "revise" : "start-work");
+    // A refused reservation files the budget request with the evidence the agent collected, so the person (or the
+    // automatic rule) decides on what was actually done, never on an estimate (#776).
+    const evidence = deps.budgetEvidence?.(work);
+    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, ...(evidence ? { evidence } : {}) },
+      adapter, executor.handoffGraceMs ?? 0, job.type === "revise" ? "revise" : "start-work");
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
       // A spent agent budget leaves the work in its non-terminal state and files a request; the job is released so a
