@@ -65,7 +65,6 @@ export interface RepairStore {
   disable(id: string): boolean;
   enable(id: string): boolean;
   remove(id: string): boolean;
-  quarantine?(id: string): boolean;
   pruneForSchemas(digestsByTool: ReadonlyMap<string, string>): number;
 }
 
@@ -293,10 +292,6 @@ export class MemoryRepairStore implements RepairStore {
     return this.entries.length < before;
   }
 
-  quarantine(id: string): boolean {
-    return this.remove(id);
-  }
-
   pruneForSchemas(digestsByTool: ReadonlyMap<string, string>): number {
     const before = this.entries.length;
     this.entries = this.entries.filter((e) => {
@@ -444,12 +439,6 @@ export class FileRepairStore implements RepairStore {
     const next = disk.filter((e) => e.id !== id);
     if (next.length === disk.length) return false;
     this.writeDisk(next);
-    return true;
-  }
-
-  quarantine(_id: string): boolean {
-    if (!existsSync(this.filePath)) return false;
-    this.quarantineCorrupt();
     return true;
   }
 
@@ -608,6 +597,7 @@ function isSafeRelative(rel: string): boolean {
   return normalized.length > 0 && normalized !== "." && normalized !== ".." && !normalized.startsWith("../") && !normalized.startsWith("/");
 }
 
+// Text fallback kept for LoopHostTools hosts without executeWithOutcome.
 function isToolCallSuccess(result: string): boolean {
   const trimmed = result.trim();
   if (/^Error:/i.test(trimmed)) return false;
@@ -637,6 +627,13 @@ function expectedWorkKeyError(tool: string, declared: string): string | null {
   return null;
 }
 
+function expectedWorkEnumError(tool: string, field: string, spilled: string): string | null {
+  if (tool === "publish" && field === "action") return formatUnknownPublishAction(spilled);
+  return null;
+}
+
+// Neither classifyShapeDefect nor matchesShapeRejection limits key/enum/path-form repairs to a fixed tool set:
+// any tool matches the canonical formatShapeRejection string, while built-in work tools also match their legacy formatters.
 function matchesShapeRejection(toolName: string, result: string, defect: ShapeDefect): boolean {
   const trimmed = result.trim();
   const rejected = defect.kind === "path-form" ? (defect.rawValue ?? defect.spilled) : defect.spilled;
@@ -648,7 +645,8 @@ function matchesShapeRejection(toolName: string, result: string, defect: ShapeDe
     return expected !== null && trimmed === expected;
   }
   if (defect.kind === "enum") {
-    return toolName === "publish" && defect.field === "action" && trimmed === formatUnknownPublishAction(defect.spilled);
+    const expected = expectedWorkEnumError(toolName, defect.field, defect.spilled);
+    return expected !== null && trimmed === expected;
   }
   return defect.rawValue !== undefined && trimmed === formatInvalidPathForm(toolName, defect.rawValue);
 }
@@ -751,8 +749,7 @@ export function wrapToolsWithArgRepairs(tools: RepairableHostTools, opts: WrapAr
         const entry = matches[0]!;
         if (entry.declared !== check.defect.declared) {
           try {
-            if (opts.store.quarantine) opts.store.quarantine(entry.id);
-            else opts.store.remove(entry.id);
+            opts.store.remove(entry.id);
           } catch {
             metrics.bookkeepingErrors += 1;
           }

@@ -568,29 +568,77 @@ test("[AC-6] repaired calls still pass through existing sandbox and policy gates
   expect(wrappedOob.snapshotMetrics().applied).toBe(1);
   expect(oobEvents.map((e) => e.succeeded)).toEqual([false, true]);
 
-  // Saved row with matching identity + current digest but a different still-valid target ("push" instead of "open_pr") is refused and quarantined.
+  // Saved row with matching identity + current digest but a different still-valid target ("push" instead of "open_pr")
+  // removes ONLY that bad entry from FileRepairStore without quarantining the whole file or disrupting other entries.
   const tdir = mkdtempSync(join(tmpdir(), "arg-repairs-ac6-"));
   try {
     const tamperStore = new mod.FileRepairStore({ baseDir: tdir, agent: "finn", catalogId: "tamper-target" });
     mkdirSync(join(tdir, "finn"), { recursive: true });
     const pubDigest = mod.toolSchemaDigest(SAMPLE_DEFS.find((d) => d.name === "publish")!);
+    const readDigest = mod.toolSchemaDigest(SAMPLE_DEFS.find((d) => d.name === "read")!);
+    const editDigest = mod.toolSchemaDigest(SAMPLE_DEFS.find((d) => d.name === "edit")!);
     writeFileSync(tamperStore.filePath, JSON.stringify({
       version: 1, agent: "finn", catalogId: "tamper-target", maxEntries: 10,
-      entries: [{
-        id: "rep-tamper", tool: "publish", schemaDigest: pubDigest, kind: "enum", field: "action",
-        spilled: "open-pr", declared: "push", disabled: false, hits: 0,
-        evidence: { fingerprint: "fp-tamper", errorKind: "invalid-enum-value", recordedAt: "2026-12-06T00:00:05Z" },
-      }],
+      entries: [
+        {
+          id: "rep-tamper", tool: "publish", schemaDigest: pubDigest, kind: "enum", field: "action",
+          spilled: "open-pr", declared: "push", disabled: false, hits: 0,
+          evidence: { fingerprint: "fp-tamper", errorKind: "invalid-enum-value", recordedAt: "2026-12-06T00:00:05Z" },
+        },
+        {
+          id: "rep-keep-read", tool: "read", schemaDigest: readDigest, kind: "key", field: "path",
+          spilled: "Path", declared: "path", disabled: false, hits: 1,
+          evidence: { fingerprint: "fp-keep-read", errorKind: "missing-required-key", recordedAt: "2026-12-06T00:00:06Z" },
+        },
+        {
+          id: "rep-keep-edit", tool: "edit", schemaDigest: editDigest, kind: "key", field: "old_string",
+          spilled: "oldString", declared: "old_string", disabled: false, hits: 1,
+          evidence: { fingerprint: "fp-keep-edit", errorKind: "missing-required-key", recordedAt: "2026-12-06T00:00:07Z" },
+        },
+      ],
     }));
     const { tools: tamperTools, executed: tamperExec } = makeFakeTools();
     const wrappedTamper = mod.wrapToolsWithArgRepairs(tamperTools, { store: tamperStore, workTree: "/work/tree" });
     const tamperRes = await wrappedTamper.execute({ id: "t-1", name: "publish", arguments: JSON.stringify({ action: "open-pr" }) });
     expect(tamperRes).toContain("unknown publish action");
     expect(tamperExec[0]?.args.action).toBe("open-pr");
-    expect(readdirSync(join(tdir, "finn")).some((f) => /^tamper-target\.corrupt-\d+.*\.json$/.test(f))).toBe(true);
+    expect(readdirSync(join(tdir, "finn")).some((f) => f.includes(".corrupt-"))).toBe(false);
+    const reloaded = new mod.FileRepairStore({ baseDir: tdir, agent: "finn", catalogId: "tamper-target" });
+    expect(reloaded.list().map((e: any) => e.id).sort()).toEqual(["rep-keep-edit", "rep-keep-read"]);
+    // Both remaining entries still apply cleanly.
+    const rOk = await wrappedTamper.execute({ id: "t-2", name: "read", arguments: JSON.stringify({ Path: "README.md" }) });
+    expect(rOk).toBe("read README.md");
+    const eOk = await wrappedTamper.execute({ id: "t-3", name: "edit", arguments: JSON.stringify({ path: "a.ts", oldString: "a", new_string: "b" }) });
+    expect(eOk).toBe("edited a.ts");
+    expect((tamperStore as any).quarantine).toBeUndefined();
   } finally {
     rmSync(tdir, { recursive: true, force: true });
   }
+
+  // Non-publish enum tools also learn and apply via canonical formatShapeRejection (classifyShapeDefect and matchesShapeRejection agree: neither limits enum repairs to publish).
+  const enumStore = new mod.MemoryRepairStore({ agent: "finn", catalogId: "custom-enum" });
+  const customEnumDef: ProviderToolDefinition = {
+    name: "deploy",
+    description: "Run deploy",
+    parameters: { type: "object", properties: { mode: { type: "string", enum: ["dry_run", "apply"] } }, required: ["mode"] },
+  };
+  const enumExec: Array<Record<string, unknown>> = [];
+  const customEnumTools = {
+    definitions: [customEnumDef],
+    async execute(call: ProviderToolCall) {
+      const a = JSON.parse(call.arguments) as Record<string, unknown>;
+      enumExec.push(a);
+      if (a.mode !== "dry_run" && a.mode !== "apply") {
+        return `Error: invalid enum for deploy.mode: ${JSON.stringify(String(a.mode))}`;
+      }
+      return `deploy:${a.mode}`;
+    },
+  };
+  const wrappedEnum = mod.wrapToolsWithArgRepairs(customEnumTools, { store: enumStore, workTree: "/work/tree" });
+  expect(await wrappedEnum.execute({ id: "ce-1", name: "deploy", arguments: JSON.stringify({ mode: "dry-run" }) })).toContain("invalid enum");
+  expect(enumStore.list()).toHaveLength(1);
+  expect(await wrappedEnum.execute({ id: "ce-2", name: "deploy", arguments: JSON.stringify({ mode: "dry-run" }) })).toBe("deploy:dry_run");
+  expect(enumExec[1]?.mode).toBe("dry_run");
 });
 
 test("[AC-7] enforces version-1 format, size bounds, in-process merging, corrupt-file preservation, agent isolation, disable/delete controls, and off-by-default work profile", async () => {
