@@ -39,6 +39,7 @@ A value that starts with `-` is not taken as a flag value.
 | [`beam`](#beam) | Write a beam into an agent's dream staging |
 | [`cartridge`](#cartridge) | List, validate or expand cartridges |
 | [`/cartridge`](#cartridge-slash) | Show one cartridge, or list them |
+| [`work`](#work) | Recover a blocked work, or list and decide agent budgets |
 | [`seed`](#seed) | Seed a room from a substrate directory |
 | [`rotate-abel-token`](#rotate-abel-token) | Generate a new 2B bearer token |
 | [`restart`](#restart) | Stop the dev server and restart the production service |
@@ -183,6 +184,23 @@ anima /cartridge off
 ```
 
 The older single-cartridge viewer. `list` prints `[scope] category/name`. `<name>` prints the cartridge's metadata and content. `off` and `none` only print a message.
+
+### work {#work}
+
+```bash
+anima work recover <workId> --base "<full SHA>" [--caps key=value ...] [--quarantine <path> ...]
+anima work budget list [--agent <agent>]
+anima work budget <grant|refuse> <requestId> --by <granter> [--ms <n>] [--owner] [--reason "<text>"]
+```
+
+`recover` re-arms one blocked work after the recovery tree checks; `--caps` rebuilds the bounds a work still holds
+(`sessionWallMs`, `maxIterationsPerSession`, `maxStalledRounds`). A per-work session count or total time is no longer a
+cap (anima#776): budget is granted to an agent, so `--caps maxSessions=...` is accepted for an older config and dropped.
+
+`budget list` prints each agent's remaining grant, its open requests and the works waiting on it. `budget grant` and
+`budget refuse` decide one filed request; `--by` records who decided and the requesting agent is refused as its own
+granter. `--owner` marks the decision as a person's, which is required once the orchestrating agent's own grant
+allowance is used up.
 
 ### seed
 

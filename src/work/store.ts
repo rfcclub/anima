@@ -317,8 +317,15 @@ function toOutbox(r: Row): OutboxEntry {
 
 const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "revising"]);
 
-/** A block written when a work reached its time or session limit; only such a block may be continued. */
-export const LIMIT_BLOCK_REASON = /^(?:execution time limit reached|sessions exhausted \(\d+ of \d+ used\))(?:; publish fallback declined: .*)?$/;
+/**
+ * A block written when a work reached a lane limit; only such a block may be continued.
+ *
+ * The first two forms are the per-work allowance that older records carry (rfcclub/anima#776). No work is blocked with
+ * them any more, but they stay readable so an existing record is still re-armed. The third form is what the lane
+ * writes now: the agent's budget was spent and the checkpoint could not be continued yet, with what was used.
+ */
+export const LIMIT_BLOCK_REASON =
+  /^(?:execution time limit reached|sessions exhausted \(\d+ of \d+ used\)|agent budget spent after \d+ sessions? and \d+ s; limit checkpoint needs reconciliation)(?:; publish fallback declined: .*)?$/;
 
 /** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
 export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
@@ -932,6 +939,15 @@ export class WorkStore {
     if (!decided) return false;
     return events.some((event) => event.seq > decided.seq &&
       (event.kind === "session-reserved" || event.kind === "budget-granted"));
+  }
+
+  /**
+   * Files the request for a work whose session ended with the agent's budget spent (rfcclub/anima#776): the work is
+   * unfinished and waits, so the request exists before the next claim is refused. Idempotent exactly like the refusal
+   * path, so a reclaim, a later session end and the refusal itself all end on one request.
+   */
+  requestSpentBudget(workId: string, evidence?: BudgetEvidence, estimateMs?: number): BudgetRequest {
+    return this.fileBudgetRequest(this.mustGet(workId), evidence, estimateMs);
   }
 
   /** Files a budget request with the evidence the agent collected (what is done, what is left, the head it stopped on). */

@@ -315,6 +315,35 @@ describe("the production lane files, decides and resumes (#776 review)", () => {
     expect(next.ok).toBe(true);
   });
 
+  test("the reconciler grants a request filed by a refused reservation and the waiting work runs again", async () => {
+    const workId = newWork("wbudget00028");
+    // The real lane path: a session spends the whole grant, and the next reservation is refused with the evidence an
+    // agent can show (a head it stopped on), so the store itself files the request.
+    spend(workId, store.agentBudget("finn").grantedMs, 1);
+    const refused = store.reserveSession(workId, { jobId: "j2", claimId: "c2",
+      evidence: { done: "commit abc", left: "the tests", head: HEAD } });
+    expect(refused).toMatchObject({ ok: false, reason: "budget" });
+    const [filed] = store.pendingBudgetRequests();
+    expect(filed).toMatchObject({ workId, agent: "finn", status: "pending" });
+    expect(filed!.evidence.head).toBe(HEAD);
+    // The work waits: non-terminal, nothing to run yet.
+    expect(store.getWork(workId)!.state).not.toBe("blocked");
+    expect(store.reserveSession(workId, { jobId: "j3", claimId: "c3" })).toMatchObject({ ok: false, reason: "budget" });
+
+    // One tick of the production lane decides it: no operator command, no manual store call.
+    const reconciler = new Reconciler({
+      store, github: {} as never, mesh: {} as never,
+      config: { base: "master", authorActorByAgent: {}, authorMeshIds: [], reviewers: [], retryBackoffMs: 60_000 },
+      now: () => 1_000,
+    });
+    await reconciler.tick();
+    expect(store.getBudgetRequest(filed!.requestId)).toMatchObject({ status: "granted", grantedBy: "auto", needsPerson: false });
+    expect(store.pendingBudgetRequests()).toEqual([]);
+    expect(store.agentBudget("finn").remainingMs).toBeGreaterThan(0);
+    // And the work it was waiting on carries on from its handoff.
+    expect(store.reserveSession(workId, { jobId: "j4", claimId: "c4" })).toMatchObject({ ok: true });
+  });
+
   test("a refused request keeps the work waiting across job reclaims and is not filed again", () => {
     const workId = newWork("wbudget00026");
     spend(workId, store.agentBudget("finn").grantedMs, 1);

@@ -180,11 +180,24 @@ function hasCheckpoint(store: WorkStore, workId: string, sessionId: string): boo
 }
 
 /**
- * A block reason for a lane checkpoint that could not be continued. It is no longer a spent per-work allowance
- * (rfcclub/anima#776): the work waits for its agent's budget, or for a person to look at the checkpoint.
+ * What the agent actually spent on the work, for an operator-facing string (rfcclub/anima#776). A work carries no
+ * per-work allowance any more, so the spent signal is its sessions and their execution time; both are named, because
+ * "a limit was reached" without them tells an operator nothing.
  */
-function limitReason(_store: WorkStore, _workId: string): string {
-  return "limit checkpoint needs reconciliation";
+function spentLimit(store: WorkStore, workId: string): string {
+  const latest = store.getWork(workId);
+  const sessions = latest?.sessionsUsed ?? 0;
+  const seconds = Math.round((latest?.execMsUsed ?? 0) / 1000);
+  return `agent budget spent after ${sessions} session${sessions === 1 ? "" : "s"} and ${seconds} s`;
+}
+
+/**
+ * The block reason for a lane checkpoint that could not be continued. The reason is worded as `LIMIT_BLOCK_REASON`
+ * expects, so the dispatcher and the reconciler keep re-arming the work once a trusted stop and the recovery tree
+ * checks allow it, and it names what was spent so the operator sees why the work stopped.
+ */
+function limitReason(store: WorkStore, workId: string): string {
+  return `${spentLimit(store, workId)}; limit checkpoint needs reconciliation`;
 }
 
 /** A caught error's text, for a block reason or a log line. */
@@ -541,8 +554,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       if (error instanceof StaleGenerationError) return failed;
       return null;
     };
-    // When a session ends with the agent's budget spent and no pull request, the work is unfinished: it waits in its
-    // non-terminal state (a request is filed by the next refused reservation) instead of being blocked (#776).
+    // When a session ends with the agent's budget spent and no pull request, the work is unfinished: its request is
+    // filed now and it waits in its non-terminal state instead of being blocked (rfcclub/anima#776).
     const waitForBudgetWithoutPr = async (): Promise<WorkOutcome | null> => {
       const current = store.getWork(work.workId);
       if (!checkExhaustion || !deps.findPublishedPr || !current || current.state !== "checkpointed" ||
@@ -554,6 +567,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         if (hasPr) return null;
         const latest = store.getWork(work.workId);
         if (!latest || latest.state !== "checkpointed" || store.agentBudget(latest.author).remainingMs > 0) return null;
+        store.requestSpentBudget(work.workId, deps.budgetEvidence?.(latest));
         store.appendEvent(work.workId, "budget-waiting", { agent: latest.author });
         return { kind: "release" };
       } catch (error) {
@@ -739,7 +753,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             return { kind: "report", report: { outcome: "done", evidenceRef: evidence.url } };
           }
           if (hasPublishedPr === false) {
-            const limit = "agent budget spent";
+            const limit = spentLimit(store, work.workId);
             store.appendEvent(work.workId, "limit-terminal-declined", { limit, reason });
             if (fallback.hostPushed) {
               // SC-027: only now is the absence of a pull request confirmed (an unknown lookup or an existing PR never
@@ -758,12 +772,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
               generation: reserved.session.generation, sessionId: reserved.session.sessionId,
               jobType: isRevise ? "revise" : "start-work", state: "checkpointed" });
             if (continued) return { kind: "release" };
-            // No continuation: a spent agent budget waits in the non-terminal state rather than blocking the work.
-            if (store.agentBudget(work.author).remainingMs <= 0) {
-              store.appendEvent(work.workId, "budget-waiting", { agent: work.author, reason });
-              return { kind: "release" };
-            }
-            return blockWork(work.workId, `${limit}; publish fallback declined: ${reason}`);
+            // No continuation: the work is unfinished and its agent's budget is what is missing, so it waits. The
+            // request carries the evidence the agent collected, and spending budget never blocks the work (#776).
+            await settledGuard();
+            store.requestSpentBudget(work.workId, deps.budgetEvidence?.(work));
+            store.appendEvent(work.workId, "budget-waiting", { agent: work.author, reason });
+            return { kind: "release" };
           }
         }
         const exhausted = await waitForBudgetWithoutPr();
