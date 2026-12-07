@@ -335,3 +335,76 @@ test("[AC-1] returns no-op on empty enabled list and loads valid plugin with can
       { pluginId: "hits-custom-reserved", reason: "tool-collision", detail: "custom_reserved" },
     ]);
 });
+
+test("[AC-2b] independently enforces all three manifest size guards (parser UTF-8 byte cap, fstat pre-check, post-read bound)", async () => {
+  const { MAX_MANIFEST_BYTES, parsePluginManifest } = await import("../../src/plugins/manifest");
+  const { readBoundedManifest } = await importLoader();
+
+  // 1. Parser guard (manifest.ts): exact 16384/16385 UTF-8 byte boundary with multi-byte chars
+  //    (where JS UTF-16 .length <= MAX_MANIFEST_BYTES, so a UTF-16 length check would miss it).
+  const baseObj = {
+    id: "utf8-cap",
+    version: "1.0.0",
+    entrypoint: "bin/run.sh",
+    tools: [makeTool("utf8_tool")],
+    capabilities: ["workTreeRead"],
+  };
+  const prefix = JSON.stringify({ ...baseObj, tools: [{ ...makeTool("utf8_tool"), description: "\u00e9".repeat(100) }] });
+  const prefixBytes = Buffer.byteLength(prefix, "utf8");
+  expect(prefix.length).toBeLessThan(prefixBytes);
+
+  const exactUtf8 = prefix + " ".repeat(MAX_MANIFEST_BYTES - prefixBytes);
+  expect(Buffer.byteLength(exactUtf8, "utf8")).toBe(MAX_MANIFEST_BYTES);
+  expect(exactUtf8.length).toBeLessThan(MAX_MANIFEST_BYTES);
+  const exactParsed = parsePluginManifest(exactUtf8, "utf8-cap");
+  expect(exactParsed.ok).toBe(true);
+
+  const overUtf8 = prefix + " ".repeat(MAX_MANIFEST_BYTES + 1 - prefixBytes);
+  expect(Buffer.byteLength(overUtf8, "utf8")).toBe(MAX_MANIFEST_BYTES + 1);
+  expect(overUtf8.length).toBeLessThanOrEqual(MAX_MANIFEST_BYTES);
+  expect(parsePluginManifest(overUtf8, "utf8-cap")).toEqual({ ok: false, code: "manifest-too-large" });
+
+  // 2. Loader fstat pre-check: rejects oversized size before readSync is ever called.
+  let fstatReadCalls = 0;
+  const fstatRejected = readBoundedManifest(99, {
+    fstatSync: () => ({ isFile: () => true, nlink: 1, size: MAX_MANIFEST_BYTES + 1 }),
+    readSync: () => {
+      fstatReadCalls += 1;
+      throw new Error("readSync must not be called when fstat exceeds cap");
+    },
+  });
+  expect(fstatRejected).toEqual({ ok: false, reason: "manifest-too-large" });
+  expect(fstatReadCalls).toBe(0);
+
+  // 3. Loader post-read bound: even if fstat reports under-cap size (file grew after fstat),
+  //    readSync is bounded at MAX_MANIFEST_BYTES + 1 and returns manifest-too-large without reading further.
+  const growingPayload = Buffer.alloc(MAX_MANIFEST_BYTES + 512, 0x20);
+  let cursor = 0;
+  const postReadRejected = readBoundedManifest(99, {
+    fstatSync: () => ({ isFile: () => true, nlink: 1, size: 64 }),
+    readSync: (_fd, buf, offset, length) => {
+      const chunk = Math.min(4096, length, growingPayload.length - cursor);
+      if (chunk <= 0) return 0;
+      growingPayload.copy(buf, offset, cursor, cursor + chunk);
+      cursor += chunk;
+      return chunk;
+    },
+  });
+  expect(postReadRejected).toEqual({ ok: false, reason: "manifest-too-large" });
+  expect(cursor).toBe(MAX_MANIFEST_BYTES + 1);
+
+  // Control: exact MAX_MANIFEST_BYTES across multiple short reads succeeds.
+  const exactBuf = Buffer.from(exactUtf8, "utf8");
+  let exactCursor = 0;
+  const postReadOk = readBoundedManifest(99, {
+    fstatSync: () => ({ isFile: () => true, nlink: 1, size: exactBuf.length }),
+    readSync: (_fd, buf, offset, length) => {
+      const chunk = Math.min(4096, length, exactBuf.length - exactCursor);
+      if (chunk <= 0) return 0;
+      exactBuf.copy(buf, offset, exactCursor, exactCursor + chunk);
+      exactCursor += chunk;
+      return chunk;
+    },
+  });
+  expect(postReadOk).toEqual({ ok: true, text: exactUtf8 });
+});
