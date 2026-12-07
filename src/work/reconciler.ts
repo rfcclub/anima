@@ -8,7 +8,7 @@
  * review job per head and one revise job per head.
  */
 
-import { HIGH_PRIORITY, hasHighPriority } from "./priority";
+import { HIGH_PINNED_REVISE_PRIORITY, HIGH_PRIORITY, PINNED_REVISE_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
 import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
 import { anyCurrentChangeRequest, authorActorFor, fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, checksGreen, decideAcceptance, readReviews, staleChangeRequests, standingChangeRequestLogins, verifyPullRequest, type WorkGitHub } from "./evidence";
@@ -22,7 +22,11 @@ import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 
 /** Above start-work jobs (-10): a pull request that is waiting for its author is finished before new work starts. */
-export const REVISE_PRIORITY = 0;
+/**
+ * Pinned revise jobs sit strictly above HIGH_PRIORITY (100) so even a large backlog of high-priority
+ * start-work issues cannot delay an author's open pull request revision on Mesh.
+ */
+export const REVISE_PRIORITY = PINNED_REVISE_PRIORITY;
 
 export interface MeshEnqueuer {
   enqueue(input: Record<string, unknown>): Promise<{ id: string }>;
@@ -1093,7 +1097,7 @@ export class Reconciler {
         }
       }
       const job = await port.enqueue({
-        type: "revise", target, slots: 1, eligible: reviseEligible, priority: high ? HIGH_PRIORITY : REVISE_PRIORITY, expiresAt,
+        type: "revise", target, slots: 1, eligible: reviseEligible, priority: high ? HIGH_PINNED_REVISE_PRIORITY : REVISE_PRIORITY, expiresAt,
         workRef: `${work.workId}.${work.approvedDigest.slice(0, 12)}`,
         idempotencyKey: isRearm ? payload.rearm!.meshKey : retry ? entry.key : `revise:work:${work.workId}@${payload.head}`,
       });
