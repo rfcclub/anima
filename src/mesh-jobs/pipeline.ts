@@ -13,6 +13,10 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import { MeshJobsClient } from "./client";
+import {
+  evaluateRevision, INTENT_QUORUM, intentRevision as reviewIntentRevision, nextIntentReviewer,
+  workApproved, type IntentComment,
+} from "./intent-quorum";
 import { spawnGh, type GhRunner } from "./github";
 import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
@@ -134,9 +138,17 @@ export function issueDigest(body: string | null | undefined): string {
   return createHash("sha256").update(String(body ?? ""), "utf8").digest("hex").slice(0, 12);
 }
 
-/** The revision key for an intent review: title+body, so an edited intent gets a fresh review. */
+/**
+ * The revision key for an intent review: title+body, so an edited intent gets a fresh review. It is the same hash the
+ * review tool writes into every decision marker (`intentRevision` in the review budget, `${title}\n${body}`), so the
+ * dispatcher, the tool and the workflow read one definition of "the current revision" (rfcclub/anima#780).
+ *
+ * This deliberately uses the marker's own formula rather than a different encoding of the same fields: every decision
+ * that exists on GitHub was written by the tool, so any other formula would read those decisions as belonging to
+ * revision "nobody approved" and silently drop approvals that are still current.
+ */
 export function intentRevision(title: string, body: string | null | undefined): string {
-  return createHash("sha256").update(JSON.stringify([title, String(body ?? "")])).digest("hex").slice(0, 12);
+  return reviewIntentRevision(title, String(body ?? ""));
 }
 
 export interface StartWorkJobInput {
@@ -175,7 +187,8 @@ export interface IntentReviewJobInput {
   repo: string;
   issue: number;
   revision: string;
-  reviewerMeshIds: string[];
+  /** The one reviewer this job is offered to; it is also the job's eligible reviewer and part of its key. */
+  reviewerMeshId: string;
   authorMeshId: string;
   /** Mesh IDs that may not claim the job; defaults to the work author. */
   excludedMeshIds?: string[];
@@ -184,17 +197,23 @@ export interface IntentReviewJobInput {
   priority?: number;
 }
 
-/** One intent-review job per intent revision, claimable by the independent reviewers only. */
+/**
+ * One intent-review job, claimable by one reviewer (rfcclub/anima#780). Reviewing is sequential and stops early, so a
+ * job is keyed by revision *and* reviewer: the next reviewer gets its own job, and the replay of a reviewer that has
+ * not answered yet is the same job rather than a second one.
+ */
 export function buildIntentReviewJob(input: IntentReviewJobInput): Record<string, unknown> {
   return {
     type: "review-intent",
     target: { repo: input.repo, kind: "issue", number: input.issue },
     slots: 1,
-    eligible: input.reviewerMeshIds,
+    // The eligible list is derived from the one reviewer, never passed beside it: two sources for the same fact is how
+    // a job ends up offered to nobody (#780 review).
+    eligible: [input.reviewerMeshId],
     excluded: input.excludedMeshIds ?? [input.authorMeshId],
     priority: input.priority ?? 0,
     expiresAt: input.now + DAY_MS,
-    idempotencyKey: `intent:${input.repo}#${input.issue}@${input.revision}`,
+    idempotencyKey: `intent:${input.repo}#${input.issue}@${input.revision}:${input.reviewerMeshId}`,
   };
 }
 
@@ -210,6 +229,28 @@ interface GitHubIssue {
 /** Items labelled orca:high-priority first, each group in its original order. */
 function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: string }> | undefined): T[] {
   return [...items.filter((item) => hasHighPriority(labelsOf(item))), ...items.filter((item) => !hasHighPriority(labelsOf(item)))];
+}
+
+/** The comments on one issue, as every reader of an intent decision sees them. */
+async function readIssueComments(gh: GhRunner, repo: string, number: number): Promise<IntentComment[]> {
+  const out = await gh([
+    "api", `repos/${repo}/issues/${number}/comments?per_page=100`, "--paginate", "--jq", ".[]",
+  ]);
+  return out.split("\n").filter((line) => line.trim()).map((line) => {
+    const comment = JSON.parse(line) as { id?: number; body?: string; user?: { login?: string }; html_url?: string };
+    return { id: Number(comment.id), body: String(comment.body ?? ""), author: String(comment.user?.login ?? ""), ...(comment.html_url ? { url: String(comment.html_url) } : {}) };
+  });
+}
+
+/** Why this revision is no longer dispatched: the workflow's label is already on, or the decisions ended it. */
+function reviewOutcome(
+  comments: readonly IntentComment[], revision: string, authorLogin: string, reviewers: ReadonlyArray<{ login: string }>,
+): "approved" | "not-ready" | "waiting" {
+  const decision = evaluateRevision({
+    comments, revision, authorLogin, reviewers: reviewers.map((reviewer) => reviewer.login),
+  });
+  if (decision.status === "not-ready") return "not-ready";
+  return decision.status;
 }
 
 export interface IssueDispatchDeps {
@@ -457,7 +498,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     try {
       raw = await gh([
         "issue", "list", "--repo", repo, "--state", "open", "--label", config.issueLabel,
-        "--json", "number,body,labels,createdAt", "--limit", "100",
+        "--json", "number,title,body,author,labels,createdAt", "--limit", "100",
       ]);
     } catch (error) {
       log("error", "issue dispatch poll failed", { repo, error: errorText(error) });
@@ -466,9 +507,11 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
 
     let issues: GitHubIssue[];
     try {
+      // The label is not re-checked here: the query above already asked for it, and the approval decision below
+      // reads the issue's own labels, so a listing that answered with an item the label no longer matches starts
+      // nothing instead of authorising a job on an assumption (rfcclub/anima#780).
       issues = (JSON.parse(raw) as GitHubIssue[]).filter((issue) =>
         Number.isInteger(issue?.number) && issue.number > 0
-        && (issue.labels ?? []).some((label) => label?.name === config.issueLabel)
         && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
         && (config.notBefore === undefined
           || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore)));
@@ -524,6 +567,31 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
       continue;
     }
+    // The label names no text, so it authorises work only together with evidence bound to the revision read here
+    // (rfcclub/anima#780): a quorum of independent reviewers on this title and body, the workflow's own grant for it,
+    // or the owner's. An edit that lands after the workflow's last look leaves a label that starts nothing.
+    let evidence: IntentComment[];
+    try {
+      evidence = await readIssueComments(gh, repo, issue.number);
+    } catch (error) {
+      log("error", "issue approval evidence read failed", { repo, issue: issue.number, error: errorText(error) });
+      continue;
+    }
+    const currentRevision = intentRevision(String(issue.title ?? ""), issue.body);
+    // Whether the label is on is read from the issue, never assumed: a poll that raced the owner's removal, or a
+    // listing that answered with an item the filter no longer matches, must not authorise work the label does not
+    // cover (rfcclub/anima#780).
+    const approved = workApproved({
+      comments: evidence, revision: currentRevision, authorLogin: String(issue.author?.login ?? ""),
+      reviewers: work.reviewers.map((reviewer) => reviewer.login),
+      labelled: (issue.labels ?? []).some((label) => label?.name === config.issueLabel),
+    });
+    if (!approved) {
+      log("info", "issue dispatch skipped: the label does not cover this revision", {
+        repo, issue: issue.number, revision: currentRevision,
+      });
+      continue;
+    }
     // Open pull requests come first (rfcclub/anima#712): the deferred approval stays queued and starts on a later poll.
     if (reviseWaiting(store, work)) {
       log("info", "issue dispatch deferred: the author has a pull request waiting for changes", { repo, issue: issue.number });
@@ -566,7 +634,6 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
   const { config, work, mesh, gh, log } = deps;
   const now = deps.now ?? Date.now;
   const startedAt = now();
-  const reviewerMeshIds = work.reviewers.map((reviewer) => reviewer.meshId);
   let dispatched = 0;
   let eligible = 0;
   const logged = new Set<string>();
@@ -607,15 +674,30 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
   for (const { repo, issue } of labelledFirst(polled, (entry) => entry.issue.labels)) {
     if (dispatched >= config.maxIntentPerPoll) break;
     const revision = intentRevision(String(issue.title ?? ""), issue.body);
-    const authorLogin = String(issue.author?.login ?? "").toLowerCase();
+    const authorLogin = String(issue.author?.login ?? "");
+    // Reviewing is sequential and stops early (rfcclub/anima#780): the decisions already on the issue say who, if
+    // anyone, is next. A quorum, or one "not ready", ends the revision here and spends nobody.
+    let comments: IntentComment[];
+    try {
+      comments = await readIssueComments(gh, repo, issue.number);
+    } catch (error) {
+      log("error", "intent review decision read failed", { repo, issue: issue.number, error: errorText(error) });
+      continue;
+    }
+    const next = nextIntentReviewer({ reviewers: work.reviewers, authorLogin, comments, revision });
+    if (!next) {
+      log("info", "intent review finished for this revision", {
+        repo, issue: issue.number, revision, reason: reviewOutcome(comments, revision, authorLogin, work.reviewers),
+      });
+      continue;
+    }
     const excluded = [...new Set([
       work.authorMeshId,
-      // A reviewer never reviews its own intent.
-      ...work.reviewers.filter((reviewer) => reviewer.login.toLowerCase() === authorLogin).map((reviewer) => reviewer.meshId),
+      ...work.reviewers.filter((reviewer) => reviewer.meshId !== next.meshId).map((reviewer) => reviewer.meshId),
     ])];
     try {
       const job = await mesh.enqueue(buildIntentReviewJob({
-        repo, issue: issue.number, revision, reviewerMeshIds,
+        repo, issue: issue.number, revision, reviewerMeshId: next.meshId,
         authorMeshId: work.authorMeshId, excludedMeshIds: excluded, now: now(),
         ...(hasHighPriority(issue.labels) ? { priority: HIGH_PRIORITY } : {}),
       }));

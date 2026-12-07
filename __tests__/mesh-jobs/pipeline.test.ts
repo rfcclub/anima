@@ -18,6 +18,7 @@ import {
   type PipelineConfig,
 } from "../../src/mesh-jobs/pipeline";
 import { issueDigest12 } from "../../src/work/approval";
+import { approvalMarker, objectionMarker, ownerGrantLabelMarker, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { HIGH_PRIORITY, HIGH_PRIORITY_LABEL, hasHighPriority } from "../../src/work/priority";
 import { WorkStore, type WorkRecord } from "../../src/work/store";
@@ -57,6 +58,35 @@ const CONFIG: PipelineConfig = {
 
 function issue(number: number, body: string, labels = ["orca:intent", "orca:approved"], createdAt = "2026-11-01T00:00:00Z") {
   return { number, title: `issue ${number}`, body, createdAt, labels: labels.map((name) => ({ name })) };
+}
+
+/** The owner's hand approval as the installed workflow records it: a per-revision grant (#780). */
+function ownerGrant(issue: { number: number; title: string; body: string }): string {
+  return JSON.stringify({
+    id: 900 + issue.number, user: { login: "github-actions[bot]" }, html_url: "u",
+    body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision(issue.title, issue.body))}`,
+  });
+}
+
+/**
+ * Wraps a gh fake that answers only the issue list: a later comment read then reports the owner's own hand grant for
+ * that issue's text, which is the evidence the installed workflow records and the only evidence a label alone carries
+ * (#780). Nothing else about the fake changes.
+ */
+function ownerLabelled(gh: (args: string[]) => Promise<string>): (args: string[]) => Promise<string> {
+  const listed = new Map<number, { number: number; title: string; body: string }>();
+  return async (args: string[]) => {
+    const out = await gh(args);
+    if (args[0] === "issue") {
+      for (const entry of JSON.parse(out) as Array<{ number: number; title: string; body: string }>) listed.set(entry.number, entry);
+      return out;
+    }
+    // Only a comment read is answered here; every other call (PR lists, label reads) passes through untouched.
+    if (args[0] !== "api") return out;
+    const number = Number(/\/issues\/(\d+)\//.exec(args[1] ?? "")?.[1]);
+    const found = listed.get(number);
+    return found ? ownerGrant(found) : "";
+  };
 }
 
 function workRecord(overrides: Partial<WorkRecord> = {}): WorkRecord {
@@ -196,7 +226,7 @@ describe("dispatchApprovedIssues", () => {
       config: CONFIG, work: WORK,
       store: { listWorks: () => [workRecord({ issue: 99 })] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, "body")]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])),
       log: (level, message, fields) => logs.push({ level, message, fields }),
       now: () => 1_000,
     });
@@ -212,11 +242,90 @@ describe("dispatchApprovedIssues", () => {
       config: CONFIG, work: { ...WORK, extraAuthors: [{ agent: "jade", meshId: "jade@anima" }] },
       store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, "body")]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])),
       log: () => {},
       now: () => 1_000,
     });
     expect(enqueued[0]!.eligible).toEqual([WORK.authorMeshId, "jade@anima"]);
+  });
+
+  test("a label left behind by an edit starts nothing for the new revision (#780)", async () => {
+    // The workflow applied the label for an older title+body; the issue was then edited and its new revision has no
+    // quorum. The label is still on the issue, but it names no text, so no work is dispatched for what is there now.
+    const newer = intentRevision("issue 7", "new body");
+    const older = intentRevision("issue 7", "body");
+    const comments = [
+      { id: 1, author: "cleo-gotako[bot]", body: `Approved.\n\n${approvalMarker(older)}`, url: "u1" },
+      { id: 2, author: "github-actions[bot]", body: `Approved by the quorum.\n\n<!-- anima-intent-approved:${older} -->`, url: "u2" },
+    ].map((c) => JSON.stringify({ id: c.id, user: { login: c.author }, body: c.body, html_url: c.url })).join("\n");
+    const enqueued: unknown[] = [];
+    const logs = logLines();
+    const count = await dispatchApprovedIssues({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
+      gh: async (args) => (args[0] === "issue" ? JSON.stringify([issue(7, "new body")]) : comments),
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((line) => line.message === "issue dispatch skipped: the label does not cover this revision")).toBe(true);
+    expect(newer).not.toBe(older);
+  });
+
+  test("a quorum on the exact title and body dispatches the work", async () => {
+    const revision = intentRevision("issue 7", "body");
+    const comments = [
+      { id: 1, author: "cleo-gotako[bot]", body: `Approved.\n\n${approvalMarker(revision)}`, url: "u1" },
+    ].map((c) => JSON.stringify({ id: c.id, user: { login: c.author }, body: c.body, html_url: c.url })).join("\n");
+    const enqueued: unknown[] = [];
+    const count = await dispatchApprovedIssues({
+      config: CONFIG, work: { ...WORK, reviewers: [
+        { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+        { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+      ] }, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
+      gh: async (args) => (args[0] === "issue" ? JSON.stringify([issue(7, "body")])
+        : [comments, JSON.stringify({ id: 2, user: { login: "pia-gotako[bot]" }, body: `Approved.\n\n${approvalMarker(revision)}`, html_url: "u2" })].join("\n")),
+      log: () => {},
+      now: () => 1_000,
+    });
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(1);
+  });
+
+  test("an issue that lost the approval label starts nothing, even with no review trace (#780)", async () => {
+    // The poll lists issues by the label, but the label can be gone by the time the dispatch decides: the owner's
+    // own hand label is the one approval that needs no review trace, so a missing label must not be assumed present.
+    const enqueued: unknown[] = [];
+    const logs = logLines();
+    const count = await dispatchApprovedIssues({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
+      gh: async (args) => (args[0] === "issue" ? JSON.stringify([issue(7, "body", ["orca:intent"])]) : ""),
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((line) => line.message === "issue dispatch skipped: the label does not cover this revision")).toBe(true);
+  });
+
+  test("a label with no review evidence starts nothing: a deleted button cannot authorise it (#780 review)", async () => {
+    // The label is on the issue but every comment is gone (the workflow's button and audit note were removed, or the
+    // comments were deleted). A label names no text, so with no evidence bound to this revision it authorises nothing.
+    const enqueued: unknown[] = [];
+    const logs = logLines();
+    const count = await dispatchApprovedIssues({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
+      gh: async (args) => (args[0] === "issue" ? JSON.stringify([issue(7, "body")]) : ""),
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((line) => line.message === "issue dispatch skipped: the label does not cover this revision")).toBe(true);
   });
 
   test("skips an issue whose work is still active", async () => {
@@ -225,7 +334,7 @@ describe("dispatchApprovedIssues", () => {
       config: CONFIG, work: WORK,
       store: { listWorks: () => [workRecord({ issue: 7, state: "in-review" })] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, "body")]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])),
       log: () => {},
     });
     expect(count).toBe(0);
@@ -239,7 +348,7 @@ describe("dispatchApprovedIssues", () => {
       config: CONFIG, work: WORK,
       store: { listWorks: () => [workRecord({ issue: 7, state: "blocked", approvedDigest: issueDigest(body) })] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, body)]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
       log: () => {},
     });
     expect(count).toBe(0);
@@ -249,7 +358,7 @@ describe("dispatchApprovedIssues", () => {
       config: CONFIG, work: WORK,
       store: { listWorks: () => [workRecord({ issue: 7, state: "blocked", approvedDigest: issueDigest(body) })] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-2", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, "different body")]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "different body")])),
       log: () => {},
     });
     expect(changed).toBe(1);
@@ -262,7 +371,7 @@ describe("dispatchApprovedIssues", () => {
       config: CONFIG, work: WORK,
       store: { listWorks: () => [workRecord({ issue: 7, state: "accepted", approvedDigest: issueDigest(body) })] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, body)]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
       log: () => {},
     });
     expect(count).toBe(0);
@@ -301,7 +410,7 @@ describe("dispatchApprovedIssues", () => {
             ? { id: "new-job", state: "queued", createdAt: 1_000 }
             : { id: "old-job", state: "expired", createdAt: 0 }) as never;
         } },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(keys).toEqual([`work:rfcclub/anima#7:${digest}`, `work:rfcclub/anima#7:${digest}:r1`]);
@@ -316,7 +425,7 @@ describe("dispatchApprovedIssues", () => {
       await dispatchApprovedIssues({
         config: CONFIG, work: WORK, store,
         mesh: { getJob: async () => ({ claims: [] }) as never, enqueue: async (input: Record<string, unknown>) => { keys.push(String(input.idempotencyKey)); return { id: "live", state: "queued", createdAt: 0 } as never; } },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(keys).toHaveLength(1);
@@ -330,7 +439,7 @@ describe("dispatchApprovedIssues", () => {
       await dispatchApprovedIssues({
         config: CONFIG, work: WORK, store,
         mesh: { getJob: async () => ({ claims: [] }) as never, enqueue: async (input: Record<string, unknown>) => { keys.push(String(input.idempotencyKey)); return { id: "old", state: "expired", createdAt: 0 } as never; } },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(keys).toEqual([`work:rfcclub/anima#7:${digest}:r2`]);
@@ -345,7 +454,7 @@ describe("dispatchApprovedIssues", () => {
       const count = await dispatchApprovedIssues({
         config: CONFIG, work: WORK, store,
         mesh: { getJob: async () => ({ claims: [] }) as never, enqueue: async (input: Record<string, unknown>) => { enqueued.push(input); return { id: "job-new", state: "queued", createdAt: 1_000 } as never; } },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(states).toEqual([{ workId: "w1111111111", state: "blocked", reason: expect.stringContaining("superseded") }]);
@@ -364,7 +473,7 @@ describe("dispatchApprovedIssues", () => {
             ? { id: "new-job", state: "queued", createdAt: 1_000 }
             : { id: "old-job", state: "expired", createdAt: 0 }) as never;
         } },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(keys).toEqual([`work:rfcclub/anima#7:${digest}`, `work:rfcclub/anima#7:${digest}:r1`]);
@@ -374,7 +483,7 @@ describe("dispatchApprovedIssues", () => {
       const none = await dispatchApprovedIssues({
         config: CONFIG, work: WORK, store,
         mesh: { getJob: async () => ({ claims: [] }) as never, enqueue: async (input: Record<string, unknown>) => { exhausted.push(String(input.idempotencyKey)); return { id: "dead", state: "expired", createdAt: 0 } as never; } },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(exhausted).toHaveLength(3);
@@ -390,7 +499,7 @@ describe("dispatchApprovedIssues", () => {
           getJob: async () => ({ claims: [{ id: "c", state: "active" }] }) as never,
           enqueue: async (input: Record<string, unknown>) => { keys.push(String(input.idempotencyKey)); return { id: "old", state: "expired", createdAt: 0 } as never; },
         },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(keys).toHaveLength(1);
@@ -404,7 +513,7 @@ describe("dispatchApprovedIssues", () => {
       await dispatchApprovedIssues({
         config: CONFIG, work: WORK, store,
         mesh: { enqueue: async (input: Record<string, unknown>) => { keys.push(String(input.idempotencyKey)); return { id: "old", state: "expired", createdAt: 0 } as never; } },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(keys).toHaveLength(1);
@@ -424,7 +533,7 @@ describe("dispatchApprovedIssues", () => {
             ? { id: "new-job", state: "queued", createdAt: 1_000 }
             : { id: "old-job", state: "expired", createdAt: 0 }) as never;
         } },
-        gh: async () => JSON.stringify([issue(7, body), issue(8, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body), issue(8, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(count).toBe(1);
@@ -445,7 +554,7 @@ describe("dispatchApprovedIssues", () => {
               : { id: "stuck-job", state: "queued", createdAt: 0 }) as never;
           },
         },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(keys).toEqual([`work:rfcclub/anima#7:${digest}`, `work:rfcclub/anima#7:${digest}:r1`]);
@@ -461,7 +570,7 @@ describe("dispatchApprovedIssues", () => {
           getJob: async () => ({ claims: [], eligible: [WORK.authorMeshId] }) as never,
           enqueue: async (input: Record<string, unknown>) => { keys.push(String(input.idempotencyKey)); return { id: "live", state: "queued", createdAt: 0 } as never; },
         },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(keys).toHaveLength(1);
@@ -477,7 +586,7 @@ describe("dispatchApprovedIssues", () => {
           getJob: async () => { works[0] = queuedWork({ state: "running", sessionsUsed: 1 }); return { claims: [] } as never; },
           enqueue: async () => ({ id: "old", state: "expired", createdAt: 0 }) as never,
         },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(recorded).toHaveLength(0);
@@ -492,7 +601,7 @@ describe("dispatchApprovedIssues", () => {
           if (String(input.idempotencyKey).endsWith(":r1")) throw new Error("gateway unavailable");
           return { id: "old", state: "expired", createdAt: 0 } as never;
         } },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(recorded).toHaveLength(0);
@@ -503,7 +612,7 @@ describe("dispatchApprovedIssues", () => {
       const count = await dispatchApprovedIssues({
         config: CONFIG, work: WORK, store,
         mesh: { getJob: async () => { throw new Error("gateway read failed"); }, enqueue: async () => ({ id: "fresh", state: "queued", createdAt: 1_000 }) as never },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(count).toBe(1);
@@ -515,7 +624,7 @@ describe("dispatchApprovedIssues", () => {
       await dispatchApprovedIssues({
         config: CONFIG, work: WORK, store,
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "x", state: "queued", createdAt: 0 } as never; } },
-        gh: async () => JSON.stringify([issue(7, body)]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, body)])),
         log: () => {}, now: () => 1_000,
       });
       expect(enqueued).toHaveLength(0);
@@ -543,7 +652,7 @@ describe("dispatchApprovedIssues", () => {
         const poll = () => dispatchApprovedIssues({
           config: CONFIG, work: WORK, store,
           mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
-          gh: async () => JSON.stringify([issue(7, "body")]), log: () => {}, now: () => 1_000,
+          gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])), log: () => {}, now: () => 1_000,
         });
         expect(await poll()).toBe(0);
         expect(enqueued).toHaveLength(0);
@@ -565,7 +674,7 @@ describe("dispatchApprovedIssues", () => {
         const count = await dispatchApprovedIssues({
           config: CONFIG, work: WORK, store: { listWorks: () => [current] },
           mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
-          gh: async () => JSON.stringify([issue(7, "body")]), log: () => {}, now: () => 1_000,
+          gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])), log: () => {}, now: () => 1_000,
         });
         expect(count).toBe(1);
         expect(enqueued).toHaveLength(1);
@@ -579,7 +688,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: WORK,
         store: { listWorks: () => [revising()] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])),
         log: (level, message, fields) => logs.push({ level, message, fields }),
         now: () => 1_000,
       });
@@ -594,7 +703,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: WORK,
         store: { listWorks: () => [revising({ author: "jade" })] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])),
         log: () => {},
         now: () => 1_000,
       });
@@ -608,7 +717,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: { ...WORK, extraAuthors: [{ agent: "jade", meshId: "jade@anima" }] },
         store: { listWorks: () => [revising({ author: "jade" })] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])),
         log: () => {},
         now: () => 1_000,
       });
@@ -624,7 +733,7 @@ describe("dispatchApprovedIssues", () => {
         store: { listWorks: () => [current] },
         beforeIssueDispatch: async () => { current = revising(); },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])),
         log: () => {},
         now: () => 1_000,
       });
@@ -638,7 +747,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: WORK,
         store: { listWorks: () => [revising({ state: "blocked", prHead: null, blockedReason: "sessions exhausted (3 of 3 used)" })] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])),
         log: () => {},
         now: () => 1_000,
       });
@@ -652,7 +761,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: WORK,
         store: { listWorks: () => [revising({ state: "blocked", blockedReason: "approval changed" })] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])),
         log: () => {},
         now: () => 1_000,
       });
@@ -666,7 +775,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: WORK,
         store: { listWorks: () => [revising({ state: "in-review" })] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ownerLabelled(async () => JSON.stringify([issue(7, "body")])),
         log: () => {},
         now: () => 1_000,
       });
@@ -681,10 +790,10 @@ describe("dispatchApprovedIssues", () => {
       config: { ...CONFIG, notBefore: Date.parse("2026-11-01T12:00:00Z") }, work: WORK,
       store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([
+      gh: ownerLabelled(async () => JSON.stringify([
         issue(7, "old", undefined, "2026-11-01T10:00:00Z"),
         issue(8, "new", undefined, "2026-11-01T13:00:00Z"),
-      ]),
+      ])),
       log: () => {},
     });
     expect(count).toBe(1);
@@ -697,7 +806,7 @@ describe("dispatchApprovedIssues", () => {
       config: { ...CONFIG, maxPerPoll: 2 }, work: WORK,
       store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([1, 2, 3, 4, 5].map((n) => issue(n, `body ${n}`))),
+      gh: ownerLabelled(async () => JSON.stringify([1, 2, 3, 4, 5].map((n) => issue(n, `body ${n}`)))),
       log: () => {},
     });
     expect(count).toBe(2);
@@ -710,7 +819,7 @@ describe("dispatchApprovedIssues", () => {
       config: CONFIG, work: WORK,
       store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "body", ["orca:intent"])])),
       log: () => {},
     });
     expect(enqueued).toHaveLength(0);
@@ -736,7 +845,7 @@ describe("dispatchApprovedIssues", () => {
       config: CONFIG, work: WORK,
       store: { listWorks: () => [] },
       mesh: { enqueue: async () => { calls += 1; if (calls === 1) throw new Error("gateway down"); return { id: "job-2", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, "a"), issue(8, "b")]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "a"), issue(8, "b")])),
       log: (level, message, fields) => logs.push({ level, message, fields }),
     });
     expect(count).toBe(1);
@@ -745,21 +854,24 @@ describe("dispatchApprovedIssues", () => {
 });
 
 describe("intent review dispatch", () => {
-  test("buildIntentReviewJob is one job per revision for the independent reviewers only", () => {
+  test("buildIntentReviewJob is one job per revision and reviewer, for that reviewer only", () => {
     const job = buildIntentReviewJob({
       repo: "rfcclub/anima", issue: 7, revision: "abcdef123456",
-      reviewerMeshIds: ["cleo@anima", "pia@anima"], authorMeshId: WORK.authorMeshId, now: 1_000,
+      reviewerMeshId: "cleo@anima",
+      authorMeshId: WORK.authorMeshId, now: 1_000,
     });
     expect(job).toMatchObject({
       type: "review-intent",
       target: { repo: "rfcclub/anima", kind: "issue", number: 7 },
       slots: 1,
-      eligible: ["cleo@anima", "pia@anima"],
+      eligible: ["cleo@anima"],
       excluded: [WORK.authorMeshId],
-      idempotencyKey: "intent:rfcclub/anima#7@abcdef123456",
+      // The reviewer is part of the key: the next reviewer is a new job, a replay is the same one (#780).
+      idempotencyKey: "intent:rfcclub/anima#7@abcdef123456:cleo@anima",
     });
+    // The revision is the one the review tool writes into every decision marker.
     expect(intentRevision("title", "body")).toBe(
-      createHash("sha256").update(JSON.stringify(["title", "body"])).digest("hex").slice(0, 12),
+      createHash("sha256").update("title\nbody").digest("hex").slice(0, 12),
     );
   });
 
@@ -768,35 +880,199 @@ describe("intent review dispatch", () => {
     const count = await dispatchIntentReviews({
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "body", ["orca:intent"])])),
       log: () => {},
     });
     expect(count).toBe(1);
     expect(enqueued[0]).toMatchObject({ type: "review-intent", target: { repo: "rfcclub/anima", kind: "issue", number: 7 } });
   });
 
-  test("an intent authored by a configured reviewer excludes that reviewer", async () => {
+  test("an intent authored by a configured reviewer is never offered to that reviewer", async () => {
+    const OTHER = {
+      ...WORK,
+      reviewers: [
+        { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+        { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+      ],
+    };
     const enqueued: Array<Record<string, any>> = [];
     const authored = { ...issue(7, "body", ["orca:intent"]), author: { login: "cleo-gotako[bot]" } };
     await dispatchIntentReviews({
-      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([authored]),
+      gh: ownerLabelled(async () => JSON.stringify([authored])),
       log: () => {},
     });
+    // One reviewer at a time, and the author's own account is not one: pia is dispatched, cleo is not.
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.eligible).toEqual(["pia-anima-cab0dbd4@host-1"]);
     expect(enqueued[0]!.excluded).toEqual(["finn-anima-cab0dbd4@host-1", "cleo-anima-cab0dbd4@host-1"]);
   });
 
-  test("does not re-review an already approved intent", async () => {
+  test("an intent whose only reviewer authored it is not dispatched at all", async () => {
     const enqueued: unknown[] = [];
     const count = await dispatchIntentReviews({
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent", "orca:approved"])]),
+      gh: ownerLabelled(async () => JSON.stringify([{ ...issue(7, "body", ["orca:intent"]), author: { login: "cleo-gotako[bot]" } }])),
       log: () => {},
     });
     expect(count).toBe(0);
     expect(enqueued).toHaveLength(0);
+  });
+
+  // Reviewing is sequential and stops early (#780): a revision gets one reviewer at a time, and one "not ready"
+  // ends it. The gh fake answers the issue list first, then the comments of that issue, as the CLI does.
+  /** One reviewer's own approval record: its own comment, which GitHub attributes to that account (#780). */
+  const approvalRecord = (revision: string, login: string) => JSON.stringify({
+    id: 1, user: { login }, body: `Approved.\n\n${approvalMarker(revision, login)}`, html_url: "u",
+  });
+
+  function decisionGh(options: {
+    author?: string; title?: string; body?: string; comments?: string[];
+  }) {
+    const listed = [JSON.stringify([{ ...issue(7, options.body ?? "body", ["orca:intent"]), title: options.title ?? "issue 7", ...(options.author ? { author: { login: options.author } } : {}) }])];
+    const comments = (options.comments ?? []).join("\n");
+    return async (args: string[]) => (args[0] === "issue" ? listed[0]! : comments);
+  }
+
+  test("one reviewer is dispatched at a time; nobody else until that reviewer answers", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const enqueued: Array<Record<string, any>> = [];
+    await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: decisionGh({}),
+      log: () => {},
+    });
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.eligible).toEqual(["cleo-anima-cab0dbd4@host-1"]);
+  });
+
+  test("after one approval the second reviewer is the next job, keyed by that reviewer", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const enqueued: Array<Record<string, any>> = [];
+    const revision = intentRevision("issue 7", "body");
+    await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: decisionGh({ comments: [approvalRecord(revision, "cleo-gotako[bot]")] }),
+      log: () => {},
+    });
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.eligible).toEqual(["pia-anima-cab0dbd4@host-1"]);
+    expect(enqueued[0]!.idempotencyKey).toBe(`intent:rfcclub/anima#7@${revision}:pia-anima-cab0dbd4@host-1`);
+  });
+
+  test("the first not-ready verdict ends the revision: no other reviewer is dispatched", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const enqueued: unknown[] = [];
+    const logs: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+    const revision = intentRevision("issue 7", "body");
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: decisionGh({ comments: [JSON.stringify({ id: 2, user: { login: "cleo-gotako[bot]" }, body: `Not ready: a problem statement, not a concrete change.\n\n${revisionMarker(revision)}\n${objectionMarker(revision)}` })] }),
+      log: (level, message, fields) => logs.push({ message, fields }),
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.find((line) => line.message === "intent review finished for this revision")?.fields?.reason).toBe("not-ready");
+  });
+
+  test("an edit after a not-ready starts again with exactly one reviewer", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const enqueued: Array<Record<string, any>> = [];
+    const oldRevision = intentRevision("issue 7", "body");
+    await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: decisionGh({ body: "body edited", comments: [JSON.stringify({ id: 2, user: { login: "cleo-gotako[bot]" }, body: `Not ready: unclear scope.\n\n${revisionMarker(oldRevision)}\n${objectionMarker(oldRevision)}` })] }),
+      log: () => {},
+    });
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.eligible).toEqual(["cleo-anima-cab0dbd4@host-1"]);
+    expect(enqueued[0]!.idempotencyKey).toBe(`intent:rfcclub/anima#7@${intentRevision("issue 7", "body edited")}:cleo-anima-cab0dbd4@host-1`);
+  });
+
+  test("a quorum of approvals ends the revision: nobody is dispatched", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const enqueued: unknown[] = [];
+    const revision = intentRevision("issue 7", "body");
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: decisionGh({ comments: [approvalRecord(revision, "cleo-gotako[bot]"), approvalRecord(revision, "pia-gotako[bot]")] }),
+      log: () => {},
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+  });
+
+  // The comment read is a single `gh api --paginate` and nothing else (#780 review): a page number in the URL beside
+  // `--paginate` both double-pages and, before this guard, referenced an undeclared variable. Asserting the exact argv
+  // is what keeps a reintroduced placeholder from reaching the CLI at all.
+  test("the comments read is one paginated gh api call with no page placeholder", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const calls: string[][] = [];
+    const base = decisionGh({});
+    await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async () => ({ id: "job-i", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => { calls.push(args); return base(args); },
+      log: () => {},
+    });
+    const reads = calls.filter((args) => args[0] === "api" && String(args[1] ?? "").includes("/issues/7/comments"));
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).toEqual([
+      "api", "repos/rfcclub/anima/issues/7/comments?per_page=100", "--paginate", "--jq", ".[]",
+    ]);
+  });
+
+  test("does not re-review an already approved intent", async () => {
+    const enqueued: unknown[] = [];
+    const errors: string[] = [];
+    const calls: string[][] = [];
+    const revision = intentRevision("issue 7", "body");
+    // The gh fake answers each call the way the CLI does: the issue list first, then one comment object per line. A
+    // well-formed comments answer is what keeps this test about the approved label rather than about a parse error
+    // that happens to skip the issue (#780).
+    const listed = JSON.stringify([{ ...issue(7, "body", ["orca:intent", "orca:approved"]), title: "issue 7" }]);
+    const comments = JSON.stringify({
+      id: 3, user: { login: "cleo-gotako[bot]" },
+      body: `Approved.\n\n${approvalMarker(revision, "cleo-gotako[bot]")}`, html_url: "u",
+    });
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh: async (args: string[]) => { calls.push(args); return args[0] === "issue" ? listed : comments; },
+      log: (level, message) => { if (level === "error") errors.push(message); },
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(errors).toEqual([]);
+    // The approved intent never even reaches the review decision: the approval label removes it from the intent
+    // poll, so its comments are never read for a decision. Asserting the per-issue read rather than the whole call
+    // shape keeps this about the approved label, not about which unrelated reads a poll happens to make (#780).
+    expect(calls.filter((args) => args[0] === "api" && String(args[1] ?? "").includes("/issues/7/comments"))).toEqual([]);
   });
 
   test("caps intent-review jobs per poll and honors the cutoff", async () => {
@@ -805,12 +1081,12 @@ describe("intent review dispatch", () => {
       config: { ...CONFIG, maxIntentPerPoll: 2, notBefore: Date.parse("2026-11-01T12:00:00Z") }, work: WORK,
       store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([
+      gh: ownerLabelled(async () => JSON.stringify([
         issue(1, "old", ["orca:intent"], "2026-11-01T10:00:00Z"),
         issue(2, "a", ["orca:intent"], "2026-11-01T13:00:00Z"),
         issue(3, "b", ["orca:intent"], "2026-11-01T13:00:00Z"),
         issue(4, "c", ["orca:intent"], "2026-11-01T13:00:00Z"),
-      ]),
+      ])),
       log: () => {},
     });
     expect(count).toBe(2);
@@ -840,7 +1116,7 @@ describe("intent review dispatch", () => {
     const deps = {
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: queue.enqueue },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "body", ["orca:intent"])])),
       log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
       now: () => queue.advance(300_000),
     };
@@ -858,7 +1134,7 @@ describe("intent review dispatch", () => {
     const deps = {
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: queue.enqueue },
-      gh: async () => JSON.stringify([issue(7, body, ["orca:intent"])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, body, ["orca:intent"])])),
       log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
       now: () => queue.advance(300_000),
     };
@@ -881,7 +1157,7 @@ describe("intent review dispatch", () => {
     const deps = {
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: queue.enqueue },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "body", ["orca:intent"])])),
       log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
       now: () => queue.advance(3_000),
     };
@@ -902,7 +1178,7 @@ describe("intent review dispatch", () => {
     const deps = {
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: async () => job as never },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "body", ["orca:intent"])])),
       log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
       now: () => clock,
     };
@@ -921,7 +1197,7 @@ describe("intent review dispatch", () => {
     await dispatchIntentReviews({
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: queue.enqueue },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "body", ["orca:intent"])])),
       log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
       now: () => queue.advance(300_000),
     });
@@ -940,7 +1216,7 @@ describe("intent review dispatch", () => {
     const deps = {
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: queue.enqueue },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"]), issue(8, "other", ["orca:intent"])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "body", ["orca:intent"]), issue(8, "other", ["orca:intent"])])),
       log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
       now: () => queue.advance(300_000),
     };
@@ -981,7 +1257,7 @@ describe("intent review dispatch", () => {
     const deps = {
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: async () => { throw new Error("gateway down"); } },
-      gh: async () => JSON.stringify([issue(7, "body", ["orca:intent"])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "body", ["orca:intent"])])),
       log: (level: string, message: string, fields?: Record<string, unknown>) => logs.push({ level, message, fields }),
       now: () => queue.advance(300_000),
     };
@@ -1317,7 +1593,7 @@ describe("pull request review dispatch", () => {
     const count = await dispatchPrReviews({
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-r", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([pr(230)]),
+      gh: ownerLabelled(async () => JSON.stringify([pr(230)])),
       log: () => {},
     });
     expect(count).toBe(1);
@@ -1334,7 +1610,7 @@ describe("pull request review dispatch", () => {
     await dispatchPrReviews({
       config: CONFIG, work: WORK, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-r", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([pr(230, { author: { login: "cleo-gotako[bot]" } })]),
+      gh: ownerLabelled(async () => JSON.stringify([pr(230, { author: { login: "cleo-gotako[bot]" } })])),
       log: () => {},
     });
     expect(enqueued[0]!.excluded).toEqual(["finn-anima-cab0dbd4@host-1", "cleo-anima-cab0dbd4@host-1"]);
@@ -1346,7 +1622,7 @@ describe("pull request review dispatch", () => {
       config: CONFIG, work: WORK,
       store: { listWorks: () => [workRecord({ issue: 231, prNumber: 232, state: "in-review" })] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-r", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([pr(230, { isDraft: true }), pr(232)]),
+      gh: ownerLabelled(async () => JSON.stringify([pr(230, { isDraft: true }), pr(232)])),
       log: () => {},
     });
     expect(count).toBe(0);
@@ -1359,10 +1635,10 @@ describe("pull request review dispatch", () => {
       config: { ...CONFIG, maxReviewPerPoll: 2, notBefore: Date.parse("2026-11-01T20:00:00Z") }, work: WORK,
       store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-r", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([
+      gh: ownerLabelled(async () => JSON.stringify([
         pr(1, { createdAt: "2026-11-01T10:00:00Z" }),
         pr(2), pr(3), pr(4),
-      ]),
+      ])),
       log: () => {},
     });
     expect(count).toBe(2);
@@ -1395,7 +1671,7 @@ describe("orca:high-priority", () => {
     const enqueued: Array<Record<string, any>> = [];
     const count = await dispatchApprovedIssues({
       config: { ...CONFIG, maxPerPoll: 1 }, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
-      gh: async () => JSON.stringify([issue(7, "plain"), issue(8, "fast", ["orca:intent", "orca:approved", HIGH])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "plain"), issue(8, "fast", ["orca:intent", "orca:approved", HIGH])])),
       log: () => {}, now: () => 1_000,
     });
     expect(count).toBe(1);
@@ -1407,9 +1683,9 @@ describe("orca:high-priority", () => {
     const count = await dispatchApprovedIssues({
       config: { ...CONFIG, repos: ["rfcclub/anima", "rfcclub/other"], maxPerPoll: 1 }, work: WORK,
       store: { listWorks: () => [] }, mesh: sink(enqueued),
-      gh: async (args) => JSON.stringify(args.includes("rfcclub/other")
+      gh: ownerLabelled(async (args) => JSON.stringify(args.includes("rfcclub/other")
         ? [issue(9, "fast", ["orca:intent", "orca:approved", HIGH])]
-        : [issue(7, "plain")]),
+        : [issue(7, "plain")])),
       log: () => {}, now: () => 1_000,
     });
     expect(count).toBe(1);
@@ -1457,7 +1733,7 @@ describe("orca:high-priority", () => {
         ],
       },
       mesh: sink(enqueued),
-      gh: async () => JSON.stringify([issue(7, body, ["orca:intent", "orca:approved", HIGH])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, body, ["orca:intent", "orca:approved", HIGH])])),
       log: (level, message, fields) => logs.push({ level, message, fields }),
       now: () => 1_000,
     });
@@ -1469,7 +1745,7 @@ describe("orca:high-priority", () => {
     const enqueued: Array<Record<string, any>> = [];
     await dispatchApprovedIssues({
       config: CONFIG, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
-      gh: async () => JSON.stringify([issue(7, "plain")]), log: () => {}, now: () => 1_000,
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "plain")])), log: () => {}, now: () => 1_000,
     });
     expect(enqueued[0]!.priority).toBe(-10);
   });
@@ -1478,7 +1754,7 @@ describe("orca:high-priority", () => {
     const enqueued: Array<Record<string, any>> = [];
     const count = await dispatchIntentReviews({
       config: { ...CONFIG, maxIntentPerPoll: 1 }, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
-      gh: async () => JSON.stringify([issue(7, "plain", ["orca:intent"]), issue(8, "fast", ["orca:intent", HIGH])]),
+      gh: ownerLabelled(async () => JSON.stringify([issue(7, "plain", ["orca:intent"]), issue(8, "fast", ["orca:intent", HIGH])])),
       log: () => {},
     });
     expect(count).toBe(1);
@@ -1506,7 +1782,7 @@ describe("orca:high-priority", () => {
     const enqueued: Array<Record<string, any>> = [];
     await dispatchPrReviews({
       config: CONFIG, work: WORK, store: { listWorks: () => [] }, mesh: sink(enqueued),
-      gh: async () => JSON.stringify([{ number: 1, headRefOid: HEAD, isDraft: false, createdAt: "2026-11-01T20:30:00Z", author: { login: "rfcclub" }, labels: [] }]),
+      gh: ownerLabelled(async () => JSON.stringify([{ number: 1, headRefOid: HEAD, isDraft: false, createdAt: "2026-11-01T20:30:00Z", author: { login: "rfcclub" }, labels: [] }])),
       log: () => {},
     });
     expect(enqueued[0]!.priority ?? 0).toBe(0);

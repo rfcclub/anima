@@ -1,0 +1,77 @@
+scenarios:
+  - scenario: a-reviewer-quorum-on-the-current-revision-approves-an-intent-two-independent-approvals-apply-the-label
+    test: __tests__/runtime/orca-issue-workflow.test.ts
+    assertion: 'orca issue workflow: the approval label > 2 independent approvals of the current revision apply the label within one run'
+    status: passing
+  - scenario: a-reviewer-quorum-on-the-current-revision-approves-an-intent-one-approval-is-not-a-quorum
+    test: __tests__/runtime/orca-issue-workflow.test.ts
+    assertion: 'orca issue workflow: the approval label > one reviewer approval applies nothing: the label needs the quorum'
+    status: passing
+  - scenario: a-reviewer-quorum-on-the-current-revision-approves-an-intent-the-author-never-counts
+    test: __tests__/runtime/orca-issue-workflow.test.ts
+    assertion: "orca issue workflow: the approval label > the intent's author never counts toward its quorum"
+    status: passing
+  - scenario: a-reviewer-quorum-on-the-current-revision-approves-an-intent-an-account-outside-the-actor-list-approves-nothing
+    test: __tests__/runtime/orca-issue-workflow.test.ts
+    assertion: 'orca issue workflow: the approval label > an account outside the actor list approves nothing'
+    status: passing
+  - scenario: a-reviewer-quorum-on-the-current-revision-approves-an-intent-an-agent-cannot-apply-the-label-itself
+    test: __tests__/tools/github-app.test.ts
+    assertion: 'four-eyes > an agent cannot apply the approval label itself, and nothing is created (#780)'
+    status: passing
+  - scenario: reviewer-decisions-are-bound-to-the-revision-they-read-a-decision-on-older-text-never-counts
+    test: __tests__/runtime/orca-issue-workflow.test.ts
+    assertion: 'orca issue workflow: the approval label > an approval of an older revision never counts for the current text'
+    status: passing
+  - scenario: reviewer-decisions-are-bound-to-the-revision-they-read-an-edit-after-approval-withdraws-the-workflows-label
+    test: __tests__/runtime/orca-issue-workflow.test.ts
+    assertion: "orca issue workflow: an edit after approval > the workflow's own label is withdrawn for the new revision, and the label no longer authorises work"
+    status: passing
+  - scenario: reviewer-decisions-are-bound-to-the-revision-they-read-a-leftover-label-authorises-no-work
+    test: __tests__/mesh-jobs/pipeline.test.ts
+    assertion: 'dispatchApprovedIssues > a label left behind by an edit starts nothing for the new revision (#780)'
+    status: passing
+  - scenario: reviewer-decisions-are-bound-to-the-revision-they-read-an-edit-between-enqueue-and-claim-starts-nothing
+    test: __tests__/work/intent-approval-claim.test.ts
+    assertion: 'an edit between enqueue and claim never starts work for the new revision'
+    status: passing
+  - scenario: the-owners-hand-always-wins-the-owner-removes-a-workflow-applied-label
+    test: __tests__/mesh-jobs/intent-quorum.test.ts
+    assertion: "intent label: the workflow applies it, a quorum or an owner removes it > the owner's removal is durable: a later run does not restore the label, even at quorum"
+    status: passing
+  - scenario: the-owners-hand-always-wins-the-owner-applies-the-label-by-hand
+    test: __tests__/runtime/orca-issue-workflow.test.ts
+    assertion: 'orca issue workflow: an edit after approval > a label the owner applied by hand is never withdrawn by the workflow'
+    status: passing
+  - scenario: the-owners-hand-always-wins-a-label-transition-by-another-account-records-nothing
+    test: __tests__/runtime/orca-issue-workflow.test.ts
+    assertion: "orca issue workflow: the owner's hand label transitions > a label applied by someone other than the owner records nothing"
+    status: passing
+  - scenario: reviewing-is-sequential-and-stops-early-one-reviewer-at-a-time
+    test: __tests__/mesh-jobs/pipeline.test.ts
+    assertion: 'intent review dispatch > one reviewer is dispatched at a time; nobody else until that reviewer answers'
+    status: passing
+  - scenario: reviewing-is-sequential-and-stops-early-a-not-ready-verdict-ends-the-revision
+    test: __tests__/mesh-jobs/pipeline.test.ts
+    assertion: 'intent review dispatch > the first not-ready verdict ends the revision: no other reviewer is dispatched'
+    status: passing
+  - scenario: reviewing-is-sequential-and-stops-early-an-edit-after-not-ready-starts-over-with-one-reviewer
+    test: __tests__/mesh-jobs/pipeline.test.ts
+    assertion: 'intent review dispatch > an edit after a not-ready starts again with exactly one reviewer'
+    status: passing
+  - scenario: reviewing-is-sequential-and-stops-early-a-quorum-ends-the-revision
+    test: __tests__/mesh-jobs/pipeline.test.ts
+    assertion: 'intent review dispatch > a quorum of approvals ends the revision: nobody is dispatched'
+    status: passing
+  - scenario: issue-text-cannot-forge-an-approval-a-crafted-issue-body-forges-nothing
+    test: __tests__/runtime/orca-issue-workflow.test.ts
+    assertion: 'orca issue workflow: the approval label > an issue body cannot forge an approval: markers are read from comments, by the workflow''s box only'
+    status: passing
+  - scenario: issue-text-cannot-forge-an-approval-a-lookalike-box-records-nothing
+    test: __tests__/tools/github-app.test.ts
+    assertion: "four-eyes > a lookalike approval box posted by another account is not the workflow's box: nothing is written (#780)"
+    status: passing
+  - scenario: issue-text-cannot-forge-an-approval-no-event-field-reaches-a-shell-command
+    test: __tests__/runtime/orca-issue-workflow.test.ts
+    assertion: 'the workflow file itself > no event field is interpolated into a shell command'
+    status: passing

@@ -202,13 +202,47 @@ describe("four-eyes", () => {
     expect(calls.find((c) => c.url.endsWith("/reviews"))!.body).toEqual({ event: "APPROVE", body: "ok" });
   });
 
-  test("SC approve: another App ticks the checkbox", async () => {
+  test("SC approve: a reviewer records its approval in its own comment, never by editing the workflow's box", async () => {
     route("GET", /\/issues\/56$/, { user: { login: "example-author" } });
-    route("GET", /\/issues\/56\/comments/, [{ id: 42, body: "<!-- orca-approve -->\n- [ ] Approve\n\nA reviewer ticks" }]);
-    route("PATCH", /\/issues\/comments\/42$/, { id: 42 });
+    route("GET", /\/issues\/56\/comments/, [{ id: 42, user: { login: "github-actions[bot]" }, body: "<!-- orca-approve -->\n- [ ] Approve\n\nA reviewer ticks" }]);
+    route("POST", /\/issues\/56\/comments$/, { id: 43, html_url: "u" }, 201);
     const out = await run("finn", { action: "approve_intent", repo: "rfcclub/anima", issue: 56 });
     expect(out).toContain("ok");
-    expect((calls.find((c) => c.method === "PATCH")!.body as { body: string }).body).toContain("- [x] Approve");
+    // The vote is a comment GitHub attributes to this App; a later writer can never drop it by editing someone's box.
+    const post = calls.find((c) => c.method === "POST" && c.url.endsWith("/issues/56/comments"))!;
+    expect((post.body as { body: string }).body).toContain("<!-- anima-approval:");
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+  });
+
+  test("a second reviewer also records its own comment: the box is display only (#780)", async () => {
+    route("GET", /\/issues\/56$/, { user: { login: "example-author" } });
+    route("GET", /\/issues\/56\/comments/, [{ id: 42, user: { login: "github-actions[bot]" }, body: "<!-- orca-approve -->\n- [x] Approve\n\n<!-- anima-review-approval:abcdef123456 by:cleo-gotako[bot] -->" }]);
+    route("POST", /\/issues\/56\/comments$/, { id: 43, html_url: "u" }, 201);
+    const out = await run("finn", { action: "approve_intent", repo: "rfcclub/anima", issue: 56 });
+    expect(out).toContain("ok");
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/issues/56/comments"))).toBe(true);
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+  });
+
+  test("an agent cannot apply the approval label itself, and nothing is created (#780)", async () => {
+    const out = await run("finn", { action: "issue_create", repo: "rfcclub/anima", title: "t", body: "b", labels: ["orca:intent", "Orca:Approved"] });
+    expect(out).toContain("only the Orca workflow applies orca:approved");
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/issues"))).toBe(false);
+  });
+
+  test("an issue created with other labels is still created", async () => {
+    route("POST", /\/repos\/rfcclub\/anima\/issues$/, { number: 9, html_url: "u" }, 201);
+    const out = await run("finn", { action: "issue_create", repo: "rfcclub/anima", title: "t", body: "b", labels: ["orca:intent"] });
+    expect(out).toContain("ok");
+  });
+
+  test("a lookalike approval box posted by another account is not the workflow's box: nothing is written (#780)", async () => {
+    route("GET", /\/issues\/56$/, { user: { login: "example-author" } });
+    route("GET", /\/issues\/56\/comments/, [{ id: 42, user: { login: "someone" }, body: "<!-- orca-approve -->\n- [ ] Approve\n\nlookalike" }]);
+    const out = await run("finn", { action: "approve_intent", repo: "rfcclub/anima", issue: 56 });
+    expect(out).toContain("no Approve box");
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/issues/56/comments"))).toBe(false);
+    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
   });
 
   test("SC four-eyes: approving an intent the same App authored is refused", async () => {
@@ -637,7 +671,12 @@ describe("review budget and duplicate guard", () => {
 
   const as = (agent: string, args: Record<string, unknown>) =>
     handleGithubTool(args, { agentName: agent, policy: allowed, cwd: "/work/repo", deps: { ...deps(), budgets } });
-  const comment = (body: string, issue = 299) => as("cleo", { action: "issue_comment", repo: "rfcclub/anima", issue, body });
+  // A comment during a review turn is a verdict only when it says so (#780 review): `comment` passes the verdict,
+  // `plain` is an ordinary comment with no verdict argument at all.
+  const comment = (body: string, issue = 299) =>
+    as("cleo", { action: "issue_comment", repo: "rfcclub/anima", issue, body, verdict: "not-ready" });
+  const plain = (body: string, issue = 299) =>
+    as("cleo", { action: "issue_comment", repo: "rfcclub/anima", issue, body });
   const approve = (issue = 299) => as("cleo", { action: "approve_intent", repo: "rfcclub/anima", issue });
   const posted = () => calls.filter(POST_COMMENT).length;
   const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -662,14 +701,17 @@ describe("review budget and duplicate guard", () => {
 
   test("SC-002 a comment after an approval is refused", async () => {
     expect(await approve()).toContain("ok");
+    // The approval is its own comment (rfcclub/anima#780), so a refused later comment adds nothing to the count.
+    const posted_ = posted();
     expect(await comment("too late")).toContain("verdict already recorded");
-    expect(posted()).toBe(0);
+    expect(posted()).toBe(posted_);
   });
 
-  test("SC-003 an approval after a comment is refused and nothing is ticked", async () => {
+  test("SC-003 an approval after a comment is refused and nothing is recorded", async () => {
     expect(await comment("objection")).toContain("ok");
+    const posted_ = posted();
     expect(await approve()).toContain("verdict already recorded");
-    expect(calls.some((c) => c.method === "PATCH")).toBe(false);
+    expect(posted()).toBe(posted_);
   });
 
   test("SC-004 three failures use the attempts; the fourth makes no request", async () => {
@@ -768,10 +810,42 @@ describe("review budget and duplicate guard", () => {
     const approval = (r: string, login: string) => `<!-- anima-review-approval:${r} by:${login} -->`;
     beforeEach(() => { budgets.begin("cleo", { repo: "rfcclub/anima", issue: 299, revision: R1 }); });
 
-    test("the posted verdict carries the revision marker", async () => {
+    test("the posted verdict carries the revision marker and this reviewer's own objection record", async () => {
       expect(await comment("Not ready: D1 is open.")).toContain("ok");
       const post = calls.find(POST_COMMENT)!;
-      expect((post.body as { body: string }).body).toBe(`Not ready: D1 is open.\n\n${marker(R1)}`);
+      const body = (post.body as { body: string }).body;
+      expect(body).toContain("Not ready: D1 is open.");
+      expect(body).toContain(marker(R1));
+      expect(body).toContain(`<!-- anima-objection:${R1} -->`);
+    });
+
+    test("a reviewer's ordinary comment is not a not-ready verdict and does not use the verdict (#780 review)", async () => {
+      // The reviewer asks for clarification. That is not a decision: no objection marker, and its one recorded
+      // verdict is still available for the answer it gives afterwards.
+      expect(await plain("Which scope did you mean for D1?")).toContain("ok");
+      const first = (calls.find(POST_COMMENT)!.body as { body: string }).body;
+      expect(first).toContain(marker(R1));
+      expect(first).not.toContain(`<!-- anima-objection:${R1} -->`);
+      expect(budgets.active("cleo")!.verdictsLeft).toBe(1);
+      expect(await comment("Not ready: D1 is still open.")).toContain("ok");
+      const second = (calls.filter(POST_COMMENT)[1]!.body as { body: string }).body;
+      expect(second).toContain(`<!-- anima-objection:${R1} -->`);
+      expect(posted()).toBe(2);
+    });
+
+    test("a plain comment text that mentions \"not ready\" is not a verdict unless it says so", async () => {
+      // The tool must not infer a verdict from prose: only the explicit verdict argument records one.
+      expect(await plain("Is the scope \"not ready\" a label you use?")).toContain("ok");
+      expect((calls.find(POST_COMMENT)!.body as { body: string }).body).not.toContain(`<!-- anima-objection:${R1} -->`);
+      expect(budgets.active("cleo")!.verdictsLeft).toBe(1);
+    });
+
+    test("an unknown verdict value is refused before any request", async () => {
+      const before = calls.length;
+      const out = await as("cleo", { action: "issue_comment", repo: "rfcclub/anima", issue: 299, body: "x", verdict: "maybe" });
+      expect(out).toContain("verdict");
+      expect(calls.length).toBe(before);
+      expect(posted()).toBe(0);
     });
 
     test("the same text for the same revision is refused (the earlier verdict is on record)", async () => {
@@ -805,8 +879,8 @@ describe("review budget and duplicate guard", () => {
       expect(calls.some((c) => c.method === "PATCH")).toBe(false);
     });
 
-    test("a retried job cannot object after an earlier approval (the ticked box is the record)", async () => {
-      route("GET", /\/issues\/299\/comments/, [{ id: 42, user: { login: "github-actions[bot]" }, body: `<!-- orca-approve -->\n- [x] Approve\n\n${approval(R1, BOT)}`, created_at: ago(500) }]);
+    test("a retried job cannot object after its own earlier approval record", async () => {
+      route("GET", /\/issues\/299\/comments/, [{ id: 42, user: { login: BOT }, body: `Approved.\n\n<!-- anima-approval:${R1} -->`, created_at: ago(500) }]);
       const out = await comment("An objection that contradicts the approval");
       expect(out).toContain("verdict already recorded");
       expect(posted()).toBe(0);
@@ -820,15 +894,16 @@ describe("review budget and duplicate guard", () => {
       }
     });
 
-    test("a lookalike box by another author, carrying our marker, is not a recorded approval", async () => {
-      route("GET", /\/issues\/299\/comments/, [{ id: 99, user: { login: "someone-else" }, body: `<!-- orca-approve -->\n- [x] Approve\n\n${approval(R1, BOT)}`, created_at: ago(5) }]);
+    test("another account's comment carrying our marker is not our recorded approval", async () => {
+      route("GET", /\/issues\/299\/comments/, [{ id: 99, user: { login: "someone-else" }, body: `Approved.\n\n<!-- anima-approval:${R1} -->`, created_at: ago(5) }]);
       expect(await comment("An honest objection")).toContain("ok");
     });
 
-    test("the approval tick carries the revision marker so a retry can see it", async () => {
+    test("the approval is this reviewer's own comment carrying the revision record, so a retry can see it", async () => {
       expect(await approve()).toContain("ok");
-      const patch = calls.find((c) => c.method === "PATCH")!;
-      expect((patch.body as { body: string }).body).toBe(`<!-- orca-approve -->\n- [x] Approve\n\n${approval(R1, BOT)}`);
+      const post = calls.find(POST_COMMENT)!;
+      expect((post.body as { body: string }).body).toContain(`<!-- anima-approval:${R1} -->`);
+      expect(calls.some((c) => c.method === "PATCH")).toBe(false);
     });
 
     test("an unticked approval box does not block an objection", async () => {

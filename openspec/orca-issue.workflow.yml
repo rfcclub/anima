@@ -1,0 +1,46 @@
+name: Orca Issue
+
+# Install: copy this file to `.github/workflows/orca-issue.yml` (rfcclub/anima#780). That path is `humanOnly`
+# in data/pr-review-policy.json, so it is installed by the owner through a reviewed pull request, and the workflow
+# then runs from the default branch.
+#
+# The only writer of the intent approval label and of the single approval-button comment.
+#
+# `issues` and `issue_comment` events run this workflow file from the DEFAULT branch, never code from a pull
+# request, so the actor list it reads (openspec/actors.yaml) can only change through a reviewed pull request.
+#
+# `issue_comment: created` is a reviewer's own decision record (each reviewer posts its own comment, so GitHub
+# attributes the vote to that account); `issues: labeled/unlabeled` are the owner's authenticated hand transitions.
+#
+# The event payload is data. Only the issue number is taken from it; the issue text, its comments and the actor
+# list are read through the API, and no payload field is ever interpolated into a shell command or into a label
+# write. A crafted issue body therefore cannot trigger or forge an approval.
+on:
+  issues:
+    types: [opened, edited, reopened, labeled, unlabeled]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: orca-issue-${{ github.event.issue.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  orca:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Read the issue and apply or withdraw the approval label
+        run: bun .github/scripts/orca-issue.ts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

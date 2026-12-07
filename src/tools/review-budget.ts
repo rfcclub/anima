@@ -103,20 +103,22 @@ export class ReviewBudgets {
   }
 
   /**
-   * Decides one call. An admitted call counts an attempt and reserves the verdict until it is settled by `commit`
-   * (the write succeeded), `release` (it failed) or `refund` (it was a refused duplicate). With no budget
-   * everything is admitted.
+   * Decides one call. An admitted call counts an attempt and, when it is a verdict, reserves it until it is settled by
+   * `commit` (the write succeeded), `release` (it failed) or `refund` (it was a refused duplicate). An ordinary
+   * comment during a review turn (`verdict: false`) spends an attempt but no verdict: a reviewer asking a question
+   * must still be able to record its decision afterwards (#780 review). With no budget everything is admitted.
    */
-  admit(agent: string, call: { action: string; repo: string | null; issue: number }): Admit {
+  admit(agent: string, call: { action: string; repo: string | null; issue: number; verdict?: boolean }): Admit {
     const entry = this.budgets.get(agent);
     if (!entry) return { ok: true };
     if (!ALLOWED_ACTIONS.has(call.action) || call.repo !== entry.repo || call.issue !== entry.issue) {
       return { ok: false, reason: "not-allowed" };
     }
-    if (entry.verdictsLeft <= 0) return { ok: false, reason: "verdict-recorded" };
+    const isVerdict = call.verdict ?? true;
+    if (isVerdict && entry.verdictsLeft <= 0) return { ok: false, reason: "verdict-recorded" };
     if (entry.attemptsLeft <= 0) return { ok: false, reason: "attempt-limit" };
     entry.attemptsLeft -= 1;
-    entry.verdictsLeft -= 1;
+    if (isVerdict) entry.verdictsLeft -= 1;
     return { ok: true };
   }
 

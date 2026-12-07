@@ -2,6 +2,7 @@ import { redactSecrets } from "../work/publish-secrets";
 import { intentRevision, type IntentTarget } from "../tools/review-budget";
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
 import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
+import { reviewerDecision } from "./intent-quorum";
 import { parseReviewText, type ReviewEvent } from "./review-text";
 
 /** The `/jobs` calls one worker makes; `MeshJobsClient` implements it. */
@@ -385,9 +386,11 @@ export class MeshJobConsumer {
   }
 
   /**
-   * An intent-review job: one independent reviewer reads the issue and records the decision only through the
-   * workflow-owned approval checkbox. Evidence is that checkbox comment being ticked at or after the claim; the
-   * orca workflow then applies `orca:approved` and the issue dispatcher starts the work.
+   * An intent-review job: one independent reviewer reads the issue and records its decision on the revision it read.
+   * The evidence is that reviewer's own marker at or after the claim — an approval marker with its login on the
+   * workflow's box, or its own marked "not ready" comment. One "not ready" completes the job: reviewing a revision
+   * stops there and no other reviewer is spent on it. The workflow applies `orca:approved` once a quorum of
+   * independent reviewers approved the same revision, and the issue dispatcher then starts the work.
    */
   private async runIntentReview(worker: Worker, claim: MeshClaim, job: MeshJob, claimedAt: number): Promise<MeshJobReport | "lease-lost"> {
     const { repo, kind, number } = job.target;
@@ -406,6 +409,7 @@ export class MeshJobConsumer {
     const issueUrl = `https://github.com/${repo}/issues/${number}`;
     const approvalLabel = this.options.approvalLabel ?? "orca:approved";
     if (before.labels.includes(approvalLabel)) return { outcome: "done", evidenceRef: issueUrl };
+    const revision = intentRevision(before.title, before.body);
     // Fail closed: an issue with no author cannot prove four-eyes, and a reviewer may never approve its own intent.
     if (!before.authorLogin) {
       this.log("info", "intent review refused: the issue has no author login", {
@@ -424,26 +428,36 @@ export class MeshJobConsumer {
       agent: worker.agent, repo, issue: number, title: before.title, body: before.body, labels: before.labels,
     });
     // One verdict per review turn (#300): the turn's process refuses a second comment or approval on this issue.
-    const turn = await this.runTurnUnderLease(worker, claim, message, { intent: { repo, issue: number, revision: intentRevision(before.title, before.body) } });
+    const turn = await this.runTurnUnderLease(worker, claim, message, { intent: { repo, issue: number, revision } });
     if (turn.leaseLost) return "lease-lost";
 
     const after = await issueState.call(this.options.github, repo, number);
     const since = Math.floor(claimedAt / 1000) * 1000;
-    // The button is the workflow's own comment; a lookalike comment from anyone else is not evidence.
-    const button = after.comments.find((comment) =>
-      comment.body.includes("<!-- orca-approve -->") && isWorkflowBot(comment.author));
-    const ticked = Boolean(button)
-      && /- \[x\] Approve/i.test(button!.body)
-      && Date.parse(button!.updatedAt) >= since;
-    // Only the workflow's label is authority; comments can be forged by anyone with write access.
-    const approvedByWorkflow = after.labels.includes(approvalLabel);
-    if (!ticked || !approvedByWorkflow) {
-      this.log("info", "intent review did not record an approval", {
-        agent: worker.agent, claimId: claim.id, repo, issue: number, ticked, approvedByWorkflow,
+    // The evidence is this reviewer's own record of this revision: a comment GitHub attributes to this reviewer's
+    // App carrying its approval or its "not ready" marker. A record for older text is not one, and neither is a
+    // comment by anyone else (rfcclub/anima#780). The label is the workflow's to apply once a quorum approves, so
+    // its absence here says nothing about this reviewer's decision.
+    const comments = after.comments.map((comment) => ({
+      id: comment.id, body: comment.body, author: comment.author, url: comment.url, updatedAt: comment.updatedAt,
+    }));
+    const decision = reviewerDecision(comments, revision, reviewer.login);
+    // The record must be this reviewer's own comment about this revision, written at or after the claim.
+    const record = decision?.url ? after.comments.find((comment) => comment.url === decision.url) : undefined;
+    const recordedAt = record ? Date.parse(record.updatedAt) : NaN;
+    if (!decision || (Number.isFinite(recordedAt) && recordedAt < since)) {
+      this.log("info", "intent review did not record a decision", {
+        agent: worker.agent, claimId: claim.id, repo, issue: number, revision,
       });
       return { outcome: "failed" };
     }
-    return { outcome: "done", evidenceRef: button!.url };
+    if (decision.verdict === "objection") {
+      // The first "not ready" ends review of this revision: the job is complete, the reason is on the issue, and no
+      // other reviewer is spent on it.
+      this.log("info", "intent review recorded not ready", {
+        agent: worker.agent, claimId: claim.id, repo, issue: number, revision, url: decision.url,
+      });
+    }
+    return { outcome: "done", evidenceRef: decision.url ?? issueUrl };
   }
 
   /**
@@ -554,11 +568,6 @@ export class MeshJobConsumer {
       return null;
     }
   }
-}
-
-/** The Orca workflow posts its button and audit comments as this exact bot login. */
-function isWorkflowBot(login: string): boolean {
-  return login.toLowerCase() === "github-actions[bot]";
 }
 
 /** A head prefix shorter than 7 characters is too ambiguous to match anything. */

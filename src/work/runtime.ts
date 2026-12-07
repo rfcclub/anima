@@ -122,6 +122,8 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     store: deps.store,
     executor: deps.executor,
     github: deps.github,
+    // A start is admitted only for the revision an independent quorum approved (rfcclub/anima#780).
+    intentReviewers: config.reviewers.map((reviewer) => reviewer.login),
     heartbeatMs: deps.heartbeatMs,
     collectEvidence: (workId, options) => reconciler.collectEvidence(workId, options),
     findPublishedPr: async (repo, branch) => (await deps.workGithub.findPullRequest(repo, branch)) !== null,
