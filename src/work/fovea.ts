@@ -365,10 +365,18 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
       handle.output,
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 300)),
     ]);
-    const cleanup = await boundedStopAndProve(handle, STOP_GRACE_MS, stopOuterMs);
+    const cleanup = state.stopSettled
+      ? await state.stopSettled
+      : await boundedStopAndProve(handle, STOP_GRACE_MS, stopOuterMs);
+    const abortedAfterExit = state.stopReason === "abort" || opts.signal?.aborted === true;
     if (cleanup?.proven !== true) {
       state.keepHandleActive = true;
-      return "Error: code_map could not confirm the process stopped";
+      return abortedAfterExit
+        ? "Error: code_map aborted; could not confirm the process stopped"
+        : "Error: code_map could not confirm the process stopped";
+    }
+    if (abortedAfterExit) {
+      return "Error: code_map aborted and stopped";
     }
     const text = out?.text ?? "";
     const truncated = out?.truncated ?? false;

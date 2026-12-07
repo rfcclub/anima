@@ -108,7 +108,7 @@ export async function sweepRoot(root: string, kill: Kill = defaultKill): Promise
 export const LSOF_SWEEP_TIMEOUT_MS = 1_000;
 
 /** Pids whose working directory is inside `root`, or null when the check could not be made. */
-function processesInRoot(root: string): number[] | null {
+export function processesInRoot(root: string): number[] | null {
   const base = realpathSync(root);
   const r = Bun.spawnSync(["lsof", "-nP", "-d", "cwd", "-Fpn"], {
     stdout: "pipe", stderr: "ignore", env: process.env, timeout: LSOF_SWEEP_TIMEOUT_MS, killSignal: "SIGKILL",

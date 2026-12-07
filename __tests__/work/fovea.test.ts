@@ -566,6 +566,23 @@ test("fails closed when RSS sampler returns null or missing pgid, and bounds hun
     expect(Date.now() - tHungPs).toBeLessThan(3_000);
     expect(hungPsOut).toContain("memory limit could not be measured");
 
+    // Real child with cwd inside a temp root must be found directly by processesInRoot via lsof -nP -d cwd -Fpn.
+    const cwdChild = Bun.spawn(["/bin/sleep", "30"], { cwd: fx.tree, stdout: "ignore", stderr: "ignore" });
+    try {
+      let found: number[] | null = null;
+      const deadline = Date.now() + 1_000;
+      while (Date.now() < deadline) {
+        found = sup.processesInRoot(fx.root);
+        if (found?.includes(cwdChild.pid)) break;
+        await Bun.sleep(25);
+      }
+      expect(Array.isArray(found)).toBe(true);
+      expect(found).toContain(cwdChild.pid);
+    } finally {
+      try { cwdChild.kill("SIGKILL"); } catch { /* ignore */ }
+      await cwdChild.exited.catch(() => {});
+    }
+
     // Hung lsof stand-in (real sleeping script placed first in PATH) is bounded by supervisor LSOF_SWEEP_TIMEOUT_MS.
     const binDir = join(fx.dir, "hung-bin");
     mkdirSync(binDir, { recursive: true });
@@ -583,6 +600,102 @@ test("fails closed when RSS sampler returns null or missing pgid, and bounds hun
     } finally {
       process.env.PATH = prevPath;
     }
+  } finally {
+    fx.cleanup();
+  }
+}, REAL_PROC_TEST_TIMEOUT_MS);
+
+test("returns abort error when signal aborts after handle.exited while output or cleanup is pending", async () => {
+  const mod = await loadFovea();
+  if (!mod) return; // split scenario test: skip only during base replay before src/work/fovea.ts exists
+  // Injected handles with immediate exit and delayed output deterministically hit the post-exit output-race window.
+  const fx = makeFixture("sleep 10");
+  try {
+    const baseOpts = {
+      config: { enabled: true, binary: fx.bin, timeoutMs: 3_000 },
+      tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+      parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+      stopOuterMs: TEST_STOP_OUTER_MS,
+      sampleRssKb: () => 1024,
+    };
+
+    // 1. Exit 0 + signal aborts while handle.output is pending, stop proven -> framed abort error, never success.
+    const ac0 = new AbortController();
+    let stopCalls0 = 0;
+    let doneCalls0 = 0;
+    const out0 = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        ...baseOpts,
+        signal: ac0.signal,
+        spawn: () => ({
+          pid: 55551,
+          pgid: 55551,
+          exited: Promise.resolve({ code: 0, signal: null, timedOut: false }),
+          output: new Promise<{ text: string; truncated: boolean }>((resolve) => {
+            setTimeout(() => {
+              ac0.abort();
+              setTimeout(() => resolve({ text: "late success body", truncated: false }), 20);
+            }, 30);
+          }),
+          stopAndProve: async () => { stopCalls0 += 1; return { proven: true, swept: [], survivors: [] }; },
+        }),
+        onHandleDone: () => { doneCalls0 += 1; },
+      },
+    );
+    expect(out0).toBe("Error: code_map aborted and stopped");
+    expect(out0).not.toContain("late success body");
+    expect(stopCalls0).toBe(1);
+    expect(doneCalls0).toBe(1);
+
+    // 2. Nonzero exit + signal aborts while handle.output is pending, stop proven -> abort error, not nonzero-exit error.
+    const ac2 = new AbortController();
+    const out2 = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        ...baseOpts,
+        signal: ac2.signal,
+        spawn: () => ({
+          pid: 55552,
+          pgid: 55552,
+          exited: Promise.resolve({ code: 2, signal: null, timedOut: false }),
+          output: new Promise<{ text: string; truncated: boolean }>((resolve) => {
+            setTimeout(() => {
+              ac2.abort();
+              setTimeout(() => resolve({ text: "stderr snippet", truncated: false }), 20);
+            }, 30);
+          }),
+          stopAndProve: async () => ({ proven: true, swept: [], survivors: [] }),
+        }),
+      },
+    );
+    expect(out2).toBe("Error: code_map aborted and stopped");
+
+    // 3. Exit 0 + signal aborts while handle.output is pending, stop unproven -> abort unproven error, handle stays active.
+    const ac3 = new AbortController();
+    let doneCalls3 = 0;
+    const out3 = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        ...baseOpts,
+        signal: ac3.signal,
+        spawn: () => ({
+          pid: 55553,
+          pgid: 55553,
+          exited: Promise.resolve({ code: 0, signal: null, timedOut: false }),
+          output: new Promise<{ text: string; truncated: boolean }>((resolve) => {
+            setTimeout(() => {
+              ac3.abort();
+              setTimeout(() => resolve({ text: "late body", truncated: false }), 20);
+            }, 30);
+          }),
+          stopAndProve: async () => ({ proven: false, reason: "cessation-unproven", swept: [], survivors: [55553] }),
+        }),
+        onHandleDone: () => { doneCalls3 += 1; },
+      },
+    );
+    expect(out3).toBe("Error: code_map aborted; could not confirm the process stopped");
+    expect(doneCalls3).toBe(0);
   } finally {
     fx.cleanup();
   }
