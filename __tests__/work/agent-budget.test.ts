@@ -198,6 +198,43 @@ describe("who may grant, and how often", () => {
   });
 });
 
+describe("a grant amount is validated at the store boundary (#776 review)", () => {
+  /** A pending request for `agent`, filed on a fresh work, so a grant amount can be tried against it. */
+  function ask(agent = "finn", workId = "wbudget00080"): string {
+    newWork(workId, agent);
+    return store.requestBudget({ workId, agent, requestedMs: 60 * 60_000,
+      evidence: { done: "x", left: "y", head: null } }).requestId;
+  }
+
+  test("a negative, fractional or otherwise unsafe amount is refused and the ledger is untouched", () => {
+    const requestId = ask();
+    const before = store.agentBudget("finn");
+    for (const grantMs of [-1, 0, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 2]) {
+      expect(() => store.grantBudgetRequest(requestId, { grantedBy: "owner", role: "owner", grantMs })).toThrow(RangeError);
+    }
+    // Nothing was mutated: the request is still pending and the agent holds exactly what it held before.
+    expect(store.getBudgetRequest(requestId)!.status).toBe("pending");
+    expect(store.agentBudget("finn")).toMatchObject({ grantedMs: before.grantedMs, spentMs: before.spentMs });
+  });
+
+  test("a grant that would push the ledger past a safe integer is refused", () => {
+    // An agent already holding the largest safe amount cannot be granted one more without corrupting the accounting.
+    const near = WorkStore.open(":memory:", { rootBase: mkdtempSync(join(tmpdir(), "agent-budget-overflow-")),
+      budget: { defaultGrantMs: Number.MAX_SAFE_INTEGER, ceilingMs: Number.MAX_SAFE_INTEGER } });
+    try {
+      near.createWork({ repo: "rfcclub/anima", issue: 980, approvedDigest: "d".repeat(12), workId: "wbudget00081",
+        config: loadWorkConfig({ author: "finn", caps: { sessionWallMs: SESSION_WALL } }) });
+      const requestId = near.requestBudget({ workId: "wbudget00081", agent: "finn", requestedMs: 1_000,
+        evidence: { done: null, left: null, head: null } }).requestId;
+      expect(() => near.grantBudgetRequest(requestId, { grantedBy: "owner", role: "owner" })).toThrow(RangeError);
+      expect(near.getBudgetRequest(requestId)!.status).toBe("pending");
+      expect(near.agentBudget("finn").grantedMs).toBe(Number.MAX_SAFE_INTEGER);
+    } finally {
+      near.close();
+    }
+  });
+});
+
 describe("a work's estimate is not a limit", () => {
   test("an estimate above the agent's remaining budget does not refuse a session", () => {
     const workId = newWork("wbudget00010");

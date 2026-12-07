@@ -1150,8 +1150,18 @@ export class WorkStore {
         throw new Error("budget grant refused: only the owner may grant beyond the orchestrating agent's allowance");
       }
       const grantMs = input.grantMs ?? request.requestedMs;
+      // The amount is validated here, not only by the CLI parser: this is the public store boundary, so a negative
+      // amount must not shrink a grant and a fractional or unsafe one must not corrupt the ledger (#776 review).
+      if (!Number.isSafeInteger(grantMs) || grantMs <= 0) {
+        throw new RangeError(`budget grant amount must be a positive integer, got ${String(grantMs)}`);
+      }
       this.ensureBudget(request.agent);
-      this.db.run("UPDATE agent_budgets SET granted_ms = granted_ms + ?, updated_at = ? WHERE agent = ?", [grantMs, this.stamp(), request.agent]);
+      // The stored total stays a safe integer too: an amount that would overflow it is refused before any write.
+      const total = this.agentBudget(request.agent).grantedMs + grantMs;
+      if (!Number.isSafeInteger(total)) {
+        throw new RangeError(`budget grant of ${String(grantMs)} would overflow the agent's ledger`);
+      }
+      this.db.run("UPDATE agent_budgets SET granted_ms = ?, updated_at = ? WHERE agent = ?", [total, this.stamp(), request.agent]);
       this.db.run("UPDATE budget_requests SET status = 'granted', granted_by = ?, granted_role = ?, decided_at = ?, decided_seq = ?, needs_person = 0 WHERE request_id = ?",
         [input.grantedBy, role, this.stamp(), decidedSeq, requestId]);
       this.writeEvent(request.workId, "budget-granted", { requestId, agent: request.agent, grantMs, grantedBy: input.grantedBy });
