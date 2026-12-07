@@ -13,6 +13,7 @@
 import { defaultDeps, handleGithubTool, type GithubCtx, type GithubDeps } from "../tools/github-app";
 import type { WorkRecord } from "./store";
 import { baseForRepo } from "./config";
+import { formatUnknownPublishAction } from "./tool-errors";
 import { recordPushed, stageBranchForPush, stagedCommit } from "./workspace";
 
 export interface PublisherDeps {
@@ -106,7 +107,7 @@ export function createPublisher(deps: PublisherDeps): Publisher {
         return openPr(work, args.title, args.body, false, guard);
       }
       default:
-        return `Error: unknown publish action ${JSON.stringify(String(args.action ?? ""))}; use push or open_pr`;
+        return formatUnknownPublishAction(args.action);
     }
   };
   publish.openDraftPr = async (work, args, guard = () => {}) => {
