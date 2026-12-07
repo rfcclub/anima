@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkStore } from "../../src/work/store";
-import { HIGH_PRIORITY } from "../../src/work/priority";
+import { HIGH_PINNED_REVISE_PRIORITY, HIGH_PRIORITY, PINNED_REVISE_PRIORITY } from "../../src/work/priority";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
 import { dispatchApprovedIssues, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
@@ -206,7 +206,9 @@ describe("orca:high-priority on a work's pull request", () => {
     github.current = pr({ labels: [HIGH] });
     github.reviewList = [review()];
     await reconciler.tick();
-    expect(mesh.jobs("revise")[0]!.input.priority).toBe(HIGH_PRIORITY);
+    expect(mesh.jobs("revise")[0]!.input.priority).toBe(HIGH_PINNED_REVISE_PRIORITY);
+    expect(HIGH_PINNED_REVISE_PRIORITY).toBeGreaterThan(PINNED_REVISE_PRIORITY);
+    expect(PINNED_REVISE_PRIORITY).toBeGreaterThan(HIGH_PRIORITY);
   });
 
   test("a label that cannot be read does not stop the job", async () => {
