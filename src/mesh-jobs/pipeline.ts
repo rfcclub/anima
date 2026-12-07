@@ -536,18 +536,19 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
       continue;
     }
-    // Open pull requests come first per author (rfcclub/anima#712, #716): only authors with no active revision
-    // are eligible for newly approved issues, and dispatch defers only when every configured author is busy.
+    // Open pull requests come first per author (rfcclub/anima#712, #716): defer only when every configured
+    // author is revising/running a PR. Keep all configured authors eligible on a new-issue job because Mesh
+    // idempotency preserves the original row's eligible list across polls; busy authors release new-work claims
+    // in the consumer until their own revision settles.
     const eligibleAuthors = freeAuthorsForNewWork(store, work);
     if (eligibleAuthors.length === 0) {
       log("info", "issue dispatch deferred: the author has a pull request waiting for changes", { repo, issue: issue.number });
       continue;
     }
     try {
-      const [primary, ...extras] = eligibleAuthors;
       const base = {
-        repo, issue: issue.number, digest, authorMeshId: primary!.meshId,
-        extraAuthorMeshIds: extras.map((extra) => extra.meshId), now: now(),
+        repo, issue: issue.number, digest, authorMeshId: work.authorMeshId,
+        extraAuthorMeshIds: (work.extraAuthors ?? []).map((extra) => extra.meshId), now: now(),
         ...(priority === undefined ? {} : { priority }),
       };
       let job = await mesh.enqueue(buildStartWorkJob(base));

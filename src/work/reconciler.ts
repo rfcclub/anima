@@ -1104,19 +1104,14 @@ export class Reconciler {
   }
 
   /**
-   * Whether a prior revise job's eligible list contains the pinned author and only configured authors.
-   * Accepts both pinned single-author jobs and legacy wide-eligibility jobs so terminal legacy rows can settle
-   * or be replaced by a pinned re-arm (rfcclub/anima#716).
+   * Whether a prior revise job's eligible list contains the pinned author.
+   * Accepts both pinned single-author jobs and legacy wide-eligibility jobs (even if a historical co-author was
+   * later removed from config) so terminal legacy rows can settle or be replaced by a pinned re-arm (rfcclub/anima#716).
    */
   private eligibleIncludesPinnedAuthor(eligible: unknown, author: string): boolean {
     if (!Array.isArray(eligible) || eligible.length === 0) return false;
     const authorLower = author.toLowerCase();
-    const known = new Set<string>([
-      authorLower,
-      ...this.deps.config.authorMeshIds.map((id) => id.toLowerCase()),
-      ...Object.values(this.deps.config.authorMeshIdByAgent ?? {}).map((id) => id.toLowerCase()),
-    ]);
-    return eligible.every((id) => typeof id === "string" && id.length > 0 && known.has(id.toLowerCase())) &&
+    return eligible.every((id) => typeof id === "string" && id.trim().length > 0) &&
       eligible.some((id) => (id as string).toLowerCase() === authorLower);
   }
 

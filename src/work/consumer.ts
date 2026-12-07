@@ -231,6 +231,13 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           log("info", "revision refused: work does not exist", { workId: ref.workId });
           return failed;
         }
+        // An author with an open PR waiting for or running a revision leaves newly approved work for idle authors,
+        // without failing the job so this author can still claim it once its own revision finishes (#712, #716).
+        if (store.listWorks().some((record) =>
+          record.prNumber !== null && record.author === worker && (record.state === "revising" || record.state === "running"))) {
+          log("info", "new work deferred: author has a pull request waiting for changes", { agent: worker, claimId: claim.id });
+          return { kind: "release" };
+        }
         const created = store.createWork({
           repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
         });

@@ -615,7 +615,7 @@ describe("dispatchApprovedIssues", () => {
       });
       expect(count).toBe(1);
       expect(enqueued).toHaveLength(1);
-      expect(enqueued[0]!.eligible).toEqual([WORK.authorMeshId]);
+      expect(enqueued[0]!.eligible).toEqual([WORK.authorMeshId, "jade@anima"]);
 
       const deferred: unknown[] = [];
       const deferredCount = await dispatchApprovedIssues({
