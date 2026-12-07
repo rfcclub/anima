@@ -650,7 +650,9 @@ describe("caps and approval", () => {
     const created = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: "wabc1234ef0" }).work;
     store.setState(created.workId, "revising");
     store.recordPullRequest(created.workId, { number: 12, head: "a".repeat(40), url: "https://github.com/rfcclub/anima/pull/12" });
-    jobs.queued.push(workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: "a".repeat(40) } }));
+    const reviseJob = workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: "a".repeat(40) } });
+    store.appendEvent(created.workId, "revise-dispatched", { jobId: reviseJob.id, head: "a".repeat(40), number: 12 });
+    jobs.queued.push(reviseJob);
     await consumer.tick();
     expect(store.getWork(created.workId)!.state).toBe("in-review");
     expect(jobs.reports[0]!.report).toEqual({ outcome: "done", evidenceRef: "https://github.com/rfcclub/anima/pull/12" });
@@ -1049,6 +1051,7 @@ describe("host publish fallback", () => {
     });
     const jobs = new FakeJobs();
     const job = workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } });
+    store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head, number: 12 });
     jobs.queued.push(job);
     const claim = (await jobs.claim())!;
     const outcome = await handler.run({ worker: config.author, claim, job, jobs });
@@ -1071,7 +1074,9 @@ describe("host publish fallback", () => {
       inputs.push(input);
       return { published: false, reason: "working tree is not clean" };
     } });
-    jobs.queued.push(workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: "a".repeat(40) } }));
+    const reviseJob = workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: "a".repeat(40) } });
+    store.appendEvent(created.workId, "revise-dispatched", { jobId: reviseJob.id, head: "a".repeat(40), number: 12 });
+    jobs.queued.push(reviseJob);
     await consumer.tick();
     // Its uncommitted work must reach the host publish (#682 checks apply), and the decline must not block for a limit.
     expect(inputs).toHaveLength(1);
@@ -1102,7 +1107,9 @@ describe("host publish fallback", () => {
       evidenceOptions,
       evidence: async () => ({ ok: true, url }),
     });
-    jobs.queued.push(workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } }));
+    const reviseJob = workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } });
+    store.appendEvent(work.workId, "revise-dispatched", { jobId: reviseJob.id, head, number: 12 });
+    jobs.queued.push(reviseJob);
     await consumer.tick();
 
     expect(checkpoints).toBe(0);
@@ -1142,7 +1149,9 @@ describe("host publish fallback", () => {
         return { ok: true, url };
       },
     });
-    jobs.queued.push(workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD } }));
+    const reviseJob = workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD } });
+    store.appendEvent(created.workId, "revise-dispatched", { jobId: reviseJob.id, head: HEAD, number: 12 });
+    jobs.queued.push(reviseJob);
     await consumer.tick();
     expect(pushes).toBe(1);
     expect(store.getWork(created.workId)?.prHead).toBe(NEXT);

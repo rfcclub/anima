@@ -280,22 +280,46 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         work = created.work;
       }
       if (work.author !== worker) return failed;
-      const matchesRevision = (current: WorkRecord): boolean => {
+      const checkRevisionMatch = (current: WorkRecord): "match" | "pending" | "mismatch" => {
         if (job.target.kind !== "pr" || job.target.repo.toLowerCase() !== current.repo.toLowerCase() ||
             job.target.number !== current.prNumber || typeof job.target.headSha !== "string" ||
             !current.prHead || job.target.headSha.toLowerCase() !== current.prHead.toLowerCase() ||
-            ref.digest !== current.approvedDigest.slice(0, 12)) return false;
-        const latestDispatched = store.listEvents(current.workId)
+            ref.digest !== current.approvedDigest.slice(0, 12)) return "mismatch";
+        const head = current.prHead.toLowerCase();
+        const dispatched = store.listEvents(current.workId)
           .filter((event) => event.kind === "revise-dispatched")
           .map((event) => event.detail as { jobId?: unknown; head?: unknown } | null)
-          .filter((detail) => typeof detail?.jobId === "string" && typeof detail?.head === "string" &&
-            detail.head.toLowerCase() === current.prHead!.toLowerCase())
-          .at(-1);
-        return !latestDispatched || latestDispatched.jobId === job.id;
+          .filter((detail): detail is { jobId: string; head: string } =>
+            typeof detail?.jobId === "string" && typeof detail?.head === "string" &&
+            detail.head.toLowerCase() === head);
+        const latestDispatched = dispatched.at(-1);
+        if (latestDispatched?.jobId === job.id) return "match";
+        if (dispatched.some((detail) => detail.jobId === job.id)) return "mismatch";
+        if (current.state === "accepted" || (current.state === "blocked" && current.blockedReason !== REVISE_STALLED_REASON)) {
+          return "mismatch";
+        }
+        // A revise outbox entry for this head is still in flight (port.enqueue returned, dispatch/admission not yet recorded):
+        // release the claim so Mesh re-offers it after the reconciler finishes recording revise-dispatched.
+        const pendingDispatch = store.listOutbox(current.workId).some((entry) => {
+          if (entry.purpose !== "revise" || entry.status !== "pending") return false;
+          const payload = entry.payload as { repo?: unknown; number?: unknown; head?: unknown } | null;
+          if (typeof payload?.head !== "string" || payload.head.toLowerCase() !== head) return false;
+          if (payload.repo !== undefined && (typeof payload.repo !== "string" || payload.repo.toLowerCase() !== current.repo.toLowerCase())) return false;
+          if (payload.number !== undefined && payload.number !== current.prNumber) return false;
+          return true;
+        });
+        return pendingDispatch ? "pending" : "mismatch";
       };
-      if (job.type === "revise" && !matchesRevision(work)) {
-        log("info", "revision refused: job does not match the recorded work and PR head", { workId: work.workId });
-        return failed;
+      if (job.type === "revise") {
+        const revMatch = checkRevisionMatch(work);
+        if (revMatch === "pending") {
+          log("info", "revision deferred: dispatch or admission still in flight; releasing claim", { workId: work.workId, jobId: job.id });
+          return { kind: "release" };
+        }
+        if (revMatch === "mismatch") {
+          log("info", "revision refused: job does not match the recorded work and PR head", { workId: work.workId });
+          return failed;
+        }
       }
       if (work.state === "blocked" || work.state === "accepted") {
         if (job.type === "revise" && work.state === "blocked" && work.blockedReason === REVISE_STALLED_REASON) {
@@ -360,7 +384,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           const pr = await deps.github.pullRequest(work.repo, job.target.number);
           const current = store.getWork(work.workId);
           if (!current || current.state === "blocked" || current.state === "accepted" ||
-              !matchesRevision(current) || pr.state !== "open" || pr.merged !== false ||
+              checkRevisionMatch(current) !== "match" || pr.state !== "open" || pr.merged !== false ||
               pr.headSha.toLowerCase() !== job.target.headSha!.toLowerCase()) {
             log("info", "revision refused: work or live PR state or head changed", { workId: work.workId });
             return failed;
@@ -373,7 +397,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           // The review check itself is remote: work may have changed while it was in flight.
           const checked = store.getWork(work.workId);
           if (!checked || checked.generation !== current.generation || checked.state !== current.state ||
-              !matchesRevision(checked)) {
+              checkRevisionMatch(checked) !== "match") {
             log("info", "revision refused: work changed during feedback validation", { workId: work.workId });
             return failed;
           }

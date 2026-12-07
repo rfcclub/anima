@@ -10,7 +10,8 @@ import { requestRevisionRetry } from "../../src/work/retry-revise";
 import { recoverWork } from "../../src/work/recover";
 import { probeSandbox } from "../../src/work/sandbox";
 import { createStopRecorder, type TreeRead } from "../../src/work/stops";
-import { WorkStore } from "../../src/work/store";
+import { REVISE_STALLED_REASON, WorkStore } from "../../src/work/store";
+import type { WorkGitHub } from "../../src/work/evidence";
 import { acquireWorkLock } from "../../src/work/supervisor";
 import { dispatchApprovedIssues, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
@@ -721,6 +722,259 @@ esac
       expect(sent2).toHaveLength(1);
       expect(sent2[0]).toMatchObject({ type: "revise", eligible: ["jade@anima"] });
     }
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, TEST_TIMEOUT_MS);
+
+test("defers claims racing dispatch/admission and refuses unrecorded revise jobs", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "revise-race-")));
+  let clock = 2_000_000;
+  const store = WorkStore.open(join(root, "work.db"), { rootBase: root, now: () => clock });
+  try {
+    const baseHead = "a".repeat(40);
+    const nextHead = "b".repeat(40);
+    const JOB_PRIOR = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const JOB_RETRY = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const JOB_REARM = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const JOB_FORGED = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+
+    const readFor = (branch: string): TreeRead => (_cwd, args) => {
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return baseHead;
+      if (args[0] === "symbolic-ref") return `refs/heads/${branch}`;
+      if (args[0] === "rev-parse" && args[1] === "--verify") return baseHead;
+      return "";
+    };
+
+    // 1. Interleaved stalled-retry race: claim arrives after enqueue returns, before admitStalledRevisionRetry runs.
+    const created = store.createWork({
+      repo: "rfcclub/anima", issue: 41, approvedDigest: issueDigest12(BODY),
+      config: loadWorkConfig({ author: "jade" }), workId: "waa11223344",
+    });
+    const work = created.work;
+    const read = readFor(work.branch);
+    mkdirSync(join(work.root, "tree"), { recursive: true });
+    store.recordPullRequest(work.workId, { number: 41, head: baseHead, url: "https://github.com/rfcclub/anima/pull/41" });
+    const reserved = store.reserveSession(work.workId, { jobId: "start-41", claimId: "c-41" });
+    if (!reserved.ok) throw new Error("reserve failed");
+    store.closeSession(reserved.session.sessionId, { stopCause: "done", iterations: 1, execMs: 100 });
+    store.recordStop({
+      sessionId: reserved.session.sessionId, workId: work.workId, adapter: "loop", head: baseHead, status: "",
+      stopCause: "done", cessation: "proven", cessationCheck: null, evidence: "pr", interrupted: false, trusted: true,
+    });
+    store.enqueueOutbox({ key: `revise:${work.workId}@${baseHead}`, workId: work.workId, purpose: "revise", payload: { repo: work.repo, number: 41, head: baseHead } });
+    store.completeOutbox(`revise:${work.workId}@${baseHead}`);
+    store.setState(work.workId, "revising");
+    store.appendEvent(work.workId, "revise-dispatched", { jobId: JOB_PRIOR, head: baseHead, number: 41 });
+    clock += 10_000;
+
+    let prHead = baseHead;
+    const makeGh = (w: typeof work, issueNumber: number): WorkGitHub => ({
+      async findPullRequest() { return this.pullRequest(); },
+      async pullRequest() {
+        return {
+          repo: w.repo, number: issueNumber, url: `https://github.com/rfcclub/anima/pull/${issueNumber}`,
+          state: "open", merged: false, headSha: prHead, headRef: w.branch,
+          baseRef: "master", body: `Closes #${issueNumber}`, authorLogin: "jade-gotako[bot]",
+        };
+      },
+      async reviews() {
+        return [{
+          id: 1, state: "CHANGES_REQUESTED", commitId: baseHead, authorLogin: "cleo-gotako[bot]",
+          authorType: "Bot", url: `https://github.com/rfcclub/anima/pull/${issueNumber}#r1`, submittedAt: "2026-10-22T13:00:00Z",
+        }];
+      },
+    });
+    const gh = makeGh(work, 41);
+    const recCfg: ReconcilerConfig = {
+      base: "master",
+      authorActorByAgent: { finn: "finn-gotako[bot]", jade: "jade-gotako[bot]" },
+      authorMeshIdByAgent: { finn: "finn@anima", jade: "jade@anima" },
+      authorMeshIds: ["finn@anima", "jade@anima"],
+      reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }],
+      retryBackoffMs: 60_000,
+      reviseStallMs: 1_000,
+    };
+
+    // Park as stalled.
+    await new Reconciler({
+      store, github: gh,
+      mesh: { enqueue: async () => ({ id: "unused" }), confirm: async () => {} } as any,
+      config: recCfg, now: () => clock,
+    }).tick();
+    expect(store.getWork(work.workId)!.state).toBe("blocked");
+    expect(store.getWork(work.workId)!.blockedReason).toBe(REVISE_STALLED_REASON);
+
+    // Enqueue stalled retry via requestRevisionRetry.
+    const retryRes = await requestRevisionRetry(
+      {
+        store, read, github: gh, issue: async () => ({ title: "i", body: BODY }),
+        config: {
+          author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima",
+          extraAuthors: [{ agent: "jade", actor: "jade-gotako[bot]", meshId: "jade@anima" }],
+          base: "master", reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }],
+        },
+      },
+      { workId: work.workId, head: baseHead, failedJobId: JOB_PRIOR, reviewers: [] },
+    );
+    expect(retryRes.inserted).toBe(true);
+
+    const makeHandler = (prNumber: number, wId: string, onRun?: () => void) => createWorkHandler({
+      store,
+      executor: {
+        ready: () => ({ ok: true as const }),
+        runSession: async () => {
+          onRun?.();
+          return { stopCause: "done", iterations: 1, execMs: 100, cessation: "proven" };
+        },
+      },
+      github: {
+        issue: async () => ({ title: "i", body: BODY }),
+        pullRequest: async () => ({ headSha: prHead, state: "open", merged: false, title: "PR", body: "", author: "jade-gotako[bot]" }),
+        diff: async () => "",
+        reviews: async () => [],
+      },
+      heartbeatMs: 10_000,
+      collectEvidence: async () => {
+        store.recordPullRequest(wId, { number: prNumber, head: prHead, url: `https://github.com/rfcclub/anima/pull/${prNumber}` });
+        return { ok: true, url: `https://github.com/rfcclub/anima/pull/${prNumber}` };
+      },
+      config: loadWorkConfig({ author: "finn" }),
+      authors: ["finn", "jade"],
+      log: () => {},
+    });
+
+    const retryClaim = {
+      worker: "jade",
+      claim: { id: "c-retry", jobId: JOB_RETRY, worker: "jade", state: "active", leaseExpiresAt: 9e12, evidenceRef: null } as any,
+      job: {
+        id: JOB_RETRY, type: "revise", workRef: `${work.workId}.${issueDigest12(BODY)}`,
+        target: { repo: work.repo, kind: "pr", number: 41, headSha: baseHead },
+      } as any,
+      jobs: { heartbeat: async () => ({}), release: async () => ({}) } as any,
+    };
+
+    let raceOutcome: unknown;
+    await new Reconciler({
+      store, github: gh,
+      mesh: {
+        enqueue: async () => ({ id: "unused" }), confirm: async () => {},
+        retrySession: () => ({
+          enqueuer: "enq@anima",
+          getJob: async () => ({
+            id: JOB_PRIOR, enqueuer: "enq@anima", type: "revise", slots: 1, state: "expired",
+            target: { repo: work.repo, kind: "pr", number: 41, headSha: baseHead },
+            eligible: ["jade@anima"], excluded: [], workRef: `${work.workId}.${issueDigest12(BODY)}`,
+            expiresAt: clock - 1_000, createdAt: clock - 5_000, claims: [],
+          }) as any,
+          enqueue: async () => {
+            // Claim arrives BEFORE admitStalledRevisionRetry commits revising + revise-dispatched.
+            raceOutcome = await makeHandler(41, work.workId).run(retryClaim);
+            return { id: JOB_RETRY };
+          },
+        }),
+      } as any,
+      config: recCfg, now: () => clock,
+    }).tick();
+
+    expect(raceOutcome).toEqual({ kind: "release" });
+    expect(store.listEvents(work.workId).some((e) => e.kind === "revise-late-report")).toBe(false);
+    expect(store.getWork(work.workId)!.state).toBe("revising");
+
+    // Once admitted, re-claiming the same job succeeds.
+    const afterAdmit = await makeHandler(41, work.workId, () => { prHead = nextHead; }).run(retryClaim);
+    expect(afterAdmit).toEqual({ kind: "report", report: { outcome: "done", evidenceRef: "https://github.com/rfcclub/anima/pull/41" } });
+    expect(store.getWork(work.workId)!.state).toBe("in-review");
+
+    // 2. Interleaved rearm race: claim arrives after port.enqueue() returns, before revise-dispatched is recorded.
+    prHead = baseHead;
+    const wRearm = store.createWork({
+      repo: "rfcclub/anima", issue: 42, approvedDigest: issueDigest12(BODY),
+      config: loadWorkConfig({ author: "jade" }), workId: "wbb11223344",
+    }).work;
+    const rearmRead = readFor(wRearm.branch);
+    mkdirSync(join(wRearm.root, "tree"), { recursive: true });
+    const sRearm = store.reserveSession(wRearm.workId, { jobId: "start-42", claimId: "c-42" });
+    if (!sRearm.ok) throw new Error("rearm reserve failed");
+    store.setStartJob(wRearm.workId, "start-42");
+    store.closeSession(sRearm.session.sessionId, { stopCause: "max_reached", iterations: 1, execMs: 100 });
+    store.recordStop({
+      sessionId: sRearm.session.sessionId, workId: wRearm.workId, adapter: "loop",
+      stopCause: "max_reached", cessation: "proven", cessationCheck: null, head: baseHead,
+      status: "", evidence: "unavailable", trusted: true, interrupted: false,
+    });
+    store.recordPullRequest(wRearm.workId, { number: 42, head: baseHead, url: "https://github.com/rfcclub/anima/pull/42" });
+    store.enqueueOutbox({
+      key: `revise:${wRearm.workId}@${baseHead}`,
+      workId: wRearm.workId, purpose: "revise",
+      payload: { repo: wRearm.repo, number: 42, head: baseHead },
+    });
+    store.completeOutbox(`revise:${wRearm.workId}@${baseHead}`);
+    store.appendEvent(wRearm.workId, "revise-dispatched", { jobId: JOB_PRIOR, head: baseHead, number: 42 });
+    store.setState(wRearm.workId, "blocked", "sessions exhausted (1 of 1 used)");
+
+    const rearmClaim = {
+      worker: "jade",
+      claim: { id: "c-rearm", jobId: JOB_REARM, worker: "jade", state: "active", leaseExpiresAt: 9e12, evidenceRef: null } as any,
+      job: {
+        id: JOB_REARM, type: "revise", workRef: `${wRearm.workId}.${issueDigest12(BODY)}`,
+        target: { repo: wRearm.repo, kind: "pr", number: 42, headSha: baseHead },
+      } as any,
+      jobs: { heartbeat: async () => ({}), release: async () => ({}) } as any,
+    };
+
+    let rearmRaceOut: unknown;
+    await new Reconciler({
+      store, github: makeGh(wRearm, 42), read: rearmRead,
+      mesh: {
+        enqueue: async () => ({ id: "unused" }), confirm: async () => {},
+        retrySession: () => ({
+          enqueuer: "enq@anima",
+          getJob: async () => ({
+            id: JOB_PRIOR, enqueuer: "enq@anima", type: "revise", slots: 1, state: "expired",
+            target: { repo: wRearm.repo, kind: "pr", number: 42, headSha: baseHead },
+            eligible: ["jade@anima"], excluded: [], workRef: `${wRearm.workId}.${issueDigest12(BODY)}`,
+            expiresAt: clock - 1_000, createdAt: clock - 5_000, claims: [],
+          }) as any,
+          enqueue: async () => {
+            // Claim arrives BEFORE store.appendEvent("revise-dispatched", ...) runs.
+            rearmRaceOut = await makeHandler(42, wRearm.workId).run(rearmClaim);
+            return { id: JOB_REARM };
+          },
+        }),
+      } as any,
+      config: recCfg, now: () => clock,
+    }).tick();
+
+    expect(rearmRaceOut).toEqual({ kind: "release" });
+    expect(store.listEvents(wRearm.workId).some((e) => e.kind === "revise-dispatched" && (e.detail as any)?.jobId === JOB_REARM)).toBe(true);
+    const afterRearm = await makeHandler(42, wRearm.workId, () => { prHead = nextHead; }).run(rearmClaim);
+    expect(afterRearm).toEqual({ kind: "report", report: { outcome: "done", evidenceRef: "https://github.com/rfcclub/anima/pull/42" } });
+    expect(store.getWork(wRearm.workId)!.state).toBe("in-review");
+
+    // 3. Unrecorded arbitrary revise job with no revise-dispatched and no pending outbox must be refused (fail closed).
+    prHead = baseHead;
+    const wUnrecorded = store.createWork({
+      repo: "rfcclub/anima", issue: 43, approvedDigest: issueDigest12(BODY),
+      config: loadWorkConfig({ author: "jade" }), workId: "wcc11223344",
+    }).work;
+    mkdirSync(join(wUnrecorded.root, "tree"), { recursive: true });
+    store.recordPullRequest(wUnrecorded.workId, { number: 43, head: baseHead, url: "https://github.com/rfcclub/anima/pull/43" });
+    store.setState(wUnrecorded.workId, "revising");
+
+    let forgedRuns = 0;
+    const forgedOut = await makeHandler(43, wUnrecorded.workId, () => { forgedRuns += 1; }).run({
+      worker: "jade",
+      claim: { id: "c-forged", jobId: JOB_FORGED, worker: "jade", state: "active", leaseExpiresAt: 9e12, evidenceRef: null } as any,
+      job: {
+        id: JOB_FORGED, type: "revise", workRef: `${wUnrecorded.workId}.${issueDigest12(BODY)}`,
+        target: { repo: wUnrecorded.repo, kind: "pr", number: 43, headSha: baseHead },
+      } as any,
+      jobs: { heartbeat: async () => ({}), release: async () => ({}) } as any,
+    });
+    expect(forgedOut).toEqual({ kind: "report", report: { outcome: "failed" } });
+    expect(forgedRuns).toBe(0);
   } finally {
     store.close();
     rmSync(root, { recursive: true, force: true });
