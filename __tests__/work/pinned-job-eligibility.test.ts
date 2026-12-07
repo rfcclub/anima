@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { MeshClaim, MeshJob, MeshJobReport } from "../../src/mesh-jobs/client";
+import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
 import { MeshJobConsumer, type JobsPort } from "../../src/mesh-jobs/consumer";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { buildStartWorkJob, dispatchApprovedIssues, issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
@@ -1059,5 +1059,123 @@ describe("work-pinned-job-eligibility (#716)", () => {
     expect(ran).toEqual([{ worker: "europa", kind: "revise", issue: 711 }]);
     expect(releasedCountBeforeRevise).toBe(64);
     expect(queue.reports.filter((r) => r.jobId.startsWith("job-high-"))).toEqual([]);
+  });
+
+  test("stalled release does not delay selected revise past scan budget, and selected revise lease is revalidated via heartbeat (#793 Rina round 4)", async () => {
+    const body711 = "issue 711";
+    const digest711 = issueDigest(body711);
+    const head = "2".repeat(40);
+
+    const cfgEuropa = loadWorkConfig({ workRoot: join(dir, "works-stall"), author: "europa" });
+    const { work: w711 } = store.createWork({ repo: "rfcclub/anima", issue: 711, approvedDigest: digest711, config: cfgEuropa });
+    store.setState(w711.workId, "running");
+    store.recordPullRequest(w711.workId, { number: 711, head, url: "https://github.com/rfcclub/anima/pull/711" });
+    store.setState(w711.workId, "revising");
+
+    const queue = new RealisticMeshQueue();
+    queue.enqueue({
+      id: "job-stall-start", enqueuer: "europa@anima", type: "start-work",
+      target: { repo: "rfcclub/anima", kind: "issue", number: 990 },
+      slots: 1, expiresAt: 999_999, state: "queued", createdAt: 1,
+      workRef: `w9900000001.${issueDigest("issue 990")}`,
+      eligible: ["europa@anima", "maria@anima"],
+      priority: 100,
+    } as MeshJob & { eligible: string[] | null; priority: number });
+    queue.enqueue({
+      id: "job-711-revise-stall", enqueuer: "europa@anima", type: "revise",
+      target: { repo: "rfcclub/anima", kind: "pr", number: 711, headSha: head },
+      slots: 1, expiresAt: 999_999, state: "queued", createdAt: 2,
+      workRef: `${w711.workId}.${digest711}`,
+      eligible: ["europa@anima"],
+      priority: 0,
+    } as MeshJob & { eligible: string[] | null; priority: number });
+
+    const basePort = queue.portFor("europa@anima");
+    const heartbeats: string[] = [];
+    const stalledReleasePort: JobsPort = {
+      ...basePort,
+      release: (claimId) => claimId === "claim-1" ? new Promise<MeshClaim>(() => {}) : basePort.release!(claimId),
+      heartbeat: async (claimId) => {
+        heartbeats.push(claimId);
+        return basePort.heartbeat(claimId);
+      },
+    };
+
+    const ran: Array<{ worker: string; kind: string; issue: number }> = [];
+    const executor: Executor = {
+      ready: async () => ({ ok: true }),
+      runSession: async (input): Promise<ExecutionResult> => {
+        ran.push({ worker: input.work.author, kind: input.kind, issue: input.work.issue });
+        return { stopCause: "max_reached", iterations: 1, execMs: 10, finalText: "progress", outputChars: 8 };
+      },
+    };
+    const handler = createWorkHandler({
+      store,
+      executor,
+      github: {
+        issue: async (_repo, n) => ({ title: `Issue ${n}`, body: n === 711 ? body711 : `issue ${n}` }),
+        pullRequest: async () => ({ headSha: head, state: "open", merged: false, title: "PR 711", body: "Fixes #711", author: "europa[bot]" }),
+        diff: async () => "",
+        reviews: async () => [],
+      },
+      config: cfgEuropa,
+      authors: ["maria"],
+      heartbeatMs: 150,
+    });
+
+    const consumer = new MeshJobConsumer({
+      workers: [{ agent: "europa", jobs: stalledReleasePort }],
+      github: { issue: async () => ({ title: "", body: "" }), pullRequest: async () => { throw new Error("unused"); }, diff: async () => "", reviews: async () => [] },
+      runTurn: async () => {},
+      heartbeatMs: 150,
+      turnTimeoutMs: 5_000,
+      work: handler,
+    });
+
+    const t0 = Date.now();
+    await consumer.tick();
+    const dt = Date.now() - t0;
+
+    expect(dt).toBeLessThan(800);
+    expect(heartbeats.length).toBeGreaterThanOrEqual(1);
+    expect(ran).toEqual([{ worker: "europa", kind: "revise", issue: 711 }]);
+
+    // If revalidation heartbeat fails with LeaseLostError, the stale revise must NOT execute.
+    const queue2 = new RealisticMeshQueue();
+    queue2.enqueue({
+      id: "job-stall-start-2", enqueuer: "europa@anima", type: "start-work",
+      target: { repo: "rfcclub/anima", kind: "issue", number: 991 },
+      slots: 1, expiresAt: 999_999, state: "queued", createdAt: 1,
+      workRef: `w9910000001.${issueDigest("issue 991")}`,
+      eligible: ["europa@anima", "maria@anima"],
+      priority: 100,
+    } as MeshJob & { eligible: string[] | null; priority: number });
+    queue2.enqueue({
+      id: "job-711-revise-lost", enqueuer: "europa@anima", type: "revise",
+      target: { repo: "rfcclub/anima", kind: "pr", number: 711, headSha: head },
+      slots: 1, expiresAt: 999_999, state: "queued", createdAt: 2,
+      workRef: `${w711.workId}.${digest711}`,
+      eligible: ["europa@anima"],
+      priority: 0,
+    } as MeshJob & { eligible: string[] | null; priority: number });
+    const basePort2 = queue2.portFor("europa@anima");
+    const lostHbPort: JobsPort = {
+      ...basePort2,
+      heartbeat: async () => { throw new LeaseLostError(409, "lease-lost"); },
+    };
+    const ran2: unknown[] = [];
+    const consumer2 = new MeshJobConsumer({
+      workers: [{ agent: "europa", jobs: lostHbPort }],
+      github: { issue: async () => ({ title: "", body: "" }), pullRequest: async () => { throw new Error("unused"); }, diff: async () => "", reviews: async () => [] },
+      runTurn: async () => {},
+      heartbeatMs: 150,
+      turnTimeoutMs: 5_000,
+      work: {
+        shouldDefer: (_w, job) => job.type === "start-work",
+        run: async () => { ran2.push("ran"); return { kind: "report", report: { outcome: "done", evidenceRef: "u" } }; },
+      },
+    });
+    await consumer2.tick();
+    expect(ran2).toEqual([]);
   });
 });

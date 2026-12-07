@@ -44,12 +44,16 @@ export class MeshJobsOfflineError extends Error {
   constructor() { super("mesh jobs worker is not online in Mesh"); }
 }
 
+/** Conservative per-request application timeout so stalled gateway calls cannot hang a worker tick. */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+
 export class MeshJobsClient {
   constructor(
     private readonly gatewayUrl: string,
     /** The agent's current mesh credential, read on every call; it changes after a rejoin (rfcclub/anima#103). */
     private readonly capability: () => string | null,
     private readonly fetchImpl: typeof fetch = fetch,
+    private readonly requestTimeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
   ) {}
 
   async pending(): Promise<number> {
@@ -92,15 +96,23 @@ export class MeshJobsClient {
     if (!capability) throw new MeshJobsOfflineError();
     const headers: Record<string, string> = { authorization: `Bearer ${capability}` };
     if (body !== undefined) headers["content-type"] = "application/json";
-    const response = await this.fetchImpl(`${this.gatewayUrl}${path}`, {
-      method,
-      headers,
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-    if (response.status === 204) return null;
-    if (response.ok) return response.json();
-    const detail = (await response.text().catch(() => "")).slice(0, 200).split(capability).join("[redacted]");
-    if (response.status === 409) throw new LeaseLostError(409, detail);
-    throw new MeshJobsHttpError(response.status, detail);
+    const bounded = Number.isFinite(this.requestTimeoutMs) && this.requestTimeoutMs > 0;
+    const controller = bounded ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), this.requestTimeoutMs) : null;
+    try {
+      const response = await this.fetchImpl(`${this.gatewayUrl}${path}`, {
+        method,
+        headers,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (response.status === 204) return null;
+      if (response.ok) return response.json();
+      const detail = (await response.text().catch(() => "")).slice(0, 200).split(capability).join("[redacted]");
+      if (response.status === 409) throw new LeaseLostError(409, detail);
+      throw new MeshJobsHttpError(response.status, detail);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 }

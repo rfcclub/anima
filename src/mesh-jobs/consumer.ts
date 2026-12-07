@@ -177,41 +177,80 @@ export class MeshJobConsumer {
     // Track any newly acquired claim until ownership passes to `deferred` or `runLoadedClaim`,
     // so an unexpected throw (e.g. SQLite error inside `shouldDefer`) never leaks an active claim.
     let inFlightClaim: MeshClaim | null = null;
-    const scanStart = this.now();
-    // Bound deferred lookahead by wall time (<= one heartbeat, max 5 s) plus the seenJobIds duplicate guard
-    // rather than a fixed job-count cap, so a large burst of higher-priority start-work jobs never strands a
-    // pinned revise behind them while held claims stay well under lease expiry. If the wall-clock budget is
-    // exhausted, held claims are released, the cap is logged, and the worker backs off.
+    // Use a monotonic clock in production (and the injected clock in tests) for bounded lookahead.
+    const monoNow = this.options.now ? this.now : () => performance.now();
+    const scanStart = monoNow();
+    // Bounded lookahead (<= one heartbeat, max 5 s): skips higher-priority new-issue start-work jobs up to
+    // the wall-clock deadline so held deferred claims stay well under lease expiry. This does NOT eliminate
+    // starvation if the priority prefix exceeds the budget: exhausting the budget releases the prefix and
+    // backs off, so a later tick can revisit the same prefix until drained or filtered gateway-side.
     const scanBudgetMs = Math.max(1, Math.min(this.options.heartbeatMs, 5_000));
-    const releaseDeferred = async (applyCooldown: boolean): Promise<void> => {
-      if (deferred.length === 0) return;
+    const scanDeadline = scanStart + scanBudgetMs;
+    const withDeadline = async <T>(promise: Promise<T>, ms: number): Promise<{ ok: true; value: T } | { ok: false }> => {
+      if (ms <= 0) return { ok: false };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          promise.then((value) => ({ ok: true as const, value })),
+          new Promise<{ ok: false }>((resolve) => {
+            timer = setTimeout(() => resolve({ ok: false }), ms);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    const releaseOne = async (c: MeshClaim): Promise<void> => {
+      try {
+        if (worker.jobs.release) await worker.jobs.release(c.id);
+        else await worker.jobs.report(c.id, { outcome: "failed" });
+        this.log("info", "mesh job claim handed back", { agent: worker.agent, claimId: c.id });
+      } catch (error) {
+        if (error instanceof LeaseLostError) return;
+        this.log("error", "mesh job release failed", { agent: worker.agent, claimId: c.id, error: errorText(error) });
+      }
+    };
+    const releaseDeferred = async (applyCooldown: boolean): Promise<number> => {
+      if (deferred.length === 0) return 0;
       const claims = deferred.splice(0);
       if (applyCooldown) {
         this.cooldownUntil.set(worker.agent, this.now() + (this.options.releaseBackoffMs ?? 30_000));
       }
-      for (const c of claims) {
-        try {
-          if (worker.jobs.release) await worker.jobs.release(c.id);
-          else await worker.jobs.report(c.id, { outcome: "failed" });
-          this.log("info", "mesh job claim handed back", { agent: worker.agent, claimId: c.id });
-        } catch (error) {
-          if (error instanceof LeaseLostError) continue;
-          this.log("error", "mesh job release failed", { agent: worker.agent, claimId: c.id, error: errorText(error) });
-        }
-      }
+      // Release in parallel with a bounded deadline so a stalled handback cannot delay a selected revise
+      // past the lookahead budget; any unfinished release falls back to gateway lease expiry.
+      const handbackMs = Math.max(50, Math.min(scanBudgetMs, 2_000));
+      await withDeadline(Promise.allSettled(claims.map((c) => releaseOne(c))), handbackMs);
+      return claims.length;
     };
     try {
       for (;;) {
-        if (deferred.length > 0 && this.now() - scanStart >= scanBudgetMs) {
-          this.log("info", "mesh job defer scan cap reached", { agent: worker.agent, deferred: deferred.length, elapsedMs: this.now() - scanStart });
+        const remaining = scanDeadline - monoNow();
+        if (deferred.length > 0 && remaining <= 0) {
+          this.log("info", "mesh job defer scan cap reached", { agent: worker.agent, deferred: deferred.length, elapsedMs: monoNow() - scanStart });
           await releaseDeferred(true);
           return;
         }
-        if ((await worker.jobs.pending()) <= 0) {
+        const pendingRes = deferred.length > 0
+          ? await withDeadline(worker.jobs.pending(), remaining)
+          : { ok: true as const, value: await worker.jobs.pending() };
+        if (!pendingRes.ok || pendingRes.value <= 0) {
+          if (!pendingRes.ok) this.log("info", "mesh job defer scan timed out on pending", { agent: worker.agent, deferred: deferred.length });
           await releaseDeferred(true);
           return;
         }
-        const claim = await worker.jobs.claim();
+        const claimPromise = worker.jobs.claim();
+        const claimRes = deferred.length > 0
+          ? await withDeadline(claimPromise, scanDeadline - monoNow())
+          : { ok: true as const, value: await claimPromise };
+        if (!claimRes.ok) {
+          // If the claim succeeded server-side after client timeout, release it best-effort when it arrives;
+          // otherwise its slot expires at the gateway lease deadline.
+          void claimPromise.then((late) => { if (late) void releaseOne(late); }, () => {});
+          this.log("info", "mesh job defer scan timed out on claim", { agent: worker.agent, deferred: deferred.length });
+          await releaseDeferred(true);
+          return;
+        }
+        const claim = claimRes.value;
         if (!claim) {
           await releaseDeferred(true);
           return;
@@ -221,7 +260,17 @@ export class MeshJobConsumer {
         this.log("info", "mesh job claimed", { agent: worker.agent, jobId: claim.jobId, claimId: claim.id });
         let job: MeshJob;
         try {
-          job = await worker.jobs.getJob(claim.jobId);
+          const jobRes = deferred.length > 0
+            ? await withDeadline(worker.jobs.getJob(claim.jobId), scanDeadline - monoNow())
+            : { ok: true as const, value: await worker.jobs.getJob(claim.jobId) };
+          if (!jobRes.ok) {
+            inFlightClaim = null;
+            deferred.push(claim);
+            this.log("info", "mesh job defer scan timed out on getJob", { agent: worker.agent, deferred: deferred.length });
+            await releaseDeferred(true);
+            return;
+          }
+          job = jobRes.value;
         } catch (error) {
           inFlightClaim = null;
           await releaseDeferred(false);
@@ -261,7 +310,26 @@ export class MeshJobConsumer {
           }
         }
         inFlightClaim = null;
-        await releaseDeferred(false);
+        const releasedCount = await releaseDeferred(false);
+        if (releasedCount > 0) {
+          // Revalidate the selected claim's lease after deferred handback before executing.
+          try {
+            const hbRes = await withDeadline(worker.jobs.heartbeat(claim.id), Math.max(50, Math.min(scanBudgetMs, 2_000)));
+            if (!hbRes.ok) {
+              this.log("error", "mesh job lease revalidation timed out", { agent: worker.agent, claimId: claim.id });
+              await releaseOne(claim);
+              return;
+            }
+          } catch (error) {
+            if (error instanceof LeaseLostError) {
+              this.log("info", "mesh job lease lost during revalidation", { agent: worker.agent, claimId: claim.id });
+              return;
+            }
+            this.log("error", "mesh job lease revalidation failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
+            await releaseOne(claim);
+            return;
+          }
+        }
         const retryNext = await this.runLoadedClaim(worker, claim, job, claimedAt);
         if (!retryNext || seenJobIds.has(claim.jobId)) return;
         seenJobIds.add(claim.jobId);

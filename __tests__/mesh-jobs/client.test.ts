@@ -79,4 +79,15 @@ describe("MeshJobsClient", () => {
     await expect(offline.pending()).rejects.toBeInstanceOf(MeshJobsOfflineError);
     expect(seen).toEqual([]);
   });
+
+  test("aborts a stalled gateway request when requestTimeoutMs expires (#793)", async () => {
+    const stalledFetch: typeof fetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("request aborted")));
+      })) as unknown as typeof fetch;
+    const bounded = new MeshJobsClient("http://127.0.0.1:1", () => CAP, stalledFetch, 50);
+    const t0 = Date.now();
+    await expect(bounded.pending()).rejects.toThrow(/aborted/i);
+    expect(Date.now() - t0).toBeLessThan(1_000);
+  });
 });
