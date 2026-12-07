@@ -118,12 +118,14 @@ async function reconcileLabel(
     authorLogin: issue.author, comments, reviewers: actors, revision,
   });
   if (decision.action === "apply") {
-    await port.addLabel(issue.number, options.label);
     // The marker records which revision the label was applied for, so a later edit can tell a workflow label from
-    // the owner's own and withdraw only its own.
+    // the owner's own and withdraw only its own. It is written before the label: a run that stops in between leaves
+    // provenance with no label, which the next run simply applies, rather than a label with no transition, which
+    // would read as the owner's own and never be withdrawn (#780 review).
     await port.createComment(issue.number, `Approved by ${decision.approvers.map((login) => `@${login}`).join(" and ")}:`
       + ` this revision has ${INTENT_QUORUM} independent reviewer approvals and is now the approved intent of record.`
       + `\n\n${appliedLabelMarker(revision)}`);
+    await port.addLabel(issue.number, options.label);
     steps.push({ step: "apply", issue: issue.number });
     return;
   }

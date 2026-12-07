@@ -1046,8 +1046,10 @@ describe("intent review dispatch", () => {
     expect(count).toBe(0);
     expect(enqueued).toHaveLength(0);
     expect(errors).toEqual([]);
-    // The approved intent never even reaches the review decision: the label alone already says it is done.
-    expect(calls.filter((args) => args[0] !== "issue")).toEqual([]);
+    // The approved intent never even reaches the review decision: the approval label removes it from the intent
+    // poll, so its comments are never read for a decision. Asserting the per-issue read rather than the whole call
+    // shape keeps this about the approved label, not about which unrelated reads a poll happens to make (#780).
+    expect(calls.filter((args) => args[0] === "api" && String(args[1] ?? "").includes("/issues/7/comments"))).toEqual([]);
   });
 
   test("caps intent-review jobs per poll and honors the cutoff", async () => {

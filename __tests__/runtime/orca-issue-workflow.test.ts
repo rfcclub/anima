@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 import {
+  appliedLabelMarker,
   approvalMarker,
   APPROVAL_BOX_MARKER,
   INTENT_QUORUM,
@@ -213,6 +214,43 @@ describe("orca issue workflow: an edit after approval", () => {
     expect(again.some((step) => step.step === "apply")).toBe(false);
     expect(port.writes.length).toBe(writes);
     expect(port.labels).toContain(LABEL);
+  });
+
+  test("the label is applied only after its provenance is recorded, so an interrupted run leaves no owner-like label", async () => {
+    // Writing the label first leaves a label with no workflow transition for this revision if the comment write
+    // fails; the next run would read that as the owner's own label and never withdraw it (#780 review). The
+    // provenance comes first, and the next run finishes the apply because the label is not on yet.
+    const issue = issueOf();
+    const revision = revisionOf(issue);
+    const approving = [approvalOf(revision, "cleo-gotako[bot]"), approvalOf(revision, "pia-gotako[bot]")];
+    const port = new FakePort(issue, approving);
+    // The run stops between the provenance record and the label write.
+    port.addLabel = async () => { throw new Error("interrupted before the label"); };
+    await expect(runOrcaIssue(port, opened(), OPTIONS)).rejects.toThrow();
+    // Provenance is on the issue even though the label was never applied.
+    expect(port.commentsList.some((comment) => comment.body.includes(appliedLabelMarker(revision)))).toBe(true);
+    expect(port.labels).not.toContain(LABEL);
+    // The next run sees the record and applies the label it covers.
+    const fresh = new FakePort(issue, port.commentsList);
+    const steps = await runOrcaIssue(fresh, opened(), OPTIONS);
+    expect(steps.some((step) => step.step === "apply")).toBe(true);
+    expect(fresh.labels).toContain(LABEL);
+  });
+
+  test("the provenance comment is written before the label in a single run", async () => {
+    const issue = issueOf();
+    const revision = revisionOf(issue);
+    const port = new FakePort(issue, [approvalOf(revision, "cleo-gotako[bot]"), approvalOf(revision, "pia-gotako[bot]")]);
+    const order: string[] = [];
+    const create = port.createComment.bind(port);
+    port.createComment = async (number: number, body: string) => {
+      if (body.includes(appliedLabelMarker(revision))) order.push("provenance");
+      await create(number, body);
+    };
+    const add = port.addLabel.bind(port);
+    port.addLabel = async (number: number, label: string) => { order.push(`label:${label}`); await add(number, label); };
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(order).toEqual(["provenance", `label:${LABEL}`]);
   });
 
   test("a label the owner applied by hand is never withdrawn by the workflow", async () => {
