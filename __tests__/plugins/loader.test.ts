@@ -104,6 +104,9 @@ test("[AC-1] returns no-op on empty enabled list and loads valid plugin with can
     expect(plugin.resolvedPluginDir).toBe(realpathSync(join(root, "hello-tool")));
     expect(plugin.resolvedEntrypoint).toBe(realpathSync(join(root, "hello-tool", "bin", "run.sh")));
     expect(plugin.resolvedEntrypoint.startsWith(plugin.resolvedPluginDir + sep)).toBe(true);
+    expect(Object.getPrototypeOf(plugin.manifest)).toBe(Object.prototype);
+    expect(Object.getPrototypeOf(plugin.manifest.tools[0]!.parameters)).toBe(Object.prototype);
+    expect(Object.getPrototypeOf(plugin.manifest.tools[0]!.parameters.properties)).toBe(Object.prototype);
     expect(existsSync(marker)).toBe(false);
   });
 
@@ -139,8 +142,16 @@ test("[AC-1] returns no-op on empty enabled list and loads valid plugin with can
     writePlugin(root, "mismatch-id", { manifest: { ...validBase("other-id") } });
     writePlugin(root, "bad-tool-name", { manifest: { ...validBase("bad-tool-name"), tools: [makeTool("Bad-Tool")] } });
     writePlugin(root, "net-cap", { manifest: { ...validBase("net-cap"), capabilities: ["network"] } });
+    const rawPropManifest = (id: string, propName: string) =>
+      `{"id":"${id}","version":"1.0.0","entrypoint":"bin/run.sh","tools":[{"name":"safe_tool","description":"ok","parameters":{"type":"object","properties":{"${propName}":{"type":"string"}}}}],"capabilities":["workTreeRead"]}`;
+    writePlugin(root, "proto-prop", { manifest: rawPropManifest("proto-prop", "__proto__") });
+    writePlugin(root, "ctor-prop", { manifest: rawPropManifest("ctor-prop", "constructor") });
+    writePlugin(root, "prototype-prop", { manifest: rawPropManifest("prototype-prop", "prototype") });
 
-    const enabled = ["oversized", "sym-manifest", "bad-json", "unknown-top", "unknown-tool", "unknown-schema", "mismatch-id", "bad-tool-name", "net-cap", "../escape-id"];
+    const enabled = [
+      "oversized", "sym-manifest", "bad-json", "unknown-top", "unknown-tool", "unknown-schema",
+      "mismatch-id", "bad-tool-name", "net-cap", "proto-prop", "ctor-prop", "prototype-prop", "../escape-id",
+    ];
     const logs: Array<{ pluginId: string; reason: string; detail?: string }> = [];
     const res = loadEnabledPlugins({ pluginsDir: root, enabled, grantedCapabilities: ["workTreeRead"], log: (e) => logs.push(e) });
 
@@ -150,6 +161,9 @@ test("[AC-1] returns no-op on empty enabled list and loads valid plugin with can
     expect(logs.find((l) => l.pluginId === "oversized")?.reason).toBe("manifest-too-large");
     expect(logs.find((l) => l.pluginId === "sym-manifest")?.reason).toBe("manifest-symlink");
     expect(logs.find((l) => l.pluginId === "net-cap")?.detail).toBe("invalid-capability");
+    for (const badId of ["proto-prop", "ctor-prop", "prototype-prop"]) {
+      expect(logs.find((l) => l.pluginId === badId)).toEqual({ pluginId: badId, reason: "invalid-manifest", detail: "invalid-parameters" });
+    }
     const serialized = JSON.stringify(logs);
     expect(serialized).not.toContain(root);
     expect(serialized).not.toContain(outside);

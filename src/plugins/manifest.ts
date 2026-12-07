@@ -13,6 +13,7 @@ const TOOL_KEYS = new Set(["name", "description", "parameters"]);
 const PARAM_KEYS = new Set(["type", "properties", "required"]);
 const PROP_KEYS = new Set(["type", "description"]);
 const PROP_TYPES = new Set(["string", "number", "boolean"]);
+const FORBIDDEN_PROP_NAMES = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface PluginToolPropertySchema { readonly type: "string" | "number" | "boolean"; readonly description?: string; }
 export interface PluginToolParametersSchema { readonly type: "object"; readonly properties: Readonly<Record<string, PluginToolPropertySchema>>; readonly required?: readonly string[]; }
@@ -37,12 +38,13 @@ function parseParameters(v: unknown): PluginToolParametersSchema | ManifestError
   if (entries.length > 16) return "invalid-parameters";
   const properties: Record<string, PluginToolPropertySchema> = {};
   for (const [k, prop] of entries) {
-    if (!PROP_NAME_RE.test(k) || !isPlain(prop)) return "invalid-parameters";
+    if (!PROP_NAME_RE.test(k) || FORBIDDEN_PROP_NAMES.has(k) || !isPlain(prop)) return "invalid-parameters";
     if (hasUnknown(prop, PROP_KEYS)) return "unknown-key";
     if (typeof prop.type !== "string" || !PROP_TYPES.has(prop.type)) return "invalid-parameters";
     if (prop.description !== undefined && !validStr(prop.description, 256)) return "invalid-parameters";
     const type = prop.type as PluginToolPropertySchema["type"];
-    properties[k] = prop.description === undefined ? { type } : { type, description: prop.description };
+    const schema = prop.description === undefined ? { type } : { type, description: prop.description };
+    Object.defineProperty(properties, k, { value: schema, enumerable: true, configurable: true, writable: true });
   }
   if (v.required === undefined) return { type: "object", properties };
   if (!Array.isArray(v.required) || v.required.length > entries.length) return "invalid-parameters";

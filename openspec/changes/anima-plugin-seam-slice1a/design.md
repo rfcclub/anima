@@ -14,7 +14,7 @@
    - Keeps open owner questions from `#415` (where plugins live on disk and who may enable them) strictly as caller parameters (`pluginsDir`, `enabled`, `grantedCapabilities`, `reservedTools`, `log`).
    - When `enabled` is empty, returns `{ loaded: [], skipped: [] }` immediately as a no-op.
    - Resolves `pluginsDir` via `realpathSync`, validates each enabled ID before touching disk, verifies `realpathSync(pluginDir)` is strictly inside `realpathSync(pluginsDir)`, rejects symlink/non-regular/oversized `manifest.json` via `lstatSync` before reading, parses via `parsePluginManifest`, checks capability grant subset (`grantedCapabilities`), resolves `realpathSync(join(resolvedPluginDir, manifest.entrypoint))` strictly inside `resolvedPluginDir` with regular-file and `X_OK` checks, and rejects tool collisions against `reservedTools` or previously loaded plugins.
-   - Returns immutable canonical `resolvedPluginDir` and `resolvedEntrypoint` on each `LoadedPlugin` so Slice 1b invokes the already-verified path without re-resolving (no TOCTOU).
+   - Returns immutable canonical `resolvedPluginDir` and `resolvedEntrypoint` on each `LoadedPlugin` so Slice 1b receives the resolved path directly. Note that `lstatSync(manifest.json)` followed by `readFileSync` is not atomic, and the pinned `resolvedEntrypoint` can still change content between load time and Slice 1b execution; Slice 1b must verify before exec (open by fd and compare `dev`/`ino`/`mtime`, or re-resolve and compare). Because the plugin directory is operator-controlled, this startup-time check is acceptable for Slice 1a.
    - Executes nothing in Slice 1a. Every skip log carries only `{ pluginId, reason, detail? }` with static reason codes and safe tokens (no absolute paths and no raw manifest contents).
 
 ## Comparison with Closed PR #572 (`895f13bf`)
@@ -30,7 +30,7 @@
 
 ## Slice 1 Budget and Criteria Accounting
 
-- **Production budget**: `#415` caps Slice 1 at **5 production files / ~300 lines**. Slice 1a uses **2 production files** (`src/plugins/manifest.ts` at 93 lines and `src/plugins/loader.ts` at 101 lines; 194 production lines total), leaving Slice 1b up to **3 production files** and **~106 lines** for the sandboxed plugin runner, `src/work/tools.ts` / `executor.ts` wiring, and test plugin.
+- **Production budget**: `#415` caps Slice 1 at **5 production files / ~300 lines**. Slice 1a uses **2 production files** (`src/plugins/manifest.ts` at 95 lines and `src/plugins/loader.ts` at 101 lines; 196 production lines total), leaving Slice 1b up to **3 production files** and **~104 lines** for the sandboxed plugin runner, `src/work/tools.ts` / `executor.ts` wiring, and test plugin.
 - **Success criteria status**: Slice 1a satisfies **SC-3** (ungranted or invalid plugin is skipped with a logged reason while startup succeeds) and the **empty-enabled no-op part of SC-1**. **SC-2** (sandboxed execution of a valid plugin tool), **SC-4** (runtime sandbox denial of undeclared writes/network/host state), and work-loop wiring for SC-1 are explicitly deferred to Slice 1b.
 
 ## Rollback Plan
