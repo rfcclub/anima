@@ -411,6 +411,24 @@ test("[AC-4] excludes semantic failures from learning even when an extra unknown
 
   expect(table.list()).toHaveLength(0);
   expect(wrapped.snapshotMetrics().semanticExcluded).toBeGreaterThanOrEqual(3);
+
+  // Valid command printing "[exit code 0]" must NOT bump semanticExcluded (plain LoopHostTools).
+  const okZeroStore = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const { tools: okZeroTools } = makeFakeTools({ onExecute: () => "done\n[exit code 0]" });
+  const wrappedOkZero = mod.wrapToolsWithArgRepairs(okZeroTools, { store: okZeroStore, workTree: "/work/tree" });
+  await wrappedOkZero.execute({ id: "s5", name: "bash", arguments: JSON.stringify({ command: "echo '[exit code 0]'" }) });
+  expect(wrappedOkZero.snapshotMetrics().semanticExcluded).toBe(0);
+
+  // When executeWithOutcome reports ok:true, skip semantic text scanning even if stdout contains error-like text.
+  const oobOkStore = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const oobOkTools = {
+    definitions: SAMPLE_DEFS,
+    async execute(call: ProviderToolCall) { return (await this.executeWithOutcome(call)).text; },
+    async executeWithOutcome(_call: ProviderToolCall) { return { text: "log: ENOENT TypeError [exit code 3]", ok: true }; },
+  };
+  const wrappedOobOk = mod.wrapToolsWithArgRepairs(oobOkTools, { store: oobOkStore, workTree: "/work/tree" });
+  await wrappedOobOk.execute({ id: "s6", name: "bash", arguments: JSON.stringify({ command: "grep ENOENT app.log" }) });
+  expect(wrappedOobOk.snapshotMetrics().semanticExcluded).toBe(0);
 });
 
 test("[AC-5] invalidates stored repairs when tool schema digest changes", async () => {

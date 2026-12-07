@@ -620,7 +620,7 @@ function isToolCallSuccess(result: string): boolean {
 function isSemanticFailure(result: string): boolean {
   if (/policy violation/i.test(result)) return true;
   if (/old_string not found/i.test(result)) return true;
-  if (/\[exit code \d+\]|\[timed out |\[aborted:/i.test(result)) return true;
+  if (/\[exit code [1-9]\d*\]|\[timed out |\[aborted:/i.test(result)) return true;
   if (/\b(?:EACCES|EPERM|ENOENT|SyntaxError|TypeError|ReferenceError)\b/.test(result)) return true;
   if (/no such file or directory/i.test(result)) return true;
   return false;
@@ -808,7 +808,14 @@ export function wrapToolsWithArgRepairs(tools: RepairableHostTools, opts: WrapAr
       }
     }
 
-    const result = await tools.execute(call, signal);
+    let result: string;
+    if (tools.executeWithOutcome) {
+      const outcome = await tools.executeWithOutcome(call, signal);
+      result = outcome.text;
+      if (outcome.ok) return result;
+    } else {
+      result = await tools.execute(call, signal);
+    }
 
     if (check.defect && matchesShapeRejection(call.name, result, check.defect)) {
       if (failedFingerprints.has(check.defect.fingerprint)) {
