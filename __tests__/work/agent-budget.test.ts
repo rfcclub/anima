@@ -496,3 +496,17 @@ describe("a session never spends past the balance it holds (#776 review)", () =>
     }
   });
 });
+
+describe("a work never has two open budget requests (#776 review)", () => {
+  test("a second request for a work whose request is still pending returns that request", () => {
+    const workId = newWork("wbudget00044");
+    const first = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "commit abc", left: "tests", head: HEAD } });
+    // The lane files one request per waiting work; the public API must not open a second one behind it.
+    const second = store.requestBudget({ workId, agent: "finn", requestedMs: 30 * 60_000,
+      evidence: { done: "commit abc", left: "tests", head: HEAD } });
+    expect(second.requestId).toBe(first.requestId);
+    expect(store.listBudgetRequests("finn")).toHaveLength(1);
+    expect(store.listBudgetRequests("finn")[0]).toMatchObject({ workId, status: "pending" });
+  });
+});

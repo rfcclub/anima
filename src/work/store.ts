@@ -957,21 +957,33 @@ export class WorkStore {
     return this.fileBudgetRequest(this.mustGet(workId), evidence, estimateMs);
   }
 
-  /** Files a budget request with the evidence the agent collected (what is done, what is left, the head it stopped on). */
+  /**
+   * Files a budget request with the evidence the agent collected (what is done, what is left, the head it stopped on).
+   *
+   * One work never has two open requests: while one is pending the same row is returned, exactly as the refusal path
+   * does, so a caller cannot file a second request behind a decision still waiting (rfcclub/anima#776 review). The
+   * read and the insert share a transaction, so two callers at once cannot both find the work open.
+   */
   requestBudget(input: { workId: string; agent: string; requestedMs: number; evidence: BudgetEvidence }): BudgetRequest {
     const w = this.mustGet(input.workId);
     if (w.author !== input.agent) throw new Error(`budget request refused: ${input.agent} does not carry ${input.workId}`);
     if (!Number.isSafeInteger(input.requestedMs) || input.requestedMs <= 0) {
       throw new RangeError(`budget request amount must be a positive integer, got ${String(input.requestedMs)}`);
     }
-    const requestId = id("br");
-    this.db.run(
-      `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)`,
-      [requestId, input.workId, input.agent, input.requestedMs, JSON.stringify(redact(input.evidence)), this.stamp()],
-    );
-    this.writeEvent(input.workId, "budget-requested", { requestId, agent: input.agent, requestedMs: input.requestedMs });
-    return this.getBudgetRequest(requestId)!;
+    return this.db.transaction((): BudgetRequest => {
+      const open = this.db.query(
+        "SELECT * FROM budget_requests WHERE work_id = ? AND status = 'pending' ORDER BY filed_at, rowid LIMIT 1",
+      ).get(input.workId) as Row | null;
+      if (open) return this.toBudgetRequest(open);
+      const requestId = id("br");
+      this.db.run(
+        `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)`,
+        [requestId, input.workId, input.agent, input.requestedMs, JSON.stringify(redact(input.evidence)), this.stamp()],
+      );
+      this.writeEvent(input.workId, "budget-requested", { requestId, agent: input.agent, requestedMs: input.requestedMs });
+      return this.getBudgetRequest(requestId)!;
+    }).immediate();
   }
 
   /**

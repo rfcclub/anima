@@ -367,6 +367,15 @@ export class Reconciler {
       if (inserted) {
         store.setState(work.workId, "revising");
         store.appendEvent(work.workId, "changes-requested", { head: pr.headSha, reviews: live.map((r) => r.id) });
+      } else if (work.state === "in-review") {
+        // The revise row for this head already exists (an earlier round left it dispatched, or a lifted allowance
+        // block came back watched). A revision is due, so the work must be reservable again: `in-review` alone is not
+        // a state a session may be reserved in, and a job already queued for this head would wait for ever
+        // (rfcclub/anima#776 review).
+        store.setState(work.workId, "revising");
+        store.appendEvent(work.workId, "changes-requested", {
+          head: pr.headSha, reviews: live.map((r) => r.id), outboxKey: key,
+        });
       } else if (work.state === "revising") {
         await this.settleUnrunnableRevision(work, pr, "blocked");
       }

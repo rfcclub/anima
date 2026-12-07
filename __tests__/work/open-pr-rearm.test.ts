@@ -833,3 +833,46 @@ describe("a legacy allowance block on a work with an open pull request (#776 rev
     expect(enqueued).toEqual([]);
   });
 });
+
+describe("a lifted legacy allowance block keeps the work runnable (#776 review)", () => {
+  /**
+   * The block is lifted with no standing review, so the work is watched again rather than revised. A change request
+   * that arrives afterwards must still reach its author: the revise job the reconciler enqueues has to reserve a
+   * session on the work it belongs to, whatever state the lift left it in.
+   */
+  test("a revise job enqueued after a lift can still reserve its session", async () => {
+    legacyAllowanceBlock();
+    const { github, mesh, reconciler } = make();
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("in-review");
+
+    // A review now asks for changes on the head the lift left the work on.
+    clock += 60_000;
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("revising");
+    const revise = mesh.jobs("revise");
+    expect(revise.length).toBe(1);
+    // The queued job is the one that will run; its reservation must be admitted, or the work waits for ever.
+    const reserved = store.reserveSession(workId,
+      { jobId: "revise-job", claimId: "revise-claim" }, undefined, 0, "revise");
+    expect(reserved.ok).toBe(true);
+  });
+
+  test("a revise job already queued for the head is still admitted after the lift", async () => {
+    // The revise row for this head is already in the outbox when the block is lifted (a round left it done), so the
+    // reconciler cannot insert another row and leaves the state as the lift left it. That queued job must run.
+    legacyAllowanceBlock();
+    store.enqueueOutbox({ key: `revise:${workId}@${HEAD1}`, workId, purpose: "revise",
+      payload: { repo: pr().repo, number: 12, head: HEAD1 } });
+    store.appendEvent(workId, "revise-dispatched", { jobId: "queued-job", head: HEAD1, number: 12 });
+    const { github, reconciler } = make();
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("in-review");
+    github.reviewList = [review()];
+    await reconciler.tick();
+    const reserved = store.reserveSession(workId,
+      { jobId: "queued-job", claimId: "queued-claim" }, undefined, 0, "revise");
+    expect(reserved.ok).toBe(true);
+  });
+});
