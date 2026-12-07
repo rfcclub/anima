@@ -135,15 +135,19 @@ export class MeshJobsClient {
       if (response.ok) {
         return await (abortRace ? Promise.race([response.json(), abortRace]) : response.json());
       }
-      let rawText = "";
-      try {
-        rawText = await (abortRace ? Promise.race([response.text().catch(() => ""), abortRace]) : response.text().catch(() => ""));
-      } catch {
-        // Optional error body timed out after status headers arrived: preserve HTTP status classification.
-        rawText = "";
+      if (response.status === 409) {
+        let rawText = "";
+        try {
+          rawText = await (abortRace ? Promise.race([response.text().catch(() => ""), abortRace]) : response.text().catch(() => ""));
+        } catch {
+          // Optional 409 error body timed out after lease-denial headers arrived: preserve LeaseLostError.
+          rawText = "";
+        }
+        const detail = rawText.slice(0, 200).split(capability).join("[redacted]");
+        throw new LeaseLostError(409, detail);
       }
+      const rawText = await (abortRace ? Promise.race([response.text().catch(() => ""), abortRace]) : response.text().catch(() => ""));
       const detail = rawText.slice(0, 200).split(capability).join("[redacted]");
-      if (response.status === 409) throw new LeaseLostError(409, detail);
       throw new MeshJobsHttpError(response.status, detail);
     } catch (error) {
       if (error instanceof LeaseLostError || error instanceof MeshJobsHttpError) throw error;

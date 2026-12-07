@@ -1371,4 +1371,78 @@ describe("work-pinned-job-eligibility (#716)", () => {
     expect(posts).toBe(0);
     expect(reports).toEqual([]);
   });
+
+  test("ordinary start-work fails closed as lease-lost when heartbeat returns 500 headers with a stalled body (#793 round 8 Coda)", async () => {
+    const { MeshJobsClient } = await import("../../src/mesh-jobs/client");
+    const body = "ordinary issue 996";
+    const digest = issueDigest(body);
+    const cfg = loadWorkConfig({ workRoot: join(dir, "works-500-stall"), author: "europa" });
+
+    const streamsToClose: Array<() => void> = [];
+    const srv = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("internal error: "));
+              streamsToClose.push(() => { try { controller.close(); } catch { /* ignore */ } });
+            },
+          }),
+          { status: 500 },
+        );
+      },
+    });
+
+    let signalAborted = false;
+    let fallbackCalls = 0;
+    const executor: Executor = {
+      ready: async () => ({ ok: true }),
+      runSession: async (input): Promise<ExecutionResult> => {
+        await new Promise<void>((resolve) => {
+          if (input.signal.aborted) { signalAborted = true; resolve(); return; }
+          input.signal.addEventListener("abort", () => { signalAborted = true; resolve(); }, { once: true });
+          setTimeout(resolve, 400);
+        });
+        return { stopCause: signalAborted ? "aborted" : "max_reached", iterations: 1, execMs: 10, finalText: "", outputChars: 0 };
+      },
+    };
+    const handler = createWorkHandler({
+      store,
+      executor,
+      github: {
+        issue: async () => ({ title: "Issue 996", body }),
+        pullRequest: async () => { throw new Error("unused"); },
+        diff: async () => "",
+        reviews: async () => [],
+      },
+      publishFallback: async () => { fallbackCalls += 1; return { published: false, reason: "test" }; },
+      config: cfg,
+      heartbeatMs: 25,
+      heartbeatTimeoutMs: 60_000,
+    });
+
+    const client = new MeshJobsClient(`http://127.0.0.1:${srv.port}`, () => "cap-500", fetch, 40);
+    const claim: MeshClaim = {
+      id: "claim-500-1", jobId: "job-500-1", worker: "europa@anima",
+      state: "active", leaseExpiresAt: Date.now() + 60_000, evidenceRef: null,
+    };
+    const job: MeshJob = {
+      id: "job-500-1", enqueuer: "europa@anima", type: "start-work",
+      target: { repo: "rfcclub/anima", kind: "issue", number: 996 },
+      slots: 1, expiresAt: Date.now() + 60_000, state: "queued", createdAt: 1,
+      workRef: `w9960000001.${digest}`,
+    };
+
+    try {
+      const outcome = await handler.run({ worker: "europa", claim, job, jobs: client });
+      expect(signalAborted).toBe(true);
+      expect(fallbackCalls).toBe(0);
+      expect(outcome).toEqual({ kind: "lease-lost" });
+    } finally {
+      for (const close of streamsToClose) close();
+      srv.stop(true);
+    }
+  });
 });
