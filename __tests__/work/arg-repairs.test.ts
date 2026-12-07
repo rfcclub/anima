@@ -581,6 +581,42 @@ test("[AC-7] enforces version-1 format, size bounds, in-process merging, corrupt
     }));
     expect(badRowStore.list()).toHaveLength(0);
     expect(readdirSync(join(dir, "finn")).some((f) => /^bad-row\.corrupt-\d+.*\.json$/.test(f))).toBe(true);
+
+    // Eviction protects the newly inserted entry in both MemoryRepairStore and FileRepairStore.
+    const rec = (spilled: string, ts: string) => ({
+      tool: "edit", schemaDigest: "d-ev", kind: "key" as const, field: "old_string",
+      spilled, declared: "old_string",
+      evidence: { fingerprint: `fp-${spilled}`, errorKind: "missing-required-key", recordedAt: ts },
+    });
+    const factories = [
+      (tag: string, maxEntries: number) => new mod.MemoryRepairStore({ agent: "finn", catalogId: tag, maxEntries }),
+      (tag: string, maxEntries: number) => new mod.FileRepairStore({ baseDir: dir, agent: "finn", catalogId: tag, maxEntries }),
+    ];
+    for (const make of factories) {
+      // 1. Full store with all hits>0 learns a new entry and evicts only the lowest-hits old entry.
+      const sFull = make("ev-full", 2);
+      const a = sFull.record(rec("oldA", "2026-12-06T00:00:01Z"));
+      const b = sFull.record(rec("oldB", "2026-12-06T00:00:02Z"));
+      sFull.recordHit(a.id); sFull.recordHit(a.id);
+      sFull.recordHit(b.id);
+      const c = sFull.record(rec("oldC", "2026-12-06T00:00:03Z"));
+      expect(sFull.list().map((e: any) => e.id).sort()).toEqual([a.id, c.id].sort());
+
+      // 2. Equal hits among existing entries evicts the oldest recordedAt.
+      const sTie = make("ev-tie", 2);
+      const t1 = sTie.record(rec("tie1", "2026-12-06T00:00:01Z"));
+      const t2 = sTie.record(rec("tie2", "2026-12-06T00:00:02Z"));
+      sTie.recordHit(t1.id); sTie.recordHit(t2.id);
+      const t3 = sTie.record(rec("tie3", "2026-12-06T00:00:03Z"));
+      expect(sTie.list().map((e: any) => e.id).sort()).toEqual([t2.id, t3.id].sort());
+
+      // 3. cap=1 keeps the newest entry even when the existing entry has hits>0.
+      const sOne = make("ev-one", 1);
+      const first = sOne.record(rec("one1", "2026-12-06T00:00:01Z"));
+      sOne.recordHit(first.id); sOne.recordHit(first.id);
+      const second = sOne.record(rec("one2", "2026-12-06T00:00:02Z"));
+      expect(sOne.list().map((e: any) => e.id)).toEqual([second.id]);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

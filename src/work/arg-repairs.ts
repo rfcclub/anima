@@ -176,18 +176,27 @@ function isValidRepairEntry(raw: unknown): raw is RepairEntry {
   return true;
 }
 
-function evictToCap(entries: RepairEntry[], maxEntries: number): RepairEntry[] {
+function evictToCap(entries: RepairEntry[], maxEntries: number, protectedId?: string): RepairEntry[] {
   if (entries.length <= maxEntries) return entries;
   const copy = [...entries];
   while (copy.length > maxEntries) {
-    let evictIdx = 0;
-    for (let i = 1; i < copy.length; i++) {
-      const a = copy[evictIdx]!;
-      const b = copy[i]!;
-      if (b.hits < a.hits || (b.hits === a.hits && b.evidence.recordedAt < a.evidence.recordedAt)) {
+    let evictIdx = -1;
+    for (let i = 0; i < copy.length; i++) {
+      const candidate = copy[i]!;
+      if (protectedId !== undefined && candidate.id === protectedId) continue;
+      if (evictIdx === -1) {
+        evictIdx = i;
+        continue;
+      }
+      const current = copy[evictIdx]!;
+      if (
+        candidate.hits < current.hits
+        || (candidate.hits === current.hits && candidate.evidence.recordedAt < current.evidence.recordedAt)
+      ) {
         evictIdx = i;
       }
     }
+    if (evictIdx === -1) break;
     copy.splice(evictIdx, 1);
   }
   return copy;
@@ -236,7 +245,7 @@ export class MemoryRepairStore implements RepairStore {
       hits: 0,
       evidence: { ...input.evidence },
     };
-    this.entries = evictToCap([...this.entries, created], this.maxEntries);
+    this.entries = evictToCap([...this.entries, created], this.maxEntries, created.id);
     return cloneEntry(created);
   }
 
@@ -328,7 +337,7 @@ export class FileRepairStore implements RepairStore {
     return parsed.entries.map(cloneEntry);
   }
 
-  private writeDisk(entries: RepairEntry[]): void {
+  private writeDisk(entries: RepairEntry[], protectedId?: string): void {
     const dir = dirname(this.filePath);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const payload: RepairFileV1 = {
@@ -336,7 +345,7 @@ export class FileRepairStore implements RepairStore {
       agent: this.agent,
       catalogId: this.catalogId,
       maxEntries: this.maxEntries,
-      entries: evictToCap(entries, this.maxEntries),
+      entries: evictToCap(entries, this.maxEntries, protectedId),
     };
     const tmp = `${this.filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     try {
@@ -381,7 +390,7 @@ export class FileRepairStore implements RepairStore {
       hits: 0,
       evidence: { ...input.evidence },
     };
-    this.writeDisk([...disk, created]);
+    this.writeDisk([...disk, created], created.id);
     return cloneEntry(created);
   }
 
@@ -753,8 +762,8 @@ export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepai
         failedFingerprints.add(check.defect.fingerprint);
       }
       try {
-        const before = opts.store.list().length;
-        opts.store.record({
+        const beforeIds = new Set(opts.store.list().map((e) => e.id));
+        const recorded = opts.store.record({
           tool: call.name,
           schemaDigest: digest,
           kind: check.defect.kind,
@@ -768,7 +777,7 @@ export function wrapToolsWithArgRepairs(tools: LoopHostTools, opts: WrapArgRepai
             ...(opts.workId ? { workId: opts.workId } : {}),
           },
         });
-        if (opts.store.list().length > before) metrics.learned += 1;
+        if (!beforeIds.has(recorded.id)) metrics.learned += 1;
       } catch {
         metrics.bookkeepingErrors += 1;
       }
