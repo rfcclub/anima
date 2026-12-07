@@ -4,7 +4,7 @@ import { baseForRepo } from "./config";
 import { authorActorFor, authorActorsByAgent, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
 import { isCleanStopStatus } from "./generated-excludes";
 import { verifyRecoveryTree } from "./recovery-tree";
-import type { WorkStore } from "./store";
+import { REVISE_STALLED_REASON, type WorkStore } from "./store";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
@@ -38,16 +38,21 @@ export async function requestRevisionRetry(deps: {
   if (reviewers.length !== input.reviewers.length) throw new Error("retry reviewer was specified more than once");
   const initial = deps.store.getWork(input.workId);
   if (!initial) throw new Error(`work ${input.workId} not found`);
-  if (initial.state !== "checkpointed" || ![deps.config.author, ...(deps.config.extraAuthors ?? []).map((extra) => extra.agent)].includes(initial.author) || initial.prNumber === null ||
-      initial.prHead?.toLowerCase() !== head) {
+  const initialStalled = initial.state === "blocked" && initial.blockedReason === REVISE_STALLED_REASON;
+  if ((initial.state !== "checkpointed" && !initialStalled) ||
+      ![deps.config.author, ...(deps.config.extraAuthors ?? []).map((extra) => extra.agent)].includes(initial.author) ||
+      initial.prNumber === null || initial.prHead?.toLowerCase() !== head) {
     throw new Error("retry refused: recovered work, author or recorded PR head does not match");
   }
   const lock = acquireWorkLock(initial.root);
   if (!lock) throw new Error("retry refused: another supervisor holds the work lock");
   try {
     const work = deps.store.getWork(initial.workId);
-    if (!work || work.state !== "checkpointed" || work.root !== initial.root || work.generation !== initial.generation ||
-        work.prNumber !== initial.prNumber || work.prHead?.toLowerCase() !== head) {
+    const workStalled = work?.state === "blocked" && work.blockedReason === REVISE_STALLED_REASON;
+    if (!work || (work.state !== "checkpointed" && !workStalled) || work.state !== initial.state ||
+        work.blockedReason !== initial.blockedReason || work.root !== initial.root ||
+        work.generation !== initial.generation || work.prNumber !== initial.prNumber ||
+        work.prHead?.toLowerCase() !== head) {
       throw new Error("retry refused: work or recorded PR head changed");
     }
     const session = deps.store.latestEndedSession(work.workId);
@@ -87,8 +92,11 @@ export async function requestRevisionRetry(deps: {
     if (standing.size === 0 || reviewers.some((reviewer) => !standing.has(reviewer))) {
       throw new Error("retry refused: requested reviewer has no standing change request on this head");
     }
-    const recovery = deps.store.listEvents(work.workId).filter((event) => event.kind === "operator-recovery").at(-1);
-    if (!recovery) throw new Error("retry refused: no operator recovery recorded");
+    const anchorKind = workStalled ? "revise-stalled" : "operator-recovery";
+    const recovery = deps.store.listEvents(work.workId).filter((event) => event.kind === anchorKind).at(-1);
+    if (!recovery) {
+      throw new Error(workStalled ? "retry refused: no revise-stalled event recorded" : "retry refused: no operator recovery recorded");
+    }
     return deps.store.enqueueRecoveredRevision({
       workId: work.workId, root: work.root, generation: work.generation, number: pr.number, head,
       recoverySeq: recovery.seq, failedJobId: input.failedJobId.toLowerCase(), reviewers,

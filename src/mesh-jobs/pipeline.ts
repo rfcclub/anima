@@ -17,7 +17,7 @@ import { spawnGh, type GhRunner } from "./github";
 import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
-import { LIMIT_BLOCK_REASON, WorkStore, type WorkRecord, type WorkState } from "../work/store";
+import { DEFAULT_REVISE_STALL_MS, LIMIT_BLOCK_REASON, WorkStore, latestReviseProgressMs, type WorkRecord, type WorkState } from "../work/store";
 import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
 import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
@@ -235,6 +235,8 @@ export interface IssueDispatchDeps {
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice outside the lane. */
   notify?: RereviewNotify;
   log: ConsumerLog;
+  /** How long a revising work without progress holds reviseWaiting / a slot (default 2 hours). */
+  reviseStallMs?: number;
   now?: () => number;
   /** Refresh work states before deciding which author has a runnable revision. */
   beforeIssueDispatch?: () => Promise<void>;
@@ -380,12 +382,22 @@ export async function issueStillNeedsWork(
   }
 }
 
+/** Whether a revising work has had job progress within `reviseStallMs` (rfcclub/anima#781). */
+function reviseWithinLimit(store: IssueDispatchDeps["store"], record: WorkRecord, now: number, limitMs: number): boolean {
+  if (record.state !== "revising") return true;
+  const events = store.listEvents ? store.listEvents(record.workId) : [];
+  const progress = latestReviseProgressMs(events, record.prHead);
+  const lastAt = progress ? progress.lastProgressAt : (Date.parse(record.updatedAt) || 0);
+  return now - lastAt < limitMs;
+}
+
 /**
- * Whether a work counts against the backlog limit: running or revising always; queued or checkpointed only while
- * something touched it within a job's lifetime, so a dead checkpoint the poll never visits cannot hold a slot forever.
+ * Whether a work counts against the backlog limit: running always; revising only while progress is within
+ * reviseStallMs; queued or checkpointed only while something touched it within a job's lifetime.
  */
-function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: number): boolean {
-  if (record.state === "running" || record.state === "revising") return true;
+function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: number, reviseStallMs = DEFAULT_REVISE_STALL_MS): boolean {
+  if (record.state === "running") return true;
+  if (record.state === "revising") return reviseWithinLimit(store, record, now, reviseStallMs);
   if (record.state !== "queued" && record.state !== "checkpointed") return false;
   const last = Math.max(Date.parse(record.updatedAt) || 0,
     ...(store.listEvents ? store.listEvents(record.workId).map((event) => Date.parse(event.at) || 0) : []));
@@ -398,14 +410,22 @@ function hasContinuedAfterLimit(store: IssueDispatchDeps["store"], record: WorkR
 }
 
 /**
- * Configured authors that currently have no open PR waiting for or running a revision (rfcclub/anima#712, #716).
+ * Configured authors that currently have no open PR waiting for or running a revision (rfcclub/anima#712, #716, #781).
  * Reserving a revision changes the work to running, so that author keeps priority while the session executes,
  * while other idle authors in the pool remain eligible for newly approved issues.
+ * A revising work whose last progress event is past reviseStallMs does not hold the author busy.
  */
-function freeAuthorsForNewWork(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): Array<{ agent: string; meshId: string }> {
+function freeAuthorsForNewWork(
+  store: IssueDispatchDeps["store"],
+  work: MeshJobsWorkConfig,
+  now: number,
+  reviseStallMs = DEFAULT_REVISE_STALL_MS,
+): Array<{ agent: string; meshId: string }> {
   const busy = new Set(
     store.listWorks()
-      .filter((record) => record.prNumber !== null && (record.state === "revising" || record.state === "running"))
+      .filter((record) =>
+        record.prNumber !== null &&
+        (record.state === "running" || (record.state === "revising" && reviseWithinLimit(store, record, now, reviseStallMs))))
       .map((record) => record.author),
   );
   const configured = [
@@ -579,7 +599,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       // Drain the blocked backlog slowly: a start job expires a day after it is queued, so flooding the queue
       // behind one author would only expire the jobs and block the works again.
       const inFlight = store.listWorks().filter((record) =>
-        holdsSlot(store, record, now()) && hasContinuedAfterLimit(store, record)).length;
+        holdsSlot(store, record, now(), deps.reviseStallMs) && hasContinuedAfterLimit(store, record)).length;
       if (inFlight >= BACKLOG_IN_FLIGHT_LIMIT) {
         log("info", "blocked work continuation deferred: other works are in flight", { repo, issue: issue.number, inFlight });
         continue;
@@ -599,11 +619,11 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       log("info", "issue dispatch skipped: assigned directly or labels unreadable", { repo, issue: issue.number });
       continue;
     }
-    // Open pull requests come first per author (rfcclub/anima#712, #716): defer only when every configured
-    // author is revising/running a PR. Keep all configured authors eligible on a new-issue job because Mesh
-    // idempotency preserves the original row's eligible list across polls; busy authors release new-work claims
-    // in the consumer until their own revision settles.
-    const eligibleAuthors = freeAuthorsForNewWork(store, work);
+    // Open pull requests come first per author (rfcclub/anima#712, #716, #781): defer only when every configured
+    // author is revising (within reviseStallMs) or running a PR. Keep all configured authors eligible on a new-issue
+    // job because Mesh idempotency preserves the original row's eligible list across polls; busy authors release
+    // new-work claims in the consumer until their own revision settles.
+    const eligibleAuthors = freeAuthorsForNewWork(store, work, now(), deps.reviseStallMs);
     if (eligibleAuthors.length === 0) {
       log("info", "issue dispatch deferred: the author has a pull request waiting for changes", { repo, issue: issue.number });
       continue;
@@ -947,6 +967,8 @@ export interface StartPipelineOptions {
   log: ConsumerLog;
   gh?: GhRunner;
   store?: WorkStore;
+  /** How long a revising work without progress holds reviseWaiting / a slot (default 2 hours). */
+  reviseStallMs?: number;
   now?: () => number;
   beforeIssueDispatch?: () => Promise<void>;
 }

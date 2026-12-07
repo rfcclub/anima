@@ -15,7 +15,7 @@ import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog }
 import { ASSIGNED_LABEL, issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
-import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
+import { REVISE_STALLED_REASON, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, type StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
@@ -290,6 +290,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         return failed;
       }
       if (work.state === "blocked" || work.state === "accepted") {
+        if (job.type === "revise" && work.state === "blocked" && work.blockedReason === REVISE_STALLED_REASON) {
+          store.recordLateReviseReport({
+            workId: work.workId, generation: work.generation, jobId: job.id,
+            head: job.target.headSha ?? work.prHead ?? "", jobState: "late-claim", outcome: "refused-parked",
+          });
+        }
         log("info", "work refused", { workId: work.workId, state: work.state, reason: work.blockedReason });
         return failed;
       }
