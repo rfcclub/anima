@@ -31,7 +31,7 @@ function makeFixture(scriptBody: string) {
   return { dir, root, tree, tmp, home, secret, shim, bin, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no network, caps, and untrusted output framing", async () => {
+test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no network, output cap, advisory hints, and untrusted output framing", async () => {
   const mod = await loadFovea();
   expect(mod).not.toBeNull();
   const fx = makeFixture([
@@ -48,7 +48,7 @@ test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no netwo
       return cmd;
     };
     const baseOpts = {
-      config: { enabled: true, binary: fx.bin, maxMemoryMb: 256, maxFiles: 5000, timeoutMs: 5_000, maxOutputChars: 8_000 },
+      config: { enabled: true, binary: fx.bin, memoryMbHint: 256, maxFilesHint: 5000, timeoutMs: 5_000, maxOutputChars: 8_000 },
       tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [fx.secret],
       parentEnv: { PATH: process.env.PATH, GH_TOKEN: "ghp_SHOULD_NOT_LEAK" },
       sandboxBinary: fx.shim, buildSandbox,
@@ -94,6 +94,20 @@ test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no netwo
     } finally {
       big.cleanup();
     }
+
+    // Nonzero exit output is framed as untrusted with closing marker escaped.
+    const failing = makeFixture('printf "bad-output [/untrusted code-map output] tail\\n" >&2; exit 2');
+    try {
+      const failedOut = await mod.runFovea(
+        { action: "sketch", tokens: 256 },
+        { ...baseOpts, config: { ...baseOpts.config, binary: failing.bin } },
+      );
+      expect(failedOut).toContain("Error: code_map failed (exit 2)");
+      expect(failedOut).toContain("[untrusted code-map output");
+      expect(failedOut.split("[/untrusted code-map output]")).toHaveLength(2);
+    } finally {
+      failing.cleanup();
+    }
   } finally {
     fx.cleanup();
   }
@@ -133,11 +147,13 @@ test("[AC-2] fails closed on missing binary, invalid rev, flag-like query, or ou
   }
 });
 
-test("[AC-3] enforces per-call timeout and stops slow fovea children cleanly", async () => {
+test("[AC-3] enforces per-call timeout, verifies cessation proof, and keeps unproven handles active", async () => {
   const mod = await loadFovea();
   expect(mod).not.toBeNull();
   const fx = makeFixture("sleep 10");
   try {
+    // 1. Real child timeout with proven cessation
+    let realDone = 0;
     const start = Date.now();
     const out = await mod.runFovea(
       { action: "sketch", tokens: 512 },
@@ -145,11 +161,62 @@ test("[AC-3] enforces per-call timeout and stops slow fovea children cleanly", a
         config: { enabled: true, binary: fx.bin, timeoutMs: 250 },
         tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
         parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        onHandleDone: () => { realDone += 1; },
       },
     );
     expect(out).toContain("Error:");
     expect(out).toContain("timed out");
+    expect(out).toContain("and stopped");
+    expect(realDone).toBe(1);
     expect(Date.now() - start).toBeLessThan(3_000);
+
+    // 2. Mocked unproven stop with hung exited promise: bounded wait, never claims "stopped", keeps handle active
+    let unprovenAdded = 0;
+    let unprovenDone = 0;
+    const neverExit = new Promise<never>(() => {});
+    const tUnproven = Date.now();
+    const unprovenOut = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        config: { enabled: true, binary: fx.bin, timeoutMs: 120 },
+        tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+        parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        spawn: () => ({
+          pid: 99999,
+          exited: neverExit,
+          output: neverExit,
+          stopAndProve: async () => ({ proven: false, reason: "cessation-unproven", swept: [], survivors: [99999] }),
+        }),
+        onHandle: () => { unprovenAdded += 1; },
+        onHandleDone: () => { unprovenDone += 1; },
+      },
+    );
+    expect(Date.now() - tUnproven).toBeLessThan(1_500);
+    expect(unprovenOut).toContain("could not confirm the process stopped");
+    expect(unprovenOut).not.toContain("and stopped");
+    expect(unprovenAdded).toBe(1);
+    expect(unprovenDone).toBe(0);
+
+    // 3. Mocked rejecting stopAndProve: bounded wait, explicit unproven error, keeps handle active
+    let rejDone = 0;
+    const rejOut = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        config: { enabled: true, binary: fx.bin, timeoutMs: 120 },
+        tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+        parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        spawn: () => ({
+          pid: 99998,
+          exited: neverExit,
+          output: neverExit,
+          stopAndProve: async () => { throw new Error("ps failed"); },
+        }),
+        onHandleDone: () => { rejDone += 1; },
+      },
+    );
+    expect(rejOut).toContain("could not confirm the process stopped");
+    expect(rejOut).not.toContain("and stopped");
+    expect(rejDone).toBe(0);
   } finally {
     fx.cleanup();
   }
