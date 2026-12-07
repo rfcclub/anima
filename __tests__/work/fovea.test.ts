@@ -572,7 +572,7 @@ test("fails closed when RSS sampler returns null or missing pgid, and bounds hun
       let found: number[] | null = null;
       const deadline = Date.now() + 1_000;
       while (Date.now() < deadline) {
-        found = sup.processesInRoot(fx.root);
+        found = await sup.processesInRoot(fx.root);
         if (found?.includes(cwdChild.pid)) break;
         await Bun.sleep(25);
       }
@@ -604,6 +604,124 @@ test("fails closed when RSS sampler returns null or missing pgid, and bounds hun
     fx.cleanup();
   }
 }, REAL_PROC_TEST_TIMEOUT_MS);
+
+test("bounds slow-then-hung fake lsof within sweep deadline and honors 1500ms outer stop bound", async () => {
+  const mod = await loadFovea();
+  if (!mod) return; // split scenario test: skip only during base replay before src/work/fovea.ts exists
+  const sup: any = await import("../../src/work/supervisor");
+  const fx = makeFixture("sleep 10");
+  const binDir = join(fx.dir, "slow-hung-bin");
+  mkdirSync(binDir, { recursive: true });
+  const countFile = join(fx.dir, "lsof-count");
+  const stray = Bun.spawn(["/bin/sleep", "30"], { cwd: fx.tree, stdout: "ignore", stderr: "ignore" });
+  const lsofScript = join(binDir, "lsof");
+  writeFileSync(
+    lsofScript,
+    [
+      "#!/bin/sh",
+      `if [ ! -f "${countFile}" ]; then`,
+      `  echo 1 > "${countFile}"`,
+      "  /bin/sleep 0.7",
+      `  printf 'p%s\\nn%s\\n' "${stray.pid}" "${fx.tree}"`,
+      "  exit 0",
+      "fi",
+      "exec /bin/sleep 10",
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  chmodSync(lsofScript, 0o755);
+
+  const prevPath = process.env.PATH;
+  try {
+    // 1. Direct sweepRoot with slow-then-hung lsof: tracks remaining deadline across both calls.
+    process.env.PATH = `${binDir}:${prevPath ?? "/usr/bin:/bin"}`;
+    const tSweep = Date.now();
+    const swept = await sup.sweepRoot(fx.root);
+    const sweepDt = Date.now() - tSweep;
+    expect(swept.checked).toBe(false);
+    expect(swept.swept).toContain(stray.pid);
+    expect(sweepDt).toBeLessThan(1_400);
+
+    // 2. Full runFovea with real spawnSession and default 1500ms DEFAULT_STOP_OUTER_MS:
+    //    must not block the event loop with two sequential spawnSync lsof calls past the outer stop bound.
+    rmSync(countFile, { force: true });
+    const stray2 = Bun.spawn(["/bin/sleep", "30"], { cwd: fx.tree, stdout: "ignore", stderr: "ignore" });
+    try {
+      writeFileSync(
+        lsofScript,
+        [
+          "#!/bin/sh",
+          `if [ ! -f "${countFile}" ]; then`,
+          `  echo 1 > "${countFile}"`,
+          "  /bin/sleep 0.8",
+          `  printf 'p%s\\nn%s\\n' "${stray2.pid}" "${fx.tree}"`,
+          "  exit 0",
+          "fi",
+          "exec /bin/sleep 10",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const tRun = Date.now();
+      const out = await mod.runFovea(
+        { action: "sketch", tokens: 512 },
+        {
+          config: { enabled: true, binary: fx.bin, timeoutMs: 100 },
+          tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+          parentEnv: { PATH: prevPath }, sandboxBinary: fx.shim,
+          sampleRssKb: () => 1024,
+        },
+      );
+      const runDt = Date.now() - tRun;
+      expect(runDt).toBeLessThan(1_650);
+      expect(out).toContain("could not confirm the process stopped");
+    } finally {
+      try { stray2.kill("SIGKILL"); } catch { /* ignore */ }
+      await stray2.exited.catch(() => {});
+    }
+
+    // 3. Configured stopOuterMs (300ms) with hung lsof must not be blocked by spawnSync.
+    writeFileSync(lsofScript, "#!/bin/sh\nexec /bin/sleep 10\n", "utf8");
+    const tConfigured = Date.now();
+    const configuredOut = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        config: { enabled: true, binary: fx.bin, timeoutMs: 100 },
+        tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+        parentEnv: { PATH: prevPath }, sandboxBinary: fx.shim,
+        stopOuterMs: 300,
+        sampleRssKb: () => 1024,
+      },
+    );
+    const configuredDt = Date.now() - tConfigured;
+    expect(configuredDt).toBeLessThan(800);
+    expect(configuredOut).toContain("could not confirm the process stopped");
+  } finally {
+    process.env.PATH = prevPath;
+    try { stray.kill("SIGKILL"); } catch { /* ignore */ }
+    await stray.exited.catch(() => {});
+    fx.cleanup();
+  }
+}, REAL_PROC_TEST_TIMEOUT_MS);
+
+test("processesInRoot returns null (fail-closed) rather than throwing when lsof is missing", async () => {
+  const mod = await loadFovea();
+  if (!mod) return; // split scenario test: skip only during base replay before src/work/fovea.ts exists
+  const sup: any = await import("../../src/work/supervisor");
+  const fx = makeFixture("sleep 1");
+  const emptyBin = join(fx.dir, "empty-bin");
+  mkdirSync(emptyBin, { recursive: true });
+  const prevPath = process.env.PATH;
+  process.env.PATH = emptyBin;
+  try {
+    const found = await sup.processesInRoot(fx.root);
+    expect(found).toBeNull();
+    const swept = await sup.sweepRoot(fx.root);
+    expect(swept).toEqual({ swept: [], survivors: [], checked: false });
+  } finally {
+    process.env.PATH = prevPath;
+    fx.cleanup();
+  }
+});
 
 test("returns abort error when signal aborts after handle.exited while output or cleanup is pending", async () => {
   const mod = await loadFovea();
