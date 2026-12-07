@@ -10,6 +10,7 @@ import {
   intentRevision,
   ownerGrantLabelMarker,
   ownerVetoLabelMarker,
+  objectionMarker,
   revisionMarker,
   TICKED_BOX,
   UNTICKED_BOX,
@@ -297,13 +298,39 @@ describe("orca issue workflow: events and safety", () => {
     expect(eventFromPayload("push", { issue: { number: 7 } })).toBeNull();
   });
 
-  test("a comment edit that is not the button's tick is ignored", async () => {
-    const port = new FakePort(issueOf());
+  test("a reviewer's edit of its own comment re-evaluates the label (#780 review)", async () => {
+    // The reviewer changed its mind by editing its own comment: its latest word is an approval, so the revision now
+    // has a quorum. Skipping the event would leave the label stale until some unrelated event re-ran the workflow.
+    const issue = issueOf();
+    const revision = revisionOf(issue);
+    const edited: IntentComment[] = [
+      { id: 1, author: "github-actions[bot]", body: BUTTON },
+      { id: 2, author: "cleo-gotako[bot]", body: `Approved after all.\n\n${approvalMarker(revision, "cleo-gotako[bot]")}` },
+      { id: 3, author: "pia-gotako[bot]", body: `Approved.\n\n${approvalMarker(revision, "pia-gotako[bot]")}` },
+    ];
+    const port = new FakePort(issue, edited);
     const steps = await runOrcaIssue(port, {
-      kind: "comment-edited", number: 7, commentId: 1, sender: "cleo-gotako[bot]",
-      previousBody: "just a comment", body: "just a comment, edited",
+      kind: "comment-edited", number: 7, commentId: 2, sender: "cleo-gotako[bot]",
+      previousBody: "Not ready", body: "Approved after all.",
     }, OPTIONS);
-    expect(steps).toEqual([{ step: "skipped", reason: "not-a-button-edit", issue: 7 }]);
+    expect(port.labels).toContain(LABEL);
+    expect(steps.some((entry) => entry.step === "apply")).toBe(true);
+  });
+
+  test("a reviewer's edit of its own approval into a not-ready stops the label being applied", async () => {
+    const issue = issueOf();
+    const revision = revisionOf(issue);
+    const comments: IntentComment[] = [
+      { id: 1, author: "github-actions[bot]", body: BUTTON },
+      { id: 2, author: "cleo-gotako[bot]", body: `Not ready now.\n\n${objectionMarker(revision)}` },
+    ];
+    const port = new FakePort(issue, comments);
+    const steps = await runOrcaIssue(port, {
+      kind: "comment-edited", number: 7, commentId: 2, sender: "cleo-gotako[bot]",
+      previousBody: "Approved", body: "Not ready now.",
+    }, OPTIONS);
+    expect(port.labels).not.toContain(LABEL);
+    expect(steps.some((entry) => entry.step === "apply")).toBe(false);
   });
 
   test("a not-ready comment is recorded on the issue by the tool; the workflow neither approves nor removes the label", async () => {
@@ -311,7 +338,7 @@ describe("orca issue workflow: events and safety", () => {
     const port = new FakePort(issue, [{
       id: 1, author: "github-actions[bot]", body: BUTTON,
     }, {
-      id: 2, author: "cleo-gotako[bot]", body: `Not ready: no concrete change.\n\n${revisionMarker(revisionOf(issue))}`,
+      id: 2, author: "cleo-gotako[bot]", body: `Not ready: no concrete change.\n\n${revisionMarker(revisionOf(issue))}\n${objectionMarker(revisionOf(issue))}`,
     }]);
     await runOrcaIssue(port, opened(), OPTIONS);
     expect(port.labels).toEqual(["orca:intent"]);

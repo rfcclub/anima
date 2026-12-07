@@ -18,7 +18,7 @@ import {
   type PipelineConfig,
 } from "../../src/mesh-jobs/pipeline";
 import { issueDigest12 } from "../../src/work/approval";
-import { approvalMarker, ownerGrantLabelMarker, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
+import { approvalMarker, objectionMarker, ownerGrantLabelMarker, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { HIGH_PRIORITY, HIGH_PRIORITY_LABEL, hasHighPriority } from "../../src/work/priority";
 import { WorkStore, type WorkRecord } from "../../src/work/store";
@@ -981,7 +981,7 @@ describe("intent review dispatch", () => {
     const count = await dispatchIntentReviews({
       config: CONFIG, work: OTHER, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: decisionGh({ comments: [JSON.stringify({ id: 2, user: { login: "cleo-gotako[bot]" }, body: `Not ready: a problem statement, not a concrete change.\n\n${revisionMarker(revision)}` })] }),
+      gh: decisionGh({ comments: [JSON.stringify({ id: 2, user: { login: "cleo-gotako[bot]" }, body: `Not ready: a problem statement, not a concrete change.\n\n${revisionMarker(revision)}\n${objectionMarker(revision)}` })] }),
       log: (level, message, fields) => logs.push({ message, fields }),
     });
     expect(count).toBe(0);
@@ -999,7 +999,7 @@ describe("intent review dispatch", () => {
     await dispatchIntentReviews({
       config: CONFIG, work: OTHER, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
-      gh: decisionGh({ body: "body edited", comments: [JSON.stringify({ id: 2, user: { login: "cleo-gotako[bot]" }, body: `Not ready: unclear scope.\n\n${revisionMarker(oldRevision)}` })] }),
+      gh: decisionGh({ body: "body edited", comments: [JSON.stringify({ id: 2, user: { login: "cleo-gotako[bot]" }, body: `Not ready: unclear scope.\n\n${revisionMarker(oldRevision)}\n${objectionMarker(oldRevision)}` })] }),
       log: () => {},
     });
     expect(enqueued).toHaveLength(1);

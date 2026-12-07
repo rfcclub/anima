@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
 import { findReview, MeshJobConsumer, parseReviewText, type GitHubReader, type IssueState, type JobsPort, type PullRequestReview, type TurnRunner } from "../../src/mesh-jobs/consumer";
-import { approvalMarker, intentRevision, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
+import { approvalMarker, intentRevision, objectionMarker, revisionMarker } from "../../src/mesh-jobs/intent-quorum";
 
 const CLAIM_AT = Date.parse("2026-10-14T01:00:00.000Z");
 const HEAD = "abc1234def5678abc1234def5678abc1234def56";
@@ -399,7 +399,7 @@ describe("MeshJobConsumer: intent review", () => {
       ...intentState(false),
       comments: [{
         id: 9, author: "jade-gotako[bot]", url: "https://github.com/rfcclub/anima/issues/7#issuecomment-9",
-        body: `Not ready: no concrete change.\n\n${revisionMarker(intentRevision("Intent", "INTENT"))}`,
+        body: `Not ready: no concrete change.\n\n${revisionMarker(intentRevision("Intent", "INTENT"))}\n${objectionMarker(intentRevision("Intent", "INTENT"))}`,
         updatedAt: "2026-10-14T01:03:00Z",
       }],
     };

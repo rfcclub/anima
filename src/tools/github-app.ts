@@ -7,7 +7,7 @@ import registry from "../../data/github-apps.json";
 import { canonicalize, isPathInside } from "./policy-enforcer";
 import { reviewBudgets, type RefusalReason, type ReviewBudgets } from "./review-budget";
 import { parseReviewHead, REVIEW_HEAD_ENV } from "./review-head";
-import { APPROVAL_BOX_MARKER, approvalMarker, APPROVAL_LABEL, intentRevision, objectionMarker, revisionMarker, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
+import { APPROVAL_BOX_MARKER, approvalMarker, APPROVAL_LABEL, intentRevision, noteMarker, objectionMarker, revisionMarker, WORKFLOW_LOGIN } from "../mesh-jobs/intent-quorum";
 
 export interface GithubDeps {
   fetch: typeof fetch;
@@ -217,17 +217,29 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
     }
     const ownLogin = `${app.slug}[bot]`;
 
+    // Whether this call records a decision comes from the call, never from the comment text: a comment that happens
+    // to mention "not ready" is still an ordinary comment, and issue text cannot forge a verdict (#780 review). An
+    // unknown value is refused before any request, so a typo cannot pass as an ordinary comment either.
+    if (action === "issue_comment" && args.verdict !== undefined && args.verdict !== "not-ready") {
+      throw new ToolError('Error: verdict must be "not-ready" when given; omit it for an ordinary comment');
+    }
+
     // Intent-review budget: only active while the consumer runs a review-intent turn for this agent.
     budgets.adoptFromEnv(agentName);
     const budget = budgets.active(agentName);
+    // Only approve_intent and a comment that explicitly says it is a "not-ready" verdict are decisions. An ordinary
+    // comment spends an attempt but no verdict, so the reviewer can still record its decision afterwards.
+    const recordsDecision = action === "approve_intent"
+      || (action === "issue_comment" && args.verdict === "not-ready");
     if (budget) {
       const issueArg = Number(args.issue);
-      const verdict = budgets.admit(agentName, { action, repo, issue: issueArg });
+      const verdict = budgets.admit(agentName, { action, repo, issue: issueArg, verdict: recordsDecision });
       if (!verdict.ok) {
         if (Number.isInteger(issueArg) && issueArg > 0) target = `issue#${issueArg}`;
         throw new ToolError(BUDGET_MESSAGES[verdict.reason](budget.issue), verdict.reason);
       }
-      holdsVerdict = true;
+      // Only a reserved verdict is settled on failure; an ordinary comment reserved none.
+      holdsVerdict = recordsDecision;
     }
 
     const gh = async (method: string, path: string, token: string, body?: unknown): Promise<{ status: number; json: any }> => {
@@ -301,10 +313,17 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         if (read.status !== 200 || !Array.isArray(read.json)) throw new ToolError(`Error: could not verify earlier comments (GitHub answered ${read.status}); nothing written`, "unverifiable");
         const earlier = read.json as Array<{ user?: { login?: string }; body?: string }>;
         // Our own verdict is a comment GitHub attributes to this App that names this revision: its approval record or
-        // its "not ready" note. Nobody else's comment can stand in for it (rfcclub/anima#780).
-        if (earlier.some((c) => c.user?.login === ownLogin && [
-          revisionMarker(revision), approvalMarker(revision), objectionMarker(revision),
-        ].some((marker) => String(c.body ?? "").includes(marker)))) return true;
+        // its "not ready" note. Nobody else's comment can stand in for it (rfcclub/anima#780). An ordinary comment
+        // (a question, a clarification) is not a verdict, so it does not stop this reviewer from recording one.
+        // A comment marked as an ordinary note (`noteMarker`) is no decision; every other comment of ours that names
+        // this revision is one, which keeps verdicts written before the note marker existed counted.
+        const isOwnVerdict = (c: { user?: { login?: string }; body?: string }): boolean => {
+          if (c.user?.login !== ownLogin) return false;
+          const body = String(c.body ?? "");
+          if ([approvalMarker(revision), objectionMarker(revision)].some((marker) => body.includes(marker))) return true;
+          return body.includes(revisionMarker(revision)) && !body.includes(noteMarker(revision));
+        };
+        if (earlier.some(isOwnVerdict)) return true;
         if (earlier.length < 100) return false;
         if (page >= MAX_DUPLICATE_PAGES) throw new ToolError("Error: could not verify earlier comments (too many comments); nothing written", "unverifiable");
       }
@@ -335,7 +354,12 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
         const windowMs = duplicateWindow(deps.duplicateWindowMs);
         // Inside a review of a known revision, only a comment written for that same revision is a duplicate.
         const revision = budget?.revision;
-        if (revision && await priorVerdictForRevision(token, n, revision)) throw new ToolError(REVISION_RECORDED(n), "verdict-recorded");
+        // Whether this comment is the reviewer's verdict comes from the call, never from the comment text (validated
+        // above, before any request). Prose that happens to mention "not ready" is still an ordinary comment.
+        const isVerdict = revision !== undefined && args.verdict === "not-ready";
+        // Only a verdict is checked against (and reserves) the one decision this reviewer owns; an ordinary comment
+        // may be posted before it and does not use it up.
+        if (isVerdict && revision && await priorVerdictForRevision(token, n, revision)) throw new ToolError(REVISION_RECORDED(n), "verdict-recorded");
         const cutoff = deps.now() - windowMs;
         const match = duplicateMatch(deps.duplicateMatch);
         const wanted = normalizeBody(args.body, match);
@@ -353,10 +377,14 @@ export async function handleGithubTool(args: Record<string, unknown>, ctx: Githu
           if (page >= MAX_DUPLICATE_PAGES) throw new ToolError("Error: could not verify earlier comments (too many recent comments); comment not posted", "unverifiable");
         }
         // A verdict during an intent review is this reviewer's own "not ready": its own comment, carrying the
-        // objection marker GitHub attributes to this App (rfcclub/anima#780). A plain comment carries only the
-        // revision note.
-        const markers = revision ? `${revisionMarker(revision)}\n${objectionMarker(revision)}` : "";
+        // objection marker GitHub attributes to this App (rfcclub/anima#780). An ordinary comment carries the note
+        // marker instead: it names the revision it read but is no decision, so it neither ends the revision nor
+        // spends the reviewer's one verdict (#780 review).
+        const markers = revision
+          ? `${revisionMarker(revision)}\n${isVerdict ? objectionMarker(revision) : noteMarker(revision)}`
+          : "";
         const out = must(await gh("POST", `/repos/${repo}/issues/${n}/comments`, token, { body: revision ? `${args.body}\n\n${markers}` : args.body }), "issue_comment");
+        // An ordinary comment never reserved the verdict (see `admit`), so it neither settles nor releases one.
         if (holdsVerdict) { budgets.commit(agentName); holdsVerdict = false; }
         return finish(true, JSON.stringify({ status: "ok", url: out.html_url }));
       }

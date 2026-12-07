@@ -29,8 +29,10 @@ const fetchFake = async (url: string, init?: RequestInit) => {
   return new Response("{}", { status: 404 });
 };
 const results: string[] = [];
+// The consumer always names the revision it reviews, and a reviewer's decision is the comment it marks as its
+// verdict: only that comment spends the one verdict the turn owns (#780 review).
 for (const body of ["one", "two", "three"]) {
-  results.push(await handleGithubTool({ action: "issue_comment", repo: "rfcclub/anima", issue: 299, body }, {
+  results.push(await handleGithubTool({ action: "issue_comment", repo: "rfcclub/anima", issue: 299, body, verdict: "not-ready" }, {
     agentName: "cleo", policy: { allowedTools: ["anima_github"] } as any, cwd: "/tmp",
     deps: { fetch: fetchFake as any, readKeyPem: () => pem, now: () => Date.now(), appendLog: () => {} },
   }));
@@ -51,7 +53,7 @@ async function runChild(env: Record<string, string | undefined>): Promise<{ resu
 
 describe("review budget across the process boundary", () => {
   test("a child started for an intent review posts one comment and refuses the rest", async () => {
-    const seen = await runChild({ ANIMA_INTENT_REVIEW: "rfcclub/anima#299" });
+    const seen = await runChild({ ANIMA_INTENT_REVIEW: "rfcclub/anima#299@0123456789ab" });
     expect(seen.posts).toBe(1);
     expect(seen.results[0]).toContain("ok");
     expect(seen.results[1]).toContain("verdict already recorded");

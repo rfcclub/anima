@@ -110,6 +110,7 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
         thread: { type: "string", description: "review_resolve: thread id from review_threads" },
         event: { type: "string", enum: ["APPROVE", "REQUEST_CHANGES", "COMMENT"], description: "review: verdict" },
         issue: { type: "number", description: "issue_comment / approve_intent: issue number" },
+        verdict: { type: "string", enum: ["not-ready"], description: "issue_comment during an intent review: set to \"not-ready\" only when the comment IS your readiness verdict; omit it for an ordinary comment (a question or clarification), which then neither ends the review nor counts as your decision" },
         url: { type: "string", description: "Instead of repo + pr/issue: a GitHub link, https://github.com/rfcclub/<repo>/pull/<n> (review verbs) or /issues/<n> (approve_intent, issue_comment)" },
       },
       required: ["action"],

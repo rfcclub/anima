@@ -34,6 +34,9 @@ export const ACTORS_PATH = "openspec/actors.yaml";
 /** A draft intent carries this label until the approval label is applied. */
 export const INTENT_LABEL = "orca:intent";
 
+/** A marker the review tool writes into a decision comment, whatever revision it names. */
+const DECISION_MARKER_ANY = /<!--\s*anima-(?:approval|objection|review-rev|review-approval):[0-9a-f]+/;
+
 const BUTTON_BODY = `${APPROVAL_BOX_MARKER}\n${UNTICKED_BOX}\n\nDisplay only: each reviewer records its own approval as its own comment, and the workflow applies the approval label once two independent reviewers approve this exact revision.`;
 
 export interface WorkflowIssue {
@@ -148,10 +151,12 @@ export async function runOrcaIssue(
   if (isOwnBot(event.sender, options.botLogin)) return [{ step: "skipped", reason: "bot", issue: event.number }];
 
   if (event.kind === "comment-edited") {
-    // Any edit of the workflow's own button is a signal to re-read the decisions; which decision it is comes from
-    // the markers, never from the event's text (#780).
-    const box = (await port.comments(event.number)).find((comment) => comment.id === event.commentId);
-    if (!box || !isApprovalBox(box)) {
+    // An edit is a signal to re-read the decisions; which decision it is comes from the markers, never from the
+    // event's text (#780). Two kinds of edit change a decision: the workflow's own button, and a reviewer editing its
+    // own comment. GitHub keeps an edited comment where it was, so skipping the edit would leave the label stale until
+    // some unrelated event re-ran the workflow (#780 review).
+    const edited = (await port.comments(event.number)).find((comment) => comment.id === event.commentId);
+    if (!edited || !(isApprovalBox(edited) || DECISION_MARKER_ANY.test(edited.body))) {
       return [{ step: "skipped", reason: "not-a-button-edit", issue: event.number }];
     }
   }

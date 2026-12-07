@@ -671,7 +671,12 @@ describe("review budget and duplicate guard", () => {
 
   const as = (agent: string, args: Record<string, unknown>) =>
     handleGithubTool(args, { agentName: agent, policy: allowed, cwd: "/work/repo", deps: { ...deps(), budgets } });
-  const comment = (body: string, issue = 299) => as("cleo", { action: "issue_comment", repo: "rfcclub/anima", issue, body });
+  // A comment during a review turn is a verdict only when it says so (#780 review): `comment` passes the verdict,
+  // `plain` is an ordinary comment with no verdict argument at all.
+  const comment = (body: string, issue = 299) =>
+    as("cleo", { action: "issue_comment", repo: "rfcclub/anima", issue, body, verdict: "not-ready" });
+  const plain = (body: string, issue = 299) =>
+    as("cleo", { action: "issue_comment", repo: "rfcclub/anima", issue, body });
   const approve = (issue = 299) => as("cleo", { action: "approve_intent", repo: "rfcclub/anima", issue });
   const posted = () => calls.filter(POST_COMMENT).length;
   const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
@@ -812,6 +817,35 @@ describe("review budget and duplicate guard", () => {
       expect(body).toContain("Not ready: D1 is open.");
       expect(body).toContain(marker(R1));
       expect(body).toContain(`<!-- anima-objection:${R1} -->`);
+    });
+
+    test("a reviewer's ordinary comment is not a not-ready verdict and does not use the verdict (#780 review)", async () => {
+      // The reviewer asks for clarification. That is not a decision: no objection marker, and its one recorded
+      // verdict is still available for the answer it gives afterwards.
+      expect(await plain("Which scope did you mean for D1?")).toContain("ok");
+      const first = (calls.find(POST_COMMENT)!.body as { body: string }).body;
+      expect(first).toContain(marker(R1));
+      expect(first).not.toContain(`<!-- anima-objection:${R1} -->`);
+      expect(budgets.active("cleo")!.verdictsLeft).toBe(1);
+      expect(await comment("Not ready: D1 is still open.")).toContain("ok");
+      const second = (calls.filter(POST_COMMENT)[1]!.body as { body: string }).body;
+      expect(second).toContain(`<!-- anima-objection:${R1} -->`);
+      expect(posted()).toBe(2);
+    });
+
+    test("a plain comment text that mentions \"not ready\" is not a verdict unless it says so", async () => {
+      // The tool must not infer a verdict from prose: only the explicit verdict argument records one.
+      expect(await plain("Is the scope \"not ready\" a label you use?")).toContain("ok");
+      expect((calls.find(POST_COMMENT)!.body as { body: string }).body).not.toContain(`<!-- anima-objection:${R1} -->`);
+      expect(budgets.active("cleo")!.verdictsLeft).toBe(1);
+    });
+
+    test("an unknown verdict value is refused before any request", async () => {
+      const before = calls.length;
+      const out = await as("cleo", { action: "issue_comment", repo: "rfcclub/anima", issue: 299, body: "x", verdict: "maybe" });
+      expect(out).toContain("verdict");
+      expect(calls.length).toBe(before);
+      expect(posted()).toBe(0);
     });
 
     test("the same text for the same revision is refused (the earlier verdict is on record)", async () => {

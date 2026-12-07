@@ -25,8 +25,6 @@ export const APPROVAL_LABEL = "orca:approved";
 /** How many independent approvals the current revision needs. */
 export const INTENT_QUORUM = 2;
 
-/** One reviewer's own approval record: `<!-- anima-approval:<revision> -->`, authored by that reviewer. */
-const APPROVAL_RECORD = /<!--\s*anima-approval:([0-9a-f]+)\s*-->/g;
 const LEGACY_APPROVAL_BY = /<!--\s*anima-review-approval:([0-9a-f]+)\s+by:(\S+)\s*-->/g;
 
 /** Hidden marker the tool appends to an intent-review verdict comment: which revision it was written for. */
@@ -35,6 +33,13 @@ export const revisionMarker = (revision: string): string => `<!-- anima-review-r
 export const approvalMarker = (revision: string, _login?: string): string => `<!-- anima-approval:${revision} -->`;
 /** A reviewer's own "not ready" verdict on `revision`. */
 export const objectionMarker = (revision: string): string => `<!-- anima-objection:${revision} -->`;
+/**
+ * The marker on an ordinary review-turn comment (a question, a clarification). It names the revision the comment was
+ * written for, like every review-turn comment, but says the comment is no verdict: it never ends a revision, never
+ * spends the reviewer's one decision, and never blocks the reviewer from recording that decision afterwards (#780
+ * review).
+ */
+export const noteMarker = (revision: string): string => `<!-- anima-review-note:${revision} -->`;
 
 /** One issue comment as every reader of an intent sees it: its text, who wrote it, and where it is. */
 export interface IntentComment { id?: number; body: string; author: string; url?: string; updatedAt?: string }
@@ -44,69 +49,135 @@ export function isApprovalBox(comment: IntentComment): boolean {
   return comment.body.includes(APPROVAL_BOX_MARKER) && comment.author.toLowerCase() === WORKFLOW_LOGIN;
 }
 
+/** One decision a reviewer recorded on one revision, and the comment that records it. */
+interface DecisionEntry {
+  author: string;
+  verdict: "approved" | "objection";
+  comment: IntentComment;
+}
+
 /**
- * Every login that voted "approved" on `revision`. Only a record GitHub attributes to that same account counts: the
- * comment's author and the marker inside it must agree, so no account can vote on another's behalf. The legacy
- * `by:` markers on the shared box are still read, because decisions recorded before rfcclub/anima#780's per-reviewer
+ * The decision one comment records on `revision`, if any. The markers are evidence only together with the account
+ * GitHub attributes the comment to: an approval marker counts only on the approving account's own comment, and a
+ * legacy `by:` marker only when its login is that comment's author. A comment with neither marker is an ordinary
+ * comment, never a verdict: a reviewer asking a question must not end the revision (#780 review).
+ */
+function commentVerdict(comment: IntentComment, revision: string): "approved" | "objection" | null {
+  if (isApprovalBox(comment)) return null;
+  if (!comment.author.trim()) return null;
+  const legacy = [...comment.body.matchAll(LEGACY_APPROVAL_BY)].some(
+    (match) => match[1] === revision && match[2]!.toLowerCase() === comment.author.trim().toLowerCase(),
+  );
+  if (comment.body.includes(approvalMarker(revision)) || legacy) return "approved";
+  if (comment.body.includes(objectionMarker(revision))) return "objection";
+  return null;
+}
+
+/**
+ * Every decision recorded on `revision`, in the order GitHub returns the comments. The legacy `by:` entries of the
+ * shared box are read at the box's own position, because decisions recorded before rfcclub/anima#780's per-reviewer
  * records must keep counting for the revision they name.
  */
-export function approvedLogins(comments: readonly IntentComment[], revision: string): string[] {
-  const out: string[] = [];
-  const add = (login: string): void => {
-    if (!out.some((seen) => seen.toLowerCase() === login.toLowerCase())) out.push(login);
-  };
+function decisionEntries(comments: readonly IntentComment[], revision: string): DecisionEntry[] {
+  const out: DecisionEntry[] = [];
   for (const comment of comments) {
-    if (isApprovalBox(comment)) continue;
-    const author = comment.author.trim();
-    if (!author) continue;
-    for (const match of comment.body.matchAll(APPROVAL_RECORD)) if (match[1] === revision) add(author);
-    for (const match of comment.body.matchAll(LEGACY_APPROVAL_BY)) {
-      if (match[1] === revision && match[2]!.toLowerCase() === author.toLowerCase()) add(author);
+    if (isApprovalBox(comment)) {
+      for (const match of comment.body.matchAll(LEGACY_APPROVAL_BY)) {
+        if (match[1] === revision) out.push({ author: match[2]!, verdict: "approved", comment });
+      }
+      continue;
     }
-  }
-  for (const comment of comments) {
-    if (!isApprovalBox(comment)) continue;
-    for (const match of comment.body.matchAll(LEGACY_APPROVAL_BY)) {
-      if (match[1] !== revision) continue;
-      add(match[2]!);
-    }
+    const verdict = commentVerdict(comment, revision);
+    if (verdict) out.push({ author: comment.author.trim(), verdict, comment });
   }
   return out;
 }
 
-/** The URL of the comment that records `login`'s approval of `revision`, when there is one. */
-export function approvalRecord(comments: readonly IntentComment[], revision: string, login: string): IntentComment | null {
-  const lower = login.toLowerCase();
-  // Both forms are matched case-insensitively on the login: the marker regex compares logins lower-cased, so a plain
-  // substring check for the legacy `by:` form must not be the stricter of the two (#780 review).
-  const legacyHere = (body: string): boolean =>
-    [...body.matchAll(LEGACY_APPROVAL_BY)].some((m) => m[1] === revision && m[2]!.toLowerCase() === lower);
-  return comments.find((comment) => !isApprovalBox(comment)
-    && comment.author.toLowerCase() === lower
-    && (comment.body.includes(approvalMarker(revision)) || legacyHere(comment.body))) ?? null;
+/**
+ * The decisions recorded on `revision` with their position, ordered by when each comment was last written. GitHub
+ * keeps an edited comment at its original position in the list, so the list order is the order of first writing: an
+ * edit that turns an objection into an approval is the reviewer's last word only when the edit time says so (#780
+ * review). A comment whose edit time GitHub did not give falls back to its position.
+ */
+function orderedDecisionsWithIndex(
+  comments: readonly IntentComment[], revision: string,
+): Array<{ entry: DecisionEntry; index: number }> {
+  const entries = decisionEntries(comments, revision);
+  const editedAt = (entry: DecisionEntry): number | null => {
+    const at = Date.parse(entry.comment.updatedAt ?? "");
+    return Number.isFinite(at) ? at : null;
+  };
+  return entries
+    .map((entry, index) => ({ entry, index }))
+    .sort((a, b) => {
+      const at = editedAt(a.entry);
+      const bt = editedAt(b.entry);
+      if (at !== null && bt !== null && at !== bt) return at - bt;
+      return a.index - b.index;
+    });
+}
+
+/** The ordered decisions alone, for callers that do not compare positions. */
+function orderedDecisions(comments: readonly IntentComment[], revision: string): DecisionEntry[] {
+  return orderedDecisionsWithIndex(comments, revision).map(({ entry }) => entry);
 }
 
 /**
- * The first "not ready" verdict on `revision`: a comment authored by a reviewer that carries the objection marker for
- * this revision, or the tool's older revision marker. The workflow's own box is not a verdict, and a comment by the
- * intent's author or by a stranger is not one either: only a reviewer spends the reviewers' time.
+ * The last decision each login recorded on `revision`. A reviewer that changed its mind is counted once, as it
+ * decided last: an objection a reviewer later replaced with an approval no longer ends the revision, and an approval
+ * a reviewer later withdrew no longer counts toward the quorum (#780 review).
+ */
+function latestDecisions(comments: readonly IntentComment[], revision: string): Map<string, DecisionEntry> {
+  const latest = new Map<string, DecisionEntry>();
+  for (const entry of orderedDecisions(comments, revision)) latest.set(entry.author.toLowerCase(), entry);
+  return latest;
+}
+
+/**
+ * Every login whose latest decision on `revision` is an approval. Only a record GitHub attributes to that same
+ * account counts: the comment's author and the marker inside it must agree, so no account can vote on another's
+ * behalf. The legacy `by:` markers on the shared box are still read, because decisions recorded before
+ * rfcclub/anima#780's per-reviewer records must keep counting for the revision they name.
+ */
+export function approvedLogins(comments: readonly IntentComment[], revision: string): string[] {
+  const out: string[] = [];
+  for (const entry of latestDecisions(comments, revision).values()) {
+    if (entry.verdict !== "approved") continue;
+    if (!out.some((seen) => seen.toLowerCase() === entry.author.toLowerCase())) out.push(entry.author);
+  }
+  return out;
+}
+
+/** The comment that records `login`'s latest decision on `revision`, when it is an approval. */
+export function approvalRecord(comments: readonly IntentComment[], revision: string, login: string): IntentComment | null {
+  const entry = latestDecisions(comments, revision).get(login.toLowerCase());
+  return entry?.verdict === "approved" ? entry.comment : null;
+}
+
+/**
+ * The most recent "not ready" verdict still standing on `revision`: a comment authored by a reviewer of the roster
+ * that carries the objection marker for this revision. The workflow's own box is not a verdict, a comment by the
+ * intent's author or by a stranger is not one either (only a reviewer spends the reviewers' time), and a reviewer
+ * whose latest word on the revision is an approval no longer objects (#780 review).
  */
 export function objection(
   comments: readonly IntentComment[],
   revision: string,
   reviewerLogins: readonly string[],
 ): IntentComment | null {
-  const marker = revisionMarker(revision);
-  const own = objectionMarker(revision);
-  return comments.find((comment) => {
-    if (isApprovalBox(comment)) return false;
-    if (!reviewerLogins.some((login) => login.toLowerCase() === comment.author.toLowerCase())) return false;
-    if (comment.body.includes(own)) return true;
-    return comment.body.includes(marker)
-      && !comment.body.includes(APPROVAL_BOX_MARKER)
-      && !comment.body.includes(approvalMarker(revision))
-      && ![...comment.body.matchAll(APPROVAL_RECORD)].some((m) => m[1] === revision);
-  }) ?? null;
+  const roster = new Set(reviewerLogins.map((login) => login.toLowerCase()));
+  const ordered = orderedDecisionsWithIndex(comments, revision);
+  const lastIndex = new Map<string, number>();
+  for (const { entry, index } of ordered) lastIndex.set(entry.author.toLowerCase(), index);
+  let standing: DecisionEntry | null = null;
+  for (const { entry, index } of ordered) {
+    const author = entry.author.toLowerCase();
+    if (entry.verdict !== "objection" || !roster.has(author)) continue;
+    // Only the reviewer's own last word counts: an objection it later replaced with an approval is spent.
+    if (lastIndex.get(author) !== index) continue;
+    standing = entry;
+  }
+  return standing?.comment ?? null;
 }
 
 /** A reviewer slot the dispatcher may spend, and the login whose approval would count. */
@@ -378,7 +449,7 @@ export function parseActorLogins(text: string): string[] {
 }
 
 /**
- * The decision this reviewer has recorded for `revision`: its own approval record, or its own "not ready" comment.
+ * The decision this reviewer has recorded for `revision`: its latest approval record or "not ready" comment.
  * Null when it has not answered yet.
  */
 export function reviewerDecision(
@@ -386,9 +457,8 @@ export function reviewerDecision(
   revision: string,
   login: string,
 ): { verdict: "approved"; url?: string } | { verdict: "objection"; url?: string } | null {
-  const record = approvalRecord(comments, revision, login);
-  if (record) return { verdict: "approved", ...(record.url ? { url: record.url } : {}) };
-  const lower = login.toLowerCase();
-  const own = objection(comments, revision, [login]);
-  return own && own.author.toLowerCase() === lower ? { verdict: "objection", ...(own.url ? { url: own.url } : {}) } : null;
+  const entry = latestDecisions(comments, revision).get(login.toLowerCase());
+  if (!entry) return null;
+  const url = entry.comment.url ? { url: entry.comment.url } : {};
+  return entry.verdict === "approved" ? { verdict: "approved", ...url } : { verdict: "objection", ...url };
 }

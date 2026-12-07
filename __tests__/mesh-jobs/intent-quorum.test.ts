@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   approvedLogins,
   approvalMarker,
+  objectionMarker,
   approvalRecord,
   INTENT_QUORUM,
   labelAction,
@@ -39,8 +40,10 @@ const approvalOf = (revision: string, login: string): IntentComment => ({
 const legacyBody = (revision: string, login: string): string =>
   `Approved.\n\n<!-- anima-review-approval:${revision} by:${login} -->`;
 
+/** A reviewer's own "not ready" verdict: its own comment carrying the objection record for the revision (#780). */
 const verdict = (revision: string, author: string, text = "Not ready: the scope is still open"): IntentComment => ({
-  id: 9, author, body: `${text}\n\n${revisionMarker(revision)}`, url: "https://github.com/rfcclub/anima/issues/7#issuecomment-9",
+  id: 9, author, body: `${text}\n\n${revisionMarker(revision)}\n${objectionMarker(revision)}`,
+  url: "https://github.com/rfcclub/anima/issues/7#issuecomment-9",
 });
 
 describe("intent quorum: what a revision carries", () => {
@@ -81,6 +84,42 @@ describe("intent quorum: what a revision carries", () => {
     expect(objection(comments, REV_B, REVIEWERS)?.author).toBe(REVIEWERS[1]!);
     // A stranger's comment spends nobody's time.
     expect(objection([verdict(REV_A, "someone")], REV_A, REVIEWERS)).toBeNull();
+  });
+});
+
+describe("intent quorum: a reviewer's latest word wins (#780 review)", () => {
+  const approveOf = (revision: string, login: string, id = 4): IntentComment => ({
+    id, author: login, body: `Approved.\n\n${approvalMarker(revision, login)}`,
+    url: "https://github.com/rfcclub/anima/issues/7#issuecomment-4",
+  });
+
+  test("an objection a reviewer later replaced with an approval no longer ends the revision", () => {
+    const comments = [verdict(REV_A, REVIEWERS[0]!), approveOf(REV_A, REVIEWERS[0]!)];
+    expect(objection(comments, REV_A, REVIEWERS)).toBeNull();
+    expect(approvedLogins(comments, REV_A)).toEqual([REVIEWERS[0]!]);
+    expect(reviewerDecision(comments, REV_A, REVIEWERS[0]!)).toMatchObject({ verdict: "approved" });
+  });
+
+  test("an approval a reviewer later withdrew no longer counts toward the quorum", () => {
+    const comments = [approveOf(REV_A, REVIEWERS[0]!), verdict(REV_A, REVIEWERS[0]!)];
+    expect(approvedLogins(comments, REV_A)).toEqual([]);
+    expect(approvalRecord(comments, REV_A, REVIEWERS[0]!)).toBeNull();
+    expect(reviewerDecision(comments, REV_A, REVIEWERS[0]!)).toMatchObject({ verdict: "objection" });
+    // The objection that is still standing is the one that ends the revision, with its own URL.
+    expect(objection(comments, REV_A, REVIEWERS)?.author).toBe(REVIEWERS[0]!);
+  });
+
+  test("the edit of one comment changes that reviewer's decision; the other reviewer's is untouched", () => {
+    const approvedBy = (body: string, id: number): IntentComment => ({ id, author: REVIEWERS[0]!, body });
+    const comments = [
+      approvedBy(`Not ready: scope.\n\n${revisionMarker(REV_A)}\n${objectionMarker(REV_A)}`, 1),
+      approveOf(REV_A, REVIEWERS[1]!),
+    ];
+    expect(objection(comments, REV_A, REVIEWERS)?.author).toBe(REVIEWERS[0]!);
+    // The same comment id, edited to an approval: its marker is what changed, not its position in the list.
+    const edited = [approvedBy(`Approved after all.\n\n${approvalMarker(REV_A, REVIEWERS[0]!)}`, 1), comments[1]!];
+    expect(objection(edited, REV_A, REVIEWERS)).toBeNull();
+    expect(approvedLogins(edited, REV_A)).toEqual([REVIEWERS[0]!, REVIEWERS[1]!]);
   });
 });
 
