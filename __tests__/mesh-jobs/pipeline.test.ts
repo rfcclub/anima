@@ -602,18 +602,32 @@ describe("dispatchApprovedIssues", () => {
       expect(enqueued).toHaveLength(1);
     });
 
-    test("a revise carried by an extra author also defers the poll", async () => {
-      const enqueued: unknown[] = [];
+    test("a revise carried by an extra author leaves idle authors eligible, and defers only when every author is busy (#716)", async () => {
+      const multiWork = { ...WORK, extraAuthors: [{ agent: "jade", meshId: "jade@anima" }] };
+      const enqueued: Array<Record<string, unknown>> = [];
       const count = await dispatchApprovedIssues({
-        config: CONFIG, work: { ...WORK, extraAuthors: [{ agent: "jade", meshId: "jade@anima" }] },
+        config: CONFIG, work: multiWork,
         store: { listWorks: () => [revising({ author: "jade" })] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
         gh: async () => JSON.stringify([issue(7, "body")]),
         log: () => {},
         now: () => 1_000,
       });
-      expect(count).toBe(0);
-      expect(enqueued).toHaveLength(0);
+      expect(count).toBe(1);
+      expect(enqueued).toHaveLength(1);
+      expect(enqueued[0]!.eligible).toEqual([WORK.authorMeshId, "jade@anima"]);
+
+      const deferred: unknown[] = [];
+      const deferredCount = await dispatchApprovedIssues({
+        config: CONFIG, work: multiWork,
+        store: { listWorks: () => [revising({ author: "finn" }), revising({ workId: "w2222222222", author: "jade", issue: 8, prNumber: 13 })] },
+        mesh: { enqueue: async (input) => { deferred.push(input); return { id: "job-2", state: "queued", createdAt: Date.now() } as never; } },
+        gh: async () => JSON.stringify([issue(7, "body")]),
+        log: () => {},
+        now: () => 1_000,
+      });
+      expect(deferredCount).toBe(0);
+      expect(deferred).toHaveLength(0);
     });
 
     test("a blocked work re-armed by pre-dispatch reconciliation defers the start", async () => {

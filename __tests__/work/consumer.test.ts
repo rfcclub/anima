@@ -371,7 +371,7 @@ describe("who may run it", () => {
     expect(store.listWorks().length).toBe(0);
   });
 
-  test("a work pinned to one author is handed back, not failed, when another listed author claims it", async () => {
+  test("a work pinned to one author fails the non-pinned author's claim so it stops re-claiming without touching the work (#716)", async () => {
     const first = build({ agent: "finn", authors: ["jade"] });
     first.jobs.queued.push(workJob());
     await first.consumer.tick();
@@ -382,8 +382,8 @@ describe("who may run it", () => {
     second.jobs.queued.push(workJob());
     await second.consumer.tick();
     expect(second.executor.inputs.length).toBe(0);
-    expect(second.jobs.reports).toEqual([]);
-    expect(second.jobs.released.length).toBe(1);
+    expect(second.jobs.reports.map((r) => r.report.outcome)).toEqual(["failed"]);
+    expect(second.jobs.released).toEqual([]);
     expect(store.listWorks().map((w) => w.author)).toEqual(["finn"]);
     expect(first.executor.inputs.length).toBe(before);
   });
