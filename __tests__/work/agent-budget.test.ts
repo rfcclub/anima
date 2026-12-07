@@ -577,3 +577,20 @@ describe("a work never has two open budget requests (#776 review)", () => {
     expect(store.listBudgetRequests("finn").filter((r) => r.status === "pending")).toHaveLength(1);
   });
 });
+
+describe("an estimate is shown to a person, never asked for as budget (#776 review)", () => {
+  test("a refusal on an exhausted budget asks for the default grant, not the work's estimate", () => {
+    const workId = newWork("wbudget00050");
+    spend(workId, store.agentBudget("finn").grantedMs, 1);
+    // The estimate is far above the ceiling: if it were used as the amount asked for, the request could never be
+    // granted automatically, and a person would be asked to decide a number the work invented.
+    const estimate = store.budget.ceilingMs + 60 * 60_000;
+    expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2", estimateMs: estimate,
+      evidence: { done: "commit abc", left: "more", head: HEAD } })).toMatchObject({ ok: false, reason: "budget" });
+    const [request] = store.pendingBudgetRequests();
+    expect(request).toBeDefined();
+    expect(request!.requestedMs).toBe(store.budget.defaultGrantMs);
+    // Nothing below the ceiling was asked for, so the automatic rule decides on progress alone.
+    expect(store.autoDecideBudgetRequest(request!.requestId)).toMatchObject({ status: "granted", grantedBy: "auto" });
+  });
+});

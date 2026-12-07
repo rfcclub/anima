@@ -144,8 +144,8 @@ function readBudgets(
   if (!tables.includes("agent_budgets")) return out;
   const agents = [...new Set(rows.map((r) => r.author as string))];
   for (const agent of agents) {
-    const row = db.query("SELECT granted_ms, spent_ms FROM agent_budgets WHERE agent = ?").get(agent) as
-      { granted_ms: number; spent_ms: number } | null;
+    const row = db.query("SELECT granted_ms, spent_ms, held_ms FROM agent_budgets WHERE agent = ?").get(agent) as
+      { granted_ms: number; spent_ms: number; held_ms: number | null } | null;
     if (!row) continue;
     const openRequests = (tables.includes("budget_requests")
       ? (db.query("SELECT request_id, requested_ms, status, needs_person, granted_by, filed_at FROM budget_requests WHERE agent = ? AND status = 'pending' ORDER BY filed_at LIMIT 20")
@@ -159,8 +159,11 @@ function readBudgets(
     const waitingWorks = (db.query(
       "SELECT work_id FROM works WHERE author = ? AND state NOT IN ('accepted', 'blocked', 'running') ORDER BY created_at LIMIT 20",
     ).all(agent) as Array<{ work_id: string }>).map((w) => w.work_id);
+    // An open session holds its whole bound, so the balance an operator reads is what is neither spent nor held —
+    // exactly what the store itself reports (`agentBudget`), never an overstatement of spendable budget (#776 review).
+    const heldMs = row.held_ms ?? 0;
     out.set(agent, { agent, grantedMs: row.granted_ms, spentMs: row.spent_ms,
-      remainingMs: Math.max(0, row.granted_ms - row.spent_ms), openRequests, waitingWorks });
+      remainingMs: Math.max(0, row.granted_ms - row.spent_ms - heldMs), openRequests, waitingWorks });
   }
   return out;
 }

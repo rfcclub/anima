@@ -291,7 +291,10 @@ export class Reconciler {
           text: [
             `${request.agent} asked for ${Math.round(request.requestedMs / 60_000)} more minutes of budget on`,
             `${request.workId}: done ${request.evidence.done ?? "unstated"}; left ${request.evidence.left ?? "unstated"};`,
-            `head ${request.evidence.head ?? "unstated"}. The works of ${request.agent} keep waiting until a person decides.`,
+            `head ${request.evidence.head ?? "unstated"};`,
+            // An estimate is context for the decision, never the amount asked for and never a limit (#776).
+            `estimate ${request.evidence.estimateMs ? `${Math.round(request.evidence.estimateMs / 60_000)} minutes` : "unstated"}.`,
+            `The works of ${request.agent} keep waiting until a person decides.`,
           ].join(" "),
           messageId: `budget-request:${request.requestId}`,
         });

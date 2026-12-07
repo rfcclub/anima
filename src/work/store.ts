@@ -153,6 +153,11 @@ export interface BudgetEvidence {
   left: string | null;
   /** The pull request head (or the commit) the agent stopped on; a new head since the last grant is progress. */
   head: string | null;
+  /**
+   * How much effort the work is expected to need, when it carries an estimate. It is shown to the person deciding the
+   * request and is never the amount asked for, never a limit and never a ground for refusing a session (#776).
+   */
+  estimateMs?: number | null;
 }
 
 export interface BudgetRequest {
@@ -971,8 +976,11 @@ export class WorkStore {
       done: evidence?.done ?? null,
       left: evidence?.left ?? null,
       head: evidence?.head ?? w.prHead,
+      // Carried as context for the decision, never as the amount asked for: a work's estimate is not a budget.
+      estimateMs: Number.isSafeInteger(estimateMs) && (estimateMs as number) > 0 ? (estimateMs as number) : null,
     };
-    const requestedMs = Number.isSafeInteger(estimateMs) && (estimateMs as number) > 0 ? (estimateMs as number) : this.budget.defaultGrantMs;
+    // The amount asked for is the deployment's default grant; the estimate above is only shown to whoever decides.
+    const requestedMs = this.budget.defaultGrantMs;
     try {
       this.db.run(
         `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
@@ -986,7 +994,7 @@ export class WorkStore {
       if (raced) return raced;
       throw error;
     }
-    this.writeEvent(w.workId, "budget-requested", { requestId, agent: w.author, requestedMs, estimateMs: estimateMs ?? null });
+    this.writeEvent(w.workId, "budget-requested", { requestId, agent: w.author, requestedMs });
     return this.getBudgetRequest(requestId)!;
   }
 

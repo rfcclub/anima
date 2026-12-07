@@ -159,3 +159,19 @@ describe("api", () => {
     }
   });
 });
+
+describe("a budget in the status surface counts the hold of an open session (#776 review)", () => {
+  test("the remaining budget is what is neither spent nor held, exactly as the store reports it", () => {
+    const w = mk();
+    reserve(w.workId); // still open: its bound is held from the agent's balance
+    const held = store.agentBudget("finn");
+    expect(held.heldMs).toBeGreaterThan(0);
+    const item = readWorkProjection(path).works.find((x) => x.workId === w.workId)!;
+    expect(item.budget).toMatchObject({
+      grantedMs: held.grantedMs, spentMs: held.spentMs, remainingMs: held.remainingMs,
+    });
+    // The balance an operator reads is spendable now, not spendable once the open session has ended.
+    expect(item.budget!.remainingMs).toBe(held.grantedMs - held.spentMs - held.heldMs);
+    expect(item.budget!.remainingMs).toBeLessThan(held.grantedMs - held.spentMs);
+  });
+});
