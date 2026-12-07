@@ -654,6 +654,59 @@ describe("a refusal is distinguishable from an active request (#776 review)", ()
   });
 });
 
+describe("a request filed behind a refusal never rides on pre-refusal evidence (#776 review)", () => {
+  test("a request filed with the head an old session stopped on stays with a person", () => {
+    const workId = newWork("wbudget00066");
+    const before = "a".repeat(40);
+    store.recordPullRequest(workId, { number: 11, head: before, url: "https://example.test/pr/11" });
+    // One bounded session runs from `before`, commits `after`, and spends the whole grant.
+    spend(workId, store.agentBudget("finn").grantedMs, 1, before);
+    const after = "c".repeat(40);
+    // The next claim is refused and files a request; a person refuses it.
+    expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2",
+      evidence: { done: "commit", left: "more", head: after } })).toMatchObject({ ok: false, reason: "budget" });
+    const [refused] = store.pendingBudgetRequests();
+    store.refuseBudgetRequest(refused!.requestId, { refusedBy: "owner", reason: "not yet" });
+
+    // The agent files again before any post-refusal session ran, showing the same pre-refusal head. No post-refusal
+    // session ended, so nothing proves the agent moved on: the request goes to a person and is never auto-granted.
+    const again = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "commit", left: "more", head: after } });
+    expect(again.needsPerson).toBe(true);
+    expect(store.autoDecideBudgetRequest(again.requestId)).toMatchObject({ status: "pending", needsPerson: true });
+    expect(store.agentBudget("finn").remainingMs).toBe(0);
+  });
+
+  test("a session reserved behind the refusal but not yet ended is not progress either", () => {
+    const workId = newWork("wbudget00067");
+    const before = "a".repeat(40);
+    store.recordPullRequest(workId, { number: 12, head: before, url: "https://example.test/pr/12" });
+    // One session runs from `before` and commits `after`, spending the whole grant.
+    spend(workId, store.agentBudget("finn").grantedMs, 1, before);
+    const after = "c".repeat(40);
+    expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2",
+      evidence: { done: "commit", left: "more", head: after } })).toMatchObject({ ok: false, reason: "budget" });
+    const [refused] = store.pendingBudgetRequests();
+    store.refuseBudgetRequest(refused!.requestId, { refusedBy: "owner", reason: "not yet" });
+
+    // Budget comes back to the agent through another of its works, so a session of this work can start again; it is
+    // still open, so nothing has ended since the refusal to prove the agent ran under the new decision.
+    const other = newWork("wbudget00068");
+    const elsewhere = store.requestBudget({ workId: other, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: null, left: null, head: null } });
+    store.grantBudgetRequest(elsewhere.requestId, { grantedBy: "owner", role: "owner" });
+    const opened = store.reserveSession(workId, { jobId: "j3", claimId: "c3", head: before });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+
+    // The evidence is still the head the pre-refusal session stopped on: the open session proves nothing yet.
+    const open = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "commit", left: "more", head: after } });
+    expect(open.needsPerson).toBe(true);
+    expect(store.autoDecideBudgetRequest(open.requestId)).toMatchObject({ status: "pending", needsPerson: true });
+  });
+});
+
 describe("progress is proven against the HEAD the session started from (#776 review)", () => {
   /** A store whose whole grant is one session's bound, so one bounded session spends it. */
   function smallStore() {

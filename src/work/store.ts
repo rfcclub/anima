@@ -974,11 +974,6 @@ export class WorkStore {
     if (open) return open;
     const last = this.db.query("SELECT * FROM budget_requests WHERE work_id = ? ORDER BY filed_at DESC, rowid DESC LIMIT 1")
       .get(w.workId) as Row | null;
-    // A refusal is a decision on that request only, and it holds until the agent shows it moved on: nothing ran since
-    // the refusal means nothing new to judge, so the fresh request goes to a person (the automatic rule must not grant
-    // what someone already refused). A session reserved or a grant made after the refusal is progress, and the fresh
-    // request is then decided on its own evidence like any other (rfcclub/anima#776 review).
-    const needsPerson = last?.status === "refused" && !this.progressSinceDecision(w.workId, last.request_id as string) ? 1 : 0;
     const requestId = id("br");
     const shown: BudgetEvidence = {
       done: evidence?.done ?? null,
@@ -987,6 +982,12 @@ export class WorkStore {
       // Carried as context for the decision, never as the amount asked for: a work's estimate is not a budget.
       estimateMs: Number.isSafeInteger(estimateMs) && (estimateMs as number) > 0 ? (estimateMs as number) : null,
     };
+    // A refusal is a decision on that request only, and it holds until the agent shows it moved on: nothing ran since
+    // the refusal means nothing new to judge, so the fresh request goes to a person (the automatic rule must not grant
+    // what someone already refused). Only a session that both started and ended after the refusal, on a new HEAD,
+    // proves the agent ran under the new decision; the evidence is judged against that session's own starting HEAD, so
+    // a request cannot ride on what a session from before the refusal showed (rfcclub/anima#776 review).
+    const needsPerson = this.refusalHolds(w.workId, last, shown.head) ? 1 : 0;
     // The amount asked for is the deployment's default grant; the estimate above is only shown to whoever decides.
     const requestedMs = this.budget.defaultGrantMs;
     try {
@@ -1016,16 +1017,59 @@ export class WorkStore {
   }
 
   /**
-   * Whether the work moved on after the decision on a request: a session was reserved, or budget was granted, since
-   * that `budget-refused` event. It is what lets a refusal hold only until the agent runs again (rfcclub/anima#776).
+   * Whether a refusal on the work's latest request still holds for a request showing `head` as its evidence: true
+   * unless a session that started *and* ended after the refusal stopped on a HEAD other than the one it started from.
+   *
+   * A reservation alone is not proof: a session that was already running when the refusal was written ends afterwards
+   * and reports the HEAD it stopped on, which says nothing about what the agent did since the decision, and a session
+   * still running has not shown anything yet. The baseline is that ending session's own starting HEAD, never the
+   * evidence of an earlier grant or an earlier session, so a fresh request can never ride on pre-refusal work
+   * (rfcclub/anima#776 review). It is what lets a refusal hold until the agent runs again.
    */
-  private progressSinceDecision(workId: string, requestId: string): boolean {
+  private refusalHolds(workId: string, last: Row | null, head: string | null): boolean {
+    if (last?.status !== "refused") return false;
+    const refused = this.listEvents(workId).find((event) => event.kind === "budget-refused" &&
+      (event.detail as { requestId?: unknown } | null)?.requestId === last.request_id);
+    if (!refused) return false;
+    return !this.endedSessionShowsProgressSince(workId, refused.seq, head);
+  }
+
+  /**
+   * Whether a session that started after `afterSeq` and has already ended shows a new HEAD: the evidence's HEAD
+   * differs from the HEAD that session started from. A session that is only reserved proves nothing, and an unknown
+   * starting HEAD proves nothing either (rfcclub/anima#776 review).
+   */
+  private endedSessionShowsProgressSince(workId: string, afterSeq: number, head: string | null): boolean {
+    const shown = head?.toLowerCase() ?? null;
+    if (!shown) return false;
+    const baseline = this.endedSessionStartHead(workId, afterSeq);
+    return baseline !== null && baseline !== shown;
+  }
+
+  /**
+   * The HEAD the work's latest *ended* session started from, considering only sessions reserved at or after
+   * `afterSeq`; null when no such session ended or its starting HEAD was never recorded. A session that is still
+   * open is skipped: its reservation is not evidence of anything it has not shown yet (rfcclub/anima#776 review).
+   */
+  private endedSessionStartHead(workId: string, afterSeq = 0): string | null {
     const events = this.listEvents(workId);
-    const decided = events.find((event) => event.kind === "budget-refused" &&
-      (event.detail as { requestId?: unknown } | null)?.requestId === requestId);
-    if (!decided) return false;
-    return events.some((event) => event.seq > decided.seq &&
-      (event.kind === "session-reserved" || event.kind === "budget-granted"));
+    const closed = new Map<number, number>();
+    for (const event of events) {
+      if (event.kind !== "session-closed" && event.kind !== "session-recovered") continue;
+      const no = (event.detail as { no?: unknown } | null)?.no;
+      if (typeof no === "number" && !closed.has(no)) closed.set(no, event.seq);
+    }
+    let baseline: string | null = null;
+    for (const event of events) {
+      if (event.kind !== "session-reserved" || event.seq <= afterSeq) continue;
+      const detail = event.detail as { no?: unknown; startHead?: string | null } | null;
+      const no = detail?.no;
+      if (typeof no !== "number") continue;
+      const closedAt = closed.get(no);
+      if (closedAt === undefined || closedAt <= event.seq) continue;
+      baseline = detail?.startHead?.toLowerCase() ?? null;
+    }
+    return baseline;
   }
 
   /**
@@ -1044,11 +1088,17 @@ export class WorkStore {
     return this.db.transaction((): BudgetRequest => {
       const open = this.openBudgetRequest(input.workId);
       if (open) return open;
+      // A request filed by the agent itself behind a refusal is subject to the same rule as the refusal path: it goes
+      // to a person unless a session that started and ended after the refusal stopped on a new HEAD
+      // (rfcclub/anima#776 review).
+      const last = this.db.query("SELECT * FROM budget_requests WHERE work_id = ? ORDER BY filed_at DESC, rowid DESC LIMIT 1")
+        .get(input.workId) as Row | null;
+      const needsPerson = this.refusalHolds(input.workId, last, input.evidence.head) ? 1 : 0;
       const requestId = id("br");
       this.db.run(
         `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', 0, ?)`,
-        [requestId, input.workId, input.agent, input.requestedMs, JSON.stringify(redact(input.evidence)), this.stamp()],
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        [requestId, input.workId, input.agent, input.requestedMs, JSON.stringify(redact(input.evidence)), needsPerson, this.stamp()],
       );
       this.writeEvent(input.workId, "budget-requested", { requestId, agent: input.agent, requestedMs: input.requestedMs });
       return this.getBudgetRequest(requestId)!;
