@@ -54,7 +54,9 @@ export interface RunFoveaOptions {
   sandboxBinary?: string;
   buildSandbox?: typeof sandboxCommand;
   spawn?: typeof spawnSession;
-  sampleRssKb?: (pgid: number) => number | null;
+  sampleRssKb?: (pgid: number) => number | null | Promise<number | null>;
+  psBinary?: string;
+  psTimeoutMs?: number;
   signal?: AbortSignal;
   onHandle?: (handle: SessionHandle) => void;
   onHandleDone?: (handle: SessionHandle) => void;
@@ -67,6 +69,7 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_TIMEOUT_MS = 60_000;
 const DEFAULT_MEMORY_MB = 512;
 const DEFAULT_MEMORY_POLL_MS = 100;
+export const DEFAULT_PS_TIMEOUT_MS = 500;
 const STOP_GRACE_MS = 200;
 /** Default outer settle bound: >1s headroom over ~420ms real stopAndProve on macOS while still bounding stalled handles. */
 export const DEFAULT_STOP_OUTER_MS = 1_500;
@@ -159,23 +162,84 @@ function sanitizeErrorReason(err: unknown): string {
   return cleaned || "process handle failed";
 }
 
-/**
- * Sum resident set size (KiB) of all processes in process group `pgid` via `ps`.
- * Returns `null` when `ps` is unavailable (e.g., restricted sandbox).
- */
-export function sampleProcessGroupRssKb(pgid: number): number | null {
-  if (!Number.isInteger(pgid) || pgid <= 0) return null;
-  try {
-    const r = Bun.spawnSync(["/bin/ps", "-axo", "pgid=,rss="], { stdout: "pipe", stderr: "ignore" });
-    if (r.exitCode !== 0) return null;
-    let totalKb = 0;
-    for (const line of r.stdout.toString().split("\n")) {
-      const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
-      if (m && Number(m[1]) === pgid) totalKb += Number(m[2]);
+function parsePgidRssKb(stdout: string, pgid: number): number | null {
+  let totalKb = 0;
+  let matched = false;
+  for (const line of stdout.split("\n")) {
+    const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (m && Number(m[1]) === pgid) {
+      totalKb += Number(m[2]);
+      matched = true;
     }
-    return totalKb;
+  }
+  return matched ? totalKb : null;
+}
+
+/**
+ * Sum resident set size (KiB) of all processes in process group `pgid` via bounded `ps`.
+ * Returns `null` when `ps` fails, times out, returns unparseable output, or finds no row for `pgid`.
+ */
+export function sampleProcessGroupRssKb(
+  pgid: number,
+  opts: { psBinary?: string; timeoutMs?: number } = {},
+): number | null {
+  if (!Number.isInteger(pgid) || pgid <= 0) return null;
+  const psBinary = opts.psBinary ?? "/bin/ps";
+  const timeoutMs = clampInt(opts.timeoutMs, DEFAULT_PS_TIMEOUT_MS, 50, 5_000);
+  try {
+    const r = Bun.spawnSync([psBinary, "-axo", "pgid=,rss="], {
+      stdout: "pipe", stderr: "ignore", timeout: timeoutMs, killSignal: "SIGKILL",
+    });
+    if (r.exitCode !== 0) return null;
+    return parsePgidRssKb(r.stdout.toString(), pgid);
   } catch {
     return null;
+  }
+}
+
+/** Async non-blocking `ps` sampler so RSS polling never stalls the event loop or outer stop timers. */
+async function sampleProcessGroupRssKbAsync(pgid: number, psBinary = "/bin/ps", timeoutMs = DEFAULT_PS_TIMEOUT_MS): Promise<number | null> {
+  if (!Number.isInteger(pgid) || pgid <= 0) return null;
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn([psBinary, "-axo", "pgid=,rss="], { stdout: "pipe", stderr: "ignore" });
+  } catch {
+    return null;
+  }
+  const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+      void reader.cancel().catch(() => {});
+      resolve("timeout");
+    }, timeoutMs);
+  });
+  const readAll = async (): Promise<string> => {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total <= 1024 * 1024) chunks.push(value);
+      }
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  };
+  try {
+    const raced = await Promise.race([
+      Promise.all([readAll().catch(() => ""), proc.exited.catch(() => -1)]),
+      timeoutPromise,
+    ]);
+    if (raced === "timeout") return null;
+    const [text, code] = raced;
+    if (code !== 0) return null;
+    return parsePgidRssKb(text, pgid);
+  } finally {
+    if (timer) clearTimeout(timer);
+    void reader.cancel().catch(() => {});
   }
 }
 
@@ -229,13 +293,16 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
     opts.sandboxBinary ?? SANDBOX_BINARY,
   );
   const spawn = opts.spawn ?? spawnSession;
-  const sampleRss = opts.sampleRssKb ?? sampleProcessGroupRssKb;
+  const psBinary = opts.psBinary ?? "/bin/ps";
+  const psTimeoutMs = clampInt(opts.psTimeoutMs, DEFAULT_PS_TIMEOUT_MS, 50, 5_000);
+  const sampleRss = opts.sampleRssKb ?? ((pgid: number) => sampleProcessGroupRssKbAsync(pgid, psBinary, psTimeoutMs));
   const handle = spawn({ argv, cwd: opts.tree, env, root: opts.root ?? opts.tree, captureChars });
-  void handle.exited.catch(() => {});
+  let childExited = false;
+  void handle.exited.then(() => { childExited = true; }, () => { childExited = true; });
   void handle.output.catch(() => {});
   opts.onHandle?.(handle);
 
-  type StopReason = "timeout" | "memory" | "abort";
+  type StopReason = "timeout" | "memory" | "memory-unmeasurable" | "abort";
   const state: {
     stopReason: StopReason | null;
     stopSettled: Promise<StopResult | null> | null;
@@ -253,9 +320,20 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
   };
   const maxMemoryKb = maxMemoryMb * 1024;
   const timer = setTimeout(() => triggerStop("timeout"), deadlineMs);
+  let sampling = false;
+  // Fail closed on the first null sample while the child is still alive (unmeasurable limit must not return success).
   const memTimer = setInterval(() => {
-    const rssKb = sampleRss(handle.pgid);
-    if (rssKb !== null && rssKb > maxMemoryKb) triggerStop("memory");
+    if (childExited || sampling || state.stopReason !== null) return;
+    sampling = true;
+    void Promise.resolve(sampleRss(handle.pgid))
+      .then((rssKb) => {
+        if (childExited || state.stopReason !== null) return;
+        if (rssKb === null) triggerStop("memory-unmeasurable");
+        else if (rssKb > maxMemoryKb) triggerStop("memory");
+      }, () => {
+        if (!childExited && state.stopReason === null) triggerStop("memory-unmeasurable");
+      })
+      .finally(() => { sampling = false; });
   }, memoryPollMs);
   const onAbort = () => triggerStop("abort");
   if (opts.signal) {
@@ -274,6 +352,11 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
       const proven = stop?.proven === true;
       if (!proven) state.keepHandleActive = true;
       const suffix = proven ? " and stopped" : "; could not confirm the process stopped";
+      if (state.stopReason === "memory-unmeasurable") {
+        return proven
+          ? "Error: code_map memory limit could not be measured; process stopped"
+          : "Error: code_map memory limit could not be measured; could not confirm the process stopped";
+      }
       if (state.stopReason === "memory") return `Error: code_map exceeded the memory limit (sampled)${suffix}`;
       if (state.stopReason === "abort") return `Error: code_map aborted${suffix}`;
       return `Error: code_map timed out after ${Math.max(1, Math.round(deadlineMs / 1000))}s${suffix}`;

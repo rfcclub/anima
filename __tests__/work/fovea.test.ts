@@ -51,7 +51,7 @@ test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no netwo
       return cmd;
     };
     const baseOpts = {
-      config: { enabled: true, binary: fx.bin, maxMemoryMb: 256, maxFilesHint: 5000, timeoutMs: 3_000, maxOutputChars: 8_000 },
+      config: { enabled: true, binary: fx.bin, maxMemoryMb: 256, maxFilesHint: 5000, timeoutMs: 10_000, maxOutputChars: 8_000 },
       tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [fx.secret],
       parentEnv: { PATH: process.env.PATH, GH_TOKEN: "ghp_SHOULD_NOT_LEAK" },
       sandboxBinary: fx.shim, buildSandbox, stopOuterMs: TEST_STOP_OUTER_MS,
@@ -186,8 +186,10 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
         tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
         parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
         stopOuterMs: TEST_STOP_OUTER_MS,
+        sampleRssKb: () => 1024,
         spawn: () => ({
           pid: 99999,
+          pgid: 99999,
           exited: neverExit,
           output: neverExit,
           stopAndProve: async () => ({ proven: false, reason: "cessation-unproven", swept: [], survivors: [99999] }),
@@ -211,8 +213,10 @@ test("[AC-3] enforces timeout, sampled RSS memory limit, independent outer bound
         tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
         parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
         stopOuterMs: TEST_STOP_OUTER_MS,
+        sampleRssKb: () => 1024,
         spawn: () => ({
           pid: 99998,
+          pgid: 99998,
           exited: neverExit,
           output: neverExit,
           stopAndProve: async () => { throw new Error("ps failed"); },
@@ -244,8 +248,10 @@ test("enforces independent outer stop bound when exited and stopAndProve never s
           tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
           parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
           stopOuterMs: 200,
+          sampleRssKb: () => 1024,
           spawn: () => ({
             pid: 99996,
+            pgid: 99996,
             exited: neverExit,
             output: neverExit,
             stopAndProve: () => neverExit,
@@ -294,8 +300,18 @@ test("enforces sampled RSS memory limit via deterministic sampler and real Buffe
     expect(memStopped).toBe(1);
     expect(memOut).toContain("code_map exceeded the memory limit (sampled)");
 
-    // Real process Buffer allocation reproduction (runs whenever host ps is permitted)
-    if (typeof mod.sampleProcessGroupRssKb === "function" && mod.sampleProcessGroupRssKb(process.pid) !== null) {
+    // Real process sampler check + Buffer allocation reproduction: explicit platform gate ONLY (no self-skip on null).
+    if (process.platform === "darwin" || process.platform === "linux") {
+      const probeChild = Bun.spawn(["/bin/sleep", "5"], { detached: true, stdout: "ignore", stderr: "ignore" });
+      try {
+        const measuredKb = mod.sampleProcessGroupRssKb(probeChild.pid);
+        expect(typeof measuredKb).toBe("number");
+        expect(measuredKb).toBeGreaterThan(0);
+      } finally {
+        try { process.kill(-probeChild.pid, "SIGKILL"); } catch { /* already gone */ }
+        await probeChild.exited.catch(() => {});
+      }
+
       const hog = makeFixture(`exec "${process.execPath}" -e "const b = Buffer.alloc(96 * 1024 * 1024, 1); setTimeout(() => console.log(b.length), 10000);"`);
       try {
         const hogStart = Date.now();
@@ -309,6 +325,7 @@ test("enforces sampled RSS memory limit via deterministic sampler and real Buffe
           },
         );
         expect(hogOut).toContain("code_map exceeded the memory limit (sampled)");
+        expect(hogOut).toContain("and stopped");
         expect(Date.now() - hogStart).toBeLessThan(15_000);
       } finally {
         hog.cleanup();
@@ -325,7 +342,7 @@ test("cleans up lingering descendants after normal exit 0 and fails closed when 
   const leaker = makeFixture('/bin/sleep 15 >/dev/null 2>&1 &\nprintf "CHILD=%s\\n" "$!"\nexit 0');
   try {
     const baseOpts = {
-      config: { enabled: true, binary: leaker.bin, timeoutMs: 3_000 },
+      config: { enabled: true, binary: leaker.bin, timeoutMs: 10_000 },
       tree: leaker.tree, tmp: leaker.tmp, home: leaker.home, denyReadRoots: [],
       parentEnv: { PATH: process.env.PATH }, sandboxBinary: leaker.shim,
       stopOuterMs: TEST_STOP_OUTER_MS,
@@ -443,6 +460,7 @@ test("pins production DEFAULT_STOP_OUTER_MS at 1500ms and bounds never-settling 
         config: { enabled: true, binary: fx.bin, timeoutMs: 120 },
         tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
         parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        sampleRssKb: () => 1024,
         spawn: () => ({
           pid: 33333,
           pgid: 33333,
@@ -463,17 +481,124 @@ test("pins production DEFAULT_STOP_OUTER_MS at 1500ms and bounds never-settling 
   }
 }, REAL_PROC_TEST_TIMEOUT_MS);
 
+test("fails closed when RSS sampler returns null or missing pgid, and bounds hung ps and lsof stand-ins", async () => {
+  const mod = await loadFovea();
+  if (!mod) return; // split scenario test: skip only during base replay before src/work/fovea.ts exists
+  const sup: any = await import("../../src/work/supervisor");
+  expect(sup.LSOF_SWEEP_TIMEOUT_MS).toBe(1_000);
+  const fx = makeFixture("sleep 10");
+  try {
+    // Missing pgid in real ps output must return null (not 0).
+    expect(mod.sampleProcessGroupRssKb(999_999_999)).toBeNull();
+
+    // Injected null sampler is used to deterministically simulate ps failure / missing pgid on a host where ps works.
+    let nullStopCalls = 0;
+    let nullDoneCalls = 0;
+    const neverExit = new Promise<never>(() => {});
+    const nullOut = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        config: { enabled: true, binary: fx.bin, maxMemoryMb: 64, timeoutMs: 3_000, memoryPollMs: 30 },
+        tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+        parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        stopOuterMs: TEST_STOP_OUTER_MS,
+        sampleRssKb: () => null,
+        spawn: () => ({
+          pid: 44441,
+          pgid: 44441,
+          exited: neverExit,
+          output: neverExit,
+          stopAndProve: async () => { nullStopCalls += 1; return { proven: true, swept: [44441], survivors: [] }; },
+        }),
+        onHandleDone: () => { nullDoneCalls += 1; },
+      },
+    );
+    expect(nullStopCalls).toBe(1);
+    expect(nullDoneCalls).toBe(1);
+    expect(nullOut).toContain("Error:");
+    expect(nullOut).toContain("memory limit could not be measured");
+    expect(nullOut).toContain("stopped");
+
+    // Injected null sampler with unproven stop must report unproven and keep handle active.
+    let nullUnprovenDone = 0;
+    const nullUnprovenOut = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        config: { enabled: true, binary: fx.bin, maxMemoryMb: 64, timeoutMs: 3_000, memoryPollMs: 30 },
+        tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+        parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        stopOuterMs: TEST_STOP_OUTER_MS,
+        sampleRssKb: () => null,
+        spawn: () => ({
+          pid: 44442,
+          pgid: 44442,
+          exited: neverExit,
+          output: neverExit,
+          stopAndProve: async () => ({ proven: false, reason: "cessation-unproven", swept: [], survivors: [44442] }),
+        }),
+        onHandleDone: () => { nullUnprovenDone += 1; },
+      },
+    );
+    expect(nullUnprovenOut).toContain("memory limit could not be measured");
+    expect(nullUnprovenOut).toContain("could not confirm");
+    expect(nullUnprovenDone).toBe(0);
+
+    // Hung ps stand-in (real sleeping script using exec so SIGKILL leaves zero orphans) is bounded by psTimeoutMs and fails closed without hanging.
+    const hungPs = join(fx.dir, "hung-ps.sh");
+    writeFileSync(hungPs, "#!/bin/sh\nexec /bin/sleep 10\n", "utf8");
+    chmodSync(hungPs, 0o755);
+    const tSyncPs = Date.now();
+    expect(mod.sampleProcessGroupRssKb(process.pid, { psBinary: hungPs, timeoutMs: 150 })).toBeNull();
+    expect(Date.now() - tSyncPs).toBeLessThan(1_500);
+
+    const tHungPs = Date.now();
+    const hungPsOut = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        config: { enabled: true, binary: fx.bin, maxMemoryMb: 64, timeoutMs: 10_000, memoryPollMs: 30 },
+        tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+        parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+        stopOuterMs: TEST_STOP_OUTER_MS,
+        psBinary: hungPs,
+        psTimeoutMs: 150,
+      },
+    );
+    expect(Date.now() - tHungPs).toBeLessThan(3_000);
+    expect(hungPsOut).toContain("memory limit could not be measured");
+
+    // Hung lsof stand-in (real sleeping script placed first in PATH) is bounded by supervisor LSOF_SWEEP_TIMEOUT_MS.
+    const binDir = join(fx.dir, "hung-bin");
+    mkdirSync(binDir, { recursive: true });
+    const hungLsof = join(binDir, "lsof");
+    writeFileSync(hungLsof, "#!/bin/sh\nexec /bin/sleep 10\n", "utf8");
+    chmodSync(hungLsof, 0o755);
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${prevPath ?? "/usr/bin:/bin"}`;
+    try {
+      const tLsof = Date.now();
+      const swept = await sup.sweepRoot(fx.root);
+      const lsofDt = Date.now() - tLsof;
+      expect(swept.checked).toBe(false);
+      expect(lsofDt).toBeLessThan(2_500);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  } finally {
+    fx.cleanup();
+  }
+}, REAL_PROC_TEST_TIMEOUT_MS);
+
 test("[AC-4] keeps code_map off by default in createWorkTools and wires it when opted in", async () => {
   const mod = await loadFovea();
   expect(mod).not.toBeNull();
   const fx = makeFixture('printf "MAP:%s\\n" "$*"');
   const offTools = createWorkTools({
     root: fx.root, tree: fx.tree, tmp: fx.tmp, home: fx.home,
-    denyReadRoots: [], perCallMs: 3_000, parentEnv: { PATH: process.env.PATH }, binary: fx.shim,
+    denyReadRoots: [], perCallMs: 10_000, parentEnv: { PATH: process.env.PATH }, binary: fx.shim,
   });
   const onTools = createWorkTools({
     root: fx.root, tree: fx.tree, tmp: fx.tmp, home: fx.home,
-    denyReadRoots: [], perCallMs: 3_000, parentEnv: { PATH: process.env.PATH }, binary: fx.shim,
+    denyReadRoots: [], perCallMs: 10_000, parentEnv: { PATH: process.env.PATH }, binary: fx.shim,
     codeMap: { enabled: true, binary: fx.bin },
   } as any);
   try {

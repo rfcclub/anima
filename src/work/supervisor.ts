@@ -104,11 +104,16 @@ export async function sweepRoot(root: string, kill: Kill = defaultKill): Promise
   return { swept, survivors: found ?? [], checked: found !== null };
 }
 
+/** Hard timeout for lsof cwd sweep so a hung lsof cannot block stopAndProve indefinitely. */
+export const LSOF_SWEEP_TIMEOUT_MS = 1_000;
+
 /** Pids whose working directory is inside `root`, or null when the check could not be made. */
 function processesInRoot(root: string): number[] | null {
   const base = realpathSync(root);
-  const r = Bun.spawnSync(["lsof", "-nP", "-d", "cwd", "-Fpn"], { stdout: "pipe", stderr: "ignore" });
-  if (r.exitCode !== 0 && r.stdout.length === 0) return null;
+  const r = Bun.spawnSync(["lsof", "-nP", "-d", "cwd", "-Fpn"], {
+    stdout: "pipe", stderr: "ignore", env: process.env, timeout: LSOF_SWEEP_TIMEOUT_MS, killSignal: "SIGKILL",
+  });
+  if (r.exitCode === null || (r.exitCode !== 0 && r.stdout.length === 0)) return null;
   const pids: number[] = [];
   let pid = 0;
   for (const line of r.stdout.toString().split("\n")) {
