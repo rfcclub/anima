@@ -1024,6 +1024,29 @@ describe("intent review dispatch", () => {
     expect(enqueued).toHaveLength(0);
   });
 
+  // The comment read is a single `gh api --paginate` and nothing else (#780 review): a page number in the URL beside
+  // `--paginate` both double-pages and, before this guard, referenced an undeclared variable. Asserting the exact argv
+  // is what keeps a reintroduced placeholder from reaching the CLI at all.
+  test("the comments read is one paginated gh api call with no page placeholder", async () => {
+    const OTHER = { ...WORK, reviewers: [
+      { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const calls: string[][] = [];
+    const base = decisionGh({});
+    await dispatchIntentReviews({
+      config: CONFIG, work: OTHER, store: { listWorks: () => [] },
+      mesh: { enqueue: async () => ({ id: "job-i", state: "queued", createdAt: Date.now() }) as never },
+      gh: async (args: string[]) => { calls.push(args); return base(args); },
+      log: () => {},
+    });
+    const reads = calls.filter((args) => args[0] === "api" && String(args[1] ?? "").includes("/issues/7/comments"));
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).toEqual([
+      "api", "repos/rfcclub/anima/issues/7/comments?per_page=100", "--paginate", "--jq", ".[]",
+    ]);
+  });
+
   test("does not re-review an already approved intent", async () => {
     const enqueued: unknown[] = [];
     const errors: string[] = [];
