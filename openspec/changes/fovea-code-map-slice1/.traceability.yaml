@@ -1,0 +1,17 @@
+scenarios:
+  - scenario: sandboxed-fovea-cli-execution-with-strict-validation-and-caps-sandboxed-execution-with-caps-and-untrusted-framing
+    test: __tests__/work/fovea.test.ts
+    assertion: '[AC-1] runs configured fovea inside sandbox with tmp-only writes, no network, caps, and untrusted output framing'
+    status: passing
+  - scenario: sandboxed-fovea-cli-execution-with-strict-validation-and-caps-fail-closed-on-invalid-inputs-or-absent-binary
+    test: __tests__/work/fovea.test.ts
+    assertion: '[AC-2] fails closed on missing binary, invalid rev, flag-like query, or out-of-range budget'
+    status: passing
+  - scenario: sandboxed-fovea-cli-execution-with-strict-validation-and-caps-stop-child-on-wall-timeout
+    test: __tests__/work/fovea.test.ts
+    assertion: '[AC-3] enforces per-call timeout and stops slow fovea children cleanly'
+    status: passing
+  - scenario: opt-in-read-only-code-map-work-tool-off-by-default-and-opt-in-tool-wiring
+    test: __tests__/work/fovea.test.ts
+    assertion: '[AC-4] keeps code_map off by default in createWorkTools and wires it when opted in'
+    status: passing

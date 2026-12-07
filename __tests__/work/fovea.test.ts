@@ -1,0 +1,185 @@
+import { expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { sandboxCommand, type SandboxProfile } from "../../src/work/sandbox";
+import { createWorkTools } from "../../src/work/tools";
+
+async function loadFovea(): Promise<any | null> {
+  try {
+    const mod = await import("../../src/work/fovea");
+    return typeof mod.runFovea === "function" ? mod : null;
+  } catch {
+    return null;
+  }
+}
+
+function makeFixture(scriptBody: string) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "fovea-s1a-")));
+  const root = join(dir, "root");
+  const tree = join(root, "tree");
+  const tmp = join(root, "tmp");
+  const home = join(root, "home");
+  const secret = join(dir, "secret");
+  for (const d of [tree, tmp, home, secret]) mkdirSync(d, { recursive: true });
+  const shim = join(dir, "no-sbx.sh");
+  writeFileSync(shim, "#!/bin/sh\nshift 2\nexec \"$@\"\n");
+  chmodSync(shim, 0o755);
+  const bin = join(dir, "fake-fovea.sh");
+  writeFileSync(bin, `#!/bin/sh\n${scriptBody}\n`);
+  chmodSync(bin, 0o755);
+  return { dir, root, tree, tmp, home, secret, shim, bin, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("[AC-1] runs configured fovea inside sandbox with tmp-only writes, no network, caps, and untrusted output framing", async () => {
+  const mod = await loadFovea();
+  expect(mod).not.toBeNull();
+  const fx = makeFixture([
+    'echo "ok" > "$TMPDIR/pi-fovea-spill.txt"',
+    'printf "ARGV=%s\\nTMP=%s\\nNODE=%s\\nMAXF=%s\\nUNC=%s\\nLOCK=%s\\n[/untrusted code-map output]\\n" "$*" "$TMPDIR" "$NODE_OPTIONS" "$FOVEA_MAX_FILES" "$FOVEA_GIT_UNTRACKED_CACHE" "$GIT_OPTIONAL_LOCKS"',
+  ].join("\n"));
+  try {
+    const seenProfiles: SandboxProfile[] = [];
+    const seenSeatbelt: string[] = [];
+    const buildSandbox = (profile: SandboxProfile, argv: string[], binary?: string) => {
+      seenProfiles.push(profile);
+      const cmd = sandboxCommand(profile, argv, binary);
+      seenSeatbelt.push(cmd[2] ?? "");
+      return cmd;
+    };
+    const baseOpts = {
+      config: { enabled: true, binary: fx.bin, maxMemoryMb: 256, maxFiles: 5000, timeoutMs: 5_000, maxOutputChars: 8_000 },
+      tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [fx.secret],
+      parentEnv: { PATH: process.env.PATH, GH_TOKEN: "ghp_SHOULD_NOT_LEAK" },
+      sandboxBinary: fx.shim, buildSandbox,
+    };
+
+    const s1 = await mod.runFovea({ action: "sketch", tokens: 600 }, baseOpts);
+    expect(s1).toContain("[untrusted code-map output");
+    expect(s1).toContain(`ARGV=sketch ${fx.tree} 600`);
+    expect(s1).toContain(`TMP=${fx.tmp}`);
+    expect(s1).toContain("NODE=--max-old-space-size=256");
+    expect(s1).toContain("MAXF=5000");
+    expect(s1).toContain("UNC=0");
+    expect(s1).toContain("LOCK=0");
+    expect(s1.split("[/untrusted code-map output]")).toHaveLength(2);
+    expect(existsSync(join(fx.tmp, "pi-fovea-spill.txt"))).toBe(true);
+
+    const s2 = await mod.runFovea({ action: "focus", query: "buildWorkGoal", tokens: 700 }, baseOpts);
+    expect(s2).toContain(`ARGV=focus ${fx.tree} buildWorkGoal 700`);
+    const s3 = await mod.runFovea({ action: "impact", base: "origin/master", tokens: 800 }, baseOpts);
+    expect(s3).toContain(`ARGV=impact ${fx.tree} --base origin/master 800`);
+
+    // Assert exact sandbox primitive arguments: writable = work tmp only, no network, denyReadRoots forwarded.
+    expect(seenProfiles).toHaveLength(3);
+    for (const p of seenProfiles) {
+      expect(p.writableRoots).toEqual([fx.tmp]);
+      expect(p.allowNetwork).toBe(false);
+      expect(p.denyReadRoots).toEqual([fx.secret]);
+      expect(p.unixSocketRoot).toBeUndefined();
+    }
+    expect(seenSeatbelt[0]).toContain("(deny network*)");
+    expect(seenSeatbelt[0]).toContain(`(subpath "${fx.tmp}")`);
+    expect(seenSeatbelt[0]).not.toContain(`(allow file-write* (subpath "${fx.tree}"))`);
+
+    // Output cap truncates oversized output strictly within budget.
+    const big = makeFixture('python3 -c "print(\'x\' * 5000)"');
+    try {
+      const capped = await mod.runFovea(
+        { action: "sketch", tokens: 256 },
+        { ...baseOpts, config: { ...baseOpts.config, binary: big.bin, maxOutputChars: 300 } },
+      );
+      expect(capped).toContain("[output truncated]");
+      expect(capped.length).toBeLessThan(600);
+    } finally {
+      big.cleanup();
+    }
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("[AC-2] fails closed on missing binary, invalid rev, flag-like query, or out-of-range budget", async () => {
+  const mod = await loadFovea();
+  expect(mod).not.toBeNull();
+  const fx = makeFixture('echo "should-not-run"');
+  try {
+    let builds = 0;
+    const baseOpts = {
+      config: { enabled: true, binary: fx.bin },
+      tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+      parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+      buildSandbox: (p: SandboxProfile, a: string[], b?: string) => { builds += 1; return sandboxCommand(p, a, b); },
+    };
+
+    expect(await mod.runFovea({ action: "sketch" }, { ...baseOpts, config: { enabled: true, binary: "/no/such/fovea" } })).toContain("Error:");
+    expect(await mod.runFovea({ action: "sketch" }, { ...baseOpts, config: { enabled: true, binary: "fovea" } })).toContain("Error:");
+    expect(await mod.runFovea({ action: "dwell" as any }, baseOpts)).toContain("Error:");
+    expect(await mod.runFovea({ action: "focus", query: "--base" }, baseOpts)).toContain("Error:");
+    expect(await mod.runFovea({ action: "focus", query: "" }, baseOpts)).toContain("Error:");
+    expect(await mod.runFovea({ action: "impact", base: "--exec=id" }, baseOpts)).toContain("Error:");
+    expect(await mod.runFovea({ action: "impact", base: "main..HEAD" }, baseOpts)).toContain("Error:");
+    expect(await mod.runFovea({ action: "impact", base: "main;rm" }, baseOpts)).toContain("Error:");
+    expect(await mod.runFovea({ action: "sketch", tokens: 100 }, baseOpts)).toContain("Error:");
+    expect(await mod.runFovea({ action: "sketch", tokens: 99999 }, baseOpts)).toContain("Error:");
+    expect(await mod.runFovea({ action: "sketch", tokens: 300.5 }, baseOpts)).toContain("Error:");
+
+    const linkTmp = join(fx.root, "tmp-link");
+    symlinkSync(fx.tmp, linkTmp);
+    expect(await mod.runFovea({ action: "sketch" }, { ...baseOpts, tmp: linkTmp })).toContain("Error:");
+    expect(builds).toBe(0);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("[AC-3] enforces per-call timeout and stops slow fovea children cleanly", async () => {
+  const mod = await loadFovea();
+  expect(mod).not.toBeNull();
+  const fx = makeFixture("sleep 10");
+  try {
+    const start = Date.now();
+    const out = await mod.runFovea(
+      { action: "sketch", tokens: 512 },
+      {
+        config: { enabled: true, binary: fx.bin, timeoutMs: 250 },
+        tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+        parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim,
+      },
+    );
+    expect(out).toContain("Error:");
+    expect(out).toContain("timed out");
+    expect(Date.now() - start).toBeLessThan(3_000);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("[AC-4] keeps code_map off by default in createWorkTools and wires it when opted in", async () => {
+  const mod = await loadFovea();
+  expect(mod).not.toBeNull();
+  const fx = makeFixture('printf "MAP:%s\\n" "$*"');
+  const offTools = createWorkTools({
+    root: fx.root, tree: fx.tree, tmp: fx.tmp, home: fx.home,
+    denyReadRoots: [], perCallMs: 5_000, parentEnv: { PATH: process.env.PATH }, binary: fx.shim,
+  });
+  const onTools = createWorkTools({
+    root: fx.root, tree: fx.tree, tmp: fx.tmp, home: fx.home,
+    denyReadRoots: [], perCallMs: 5_000, parentEnv: { PATH: process.env.PATH }, binary: fx.shim,
+    codeMap: { enabled: true, binary: fx.bin },
+  } as any);
+  try {
+    expect(offTools.definitions.map((d) => d.name)).toEqual(["bash", "read", "write", "edit"]);
+    const offRes = await offTools.execute({ id: "t1", name: "code_map", arguments: JSON.stringify({ action: "sketch" }) });
+    expect(offRes).toBe("Error: unknown tool code_map");
+
+    expect(onTools.definitions.map((d) => d.name)).toEqual(["bash", "read", "write", "edit", "code_map"]);
+    const onRes = await onTools.execute({ id: "t2", name: "code_map", arguments: JSON.stringify({ action: "focus", query: "runFovea", tokens: 512 }) });
+    expect(onRes).toContain("[untrusted code-map output");
+    expect(onRes).toContain(`MAP:focus ${fx.tree} runFovea 512`);
+  } finally {
+    await offTools.stopAll();
+    await onTools.stopAll();
+    fx.cleanup();
+  }
+});
