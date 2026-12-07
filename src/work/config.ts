@@ -24,6 +24,8 @@ export interface WorkConfig {
   provider: string;
   model: string;
   externalAdapter: "off" | "low";
+  /** Opt-in silent tool-argument repairs for near-misses (rfcclub/anima#277). Off by default. */
+  silentToolRepairs?: boolean;
   caps: WorkCaps;
 }
 
@@ -72,6 +74,7 @@ export interface WorkConfigInput {
   provider?: string;
   model?: string;
   externalAdapter?: "off" | "low";
+  silentToolRepairs?: boolean;
   caps?: Partial<WorkCaps>;
 }
 
@@ -84,11 +87,15 @@ export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
   const caps = checkCaps({ ...DEFAULT_CAPS, ...given });
   const externalAdapter = input.externalAdapter === undefined ? "off" : input.externalAdapter;
   if (externalAdapter !== "off" && externalAdapter !== "low") throw new RangeError("work externalAdapter must be off or low");
+  if (input.silentToolRepairs !== undefined && typeof input.silentToolRepairs !== "boolean") {
+    throw new RangeError("work silentToolRepairs must be a boolean");
+  }
   return {
     author: checkName("author", input.author ?? DEFAULT_AUTHOR.author),
     provider: checkName("provider", input.provider ?? DEFAULT_AUTHOR.provider),
     model: checkName("model", input.model ?? DEFAULT_AUTHOR.model),
     externalAdapter,
+    silentToolRepairs: input.silentToolRepairs ?? false,
     caps,
   };
 }

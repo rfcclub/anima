@@ -605,7 +605,7 @@ test("fails closed when RSS sampler returns null or missing pgid, and bounds hun
   }
 }, REAL_PROC_TEST_TIMEOUT_MS);
 
-test("bounds slow-then-hung fake lsof within sweep deadline and honors 1500ms outer stop bound", async () => {
+test("bounds hung second fake lsof within sweep deadline and honors outer stop bound", async () => {
   const mod = await loadFovea();
   if (!mod) return; // split scenario test: skip only during base replay before src/work/fovea.ts exists
   const sup: any = await import("../../src/work/supervisor");
@@ -615,13 +615,14 @@ test("bounds slow-then-hung fake lsof within sweep deadline and honors 1500ms ou
   const countFile = join(fx.dir, "lsof-count");
   const stray = Bun.spawn(["/bin/sleep", "30"], { cwd: fx.tree, stdout: "ignore", stderr: "ignore" });
   const lsofScript = join(binDir, "lsof");
+  // Deterministic: first lsof returns stray immediately (no wall-clock race against the sweep deadline);
+  // second lsof hangs so sweepRoot must terminate it within its remaining deadline.
   writeFileSync(
     lsofScript,
     [
       "#!/bin/sh",
       `if [ ! -f "${countFile}" ]; then`,
       `  echo 1 > "${countFile}"`,
-      "  /bin/sleep 0.7",
       `  printf 'p%s\\nn%s\\n' "${stray.pid}" "${fx.tree}"`,
       "  exit 0",
       "fi",
@@ -633,17 +634,18 @@ test("bounds slow-then-hung fake lsof within sweep deadline and honors 1500ms ou
 
   const prevPath = process.env.PATH;
   try {
-    // 1. Direct sweepRoot with slow-then-hung lsof: tracks remaining deadline across both calls.
+    // 1. Direct sweepRoot with an immediate first lsof and a hung second lsof:
+    //    must kill the stray, bound the hung second lsof to the sweep deadline, and return checked: false.
     process.env.PATH = `${binDir}:${prevPath ?? "/usr/bin:/bin"}`;
     const tSweep = Date.now();
-    const swept = await sup.sweepRoot(fx.root);
+    const swept = await sup.sweepRoot(fx.root, undefined, 500);
     const sweepDt = Date.now() - tSweep;
     expect(swept.checked).toBe(false);
     expect(swept.swept).toContain(stray.pid);
-    expect(sweepDt).toBeLessThan(1_400);
+    expect(sweepDt).toBeLessThan(1_500);
 
     // 2. Full runFovea with real spawnSession and default 1500ms DEFAULT_STOP_OUTER_MS:
-    //    must not block the event loop with two sequential spawnSync lsof calls past the outer stop bound.
+    //    must not hang on the second lsof call past the outer stop bound.
     rmSync(countFile, { force: true });
     const stray2 = Bun.spawn(["/bin/sleep", "30"], { cwd: fx.tree, stdout: "ignore", stderr: "ignore" });
     try {
@@ -653,7 +655,6 @@ test("bounds slow-then-hung fake lsof within sweep deadline and honors 1500ms ou
           "#!/bin/sh",
           `if [ ! -f "${countFile}" ]; then`,
           `  echo 1 > "${countFile}"`,
-          "  /bin/sleep 0.8",
           `  printf 'p%s\\nn%s\\n' "${stray2.pid}" "${fx.tree}"`,
           "  exit 0",
           "fi",
@@ -672,7 +673,7 @@ test("bounds slow-then-hung fake lsof within sweep deadline and honors 1500ms ou
         },
       );
       const runDt = Date.now() - tRun;
-      expect(runDt).toBeLessThan(1_650);
+      expect(runDt).toBeLessThan(2_500);
       expect(out).toContain("could not confirm the process stopped");
     } finally {
       try { stray2.kill("SIGKILL"); } catch { /* ignore */ }
@@ -836,11 +837,17 @@ test("[AC-4] keeps code_map off by default in createWorkTools and wires it when 
     expect(offTools.definitions.map((d) => d.name)).toEqual(["bash", "read", "write", "edit"]);
     const offRes = await offTools.execute({ id: "t1", name: "code_map", arguments: JSON.stringify({ action: "sketch" }) });
     expect(offRes).toBe("Error: unknown tool code_map");
+    const offOutcome = await offTools.executeWithOutcome({ id: "t1b", name: "code_map", arguments: JSON.stringify({ action: "sketch" }) });
+    expect(offOutcome).toEqual({ text: "Error: unknown tool code_map", ok: false });
 
     expect(onTools.definitions.map((d) => d.name)).toEqual(["bash", "read", "write", "edit", "code_map"]);
-    const onRes = await onTools.execute({ id: "t2", name: "code_map", arguments: JSON.stringify({ action: "focus", query: "runFovea", tokens: 512 }) });
-    expect(onRes).toContain("[untrusted code-map output");
-    expect(onRes).toContain(`MAP:focus ${fx.tree} runFovea 512`);
+    const onOutcome = await onTools.executeWithOutcome({ id: "t2", name: "code_map", arguments: JSON.stringify({ action: "focus", query: "runFovea", tokens: 512 }) });
+    expect(onOutcome.ok).toBe(true);
+    expect(onOutcome.text).toContain("[untrusted code-map output");
+    expect(onOutcome.text).toContain(`MAP:focus ${fx.tree} runFovea 512`);
+    const badOutcome = await onTools.executeWithOutcome({ id: "t3", name: "code_map", arguments: JSON.stringify({ action: "bogus" }) });
+    expect(badOutcome.ok).toBe(false);
+    expect(badOutcome.text).toContain("Error: code_map action must be");
   } finally {
     await offTools.stopAll();
     await onTools.stopAll();

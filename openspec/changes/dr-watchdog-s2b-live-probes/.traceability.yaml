@@ -1,0 +1,25 @@
+scenarios:
+  - scenario: AC-1
+    test: scripts/dr/live-probes.test.ts
+    assertion: '[AC-1] launchctl probes owned labels with read-only arg array, bounds, and null on failure'
+    status: passing
+  - scenario: AC-2
+    test: scripts/dr/live-probes.test.ts
+    assertion: '[AC-2] lsof distinguishes clean no-match from failure, timeout, truncation, and malformed output'
+    status: passing
+  - scenario: AC-3
+    test: scripts/dr/live-probes.test.ts
+    assertion: '[AC-3] exact launchd PID renders owner label, deduplicates IPv4/IPv6, and passes pure checks'
+    status: passing
+  - scenario: AC-4
+    test: scripts/dr/live-probes.test.ts
+    assertion: '[AC-4] distinct foreign listener PIDs fail checkPorts for foreign-only and owner-plus-foreign'
+    status: passing
+  - scenario: AC-5
+    test: scripts/dr/live-probes.test.ts
+    assertion: '[AC-5] missing or ambiguous owner PID, failed launchctl, or bad lsof yields unknown without misreporting others'
+    status: passing
+  - scenario: AC-6
+    test: scripts/dr/live-probes.test.ts
+    assertion: '[AC-6] invalid labels or ports are rejected or marked unknown before invoking any command'
+    status: passing
