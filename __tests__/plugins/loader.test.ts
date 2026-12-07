@@ -349,7 +349,7 @@ test("[AC-2b] independently enforces all three manifest size guards (parser UTF-
     tools: [makeTool("utf8_tool")],
     capabilities: ["workTreeRead"],
   };
-  const prefix = JSON.stringify({ ...baseObj, tools: [{ ...makeTool("utf8_tool"), description: "é".repeat(100) }] });
+  const prefix = JSON.stringify({ ...baseObj, tools: [{ ...makeTool("utf8_tool"), description: "\u00e9".repeat(100) }] });
   const prefixBytes = Buffer.byteLength(prefix, "utf8");
   expect(prefix.length).toBeLessThan(prefixBytes);
 
