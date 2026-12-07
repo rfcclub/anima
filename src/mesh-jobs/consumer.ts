@@ -1,6 +1,6 @@
 import { redactSecrets } from "../work/publish-secrets";
 import { intentRevision, type IntentTarget } from "../tools/review-budget";
-import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
+import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
 import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
 import { parseReviewText, type ReviewEvent } from "./review-text";
 
@@ -678,13 +678,14 @@ export class MeshJobConsumer {
           await worker.jobs.heartbeat(claim.id);
           return true;
         } catch (error) {
-          if (error instanceof LeaseLostError) {
-            watch.lost = true;
-            controller.abort();
-            return false;
+          // Fail closed on any unconfirmed lease (409, timeout, 5xx, or transport failure) so postReview
+          // never runs without a confirmed live lease (#793).
+          watch.lost = true;
+          controller.abort();
+          if (!(error instanceof LeaseLostError)) {
+            log("error", "mesh job heartbeat failed; treating lease as unconfirmed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
           }
-          log("error", "mesh job heartbeat failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
-          return true;
+          return false;
         }
       },
       stop() {
@@ -694,9 +695,12 @@ export class MeshJobConsumer {
     };
     const heartbeat = setInterval(() => {
       worker.jobs.heartbeat(claim.id).catch((error) => {
-        if (error instanceof LeaseLostError) {
+        if (error instanceof LeaseLostError || error instanceof MeshJobsTimeoutError) {
           watch.lost = true;
           controller.abort();
+          if (error instanceof MeshJobsTimeoutError) {
+            this.log("error", "mesh job heartbeat timed out; treating lease as lost", { agent: worker.agent, claimId: claim.id });
+          }
         } else {
           this.log("error", "mesh job heartbeat failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
         }

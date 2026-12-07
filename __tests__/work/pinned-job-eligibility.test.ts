@@ -1232,4 +1232,82 @@ describe("work-pinned-job-eligibility (#716)", () => {
     expect(signalAborted).toBe(true);
     expect(outcome).toEqual({ kind: "lease-lost" });
   });
+
+  test("runReview refuses to postReview when heartbeat times out on cut-off 200 body or returns 409 (#793 round 6 P1-2)", async () => {
+    const { MeshJobsClient } = await import("../../src/mesh-jobs/client");
+    const head = "3".repeat(40);
+    const claimObj: MeshClaim = {
+      id: "claim-rev-1", jobId: "job-rev-1", worker: "cleo@anima",
+      state: "active", leaseExpiresAt: Date.now() + 60_000, evidenceRef: null,
+    };
+    const jobObj: MeshJob = {
+      id: "job-rev-1", enqueuer: "queue@anima", type: "review",
+      target: { repo: "rfcclub/anima", kind: "pr", number: 50, headSha: head },
+      slots: 1, expiresAt: Date.now() + 60_000, state: "queued", createdAt: 1,
+    };
+
+    let hbMode: "ok" | "409" | "cutoff-200" = "ok";
+    let claimedOnce = false;
+    const streamsToClose: Array<() => void> = [];
+    const srv = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/jobs/pending") return Response.json({ count: claimedOnce ? 0 : 1 });
+        if (path === "/jobs/claim") {
+          if (claimedOnce) return new Response(null, { status: 204 });
+          claimedOnce = true;
+          return Response.json(claimObj);
+        }
+        if (path === `/jobs/${jobObj.id}`) return Response.json(jobObj);
+        if (path === `/jobs/claims/${claimObj.id}/report`) return Response.json({ ...claimObj, state: "reported" });
+        if (path === `/jobs/claims/${claimObj.id}/heartbeat`) {
+          if (hbMode === "ok") return Response.json(claimObj);
+          if (hbMode === "409") return new Response("lease-lost", { status: 409 });
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("{\"id\":"));
+                streamsToClose.push(() => { try { controller.close(); } catch { /* ignore */ } });
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+
+    const runCase = async (mode: "ok" | "409" | "cutoff-200") => {
+      hbMode = mode;
+      claimedOnce = false;
+      let posts = 0;
+      const client = new MeshJobsClient(`http://127.0.0.1:${srv.port}`, () => "cap-rev", fetch, 100);
+      const consumer = new MeshJobConsumer({
+        workers: [{ agent: "cleo", jobs: client }],
+        github: {
+          pullRequest: async () => ({ headSha: head, state: "open", merged: false, title: "PR 50", body: "", author: "europa[bot]" }),
+          diff: async () => "diff --git a/a b/a\n",
+          issue: async () => ({ title: "", body: "" }),
+          reviews: async () => [],
+        },
+        runTurn: async () => ({ finalText: "Reviewer: cleo\nCOMMENT\nNo findings" }),
+        postReview: async () => { posts += 1; },
+        heartbeatMs: 60_000,
+        turnTimeoutMs: 5_000,
+      });
+      await consumer.tick();
+      return posts;
+    };
+
+    try {
+      expect(await runCase("ok")).toBe(1);
+      expect(await runCase("409")).toBe(0);
+      expect(await runCase("cutoff-200")).toBe(0);
+    } finally {
+      for (const close of streamsToClose) close();
+      srv.stop(true);
+    }
+  });
 });

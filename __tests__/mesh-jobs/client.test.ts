@@ -114,4 +114,25 @@ describe("MeshJobsClient", () => {
     next["/jobs/pending"] = () => Response.json({ count: 3 });
     expect(await bounded.pending()).toBe(3);
   });
+
+  test("preserves LeaseLostError when a 409 response body stalls (#793 round 6 P1-1)", async () => {
+    let releaseStream: (() => void) | null = null;
+    next[`/jobs/claims/${CLAIM.id}/heartbeat`] = () => new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("lease-lost: "));
+          releaseStream = () => { try { controller.close(); } catch { /* ignore */ } };
+        },
+      }),
+      { status: 409 },
+    );
+    const bounded = new MeshJobsClient(`http://127.0.0.1:${server.port}`, () => CAP, fetch, 100);
+    const t0 = Date.now();
+    try {
+      await expect(bounded.heartbeat(CLAIM.id)).rejects.toBeInstanceOf(LeaseLostError);
+      expect(Date.now() - t0).toBeLessThan(600);
+    } finally {
+      releaseStream?.();
+    }
+  });
 });

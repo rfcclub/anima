@@ -135,11 +135,18 @@ export class MeshJobsClient {
       if (response.ok) {
         return await (abortRace ? Promise.race([response.json(), abortRace]) : response.json());
       }
-      const rawText = await (abortRace ? Promise.race([response.text().catch(() => ""), abortRace]) : response.text().catch(() => ""));
+      let rawText = "";
+      try {
+        rawText = await (abortRace ? Promise.race([response.text().catch(() => ""), abortRace]) : response.text().catch(() => ""));
+      } catch {
+        // Optional error body timed out after status headers arrived: preserve HTTP status classification.
+        rawText = "";
+      }
       const detail = rawText.slice(0, 200).split(capability).join("[redacted]");
       if (response.status === 409) throw new LeaseLostError(409, detail);
       throw new MeshJobsHttpError(response.status, detail);
     } catch (error) {
+      if (error instanceof LeaseLostError || error instanceof MeshJobsHttpError) throw error;
       if (timedOut) throw new MeshJobsTimeoutError(this.requestTimeoutMs);
       throw error;
     } finally {
