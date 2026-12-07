@@ -1,0 +1,514 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { LoopHostTools } from "../../src/agents/loop";
+import type { ProviderToolCall, ProviderToolDefinition } from "../../src/providers/interface";
+import { loadWorkConfig } from "../../src/work/config";
+import { WorkStore } from "../../src/work/store";
+
+async function loadArgRepairs(): Promise<any | null> {
+  try {
+    const mod = await import("../../src/work/arg-repairs");
+    return typeof mod.wrapToolsWithArgRepairs === "function" ? mod : null;
+  } catch {
+    return null;
+  }
+}
+
+const SAMPLE_DEFS: ProviderToolDefinition[] = [
+  {
+    name: "edit",
+    description: "Replace first occurrence of old_string with new_string in a file.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+        old_string: { type: "string" },
+        new_string: { type: "string" },
+      },
+      required: ["path", "old_string", "new_string"],
+    },
+  },
+  {
+    name: "publish",
+    description: "Publish work branch or open PR.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["push", "open_pr"] },
+        title: { type: "string" },
+        body: { type: "string" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "read",
+    description: "Read a file.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "bash",
+    description: "Run shell command.",
+    parameters: {
+      type: "object",
+      properties: { command: { type: "string" } },
+      required: ["command"],
+    },
+  },
+];
+
+function makeFakeTools(
+  overrides: {
+    defs?: ProviderToolDefinition[];
+    onExecute?: (call: ProviderToolCall, parsed: Record<string, unknown>) => string;
+  } = {},
+): { tools: LoopHostTools; executed: Array<{ name: string; args: Record<string, unknown> }> } {
+  const executed: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const tools: LoopHostTools = {
+    definitions: overrides.defs ?? SAMPLE_DEFS,
+    async execute(call: ProviderToolCall): Promise<string> {
+      const parsed = JSON.parse(call.arguments) as Record<string, unknown>;
+      executed.push({ name: call.name, args: parsed });
+      if (overrides.onExecute) return overrides.onExecute(call, parsed);
+      if (call.name === "edit") {
+        if (typeof parsed.path !== "string" || typeof parsed.old_string !== "string" || typeof parsed.new_string !== "string") {
+          return "Error: edit needs path, old_string and new_string (strings)";
+        }
+        if (parsed.path.startsWith("file://")) return `Error: invalid path ${parsed.path}`;
+        return `edited ${parsed.path}`;
+      }
+      if (call.name === "publish") {
+        if (parsed.action !== "push" && parsed.action !== "open_pr") {
+          return `Error: unknown publish action ${JSON.stringify(String(parsed.action ?? ""))}; use push or open_pr`;
+        }
+        return `published ${parsed.action}`;
+      }
+      if (call.name === "read") {
+        if (typeof parsed.path !== "string") return "Error: read needs a path (string)";
+        if (parsed.path.startsWith("file://") || parsed.path.startsWith("/workspace/")) {
+          return `Error: head: ./${parsed.path}: No such file or directory\n[exit code 1]`;
+        }
+        return `read ${parsed.path}`;
+      }
+      return "ok";
+    },
+  };
+  return { tools, executed };
+}
+
+test("[AC-1] learns unique key, enum, and path-form shape errors only on matching rejection with evidence", async () => {
+  const mod = await loadArgRepairs();
+  expect(mod).not.toBeNull();
+
+  const table = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const { tools } = makeFakeTools();
+  const wrapped = mod.wrapToolsWithArgRepairs(tools, {
+    store: table,
+    workId: "w-ac1",
+    workTree: "/work/tree",
+  });
+
+  // 1. Key shape error: camelCase oldString -> old_string
+  const r1 = await wrapped.execute({
+    id: "c1",
+    name: "edit",
+    arguments: JSON.stringify({ path: "src/a.ts", oldString: "foo", new_string: "bar" }),
+  });
+  expect(r1).toContain("Error:");
+
+  // 2. Enum shape error: hyphenated "open-pr" -> "open_pr"
+  const r2 = await wrapped.execute({
+    id: "c2",
+    name: "publish",
+    arguments: JSON.stringify({ action: "open-pr", title: "T", body: "Closes #1" }),
+  });
+  expect(r2).toContain("Error:");
+
+  // 3. Path-form shape errors: relative file:// and in-tree file:///work/tree/
+  const r3 = await wrapped.execute({
+    id: "c3",
+    name: "read",
+    arguments: JSON.stringify({ path: "file://src/a.ts" }),
+  });
+  expect(r3).toContain("Error:");
+  const r4 = await wrapped.execute({
+    id: "c4",
+    name: "read",
+    arguments: JSON.stringify({ path: "file:///work/tree/src/a.ts" }),
+  });
+  expect(r4).toContain("Error:");
+  // Out-of-tree file:///etc/passwd must NOT be learned as a path-form repair.
+  const r5 = await wrapped.execute({
+    id: "c5",
+    name: "read",
+    arguments: JSON.stringify({ path: "file:///etc/passwd" }),
+  });
+  expect(r5).toContain("Error:");
+
+  const entries = table.list();
+  expect(entries).toHaveLength(4);
+  expect(entries.find((e: any) => e.tool === "edit" && e.kind === "key")).toMatchObject({
+    spilled: "oldString",
+    declared: "old_string",
+    disabled: false,
+    evidence: { workId: "w-ac1" },
+  });
+  expect(entries.find((e: any) => e.tool === "publish" && e.kind === "enum")).toMatchObject({
+    field: "action",
+    spilled: "open-pr",
+    declared: "open_pr",
+  });
+  expect(entries.find((e: any) => e.tool === "read" && e.spilled === "file://")).toMatchObject({
+    field: "path",
+    spilled: "file://",
+    declared: "",
+  });
+  expect(entries.find((e: any) => e.tool === "read" && e.spilled === "file:///work/tree/")).toMatchObject({
+    field: "path",
+    spilled: "file:///work/tree/",
+    declared: "",
+  });
+  // Unrelated errors mentioning generic words ("missing", "unknown", "path", or field without enum value) must learn nothing.
+  const unrelatedStore = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const { tools: unrelatedTools } = makeFakeTools({
+    onExecute: (call) => {
+      if (call.name === "edit") return "Error: missing workspace lock";
+      if (call.name === "publish") return "Error: unknown upstream status for action payload";
+      return "Error: binary not found in path";
+    },
+  });
+  const wrappedUnrelated = mod.wrapToolsWithArgRepairs(unrelatedTools, { store: unrelatedStore, workTree: "/work/tree" });
+  await wrappedUnrelated.execute({ id: "u1", name: "edit", arguments: JSON.stringify({ path: "src/a.ts", oldString: "a", new_string: "b" }) });
+  await wrappedUnrelated.execute({ id: "u2", name: "publish", arguments: JSON.stringify({ action: "open-pr" }) });
+  await wrappedUnrelated.execute({ id: "u3", name: "read", arguments: JSON.stringify({ path: "file://src/a.ts" }) });
+  expect(unrelatedStore.list()).toHaveLength(0);
+  // Tool definitions must remain completely untouched.
+  expect(wrapped.definitions).toEqual(tools.definitions);
+});
+
+test("[AC-2] applies unambiguous repair once silently, logs work event and metrics, and drives repeated fingerprints to zero", async () => {
+  const mod = await loadArgRepairs();
+  expect(mod).not.toBeNull();
+
+  const dir = mkdtempSync(join(tmpdir(), "arg-repairs-ac2-"));
+  const workStore = WorkStore.open(join(dir, "work.db"), { rootBase: join(dir, "roots") });
+  try {
+    const { work } = workStore.createWork({
+      repo: "rfcclub/anima",
+      issue: 277,
+      approvedDigest: "a".repeat(12),
+      config: loadWorkConfig({ author: "finn" }),
+    });
+    const table = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+    const { tools, executed } = makeFakeTools();
+    const wrapped = mod.wrapToolsWithArgRepairs(tools, {
+      store: table,
+      workId: work.workId,
+      workTree: "/work/tree",
+      onRepair: (detail: Record<string, unknown>) => workStore.appendEvent(work.workId, "tool-arg-repair", detail),
+      onSummary: (detail: Record<string, unknown>) => workStore.appendEvent(work.workId, "tool-arg-repair-summary", detail),
+    });
+
+    // First miss: rejected and learned.
+    const first = await wrapped.execute({
+      id: "c1",
+      name: "publish",
+      arguments: JSON.stringify({ action: "OPEN-PR", title: "T", body: "Closes #277" }),
+    });
+    expect(first).toContain("Error:");
+
+    // Recurrence: repaired silently in one call; model receives only the repaired result.
+    const second = await wrapped.execute({
+      id: "c2",
+      name: "publish",
+      arguments: JSON.stringify({ action: "OPEN-PR", title: "T", body: "Closes #277" }),
+    });
+    expect(second).toBe("published open_pr");
+    expect(second).not.toContain("repair");
+    expect(executed).toHaveLength(2);
+    expect(executed[1]?.args.action).toBe("open_pr");
+
+    // Work event recorded with observable metrics showing repeated un-repaired fingerprints at 0.
+    const events = workStore.listEvents(work.workId).filter((e) => e.kind === "tool-arg-repair");
+    expect(events).toHaveLength(1);
+    expect(events[0]?.detail).toMatchObject({
+      tool: "publish",
+      kind: "enum",
+      spilled: "OPEN-PR",
+      declared: "open_pr",
+      metrics: { repeatedFingerprints: 0, applied: 1, learned: 1 },
+    });
+
+    // Observable summary event and formatted report line.
+    wrapped.flushSummary();
+    const summaries = workStore.listEvents(work.workId).filter((e) => e.kind === "tool-arg-repair-summary");
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]?.detail).toMatchObject({ repeatedFingerprints: 0, applied: 1, learned: 1 });
+    expect(mod.formatRepairMetrics(wrapped.snapshotMetrics())).toContain("repeated_fingerprints=0");
+  } finally {
+    workStore.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[AC-3] refuses ambiguous or fuzzy-only key and enum candidates without learning or applying", async () => {
+  const mod = await loadArgRepairs();
+  expect(mod).not.toBeNull();
+
+  const ambiguousDefs: ProviderToolDefinition[] = [
+    {
+      name: "dual",
+      description: "Tool with colliding normalized keys and close enums.",
+      parameters: {
+        type: "object",
+        properties: {
+          foo_bar: { type: "string" },
+          fooBar: { type: "string" },
+          mode: { type: "string", enum: ["run", "ran", "push"] },
+        },
+        required: ["foo_bar", "fooBar", "mode"],
+      },
+    },
+  ];
+  const table = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const { tools } = makeFakeTools({
+    defs: ambiguousDefs,
+    onExecute: () => "Error: invalid arguments for dual: missing required key or invalid mode",
+  });
+  const wrapped = mod.wrapToolsWithArgRepairs(tools, { store: table, workTree: "/work/tree" });
+
+  // Ambiguous key: "FOO-BAR" normalizes to both foo_bar and fooBar -> refuse.
+  await wrapped.execute({
+    id: "a1",
+    name: "dual",
+    arguments: JSON.stringify({ "FOO-BAR": "x", mode: "run" }),
+  });
+
+  // Fuzzy-only enum (Levenshtein=1, NOT case/separator normalization): "pusx" vs "push" -> refuse in v1!
+  await wrapped.execute({
+    id: "a2",
+    name: "dual",
+    arguments: JSON.stringify({ foo_bar: "a", fooBar: "b", mode: "pusx" }),
+  });
+
+  // Fuzzy-only key (Levenshtein=1): "mod" vs "mode" -> refuse in v1!
+  await wrapped.execute({
+    id: "a3",
+    name: "dual",
+    arguments: JSON.stringify({ foo_bar: "a", fooBar: "b", mod: "run" }),
+  });
+
+  expect(table.list()).toHaveLength(0);
+  expect(wrapped.snapshotMetrics().ambiguousRefused).toBeGreaterThanOrEqual(1);
+});
+
+test("[AC-4] excludes semantic failures from learning even when an extra unknown key is present", async () => {
+  const mod = await loadArgRepairs();
+  expect(mod).not.toBeNull();
+
+  const table = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const { tools } = makeFakeTools({
+    onExecute: (call, parsed) => {
+      if (call.name === "bash") return "tsc error\n[exit code 1]";
+      if (call.name === "edit") return `Error: old_string not found in ${String(parsed.path)}`;
+      if (call.name === "read") return `Error: ENOENT: no such file or directory, open '${String(parsed.path)}'`;
+      return "Error: policy violation (secrets-path): denied";
+    },
+  });
+  const wrapped = mod.wrapToolsWithArgRepairs(tools, { store: table, workTree: "/work/tree" });
+
+  // Non-zero bash exit
+  await wrapped.execute({ id: "s1", name: "bash", arguments: JSON.stringify({ command: "false" }) });
+  // Edit old_string not found
+  await wrapped.execute({
+    id: "s2",
+    name: "edit",
+    arguments: JSON.stringify({ path: "src/a.ts", old_string: "nope", new_string: "x" }),
+  });
+  // Semantic ENOENT even when an extra near-miss unknown key ("Path") is also present!
+  await wrapped.execute({
+    id: "s3",
+    name: "read",
+    arguments: JSON.stringify({ path: "src/missing.ts", Path: "src/missing.ts" }),
+  });
+  // Policy violation even with near-miss enum
+  await wrapped.execute({
+    id: "s4",
+    name: "publish",
+    arguments: JSON.stringify({ action: "open-pr" }),
+  });
+
+  expect(table.list()).toHaveLength(0);
+  expect(wrapped.snapshotMetrics().semanticExcluded).toBeGreaterThanOrEqual(3);
+});
+
+test("[AC-5] invalidates stored repairs when tool schema digest changes", async () => {
+  const mod = await loadArgRepairs();
+  expect(mod).not.toBeNull();
+
+  const table = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const { tools: toolsV1 } = makeFakeTools();
+  const wrappedV1 = mod.wrapToolsWithArgRepairs(toolsV1, { store: table, workTree: "/work/tree" });
+
+  // Learn enum repair on v1 schema
+  await wrappedV1.execute({
+    id: "v1-1",
+    name: "publish",
+    arguments: JSON.stringify({ action: "open-pr", title: "T", body: "Closes #1" }),
+  });
+  expect(table.list()).toHaveLength(1);
+
+  // Schema changes (new enum value added) -> digest changes -> stale repair dropped and NOT applied.
+  const defsV2 = SAMPLE_DEFS.map((d) =>
+    d.name === "publish"
+      ? {
+          ...d,
+          parameters: {
+            ...d.parameters,
+            properties: {
+              ...(d.parameters as any).properties,
+              action: { type: "string", enum: ["push", "open_pr", "update_pr"] },
+            },
+          },
+        }
+      : d,
+  );
+  const { tools: toolsV2, executed: execV2 } = makeFakeTools({ defs: defsV2 });
+  const wrappedV2 = mod.wrapToolsWithArgRepairs(toolsV2, { store: table, workTree: "/work/tree" });
+
+  // First call on v2 schema must NOT use the stale v1 entry (it fails with original arg, then re-learns under v2 digest).
+  const res = await wrappedV2.execute({
+    id: "v2-1",
+    name: "publish",
+    arguments: JSON.stringify({ action: "open-pr", title: "T", body: "Closes #1" }),
+  });
+  expect(res).toContain("Error:");
+  expect(execV2[0]?.args.action).toBe("open-pr");
+  // Stale v1 digest entry was purged; only the newly learned v2 digest entry remains.
+  expect(table.list()).toHaveLength(1);
+  expect(table.list()[0]?.schemaDigest).toBe(mod.toolSchemaDigest(defsV2.find((d) => d.name === "publish")!));
+});
+
+test("[AC-6] repaired calls still pass through existing sandbox and policy gates", async () => {
+  const mod = await loadArgRepairs();
+  expect(mod).not.toBeNull();
+
+  const table = new mod.MemoryRepairStore({ agent: "finn", catalogId: "work-tools" });
+  const { tools, executed } = makeFakeTools({
+    onExecute: (_call, parsed) => {
+      if (typeof parsed.path !== "string") return "Error: read needs a path (string)";
+      if (parsed.path.startsWith("file://")) return `Error: head: ./${parsed.path}: No such file or directory\n[exit code 1]`;
+      if (parsed.path.includes(".env") || parsed.path.startsWith("..")) {
+        return "Error: policy violation (secrets-path): denied";
+      }
+      return `read ${parsed.path}`;
+    },
+  });
+  const wrapped = mod.wrapToolsWithArgRepairs(tools, { store: table, workTree: "/work/tree" });
+
+  // Learn key rename Path -> path on a safe path.
+  await wrapped.execute({ id: "p1", name: "read", arguments: JSON.stringify({ Path: "src/ok.ts" }) });
+  expect(table.list()).toHaveLength(1);
+
+  // Recurrence with a forbidden secrets path: repair renames Path -> path, policy gate refuses it, and hits stay 0.
+  const denied = await wrapped.execute({ id: "p2", name: "read", arguments: JSON.stringify({ Path: "../.env" }) });
+  expect(denied).toContain("policy violation");
+  expect(table.list()[0]?.hits).toBe(0);
+  // Succeeding repaired call increments hits.
+  expect(await wrapped.execute({ id: "p3", name: "read", arguments: JSON.stringify({ Path: "src/ok.ts" }) })).toBe("read src/ok.ts");
+  expect(table.list()[0]?.hits).toBe(1);
+
+  // Learn relative file:// repair, then verify out-of-tree file:///etc/x is NOT repaired.
+  await wrapped.execute({ id: "p4", name: "read", arguments: JSON.stringify({ path: "file://src/ok.ts" }) });
+  expect(await wrapped.execute({ id: "p5", name: "read", arguments: JSON.stringify({ path: "file://src/ok.ts" }) })).toBe("read src/ok.ts");
+  const outOfTree = await wrapped.execute({ id: "p6", name: "read", arguments: JSON.stringify({ path: "file:///etc/x" }) });
+  expect(outOfTree).toContain("Error:");
+  expect(executed[executed.length - 1]?.args.path).toBe("file:///etc/x");
+});
+
+test("[AC-7] enforces version-1 format, size bounds, in-process merging, corrupt-file preservation, agent isolation, disable/delete controls, and off-by-default work profile", async () => {
+  const mod = await loadArgRepairs();
+  expect(mod).not.toBeNull();
+
+  // Off by default in WorkConfig
+  expect((loadWorkConfig({}) as any).silentToolRepairs).toBe(false);
+  expect((loadWorkConfig({ silentToolRepairs: true } as any) as any).silentToolRepairs).toBe(true);
+
+  const dir = mkdtempSync(join(tmpdir(), "arg-repairs-ac7-"));
+  try {
+    // Agent isolation + version-1 documented JSON format + bounded maxEntries
+    const storeA = new mod.FileRepairStore({ baseDir: dir, agent: "finn", catalogId: "work-tools", maxEntries: 2 });
+    const storeB = new mod.FileRepairStore({ baseDir: dir, agent: "pia", catalogId: "work-tools", maxEntries: 2 });
+    const storeA2 = new mod.FileRepairStore({ baseDir: dir, agent: "finn", catalogId: "work-tools", maxEntries: 2 });
+
+    const e1 = storeA.record({
+      tool: "edit", schemaDigest: "d1", kind: "key", field: "old_string",
+      spilled: "oldString", declared: "old_string",
+      evidence: { fingerprint: "fp1", errorKind: "missing-required-key", recordedAt: "2026-12-06T00:00:00Z" },
+    });
+    // Second store instance in the same process adds a distinct entry sequentially -> sync read-modify-write keeps both.
+    const e2 = storeA2.record({
+      tool: "publish", schemaDigest: "d2", kind: "enum", field: "action",
+      spilled: "open-pr", declared: "open_pr",
+      evidence: { fingerprint: "fp2", errorKind: "invalid-enum", recordedAt: "2026-12-06T00:00:01Z" },
+    });
+    expect(storeA.list()).toHaveLength(2);
+    expect(storeB.list()).toHaveLength(0);
+
+    // Documented version-1 JSON format on disk
+    const raw = JSON.parse(readFileSync(storeA.filePath, "utf8"));
+    expect(raw.version).toBe(1);
+    expect(raw.agent).toBe("finn");
+    expect(raw.catalogId).toBe("work-tools");
+    expect(Array.isArray(raw.entries)).toBe(true);
+
+    // Size bound eviction (maxEntries: 2 -> adding 3rd evicts oldest)
+    storeA.record({
+      tool: "read", schemaDigest: "d3", kind: "path-form", field: "path",
+      spilled: "file://", declared: "",
+      evidence: { fingerprint: "fp3", errorKind: "path-form", recordedAt: "2026-12-06T00:00:02Z" },
+    });
+    expect(storeA.list()).toHaveLength(2);
+
+    // Disable & delete operator controls
+    expect(storeA.disable(e2.id)).toBe(true);
+    expect(storeA.list().find((x: any) => x.id === e2.id)?.disabled).toBe(true);
+    expect(storeA.remove(e2.id)).toBe(true);
+    expect(storeA.list().find((x: any) => x.id === e2.id)).toBeUndefined();
+    expect(e1.id).toBeTruthy();
+
+    // Corrupt JSON and unknown-version files are quarantined rather than silently overwritten.
+    const corruptStore = new mod.FileRepairStore({ baseDir: dir, agent: "finn", catalogId: "corrupt-cat" });
+    writeFileSync(corruptStore.filePath, '{ "version": 1, broken');
+    corruptStore.record({
+      tool: "edit", schemaDigest: "d4", kind: "key", field: "old_string",
+      spilled: "oldString", declared: "old_string",
+      evidence: { fingerprint: "fp4", errorKind: "missing-required-key", recordedAt: "2026-12-06T00:00:03Z" },
+    });
+    const finnFiles = readdirSync(join(dir, "finn"));
+    const corruptBackup = finnFiles.find((f) => /^corrupt-cat\.corrupt-\d+.*\.json$/.test(f));
+    expect(corruptBackup).toBeTruthy();
+    expect(readFileSync(join(dir, "finn", corruptBackup!), "utf8")).toBe('{ "version": 1, broken');
+
+    const unknownVerStore = new mod.FileRepairStore({ baseDir: dir, agent: "finn", catalogId: "unknown-ver" });
+    writeFileSync(unknownVerStore.filePath, JSON.stringify({ version: 99, entries: [] }));
+    unknownVerStore.record({
+      tool: "edit", schemaDigest: "d5", kind: "key", field: "old_string",
+      spilled: "oldString", declared: "old_string",
+      evidence: { fingerprint: "fp5", errorKind: "missing-required-key", recordedAt: "2026-12-06T00:00:04Z" },
+    });
+    const unknownBackup = readdirSync(join(dir, "finn")).find((f) => /^unknown-ver\.corrupt-\d+.*\.json$/.test(f));
+    expect(unknownBackup).toBeTruthy();
+    expect(JSON.parse(readFileSync(join(dir, "finn", unknownBackup!), "utf8")).version).toBe(99);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
