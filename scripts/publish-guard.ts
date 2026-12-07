@@ -213,7 +213,12 @@ export function runGuard(opts: GuardOptions): Finding[] {
       const args = ["grep", binary ? "-a" : "-I", ...flags, ...(stdinPatterns !== undefined ? ["-f", "-"] : ["-e", pattern]), ...chunk, "--", ":!node_modules"];
       for (const l of git(repo, args, { input: stdinPatterns, okCodes: [0, 1], locale }).out.split("\n").filter(Boolean)) {
         if (!keyed) hits.add(l.replace(/^(HEAD|[0-9a-f]{40}):/, ""));
-        else hits.add(chunk.length === 1 ? chunk[0]! + ":" + l : l);
+        else if (chunk.length === 1) {
+          // git grep already prefixes "<rev>:<path>" when the call scans exactly one revision; prepend only when it did not,
+          // so the key stays "<rev>:<path>" and the path survives as a bare path after the revision is stripped.
+          const rev = chunk[0]!;
+          hits.add(l.startsWith(rev + ":") ? l : rev + ":" + l);
+        } else hits.add(l);
       }
     }
     return [...hits];
@@ -233,8 +238,6 @@ export function runGuard(opts: GuardOptions): Finding[] {
     for (const m of rest.join(":").matchAll(new RegExp(HOME_PATH, "g"))) if (!PLACEHOLDER_USER.test(m[0].split("/")[2]!)) add("error", "home-path", path + ":" + line, "absolute path of a real user directory");
   }
 
-  // 3a. binary files are published as they are, so the privacy rules apply to them too (git grep -I skips them). Only the files that
-  // match in binary mode and not in text mode are reported here; the text pass above already covers the rest.
   // 3a. binary files are published as they are, so the privacy rules apply to them too (git grep -I skips them). Only the files that
   // match in binary mode and not in text mode are reported here; the text pass above already covers the rest. The comparison is per
   // revision: a path that is text in one commit and binary in another must not lose the binary commit's matches, which is exactly

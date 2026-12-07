@@ -371,4 +371,16 @@ describe("publish guard: third review of #400", () => {
     expect(found.filter((f) => f.rule === "email").map((f) => f.where)).toContain("app.bin");
     expect(JSON.stringify(found)).not.toContain("jane.doe");
   });
+
+  test("a single-revision scan keys a binary finding by bare path, so an allowlist entry still matches (review of c3342857)", () => {
+    const dir = repo({ "a.txt": "x\n" });
+    writeFileSync(join(dir, "sample.bin"), Buffer.concat([Buffer.from("BIN\0"), Buffer.from("path /Us" + "ers/jane/secret\0\x01\x02")]));
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=noreply@github.com", "commit", "-q", "-m", "binary");
+    // git grep prints "<rev>:<path>" when the call scans exactly one revision; the path must come back bare, not "HEAD:sample.bin".
+    const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] });
+    expect(found.filter((f) => f.rule === "home-path").map((f) => f.where)).toEqual(["sample.bin"]);
+    writeFileSync(join(dir, ".publish-guard-allow"), "home-path sample.bin # intentional fixture\n");
+    expect(runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] }).map((f) => f.rule)).not.toContain("home-path");
+  });
 });
