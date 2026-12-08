@@ -1,8 +1,9 @@
 /**
  * Raise every block once (rfcclub/anima#801): a blocked work has no follow-up unless a person is told. One notice
- * names the work, the issue, the reason class and one proposed unblock action, and it is recorded so the same reason
- * on the same head is never raised again. A raise whose send failed stays pending and is retried with the same mesh
- * message ID, so an ambiguous answer cannot deliver it twice.
+ * names the work, the issue, the reason class and one proposed unblock action, and it is written to a durable outbox
+ * before the send, so the same reason on the same head is never raised again once it is delivered. A send that fails,
+ * or that a restarted process never made, is resent from that outbox with the same mesh message ID, so an ambiguous
+ * answer cannot deliver it twice.
  *
  * Nothing here unblocks a work: it only tells the owner and the work loop's inbox what a person could do.
  */
@@ -155,13 +156,6 @@ const DELIVERED = "block-raise-delivered";
 const UNDELIVERABLE = "block-raise-undeliverable";
 const FAILED = "block-raise-failed";
 
-/**
- * The process that wrote a raise claim, recorded in the claim's own detail. A claim this process wrote is one it is
- * still in the middle of sending; a claim from another process is one whose send may already have left the host, so
- * a later process heals its receipt instead of telling the owner again (rfcclub/anima#801 review).
- */
-const PROCESS_RAISE_TOKEN = crypto.randomUUID();
-
 export interface BlockRaiseDeps {
   store: Pick<WorkStore, "listWorks" | "listEvents" | "appendEvent">;
   /** The mesh ID the owner reads; a function is read at each raise. Absent means nothing can be sent. */
@@ -186,11 +180,37 @@ function raiseRetryDelayMs(failures: number, baseMs: number = DEFAULT_RETRY_BACK
 type RaisedEvent = { kind: string; detail: unknown; seq?: number };
 
 function detailOf(event: RaisedEvent): {
-  key?: unknown; head?: unknown; reasonClass?: unknown; reason?: unknown; at?: unknown; attempt?: unknown;
+  key?: unknown; head?: unknown; reasonClass?: unknown; reason?: unknown; at?: unknown;
+  meshId?: unknown; content?: unknown;
 } {
   return (event.detail ?? {}) as {
-    key?: unknown; head?: unknown; reasonClass?: unknown; reason?: unknown; at?: unknown; attempt?: unknown;
+    key?: unknown; head?: unknown; reasonClass?: unknown; reason?: unknown; at?: unknown;
+    meshId?: unknown; content?: unknown;
   };
+}
+
+/**
+ * The notice this raise will send, as it is kept in the outbox. The text is written before the send, so a process that
+ * stops between the two leaves the exact message the owner was owed, not a later rewrite of it (rfcclub/anima#801
+ * review).
+ */
+function outboxNotice(work: { workId: string; repo: string; issue: number }, input: {
+  reasonClass: BlockReasonClass; reason: string; meshId: string;
+}): { meshId: string; content: string } {
+  return {
+    meshId: input.meshId,
+    content: buildBlockRaiseNotice({
+      workId: work.workId, repo: work.repo, issue: work.issue, reasonClass: input.reasonClass, reason: input.reason,
+      action: proposedUnblock(input.reasonClass),
+    }),
+  };
+}
+
+/** The sendable notice kept in an outbox entry, or null when the entry does not hold one this lane can send. */
+function outboxEntry(event: RaisedEvent): { meshId: string; content: string } | null {
+  const { meshId, content } = detailOf(event);
+  if (typeof meshId !== "string" || !meshId || typeof content !== "string" || !content) return null;
+  return { meshId, content };
 }
 
 /**
@@ -237,33 +257,23 @@ export async function raiseBlockedWorks(deps: BlockRaiseDeps): Promise<number> {
     const failedAt = failures.map((event) => detailOf(event).at)
       .filter((at): at is number => typeof at === "number" && Number.isFinite(at)).at(-1);
     if (failedAt !== undefined && now() < failedAt + raiseRetryDelayMs(failures.length, retryBackoffMs)) continue;
-    const claim = events.filter((event) => event.kind === RAISED && detailOf(event).key === key).at(-1);
-    // A failure recorded after the claim proves the send did not leave: it is retried, as in this process.
-    const failedAfterClaim = claim !== undefined &&
-      events.some((event) => event.kind === FAILED && detailOf(event).key === key &&
-        typeof event.seq === "number" && typeof claim.seq === "number" && event.seq > claim.seq);
-    // A claim another process wrote, with no failure after it, is a raise whose send may have left the host before that
-    // process stopped: the ask is that the owner is not told a second time, and a message ID alone does not prove the
-    // first notice was taken. The receipt is healed instead of sending, so a restart cannot repeat the notice
+    // The outbox entry of this raise, if it was already written. It holds the exact notice the owner is owed, so a
+    // restarted process resends that message and not a later rewrite of it (rfcclub/anima#801 review).
+    const outbox = events.filter((event) => event.kind === RAISED && detailOf(event).key === key).at(-1);
+    const kept = outbox ? outboxEntry(outbox) : null;
+    // A raise the outbox recorded is not proof the owner was told: only a delivery receipt below is. A process that
+    // stopped after writing the entry and before the mesh took the notice leaves the entry behind, so the entry is
+    // sent here with the same message ID, which is what makes the resend the same notice rather than a new one
     // (rfcclub/anima#801 review).
-    if (claim && detailOf(claim).attempt !== PROCESS_RAISE_TOKEN && !failedAfterClaim) {
-      // Healing the missing receipt is this poll's whole job, and it is not a new notice: nothing was delivered here.
-      recordDelivery(deps, { workId: work.workId, key, head, reasonClass, reason }, true);
-      deps.log?.("info", "a block raise recorded before a restart has no receipt; healed it instead of telling the owner again", {
-        workId: work.workId, repo: work.repo, issue: work.issue, reasonClass,
+    const notice = kept ?? outboxNotice(work, { reasonClass, reason, meshId: owner });
+    if (!outbox) {
+      // Written before the send, so a process that stops between the two leaves a sendable record behind.
+      store.appendEvent(work.workId, RAISED, {
+        key, head, reasonClass, reason, meshId: notice.meshId, content: notice.content,
       });
-      continue;
     }
-    if (!claim) store.appendEvent(work.workId, RAISED, { key, head, reasonClass, reason, attempt: PROCESS_RAISE_TOKEN });
     try {
-      await deps.contact({
-        meshId: owner,
-        content: buildBlockRaiseNotice({
-          workId: work.workId, repo: work.repo, issue: work.issue, reasonClass, reason,
-          action: proposedUnblock(reasonClass),
-        }),
-        messageId: blockRaiseMessageId(key),
-      });
+      await deps.contact({ meshId: notice.meshId, content: notice.content, messageId: blockRaiseMessageId(key) });
     } catch (error) {
       // Record the failure, so the next poll waits instead of repeating the send, and the status read can say the
       // notice is pending rather than never raised (rfcclub/anima#801 review).
@@ -313,27 +323,19 @@ function sentNotices(deps: BlockRaiseDeps): Set<string> {
  * Record that the notice for this block was sent. A receipt that cannot be written on every attempt is logged and the
  * key is remembered as sent: the next poll writes the receipt (in this process) instead of sending the notice again.
  * After a restart the same mesh message ID is used, so a repeat carries the identity of the original notice.
- *
- * `healed` is a receipt written after a restart for a claim an earlier process left behind: the notice left that
- * process, so the raise stays raised and the owner is not told again (rfcclub/anima#801 review).
  */
 function recordDelivery(
   deps: BlockRaiseDeps,
   input: { workId: string; key: string; head: string | null; reasonClass: BlockReasonClass; reason: string },
-  healed = false,
 ): boolean {
-  // A healed receipt says so: the notice left an earlier process and may or may not have been accepted there, so a
-  // reader must not report it as a send this process confirmed (rfcclub/anima#801 review).
-  const detail = { key: input.key, head: input.head, reasonClass: input.reasonClass, reason: input.reason, ...(healed ? { healed: true } : {}) };
+  const detail = { key: input.key, head: input.head, reasonClass: input.reasonClass, reason: input.reason };
   for (let attempt = 1; attempt <= RECEIPT_WRITE_ATTEMPTS; attempt += 1) {
     try {
       deps.store.appendEvent(input.workId, DELIVERED, detail);
       return true;
     } catch (error) {
       if (attempt === RECEIPT_WRITE_ATTEMPTS) {
-        deps.log?.("error", healed
-          ? "a raise recorded before a restart has no receipt and the receipt could not be written; the next poll only heals it"
-          : "block raise was sent but its receipt could not be recorded; the next poll only heals the receipt", {
+        deps.log?.("error", "block raise was sent but its receipt could not be recorded; the next poll only heals the receipt", {
           workId: input.workId, reasonClass: input.reasonClass, error: error instanceof Error ? error.message : String(error),
         });
       }

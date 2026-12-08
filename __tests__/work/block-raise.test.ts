@@ -8,7 +8,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
 import { WorkStore } from "../../src/work/store";
-import { blockReasonClass, buildBlockRaiseNotice, proposedUnblock, raiseBlockedWorks } from "../../src/work/block-raise";
+import {
+  blockRaiseStatus, blockReasonClass, buildBlockRaiseNotice, currentBlockRaiseKey, proposedUnblock, raiseBlockedWorks,
+} from "../../src/work/block-raise";
 import type { PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
 
 const HEAD1 = "a".repeat(40);
@@ -243,21 +245,38 @@ describe("raising a blocked work", () => {
     expect(sent).toHaveLength(1);
   });
 
-  test("a raise recorded before a restart is not sent again (rfcclub/anima#801 review)", async () => {
+  test("a raise recorded before a restart is sent again with the same message ID (rfcclub/anima#801 review)", async () => {
     blocked("no progress in 3 revise rounds", HEAD1);
-    // An earlier process recorded the claim and sent the notice, then stopped before the receipt was written. The
-    // in-memory note of that send died with it, so only the durable events tell the next process what happened.
+    const key = `block-raise:${workId}@${HEAD1}:no-progress:1`;
+    // An earlier process wrote the raise into the outbox and stopped before reaching the mesh. The claim is only a
+    // sendable record: it does not prove the owner was told, so the next process sends it.
     store.appendEvent(workId, "block-raised", {
-      key: `block-raise:${workId}@${HEAD1}:no-progress:1`, head: HEAD1,
-      reasonClass: "no-progress", reason: "no progress in 3 revise rounds",
+      key, head: HEAD1, reasonClass: "no-progress", reason: "no progress in 3 revise rounds",
     });
     const sent: Array<{ target: string; text: string; messageId?: string }> = [];
+    expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.messageId).toBe(key);
+    expect(sent[0]!.text).toContain(workId);
+    expect(sent[0]!.text).toContain("no-progress");
+    // The receipt now exists, so the same block is not sent a third time.
     expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(0);
-    expect(sent).toHaveLength(0);
-    // The missing receipt is healed, so the same block is never raised again.
-    expect(raises().filter((event) => event.kind === "block-raise-delivered")).toHaveLength(1);
-    expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(0);
-    expect(sent).toHaveLength(0);
+    expect(sent).toHaveLength(1);
+  });
+
+  test("a raise the outbox kept survives a restart with its notice text", async () => {
+    blocked("no progress in 3 revise rounds", HEAD1);
+    const key = `block-raise:${workId}@${HEAD1}:no-progress:1`;
+    // The outbox entry carries the exact notice, so a restarted process sends that notice and not a later rewrite.
+    store.appendEvent(workId, "block-raised", {
+      key, head: HEAD1, reasonClass: "no-progress", reason: "no progress in 3 revise rounds",
+      meshId: "owner@anima", content: "the notice the first process wrote",
+    });
+    const sent: Array<{ target: string; text: string; messageId?: string }> = [];
+    expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(1);
+    expect(sent[0]!.messageId).toBe(key);
+    expect(sent[0]!.target).toBe("owner@anima");
+    expect(sent[0]!.text).toBe("the notice the first process wrote");
   });
 
   test("a claim whose send failed before the restart is sent again", async () => {
@@ -274,15 +293,13 @@ describe("raising a blocked work", () => {
     expect(sent[0]!.messageId).toBe(key);
   });
 
-  test("a healed receipt is marked as healed, so a reader can tell it apart from a confirmed send", async () => {
+  test("only a delivery receipt ends a raise; a recorded claim alone stays pending", async () => {
     blocked("no progress in 3 revise rounds", HEAD1);
-    store.appendEvent(workId, "block-raised", {
-      key: `block-raise:${workId}@${HEAD1}:no-progress:1`, head: HEAD1,
-      reasonClass: "no-progress", reason: "no progress in 3 revise rounds", attempt: "previous-process",
-    });
-    await raiseBlockedWorks(raiseDeps([]));
-    const delivered = raises().find((event) => event.kind === "block-raise-delivered")!;
-    expect(delivered.detail).toMatchObject({ healed: true });
+    await raiseBlockedWorks({ ...raiseDeps([]), contact: async () => { throw new Error("mesh down"); } });
+    const events = store.listEvents(workId);
+    expect(events.filter((event) => event.kind === "block-raise-delivered")).toHaveLength(0);
+    const statusKey = currentBlockRaiseKey({ workId, prHead: HEAD1, blockedReason: "no progress in 3 revise rounds" }, events);
+    expect(blockRaiseStatus(events, statusKey)).toBe("pending");
   });
 
   test("an unblocked work is never raised", async () => {
