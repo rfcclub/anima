@@ -13,7 +13,9 @@ import { join } from "node:path";
 
 import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
-import { formatLaneStatus, hasIntentSections, laneStatus, retryEligible } from "../../src/mesh-jobs/lane-status";
+import { issueDigest12 } from "../../src/work/approval";
+import { formatLaneStatus, hasIntentSections, laneFingerprint, laneStatus, retryEligible } from "../../src/mesh-jobs/lane-status";
+import { currentBlockRaiseKey } from "../../src/work/block-raise";
 
 let dir: string;
 let store: WorkStore;
@@ -47,8 +49,9 @@ function github(approved: unknown[], intents: unknown[]) {
   return { gh, calls };
 }
 
-function blockedWork(reason: string, issueNumber = 7): void {
-  const work = store.createWork({ repo: "rfcclub/anima", issue: issueNumber, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work;
+/** A blocked work for the approval of `body`: the digest is the one dispatch would use for that issue text. */
+function blockedWork(reason: string, issueNumber = 7, body = "body"): void {
+  const work = store.createWork({ repo: "rfcclub/anima", issue: issueNumber, approvedDigest: issueDigest12(body), config: loadWorkConfig({}) }).work;
   store.setState(work.workId, "blocked", reason);
 }
 
@@ -108,7 +111,7 @@ describe("lane status", () => {
   });
 
   test("a blocked work is listed with its class and raise status, and its approved issue is a candidate", async () => {
-    blockedWork("no progress in 3 revise rounds", 7);
+    blockedWork("no progress in 3 revise rounds", 7, "blocked body");
     const { gh } = github(
       [issue(7, "blocked body", ["orca:approved"])],
       [issue(21, FULL_INTENT, ["orca:intent"]), issue(22, FULL_INTENT, ["orca:intent", "orca:backlog"])],
@@ -137,6 +140,49 @@ describe("lane status", () => {
     const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
     expect(status.idle).toBe(false);
     expect(store.listLaneEvents()).toHaveLength(0);
+  });
+});
+
+describe("the status read reports the current block and the current approval", () => {
+  test("a second block that has not been delivered is not reported as delivered", async () => {
+    blockedWork("no progress in 3 revise rounds", 7);
+    const work = store.listWorks()[0]!;
+    // The first block was raised and delivered; the work then ran again and blocked the same way.
+    store.appendEvent(work.workId, "block-raise-delivered", {
+      key: currentBlockRaiseKey({ workId: work.workId, prHead: null, blockedReason: work.blockedReason }, store.listEvents(work.workId)),
+    });
+    store.setState(work.workId, "running");
+    store.setState(work.workId, "blocked", "no progress in 3 revise rounds");
+    const { gh } = github([issue(7, "body", ["orca:approved"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    // The current block is a different episode: its own raise has not gone out.
+    expect(status.blocked[0]).toMatchObject({ issue: 7, raised: "not-yet" });
+  });
+
+  test("an edited, re-approved issue waits to start instead of hiding behind the old work", async () => {
+    // The work belongs to the older text; the issue has since been edited and approved again.
+    blockedWork("no progress in 3 revise rounds", 7, "the old body");
+    const { gh } = github([issue(7, "the new body", ["orca:approved"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.idle).toBe(false);
+    expect(status.candidates.map((candidate) => candidate.issue)).toContain(7);
+  });
+
+  test("an approved issue whose current work exists is not waiting to start", async () => {
+    blockedWork("no progress in 3 revise rounds", 7, "body");
+    const { gh } = github([issue(7, "body", ["orca:approved"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.idle).toBe(true);
+  });
+});
+
+describe("the idle record carries a canonical string", () => {
+  test("the fingerprint is built from validated candidates only, sorted", () => {
+    expect(laneFingerprint([
+      { repo: "z/repo", issue: 2 }, { repo: "a/repo", issue: 5 }, { repo: "A/Repo", issue: 1 },
+    ])).toBe("a/repo#1,a/repo#5,z/repo#2");
+    // A row that is not of the expected shape is left out rather than written as free text.
+    expect(laneFingerprint([{ repo: "not a repo\n{}", issue: 1 }])).toBe("");
   });
 });
 

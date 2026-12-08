@@ -11,7 +11,8 @@
  */
 
 import type { GhRunner } from "./github";
-import { blockReasonClass, type BlockReasonClass } from "../work/block-raise";
+import { blockRaiseStatus, blockReasonClass, currentBlockRaiseKey, type BlockReasonClass } from "../work/block-raise";
+import { issueDigest12 } from "../work/approval";
 import type { WorkRecord, WorkStore } from "../work/store";
 
 const DAY_MS = 24 * 3_600_000;
@@ -118,16 +119,34 @@ export interface LaneStatusDeps {
   now?: () => number;
 }
 
-/** The blocked works, each with its class and raise status. */
+/**
+ * The blocked works, each with its class and the raise status of the block it is in now. The status is read against
+ * the current block's own key, so an earlier block that was delivered never reports the current one as delivered
+ * (rfcclub/anima#801 review).
+ */
 function blockedWorks(store: LaneStatusDeps["store"]): BlockedLaneWork[] {
   return store.listWorks().filter((work) => work.state === "blocked").flatMap((work) => {
     const reason = work.blockedReason ?? "blocked";
     const events = store.listEvents(work.workId);
-    const raised = events.some((event) => event.kind === "block-raise-delivered") ? "delivered"
-      : events.some((event) => event.kind === "block-raised") ? "pending" as const
-      : "not-yet" as const;
+    const key = currentBlockRaiseKey({ workId: work.workId, prHead: work.prHead, blockedReason: work.blockedReason }, events);
+    const raised = blockRaiseStatus(events, key);
     return [{ workId: work.workId, repo: work.repo, issue: work.issue, reason, reasonClass: blockReasonClass(reason), raised }];
   });
+}
+
+const FINGERPRINT_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/**
+ * The canonical identity of one idle candidate set: each candidate as `owner/name#number`, sorted, joined by commas.
+ * A row whose repository or number is not of the expected shape is left out rather than written as free text, so the
+ * persisted detail is always a string this module built.
+ */
+export function laneFingerprint(candidates: ReadonlyArray<Pick<LaneCandidate, "repo" | "issue">>): string {
+  return candidates
+    .filter((candidate) => FINGERPRINT_REPO.test(candidate.repo) && Number.isSafeInteger(candidate.issue) && candidate.issue > 0)
+    .map((candidate) => `${candidate.repo.toLowerCase()}#${candidate.issue}`)
+    .sort()
+    .join(",");
 }
 
 /**
@@ -177,11 +196,16 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     }
   }
 
-  // An approved issue waits to start only when no work exists for its current approval; a blocked or accepted work
-  // for it is a decision already taken, not a start the lane is holding back.
-  const hasWork = (repo: string, issue: number): boolean =>
-    works.some((work) => work.repo.toLowerCase() === repo.toLowerCase() && work.issue === issue);
-  const approvedWaiting = approved.some(({ repo, issue }) => !hasWork(repo, issue.number));
+  // An approved issue waits to start only when no work exists for its *current* approval; a blocked or accepted work
+  // for an older digest is a decision already taken, but an edited issue is approved anew and does wait to start
+  // (rfcclub/anima#801 review). The digest is the one dispatch uses, over the body exactly as GitHub returns it.
+  const hasWork = (repo: string, issue: { number: number; body: string | null }): boolean => {
+    const digest = issueDigest12(issue.body);
+    // The stored digest may be longer than the 12 hex `issueDigest12` produces; the shared comparison is its prefix.
+    return works.some((work) => work.repo.toLowerCase() === repo.toLowerCase() && work.issue === issue.number &&
+      work.approvedDigest.toLowerCase().slice(0, 12) === digest);
+  };
+  const approvedWaiting = approved.some(({ repo, issue }) => !hasWork(repo, issue));
   const idle = polled && slots === 0 && !approvedWaiting;
 
   const candidates: LaneCandidate[] = [];
@@ -197,7 +221,7 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     if (work) {
       candidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: work.reasonClass });
       blockedByIssue.delete(`${repo.toLowerCase()}#${issue.number}`);
-    } else if (!hasWork(repo, issue.number)) {
+    } else if (!hasWork(repo, issue)) {
       candidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: "unattempted" });
     }
   }
@@ -209,12 +233,12 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   }
 
   if (idle) {
-    const fingerprint = candidates.map((candidate) => `${candidate.repo.toLowerCase()}#${candidate.issue}`).join(",");
+    // The idle record carries one canonical, validated string — never raw issue metadata inside a JSON object — so no
+    // field read from GitHub can shape the persisted detail (rfcclub/anima#801 review).
+    const fingerprint = laneFingerprint(candidates);
     const latest = store.latestLaneEvent();
-    const latestKey = latest?.kind === "idle" ? (latest.detail as { candidates?: unknown } | null)?.candidates : undefined;
-    if (latestKey !== fingerprint) {
-      store.appendLaneEvent("idle", { slots, candidates: fingerprint });
-    }
+    const latestKey = latest?.kind === "idle" ? latest.detail : undefined;
+    if (latestKey !== fingerprint) store.appendLaneEvent("idle", fingerprint);
   }
 
   return { slots, idle, blocked, candidates };

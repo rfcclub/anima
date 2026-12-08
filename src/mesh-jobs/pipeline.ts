@@ -24,6 +24,8 @@ import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
 import { laneStatus } from "./lane-status";
+import { blockNumber } from "../work/block-raise";
+import { checkContinuation, type TreeRead } from "../work/stops";
 
 const DAY_MS = 24 * 3_600_000;
 /** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
@@ -154,6 +156,11 @@ export interface StartWorkJobInput {
   attempt?: number;
   /** A continuation or operator-recovery event scopes replacement keys to that allowance. */
   continuation?: number;
+  /**
+   * The block a bounded no-progress transfer answers (rfcclub/anima#801). It gives the retry job its own durable
+   * idempotency identity, so the gateway can never replay the approval's original job in its place.
+   */
+  retry?: number;
   /** Queue priority; defaults to -10. An issue labelled orca:high-priority passes HIGH_PRIORITY. */
   priority?: number;
 }
@@ -168,8 +175,13 @@ export function buildStartWorkJob(input: StartWorkJobInput): Record<string, unkn
     priority: input.priority ?? -10,
     workRef: `${input.workId ?? `w${randomBytes(5).toString("hex")}`}.${input.digest}`,
     expiresAt: input.now + DAY_MS,
-    idempotencyKey: `work:${input.repo}#${input.issue}:${input.digest}${input.continuation ? `:c${input.continuation}` : ""}${input.attempt ? `:r${input.attempt}` : ""}`,
+    idempotencyKey: startWorkJobKey(input),
   };
+}
+
+/** The idempotency key `buildStartWorkJob` uses; exported so a caller can name the job it expects back. */
+export function startWorkJobKey(input: Pick<StartWorkJobInput, "repo" | "issue" | "digest" | "continuation" | "attempt" | "retry">): string {
+  return `work:${input.repo}#${input.issue}:${input.digest}${input.continuation ? `:c${input.continuation}` : ""}${input.attempt ? `:r${input.attempt}` : ""}${input.retry ? `:t${input.retry}` : ""}`;
 }
 
 export interface IntentReviewJobInput {
@@ -216,7 +228,12 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
 export interface IssueDispatchDeps {
   config: PipelineConfig;
   work: MeshJobsWorkConfig;
-  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit" | "retryWithAuthor" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins">>;
+  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "getStop" | "listSessions" | "continueAfterLimit" | "requestNoProgressRetry" | "completeNoProgressRetry" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins" | "appendLaneEvent" | "listLaneEvents" | "latestLaneEvent">>;
+  /**
+   * Read-only git in a work tree, used to verify a checkpoint before an automatic transfer (rfcclub/anima#801).
+   * Absent means a transfer cannot be verified, so the work stays blocked for a person.
+   */
+  readTree?: TreeRead;
   mesh: Pick<MeshJobsClient, "enqueue"> & Partial<Pick<MeshJobsClient, "getJob">>;
   gh: GhRunner;
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice outside the lane. */
@@ -271,10 +288,18 @@ const REDISPATCH_EVENT = "start-job-redispatched";
  * dispatch above already did what the lane may do, and the candidate list is only an offer to the owner.
  */
 export async function recordLaneStatus(deps: IssueDispatchDeps): Promise<void> {
-  if (typeof deps.store.appendLaneEvent !== "function") return;
+  const { appendLaneEvent, latestLaneEvent, listEvents } = deps.store;
+  if (!appendLaneEvent || !latestLaneEvent || !listEvents) return;
   try {
+    // Bound calls: the store's methods read `this`, and the read gets exactly the lane-status capabilities.
+    const store: NonNullable<Parameters<typeof laneStatus>[0]["store"]> = {
+      listWorks: () => deps.store.listWorks(),
+      listEvents: (workId) => deps.store.listEvents!(workId),
+      appendLaneEvent: (kind, detail) => deps.store.appendLaneEvent!(kind, detail),
+      latestLaneEvent: () => deps.store.latestLaneEvent!(),
+    };
     await laneStatus({
-      store: deps.store as NonNullable<Parameters<typeof laneStatus>[0]["store"]>,
+      store,
       repos: deps.config.repos, gh: deps.gh, issueLabel: deps.config.issueLabel, intentLabel: deps.config.intentLabel,
       ...(deps.now ? { now: deps.now } : {}),
     });
@@ -408,6 +433,40 @@ export function needsRetry(record: WorkRecord, work: MeshJobsWorkConfig, priorRe
   const other = [work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]
     .find((agent) => agent !== record.author);
   return other && resolveAuthorMeshId(work, other) ? other : null;
+}
+
+/** How many bounded automatic transfers this work already committed; one block is one transfer. */
+function priorRetries(store: IssueDispatchDeps["store"], workId: string): number {
+  return store.listEvents
+    ? store.listEvents(workId).filter((event) => event.kind === "no-progress-retry").length : 0;
+}
+
+/**
+ * Whether moving this blocked work to another author is safe (rfcclub/anima#801 review): the old writer must have
+ * stopped, and a verified checkpoint must still hold every unfinished edit. Anything unproven leaves the work
+ * blocked with its files untouched, for a person.
+ */
+export function transferIsSafe(deps: Pick<IssueDispatchDeps, "store" | "readTree">, record: WorkRecord): boolean {
+  const { store, readTree } = deps;
+  if (!readTree || !store.latestEndedSession || !store.getStop || !store.listEvents || !store.listSessions) return false;
+  // The old execution stopped: the last session ended with a trusted, proven, uninterrupted stop.
+  const session = store.latestEndedSession(record.workId);
+  if (!session || session.endedAt === null || session.endedUnknown) return false;
+  const stop = store.getStop(session.sessionId);
+  if (!stop || stop.workId !== record.workId || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
+      stop.stopCause === "interrupted") return false;
+  // No session of this work is still open, so no writer is left running behind the block.
+  if (store.listSessions(record.workId).some((candidate) => candidate.endedAt === null)) return false;
+  // The checkpoint still describes the tree: the unfinished edits are in it and nothing moved since the stop.
+  // The methods are bound: they read the store's database through `this`.
+  return checkContinuation(
+    {
+      latestEndedSession: (workId) => store.latestEndedSession!(workId),
+      getStop: (sessionId) => store.getStop!(sessionId),
+      listEvents: (workId) => store.listEvents!(workId),
+    },
+    record, readTree,
+  ).ok;
 }
 
 /** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
@@ -563,32 +622,46 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       continue;
     }
     // A "no progress" block takes one bounded automatic next step (rfcclub/anima#801): the same approved work is
-    // re-queued for another configured author while the work's caps still allow it, and the retry is recorded. A
-    // second block of the same kind, or any block without another author, stays for a person.
-    if (latest && store.retryWithAuthor) {
-      const priorRetries = store.listEvents
-        ? store.listEvents(latest.workId).filter((event) => event.kind === "no-progress-retry").length : 0;
-      const retryAuthor = needsRetry(latest, work, priorRetries);
+    // re-queued for another configured author while the work's caps still allow it. A second block of the same kind,
+    // a block without another author, or a work whose transfer cannot be verified stays for a person.
+    if (latest && store.requestNoProgressRetry && store.completeNoProgressRetry) {
+      const retryAuthor = needsRetry(latest, work, priorRetries(store, latest.workId));
       const reason = latest.blockedReason ?? "";
-      const retried = retryAuthor
-        ? store.retryWithAuthor({ workId: latest.workId, reason, author: retryAuthor }) : null;
-      if (retried) {
-        log("info", "no-progress work retried with another author", {
-          repo, issue: issue.number, workId: retried.workId, author: retried.author, previousAuthor: latest.author,
-        });
-        // The work is queued again for its new author; the next attempt key is this approval's start job.
-        const authorMeshId = resolveAuthorMeshId(work, retried.author);
-        if (authorMeshId) {
+      if (retryAuthor && transferIsSafe(deps, latest)) {
+        const block = blockNumber(store.listEvents ? store.listEvents(latest.workId) : []);
+        const authorMeshId = resolveAuthorMeshId(work, retryAuthor);
+        // Durable before anything moves: a failed enqueue leaves the work blocked with the request on record, so the
+        // next poll resumes the same transfer under the same distinct key instead of stranding the work as queued.
+        const requested = store.requestNoProgressRetry({ workId: latest.workId, reason, author: retryAuthor, block });
+        if (requested && authorMeshId) {
           try {
             const job = await mesh.enqueue(buildStartWorkJob({
-              repo, issue: issue.number, digest, authorMeshId, now: now(),
-              workId: retried.workId, ...(priority === undefined ? {} : { priority }),
+              repo, issue: issue.number, digest, authorMeshId, now: now(), workId: latest.workId, retry: block,
+              ...(priority === undefined ? {} : { priority }),
             }));
-            if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt)) dispatched += 1;
-            log("info", "no-progress retry dispatched", { repo, issue: issue.number, jobId: job.id, author: retried.author });
+            // The transfer is committed only once the gateway accepted its own job: a deduplicated reply that returns
+            // the approval's original job is not a retry job, so the work stays blocked and is raised for a person.
+            if (job.id === latest.startJobId) {
+              log("error", "no-progress retry got another job back; the work stays blocked", {
+                repo, issue: issue.number, workId: latest.workId, jobId: job.id,
+              });
+            } else {
+              const retried = store.completeNoProgressRetry({ workId: latest.workId, block, author: retryAuthor, reason });
+              if (retried) {
+                log("info", "no-progress work retried with another author", {
+                  repo, issue: issue.number, workId: retried.workId, author: retried.author, previousAuthor: latest.author, block,
+                });
+                if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt)) dispatched += 1;
+              }
+            }
           } catch (error) {
-            log("error", "no-progress retry enqueue failed", { repo, issue: issue.number, error: errorText(error) });
+            // The request stays on record and the work stays blocked: the next poll retries the same key.
+            log("error", "no-progress retry enqueue failed; will retry", { repo, issue: issue.number, error: errorText(error) });
           }
+          continue;
+        }
+        if (requested) {
+          log("error", "no-progress retry skipped: the new author has no mesh ID", { repo, issue: issue.number, workId: latest.workId });
           continue;
         }
       }

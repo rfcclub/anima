@@ -10,10 +10,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { needsRetry } from "../../src/mesh-jobs/pipeline";
+import { dispatchApprovedIssues, issueDigest, needsRetry, transferIsSafe } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { loadWorkConfig } from "../../src/work/config";
-import { WorkStore } from "../../src/work/store";
+import { WorkStore, type StopRecord } from "../../src/work/store";
 
 const workConfig = {
   author: "worker", authorMeshId: "worker@mesh",
@@ -76,12 +76,172 @@ describe("the no-progress retry decision", () => {
     expect(needsRetry(store.getWork(work.workId)!, workConfig, 0)).toBeNull();
   });
 
-  test("the store moves the work once and records the retry", () => {
+  test("the store records the transfer before it moves, then commits it once", () => {
     const work = blocked();
-    const moved = store.retryWithAuthor({ workId: work.workId, reason: work.blockedReason!, author: "vesta" });
+    const reason = work.blockedReason!;
+    const requested = store.requestNoProgressRetry({ workId: work.workId, reason, author: "vesta", block: 1 });
+    // The request changes nothing about the work: a failed send leaves it blocked with the request on record.
+    expect(requested).toMatchObject({ state: "blocked", author: "worker" });
+    expect(store.listEvents(work.workId).filter((event) => event.kind === "no-progress-retry-requested")).toHaveLength(1);
+    const moved = store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason });
     expect(moved).toMatchObject({ author: "vesta", state: "queued", blockedReason: null });
     expect(store.listEvents(work.workId).filter((event) => event.kind === "no-progress-retry")).toHaveLength(1);
-    // A second attempt on the same work is refused: the work is no longer blocked.
-    expect(store.retryWithAuthor({ workId: work.workId, reason: work.blockedReason!, author: "worker" })).toBeNull();
+    // The work is no longer blocked, so the same transfer is not committed twice.
+    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason })).toBeNull();
+  });
+
+  test("a request for a block that was never recorded is not committed", () => {
+    const work = blocked();
+    expect(store.completeNoProgressRetry({ workId: work.workId, block: 9, author: "vesta", reason: work.blockedReason! })).toBeNull();
+    expect(store.getWork(work.workId)).toMatchObject({ state: "blocked", author: "worker" });
+  });
+});
+
+describe("the transfer is refused unless it is safe", () => {
+  // A tree read that reports exactly the checkpoint the stop recorded: head and status match.
+  const atCheckpoint = (head: string, status = "") =>
+    (_tree: string, args: string[]): string => (args[0] === "rev-parse" ? `${head}\n` : status);
+
+  function trustedStop(workId: string, sessionId: string, head: string): StopRecord {
+    return store.recordStop({
+      sessionId, workId, adapter: "local", stopCause: "done", cessation: "proven", cessationCheck: null,
+      head, status: "", evidence: "unavailable", trusted: true, interrupted: false,
+    });
+  }
+
+  function blockedWithStop(head = "c".repeat(40)): { workId: string; sessionId: string; head: string } {
+    const work = store.createWork({ repo: "example/repo", issue: nextIssue++, approvedDigest: "d1d1d1d1d1d1",
+      config: loadWorkConfig({ author: "worker" }) }).work;
+    const reserved = store.reserveSession(work.workId, { jobId: "old", claimId: "claim-old" });
+    if (!reserved.ok) throw new Error(reserved.reason);
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 10, stopCause: "done" });
+    trustedStop(work.workId, reserved.session.sessionId, head);
+    store.setState(work.workId, "blocked", "no progress in 3 revise rounds");
+    return { workId: work.workId, sessionId: reserved.session.sessionId, head };
+  }
+
+  test("a verified checkpoint with a stopped old execution may be transferred", () => {
+    const { workId, head } = blockedWithStop();
+    const record = store.getWork(workId)!;
+    expect(transferIsSafe({ store, readTree: atCheckpoint(head) }, record)).toBe(true);
+  });
+
+  test("an unverified checkpoint leaves the work blocked and its files alone", () => {
+    const { workId, head } = blockedWithStop();
+    const record = store.getWork(workId)!;
+    // The tree does not match the stop: the unfinished edits are not in the checkpoint.
+    expect(transferIsSafe({ store, readTree: atCheckpoint("d".repeat(40)) }, record)).toBe(false);
+    // No tree read at all: nothing can be verified, so nothing may move.
+    expect(transferIsSafe({ store }, record)).toBe(false);
+    expect(store.getWork(workId)).toMatchObject({ state: "blocked", author: "worker" });
+    expect(store.listEvents(workId).filter((event) => event.kind === "no-progress-retry")).toHaveLength(0);
+    expect(head).not.toBe("d".repeat(40));
+  });
+
+  test("an old execution that has not stopped leaves the work blocked", () => {
+    const { workId, head } = blockedWithStop();
+    // A session is open again: a writer may still be running behind the block.
+    store.setState(workId, "checkpointed");
+    const live = store.reserveSession(workId, { jobId: "live", claimId: "claim-live" });
+    if (!live.ok) throw new Error(live.reason);
+    store.setState(workId, "blocked", "no progress in 3 revise rounds");
+    expect(transferIsSafe({ store, readTree: atCheckpoint(head) }, store.getWork(workId)!)).toBe(false);
+  });
+
+  test("an untrusted stop leaves the work blocked", () => {
+    const { workId, head, sessionId } = blockedWithStop();
+    // A rival record cannot replace the first; a work whose only stop is untrusted is the real case.
+    const other = store.createWork({ repo: "example/repo", issue: nextIssue++, approvedDigest: "d2d2d2d2d2d2",
+      config: loadWorkConfig({ author: "worker" }) }).work;
+    const reserved = store.reserveSession(other.workId, { jobId: "j2", claimId: "c2" });
+    if (!reserved.ok) throw new Error(reserved.reason);
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 10, stopCause: "done" });
+    store.recordStop({ sessionId: reserved.session.sessionId, workId: other.workId, adapter: "local", stopCause: "done",
+      cessation: "unproven", cessationCheck: "lease", head: "untrusted", status: "untrusted", evidence: "unavailable",
+      trusted: false, interrupted: false });
+    store.setState(other.workId, "blocked", "no progress in 3 revise rounds");
+    expect(transferIsSafe({ store, readTree: atCheckpoint(head) }, store.getWork(other.workId)!)).toBe(false);
+    expect(sessionId).toBeTruthy();
+  });
+});
+
+describe("the retry dispatch is durable and independently keyed", () => {
+  const CONFIG = {
+    repos: ["example/repo"], reviewRepos: [], intervalMs: 300_000,
+    issueLabel: "orca:approved", intentLabel: "orca:intent", notBefore: 0,
+    maxPerPoll: 3, maxIntentPerPoll: 1, maxReviewPerPoll: 1,
+  };
+  const atCheckpoint = (head: string) => (_tree: string, args: string[]): string => (args[0] === "rev-parse" ? `${head}\n` : "");
+  const body = "approved body";
+
+  function stalled(head = "c".repeat(40)): { workId: string; head: string; number: number } {
+    const number = nextIssue++;
+    const work = store.createWork({ repo: "example/repo", issue: number, approvedDigest: issueDigest(body),
+      config: loadWorkConfig({ author: "worker" }) }).work;
+    const reserved = store.reserveSession(work.workId, { jobId: "old", claimId: "claim-old" });
+    if (!reserved.ok) throw new Error(reserved.reason);
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 10, stopCause: "done" });
+    store.recordStop({ sessionId: reserved.session.sessionId, workId: work.workId, adapter: "local", stopCause: "done",
+      cessation: "proven", cessationCheck: null, head, status: "", evidence: "unavailable", trusted: true, interrupted: false });
+    store.setState(work.workId, "blocked", "no progress in 3 revise rounds");
+    return { workId: work.workId, head, number };
+  }
+
+  const ghFor = (numbers: number[]) => async (args: string[]) =>
+    (args[0] === "issue" ? JSON.stringify(numbers.map((n) => ({ number: n, title: `issue ${n}`, body, createdAt: "2026-11-01T00:00:00Z", labels: [{ name: "orca:approved" }] })))
+      : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body, labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
+        closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } }));
+
+  test("an enqueue failure leaves the work blocked with the request on record, and the restart resumes one distinct job", async () => {
+    const { workId, head, number } = stalled();
+    const enqueued: Array<Record<string, unknown>> = [];
+    let fail = true;
+    const mesh = {
+      async enqueue(input: Record<string, unknown>) {
+        if (fail) throw new Error("gateway down");
+        enqueued.push(input);
+        return { id: "job-retry", state: "queued", createdAt: 1_000 } as never;
+      },
+    };
+    const deps = { config: CONFIG, work: workConfig, store, mesh, gh: ghFor([number]), log: () => {},
+      now: () => 1_000, readTree: atCheckpoint(head) };
+    await dispatchApprovedIssues(deps as never);
+    // The send failed: nothing moved, and the request is on record so the next poll resumes it.
+    expect(store.getWork(workId)).toMatchObject({ state: "blocked", author: "worker" });
+    expect(store.listEvents(workId).filter((event) => event.kind === "no-progress-retry-requested")).toHaveLength(1);
+
+    fail = false;
+    await dispatchApprovedIssues(deps as never);
+    expect(store.getWork(workId)).toMatchObject({ state: "queued", author: "vesta" });
+    expect(enqueued).toHaveLength(1);
+    // Its own durable identity: never the approval's original start-work key.
+    expect(enqueued[0]!.idempotencyKey).toBe(`work:example/repo#${number}:${issueDigest(body)}:t1`);
+    // A third poll does not transfer it again.
+    await dispatchApprovedIssues(deps as never);
+    expect(enqueued).toHaveLength(1);
+    expect(store.listEvents(workId).filter((event) => event.kind === "no-progress-retry")).toHaveLength(1);
+  });
+
+  test("a deduplicated reply for the approval's original job is refused, so the work stays blocked", async () => {
+    const { workId, head, number } = stalled();
+    const original = { id: "job-original", state: "queued", createdAt: 1_000 } as never;
+    store.setStartJob(workId, "job-original");
+    const mesh = { async enqueue() { return original; } };
+    await dispatchApprovedIssues({ config: CONFIG, work: workConfig, store, mesh,
+      gh: ghFor([number]), log: () => {}, now: () => 1_000, readTree: atCheckpoint(head) } as never);
+    expect(store.getWork(workId)).toMatchObject({ state: "blocked", author: "worker" });
+    expect(store.listEvents(workId).filter((event) => event.kind === "no-progress-retry")).toHaveLength(0);
+  });
+
+  test("a refused transfer never holds back independent approved work", async () => {
+    const { workId, number } = stalled();
+    const independent = nextIssue++;
+    const enqueued: Array<Record<string, unknown>> = [];
+    const mesh = { async enqueue(input: Record<string, unknown>) { enqueued.push(input); return { id: `job-${enqueued.length}`, state: "queued", createdAt: 1_000 } as never; } };
+    // The blocked work has no verified tree, so it is refused; the new issue is still dispatched.
+    await dispatchApprovedIssues({ config: CONFIG, work: workConfig, store, mesh,
+      gh: ghFor([number, independent]), log: () => {}, now: () => 1_000 } as never);
+    expect(store.getWork(workId)).toMatchObject({ state: "blocked", author: "worker" });
+    expect(enqueued.map((job) => (job.target as { number: number }).number)).toEqual([independent]);
   });
 });

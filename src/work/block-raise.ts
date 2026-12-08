@@ -59,15 +59,29 @@ export function proposedUnblock(cls: BlockReasonClass): string {
 }
 
 /**
- * How many distinct blocks a work has entered, read from its own `state` events: a block that repeats the previous
- * state is the same block seen again on a later poll, while a block after another state (or another reason) is new
- * information and is raised on its own.
+ * Lifecycle events that end the block they follow: the work was queued again, ran a session, continued an allowance
+ * or was recovered. A block after one of these is a new episode even when reason and head repeat, so its raise is its
+ * own notice (rfcclub/anima#801 review).
+ */
+const BLOCK_EPISODE_BREAKS: ReadonlySet<string> = new Set([
+  "session-reserved", "no-progress-retry", "limit-continuation", "operator-recovery", "re-armed",
+  "operator-revise-retry", "actor-mismatch-recovered", "fallback-head-recovered",
+]);
+
+/**
+ * How many distinct blocks a work has entered, read from its own events: a block that repeats the previous state is
+ * the same block seen again on a later poll, while a block after another state, another reason, or any later
+ * execution or recovery is new information and is raised on its own.
  */
 export function blockNumber(events: ReadonlyArray<{ kind: string; detail: unknown }>): number {
   let blocks = 0;
   let previous: string | null = null;
   for (const event of events) {
-    if (event.kind !== "state") continue;
+    if (event.kind !== "state") {
+      // A retry or session after a block closes that episode; it is not the same block seen again.
+      if (BLOCK_EPISODE_BREAKS.has(event.kind)) previous = null;
+      continue;
+    }
     const detail = (event.detail ?? {}) as { state?: unknown; reason?: unknown };
     if (typeof detail.state !== "string") continue;
     if (detail.state === "blocked") {
@@ -92,6 +106,26 @@ export function blockRaiseKey(input: { workId: string; head: string | null; reas
 /** The mesh message ID of one raise, derived from its durable key, so a retry never delivers it twice. */
 export function blockRaiseMessageId(key: string): string {
   return key;
+}
+
+/**
+ * The key of the block a work is in right now, computed exactly as `raiseBlockedWorks` computes it: the raise status
+ * a reader reports must be that of the current block, never of an earlier delivered one.
+ */
+export function currentBlockRaiseKey(work: {
+  workId: string; prHead: string | null; blockedReason: string | null;
+}, events: ReadonlyArray<{ kind: string; detail: unknown }>): string {
+  const reasonClass = blockReasonClass(work.blockedReason ?? "blocked");
+  return blockRaiseKey({ workId: work.workId, head: work.prHead, reasonClass, block: blockNumber(events) });
+}
+
+/** Whether the raise for this exact block went out, is recorded, or was never raised. */
+export function blockRaiseStatus(
+  events: ReadonlyArray<{ kind: string; detail: unknown }>, key: string,
+): "delivered" | "pending" | "not-yet" {
+  if (events.some((event) => event.kind === DELIVERED && detailOf(event).key === key)) return "delivered";
+  if (events.some((event) => (event.kind === RAISED || event.kind === UNDELIVERABLE) && detailOf(event).key === key)) return "pending";
+  return "not-yet";
 }
 
 /** The one text the owner gets: what is blocked, why it is classed so, and one proposed action. */

@@ -275,6 +275,12 @@ export const LIMIT_BLOCK_REASON = /^(?:execution time limit reached|sessions exh
 /** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
 export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
 
+/** The block a stored retry event answers, or null when it carries none (rfcclub/anima#801). */
+export function retryBlockOf(detail: unknown): number | null {
+  const block = (detail as { block?: unknown } | null)?.block;
+  return typeof block === "number" && Number.isSafeInteger(block) ? block : null;
+}
+
 /** Records the no-progress block with the reason the reconciler recognizes (rfcclub/anima#712). */
 export function noProgressReason(maxStalledRounds: number): string {
   return `no progress in ${maxStalledRounds} revise rounds`;
@@ -545,20 +551,42 @@ export class WorkStore {
   }
 
   /**
-   * Move a still-blocked work to another configured author and queue it again (rfcclub/anima#801): the automatic next
-   * step after a "no progress" block. It changes nothing unless the work is still blocked with the same reason and no
-   * pull request is recorded, because a pull request is verified against the actor of the author that opened it.
-   * Records one `no-progress-retry` event; returns the work as it is after the change, or null when refused.
+   * Record, durably and before anything moves, that the current block of this work is to be retried with another
+   * configured author (rfcclub/anima#801). The work itself is unchanged: a retry whose send fails leaves the work
+   * blocked and the request on record, so the next poll resumes the same transfer instead of stranding the work as
+   * `queued` with a spent session. The request is keyed by the block it answers, so one block is one transfer.
    */
-  retryWithAuthor(input: { workId: string; reason: string; author: string }): WorkRecord | null {
-    return this.db.transaction(() => {
+  requestNoProgressRetry(input: { workId: string; reason: string; author: string; block: number }): WorkRecord | null {
+    return this.db.transaction((): WorkRecord | null => {
       const work = this.getWork(input.workId);
       if (!work || work.state !== "blocked" || work.blockedReason !== input.reason) return null;
       if (work.prNumber !== null || work.author === input.author) return null;
+      const events = this.listEvents(work.workId);
+      if (events.some((event) => event.kind === "no-progress-retry-requested" && retryBlockOf(event.detail) === input.block)) return work;
+      this.writeEvent(work.workId, "no-progress-retry-requested", {
+        block: input.block, author: input.author, previousAuthor: work.author, reason: input.reason, head: work.prHead,
+      });
+      return this.mustGet(work.workId);
+    }).immediate();
+  }
+
+  /**
+   * Commit the transfer recorded by `requestNoProgressRetry`, once the replacement start job was accepted: the work
+   * moves to the other author and is queued again, and the transfer is recorded as dispatched. A work that moved on
+   * (another state, another block, another author) is left alone.
+   */
+  completeNoProgressRetry(input: { workId: string; block: number; author: string; reason: string }): WorkRecord | null {
+    return this.db.transaction((): WorkRecord | null => {
+      const work = this.getWork(input.workId);
+      const events = this.listEvents(input.workId);
+      const requested = events.filter((event) => event.kind === "no-progress-retry-requested" &&
+        retryBlockOf(event.detail) === input.block).at(-1);
+      if (!requested || (requested.detail as { author?: unknown }).author !== input.author) return null;
+      if (!work || work.state !== "blocked" || work.blockedReason !== input.reason || work.author === input.author) return null;
       this.db.run("UPDATE works SET author = ?, state = 'queued', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [input.author, this.stamp(), work.workId]);
       this.writeEvent(work.workId, "no-progress-retry", {
-        author: input.author, previousAuthor: work.author, reason: input.reason, head: work.prHead,
+        block: input.block, author: input.author, previousAuthor: work.author, reason: input.reason, head: work.prHead,
       });
       return this.mustGet(work.workId);
     }).immediate();

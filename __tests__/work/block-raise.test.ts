@@ -144,6 +144,20 @@ describe("raising a blocked work", () => {
     expect(sent[1]!.messageId).not.toBe(sent[0]!.messageId);
   });
 
+  test("a retry and a new session without another state event start a new block", async () => {
+    blocked("no progress in 3 revise rounds", HEAD1);
+    const sent: Array<{ target: string; text: string; messageId?: string }> = [];
+    await raiseBlockedWorks(raiseDeps(sent));
+    // The retry re-queues the work and the next session reserves without writing a `state` event in between.
+    store.appendEvent(workId, "no-progress-retry", { block: 1, author: "vesta", previousAuthor: "finn" });
+    store.appendEvent(workId, "session-reserved", { no: 2, jobId: "j2", claimId: "c2", deadlineMs: 1000, head: HEAD1 });
+    store.setState(workId, "blocked", "no progress in 3 revise rounds");
+    // Same reason and head, but a new block episode: it is raised on its own.
+    expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(1);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.messageId).not.toBe(sent[0]!.messageId);
+  });
+
   test("an unblocked work is never raised", async () => {
     const sent: Array<{ target: string; text: string; messageId?: string }> = [];
     expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(0);
