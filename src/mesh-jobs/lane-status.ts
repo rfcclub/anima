@@ -203,8 +203,10 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   // An approved issue waits to start only when no work exists for its *current* approval; a blocked or accepted work
   // for an older digest is a decision already taken, but an edited issue is approved anew and does wait to start
   // (rfcclub/anima#801 review). The digest is the one dispatch uses, over the body exactly as GitHub returns it.
+  // An issue created without text comes back with a null body; it is read as the empty text the digest is taken
+  // over, never passed on as a null (rfcclub/anima#801 review).
   const hasWork = (repo: string, issue: { number: number; body: string | null }): boolean => {
-    const digest = issueDigest12(issue.body);
+    const digest = issueDigest12(issue.body ?? "");
     // The stored digest may be longer than the 12 hex `issueDigest12` produces; the shared comparison is its prefix.
     return works.some((work) => work.repo.toLowerCase() === repo.toLowerCase() && work.issue === issue.number &&
       work.approvedDigest.toLowerCase().slice(0, 12) === digest);
@@ -224,7 +226,7 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   }
   const approvedCandidates: LaneCandidate[] = [];
   for (const { repo, issue } of approved) {
-    const key = `${repo.toLowerCase()}#${issue.number}#${issueDigest12(issue.body)}`;
+    const key = `${repo.toLowerCase()}#${issue.number}#${issueDigest12(issue.body ?? "")}`;
     const work = blockedByIssue.get(key);
     if (work) {
       approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: work.reasonClass });

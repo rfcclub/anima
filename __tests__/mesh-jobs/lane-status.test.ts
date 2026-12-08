@@ -197,6 +197,22 @@ describe("the status read reports the current block and the current approval", (
   });
 });
 
+describe("an issue the poll returns without a body", () => {
+  test("a null or empty body is read as no text instead of failing the status read", async () => {
+    // GitHub returns a null body for an issue created without one: the read must not crash on it.
+    blockedWork("no progress in 3 revise rounds", 7, "");
+    const { gh } = github(
+      [issue(7, null, ["orca:approved"]), issue(8, null, ["orca:approved"])],
+      [issue(21, null, ["orca:intent"])],
+    );
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    // The blocked work's approval is the empty body, so it is a retry candidate; issue 8 has no work and waits.
+    expect(status.blocked.map((work) => work.issue)).toEqual([7]);
+    expect(status.candidates.map((candidate) => candidate.issue)).toEqual([7, 8]);
+    expect(status.candidates.find((candidate) => candidate.issue === 8)!.reason).toBe("unattempted");
+  });
+});
+
 describe("the idle record carries a canonical string", () => {
   test("the fingerprint is built from validated candidates only, sorted", () => {
     expect(laneFingerprint([

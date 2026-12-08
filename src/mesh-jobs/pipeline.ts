@@ -441,6 +441,19 @@ function priorRetries(store: IssueDispatchDeps["store"], workId: string): number
     ? store.listEvents(workId).filter((event) => event.kind === "no-progress-retry").length : 0;
 }
 
+const RETRY_REFUSED_EVENT = "no-progress-retry-refused";
+
+/**
+ * How many times this block's transfer was already enqueued and refused because the gateway answered with the
+ * approval's own job. Bounded like an expired start job (`maxStartRedispatch`), so a gateway that keeps answering with
+ * the same job cannot leave the lane enqueueing that transfer on every poll (rfcclub/anima#801 review).
+ */
+function refusedRetries(store: IssueDispatchDeps["store"], workId: string, block: number): number {
+  return store.listEvents
+    ? store.listEvents(workId).filter((event) => event.kind === RETRY_REFUSED_EVENT &&
+      (event.detail as { block?: unknown } | null)?.block === block).length : 0;
+}
+
 /**
  * Whether moving this blocked work to another author is safe (rfcclub/anima#801 review): the old writer must have
  * stopped, and a verified checkpoint must still hold every unfinished edit. Anything unproven leaves the work
@@ -630,6 +643,14 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       if (retryAuthor && transferIsSafe(deps, latest)) {
         const block = blockNumber(store.listEvents ? store.listEvents(latest.workId) : []);
         const authorMeshId = resolveAuthorMeshId(work, retryAuthor);
+        // A transfer the gateway already refused this many times is left for a person: repeated polls must not
+        // enqueue it again (rfcclub/anima#801 review).
+        if (refusedRetries(store, latest.workId, block) >= (config.maxStartRedispatch ?? 2)) {
+          log("error", "no-progress retry refused too often; the work stays blocked for a person", {
+            repo, issue: issue.number, workId: latest.workId, block,
+          });
+          continue;
+        }
         // Durable before anything moves: a failed enqueue leaves the work blocked with the request on record, so the
         // next poll resumes the same transfer under the same distinct key instead of stranding the work as queued.
         const requested = store.requestNoProgressRetry({ workId: latest.workId, reason, author: retryAuthor, block, digest });
@@ -642,6 +663,9 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
             // The transfer is committed only once the gateway accepted its own job: a deduplicated reply that returns
             // the approval's original job is not a retry job, so the work stays blocked and is raised for a person.
             if (job.id === latest.startJobId) {
+              // Recorded so the next poll counts it: a gateway that keeps answering with the same job is bounded
+              // instead of being asked on every poll (rfcclub/anima#801 review).
+              store.appendEvent?.(latest.workId, RETRY_REFUSED_EVENT, { block, jobId: job.id });
               log("error", "no-progress retry got another job back; the work stays blocked", {
                 repo, issue: issue.number, workId: latest.workId, jobId: job.id,
               });

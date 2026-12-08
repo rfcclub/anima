@@ -158,6 +158,34 @@ describe("raising a blocked work", () => {
     expect(sent[1]!.messageId).not.toBe(sent[0]!.messageId);
   });
 
+  test("a delivered send whose receipt failed is not sent again; the receipt is healed", async () => {
+    blocked("no progress in 3 revise rounds", HEAD1);
+    const sent: Array<{ target: string; text: string; messageId?: string }> = [];
+    // The send goes out, but writing the receipt fails: the owner must not be told a second time (rfcclub/anima#801).
+    let failReceipt = true;
+    const flaky = {
+      listWorks: () => store.listWorks(),
+      listEvents: (id: string) => store.listEvents(id),
+      appendEvent: (id: string, kind: string, detail: unknown) => {
+        if (kind === "block-raise-delivered" && failReceipt) {
+          failReceipt = false;
+          throw new Error("db busy");
+        }
+        store.appendEvent(id, kind, detail);
+      },
+    };
+    const deps = { store: flaky, ownerMeshId: "loop@anima", log: () => {},
+      contact: async (input: { meshId: string; content: string; messageId: string }) => {
+        sent.push({ target: input.meshId, text: input.content, messageId: input.messageId });
+      } };
+    await raiseBlockedWorks(deps);
+    expect(sent).toHaveLength(1);
+    // The next poll heals the receipt instead of telling the owner again.
+    await raiseBlockedWorks(deps);
+    expect(sent).toHaveLength(1);
+    expect(raises().filter((event) => event.kind === "block-raise-delivered")).toHaveLength(1);
+  });
+
   test("an unblocked work is never raised", async () => {
     const sent: Array<{ target: string; text: string; messageId?: string }> = [];
     expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(0);

@@ -212,8 +212,38 @@ export async function raiseBlockedWorks(deps: BlockRaiseDeps): Promise<number> {
       });
       continue;
     }
-    store.appendEvent(work.workId, DELIVERED, { key, head, reasonClass, reason });
-    delivered += 1;
+    // The send returned, so the owner was told. Recording that receipt is a local write that must not be lost: a
+    // failed write once must not send the same notice again on the next poll (rfcclub/anima#801 review), so it is
+    // retried here before the raise is counted.
+    if (recordDelivery(deps, { workId: work.workId, key, head, reasonClass, reason })) delivered += 1;
   }
   return delivered;
+}
+
+/** How many times the delivery receipt is written before the raise is left pending for the next poll. */
+const RECEIPT_WRITE_ATTEMPTS = 2;
+
+/**
+ * Record that the notice for this block was sent. A receipt that cannot be written leaves the raise recorded as sent
+ * but unproven: `blockRaiseStatus` keeps reporting it as pending and the next poll resends the same mesh message ID,
+ * which the Mesh keeps unique, instead of the loop forgetting that the send happened.
+ */
+function recordDelivery(
+  deps: BlockRaiseDeps,
+  input: { workId: string; key: string; head: string | null; reasonClass: BlockReasonClass; reason: string },
+): boolean {
+  const detail = { key: input.key, head: input.head, reasonClass: input.reasonClass, reason: input.reason };
+  for (let attempt = 1; attempt <= RECEIPT_WRITE_ATTEMPTS; attempt += 1) {
+    try {
+      deps.store.appendEvent(input.workId, DELIVERED, detail);
+      return true;
+    } catch (error) {
+      if (attempt === RECEIPT_WRITE_ATTEMPTS) {
+        deps.log?.("error", "block raise was sent but its receipt could not be recorded; the next poll reuses the message ID", {
+          workId: input.workId, reasonClass: input.reasonClass, error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+  return false;
 }

@@ -286,6 +286,21 @@ describe("the retry dispatch is durable and independently keyed", () => {
     expect((enqueued[0]!.workRef as string).endsWith(issueDigest(edited))).toBe(true);
   });
 
+  test("a gateway that keeps answering with the approval's own job is not retried forever", async () => {
+    const { workId, head, number } = stalled();
+    // The work's original start job is on record; every enqueue comes back as that same job.
+    store.setStartJob(workId, "job-original");
+    let calls = 0;
+    const mesh = { async enqueue() { calls += 1; return { id: "job-original", state: "queued", createdAt: 1_000 } as never; } };
+    const deps = { config: CONFIG, work: workConfig, store, mesh, gh: ghFor([number]), log: () => {},
+      now: () => 1_000, readTree: atCheckpoint(head) };
+    // Repeated polls must not enqueue the same refused transfer again and again: the attempts are bounded.
+    for (let poll = 0; poll < 6; poll += 1) await dispatchApprovedIssues(deps as never);
+    expect(calls).toBeLessThanOrEqual(CONFIG.maxStartRedispatch ?? 2);
+    expect(store.getWork(workId)).toMatchObject({ state: "blocked", author: "worker" });
+    expect(store.listEvents(workId).filter((event) => event.kind === "no-progress-retry")).toHaveLength(0);
+  });
+
   test("a refused transfer never holds back independent approved work", async () => {
     const { workId, number } = stalled();
     const independent = nextIssue++;
