@@ -40,6 +40,11 @@ export interface PipelineConfig {
   reviewRepos: string[];
   intervalMs: number;
   issueLabel: string;
+  /**
+   * Optional second gate: when set, an approved issue is dispatched only if it also carries this label, so approved
+   * issues meant for other agents are left alone. Unset leaves dispatch exactly as it was.
+   */
+  laneLabel?: string;
   /** Label that marks a draft intent awaiting review. */
   intentLabel: string;
   /** Only issues and PRs created at or after this instant (ms). Required so a missing field cannot drain a backlog. */
@@ -72,7 +77,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
     throw new Error("pipeline config must contain valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("pipeline config must be an object");
-  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
+  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "laneLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) throw new Error(`pipeline config: unknown field ${key}`);
 
   if (!Array.isArray(raw.repos) || raw.repos.length === 0) throw new Error("pipeline config: repos must be a non-empty array");
@@ -97,6 +102,11 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
 
   const issueLabel = raw.issueLabel === undefined ? "orca:approved" : raw.issueLabel;
   if (typeof issueLabel !== "string" || !LABEL.test(issueLabel)) throw new Error("pipeline config: invalid issueLabel");
+
+  if (raw.laneLabel !== undefined && (typeof raw.laneLabel !== "string" || !LABEL.test(raw.laneLabel))) {
+    throw new Error("pipeline config: invalid laneLabel");
+  }
+  const laneLabel = raw.laneLabel as string | undefined;
 
   const intentLabel = raw.intentLabel === undefined ? "orca:intent" : raw.intentLabel;
   if (typeof intentLabel !== "string" || !LABEL.test(intentLabel)) throw new Error("pipeline config: invalid intentLabel");
@@ -125,7 +135,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   }
 
   return {
-    repos, reviewRepos, intervalMs, issueLabel, intentLabel, notBefore,
+    repos, reviewRepos, intervalMs, issueLabel, ...(laneLabel === undefined ? {} : { laneLabel }), intentLabel, notBefore,
     maxPerPoll, maxIntentPerPoll, maxReviewPerPoll, maxStartRedispatch,
   };
 }
@@ -338,8 +348,13 @@ async function issueIsLaneEligible(gh: GhRunner, repo: string, issue: number): P
   }
 }
 
-/** Confirm a blocked issue is still approved, not parked, and has no merged closing PR. Any incomplete response fails closed. */
-async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, digest: string, label: string): Promise<boolean> {
+/**
+ * Confirm a blocked issue is still approved (and, when a lane label is configured, still in the lane), not parked,
+ * and has no merged closing PR. Any incomplete response fails closed.
+ */
+export async function issueStillNeedsWork(
+  gh: GhRunner, repo: string, issue: number, digest: string, label: string, laneLabel?: string,
+): Promise<boolean> {
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){state body labels(first:100){nodes{name} pageInfo{hasNextPage}} closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
   try {
@@ -353,6 +368,7 @@ async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, di
     const prs = current?.closedByPullRequestsReferences;
     return !parsed.errors && current?.state === "OPEN" && typeof current.body === "string" && issueDigest(current.body) === digest &&
       Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false && labels.nodes.some((entry) => entry.name === label) &&
+      (laneLabel === undefined || labels.nodes.some((entry) => entry.name === laneLabel)) &&
       !labels.nodes.some((entry) => entry.name === PARKED_LABEL) &&
       !labels.nodes.some((entry) => entry.name === ASSIGNED_LABEL) &&
       Array.isArray(prs?.nodes) && prs.pageInfo?.hasNextPage === false && prs.nodes.every((entry) => entry.merged === false);
@@ -432,7 +448,7 @@ async function recoverCheckpointedWork(
       const current = await mesh.getJob(currentId);
       if (current.id !== currentId || !(await startJobIsDead(mesh, current, authorMeshId))) return false;
       // Every replacement enqueue rechecks the issue, including a retry after an allowance was already granted.
-      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel))) return false;
+      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.laneLabel))) return false;
       if (!unchanged(fresh())) return false;
       const competing = store.listWorks().some((candidate) => candidate.workId !== record.workId &&
         candidate.repo.toLowerCase() === repo.toLowerCase() && candidate.issue === issue && ACTIVE_STATES.has(candidate.state));
@@ -482,6 +498,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     try {
       raw = await gh([
         "issue", "list", "--repo", repo, "--state", "open", "--label", config.issueLabel,
+        ...(config.laneLabel === undefined ? [] : ["--label", config.laneLabel]),
         "--json", "number,body,labels,createdAt", "--limit", "100",
       ]);
     } catch (error) {
@@ -494,6 +511,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       issues = (JSON.parse(raw) as GitHubIssue[]).filter((issue) =>
         Number.isInteger(issue?.number) && issue.number > 0
         && (issue.labels ?? []).some((label) => label?.name === config.issueLabel)
+        && (config.laneLabel === undefined || (issue.labels ?? []).some((label) => label?.name === config.laneLabel))
         && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
         && !(issue.labels ?? []).some((label) => label?.name === ASSIGNED_LABEL)
         && (config.notBefore === undefined
