@@ -111,3 +111,19 @@ scenarios:
     test: __tests__/work/execution-trace.test.ts
     assertion: 'passing and failing trajectories > harness identity does not depend on property order'
     status: passing
+  - scenario: one-versioned-bounded-execution-trace-per-work-session-and-attempt-a-blank-value-is-absent-whatever-the-field
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: versioned and ordered > a blank end time is a gap like a blank session id, not a recorded value'
+    status: passing
+  - scenario: redaction-by-default-and-bounded-storage-the-detail-bound-is-honoured-not-merely-reported
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: bounded storage > a tiny detail bound is respected strictly, even by the truncation marker'
+    status: passing
+  - scenario: evidence-backed-diagnostic-classifier-an-unverified-receipt-is-no-receipt
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'failure attribution: one fake-provider fixture per class > premature completion: an unverified receipt is no receipt, so the run still stopped early'
+    status: passing
+  - scenario: trajectory-comparison-and-a-machine-readable-repair-hypothesis-a-run-that-continues-past-the-other-is-a-divergence-too
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'passing and failing trajectories > events the failing run has beyond the shared prefix are still the divergence'
+    status: passing

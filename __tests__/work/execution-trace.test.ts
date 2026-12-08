@@ -113,6 +113,18 @@ describe("execution trace: versioned and ordered", () => {
     expect(trace.usage).toBeNull();
     expect(trace.verifierReceipt).toBeNull();
   });
+
+  test("a blank end time is a gap like a blank session id, not a recorded value", () => {
+    // `endedAt` must be normalized the same way as `sessionId`: an empty (or whitespace-only) string is absent.
+    for (const blank of ["", "   "]) {
+      const trace = buildExecutionTrace(baseInput({ endedAt: blank }));
+      expect(trace.endedAt).toBeNull();
+      expect(trace.missingData).toContain("ended-at");
+    }
+    const present = buildExecutionTrace(baseInput());
+    expect(present.endedAt).toBe("2026-12-08T00:10:00.000Z");
+    expect(present.missingData).not.toContain("ended-at");
+  });
 });
 
 describe("execution trace: redaction by default", () => {
@@ -257,6 +269,24 @@ describe("execution trace: bounded storage", () => {
     expect(JSON.stringify(trace.verifierReceipt?.detail ?? {}).length).toBeLessThanOrEqual(trace.limits.maxDetailChars);
   });
 
+  test("a tiny detail bound is respected strictly, even by the truncation marker", () => {
+    const oversized = (maxDetailChars: number) => buildExecutionTrace(baseInput({
+      events: [{ seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "tool-call", outcome: "ok", detail: { a: "x".repeat(500), b: "y".repeat(500) } }],
+      verifierReceipt: { kind: "pull-request", verified: true, sessionId: "s1a2b3c4d5", head: "a".repeat(40), detail: { a: "z".repeat(500), b: "w".repeat(500) } },
+    }), { limits: { maxDetailChars } });
+    // The bound the trace reports is the bound that actually holds, so the marker row is inside it as well.
+    for (const maxDetailChars of [1, 2, 5, 10, 19, 64]) {
+      const trace = oversized(maxDetailChars);
+      const bound = trace.limits.maxDetailChars;
+      expect(bound).toBeLessThanOrEqual(Math.max(maxDetailChars, 64));
+      expect(JSON.stringify(trace.events[0]!.detail ?? {}).length).toBeLessThanOrEqual(bound);
+      expect(JSON.stringify(trace.verifierReceipt?.detail ?? {}).length).toBeLessThanOrEqual(bound);
+      expect(trace.missingData).toContain("detail-truncated:1");
+    }
+    // A bound that can hold the smallest writable row is used as asked, not raised.
+    expect(oversized(64).limits.maxDetailChars).toBe(64);
+  });
+
   test("a bounded sink keeps one trace per work and attempt, newest wins, total work is capped", () => {
     const sink = new BoundedTraceSink({ maxTracesPerWork: 2, maxWorks: 2 });
     sink.put(buildExecutionTrace(baseInput({ attemptId: "a1" })));
@@ -349,6 +379,46 @@ describe("failure attribution: one fake-provider fixture per class", () => {
     expect(diagnosis.modelBlame).toBe(false);
   });
 
+  test("premature completion: an unverified receipt is no receipt, so the run still stopped early", () => {
+    // The receipt does not name the session it verified, so the builder reports `verified: false`. A `done` stop with
+    // an unverified receipt is exactly the premature completion the class names, not an unattributable failure.
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "done",
+      verifierReceipt: { kind: "pull-request", verified: true, head: "e".repeat(40) },
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "ok", detail: { iteration: 1 } },
+        { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "session-stop", outcome: "ok", stopReason: "done" },
+      ],
+    }));
+    expect(trace.verifierReceipt?.verified).toBe(false);
+    const diagnosis = classifyFailure(trace);
+    expect(diagnosis.class).toBe("premature-completion");
+    expect(diagnosis.evidence.map((e) => e.seq)).toEqual([2]);
+  });
+
+  test("loop: an unverified receipt does not hide a repeated tool call", () => {
+    const repeated = (seq: number): TraceEvent => ({
+      seq, at: new Date(Date.parse("2026-12-08T00:00:00.000Z") + seq * 1000).toISOString(),
+      kind: "tool-call", outcome: "ok", detail: { tool: "bash", argumentDigest: "d".repeat(64) },
+    });
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "max_reached",
+      verifierReceipt: { kind: "pull-request", verified: true, head: "e".repeat(40) },
+      events: [repeated(1), repeated(2), repeated(3)],
+    }));
+    expect(trace.verifierReceipt?.verified).toBe(false);
+    expect(classifyFailure(trace).class).toBe("loop");
+  });
+
+  test("a verified receipt keeps a done stop out of the premature class", () => {
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "done",
+      events: [{ seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "session-stop", outcome: "ok", stopReason: "done" }],
+    }));
+    expect(trace.verifierReceipt?.verified).toBe(true);
+    expect(classifyFailure(trace).class).toBe("unknown");
+  });
+
   test("runtime fault: an exception inside the harness, not the provider", () => {
     const trace = buildExecutionTrace(baseInput({
       stopReason: "worker_error",
@@ -436,7 +506,7 @@ describe("passing and failing trajectories", () => {
   const passing = () => buildExecutionTrace(baseInput({
     attemptId: "attempt-passing",
     stopReason: "done",
-    verifierReceipt: { kind: "pull-request", verified: true, head: "d".repeat(40) },
+    verifierReceipt: { kind: "pull-request", verified: true, sessionId: "s1a2b3c4d5", head: "d".repeat(40) },
     events: [
       { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "session-start", outcome: "ok" },
       { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "provider-call", outcome: "ok" },
@@ -462,6 +532,53 @@ describe("passing and failing trajectories", () => {
     expect(comparison.firstDivergence).toEqual({ seq: 4, passing: "verifier-receipt", failing: "tool-call" });
     expect(comparison.missingInFailing).toContain("verifier-receipt");
     expect(comparison.stopReasonChanged).toEqual({ passing: "done", failing: "max_reached" });
+  });
+
+  test("events the failing run has beyond the shared prefix are still the divergence", () => {
+    // The failing run repeats the passing run, then keeps acting after it: the extra event is the difference, not
+    // something the length-capped loop may ignore.
+    const failingLonger = buildExecutionTrace(baseInput({
+      attemptId: "attempt-failing-longer",
+      stopReason: "max_reached",
+      verifierReceipt: null,
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "session-start", outcome: "ok" },
+        { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "provider-call", outcome: "ok" },
+        { seq: 3, at: "2026-12-08T00:00:03.000Z", kind: "tool-call", outcome: "ok", detail: { tool: "bash" } },
+        { seq: 4, at: "2026-12-08T00:00:04.000Z", kind: "tool-call", outcome: "error", detail: { tool: "bash", message: "Error: nonzero exit" } },
+      ],
+    }));
+    const shorter = buildExecutionTrace(baseInput({
+      attemptId: "attempt-passing-short",
+      stopReason: "done",
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "session-start", outcome: "ok" },
+        { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "provider-call", outcome: "ok" },
+        { seq: 3, at: "2026-12-08T00:00:03.000Z", kind: "tool-call", outcome: "ok", detail: { tool: "bash" } },
+      ],
+    }));
+    const comparison = compareTrajectories(shorter, failingLonger);
+    expect(comparison.sameHarness).toBe(true);
+    expect(comparison.firstDivergence).toEqual({ seq: 4, passing: null, failing: "tool-call" });
+
+    // The mirror case: the passing run continued and the failing run stopped, so the missing step is the divergence.
+    const mirror = compareTrajectories(failingLonger, shorter);
+    expect(mirror.sameHarness).toBe(true);
+    expect(mirror.firstDivergence).toEqual({ seq: 4, passing: "tool-call", failing: null });
+  });
+
+  test("a passing run that continues past the failing one ends the divergence too", () => {
+    const comparison = compareTrajectories(passing(), buildExecutionTrace(baseInput({
+      attemptId: "attempt-failing-short",
+      stopReason: "max_reached",
+      verifierReceipt: null,
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "session-start", outcome: "ok" },
+        { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "provider-call", outcome: "ok" },
+        { seq: 3, at: "2026-12-08T00:00:03.000Z", kind: "tool-call", outcome: "ok", detail: { tool: "bash" } },
+      ],
+    })));
+    expect(comparison.firstDivergence).toEqual({ seq: 4, passing: "verifier-receipt", failing: null });
   });
 
   test("harness identity does not depend on property order", () => {

@@ -39,15 +39,18 @@ export const DEFAULT_TRACE_LIMITS: Readonly<TraceLimits> = Object.freeze({
 });
 
 /** A finite positive integer, or the fallback: a limit a caller cannot widen by accident or by `Infinity`. */
-function resolveLimit(value: number | undefined, fallback: number): number {
+function resolveLimit(value: number | undefined, fallback: number, minimum = 1): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 1) return fallback;
-  return Math.floor(value);
+  // A bound smaller than the smallest row the trace can write is raised, not silently violated.
+  return Math.max(minimum, Math.floor(value));
 }
 
 function resolveLimits(over: Partial<TraceLimits> | undefined): TraceLimits {
   return {
     maxEvents: resolveLimit(over?.maxEvents, DEFAULT_TRACE_LIMITS.maxEvents),
-    maxDetailChars: resolveLimit(over?.maxDetailChars, DEFAULT_TRACE_LIMITS.maxDetailChars),
+    // The detail bound is the serialized size of a detail row, so it can never be smaller than the smallest row
+    // (`MIN_DETAIL_CHARS`): a bound of 1 would otherwise be a bound no detail could honour.
+    maxDetailChars: resolveLimit(over?.maxDetailChars, DEFAULT_TRACE_LIMITS.maxDetailChars, MIN_DETAIL_CHARS),
     maxMissingData: resolveLimit(over?.maxMissingData, DEFAULT_TRACE_LIMITS.maxMissingData),
     maxFieldChars: resolveLimit(over?.maxFieldChars, DEFAULT_TRACE_LIMITS.maxFieldChars),
   };
@@ -204,7 +207,17 @@ function redactRecord(record: Record<string, unknown>): Record<string, unknown> 
 /*  Bounds                                                             */
 /* ------------------------------------------------------------------ */
 
-/** Cut every string of a detail until its serialized form fits `maxChars`, keeping the keys and the event itself. */
+/** The row that replaces a detail too large to cut down; it is the last candidate, never an over-limit fallback. */
+const TRUNCATION_MARKER: Readonly<Record<string, unknown>> = Object.freeze({ truncated: true });
+
+/** The smallest honoured detail bound: the serialized size of the marker row a truncated detail becomes. */
+const MIN_DETAIL_CHARS = JSON.stringify(TRUNCATION_MARKER).length;
+
+/**
+ * Cut every string of a detail until its serialized form fits `maxChars`, keeping the keys and the event itself.
+ * `maxChars` is at least `MIN_DETAIL_CHARS` (see `resolveLimits`), so the marker row always fits: a bound the trace
+ * reports is a bound the trace honours, never a fallback row that is larger than the limit.
+ */
 function boundDetail(detail: Record<string, unknown>, maxChars: number): { detail: Record<string, unknown>; truncated: boolean } {
   if (JSON.stringify(detail).length <= maxChars) return { detail, truncated: false };
   const cut = (value: unknown, limit: number): unknown => {
@@ -221,8 +234,8 @@ function boundDetail(detail: Record<string, unknown>, maxChars: number): { detai
     const bounded = cut(detail, limit) as Record<string, unknown>;
     if (JSON.stringify(bounded).length <= maxChars) return { detail: bounded, truncated: true };
   }
-  // Still too large (many short keys): one marker, never an oversized row.
-  return { detail: { truncated: true }, truncated: true };
+  // Still too large (many short keys): one marker row, which the resolved bound always has room for.
+  return { detail: { ...TRUNCATION_MARKER }, truncated: true };
 }
 
 /* ------------------------------------------------------------------ */
@@ -300,9 +313,11 @@ export function buildExecutionTrace(input: TraceInput, options: { limits?: Parti
   const limits = resolveLimits(options.limits);
   const diagnostics = new Diagnostics(limits.maxMissingData);
 
-  const sessionId = input.sessionId && input.sessionId.trim() !== "" ? input.sessionId : null;
+  // Both identifying timestamps normalize the same way: a blank string is absent, never a recorded value.
+  const present = (value: string | undefined): string | null => (value !== undefined && value.trim() !== "" ? value : null);
+  const sessionId = present(input.sessionId);
   if (sessionId === null) diagnostics.add("session-id");
-  const endedAt = input.endedAt ?? null;
+  const endedAt = present(input.endedAt);
   if (endedAt === null) diagnostics.add("ended-at");
 
   const events = normalizeEvents(input.events, limits, diagnostics);
@@ -313,6 +328,9 @@ export function buildExecutionTrace(input: TraceInput, options: { limits?: Parti
     : null;
   if (usage === null) diagnostics.add("usage");
 
+  const boundedReceiptDetail = input.verifierReceipt?.detail
+    ? boundDetail(redactRecord(input.verifierReceipt.detail), limits.maxDetailChars).detail
+    : null;
   const receipt = input.verifierReceipt
     ? {
         kind: redactScalar(input.verifierReceipt.kind, limits.maxFieldChars),
@@ -322,8 +340,8 @@ export function buildExecutionTrace(input: TraceInput, options: { limits?: Parti
         ...(input.verifierReceipt.sessionId !== undefined
           ? { sessionId: redactScalar(input.verifierReceipt.sessionId, limits.maxFieldChars) } : {}),
         ...(input.verifierReceipt.head !== undefined ? { head: redactScalar(input.verifierReceipt.head, limits.maxFieldChars) } : {}),
-        ...(input.verifierReceipt.detail
-          ? { detail: boundDetail(redactRecord(input.verifierReceipt.detail), limits.maxDetailChars).detail }
+        ...(boundedReceiptDetail
+          ? { detail: boundedReceiptDetail }
           : {}),
       }
     : null;
@@ -494,6 +512,15 @@ function unknown(reason: string): Diagnosis {
   return { class: "unknown", confidence: 0, evidence: [], hypothesis: null, modelBlame: false, unknownReason: reason };
 }
 
+/**
+ * The receipt only counts when it is verified. A receipt that does not name the session it observed is stored with
+ * `verified: false`, which is the builder's way of saying "not a receipt for this one" — so it is treated as absent,
+ * never as evidence that the run was checked.
+ */
+function verifiedReceipt(trace: ExecutionTrace): VerifierReceipt | null {
+  return trace.verifierReceipt?.verified === true ? trace.verifierReceipt : null;
+}
+
 /** The last event whose kind and outcome match. */
 function lastWhere(trace: ExecutionTrace, match: (event: TraceEvent) => boolean): TraceEvent | undefined {
   return [...trace.events].reverse().find(match);
@@ -559,7 +586,7 @@ export function classifyFailure(trace: ExecutionTrace): Diagnosis {
     digests.set(key, [...(digests.get(key) ?? []), event]);
   }
   const repeated = [...digests.values()].sort((a, b) => b.length - a.length)[0];
-  if (repeated && repeated.length >= 3 && trace.verifierReceipt === null) {
+  if (repeated && repeated.length >= 3 && verifiedReceipt(trace) === null) {
     return {
       class: "loop", confidence: 0.7,
       evidence: repeated.slice(-3).map((event) => evidence(event, "the same tool call repeated without progress")),
@@ -583,7 +610,7 @@ export function classifyFailure(trace: ExecutionTrace): Diagnosis {
   }
 
   // 6. The run declared done without a verifier receipt.
-  if (trace.stopReason === "done" && trace.verifierReceipt === null) {
+  if (trace.stopReason === "done" && verifiedReceipt(trace) === null) {
     const stop = lastWhere(trace, (event) => event.kind === "session-stop") ?? trace.events.at(-1);
     if (stop) {
       return {
@@ -607,8 +634,10 @@ export function classifyFailure(trace: ExecutionTrace): Diagnosis {
 
 export interface Divergence {
   seq: number;
-  passing: TraceEventKind;
-  failing: TraceEventKind;
+  /** The kind the passing run had at that sequence, or null when the passing run stopped earlier. */
+  passing: TraceEventKind | null;
+  /** The kind the failing run had at that sequence, or null when the failing run stopped earlier. */
+  failing: TraceEventKind | null;
 }
 
 export interface TrajectoryComparison {
@@ -645,9 +674,17 @@ export function compareTrajectories(passing: ExecutionTrace, failing: ExecutionT
     return { sameHarness: false, firstDivergence: null, missingInFailing: [], stopReasonChanged: null };
   }
   let firstDivergence: Divergence | null = null;
-  for (let i = 0; i < Math.min(passing.events.length, failing.events.length); i++) {
-    const a = passing.events[i]!;
-    const b = failing.events[i]!;
+  // Compare the whole of both runs, not only the shared prefix: a run that kept acting after the other stopped has
+  // diverged at that step, and a length-capped loop would silently ignore it.
+  for (let i = 0; i < Math.max(passing.events.length, failing.events.length); i++) {
+    const a = passing.events[i];
+    const b = failing.events[i];
+    if (!a || !b) {
+      // One run ended here: the step the other one took is the divergence, and the absent side is null.
+      const present = (a ?? b)!;
+      firstDivergence = { seq: present.seq, passing: a ? a.kind : null, failing: b ? b.kind : null };
+      break;
+    }
     if (a.seq !== b.seq || a.kind !== b.kind || a.outcome !== b.outcome) {
       firstDivergence = { seq: a.seq, passing: a.kind, failing: b.kind };
       break;

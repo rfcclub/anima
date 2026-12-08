@@ -27,8 +27,9 @@ the collector needs no change to the store and no test-only coupling. An absent 
 ## Trace shape
 
 - `version` (`TRACE_VERSION = 1`): a reader refuses a version it does not know.
-- `workId`, `sessionId`, `attemptId`: the three identifiers the intent names. A blank session ID becomes
-  `null` plus a `missingData` entry.
+- `workId`, `sessionId`, `attemptId`: the three identifiers the intent names. A blank value — an empty or
+  whitespace-only string — is absent in every field the builder normalizes, so a blank session ID or end time
+  becomes `null` plus its `missingData` entry, exactly as an omitted one.
 - `harness`: agent, provider, model, profile, and the runtime module/version/adapter.
 - `events`: `seq`, `at`, `kind`, `outcome`, optional `durationMs`/`stopReason`/`detail`.
 - `usage`, `pullRequest`, `verifierReceipt`, `stopReason`: the last facts an attribution needs. `pullRequest` is
@@ -73,7 +74,9 @@ default rather than switching a bound off):
 - `maxEvents` (default 200) keeps the newest events and records `truncated-events:<dropped>`.
 - `maxDetailChars` (default 2000) caps every string inside an event detail or a receipt detail, keeping the
   event, and records `detail-truncated:<seq>`. When a detail is still oversized after the string cap (many
-  short keys), a marker row replaces it rather than writing an over-limit row.
+  short keys), a `{"truncated":true}` marker row replaces it. The bound is raised to the marker's own
+  serialized size (18 characters) when a caller asks for less: the bound a trace reports is the bound it
+  honours, so no reportable limit can be violated by the truncation marker itself.
 - `maxFieldChars` (default 200) caps every other free-form string in the trace.
 - `maxMissingData` (default 50) caps the diagnostics list itself: a long history that produces one diagnostic
   per dropped duplicate or truncated detail keeps the first N-1 markers plus one `omitted-diagnostics:<n>`
@@ -107,6 +110,10 @@ The order of checks matters and is deliberate:
 4. tool/policy before premature completion — a blocked run may also have declared done;
 5. premature completion last among the positive classes: `done` with no verifier receipt.
 
+A receipt the builder recorded as `verified: false` is treated as absent by both the loop and the premature
+completion checks: it is the builder's way of saying the receipt does not name this session, so it can neither
+hide a repeated call nor turn an early `done` into an unattributable failure.
+
 A quota stop with no quota-specific provider error cites the `session-stop` event that recorded it, never an
 earlier `provider-call` that succeeded: a successful call is not evidence of a refusal. The runtime-fault
 matcher is anchored (`^(?:vm-start|worker)`) so an ordinary message that merely contains the word "worker" is
@@ -121,8 +128,10 @@ classifies as `unknown` rather than as a failure.
 `compareTrajectories(passing, failing)` first compares the harness identity field by field (not by
 `JSON.stringify`, whose output follows property insertion order); different harnesses are
 reported (`sameHarness: false`) and never compared, because the difference would prove nothing. For the
-same harness it reports the first divergent `seq` with each side's event kind, the event kinds present in
-the passing run and absent from the failing one, and the stop-reason change.
+same harness it compares the whole of both runs, not only their shared prefix: the first extra sequence of a
+longer run is a divergence too, reported with the absent side as `null`. It reports that `seq` with each
+side's event kind, the event kinds present in the passing run and absent from the failing one, and the
+stop-reason change.
 
 ## Limitations
 

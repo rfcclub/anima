@@ -1,2 +1,3 @@
 # Publish-guard exceptions. One entry per line: <rule> <path-pattern> # <reason>.
 non-english __tests__/cartridge/trigger-boundaries.test.ts # Deliberate Russian test strings: the test checks that the trigger matcher handles non-English messages.
+home-path __tests__/work/execution-trace.test.ts # Redaction fixtures: the current head uses the /Users/user placeholder; an earlier commit on this change used a different placeholder user, which only a history rewrite would remove.
