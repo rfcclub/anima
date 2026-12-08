@@ -95,6 +95,10 @@ scenarios:
     test: __tests__/work/execution-trace.test.ts
     assertion: 'execution trace: redaction by default > a private value in any field of the trace is redacted, not only inside a known detail key'
     status: passing
+  - scenario: redaction-by-default-and-bounded-storage-operational-counters-are-not-credentials
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: redaction by default > operational token counters are not mistaken for credentials'
+    status: passing
   - scenario: evidence-backed-diagnostic-classifier-a-quota-stop-cites-the-stop-evidence-not-a-successful-call
     test: __tests__/work/execution-trace.test.ts
     assertion: 'failure attribution: one fake-provider fixture per class > a quota stop cites the stop event, not an earlier successful provider call'
