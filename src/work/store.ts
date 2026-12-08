@@ -750,8 +750,13 @@ export class WorkStore {
       // `head` is the work's recorded pull request head, which the revise round compares against. `startHead` is the
       // tree's own HEAD when the session started: the only honest baseline for a work without a pull request, and the
       // one an automatic budget grant is proven against (rfcclub/anima#776 review).
+      // The agent's most recent grant decision when this session starts, whichever work it was made on: grants extend
+      // one shared agent budget, so a session that started before a later grant is not progress under that grant
+      // (rfcclub/anima#776 review).
+      const grantSeq = this.latestGrantSeq(w.author);
       this.writeEvent(workId, "session-reserved", {
-        no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead, startHead: claim.head ?? null, agent: w.author,
+        no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead, startHead: claim.head ?? null,
+        grantSeq, agent: w.author,
       });
       return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
     })();
@@ -1059,7 +1064,8 @@ export class WorkStore {
    * ending HEAD is read from the stop record, never from what a caller reports, so a request cannot invent progress
    * by naming an unrelated commit (rfcclub/anima#776 review).
    */
-  private endedSessionSince(workId: string, afterSeq = 0): { startHead: string | null; endHead: string | null } | null {
+  private endedSessionSince(workId: string, afterSeq = 0):
+    { startHead: string | null; endHead: string | null; grantSeq: number } | null {
     const events = this.listEvents(workId);
     const closed = new Map<number, number>();
     for (const event of events) {
@@ -1068,10 +1074,10 @@ export class WorkStore {
       if (typeof no === "number" && !closed.has(no)) closed.set(no, event.seq);
     }
     const sessions = new Map(this.listSessions(workId).map((s) => [s.no, s.sessionId]));
-    let latest: { startHead: string | null; endHead: string | null } | null = null;
+    let latest: { startHead: string | null; endHead: string | null; grantSeq: number } | null = null;
     for (const event of events) {
       if (event.kind !== "session-reserved" || event.seq <= afterSeq) continue;
-      const detail = event.detail as { no?: unknown; startHead?: string | null } | null;
+      const detail = event.detail as { no?: unknown; startHead?: string | null; grantSeq?: unknown } | null;
       const no = detail?.no;
       if (typeof no !== "number") continue;
       const closedAt = closed.get(no);
@@ -1080,6 +1086,8 @@ export class WorkStore {
       latest = {
         startHead: detail?.startHead?.toLowerCase() ?? null,
         endHead: sessionId ? this.trustedEndHead(sessionId) : null,
+        // A record written before the grant sequence existed proves no grant either: 0.
+        grantSeq: typeof detail?.grantSeq === "number" ? detail.grantSeq : 0,
       };
     }
     return latest;
@@ -1243,13 +1251,26 @@ export class WorkStore {
     const ended = this.endedSessionSince(request.workId, 0);
     if (!ended || ended.endHead === null || ended.endHead !== head) return false;
     if (ended.startHead === null || ended.startHead === head) return false;
-    const previous = this.db.query(
-      "SELECT evidence_json FROM budget_requests WHERE work_id = ? AND status = 'granted' AND rowid < (SELECT rowid FROM budget_requests WHERE request_id = ?) ORDER BY rowid DESC LIMIT 1",
-    ).get(request.workId, request.requestId) as { evidence_json: string } | null;
-    if (!previous) return true;
-    // A granted request that reported no head proves nothing to compare against, so it is not progress either.
-    const priorHead = (JSON.parse(previous.evidence_json) as BudgetEvidence).head?.toLowerCase() ?? null;
-    return priorHead !== null && priorHead !== head;
+    // The baseline is the agent's most recent grant, on whichever work it was made: the grants extend one shared
+    // agent budget, so a grant on another work is a grant all the same (rfcclub/anima#776 review). A session that
+    // started before that decision proves nothing about what the agent did under it, even when the host recorded
+    // where it ended.
+    const grant = this.latestGrantSeq(request.agent, request.requestId);
+    if (grant === 0) return true;
+    return ended.grantSeq >= grant;
+  }
+
+  /**
+   * The decision sequence of the agent's most recent grant, over its whole ledger and on whichever work it was made;
+   * 0 when the agent has never been granted. The request being decided is excluded, since a grant it might receive is
+   * not what its evidence must be measured against (rfcclub/anima#776 review).
+   */
+  private latestGrantSeq(agent: string, exceptRequestId?: string): number {
+    const row = this.db.query(
+      `SELECT COALESCE(MAX(decided_seq), 0) AS n FROM budget_requests
+       WHERE agent = ? AND status = 'granted' AND decided_seq IS NOT NULL AND request_id <> ?`,
+    ).get(agent, exceptRequestId ?? "") as { n: number };
+    return row.n ?? 0;
   }
 
   /**

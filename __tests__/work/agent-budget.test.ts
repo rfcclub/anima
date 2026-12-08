@@ -867,3 +867,51 @@ describe("progress is proven against the HEAD the session started from (#776 rev
     expect(store.autoDecideBudgetRequest(request.requestId)).toMatchObject({ status: "pending", needsPerson: true });
   });
 });
+
+describe("progress is bound to the agent's most recent grant, on whichever work it was made (#776 review)", () => {
+  /**
+   * A session of `workId` that starts where it started and ends on the HEAD the host records.
+   * The end is what a request may cite; whether it proves progress depends on when the agent was last granted.
+   */
+  function run(workId: string, n: number, startHead: string, endHead: string): void {
+    const opened = store.reserveSession(workId, { jobId: `job-${workId}-${n}`, claimId: `claim-${workId}-${n}`, head: startHead });
+    if (!opened.ok) throw new Error(`reserve refused: ${opened.reason}`);
+    store.closeSession(opened.session.sessionId, { iterations: 1, execMs: opened.session.heldMs, stopCause: "done" });
+    recordEnd(workId, opened.session.sessionId, endHead);
+  }
+
+  /** A person tops the agent's shared budget up through another of its works: a grant, not a decision on this one. */
+  function grantElsewhere(workId: string, issue: number): void {
+    store.createWork({ repo: "rfcclub/anima", issue, approvedDigest: "d".repeat(12), workId,
+      config: loadWorkConfig({ author: "finn", caps: { sessionWallMs: SESSION_WALL } }) });
+    const ask = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: null, left: null, head: null } });
+    store.grantBudgetRequest(ask.requestId, { grantedBy: "owner", role: "owner" });
+  }
+
+  test("a session that ended before the agent's latest grant elsewhere proves nothing", () => {
+    const workId = newWork("wbudget00090");
+    const gone = "c".repeat(40);
+    // One bounded session runs from BASE and stops on `gone`, spending the agent's whole grant.
+    run(workId, 1, BASE, gone);
+    // The agent is granted more budget through another of its works, which extends the one shared budget.
+    grantElsewhere("wbudget00091", 991);
+    // This work asks, citing the session that ended before that grant: host-observed, but not progress since the
+    // agent was last granted, so no automatic grant.
+    const request = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "commit abc", left: "more", head: gone } });
+    expect(store.autoDecideBudgetRequest(request.requestId)).toMatchObject({ status: "pending", needsPerson: true });
+  });
+
+  test("a session that started after that grant and moved is progress", () => {
+    const workId = newWork("wbudget00092");
+    const gone = "c".repeat(40);
+    run(workId, 1, BASE, gone);
+    grantElsewhere("wbudget00093", 992);
+    // A session of this work starts after the grant and stops on a new HEAD: that is progress under the new grant.
+    run(workId, 2, gone, "d".repeat(40));
+    const request = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
+      evidence: { done: "commit def", left: "more", head: "d".repeat(40) } });
+    expect(store.autoDecideBudgetRequest(request.requestId)).toMatchObject({ status: "granted", grantedBy: "auto" });
+  });
+});
