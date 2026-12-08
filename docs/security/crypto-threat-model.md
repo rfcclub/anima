@@ -5,25 +5,51 @@ change. It records what each call site does, what it protects, where its key com
 threat-models the ways the current design can be defeated. No production algorithm changes are made here.
 
 The machine-checked half is [`docs/security/crypto-inventory.json`](crypto-inventory.json) — one entry per
-crypto call site with its algorithm, purpose, key source, lifetime, trust boundary, retention, external
-constraints, rotation story, owner, impact, urgency and explicit unknowns. The scanner that keeps it honest is
-[`scripts/crypto-inventory.ts`](../../scripts/crypto-inventory.ts):
+crypto use, grouped by **file + enclosing symbol + API**, with its algorithm, purpose, key source, lifetime,
+trust boundary, retention, external constraints, rotation story, owner, impact, urgency and explicit unknowns.
+The scanner that keeps it honest is [`scripts/crypto-inventory.ts`](../../scripts/crypto-inventory.ts):
 
 ```sh
-bun scripts/crypto-inventory.ts          # report: call sites, findings, coverage
-bun scripts/crypto-inventory.ts --check  # exit 1 when a call site is unclassified or a truncation is undeclared
-bun run crypto:check                     # same, wired into package.json for review and CI
+bun scripts/crypto-inventory.ts          # report: uses, findings, coverage
+bun scripts/crypto-inventory.ts --check  # exit 1 when a use is unclassified or a truncation is undeclared
+bun run crypto:check                     # same command, as a package script
 ```
 
-The check fails closed. A new `createHash`/`createHmac`/`createSign`/`randomBytes`/`randomUUID`/
-`timingSafeEqual`/`getRandomValues` call site without a catalog entry is an error, and so is a digest
-truncated below 64 bits whose intended role is not declared. Exit code 2 means the check could not run and must
-never be read as "covered". Findings print a file, a line and a redacted snippet: never a key, a token or a
-stored digest.
+The check fails closed. A `createHash`/`createHmac`/`createSign`/`randomBytes`/`randomUUID`/
+`timingSafeEqual`/`getRandomValues` **use inside a symbol the catalog does not name for that file and API** is an
+error, and so is a digest truncated below 64 bits whose intended role is not declared. Exit code 2 means the
+check could not run and must never be read as "covered". Findings print a file, a line and a redacted snippet:
+never a key, a token or a stored digest.
 
-At the time of writing the scanner sees **95 call sites in 74 files, all 95 classified by 81 entries**; 57 sites
-are low-impact random identifiers, and only 6 sites carry high impact. Two of those are the truncated-digest
-gate described below, and they stay visible as warnings on every run.
+At the time of writing the scanner sees **117 uses in 96 symbol groups across 74 files, all 117 classified by 96
+entries**; the majority are low-impact random identifiers. Two groups — `issueDigest` and `issueDigest12` — are
+the truncated approval gate described below, and they stay visible as warnings on every run.
+
+### What this check does and does not prove
+
+Identification is deliberately **syntactic and heuristic**: the scanner resolves the names a file imports from
+`node:crypto` (including `{ createHash as hashOf }`, dynamic destructuring and `import * as crypto`), masks
+comments and string literals so a mention is not a use, and labels each use with the **nearest named enclosing
+declaration** (`Class.method`, `function`, a `const` arrow, or `<module>`) by brace matching over the masked
+source. That means:
+
+- A **new use in a new function, method or class** is a separate site and must be classified. Two uses of one API
+  inside *the same* symbol share one identity: a second `createHash` added to a function the catalog already
+  classifies is **not** separately reported. This is a known limit, not full call-site coverage. It is a review
+  aid that fails closed on new symbols; a human reviewer still reads the diff of a changed crypto symbol.
+- Symbol labels are inferred from syntax. An unusual declaration (a multi-line signature with a type predicate, a
+  decorator, a declaration split across a template) can be mislabelled, which would show up as an `unclassified`
+  error or a `stale-entry` warning on the next run — never as silent coverage.
+- The scanner reads only source text. It does not follow values, data flow or types, and it does not read keys,
+  tokens or digests; a finding carries a file, a line and a redacted snippet only.
+
+The check runs in two layers, and they are distinct:
+
+1. **`bun test`** runs `__tests__/scripts/crypto-inventory.test.ts`, which both exercises the scanner on synthetic
+   fixtures and rebuilds the report over the real tree (so CI's existing `bun test` step fails on a new site).
+2. **`bun run crypto:check`** is the same check as a standalone command for local use and review. There is no
+   separate `crypto:check` step in `.github/workflows/ci.yml`; the tree check is covered by the test suite that
+   the workflow already runs. Adding a dedicated step would be belt-and-braces, not new coverage.
 
 ## How to read this inventory
 
@@ -175,13 +201,19 @@ review item rather than an unnoticed new ciphertext store.
 ### Truncated digest misuse
 
 Covered above. The scanner enforces that any digest truncated below 64 bits declares whether it is a
-`change-detector`, a `correlation` id, or an (`approval-binding`, i.e. needs work). A site that truncates a
+`change-detector`, a `correlation` id, or an `approval-binding` (i.e. needs work). A use that truncates a
 digest without declaring a role is an error, and an `approval-binding` prints a warning naming its real width in
 bits.
 
+The width is **measured from the digest operation's own statement and encoding**, not assumed: `.digest("hex")`
+keeps 4 bits per character, `.digest("base64")`/`"base64url"` keep 6, and a no-argument `.digest()` returns a
+`Buffer` whose `.slice(0, n)` keeps 8 bits per byte. The `.slice(0, n)` must be chained directly onto that digest
+value in the same statement, so an unrelated `slice` nearby is not mistaken for a truncation. Where the encoding
+or the chaining cannot be read reliably the scanner reports the case rather than inventing a width.
+
 ### Correlation identifiers vs. authorization evidence
 
-`randomUUID` appears at 36 sites and is never evidence of anything: ids for neurons, garden events, Mesh
+`randomUUID` is used in 56 symbols and is never evidence of anything: ids for neurons, garden events, Mesh
 messages, review attempts, conversations, provider calls, leases. They are `random-correlation`, low impact,
 and the catalog says so explicitly so that no future change promotes one to a check by accident. `Math.random`
 also appears in the OpenAI/Anthropic-compatible proxy response ids — those are wire-format identifiers, not
