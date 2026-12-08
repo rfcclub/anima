@@ -125,6 +125,23 @@ describe("lane status", () => {
     expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
   });
 
+  test("approved candidates are ordered by age, whatever order the poll returns them in", async () => {
+    // Two blocked, retry-eligible works and one unattempted approval, all returned newest first by GitHub.
+    blockedWork("no progress in 3 revise rounds", 16, "body 16");
+    blockedWork("no progress in 3 revise rounds", 15, "body 15");
+    const { gh } = github(
+      [
+        issue(16, "body 16", ["orca:approved"], "2026-11-06T00:00:00Z"),
+        issue(17, "body 17", ["orca:approved"], "2026-11-03T00:00:00Z"),
+        issue(15, "body 15", ["orca:approved"], "2026-11-02T00:00:00Z"),
+      ],
+      [],
+    );
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.candidates.map((candidate) => candidate.issue)).toEqual([15, 17, 16]);
+    expect(status.candidates.map((candidate) => candidate.kind)).toEqual(["approved", "approved", "approved"]);
+  });
+
   test("a work holding a slot means the lane is not idle", async () => {
     const work = store.createWork({ repo: "rfcclub/anima", issue: 8, approvedDigest: "d2d2d2d2d2d2", config: loadWorkConfig({}) }).work;
     store.setState(work.workId, "running");

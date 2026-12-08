@@ -222,16 +222,22 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     if (!retryEligible(work.reasonClass)) continue;
     blockedByIssue.set(`${work.repo.toLowerCase()}#${work.issue}#${work.approvedDigest.toLowerCase().slice(0, 12)}`, work);
   }
+  const approvedCandidates: LaneCandidate[] = [];
   for (const { repo, issue } of approved) {
     const key = `${repo.toLowerCase()}#${issue.number}#${issueDigest12(issue.body)}`;
     const work = blockedByIssue.get(key);
     if (work) {
-      candidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: work.reasonClass });
+      approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: work.reasonClass });
       blockedByIssue.delete(key);
     } else if (!hasWork(repo, issue)) {
-      candidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: "unattempted" });
+      approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: "unattempted" });
     }
   }
+  // Approved candidates are offered oldest first too, whatever order the poll returned them in, so the whole list is
+  // ordered by age (rfcclub/anima#801 review).
+  approvedCandidates.sort((a, b) => (Date.parse(a.createdAt ?? "") || 0) - (Date.parse(b.createdAt ?? "") || 0) ||
+    a.repo.localeCompare(b.repo) || a.issue - b.issue);
+  candidates.push(...approvedCandidates);
   // An intent the owner can approve: every required section is present. Oldest first, so the oldest offer is at the top.
   const complete = intents.filter(({ issue }) => hasIntentSections(issue.body));
   complete.sort((a, b) => (Date.parse(a.issue.createdAt ?? "") || 0) - (Date.parse(b.issue.createdAt ?? "") || 0) || a.issue.number - b.issue.number);
