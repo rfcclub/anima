@@ -12,6 +12,7 @@ import { bashCommandRecord, defaultLogCommand, defaultLogViolation, type PolicyV
 import { checkBroadScan } from "../tools/policy-enforcer";
 import { sandboxCommand, sanitizedEnv, SANDBOX_BINARY } from "./sandbox";
 import { spawnSession, sweepRoot, type SessionHandle, type StopResult } from "./supervisor";
+import { CODE_MAP_DEFINITION, runFovea, type FoveaAction, type FoveaConfig } from "./fovea";
 import { formatInvalidPathForm, WORK_KEY_ERRORS } from "./tool-errors";
 
 export interface WorkToolsInput {
@@ -33,6 +34,8 @@ export interface WorkToolsInput {
   logCommand?: (record: ToolCommandRecord) => void;
   /** Receives a refused bash call. Defaults to a JSON line on console.warn, as in executeTool. */
   logViolation?: (record: PolicyViolationRecord) => void;
+  /** Optional opt-in read-only code_map tool via configured fovea binary. Off by default. */
+  codeMap?: FoveaConfig;
 }
 
 export interface WorkToolOutcome {
@@ -205,6 +208,25 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
           if (!/^OK \d+/m.test(r.text)) return { text: `Error: ${(describe(r).trim() || "edit did not complete").replace(/^ERR /, "")}`, ok: false };
           return { text: `edited ${path}: replaced ${oldString.length} characters`, ok: true };
         }
+        case "code_map": {
+          if (!input.codeMap?.enabled) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          const text = await runFovea(
+            {
+              action: args.action as FoveaAction,
+              query: args.query as string | undefined,
+              base: args.base as string | undefined,
+              tokens: args.tokens as number | undefined,
+            },
+            {
+              config: input.codeMap, root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+              denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, perCallMs: input.perCallMs,
+              sandboxBinary: binary, signal,
+              onHandle: (h) => active.add(h),
+              onHandleDone: (h) => active.delete(h),
+            },
+          );
+          return { text, ok: !text.startsWith("Error:") };
+        }
         default:
           return { text: `Error: unknown tool ${call.name}`, ok: false };
       }
@@ -217,7 +239,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
     (await executeWithOutcome(call, signal)).text;
 
   return {
-    definitions: DEFINITIONS,
+    definitions: input.codeMap?.enabled ? [...DEFINITIONS, CODE_MAP_DEFINITION] : DEFINITIONS,
     execute,
     executeWithOutcome,
     async stopAll(): Promise<StopResult> {
