@@ -749,10 +749,15 @@ export class Reconciler {
           current.prHead?.toLowerCase() !== pr.headSha.toLowerCase()) return;
       const checkpoint = checkRecoveryCheckpoint({ store, read }, current, null);
       if (!checkpoint.ok) {
-        this.log("info", "blocked work not re-armed: its tree fails the recovery checks", {
-          workId: work.workId, reason: checkpoint.reason,
-        });
-        store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
+        // The same refusal on the same head is final until the tree or the head moves: report it once, not every poll.
+        const lastRefusal = store.listEvents(work.workId).filter((event) => event.kind === "re-arm-refused").at(-1)?.detail as
+          { head?: unknown, reason?: unknown } | undefined;
+        if (lastRefusal?.head !== pr.headSha || lastRefusal?.reason !== checkpoint.reason) {
+          this.log("info", "blocked work not re-armed: its tree fails the recovery checks", {
+            workId: work.workId, reason: checkpoint.reason,
+          });
+          store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
+        }
         return;
       }
       const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
