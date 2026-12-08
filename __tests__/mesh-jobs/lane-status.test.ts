@@ -73,10 +73,12 @@ describe("required intent sections", () => {
 });
 
 describe("retry eligibility", () => {
-  test("only a limit, no-progress or expired-start block may be retried automatically", () => {
+  test("only a limit or no-progress block may be retried automatically", () => {
     expect(retryEligible("limit")).toBe(true);
     expect(retryEligible("no-progress")).toBe(true);
-    expect(retryEligible("start-expired")).toBe(true);
+    // A start-expired block is raised for a person: the work blocked because its re-dispatch bound was spent, so no
+    // bounded step is left for the dispatcher to take (rfcclub/anima#801 review).
+    expect(retryEligible("start-expired")).toBe(false);
     for (const cls of ["approval-changed", "actor-mismatch", "fallback-head", "operator", "other"] as const) {
       expect(retryEligible(cls)).toBe(false);
     }
@@ -157,6 +159,32 @@ describe("lane status", () => {
     const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
     expect(status.idle).toBe(false);
     expect(store.listLaneEvents()).toHaveLength(0);
+  });
+
+  test("a reply that parses to an error object is an unreadable poll, not a crash", async () => {
+    // `gh` can answer 200 with an error object instead of a list. The parse succeeds, so walking it must stay inside
+    // the same try: the read reports nothing about what waits instead of throwing out of the status read.
+    const gh = async () => JSON.stringify({ message: "API rate limit exceeded" });
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.idle).toBe(false);
+    expect(status.candidates).toEqual([]);
+    expect(store.listLaneEvents()).toHaveLength(0);
+  });
+
+  test("a start-expired block is raised for a person, not offered as a retry the lane would not take", async () => {
+    // The work blocked because its start-job re-dispatch bound was spent: there is no bounded step left, so the
+    // approved issue is not a retry candidate (rfcclub/anima#801 review). A no-progress block is.
+    blockedWork("start job expired 3 times without running", 7, "body 7");
+    blockedWork("no progress in 3 revise rounds", 8, "body 8");
+    const { gh } = github(
+      [issue(7, "body 7", ["orca:approved"]), issue(8, "body 8", ["orca:approved"])],
+      [],
+    );
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    // Two works created in the same millisecond are ordered by their ids, not by insertion: compare sorted.
+    expect(status.blocked.map((work) => [work.issue, work.reasonClass]).sort((a, b) => Number(a[0]) - Number(b[0])))
+      .toEqual([[7, "start-expired"], [8, "no-progress"]]);
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.reason])).toEqual([[8, "no-progress"]]);
   });
 });
 

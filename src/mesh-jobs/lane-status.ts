@@ -55,9 +55,17 @@ export function formatLaneStatus(status: LaneStatus): string {
   return JSON.stringify(status);
 }
 
-/** Whether a block may be followed by an automatic, bounded next step instead of only a raise. */
+/**
+ * Whether a block may be followed by an automatic, bounded next step instead of only a raise.
+ *
+ * Only the classes the dispatcher actually takes a step for are offered: a limit block continues within its
+ * continuation budget, and a "no progress" block is retried once with another configured author. A `start-expired`
+ * block is *not* eligible: the work was blocked because its start-job re-dispatch bound (`maxStartRedispatch`) was
+ * already spent, so there is no bounded step left to advertise — it is raised for a person
+ * (rfcclub/anima#801 review).
+ */
 export function retryEligible(cls: BlockReasonClass): boolean {
-  return cls === "limit" || cls === "no-progress" || cls === "start-expired";
+  return cls === "limit" || cls === "no-progress";
 }
 
 /** A body section is present when a heading on its own line starts with one of the accepted wordings. */
@@ -182,22 +190,25 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
         polled = false;
         continue;
       }
-      let rows: unknown[];
+      // The parse and the walk over its rows are one read: a reply that parses to something other than a list (an
+      // error object, say) is an unreadable poll, not an idle lane, and never crashes the status read
+      // (rfcclub/anima#801 review).
       try {
-        rows = JSON.parse(raw) as unknown[];
+        const rows = JSON.parse(raw) as unknown;
+        if (!Array.isArray(rows)) throw new TypeError("issue list is not an array");
+        for (const row of rows) {
+          const issue = toIssue(row);
+          if (!issue || !issue.labels.includes(label)) continue;
+          // The owner parked it: never a candidate for a start or an approval.
+          if (issue.labels.includes(parkedLabel)) continue;
+          // An issue carrying both labels is approved already: it is a start the work loop owes, so it is read from
+          // the approved poll only and never offered again as an intent to approve (rfcclub/anima#801 review).
+          if (label === intentLabel && issue.labels.includes(issueLabel)) continue;
+          into.push({ repo, issue });
+        }
       } catch {
         polled = false;
         continue;
-      }
-      for (const row of rows) {
-        const issue = toIssue(row);
-        if (!issue || !issue.labels.includes(label)) continue;
-        // The owner parked it: never a candidate for a start or an approval.
-        if (issue.labels.includes(parkedLabel)) continue;
-        // An issue carrying both labels is approved already: it is a start the work loop owes, so it is read from
-        // the approved poll only and never offered again as an intent to approve (rfcclub/anima#801 review).
-        if (label === intentLabel && issue.labels.includes(issueLabel)) continue;
-        into.push({ repo, issue });
       }
     }
   }

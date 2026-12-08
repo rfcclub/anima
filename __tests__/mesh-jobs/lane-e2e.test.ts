@@ -74,10 +74,12 @@ describe("a lane that is blocked, then idle, then fed a new approval", () => {
     expect(sent[0]!.content).toContain("start-expired");
 
     // 2. No approved issue waits to start (its only work is blocked): one idle event and a candidate list.
+    // The expired-start block has no bounded next step left — that is why the work blocked — so it is raised for a
+    // person and never offered as an approved candidate the lane would not actually retry (rfcclub/anima#801 review).
     const idle = await laneStatus({ store, repos: ["example/repo"], gh: lane.gh });
     expect(idle.idle).toBe(true);
-    expect(idle.candidates.map((candidate) => candidate.issue)).toEqual([7, 11]);
-    expect(idle.blocked[0]).toMatchObject({ issue: 7, raised: "delivered" });
+    expect(idle.candidates.map((candidate) => candidate.issue)).toEqual([11]);
+    expect(idle.blocked[0]).toMatchObject({ issue: 7, raised: "delivered", reasonClass: "start-expired" });
     await laneStatus({ store, repos: ["example/repo"], gh: lane.gh });
     expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
 
