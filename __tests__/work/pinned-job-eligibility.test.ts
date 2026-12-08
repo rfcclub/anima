@@ -441,10 +441,14 @@ describe("work-pinned-job-eligibility (#716)", () => {
           return job;
         },
       },
-      gh: async () => JSON.stringify([{
-        number: 714, title: "issue 714", body: body714, createdAt: "2026-11-30T00:00:00Z",
-        labels: [{ name: "orca:approved" }],
-      }]),
+      gh: async (args) => {
+        // The guard re-reads the issue labels right before the first enqueue.
+        if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:approved"]);
+        return JSON.stringify([{
+          number: 714, title: "issue 714", body: body714, createdAt: "2026-11-30T00:00:00Z",
+          labels: [{ name: "orca:approved" }],
+        }]);
+      },
       log: () => {},
       now: () => 1_000,
     });
@@ -714,10 +718,14 @@ describe("work-pinned-job-eligibility (#716)", () => {
         return job;
       },
     };
-    const ghIssue714 = async () => JSON.stringify([{
-      number: 714, title: "issue 714", body: body714, createdAt: "2026-11-30T00:00:00Z",
-      labels: [{ name: "orca:approved" }],
-    }]);
+    const ghIssue714 = async (args: string[]) => {
+      // The guard re-reads the issue labels right before the first enqueue.
+      if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:approved"]);
+      return JSON.stringify([{
+        number: 714, title: "issue 714", body: body714, createdAt: "2026-11-30T00:00:00Z",
+        labels: [{ name: "orca:approved" }],
+      }]);
+    };
 
     // Poll 1: europa is revising, maria is idle.
     expect(await dispatchApprovedIssues({ config: pipelineConfig, work: multiWork, store, mesh: idempotentMesh, gh: ghIssue714, log: () => {}, now: () => 1_000 })).toBe(1);
