@@ -1020,6 +1020,8 @@ export interface StartPipelineOptions {
   log: ConsumerLog;
   gh?: GhRunner;
   store?: WorkStore;
+  /** Read-only git in a work tree (rfcclub/anima#801): absent disables the verified no-progress transfer. */
+  readTree?: TreeRead;
   now?: () => number;
   beforeIssueDispatch?: () => Promise<void>;
 }
@@ -1069,7 +1071,9 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
       if (running) return;
       running = true;
       try {
-        const deps = { config, work, store, mesh, gh, log, now: options.now, beforeIssueDispatch: options.beforeIssueDispatch, ...(notify ? { notify } : {}) };
+        const deps = { config, work, store, mesh, gh, log, now: options.now,
+          beforeIssueDispatch: options.beforeIssueDispatch, ...(notify ? { notify } : {}),
+          ...(options.readTree ? { readTree: options.readTree } : {}) };
         await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps)]);
         await recordLaneStatus(deps);
         // Started, not awaited: the lane dispatch above is what a tick owes; the notice poll keeps its own cadence.
