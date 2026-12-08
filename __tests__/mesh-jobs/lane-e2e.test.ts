@@ -104,3 +104,51 @@ describe("a lane that is blocked, then idle, then fed a new approval", () => {
     expect(status.candidates.map((candidate) => [candidate.issue, candidate.kind])).toEqual([[11, "intent"]]);
   });
 });
+
+describe("a candidate marked for the lane is the step the dispatcher takes", () => {
+  const pool = {
+    author: "worker", authorMeshId: "worker@mesh",
+    extraAuthors: [{ agent: "vesta", meshId: "vesta@mesh" }],
+  } as unknown as MeshJobsWorkConfig;
+
+  test("a no-progress block the read marks `lane` is retried by the dispatch; a solo pool is not", async () => {
+    const body = "a stalled change";
+    const work = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: issueDigest(body),
+      config: loadWorkConfig({ author: "worker" }) }).work;
+    const reserved = store.reserveSession(work.workId, { jobId: "old", claimId: "claim-old" });
+    if (!reserved.ok) throw new Error(reserved.reason);
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 10, stopCause: "done" });
+    store.recordStop({ sessionId: reserved.session.sessionId, workId: work.workId, adapter: "local", stopCause: "done",
+      cessation: "proven", cessationCheck: null, head: "c".repeat(40), status: "", evidence: "unavailable", trusted: true, interrupted: false });
+    store.setState(work.workId, "blocked", "no progress in 3 revise rounds");
+    const readTree = (_tree: string, args: string[]) => (args[0] === "rev-parse" ? `${"c".repeat(40)}\n` : "");
+
+    // With another configured author the read says the lane takes the step, and the dispatch does take it.
+    const lane = feed({ approved: [issue(7, body, "orca:approved")], intents: [] });
+    const status = await laneStatus({ store, repos: ["example/repo"], gh: lane.gh, work: pool, readTree });
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "lane"]]);
+    await dispatchApprovedIssues({ config, work: pool, store, mesh: lane.mesh, gh: lane.ghDispatch, log: () => {},
+      now: () => 1000, readTree });
+    expect(store.getWork(work.workId)).toMatchObject({ state: "queued", author: "vesta" });
+
+    // A second work blocked the same way, but the pool has no other author: the read offers the owner's action and
+    // the dispatch takes no step, so the candidate is never one the lane then refuses.
+    const otherBody = "another stalled change";
+    const other = store.createWork({ repo: "example/repo", issue: 8, approvedDigest: issueDigest(otherBody),
+      config: loadWorkConfig({ author: "worker" }) }).work;
+    const otherSession = store.reserveSession(other.workId, { jobId: "old-2", claimId: "claim-old-2" });
+    if (!otherSession.ok) throw new Error(otherSession.reason);
+    store.closeSession(otherSession.session.sessionId, { iterations: 1, execMs: 10, stopCause: "done" });
+    store.recordStop({ sessionId: otherSession.session.sessionId, workId: other.workId, adapter: "local", stopCause: "done",
+      cessation: "proven", cessationCheck: null, head: "c".repeat(40), status: "", evidence: "unavailable", trusted: true, interrupted: false });
+    store.setState(other.workId, "blocked", "no progress in 3 revise rounds");
+    const solo = { author: "worker", authorMeshId: "worker@mesh" } as unknown as MeshJobsWorkConfig;
+    const again = feed({ approved: [issue(8, otherBody, "orca:approved")], intents: [] });
+    const offered = await laneStatus({ store, repos: ["example/repo"], gh: again.gh, work: solo, readTree });
+    expect(offered.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[8, "owner"]]);
+    await dispatchApprovedIssues({ config, work: solo, store, mesh: again.mesh, gh: again.ghDispatch, log: () => {},
+      now: () => 1000, readTree });
+    expect(again.enqueued).toHaveLength(0);
+    expect(store.getWork(other.workId)).toMatchObject({ state: "blocked", author: "worker" });
+  });
+});

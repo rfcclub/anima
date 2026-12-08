@@ -1,0 +1,126 @@
+/**
+ * The bounded next step a blocked work may take without a person (rfcclub/anima#801).
+ *
+ * A block is followed by an automatic step only when that step is safe and inside the work's caps: a limit block
+ * continues when the work root and a continuation allowance remain, a "no progress" block is retried once with
+ * another configured author when the old execution provably stopped at a verified checkpoint. The dispatcher takes
+ * that step; the status read uses this same decision to say whether a candidate is one the lane can take on its own or
+ * one that needs the owner, so the two can never disagree about what is retry-eligible
+ * (rfcclub/anima#801 review).
+ */
+
+import { existsSync } from "node:fs";
+
+import type { MeshJobsWorkConfig } from "./config";
+import { blockNumber } from "../work/block-raise";
+import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type WorkRecord, type WorkStore } from "../work/store";
+import { checkContinuation, type TreeRead } from "../work/stops";
+
+/** The work store capabilities a step decision reads; a missing one fails closed (no automatic step). */
+export type BoundedStepStore = Partial<Pick<WorkStore, "listEvents" | "latestEndedSession" | "getStop" | "listSessions">>;
+
+export interface BoundedStepDeps {
+  store: BoundedStepStore;
+  /** The author pool, so a retry names another configured author. Absent: no retry is decided. */
+  work?: MeshJobsWorkConfig;
+  /** Read-only git in a work tree; absent means a transfer cannot be verified, so nothing moves. */
+  readTree?: TreeRead;
+  /** How often one block's retry may be refused by the gateway before it waits for a person (default 2). */
+  maxStartRedispatch?: number;
+}
+
+/** The mesh ID of the author a work is pinned to, or null if it cannot be resolved (rfcclub/anima#716). */
+export function resolveAuthorMeshId(work: MeshJobsWorkConfig, agent: string): string | null {
+  const id = agent === work.author
+    ? work.authorMeshId
+    : work.extraAuthors?.find((author) => author.agent === agent)?.meshId;
+  const trimmed = id?.trim();
+  return trimmed ? trimmed : null;
+}
+
+/** How many bounded automatic transfers this work already committed; one block is one transfer. */
+export function priorRetries(store: BoundedStepStore, workId: string): number {
+  return (store.listEvents ? store.listEvents(workId) : []).filter((event) => event.kind === "no-progress-retry").length;
+}
+
+/** The event recording one bounded transfer the gateway refused; one block is bounded by these. */
+export const RETRY_REFUSED_EVENT = "no-progress-retry-refused";
+
+/**
+ * How many times this block's transfer was already enqueued and refused because the gateway answered with the
+ * approval's own job, bounded like an expired start job (`maxStartRedispatch`).
+ */
+export function refusedRetries(store: BoundedStepStore, workId: string, block: number): number {
+  return (store.listEvents ? store.listEvents(workId) : []).filter((event) => event.kind === RETRY_REFUSED_EVENT &&
+    (event.detail as { block?: unknown } | null)?.block === block).length;
+}
+
+/**
+ * The author a "no progress" block should be retried with, or null when no bounded automatic retry is safe
+ * (rfcclub/anima#801). One retry per work: another configured author, an unspent session allowance, no recorded pull
+ * request (a pull request is verified against the actor of the author that opened it) and no earlier retry.
+ */
+export function retryAuthor(record: WorkRecord, work: MeshJobsWorkConfig, retries: number): string | null {
+  if (!NO_PROGRESS_BLOCK_REASON.test(record.blockedReason ?? "")) return null;
+  if (record.prNumber !== null || retries > 0) return null;
+  if (record.sessionsUsed >= record.caps.maxSessions) return null;
+  const other = [work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]
+    .find((agent) => agent !== record.author);
+  return other && resolveAuthorMeshId(work, other) ? other : null;
+}
+
+/**
+ * Whether moving this blocked work to another author is safe (rfcclub/anima#801 review): the old writer must have
+ * stopped, and a verified checkpoint must still hold every unfinished edit. Anything unproven leaves the work
+ * blocked with its files untouched, for a person.
+ */
+export function transferIsSafe(deps: Pick<BoundedStepDeps, "store" | "readTree">, record: WorkRecord): boolean {
+  const { store, readTree } = deps;
+  if (!readTree || !store.latestEndedSession || !store.getStop || !store.listEvents || !store.listSessions) return false;
+  // The old execution stopped: the last session ended with a trusted, proven, uninterrupted stop.
+  const session = store.latestEndedSession(record.workId);
+  if (!session || session.endedAt === null || session.endedUnknown) return false;
+  const stop = store.getStop(session.sessionId);
+  if (!stop || stop.workId !== record.workId || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
+      stop.stopCause === "interrupted") return false;
+  // No session of this work is still open, so no writer is left running behind the block.
+  if (store.listSessions(record.workId).some((candidate) => candidate.endedAt === null)) return false;
+  // The checkpoint still describes the tree: the unfinished edits are in it and nothing moved since the stop.
+  // The methods are bound: they read the store's database through `this`.
+  return checkContinuation(
+    {
+      latestEndedSession: (workId) => store.latestEndedSession!(workId),
+      getStop: (sessionId) => store.getStop!(sessionId),
+      listEvents: (workId) => store.listEvents!(workId),
+    },
+    record, readTree,
+  ).ok;
+}
+
+/** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
+export function mayContinue(store: BoundedStepStore, record: WorkRecord): boolean {
+  if (!LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") || !existsSync(record.root)) return false;
+  // A store that cannot report its events has no continuation on record: the allowance is unspent, as before.
+  const used = store.listEvents ? store.listEvents(record.workId).filter((event) => event.kind === "limit-continuation").length : 0;
+  return used < record.caps.maxContinuations;
+}
+
+/** Which bounded step the lane may take for this blocked work on its own, or null when only a person can unblock it. */
+export type BoundedStepKind = "continuation" | "retry";
+
+/**
+ * The bounded step the dispatcher would take for this blocked work now, or null. Both branches read the same
+ * conditions the dispatch branches read, so a candidate offered as automatic is one the lane actually takes, and a
+ * block outside them is offered only as needing the owner.
+ */
+export function boundedStep(deps: BoundedStepDeps, record: WorkRecord): BoundedStepKind | null {
+  if (record.sessionsUsed > 0 && record.prNumber === null && mayContinue(deps.store, record)) return "continuation";
+  const { work } = deps;
+  if (!work) return null;
+  const author = retryAuthor(record, work, priorRetries(deps.store, record.workId));
+  if (!author) return null;
+  // A block whose transfer the gateway already refused the allowed number of times waits for a person.
+  const block = deps.store.listEvents ? blockNumber(deps.store.listEvents(record.workId)) : 0;
+  if (refusedRetries(deps.store, record.workId, block) >= (deps.maxStartRedispatch ?? 2)) return null;
+  return transferIsSafe(deps, record) ? "retry" : null;
+}

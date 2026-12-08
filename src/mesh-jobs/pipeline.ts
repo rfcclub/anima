@@ -17,7 +17,7 @@ import { spawnGh, type GhRunner } from "./github";
 import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
-import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, sameApprovalDigest, WorkStore, type WorkRecord, type WorkState } from "../work/store";
+import { sameApprovalDigest, WorkStore, type WorkRecord, type WorkState } from "../work/store";
 import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
 import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
@@ -26,7 +26,10 @@ import { acquireWorkLock } from "../work/supervisor";
 import { PARKED_LABEL } from "./labels";
 import { laneStatus } from "./lane-status";
 import { blockNumber } from "../work/block-raise";
-import { checkContinuation, type TreeRead } from "../work/stops";
+import type { TreeRead } from "../work/stops";
+import {
+  mayContinue, priorRetries, refusedRetries, resolveAuthorMeshId, retryAuthor, transferIsSafe, RETRY_REFUSED_EVENT,
+} from "./bounded-step";
 
 const DAY_MS = 24 * 3_600_000;
 /** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
@@ -307,25 +310,25 @@ export async function recordLaneStatus(deps: IssueDispatchDeps): Promise<void> {
       listEvents: (workId) => deps.store.listEvents!(workId),
       appendLaneEvent: (kind, detail) => deps.store.appendLaneEvent!(kind, detail),
       latestLaneEvent: () => deps.store.latestLaneEvent!(),
+      // The checkpoint and session reads a bounded step proves itself with: without them the read could only ever
+      // say a block needs the owner, even when the dispatcher would take its step (rfcclub/anima#801 review).
+      ...(deps.store.latestEndedSession ? { latestEndedSession: (workId: string) => deps.store.latestEndedSession!(workId) } : {}),
+      ...(deps.store.getStop ? { getStop: (sessionId: string) => deps.store.getStop!(sessionId) } : {}),
+      ...(deps.store.listSessions ? { listSessions: (workId: string) => deps.store.listSessions!(workId) } : {}),
     };
     await laneStatus({
-      store,
-      repos: deps.config.repos, gh: deps.gh, issueLabel: deps.config.issueLabel, intentLabel: deps.config.intentLabel,
+      store, work: deps.work, repos: deps.config.repos, gh: deps.gh,
+      issueLabel: deps.config.issueLabel, intentLabel: deps.config.intentLabel,
       parkedLabel: deps.config.parkedLabel ?? PARKED_LABEL,
+      // The bounded-step decision the dispatcher takes is the one the read advertises: the same author pool, tree
+      // reader and refusal bound (rfcclub/anima#801 review).
+      ...(deps.readTree ? { readTree: deps.readTree } : {}),
+      ...(deps.config.maxStartRedispatch === undefined ? {} : { maxStartRedispatch: deps.config.maxStartRedispatch }),
       ...(deps.now ? { now: deps.now } : {}),
     });
   } catch (error) {
     deps.log("error", "lane status read failed", { error: errorText(error) });
   }
-}
-
-/** The mesh ID of the author a work is pinned to, or null if it cannot be resolved (rfcclub/anima#716). */
-function resolveAuthorMeshId(work: MeshJobsWorkConfig, agent: string): string | null {
-  const id = agent === work.author
-    ? work.authorMeshId
-    : work.extraAuthors?.find((author) => author.agent === agent)?.meshId;
-  const trimmed = id?.trim();
-  return trimmed ? trimmed : null;
 }
 
 /**
@@ -436,71 +439,13 @@ function freeAuthorsForNewWork(store: IssueDispatchDeps["store"], work: MeshJobs
 
 /**
  * The author a "no progress" block should be retried with, or null when no bounded automatic retry is safe
- * (rfcclub/anima#801). One retry per work: another configured author, an unspent session allowance, no recorded pull
- * request (a pull request is verified against the actor of the author that opened it) and no earlier retry.
+ * (rfcclub/anima#801). Re-exported from the shared decision so the status read and the dispatcher cannot disagree
+ * about which blocks are retry-eligible (rfcclub/anima#801 review).
  */
-export function needsRetry(record: WorkRecord, work: MeshJobsWorkConfig, priorRetries: number): string | null {
-  if (!NO_PROGRESS_BLOCK_REASON.test(record.blockedReason ?? "")) return null;
-  if (record.prNumber !== null || priorRetries > 0) return null;
-  if (record.sessionsUsed >= record.caps.maxSessions) return null;
-  const other = [work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]
-    .find((agent) => agent !== record.author);
-  return other && resolveAuthorMeshId(work, other) ? other : null;
-}
+export const needsRetry = retryAuthor;
 
-/** How many bounded automatic transfers this work already committed; one block is one transfer. */
-function priorRetries(store: IssueDispatchDeps["store"], workId: string): number {
-  return store.listEvents
-    ? store.listEvents(workId).filter((event) => event.kind === "no-progress-retry").length : 0;
-}
-
-const RETRY_REFUSED_EVENT = "no-progress-retry-refused";
-
-/**
- * How many times this block's transfer was already enqueued and refused because the gateway answered with the
- * approval's own job. Bounded like an expired start job (`maxStartRedispatch`), so a gateway that keeps answering with
- * the same job cannot leave the lane enqueueing that transfer on every poll (rfcclub/anima#801 review).
- */
-function refusedRetries(store: IssueDispatchDeps["store"], workId: string, block: number): number {
-  return store.listEvents
-    ? store.listEvents(workId).filter((event) => event.kind === RETRY_REFUSED_EVENT &&
-      (event.detail as { block?: unknown } | null)?.block === block).length : 0;
-}
-
-/**
- * Whether moving this blocked work to another author is safe (rfcclub/anima#801 review): the old writer must have
- * stopped, and a verified checkpoint must still hold every unfinished edit. Anything unproven leaves the work
- * blocked with its files untouched, for a person.
- */
-export function transferIsSafe(deps: Pick<IssueDispatchDeps, "store" | "readTree">, record: WorkRecord): boolean {
-  const { store, readTree } = deps;
-  if (!readTree || !store.latestEndedSession || !store.getStop || !store.listEvents || !store.listSessions) return false;
-  // The old execution stopped: the last session ended with a trusted, proven, uninterrupted stop.
-  const session = store.latestEndedSession(record.workId);
-  if (!session || session.endedAt === null || session.endedUnknown) return false;
-  const stop = store.getStop(session.sessionId);
-  if (!stop || stop.workId !== record.workId || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
-      stop.stopCause === "interrupted") return false;
-  // No session of this work is still open, so no writer is left running behind the block.
-  if (store.listSessions(record.workId).some((candidate) => candidate.endedAt === null)) return false;
-  // The checkpoint still describes the tree: the unfinished edits are in it and nothing moved since the stop.
-  // The methods are bound: they read the store's database through `this`.
-  return checkContinuation(
-    {
-      latestEndedSession: (workId) => store.latestEndedSession!(workId),
-      getStop: (sessionId) => store.getStop!(sessionId),
-      listEvents: (workId) => store.listEvents!(workId),
-    },
-    record, readTree,
-  ).ok;
-}
-
-/** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
-function mayContinue(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
-  if (!LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") || !existsSync(record.root)) return false;
-  const used = store.listEvents ? store.listEvents(record.workId).filter((event) => event.kind === "limit-continuation").length : 0;
-  return used < record.caps.maxContinuations;
-}
+/** Re-exported for the callers that already import the transfer check from this module (rfcclub/anima#801). */
+export { transferIsSafe };
 
 /** Recover an existing checkpoint without guessing about the original job or racing a local supervisor. */
 async function recoverCheckpointedWork(

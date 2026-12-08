@@ -130,13 +130,17 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
         const { defaultMeshJobsConfigPath, loadMeshJobsConfig } = await import("./mesh-jobs/config");
         const { spawnGh } = await import("./mesh-jobs/github");
         const { formatLaneStatus, laneStatus } = await import("./mesh-jobs/lane-status");
+        const { gitInTree } = await import("./work/production");
         const pipeline = loadPipelineConfig(defaultPipelineConfigPath());
         const work = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work;
         if (!pipeline || !work) throw new Error("work status refused: the pipeline and work loop must be configured");
         const store = WorkStore.open();
         try {
+          // The author pool and the tree reader are the same ones the dispatcher uses, so a candidate marked `lane` is
+          // one the dispatcher takes on its own, never a retry it would refuse (rfcclub/anima#801 review).
           const status = await laneStatus({
-            store, repos: pipeline.repos, gh: spawnGh(),
+            store, work, readTree: gitInTree, maxStartRedispatch: pipeline.maxStartRedispatch,
+            repos: pipeline.repos, gh: spawnGh(),
             issueLabel: pipeline.issueLabel, intentLabel: pipeline.intentLabel, parkedLabel: pipeline.parkedLabel,
           });
           process.stdout.write(`${formatLaneStatus(status)}\n`);

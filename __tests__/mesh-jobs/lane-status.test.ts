@@ -7,7 +7,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -399,5 +399,72 @@ describe("an idle stretch is a stretch, not the last fingerprint", () => {
     const again = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
     expect(again.idle).toBe(true);
     expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(2);
+  });
+});
+
+describe("a candidate says who can act, from the dispatcher's own bounded-step conditions", () => {
+  const pool = {
+    author: "finn", authorMeshId: "finn@anima",
+    extraAuthors: [{ agent: "vesta", meshId: "vesta@anima" }],
+  } as never;
+  const atCheckpoint = (head: string) => (_tree: string, args: string[]): string => (args[0] === "rev-parse" ? `${head}\n` : "");
+
+  /** A blocked work that ran one session which stopped at a trusted checkpoint. */
+  function stalled(reason: string, issueNumber: number, head = "c".repeat(40)): string {
+    const work = store.createWork({ repo: "rfcclub/anima", issue: issueNumber, approvedDigest: issueDigest12("body"),
+      config: loadWorkConfig({}) }).work;
+    const reserved = store.reserveSession(work.workId, { jobId: "old", claimId: "claim-old" });
+    if (!reserved.ok) throw new Error(reserved.reason);
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 10, stopCause: "done" });
+    store.recordStop({ sessionId: reserved.session.sessionId, workId: work.workId, adapter: "local", stopCause: "done",
+      cessation: "proven", cessationCheck: null, head, status: "", evidence: "unavailable", trusted: true, interrupted: false });
+    store.setState(work.workId, "blocked", reason);
+    return work.workId;
+  }
+
+  test("a no-progress block the dispatcher would retry is marked for the lane", async () => {
+    stalled("no progress in 3 revise rounds", 7);
+    const { gh } = github([issue(7, "body", ["orca:approved"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool, readTree: atCheckpoint("c".repeat(40)) });
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "lane"]]);
+  });
+
+  test("the same block without another configured author needs the owner, not a retry the dispatcher refuses", async () => {
+    // The dispatcher's `needsRetry` has no other author to move the work to: it takes no step, so the candidate is
+    // the owner's (rfcclub/anima#801 review).
+    stalled("no progress in 3 revise rounds", 7);
+    const { gh } = github([issue(7, "body", ["orca:approved"])], []);
+    const solo = { author: "finn", authorMeshId: "finn@anima" } as never;
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: solo, readTree: atCheckpoint("c".repeat(40)) });
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+  });
+
+  test("a no-progress block whose checkpoint cannot be verified needs the owner", async () => {
+    stalled("no progress in 3 revise rounds", 7);
+    const { gh } = github([issue(7, "body", ["orca:approved"])], []);
+    // The tree no longer matches the stop, so the dispatcher would leave the work blocked and touch nothing.
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool, readTree: atCheckpoint("d".repeat(40)) });
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+  });
+
+  test("a limit block continues for the lane while its continuation budget remains", async () => {
+    const workId = stalled("execution time limit reached", 7);
+    mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    const { gh } = github([issue(7, "body", ["orca:approved"])], []);
+    const first = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+    expect(first.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "lane"]]);
+
+    // Every continuation allowance spent: the dispatcher stops continuing it, so the candidate is the owner's.
+    const work = store.getWork(workId)!;
+    for (let i = 0; i < work.caps.maxContinuations; i += 1) store.appendEvent(workId, "limit-continuation", {});
+    const spent = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+    expect(spent.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+  });
+
+  test("a read given no author pool cannot prove a retry and offers only the owner's action", async () => {
+    stalled("no progress in 3 revise rounds", 7);
+    const { gh } = github([issue(7, "body", ["orca:approved"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
   });
 });

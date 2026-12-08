@@ -8,13 +8,21 @@
  *
  * The candidate list is an offer, never a start: only an issue already labelled `orca:approved` and free of a work
  * for its current approval may be dispatched, and that decision stays with `dispatchApprovedIssues`.
+ *
+ * A blocked work is a candidate only in the classes that can ever take a bounded step, and whether the lane takes
+ * that step itself is `boundedStep` — the dispatcher's own decision, over the same author pool, tree reader and
+ * refusal bound — never the reason class alone. A block the dispatcher would refuse is still listed, marked `owner`,
+ * so the read never advertises an automatic step the lane does not take (rfcclub/anima#801 review).
  */
 
 import type { GhRunner } from "./github";
+import type { MeshJobsWorkConfig } from "./config";
 import { PARKED_LABEL } from "./labels";
+import { boundedStep, type BoundedStepStore } from "./bounded-step";
 import { blockRaiseStatus, blockReasonClass, currentBlockRaiseKey, type BlockReasonClass } from "../work/block-raise";
 import { issueDigest12 } from "../work/approval";
 import { sameApprovalDigest, type WorkRecord, type WorkStore } from "../work/store";
+import type { TreeRead } from "../work/stops";
 
 const DAY_MS = 24 * 3_600_000;
 /**
@@ -28,6 +36,12 @@ const ISSUE_POLL_LIMIT = 1000;
 /** What kind of candidate the owner is offered: an approved issue to unblock, or an intent to approve. */
 export type CandidateKind = "approved" | "intent";
 
+/**
+ * Who can act on a candidate: `lane` when the dispatcher takes the bounded next step on its own, `owner` when only a
+ * person can move it (approve an intent, or decide how to unblock a work whose block has no safe step left).
+ */
+export type CandidateAction = "lane" | "owner";
+
 export interface LaneCandidate {
   kind: CandidateKind;
   repo: string;
@@ -36,6 +50,12 @@ export interface LaneCandidate {
   createdAt: string | null;
   /** Why it is a candidate: the block's reason class for an approved work, `unattempted` for an approved issue. */
   reason: string;
+  /**
+   * Whether the lane takes the next step itself or needs the owner. A blocked work is `lane` only when the same
+   * bounded-step decision the dispatcher reads allows it; otherwise it is offered as `owner`, never as a retry the
+   * dispatcher would refuse (rfcclub/anima#801 review).
+   */
+  action: CandidateAction;
 }
 
 /** One blocked work, with the class of its block and whether its one raise has gone out. */
@@ -64,13 +84,14 @@ export function formatLaneStatus(status: LaneStatus): string {
 }
 
 /**
- * Whether a block may be followed by an automatic, bounded next step instead of only a raise.
- *
- * Only the classes the dispatcher actually takes a step for are offered: a limit block continues within its
- * continuation budget, and a "no progress" block is retried once with another configured author. A `start-expired`
- * block is *not* eligible: the work was blocked because its start-job re-dispatch bound (`maxStartRedispatch`) was
- * already spent, so there is no bounded step left to advertise — it is raised for a person
+ * Whether a block's class is one the lane can ever follow with a bounded next step: a limit block may continue
+ * within its continuation budget, and a "no progress" block may be retried once with another configured author. The
+ * class alone does not make a block eligible — whether the step may be taken *now* is `boundedStep`, which reads the
+ * same conditions the dispatcher does, and the candidates carry that answer as their `action`
  * (rfcclub/anima#801 review).
+ *
+ * A `start-expired` block is *not* of such a class: the work was blocked because its start-job re-dispatch bound
+ * (`maxStartRedispatch`) was already spent, so there is no bounded step left — it is raised for a person.
  */
 export function retryEligible(cls: BlockReasonClass): boolean {
   return cls === "limit" || cls === "no-progress";
@@ -126,9 +147,18 @@ function toIssue(raw: unknown): { number: number; title: string; body: string | 
 }
 
 export interface LaneStatusDeps {
-  store: Pick<WorkStore, "listWorks" | "listEvents" | "appendLaneEvent" | "latestLaneEvent">;
+  store: Pick<WorkStore, "listWorks" | "listEvents" | "appendLaneEvent" | "latestLaneEvent"> &
+    Partial<Pick<WorkStore, "latestEndedSession" | "getStop" | "listSessions">>;
   repos: string[];
   gh: GhRunner;
+  /**
+   * The author pool and the work-tree reader the bounded step needs. Without them the read cannot prove a step is
+   * safe, so every block is offered as needing the owner — never as a step the dispatcher would refuse.
+   */
+  work?: MeshJobsWorkConfig;
+  readTree?: TreeRead;
+  /** How often a gateway may refuse one block's transfer before it waits for a person (default 2). */
+  maxStartRedispatch?: number;
   /** Labels read as approved and as a draft intent; defaults to the lane's own labels. */
   issueLabel?: string;
   intentLabel?: string;
@@ -238,24 +268,45 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   const idle = polled && slots === 0 && !approvedWaiting;
 
   const candidates: LaneCandidate[] = [];
-  // A blocked work whose approval is still open and whose block is retry-eligible is an approved candidate: the
-  // owner can let the lane take the bounded next step for it.
+  // A blocked work whose approval is still open is an approved candidate. Whether the lane may take the next step on
+  // its own is not the reason class: it is `boundedStep`, the same decision the dispatcher reads (the alternative
+  // author, the session and continuation allowances, the verified checkpoint). A block outside those conditions is
+  // still listed, marked `owner`, so the read never advertises a retry the dispatcher would refuse, yet the owner
+  // still sees the issue the raise is about (rfcclub/anima#801 review).
   // Keyed by issue *and* approval digest, so a block for older text is never offered as the retry of an edited,
   // re-approved issue: only the block of the approval now being dispatched can be retried (rfcclub/anima#801 review).
-  const blockedByIssue = new Map<string, BlockedLaneWork>();
+  const boundedStore: BoundedStepStore = {
+    listEvents: (workId) => store.listEvents(workId),
+    ...(store.latestEndedSession ? { latestEndedSession: (workId) => store.latestEndedSession!(workId) } : {}),
+    ...(store.getStop ? { getStop: (sessionId) => store.getStop!(sessionId) } : {}),
+    ...(store.listSessions ? { listSessions: (workId) => store.listSessions!(workId) } : {}),
+  };
+  const stepDeps = {
+    store: boundedStore,
+    ...(deps.work ? { work: deps.work } : {}),
+    ...(deps.readTree ? { readTree: deps.readTree } : {}),
+    ...(deps.maxStartRedispatch === undefined ? {} : { maxStartRedispatch: deps.maxStartRedispatch }),
+  };
+  const blockedByIssue = new Map<string, { work: BlockedLaneWork; action: CandidateAction }>();
   for (const work of blocked) {
+    // Only a class that could ever take a bounded step is offered; a start-expired or operator block is raised for a
+    // person and is not a candidate the owner needs to be told about again.
     if (!retryEligible(work.reasonClass)) continue;
-    blockedByIssue.set(`${work.repo.toLowerCase()}#${work.issue}#${work.approvedDigest.toLowerCase().slice(0, 12)}`, work);
+    const record = works.find((candidate) => candidate.workId === work.workId);
+    const action: CandidateAction = record && boundedStep(stepDeps, record) ? "lane" : "owner";
+    blockedByIssue.set(`${work.repo.toLowerCase()}#${work.issue}#${work.approvedDigest.toLowerCase().slice(0, 12)}`, { work, action });
   }
   const approvedCandidates: LaneCandidate[] = [];
   for (const { repo, issue } of approved) {
     const key = `${repo.toLowerCase()}#${issue.number}#${issueDigest12(issue.body ?? "")}`;
-    const work = blockedByIssue.get(key);
-    if (work) {
-      approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: work.reasonClass });
+    const entry = blockedByIssue.get(key);
+    if (entry) {
+      approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt,
+        reason: entry.work.reasonClass, action: entry.action });
       blockedByIssue.delete(key);
     } else if (!hasWork(repo, issue)) {
-      approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: "unattempted" });
+      approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt,
+        reason: "unattempted", action: "lane" });
     }
   }
   // Approved candidates are offered oldest first too, whatever order the poll returned them in, so the whole list is
@@ -267,7 +318,8 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   const complete = intents.filter(({ issue }) => hasIntentSections(issue.body));
   complete.sort((a, b) => (Date.parse(a.issue.createdAt ?? "") || 0) - (Date.parse(b.issue.createdAt ?? "") || 0) || a.issue.number - b.issue.number);
   for (const { repo, issue } of complete) {
-    candidates.push({ kind: "intent", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: "complete-intent" });
+    candidates.push({ kind: "intent", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt,
+      reason: "complete-intent", action: "owner" });
   }
 
   // An idle *stretch* is what is recorded, not the last fingerprint: the stretch ends when the lane stops being idle,
