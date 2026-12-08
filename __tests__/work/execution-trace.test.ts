@@ -1,0 +1,424 @@
+/**
+ * Harness evolution: structured execution traces and evidence-backed failure attribution
+ * (rfcclub/anima#773).
+ *
+ * The trace is built from what the host already records (work sessions, tool events, stop causes)
+ * plus fake-provider fixtures for one failure class each. Nothing here starts a provider, a tool or
+ * a work: every fixture is data.
+ */
+
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadWorkConfig } from "../../src/work/config";
+import { WorkStore } from "../../src/work/store";
+import {
+  BoundedTraceSink,
+  TRACE_VERSION,
+  buildExecutionTrace,
+  classifyFailure,
+  compareTrajectories,
+  traceFromStore,
+  type TraceEvent,
+  type TraceInput,
+} from "../../src/work/execution-trace";
+
+/** A trace input for one work/session/attempt with the host facts a real session already produces. */
+function baseInput(over: Partial<TraceInput> = {}): TraceInput {
+  return {
+    workId: "wabc1234ef0",
+    sessionId: "s1a2b3c4d5",
+    attemptId: "attempt-1",
+    agent: "finn",
+    provider: "fake",
+    model: "fake-model",
+    profile: "work-engineer",
+    runtime: { module: "anima", version: "0.1.41", adapter: "loop" },
+    startedAt: "2026-12-08T00:00:00.000Z",
+    endedAt: "2026-12-08T00:10:00.000Z",
+    events: [],
+    usage: { inputTokens: 1200, outputTokens: 300, costUsd: 0.0042 },
+    verifierReceipt: { kind: "pull-request", verified: true, head: "a".repeat(40) },
+    stopReason: "done",
+    ...over,
+  };
+}
+
+describe("execution trace: versioned and ordered", () => {
+  test("carries the version, the three ids, model/profile and runtime version", () => {
+    const trace = buildExecutionTrace(baseInput({
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "ok", durationMs: 900, detail: { iteration: 1 } },
+        { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "tool-call", outcome: "ok", durationMs: 10, detail: { tool: "bash" } },
+      ],
+    }));
+    expect(trace.version).toBe(TRACE_VERSION);
+    expect(trace.workId).toBe("wabc1234ef0");
+    expect(trace.sessionId).toBe("s1a2b3c4d5");
+    expect(trace.attemptId).toBe("attempt-1");
+    expect(trace.harness).toEqual({ agent: "finn", provider: "fake", model: "fake-model", profile: "work-engineer", runtime: { module: "anima", version: "0.1.41", adapter: "loop" } });
+    expect(trace.events.map((e) => e.seq)).toEqual([1, 2]);
+    expect(trace.usage).toEqual({ inputTokens: 1200, outputTokens: 300, costUsd: 0.0042 });
+    expect(trace.verifierReceipt).toEqual({ kind: "pull-request", verified: true, head: "a".repeat(40) });
+    expect(trace.stopReason).toBe("done");
+  });
+
+  test("events are sorted by sequence, so a restart that appends out of order still reads in order", () => {
+    const trace = buildExecutionTrace(baseInput({
+      events: [
+        { seq: 3, at: "2026-12-08T00:00:03.000Z", kind: "tool-call", outcome: "ok" },
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "session-start", outcome: "ok" },
+        { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "provider-call", outcome: "error" },
+      ],
+    }));
+    expect(trace.events.map((e) => e.seq)).toEqual([1, 2, 3]);
+  });
+
+  test("a duplicate sequence keeps the first event and reports the collision instead of hiding it", () => {
+    const trace = buildExecutionTrace(baseInput({
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "ok", detail: { iteration: 1 } },
+        { seq: 1, at: "2026-12-08T00:00:01.500Z", kind: "provider-call", outcome: "error", detail: { iteration: 2 } },
+      ],
+    }));
+    expect(trace.events).toHaveLength(1);
+    expect(trace.events[0]!.outcome).toBe("ok");
+    expect(trace.missingData).toContain("duplicate-event-seq:1");
+  });
+
+  test("missing data is named, never invented", () => {
+    const trace = buildExecutionTrace(baseInput({
+      sessionId: "",
+      endedAt: undefined,
+      usage: undefined,
+      verifierReceipt: undefined,
+    }));
+    expect(trace.missingData).toContain("session-id");
+    expect(trace.missingData).toContain("ended-at");
+    expect(trace.missingData).toContain("usage");
+    expect(trace.missingData).toContain("verifier-receipt");
+    expect(trace.sessionId).toBeNull();
+    expect(trace.usage).toBeNull();
+    expect(trace.verifierReceipt).toBeNull();
+  });
+});
+
+describe("execution trace: redaction by default", () => {
+  test("secrets, identities and private memory never leave the trace", () => {
+    const trace = buildExecutionTrace(baseInput({
+      events: [{
+        seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "error",
+        detail: {
+          token: "ghp_" + "A".repeat(36),
+          authorization: "Bearer abcdef0123456789abcdef0123456789",
+          path: "/Users/someone/.anima/work/private/repo",
+          memory: "the owner said they were upset last Tuesday",
+          note: "contact someone@example.com",
+          iteration: 2,
+        },
+      }],
+      verifierReceipt: { kind: "pull-request", verified: true, head: "b".repeat(40), detail: { password: "hunter2hunter2hunter2" } },
+    }));
+    const serialized = JSON.stringify(trace);
+    for (const secret of ["ghp_", "Bearer abcdef", "/Users/someone", "upset last Tuesday", "someone@example.com", "hunter2hunter2hunter2"]) {
+      expect(serialized).not.toContain(secret);
+    }
+    const detail = trace.events[0]!.detail as Record<string, unknown>;
+    // Non-sensitive operational facts survive: redaction is not blanket erasure.
+    expect(detail.iteration).toBe(2);
+    expect(detail.token).toBe("[redacted]");
+    expect(detail.memory).toBe("[redacted]");
+    expect(trace.verifierReceipt?.detail).toEqual({ password: "[redacted]" });
+  });
+
+  test("redaction is applied to free text too, not only to column names", () => {
+    const trace = buildExecutionTrace(baseInput({
+      events: [{
+        seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "tool-call", outcome: "error",
+        detail: { message: `clone failed for https://user:sk-${"a".repeat(32)}@example.invalid/repo` },
+      }],
+    }));
+    const message = (trace.events[0]!.detail as { message: string }).message;
+    expect(message).not.toContain("sk-");
+    expect(message).toContain("[redacted]");
+  });
+});
+
+describe("execution trace: bounded storage", () => {
+  test("a long session is truncated to the newest events and says so", () => {
+    const events = Array.from({ length: 400 }, (_, i) => ({
+      seq: i + 1, at: new Date(Date.parse("2026-12-08T00:00:00.000Z") + i * 1000).toISOString(),
+      kind: "provider-call" as const, outcome: "ok" as const, detail: { iteration: i + 1 },
+    }));
+    const trace = buildExecutionTrace(baseInput({ events }));
+    expect(trace.events.length).toBeLessThanOrEqual(trace.limits.maxEvents);
+    expect(trace.events.at(-1)!.seq).toBe(400);
+    expect(trace.events[0]!.seq).toBe(400 - trace.limits.maxEvents + 1);
+    expect(trace.missingData).toContain(`truncated-events:${400 - trace.limits.maxEvents}`);
+  });
+
+  test("an oversized event detail is capped, keeping the event itself", () => {
+    const trace = buildExecutionTrace(baseInput({
+      events: [{ seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "tool-call", outcome: "ok", detail: { output: "x".repeat(50_000) } }],
+    }));
+    const detail = trace.events[0]!.detail as { output: string };
+    expect(trace.events).toHaveLength(1);
+    expect(detail.output.length).toBeLessThanOrEqual(trace.limits.maxDetailChars);
+    expect(trace.missingData).toContain("detail-truncated:1");
+  });
+
+  test("a bounded sink keeps one trace per work and attempt, newest wins, total work is capped", () => {
+    const sink = new BoundedTraceSink({ maxTracesPerWork: 2, maxWorks: 2 });
+    sink.put(buildExecutionTrace(baseInput({ attemptId: "a1" })));
+    sink.put(buildExecutionTrace(baseInput({ attemptId: "a2" })));
+    sink.put(buildExecutionTrace(baseInput({ attemptId: "a3" })));
+    expect(sink.forWork("wabc1234ef0").map((t) => t.attemptId)).toEqual(["a2", "a3"]);
+    sink.put(buildExecutionTrace(baseInput({ workId: "wsecond001", attemptId: "a1" })));
+    sink.put(buildExecutionTrace(baseInput({ workId: "wthird0001", attemptId: "a1" })));
+    expect(sink.works()).toHaveLength(2);
+    expect(sink.works()).toContain("wthird0001");
+    expect(sink.works()).not.toContain("wabc1234ef0");
+  });
+});
+
+describe("failure attribution: one fake-provider fixture per class", () => {
+  test("provider/quota: a provider error with a quota message and no tool action", () => {
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "quota",
+      verifierReceipt: null,
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "error", durationMs: 1200, detail: { code: "QUOTA_EXHAUSTED", message: "429 rate limit" } },
+      ],
+    }));
+    const diagnosis = classifyFailure(trace);
+    expect(diagnosis.class).toBe("provider-quota");
+    expect(diagnosis.confidence).toBeGreaterThan(0.5);
+    expect(diagnosis.evidence.map((e) => e.seq)).toEqual([1]);
+    expect(diagnosis.hypothesis?.module).toBe("src/providers");
+    expect(diagnosis.modelBlame).toBe(false);
+  });
+
+  test("tool/policy: a refused tool call whose own result names the policy gate", () => {
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "blocked",
+      verifierReceipt: null,
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "ok" },
+        { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "tool-call", outcome: "blocked", detail: { tool: "bash", message: "Error: path is outside the allowed roots (policy)" } },
+      ],
+    }));
+    const diagnosis = classifyFailure(trace);
+    expect(diagnosis.class).toBe("tool-policy");
+    expect(diagnosis.evidence.map((e) => e.seq)).toEqual([2]);
+    expect(diagnosis.hypothesis?.module).toContain("src/tools");
+  });
+
+  test("context overflow: the provider rejected the request for length, distinct from quota", () => {
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "provider_error",
+      verifierReceipt: null,
+      usage: { inputTokens: 199_000, outputTokens: 12, costUsd: 0.5 },
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "error", detail: { message: "maximum context length exceeded: 199000 tokens > 128000" } },
+      ],
+    }));
+    const diagnosis = classifyFailure(trace);
+    expect(diagnosis.class).toBe("context-overflow");
+    expect(diagnosis.hypothesis?.module).toContain("src/session");
+  });
+
+  test("loop: repeated identical tool calls with no progress", () => {
+    const repeated = (seq: number): TraceEvent => ({
+      seq, at: new Date(Date.parse("2026-12-08T00:00:00.000Z") + seq * 1000).toISOString(),
+      kind: "tool-call", outcome: "ok", detail: { tool: "bash", argumentDigest: "c".repeat(64) },
+    });
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "max_reached",
+      verifierReceipt: null,
+      events: [repeated(1), repeated(2), repeated(3), repeated(4)],
+    }));
+    const diagnosis = classifyFailure(trace);
+    expect(diagnosis.class).toBe("loop");
+    expect(diagnosis.evidence.length).toBeGreaterThanOrEqual(2);
+    expect(diagnosis.hypothesis?.module).toBe("src/work");
+  });
+
+  test("premature completion: the run stopped done with no verifier receipt and no tool action", () => {
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "done",
+      verifierReceipt: null,
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "ok", detail: { iteration: 1 } },
+        { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "session-stop", outcome: "ok", stopReason: "done" },
+      ],
+    }));
+    const diagnosis = classifyFailure(trace);
+    expect(diagnosis.class).toBe("premature-completion");
+    expect(diagnosis.evidence.map((e) => e.seq)).toEqual([2]);
+    expect(diagnosis.hypothesis?.module).toBe("src/work");
+    expect(diagnosis.modelBlame).toBe(false);
+  });
+
+  test("runtime fault: an exception inside the harness, not the provider", () => {
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "worker_error",
+      verifierReceipt: null,
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "runtime-fault", outcome: "error", detail: { fault: "vm-start-failed" } },
+      ],
+    }));
+    const diagnosis = classifyFailure(trace);
+    expect(diagnosis.class).toBe("runtime-fault");
+    expect(diagnosis.evidence.map((e) => e.seq)).toEqual([1]);
+    expect(diagnosis.hypothesis?.module).toContain("src/work");
+  });
+
+  test("unknown: no evidence means unknown, never a guess or model blame", () => {
+    const trace = buildExecutionTrace(baseInput({ stopReason: "interrupted", verifierReceipt: null }));
+    const diagnosis = classifyFailure(trace);
+    expect(diagnosis.class).toBe("unknown");
+    expect(diagnosis.confidence).toBe(0);
+    expect(diagnosis.evidence).toEqual([]);
+    expect(diagnosis.hypothesis).toBeNull();
+    expect(diagnosis.modelBlame).toBe(false);
+    expect(diagnosis.unknownReason).toContain("no evidence");
+  });
+
+  test("every class is machine-readable and every non-unknown diagnosis cites evidence", () => {
+    const traces = [
+      buildExecutionTrace(baseInput({ stopReason: "quota", verifierReceipt: null, events: [{ seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "error", detail: { message: "quota exhausted" } }] })),
+      buildExecutionTrace(baseInput({ stopReason: "worker_error", verifierReceipt: null, events: [{ seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "runtime-fault", outcome: "error", detail: { fault: "vm-start-failed" } }] })),
+    ];
+    for (const trace of traces) {
+      const diagnosis = classifyFailure(trace);
+      expect(typeof diagnosis.class).toBe("string");
+      expect(diagnosis.confidence).toBeGreaterThanOrEqual(0);
+      expect(diagnosis.confidence).toBeLessThanOrEqual(1);
+      expect(diagnosis.evidence.length).toBeGreaterThan(0);
+      for (const ref of diagnosis.evidence) {
+        expect(trace.events.some((event) => event.seq === ref.seq)).toBe(true);
+        expect(typeof ref.reason).toBe("string");
+      }
+      expect(diagnosis.hypothesis).not.toBeNull();
+      expect(typeof diagnosis.hypothesis!.scope).toBe("string");
+      // Round-trips as JSON for the repair loop to consume.
+      expect(JSON.parse(JSON.stringify(diagnosis)).class).toBe(diagnosis.class);
+    }
+  });
+});
+
+describe("passing and failing trajectories", () => {
+  const passing = () => buildExecutionTrace(baseInput({
+    attemptId: "attempt-passing",
+    stopReason: "done",
+    verifierReceipt: { kind: "pull-request", verified: true, head: "d".repeat(40) },
+    events: [
+      { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "session-start", outcome: "ok" },
+      { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "provider-call", outcome: "ok" },
+      { seq: 3, at: "2026-12-08T00:00:03.000Z", kind: "tool-call", outcome: "ok", detail: { tool: "bash" } },
+      { seq: 4, at: "2026-12-08T00:00:04.000Z", kind: "verifier-receipt", outcome: "ok" },
+    ],
+  }));
+  const failing = () => buildExecutionTrace(baseInput({
+    attemptId: "attempt-failing",
+    stopReason: "max_reached",
+    verifierReceipt: null,
+    events: [
+      { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "session-start", outcome: "ok" },
+      { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "provider-call", outcome: "ok" },
+      { seq: 3, at: "2026-12-08T00:00:03.000Z", kind: "tool-call", outcome: "ok", detail: { tool: "bash" } },
+      { seq: 4, at: "2026-12-08T00:00:04.000Z", kind: "tool-call", outcome: "error", detail: { tool: "edit", message: "Error: old_string not found" } },
+    ],
+  }));
+
+  test("the comparison names where the two diverge and what the failing run lacked", () => {
+    const comparison = compareTrajectories(passing(), failing());
+    expect(comparison.sameHarness).toBe(true);
+    expect(comparison.firstDivergence).toEqual({ seq: 4, passing: "verifier-receipt", failing: "tool-call" });
+    expect(comparison.missingInFailing).toContain("verifier-receipt");
+    expect(comparison.stopReasonChanged).toEqual({ passing: "done", failing: "max_reached" });
+  });
+
+  test("a comparison of traces from different harnesses says so rather than comparing silently", () => {
+    const other = buildExecutionTrace(baseInput({ model: "other-model" }));
+    const comparison = compareTrajectories(passing(), other);
+    expect(comparison.sameHarness).toBe(false);
+    expect(comparison.firstDivergence).toBeNull();
+  });
+
+  test("the classifier agrees with the comparison: the failing run is a tool/policy repair, the passing run is not a failure", () => {
+    const diagnosis = classifyFailure(failing());
+    expect(diagnosis.class).toBe("tool-policy");
+    expect(diagnosis.hypothesis?.scope).toBe("tool-argument");
+    const passingDiagnosis = classifyFailure(passing());
+    expect(passingDiagnosis.class).toBe("unknown");
+    expect(passingDiagnosis.unknownReason).toContain("no evidence");
+  });
+});
+
+describe("collecting a trace from the existing work instrumentation", () => {
+  /** A real work store row set: one work, one reserved and closed session, one tool call. */
+  function fixture() {
+    const dir = mkdtempSync(join(tmpdir(), "trace-src-"));
+    const store = WorkStore.open(join(dir, "work.db"), { rootBase: join(dir, "roots") });
+    const work = store.createWork({ repo: "test/repo", issue: 773, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work;
+    const reservation = store.reserveSession(work.workId, { jobId: "job-1", claimId: "claim-1" }, "loop");
+    if (!reservation.ok) throw new Error("failed to reserve");
+    const session = reservation.session;
+    const stepId = store.beginStep({ workId: work.workId, sessionId: "conv-1", seq: 1, kind: "tool", toolName: "bash", workSessionId: session.sessionId });
+    store.endStep(stepId, "completed");
+    store.closeSession(session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "quota" });
+    return { dir, store, work, session };
+  }
+
+  test("uses the recorded sessions, events and stop cause, with named gaps and no invention", () => {
+    const { dir, store, work, session } = fixture();
+    try {
+      const trace = traceFromStore(store, { workId: work.workId, sessionId: session.sessionId, attemptId: "attempt-2", profile: "work-engineer" });
+      expect(trace).not.toBeNull();
+      expect(trace!.workId).toBe(work.workId);
+      expect(trace!.sessionId).toBe(session.sessionId);
+      expect(trace!.harness.agent).toBe(work.author);
+      expect(trace!.harness.provider).toBe(work.provider);
+      expect(trace!.harness.model).toBe(work.model);
+      expect(trace!.stopReason).toBe("quota");
+      expect(trace!.events.map((e) => e.kind)).toEqual(["session-start", "tool-call", "session-stop"]);
+      expect(trace!.events.map((e) => e.seq)).toEqual([...trace!.events.map((e) => e.seq)].sort((a, b) => a - b));
+      expect((trace!.events[1]!.detail as { tool: string }).tool).toBe("bash");
+      // The store holds no verifier receipt and no cost for this session: both are named, not guessed.
+      expect(trace!.verifierReceipt).toBeNull();
+      expect(trace!.missingData).toContain("verifier-receipt");
+      expect(trace!.missingData).toContain("usage");
+      expect(store.listSessions(work.workId)).toHaveLength(1);
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("a verified pull request becomes the verifier receipt", () => {
+    const { dir, store, work, session } = fixture();
+    try {
+      store.recordPullRequest(work.workId, { number: 7, head: "f".repeat(40), url: "https://example.invalid/pull/7" });
+      const trace = traceFromStore(store, { workId: work.workId, sessionId: session.sessionId, attemptId: "a", profile: "work-engineer" });
+      expect(trace!.verifierReceipt).toEqual({ kind: "pull-request", verified: true, head: "f".repeat(40) });
+      expect(trace!.missingData).not.toContain("verifier-receipt");
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("an unknown session or work is reported as absent, never as an empty trace", () => {
+    const { dir, store, work } = fixture();
+    try {
+      expect(traceFromStore(store, { workId: work.workId, sessionId: "smissing", attemptId: "a", profile: "p" })).toBeNull();
+      expect(traceFromStore(store, { workId: "wmissing", sessionId: "smissing", attemptId: "a", profile: "p" })).toBeNull();
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("a trace collected from the store classifies its recorded stop cause", () => {
+    const { dir, store, work, session } = fixture();
+    try {
+      const trace = traceFromStore(store, { workId: work.workId, sessionId: session.sessionId, attemptId: "a", profile: "work-engineer" });
+      const diagnosis = classifyFailure(trace!);
+      expect(diagnosis.class).toBe("provider-quota");
+      expect(diagnosis.evidence.length).toBeGreaterThan(0);
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+});

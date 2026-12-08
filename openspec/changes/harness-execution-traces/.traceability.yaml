@@ -1,0 +1,69 @@
+scenarios:
+  - scenario: one-versioned-bounded-execution-trace-per-work-session-and-attempt-trace-identity-and-ordering
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: versioned and ordered > carries the version, the three ids, model/profile and runtime version'
+    status: passing
+  - scenario: one-versioned-bounded-execution-trace-per-work-session-and-attempt-restart-and-duplicate-sequence
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: versioned and ordered > a duplicate sequence keeps the first event and reports the collision instead of hiding it'
+    status: passing
+  - scenario: one-versioned-bounded-execution-trace-per-work-session-and-attempt-events-are-sorted-by-sequence
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: versioned and ordered > events are sorted by sequence, so a restart that appends out of order still reads in order'
+    status: passing
+  - scenario: one-versioned-bounded-execution-trace-per-work-session-and-attempt-missing-data-is-named-never-invented
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: versioned and ordered > missing data is named, never invented'
+    status: passing
+  - scenario: redaction-by-default-and-bounded-storage-redact-identifiers-and-secrets
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: redaction by default > secrets, identities and private memory never leave the trace'
+    status: passing
+  - scenario: redaction-by-default-and-bounded-storage-free-text-is-redacted-too
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: redaction by default > redaction is applied to free text too, not only to column names'
+    status: passing
+  - scenario: redaction-by-default-and-bounded-storage-bounded-events-and-detail
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: bounded storage > a long session is truncated to the newest events and says so'
+    status: passing
+  - scenario: redaction-by-default-and-bounded-storage-oversized-detail-is-capped
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: bounded storage > an oversized event detail is capped, keeping the event itself'
+    status: passing
+  - scenario: redaction-by-default-and-bounded-storage-bounded-sink
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: bounded storage > a bounded sink keeps one trace per work and attempt, newest wins, total work is capped'
+    status: passing
+  - scenario: evidence-backed-diagnostic-classifier-one-fake-provider-fixture-per-failure-class
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'failure attribution: one fake-provider fixture per class > provider/quota: a provider error with a quota message and no tool action'
+    status: passing
+  - scenario: evidence-backed-diagnostic-classifier-every-class-is-machine-readable
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'failure attribution: one fake-provider fixture per class > every class is machine-readable and every non-unknown diagnosis cites evidence'
+    status: passing
+  - scenario: evidence-backed-diagnostic-classifier-context-overflow-is-distinct-from-quota
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'failure attribution: one fake-provider fixture per class > context overflow: the provider rejected the request for length, distinct from quota'
+    status: passing
+  - scenario: evidence-backed-diagnostic-classifier-no-evidence-means-unknown
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'failure attribution: one fake-provider fixture per class > unknown: no evidence means unknown, never a guess or model blame'
+    status: passing
+  - scenario: trajectory-comparison-and-a-machine-readable-repair-hypothesis-compare-a-passing-and-a-failing-trajectory
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'passing and failing trajectories > the comparison names where the two diverge and what the failing run lacked'
+    status: passing
+  - scenario: trajectory-comparison-and-a-machine-readable-repair-hypothesis-different-harnesses-are-not-silently-compared
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'passing and failing trajectories > a comparison of traces from different harnesses says so rather than comparing silently'
+    status: passing
+  - scenario: trajectory-comparison-and-a-machine-readable-repair-hypothesis-repair-hypothesis
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'passing and failing trajectories > the classifier agrees with the comparison: the failing run is a tool/policy repair, the passing run is not a failure'
+    status: passing
+  - scenario: trajectory-comparison-and-a-machine-readable-repair-hypothesis-reuse-existing-instrumentation
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'collecting a trace from the existing work instrumentation > uses the recorded sessions, events and stop cause, with named gaps and no invention'
+    status: passing
