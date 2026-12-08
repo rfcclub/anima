@@ -170,6 +170,22 @@ describe("execution trace: redaction by default", () => {
     expect(trace.stopReason).toContain("[redacted]");
   });
 
+  test("operational token counters are not mistaken for credentials", () => {
+    const trace = buildExecutionTrace(baseInput({
+      events: [{
+        seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "ok",
+        detail: { inputTokens: 1200, outputTokens: 300, tokenCount: 4, max_tokens: 8000, token: "ghp_" + "C".repeat(36) },
+      }],
+    }));
+    const detail = trace.events[0]!.detail as Record<string, unknown>;
+    // Counters are the operational facts a reader needs; only the credential-shaped key is redacted.
+    expect(detail.inputTokens).toBe(1200);
+    expect(detail.outputTokens).toBe(300);
+    expect(detail.tokenCount).toBe(4);
+    expect(detail.max_tokens).toBe(8000);
+    expect(detail.token).toBe("[redacted]");
+  });
+
   test("redaction is applied to free text too, not only to column names", () => {
     const trace = buildExecutionTrace(baseInput({
       events: [{
