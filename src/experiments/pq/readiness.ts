@@ -2,13 +2,21 @@
  * Post-quantum readiness harness (anima #771).
  *
  * Judges one runtime: does it offer FIPS 204 ML-DSA through a maintained implementation, do the
- * published test vectors the experiment can reproduce still verify, does the hybrid envelope
- * enforce its rules, and what do classical-only, pq-only and hybrid cost in bytes and time.
+ * published test vectors the experiment can reproduce still reproduce, does the envelope enforce
+ * its rules, and what do classical-only, pq-only and hybrid cost in bytes and time.
+ *
+ * Two rules shape this module:
+ *
+ * - **Each mode is judged on the schemes it actually needs.** A runtime without ML-DSA can still
+ *   answer the classical half of the question, so `classical-only` is measured and reported
+ *   there; only `pq-only` and `hybrid-required` are unavailable. The overall verdict stays
+ *   INCONCLUSIVE while the PQ leg is absent, because the PQ question itself is unanswered.
+ * - **A capability probe is not a measurement.** `available()` generates a key, so the probes run
+ *   once before any loop and the adapters memoize them (`schemes.ts`). The envelope timings below
+ *   are the full public API (build+sign, parse+verify) with no key generation inside.
  *
  * The harness is offline and self-contained: synthetic keys, no network, no credentials, no
- * filesystem or environment access at all. It never upgrades "this runtime cannot do ML-DSA" into a
- * pass: an unavailable PQ scheme makes the whole run INCONCLUSIVE, and a failed check makes it
- * FAIL. Nothing in the ANIMA runtime imports this module.
+ * filesystem or environment access at all. Nothing in the ANIMA runtime imports this module.
  */
 
 import { arch, cpus, platform, release, totalmem } from "node:os";
@@ -23,12 +31,16 @@ import {
 import {
   ML_DSA_NAMES,
   ed25519Scheme,
+  isPlatformScheme,
   mlDsaScheme,
   type SchemeKeyPair,
   type SignatureScheme,
 } from "./schemes";
 
 export type Verdict = "PASS" | "FAIL" | "INCONCLUSIVE";
+
+/** `unavailable` means the runtime lacks a scheme the mode needs; `failed` means it ran and broke. */
+export type ModeStatus = "measured" | "unavailable" | "failed";
 
 export interface RuntimeFacts {
   readonly runtime: string;
@@ -51,12 +63,18 @@ export interface CheckResult {
 
 export interface ModeMeasurement {
   readonly mode: EnvelopeMode;
+  readonly status: ModeStatus;
+  /** Schemes this mode needs that this runtime cannot perform; empty when it was measured. */
+  readonly missingSchemes: readonly string[];
   readonly envelopeBytes: number | null;
   readonly signMedianMicros: number | null;
   readonly verifyMedianMicros: number | null;
   readonly samples: number;
-  /** RSS growth across the measurement loop, in bytes; a coarse upper bound, not a fresh profile. */
-  readonly rssDeltaBytes: number;
+  /**
+   * Process RSS after the loop minus before it: an endpoint delta, not a peak and not an upper
+   * bound. A fresh process is needed to measure a real peak.
+   */
+  readonly rssEndpointDeltaBytes: number;
   /**
    * Bytes needed to persist one envelope as a stored record (the canonical bytes plus a base64
    * copy), so a store's cost is measured rather than implied. Not a database page layout.
@@ -87,6 +105,7 @@ export interface ReadinessReport {
   readonly checks: readonly CheckResult[];
   /** Facts about the runtime (what it offers), never scored as pass or fail. */
   readonly availability: readonly CheckResult[];
+  /** One row per mode, measured or not, so an unavailable mode is visible rather than omitted. */
   readonly benchmark: readonly ModeMeasurement[];
   readonly samples: readonly BenchmarkSample[];
   readonly verdict: Verdict;
@@ -118,6 +137,9 @@ export const ED25519_VECTORS: ReadonlyArray<{ seed: string; publicKey: string; m
       "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
   },
 ];
+
+/** RFC 8410 SPKI prefix for an Ed25519 public key: lets a vector key be used without a seed. */
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
 function runtimeFacts(): RuntimeFacts {
   const versions = process.versions as unknown as Record<string, string | undefined>;
@@ -164,6 +186,20 @@ function keyPairFor(scheme: SignatureScheme, label: string): SchemeKeyPair {
 
 const utf8 = (text: string): Uint8Array => new TextEncoder().encode(text);
 
+/**
+ * Every check runs through here, so a provider or fixture error becomes a reported failure with
+ * its message instead of an exception that aborts the report: `run` returns null on success or
+ * the reason it failed.
+ */
+function check(id: string, passDetail: string, run: () => string | null): CheckResult {
+  try {
+    const problem = run();
+    return problem === null ? { id, ok: true, detail: passDetail } : { id, ok: false, detail: problem };
+  } catch (error) {
+    return { id, ok: false, detail: `threw: ${(error as Error).message}` };
+  }
+}
+
 export interface HarnessOptions {
   /** Iterations per measured loop; the default keeps a run under a few seconds. */
   readonly samples?: number;
@@ -173,7 +209,7 @@ export interface HarnessOptions {
 }
 
 /**
- * Run every check and both measurements. Pure apart from CPU time: no I/O, no network, no clock
+ * Run every check and every measurement. Pure apart from CPU time: no I/O, no network, no clock
  * trust beyond elapsed measurement.
  */
 export function runReadiness(options: HarnessOptions = {}): ReadinessReport {
@@ -183,32 +219,21 @@ export function runReadiness(options: HarnessOptions = {}): ReadinessReport {
   const facts = runtimeFacts();
   const vectors: CheckResult[] = [];
   const checks: CheckResult[] = [];
+  const benchmark: ModeMeasurement[] = [];
+  const measured: BenchmarkSample[] = [];
 
-  // Published vectors, reproducible offline: RFC 8032 for the classical half.
-  for (const [index, vector] of ED25519_VECTORS.entries()) {
-    const keys = classical.fromSeed!(Buffer.from(vector.seed, "hex"));
-    const message = Buffer.from(vector.message, "hex");
-    let ok = false;
-    let detail = "";
-    try {
-      const derived = Buffer.from(keys.publicKey).subarray(-32).toString("hex");
-      const verified = classical.verify(keys.publicKey, message, Buffer.from(vector.signature, "hex"));
-      ok = derived === vector.publicKey && verified;
-      detail = ok ? `RFC 8032 7.1 TEST ${index + 1} reproduces` : "public key or signature differs from the vector";
-    } catch (error) {
-      detail = `threw: ${(error as Error).message}`;
-    }
-    vectors.push({ id: `rfc8032-test-${index + 1}`, ok, detail });
-  }
-
-  const pqAvailable = pq?.available() ?? false;
+  // Capability probes happen here, once, before every timing loop: `available()` generates a key
+  // on the platform adapters and memoizes the answer, so nothing below pays for the question.
   const classicalAvailable = classical.available();
+  const pqAvailable = pq !== null && pq.available();
+  const pqLabel = pq?.id ?? "ml-dsa-65";
+
   const schemes = [
     { id: classical.id, role: classical.role, available: classicalAvailable, ...sizesOf(classical) },
     ...(pq ? [{ id: pq.id, role: pq.role, available: pqAvailable, ...sizesOf(pq) }] : []),
   ];
   // Availability is a fact about the runtime, recorded but never scored: no runtime fails a
-  // check for lacking an algorithm, it simply cannot answer the PQ question (INCONCLUSIVE).
+  // check for lacking an algorithm, it simply cannot answer that part of the question.
   const availability: CheckResult[] = [
     {
       id: "classical-available",
@@ -219,184 +244,288 @@ export function runReadiness(options: HarnessOptions = {}): ReadinessReport {
       id: "pq-available",
       ok: pqAvailable,
       detail: pqAvailable
-        ? `${pq!.id} is available on ${facts.runtime} ${facts.runtimeVersion}`
-        : `${pq?.id ?? "ml-dsa-65"} is NOT available on ${facts.runtime} ${facts.runtimeVersion}; the PQ leg cannot be measured`,
+        ? `${pqLabel} is available on ${facts.runtime} ${facts.runtimeVersion}`
+        : `${pqLabel} is NOT available on ${facts.runtime} ${facts.runtimeVersion}; the pq-only and hybrid modes cannot be measured`,
     },
   ];
 
-  // A malformed algorithm label must not be silently accepted, whatever the runtime.
-  if (pq) {
+  // RFC 8032 §7.1, two different claims per vector: the published signature verifies under the
+  // published public key (verification only), and signing the published seed reproduces the
+  // published public key and signature bytes exactly (reproduction). They can fail independently
+  // — a deterministic-signature bug reproduces nothing yet still verifies — so they are reported
+  // separately rather than folded into one "vectors pass" flag.
+  for (const [index, vector] of ED25519_VECTORS.entries()) {
+    const label = `rfc8032-test-${index + 1}`;
+    const message = Buffer.from(vector.message, "hex");
+    const signature = Buffer.from(vector.signature, "hex");
+    const rawPrefix = ED25519_SPKI_PREFIX.toString("hex");
+    vectors.push(
+      check(`${label}-verify`, "the published signature verifies under the published public key", () => {
+        const publicKey = new Uint8Array(Buffer.concat([Buffer.from(rawPrefix, "hex"), Buffer.from(vector.publicKey, "hex")]));
+        return classical.verify(publicKey, message, signature) ? null : "the published signature does not verify";
+      }),
+    );
+    vectors.push(
+      check(`${label}-sign`, "signing the published seed reproduces the vector's public key and signature bytes", () => {
+        if (!classical.fromSeed) return `${classical.id} has no seed encoding, so signing cannot be reproduced`;
+        const keys = classical.fromSeed(Buffer.from(vector.seed, "hex"));
+        const derived = Buffer.from(keys.publicKey).subarray(-32).toString("hex");
+        if (derived !== vector.publicKey) return `derived public key ${derived} differs from the vector`;
+        const produced = Buffer.from(classical.sign(keys.privateKey, message)).toString("hex");
+        return produced === vector.signature ? null : `produced signature ${produced} differs from the vector`;
+      }),
+    );
+  }
+
+  // A scheme the runtime cannot perform must be refused, never silently skipped.
+  if (pq) checks.push(pqUnavailableRefused(pq, classical));
+
+  const payload = utf8('{"brief":"post-quantum readiness","items":[]}\n');
+  const context = { domain: "anima-artifact-signature/v1", artifactId: "brief-2026-01" };
+  const policy: EnvelopePolicy = {
+    mode: "hybrid-required", classicalAlg: classical.id, pqAlg: pq?.id ?? "ml-dsa-65", policyEpoch: 1, maxEnvelopeBytes: 64 * 1024,
+  };
+
+  // Fixture keys are derived once, here, outside every timing loop, and a derivation failure is a
+  // reported check rather than an exception.
+  let keyProblem: string | null = null;
+  let classicalKeys: SchemeKeyPair | null = null;
+  let pqKeys: SchemeKeyPair | null = null;
+  try {
+    classicalKeys = classicalAvailable ? keyPairFor(classical, "classical-key") : null;
+    pqKeys = pqAvailable && pq ? keyPairFor(pq, "pq-key") : null;
+  } catch (error) {
+    keyProblem = `key derivation failed: ${(error as Error).message}`;
+  }
+  checks.push({
+    id: "fixture-keys",
+    ok: keyProblem === null,
+    detail: keyProblem ?? "synthetic fixture keys derived once, outside every timing loop",
+  });
+
+  const policyFor = (mode: EnvelopeMode): EnvelopePolicy => ({ ...policy, mode });
+  const trusted: TrustedKey[] = [];
+  if (classicalKeys) {
+    trusted.push({ keyId: "classical-2026", alg: classical.id, role: "classical", publicKey: classicalKeys.publicKey, revoked: false });
+  }
+  if (pqKeys && pq) {
+    trusted.push({ keyId: "pq-2026", alg: pq.id, role: "post-quantum", publicKey: pqKeys.publicKey, revoked: false });
+  }
+  const schemeMap: Record<string, SignatureScheme> = { [classical.id]: classical };
+  if (pq) schemeMap[pq.id] = pq;
+
+  /** Envelope build for one mode, or the reason it cannot be built on this runtime. */
+  const signFor = (mode: EnvelopeMode): string => {
+    const needsClassical = mode !== "pq-only", needsPq = mode !== "classical-only";
+    if (needsClassical && !classicalKeys) throw new Error("classical key material is unavailable");
+    if (needsPq && (!pqKeys || !pq)) throw new Error("PQ key material is unavailable");
+    return buildEnvelope({
+      context, payload, policy: policyFor(mode),
+      classical: needsClassical ? { scheme: classical, keyId: "classical-2026", privateKey: classicalKeys!.privateKey } : undefined,
+      pq: needsPq ? { scheme: pq!, keyId: "pq-2026", privateKey: pqKeys!.privateKey } : undefined,
+    });
+  };
+  const inspectFor = (encoded: unknown, mode: EnvelopeMode = "hybrid-required", keys: readonly TrustedKey[] = trusted) =>
+    inspectEnvelope({ encoded, payload, context, policy: policyFor(mode), trustedKeys: keys, schemes: schemeMap });
+
+  const bothAvailable = classicalAvailable && pqAvailable && pq !== null && classicalKeys !== null && pqKeys !== null;
+
+  if (bothAvailable) {
+    checks.push(
+      check("hybrid-verifies", "both halves verify over the same bound payload and context", () => {
+        const hybrid = signFor("hybrid-required");
+        const result = inspectFor(hybrid);
+        return result.kind === "verified" ? null : `refused: ${result.reason}`;
+      }),
+      check("downgrade-refused", "a classical-only envelope is refused under hybrid-required and under pq-only", () => {
+        const classicalOnly = signFor("classical-only");
+        const underHybrid = inspectFor(classicalOnly);
+        const underPqOnly = inspectFor(classicalOnly, "pq-only");
+        return underHybrid.kind === "refused" && underPqOnly.kind === "refused"
+          ? null
+          : `hybrid-required: ${underHybrid.kind}, pq-only: ${underPqOnly.kind}`;
+      }),
+      check("payload-mismatch-refused", "a re-hashed payload is refused", () => {
+        const tampered = JSON.parse(signFor("hybrid-required")) as Record<string, unknown>;
+        tampered.payloadSha256 = "0".repeat(64);
+        const result = inspectFor(JSON.stringify(tampered));
+        return result.kind === "refused" ? null : `accepted a re-hashed payload (${result.kind})`;
+      }),
+      check("missing-half-refused", "a hybrid envelope with a half removed is refused", () => {
+        const halfRemoved = JSON.parse(signFor("hybrid-required")) as Record<string, unknown>;
+        delete halfRemoved.pq;
+        const result = inspectFor(JSON.stringify(halfRemoved));
+        return result.kind === "refused" ? null : `accepted an envelope without its PQ half (${result.kind})`;
+      }),
+      check("revoked-key-refused", "a revoked PQ key is refused", () => {
+        const revoked = trusted.map((key) => (key.role === "post-quantum" ? { ...key, revoked: true } : key));
+        const result = inspectFor(signFor("hybrid-required"), "hybrid-required", revoked);
+        return result.kind === "refused" ? null : `accepted a revoked PQ key (${result.kind})`;
+      }),
+    );
+  }
+
+  // One row per mode. Only the schemes that mode needs are required, so a runtime without ML-DSA
+  // still measures classical-only instead of reporting "nothing measured" for everything.
+  const missingSchemesFor = (mode: EnvelopeMode): string[] => {
+    const missing: string[] = [];
+    if (mode !== "pq-only" && !classicalAvailable) missing.push(classical.id);
+    if (mode !== "classical-only" && !pqAvailable) missing.push(pqLabel);
+    if (keyProblem !== null) missing.push("fixture keys");
+    return missing;
+  };
+
+  for (const mode of ["classical-only", "pq-only", "hybrid-required"] as const) {
+    const missing = missingSchemesFor(mode);
+    if (missing.length > 0) {
+      benchmark.push({
+        mode,
+        status: "unavailable",
+        missingSchemes: missing,
+        envelopeBytes: null,
+        signMedianMicros: null,
+        verifyMedianMicros: null,
+        samples: 0,
+        rssEndpointDeltaBytes: 0,
+        persistedBytes: null,
+        note: `${missing.join(" and ")} unavailable on this runtime; the ${mode} row cannot be measured`,
+      });
+      continue;
+    }
+
+    // A broken scheme must surface as a failed row and a failed check, not as a thrown run.
+    const before = process.memoryUsage().rss;
+    const signTimes: number[] = [];
+    const verifyTimes: number[] = [];
+    let problem: string | null = null;
+    let envelopeBytes: number | null = null;
+    let persistedBytes: number | null = null;
+    try {
+      const built = signFor(mode);
+      envelopeBytes = utf8(built).length;
+      persistedBytes = persistedSize(signFor, mode);
+      for (let index = 0; index < samples; index += 1) {
+        const startSign = performance.now();
+        const one = signFor(mode);
+        signTimes.push(micros(startSign));
+        const startVerify = performance.now();
+        const result = inspectFor(one, mode);
+        verifyTimes.push(micros(startVerify));
+        if (result.kind !== "verified") {
+          problem = `a freshly signed ${mode} envelope was refused (${result.reason}) under its own policy`;
+          break;
+        }
+      }
+    } catch (error) {
+      problem = `threw: ${(error as Error).message}`;
+    }
+    const rssEndpointDeltaBytes = process.memoryUsage().rss - before;
+
     checks.push({
-      id: "unsupported-algorithm-refused",
-      ok: pqUnavailableRefused(pq),
-      detail: "a scheme the runtime cannot perform is refused, never skipped",
+      id: `self-verification-${mode}`,
+      ok: problem === null,
+      detail: problem ?? `a freshly signed ${mode} envelope verifies under its own policy`,
+    });
+    benchmark.push({
+      mode,
+      status: problem === null ? "measured" : "failed",
+      missingSchemes: [],
+      envelopeBytes: problem === null ? envelopeBytes : null,
+      signMedianMicros: problem === null ? median(signTimes) : null,
+      verifyMedianMicros: problem === null ? median(verifyTimes) : null,
+      samples: problem === null ? signTimes.length : 0,
+      rssEndpointDeltaBytes,
+      persistedBytes: problem === null ? persistedBytes : null,
+      note: problem === null
+        ? "median per operation of the full envelope API (build+sign, parse+verify); availability is probed once before the loop and memoized, so no key generation is timed. RSS is an endpoint delta (after minus before), not a peak."
+        : `the ${mode} measurement failed: ${problem}`,
     });
   }
 
-  const benchmark: ModeMeasurement[] = [];
-  const measured: BenchmarkSample[] = [];
-  const payload = utf8('{"brief":"post-quantum readiness","items":[]}\n');
-  const context = { domain: "anima-artifact-signature/v1", artifactId: "brief-2026-01" };
-
-  if (classicalAvailable && pqAvailable && pq) {
-    const classicalKeys = keyPairFor(classical, "classical-key");
-    const pqKeys = keyPairFor(pq, "pq-key");
-    const trusted: TrustedKey[] = [
-      { keyId: "classical-2026", alg: classical.id, role: "classical", publicKey: classicalKeys.publicKey, revoked: false },
-      { keyId: "pq-2026", alg: pq.id, role: "post-quantum", publicKey: pqKeys.publicKey, revoked: false },
-    ];
-    const policy: EnvelopePolicy = {
-      mode: "hybrid-required", classicalAlg: classical.id, pqAlg: pq.id, policyEpoch: 1, maxEnvelopeBytes: 64 * 1024,
-    };
-
-    // Rule checks over the real algorithms.
-    const sign = (mode: EnvelopeMode): string =>
-      buildEnvelope({
-        context, payload, policy: { ...policy, mode },
-        classical: mode === "pq-only" ? undefined : { scheme: classical, keyId: "classical-2026", privateKey: classicalKeys.privateKey },
-        pq: mode === "classical-only" ? undefined : { scheme: pq, keyId: "pq-2026", privateKey: pqKeys.privateKey },
-      });
-    // The harness supplies its own scheme map, so a surrogate or a probed algorithm is resolved
-    // by the same labels the envelope was built with.
-    const schemes: Record<string, SignatureScheme> = { [classical.id]: classical, [pq.id]: pq };
-    const inspect = (encoded: unknown, mode: EnvelopeMode = "hybrid-required", keys: readonly TrustedKey[] = trusted) =>
-      inspectEnvelope({ encoded, payload, context, policy: { ...policy, mode }, trustedKeys: keys, schemes });
-
-    const hybrid = sign("hybrid-required");
-    checks.push({ id: "hybrid-verifies", ok: inspect(hybrid).kind === "verified", detail: "both halves verify over the same bound payload and context" });
-    const classicalOnly = sign("classical-only");
-    checks.push({
-      id: "downgrade-refused",
-      ok: inspect(classicalOnly).kind === "refused" && inspect(classicalOnly, "pq-only").kind === "refused",
-      detail: "a classical-only envelope is refused under hybrid-required and under pq-only",
-    });
-    const tampered = JSON.parse(hybrid);
-    tampered.payloadSha256 = "0".repeat(64);
-    checks.push({
-      id: "payload-mismatch-refused",
-      ok: inspect(JSON.stringify(tampered)).kind === "refused",
-      detail: "a re-hashed payload is refused",
-    });
-    const halfRemoved = JSON.parse(hybrid);
-    delete halfRemoved.pq;
-    checks.push({
-      id: "missing-half-refused",
-      ok: inspect(JSON.stringify(halfRemoved)).kind === "refused",
-      detail: "a hybrid envelope with a half removed is refused",
-    });
-    const revoked = [trusted[0]!, { ...trusted[1]!, revoked: true }];
-    checks.push({ id: "revoked-key-refused", ok: inspect(hybrid, "hybrid-required", revoked).kind === "refused", detail: "a revoked PQ key is refused" });
-
-    for (const mode of ["classical-only", "pq-only", "hybrid-required"] as const) {
-      // A broken scheme must surface as a failed check, not as an exception that hides the rest.
-      const before = process.memoryUsage().rss;
-      const signTimes: number[] = [];
-      const verifyTimes: number[] = [];
-      let selfVerified = true;
-      let envelopeBytes: number | null = null;
-      try {
-        envelopeBytes = utf8(sign(mode)).length;
-        for (let index = 0; index < samples; index += 1) {
-          const startSign = performance.now();
-          const one = sign(mode);
-          signTimes.push(micros(startSign));
-          const startVerify = performance.now();
-          const result = inspect(one, mode);
-          verifyTimes.push(micros(startVerify));
-          if (result.kind !== "verified") selfVerified = false;
-        }
-      } catch {
-        selfVerified = false;
-      }
-      checks.push({
-        id: `self-verification-${mode}`,
-        ok: selfVerified,
-        detail: selfVerified
-          ? `a freshly signed ${mode} envelope verifies under its own policy`
-          : `a freshly signed ${mode} envelope does not verify under its own policy`,
-      });
-      benchmark.push({
-        mode,
-        envelopeBytes: selfVerified ? envelopeBytes : null,
-        signMedianMicros: selfVerified ? median(signTimes) : null,
-        verifyMedianMicros: selfVerified ? median(verifyTimes) : null,
-        samples: selfVerified ? samples : 0,
-        rssDeltaBytes: process.memoryUsage().rss - before,
-        persistedBytes: selfVerified ? persistedSize(sign, mode) : null,
-        note: selfVerified
-          ? "median of per-operation wall time; RSS delta is a coarse bound over the loop"
-          : "the scheme failed its own verification; nothing to measure",
-      });
-    }
-
-    for (const scheme of [classical, pq]) {
-      // A primitive that cannot verify its own output is a failed check, never a thrown run.
-      try {
-        const keys = scheme.fromSeed ? keyPairFor(scheme, `sample-${scheme.id}`) : scheme.generate();
+  // Primitive cost, measured on fixed key material: the crypto alone, without the envelope.
+  for (const scheme of [classical, ...(pq && pqAvailable ? [pq] : [])]) {
+    if (!scheme.available()) continue;
+    checks.push(
+      check(`primitive-self-verification-${scheme.id}`, `${scheme.id} verifies its own signature over a sample message`, () => {
+        const keys = keyPairFor(scheme, `sample-${scheme.id}`);
         const message = utf8("anima-pq-readiness-sample");
         const signTimes: number[] = [];
         const verifyTimes: number[] = [];
         const signature = scheme.sign(keys.privateKey, message);
-        let selfVerified = true;
+        if (signature.length !== scheme.signatureBytes) {
+          return `${scheme.id} produced ${signature.length} signature bytes, expected ${scheme.signatureBytes}`;
+        }
         for (let index = 0; index < samples; index += 1) {
           const startSign = performance.now();
           const produced = scheme.sign(keys.privateKey, message);
           signTimes.push(micros(startSign));
           const startVerify = performance.now();
-          if (!scheme.verify(keys.publicKey, message, produced)) selfVerified = false;
+          if (!scheme.verify(keys.publicKey, message, produced)) return `${scheme.id} does not verify its own signature`;
           verifyTimes.push(micros(startVerify));
         }
-        checks.push({
-          id: `primitive-self-verification-${scheme.id}`,
-          ok: selfVerified,
-          detail: selfVerified
-            ? `${scheme.id} verifies its own signature over a sample message`
-            : `${scheme.id} does not verify its own signature over a sample message`,
+        measured.push({
+          label: scheme.id,
+          keyBytes: keys.publicKey.length,
+          signatureBytes: signature.length,
+          signMicros: median(signTimes)!,
+          verifyMicros: median(verifyTimes)!,
         });
-        if (selfVerified) {
-          measured.push({
-            label: scheme.id,
-            keyBytes: keys.publicKey.length,
-            signatureBytes: signature.length,
-            signMicros: median(signTimes)!,
-            verifyMicros: median(verifyTimes)!,
-          });
-        }
-      } catch (error) {
-        checks.push({
-          id: `primitive-self-verification-${scheme.id}`,
-          ok: false,
-          detail: `${scheme.id} threw during its own round trip: ${(error as Error).message}`,
-        });
-      }
-    }
-  } else {
-    benchmark.push({
-      mode: "hybrid-required",
-      envelopeBytes: null,
-      signMedianMicros: null,
-      verifyMedianMicros: null,
-      samples: 0,
-      rssDeltaBytes: 0,
-      persistedBytes: null,
-      note: pqAvailable ? "the classical half is unavailable" : "no PQ scheme on this runtime; nothing measured",
-    });
+        return null;
+      }),
+    );
   }
 
-  // Availability of the PQ leg is a fact about the runtime, not a failed check: an absent
-  // implementation makes the run INCONCLUSIVE, and only a real failure makes it FAIL.
-  const failed = checks.filter((check) => !check.ok && check.id !== "pq-available");
-  const vectorsFailed = vectors.filter((vector) => !vector.ok);
-  // A PQ scheme the standard does not name (a mechanics stand-in) can never produce a PASS.
-  const pqIsStandard = pq !== null && ML_DSA_NAMES.has(pq.id);
+  // The verdict requires *completed* standard checks, never a label: the PQ leg must be the
+  // platform adapter (not a test double) for a FIPS 204 parameter set, and every check the run
+  // depends on must be present and passing. An absent PQ leg stays INCONCLUSIVE.
+  const requiredCheckIds = [
+    "fixture-keys",
+    "unsupported-algorithm-refused",
+    "hybrid-verifies",
+    "downgrade-refused",
+    "payload-mismatch-refused",
+    "missing-half-refused",
+    "revoked-key-refused",
+    "self-verification-classical-only",
+    "self-verification-pq-only",
+    "self-verification-hybrid-required",
+    `primitive-self-verification-${classical.id}`,
+    ...(pq ? [`primitive-self-verification-${pq.id}`] : []),
+  ];
+  const requiredVectorIds = ED25519_VECTORS.flatMap((_, index) => [`rfc8032-test-${index + 1}-verify`, `rfc8032-test-${index + 1}-sign`]);
+  const byId = new Map(checks.map((entry) => [entry.id, entry]));
+  const missingChecks = requiredCheckIds.filter((id) => byId.get(id)?.ok !== true);
+  const missingVectors = requiredVectorIds.filter((id) => vectors.find((vector) => vector.id === id)?.ok !== true);
+  const failed = [...checks, ...vectors].filter((entry) => !entry.ok);
+  const pqIsPlatform = pq !== null && isPlatformScheme(pq);
+  const pqIsStandard = pqIsPlatform && pq !== null && ML_DSA_NAMES.has(pq.id);
+  const hybrid = benchmark.find((row) => row.mode === "hybrid-required");
+
   const verdict: Verdict =
-    vectorsFailed.length > 0 || failed.length > 0 ? "FAIL" : pqAvailable && pqIsStandard ? "PASS" : "INCONCLUSIVE";
+    failed.length > 0
+      ? "FAIL"
+      : pqAvailable && pqIsStandard && missingChecks.length === 0 && missingVectors.length === 0 && hybrid?.status === "measured"
+        ? "PASS"
+        : "INCONCLUSIVE";
+
   const reasons: string[] = [];
-  if (!pqAvailable) reasons.push(`ml-dsa-65 unavailable on ${facts.runtime} ${facts.runtimeVersion}; the PQ half cannot be measured here`);
-  else if (!pqIsStandard) reasons.push(`the PQ leg was exercised with a stand-in (${pq?.id ?? "unknown"}), not a FIPS 204 parameter set; this is a mechanics result only`);
-  for (const check of failed) reasons.push(`${check.id}: ${check.detail}`);
-  for (const vector of vectorsFailed) reasons.push(`${vector.id}: ${vector.detail}`);
-  if (reasons.length === 0) reasons.push("every check and every reproduced vector passed on this runtime");
+  if (!pqAvailable) {
+    reasons.push(`${pqLabel} unavailable on ${facts.runtime} ${facts.runtimeVersion}; pq-only and hybrid-required cannot be measured here`);
+  } else if (!pqIsStandard) {
+    reasons.push(
+      pqIsPlatform
+        ? `the PQ leg ${pq?.id ?? "unknown"} is not a FIPS 204 parameter set; this is a mechanics result only`
+        : `the PQ leg was exercised with a stand-in (${pq?.id ?? "unknown"}), not the platform provider; this is a mechanics result only`,
+    );
+  }
+  for (const check_ of failed) reasons.push(`${check_.id}: ${check_.detail}`);
+  for (const id of missingChecks) if (!failed.some((entry) => entry.id === id)) reasons.push(`${id}: not completed on this runtime`);
+  for (const id of missingVectors) if (!failed.some((entry) => entry.id === id)) reasons.push(`${id}: not completed on this runtime`);
+  const measuredModes = benchmark.filter((row) => row.status === "measured").map((row) => row.mode);
+  if (measuredModes.length > 0) reasons.push(`measured modes: ${measuredModes.join(", ")}`);
+  const unavailableModes = benchmark.filter((row) => row.status !== "measured");
+  for (const row of unavailableModes) if (row.missingSchemes.length > 0) reasons.push(`${row.mode}: ${row.note}`);
+  if (reasons.length === 0) reasons.push("every required check and every reproduced vector passed on this runtime");
 
   return {
     runtime: facts, schemes, vectors, checks, availability, benchmark, samples: measured, verdict, reasons,
@@ -404,6 +533,8 @@ export function runReadiness(options: HarnessOptions = {}): ReadinessReport {
       "Fixtures are synthetic; no production key, credential or artifact is used.",
       "ML-DSA known-answer vectors (NIST ACVP) are not bundled offline: the PQ leg is checked by size against FIPS 204 Table 2 and by a sign/verify round trip, not against a published ML-DSA vector.",
       "Timings measure this machine only; they are not a cross-platform comparison.",
+      "Envelope timings are the full public API per operation; key generation is outside the loop, but DER re-parsing of the same key material is inside it, as a real verifier would pay it.",
+      "RSS is reported as an endpoint delta (after the loop minus before it), not a peak; measuring a peak needs a fresh process per mode.",
       "Envelope sizes are the canonical JSON bytes, not a wire encoding.",
       "A verified envelope proves two keys signed the same bytes, never that the signers are authorised.",
     ],
@@ -411,7 +542,12 @@ export function runReadiness(options: HarnessOptions = {}): ReadinessReport {
 }
 
 function sizesOf(scheme: SignatureScheme) {
-  const keys = scheme.available() ? (scheme.fromSeed ? scheme.fromSeed(seedOf(`sizes-${scheme.id}`)) : scheme.generate()) : null;
+  let keys: SchemeKeyPair | null = null;
+  try {
+    keys = scheme.available() ? (scheme.fromSeed ? scheme.fromSeed(seedOf(`sizes-${scheme.id}`)) : scheme.generate()) : null;
+  } catch {
+    keys = null;
+  }
   return {
     spkiPublicKeyBytes: keys?.publicKey.length ?? scheme.publicKeyBytes,
     rawPublicKeyBytes: scheme.rawPublicKeyBytes ?? scheme.publicKeyBytes,
@@ -419,30 +555,40 @@ function sizesOf(scheme: SignatureScheme) {
   };
 }
 
-/** A scheme that reports itself unavailable must be refused, not silently treated as absent. */
-function pqUnavailableRefused(pq: SignatureScheme): boolean {
-  const unavailable: SignatureScheme = { ...pq, available: () => false };
-  const keys = pq.available() ? (pq.fromSeed ? pq.fromSeed(seedOf("refusal")) : pq.generate()) : null;
-  if (!keys) return true;
-  const payload = utf8("{}\n");
-  const context = { domain: "anima-artifact-signature/v1", artifactId: "refusal-probe" };
-  const policy: EnvelopePolicy = {
-    mode: "hybrid-required", classicalAlg: ed25519Scheme().id, pqAlg: unavailable.id, policyEpoch: 1, maxEnvelopeBytes: 64 * 1024,
-  };
-  const encoded = buildEnvelope({
-    context, payload, policy,
-    classical: { scheme: ed25519Scheme(), keyId: "classical-probe", privateKey: ed25519Scheme().generate().privateKey },
-    pq: { scheme: pq, keyId: "pq-probe", privateKey: keys.privateKey },
+/**
+ * A scheme that reports itself unavailable must be refused, not silently treated as absent. The
+ * probe signs with one classical key and trusts that same key, so the only reason left for a
+ * refusal is the unavailable PQ scheme under test.
+ */
+function pqUnavailableRefused(pq: SignatureScheme, classical: SignatureScheme): CheckResult {
+  return check("unsupported-algorithm-refused", "a scheme the runtime cannot perform is refused, never skipped", () => {
+    const unavailable: SignatureScheme = { ...pq, available: () => false };
+    const pqKeys = pq.available() ? keyPairFor(pq, "refusal-pq") : null;
+    if (!pqKeys) return null; // the runtime cannot perform it at all: nothing to probe
+    const classicalKeys = keyPairFor(classical, "refusal-classical");
+    const payload = utf8("{}\n");
+    const context = { domain: "anima-artifact-signature/v1", artifactId: "refusal-probe" };
+    const policy: EnvelopePolicy = {
+      mode: "hybrid-required", classicalAlg: classical.id, pqAlg: unavailable.id, policyEpoch: 1, maxEnvelopeBytes: 64 * 1024,
+    };
+    const encoded = buildEnvelope({
+      context, payload, policy,
+      classical: { scheme: classical, keyId: "classical-probe", privateKey: classicalKeys.privateKey },
+      pq: { scheme: pq, keyId: "pq-probe", privateKey: pqKeys.privateKey },
+    });
+    const result = inspectEnvelope({
+      encoded, payload, context, policy,
+      trustedKeys: [
+        { keyId: "classical-probe", alg: classical.id, role: "classical", publicKey: classicalKeys.publicKey, revoked: false },
+        { keyId: "pq-probe", alg: pq.id, role: "post-quantum", publicKey: pqKeys.publicKey, revoked: false },
+      ],
+      schemes: { [classical.id]: classical, [pq.id]: unavailable },
+    });
+    if (result.kind === "refused" && result.reason === "unsupported_algorithm") return null;
+    return result.kind === "refused"
+      ? `refused for the wrong reason: ${result.reason}`
+      : "an unavailable scheme was accepted";
   });
-  const result = inspectEnvelope({
-    encoded, payload, context, policy,
-    trustedKeys: [
-      { keyId: "classical-probe", alg: "ed25519", role: "classical", publicKey: ed25519Scheme().generate().publicKey, revoked: false },
-      { keyId: "pq-probe", alg: pq.id, role: "post-quantum", publicKey: keys.publicKey, revoked: false },
-    ],
-    schemes: { ed25519: ed25519Scheme(), [pq.id]: unavailable },
-  });
-  return result.kind === "refused" && result.reason === "unsupported_algorithm";
 }
 
 /**
@@ -470,10 +616,17 @@ export function renderReadiness(report: ReadinessReport): string {
   lines.push("", "## Runtime availability", "", "| fact | available | detail |", "|---|---|---|");
   for (const fact of report.availability) lines.push(`| ${fact.id} | ${fact.ok ? "yes" : "no"} | ${fact.detail} |`);
   lines.push("", "## Envelope checks", "", "| check | result | detail |", "|---|---|---|");
-  for (const check of report.checks) lines.push(`| ${check.id} | ${check.ok ? "PASS" : "FAIL"} | ${check.detail} |`);
-  lines.push("", "## Envelope cost", "", "| mode | envelope (B) | persisted record (B) | sign median (us) | verify median (us) | samples | RSS delta (KiB) |", "|---|---|---|---|---|---|---|");
+  for (const check_ of report.checks) lines.push(`| ${check_.id} | ${check_.ok ? "PASS" : "FAIL"} | ${check_.detail} |`);
+  lines.push(
+    "",
+    "## Envelope cost",
+    "",
+    "| mode | status | envelope (B) | persisted record (B) | sign median (us) | verify median (us) | samples | RSS endpoint delta (KiB) |",
+    "|---|---|---|---|---|---|---|---|",
+  );
   for (const entry of report.benchmark) {
-    lines.push(`| ${entry.mode} | ${entry.envelopeBytes ?? "-"} | ${entry.persistedBytes ?? "-"} | ${entry.signMedianMicros?.toFixed(1) ?? "-"} | ${entry.verifyMedianMicros?.toFixed(1) ?? "-"} | ${entry.samples} | ${Math.round(entry.rssDeltaBytes / 1024)} |`);
+    const missing = entry.missingSchemes.length > 0 ? ` (missing: ${entry.missingSchemes.join(", ")})` : "";
+    lines.push(`| ${entry.mode} | ${entry.status}${missing} | ${entry.envelopeBytes ?? "-"} | ${entry.persistedBytes ?? "-"} | ${entry.signMedianMicros?.toFixed(1) ?? "-"} | ${entry.verifyMedianMicros?.toFixed(1) ?? "-"} | ${entry.samples} | ${Math.round(entry.rssEndpointDeltaBytes / 1024)} |`);
   }
   if (report.samples.length > 0) {
     lines.push("", "## Primitive cost", "", "| algorithm | public key (B) | signature (B) | sign median (us) | verify median (us) |", "|---|---|---|---|---|");

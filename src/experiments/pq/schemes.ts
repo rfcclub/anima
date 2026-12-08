@@ -37,7 +37,10 @@ export interface SignatureScheme {
   readonly rawPublicKeyBytes: number;
   /** Raw signature length, in bytes. */
   readonly signatureBytes: number;
-  /** True only when this runtime can actually perform the algorithm. */
+  /**
+   * True only when this runtime can actually perform the algorithm. The probe generates a key, so
+   * implementations memoize it: measurement loops must not pay for a capability question.
+   */
   available(): boolean;
   generate(): SchemeKeyPair;
   sign(privateKey: Uint8Array, message: Uint8Array): Uint8Array;
@@ -51,6 +54,25 @@ export interface SignatureScheme {
 }
 
 const der = (bytes: Uint8Array): Buffer => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+/**
+ * Adapters this module built for the real platform provider. A test double that copies a label is
+ * structurally identical, so identity is tracked here instead of being inferred from the id:
+ * `isPlatformScheme()` is what lets a verdict mean "the standard implementation ran", not
+ * "something claimed to be it".
+ */
+const PLATFORM_SCHEMES = new WeakSet<SignatureScheme>();
+
+/** True only for an adapter `ed25519Scheme()`/`mlDsaScheme()` returned: the real provider port. */
+export function isPlatformScheme(scheme: SignatureScheme): boolean {
+  return PLATFORM_SCHEMES.has(scheme);
+}
+
+/** Probe once per adapter: the capability answer cannot change inside one process. */
+function memoizeProbe(probe: () => boolean): () => boolean {
+  let cached: boolean | null = null;
+  return () => (cached ??= probe());
+}
 
 /**
  * Refuse key material whose size is not the one the labelled parameter set publishes: a wrong
@@ -83,20 +105,20 @@ export function ed25519Scheme(): SignatureScheme {
     createPublicKey({ key: der(bytes), type: "spki", format: "der" });
   // RFC 8410: PKCS#8 prefix followed by the 32-byte seed.
   const PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
-  return {
+  const scheme: SignatureScheme = {
     id: "ed25519",
     role: "classical",
     publicKeyBytes: 44,
     rawPublicKeyBytes: 32,
     signatureBytes: 64,
-    available: () => {
+    available: memoizeProbe(() => {
       try {
         generateKeyPairSync("ed25519");
         return true;
       } catch {
         return false;
       }
-    },
+    }),
     generate: () => {
       const { publicKey, privateKey } = generateKeyPairSync("ed25519");
       return derKeyPair(privateKey, publicKey);
@@ -109,6 +131,8 @@ export function ed25519Scheme(): SignatureScheme {
       return derKeyPair(privateKey, createPublicKey(privateKey));
     },
   };
+  PLATFORM_SCHEMES.add(scheme);
+  return scheme;
 }
 
 /** The parameter sets FIPS 204 standardizes, and the only PQ labels the experiment may claim. */
@@ -125,6 +149,14 @@ const ML_DSA_PARAMETERS: Record<
   "ml-dsa-87": { oid: 0x13, publicKeyBytes: 2614, rawPublicKeyBytes: 2592, signatureBytes: 4627 },
 };
 
+/**
+ * The PKCS#8 tail that wraps a 32-byte ML-DSA seed, exactly as OpenSSL 3.6 emits it: a
+ * context-specific [0] tag (`80`) around the nested OCTET STRING (`04 20` + 32 seed bytes).
+ * Pinned here as a named constant so a test can assert the bytes against a provider-generated key
+ * instead of the encoding being re-derived (or "fixed") from first principles.
+ */
+export const ML_DSA_SEED_PKCS8_TAIL = "04228020";
+
 /** The standardized FIPS 204 parameter set names this experiment recognises. */
 export const ML_DSA_NAMES: ReadonlySet<string> = new Set(Object.keys(ML_DSA_PARAMETERS) as MlDsaName[]);
 
@@ -135,20 +167,20 @@ export function mlDsaScheme(name: MlDsaName = "ml-dsa-65"): SignatureScheme {
     createPrivateKey({ key: der(bytes), type: "pkcs8", format: "der" });
   const publicFrom = (bytes: Uint8Array): KeyObject =>
     createPublicKey({ key: der(bytes), type: "spki", format: "der" });
-  return {
+  const scheme: SignatureScheme = {
     id: name,
     role: "post-quantum",
     publicKeyBytes: parameters.publicKeyBytes,
     rawPublicKeyBytes: parameters.rawPublicKeyBytes,
     signatureBytes: parameters.signatureBytes,
-    available: () => {
+    available: memoizeProbe(() => {
       try {
         generateKeyPairSync(name);
         return true;
       } catch {
         return false;
       }
-    },
+    }),
     generate: () => {
       const { publicKey, privateKey } = generateKeyPairSync(name);
       return checkedKeyPair(privateKey as KeyObject, publicKey as KeyObject, parameters);
@@ -157,17 +189,22 @@ export function mlDsaScheme(name: MlDsaName = "ml-dsa-65"): SignatureScheme {
     verify: (publicKey, message, signature) => nodeVerify(null, der(message), publicFrom(publicKey), der(signature)),
     fromSeed: (seed) => {
       if (seed.length !== 32) throw new RangeError("ml-dsa seed must be 32 bytes");
-      // PKCS#8 for ML-DSA: AlgorithmIdentifier (2.16.840.1.101.3.4.3.<oid>) wrapping the
-      // 32-byte seed CHOICE. The OID must be exactly two hex digits: a short one silently
-      // selects a different parameter set, which checkedKeyPair() below refuses.
+      // PKCS#8 for ML-DSA, as the platform provider itself emits it: the AlgorithmIdentifier
+      // (2.16.840.1.101.3.4.3.<oid>) wraps a context-specific [0] tag (`80`) that carries the
+      // nested OCTET STRING (`04 20` + 32-byte seed), i.e. the `80 20` prefix below. This is what
+      // OpenSSL 3.6 parses; a plain `04 20` there is rejected as an unsupported decoder input.
+      // The OID must be exactly two hex digits: a short one silently selects a different
+      // parameter set, which checkedKeyPair() below refuses.
       const prefix = Buffer.concat([
         Buffer.from("3034020100300b06096086480165030403" + parameters.oid.toString(16).padStart(2, "0"), "hex"),
-        Buffer.from("04228020", "hex"),
+        Buffer.from(ML_DSA_SEED_PKCS8_TAIL, "hex"),
       ]);
       const privateKey = privateFrom(Buffer.concat([prefix, der(seed)]));
       return checkedKeyPair(privateKey, createPublicKey(privateKey), parameters);
     },
   };
+  PLATFORM_SCHEMES.add(scheme);
+  return scheme;
 }
 
 /** The schemes the experiment knows about, keyed by the label bound into an envelope. */

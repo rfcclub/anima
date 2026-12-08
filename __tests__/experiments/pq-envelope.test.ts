@@ -291,6 +291,40 @@ describe("PQ-6 negative: revoked keys, oversized input and unknown versions", ()
     expect(calls).toBe(0);
   });
 
+  test("a classical-only envelope verifies on a runtime that cannot perform the PQ scheme", () => {
+    // The regression this pins: the PQ half is absent from a `classical-only` envelope, so a
+    // runtime without ML-DSA must still be able to verify one. Refusing it as
+    // `unsupported_algorithm` would make the classical baseline unmeasurable exactly on the
+    // runtimes where the PQ question matters most.
+    const classicalOnly = buildEnvelope({
+      context: CONTEXT, payload: PAYLOAD, policy: { ...POLICY, mode: "classical-only" },
+      classical: { scheme: classicalScheme, keyId: KEY_ID.classical, privateKey: classical.keys.privateKey },
+    });
+    const result = inspectEnvelope({
+      encoded: classicalOnly, payload: PAYLOAD, context: CONTEXT, trustedKeys: registry(),
+      policy: { ...POLICY, mode: "classical-only" },
+      schemes: { [classicalScheme.id]: classicalScheme },
+    });
+    verified(result);
+    if (result.kind === "verified") expect(result.pq).toBeNull();
+
+    // The PQ-only mode is still refused there: only the halves a policy requires need to exist,
+    // and the half this one needs is a scheme the runtime cannot perform (Bun + BoringSSL today).
+    const labelled: SignatureScheme = { ...pqScheme, id: "ml-dsa-65" };
+    const pqOnlyPolicy: EnvelopePolicy = { ...POLICY, mode: "pq-only", pqAlg: labelled.id };
+    const pqOnly = buildEnvelope({
+      context: CONTEXT, payload: PAYLOAD, policy: pqOnlyPolicy,
+      pq: { scheme: labelled, keyId: KEY_ID.pq, privateKey: pq.keys.privateKey },
+    });
+    const refusedPq = inspectEnvelope({
+      encoded: pqOnly, payload: PAYLOAD, context: CONTEXT, policy: pqOnlyPolicy,
+      trustedKeys: registry({ pq: { keyId: KEY_ID.pq, alg: labelled.id, role: "post-quantum", publicKey: pq.trusted, revoked: false } }),
+      schemes: { [classicalScheme.id]: classicalScheme, [labelled.id]: { ...labelled, available: () => false } },
+    });
+    expect(refusedPq.kind).toBe("refused");
+    if (refusedPq.kind === "refused") expect(refusedPq.reason).toBe("unsupported_algorithm");
+  });
+
   test("an unsupported algorithm is reported, never silently skipped", () => {
     const unavailable: SignatureScheme = {
       ...pqScheme,

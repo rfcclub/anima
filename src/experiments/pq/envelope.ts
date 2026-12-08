@@ -274,11 +274,16 @@ export function inspectEnvelope(input: InspectEnvelopeInput): EnvelopeInspection
   if (ctx.mode !== mode || ctx.policyEpoch !== input.policy.policyEpoch) return refuse("policy_mismatch");
   if (ctx.domain !== input.context.domain || ctx.artifactId !== input.context.artifactId) return refuse("context_mismatch");
 
+  // Only the halves this policy requires have to exist and be performable. A `classical-only`
+  // envelope must verify on a runtime that has no ML-DSA at all: refusing it there would make the
+  // baseline unmeasurable exactly where the PQ question matters most.
   const schemes = input.schemes ?? defaultSchemes();
-  const classicalScheme = schemes[input.policy.classicalAlg];
-  const pqScheme = schemes[input.policy.pqAlg];
-  if (!classicalScheme || !pqScheme) return refuse("unsupported_algorithm");
-  for (const scheme of [classicalScheme, pqScheme]) if (!scheme.available()) return refuse("unsupported_algorithm");
+  const classicalScheme = wantsClassical ? schemes[input.policy.classicalAlg] : null;
+  const pqScheme = wantsPq ? schemes[input.policy.pqAlg] : null;
+  if ((wantsClassical && !classicalScheme) || (wantsPq && !pqScheme)) return refuse("unsupported_algorithm");
+  for (const scheme of [classicalScheme, pqScheme]) {
+    if (scheme && !scheme.available()) return refuse("unsupported_algorithm");
+  }
 
   const present = (name: string): unknown => Object.hasOwn(envelope, name) ? envelope[name] : undefined;
   const classicalRaw = present("classical"), pqRaw = present("pq");

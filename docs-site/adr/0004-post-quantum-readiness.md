@@ -53,42 +53,72 @@ Under `hybrid-required`:
 
 ## Measured results
 
-Hardware: Apple M4, 10 cores, 24 GiB, macOS 26.4 (arm64). Sample count: 64 iterations per measured loop, medians
-of per-operation wall time. Two observations per runtime below.
+Hardware: Apple M4, 10 cores, 24 GiB, macOS (darwin 25.4.0, arm64). Sample count: 64 iterations per measured
+loop, median of per-operation wall time, three independent runs; a cell shows `median (range across the three run
+medians)`.
 
-| runtime | crypto provider | ML-DSA available | verdict |
-|---|---|---|---|
-| Bun 1.3.14 | BoringSSL (bundled) | no | **INCONCLUSIVE** |
-| Node 26.5.0 | OpenSSL 3.6.3 | yes (ml-dsa-44/65/87) | **PASS** |
+Every mode is measured **independently and only against the schemes it needs**, so a runtime without ML-DSA still
+reports a classical-only row instead of reporting nothing:
 
-Envelope cost on the runtime that has ML-DSA (Node 26.5.0 / OpenSSL 3.6.3). Three independent runs of 64
-samples each; a cell shows `median (range across the three run medians)`:
+| runtime | crypto provider | ML-DSA available | classical-only | pq-only | hybrid-required | verdict |
+|---|---|---|---|---|---|---|
+| Bun 1.3.14 | BoringSSL (bundled) | no | **measured** | unavailable | unavailable | **INCONCLUSIVE** |
+| Node 26.5.0 | OpenSSL 3.6.3 | yes (ml-dsa-44/65/87) | **measured** | **measured** | **measured** | **PASS** |
 
-| mode | envelope (B) | persisted record (B) | sign median (µs) | verify median (µs) |
-|---|---|---|---|---|
-| classical-only (Ed25519) | 430 | 540 | 74.8 (73.6–75.0) | 175.1 (174.1–175.8) |
-| pq-only (ML-DSA-65) | 4735 | 4838 | 507.0 (459.0–523.6) | 226.6 (223.2–229.5) |
-| hybrid-required | 4901 | 5026 | 567.8 (564.1–707.5) | 294.8 (291.0–298.3) |
+Bun 1.3.14, classical-only (the only mode it can perform):
 
-Primitive cost, same runtime and sample size (three run medians, range in parentheses):
+| metric | value |
+|---|---|
+| envelope | 430 B |
+| persisted record | 540 B |
+| sign median | 21.5 µs (20.5–22.9) |
+| verify median | 32.5 µs (31.6–35.4) |
+| samples | 64 |
+
+Node 26.5.0 / OpenSSL 3.6.3, all three modes:
+
+| mode | envelope (B) | persisted record (B) | sign median (µs) | verify median (µs) | samples |
+|---|---|---|---|---|---|
+| classical-only (Ed25519) | 430 | 540 | 88.3 (64.7–158.6) | 119.5 (84.2–205.5) | 64 |
+| pq-only (ML-DSA-65) | 4735 | 4838 | 640.5 (512.8–1238.0) | 167.6 (142.4–438.9) | 64 |
+| hybrid-required | 4901 | 5026 | 763.9 (534.6–1344.0) | 317.2 (232.8–518.3) | 64 |
+
+Primitive cost, same runtime and sample size:
 
 | algorithm | public key (SPKI DER, B) | signature (B) | sign median (µs) | verify median (µs) |
 |---|---|---|---|---|
-| Ed25519 | 44 | 64 | 62.8 (62.4–67.0) | 72.1 (70.9–74.5) |
-| ML-DSA-65 | 1974 | 3309 | 415.1 (386.2–424.6) | 108.4 (108.0–110.7) |
+| Ed25519 | 44 | 64 | 95.2 (68.8–201.1) | 101.4 (76.8–226.1) |
+| ML-DSA-65 | 1974 | 3309 | 678.5 (383.9–816.1) | 138.2 (117.6–296.3) |
 
-Published vectors: RFC 8032 §7.1 TEST 1–3 reproduce exactly on both runtimes.
+Published vectors, reported as two independent claims per RFC 8032 §7.1 TEST 1–3 because they can fail separately:
+the published signature **verifies** under the published public key (verification only), and signing the published
+seed **reproduces** the published public key and signature bytes exactly. Both pass on both runtimes.
 
-**Methodology.** `performance.now()` around one operation, one operation per iteration, 64 iterations, median of the
-per-operation wall time; the size and envelope bytes are exact and identical across runs, while the sign time
-varies because a fresh signature over a freshly built envelope includes key loading and JSON serialisation. The
-persisted record is the envelope embedded in a versioned record (`anima-pq-record/v1`), the shape a store would
-hold; nothing is written to disk. RSS delta is a coarse bound over the loop, not a profile.
+**Methodology.**
 
-Reading the numbers: the hybrid envelope is about **11.4× the size** of the classical-only envelope (and the
-persisted record **9.3×**), and hybrid signing is **7.5–9.6×** the classical-only sign time. That is the whole cost
-argument for adoption, and it is dominated by the ML-DSA signature (3309 B) and key (1974 B), not by the envelope
-format: the envelope's own framing is ~160 B over the sum of the two signatures.
+- *Capability probes are outside the timing loops.* `available()` generates a key on the platform adapters, so it is
+  called once per adapter and memoized, and the harness probes before any loop. The timings therefore contain no
+  key generation.
+- *What the timings do contain.* Each sample is one full public-API operation: `buildEnvelope` (canonical context,
+  payload SHA-256, one sign per required half, JSON serialisation, size check) and `inspectEnvelope` (decode,
+  canonical-form check, policy/context/payload binding, registry checks, base64 decode, one verify per half). The
+  envelope key material is derived once, before the loop; the DER re-parsing of that key inside each operation is
+  kept deliberately, because a real verifier pays it per request. These are **end-to-end envelope** numbers, not
+  primitive numbers — the primitive table above is the same loops with no envelope around them.
+- *Ranges, not a single number.* Sign timings on a laptop vary by 2–3× between runs (see the ranges); the sizes are
+  exact and identical across runs. Treat the ranges as the honest uncertainty and the medians as indicative.
+- *RSS is an endpoint delta.* The reported value is `process.memoryUsage().rss` after the loop minus before it, per
+  mode. It is **not** a peak and **not** an upper bound: measuring a peak needs a fresh process per mode. It is
+  reported to show order of magnitude, not to justify a memory budget.
+- *Persistence is bytes, not a store.* The persisted record is the envelope embedded in a versioned record
+  (`anima-pq-record/v1`), the shape a store would hold; nothing is written to disk.
+
+Reading the numbers: the hybrid envelope is about **11.4× the size** of the classical-only envelope (persisted
+record **9.3×**), and the hybrid sign median is about **8.7×** the classical-only sign median. That ratio is a ratio
+of two noisy medians — the per-run ratios ranged 3.4–20.8× — so prefer the additive view: hybrid sign median minus
+classical-only sign median is ~675 µs, about one ML-DSA-65 signature at these medians (678 µs). The cost is
+dominated by the ML-DSA signature (3309 B) and public key (1974 B), not by the format: the envelope's own framing is
+~160 B over the sum of the two signatures.
 
 ## Dependency maturity, interoperability and operations
 
@@ -111,7 +141,7 @@ than the JSON Web Signature profile. JOSE/COSE ML-DSA profiles exist but adoptin
 because their key and algorithm identifiers would become a compatibility contract.
 
 **Operational limits.** A hybrid envelope is 4901 B (5026 B as a persisted record) and hybrid verification is
-291–298 µs on the reference machine, so an endpoint that accepts one must bound envelope size (the policy
+233–518 µs on the reference machine, so an endpoint that accepts one must bound envelope size (the policy
 carries `maxEnvelopeBytes`, checked before any crypto) and bound verification cost per request; otherwise a
 peer can make ANIMA do ML-DSA work for free. Key custody, rotation and revocation are represented in the
 envelope's trusted-key registry (`revoked`) but are not implemented as a lifecycle.
@@ -122,8 +152,9 @@ Ed25519 receipt) is untouched, and nothing in `src/` or `packages/` imports the 
 ## Verdict and recommendation
 
 **PASS for the experiment's own question on Node 26.5.0; INCONCLUSIVE on Bun 1.3.14.** The envelope holds its
-rules on both runtimes (only the PQ availability differs, which is exactly what the harness reports instead of
-scoring).
+rules on both runtimes. On Bun the harness measures the classical-only baseline and marks pq-only and
+hybrid-required `unavailable`, naming the missing `ml-dsa-65`, and the overall verdict stays INCONCLUSIVE because
+the hybrid question — the actual #771 question — was not answered there.
 
 Recommendation: **do not adopt in production now.**
 
