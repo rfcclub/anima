@@ -226,3 +226,30 @@ describe("the one-call status read", () => {
     expect(parsed.candidates.map((candidate: { issue: number }) => candidate.issue)).toEqual([9, 11]);
   });
 });
+
+describe("an idle stretch is a stretch, not the last fingerprint", () => {
+  test("leaving idle and idling again with the same candidates records a new idle event", async () => {
+    blockedWork("no progress in 3 revise rounds", 9);
+    const { gh } = github([issue(9, "body", ["orca:approved"])], []);
+    const first = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(first.idle).toBe(true);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
+
+    // The lane becomes active: a work holds a slot. The exit from the idle stretch is recorded.
+    const running = store.createWork({ repo: "rfcclub/anima", issue: 10, approvedDigest: "d3d3d3d3d3d3", config: loadWorkConfig({}) }).work;
+    store.setState(running.workId, "running");
+    const active = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(active.idle).toBe(false);
+    expect(store.listLaneEvents().map((event) => event.kind)).toEqual(["idle", "idle-end"]);
+
+    // Still active on a second poll: nothing more is written for the same stretch.
+    await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(store.listLaneEvents().map((event) => event.kind)).toEqual(["idle", "idle-end"]);
+
+    // The work ends and the lane is idle again with the same candidates: this is a new stretch, so a new record.
+    store.setState(running.workId, "blocked", "operator stopped it");
+    const again = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(again.idle).toBe(true);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(2);
+  });
+});

@@ -154,7 +154,8 @@ export function laneFingerprint(candidates: ReadonlyArray<Pick<LaneCandidate, "r
 
 /**
  * One read for the orchestrator: the slots, every blocked work with its raise status, and the candidate list the
- * owner can approve from. Records one `idle` event per idle stretch (same candidate set), and never starts anything.
+ * owner can approve from. Records one `idle` event per idle stretch (same candidate set) and one `idle-end` when the
+ * lane stops being idle, so a later stretch with the same candidates is recorded again, and never starts anything.
  */
 export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   const { store, repos, gh } = deps;
@@ -238,13 +239,19 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     candidates.push({ kind: "intent", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: "complete-intent" });
   }
 
+  // An idle *stretch* is what is recorded, not the last fingerprint: the stretch ends when the lane stops being idle,
+  // and the next idle poll — even with the same candidates — starts a new one (rfcclub/anima#801 review).
+  const fingerprint = laneFingerprint(candidates);
+  const latest = store.latestLaneEvent();
   if (idle) {
     // The idle record carries one canonical, validated string — never raw issue metadata inside a JSON object — so no
     // field read from GitHub can shape the persisted detail (rfcclub/anima#801 review).
-    const fingerprint = laneFingerprint(candidates);
-    const latest = store.latestLaneEvent();
     const latestKey = latest?.kind === "idle" ? latest.detail : undefined;
     if (latestKey !== fingerprint) store.appendLaneEvent("idle", fingerprint);
+  } else if (polled && latest?.kind === "idle") {
+    // The lane left the idle stretch it had recorded. The exit carries that stretch's own fingerprint, so a later
+    // idle poll with the same candidate set is a new stretch and is recorded, instead of matching a stale fingerprint.
+    store.appendLaneEvent("idle-end", latest.detail);
   }
 
   return { slots, idle, blocked, candidates };
