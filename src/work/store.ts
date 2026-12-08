@@ -584,10 +584,12 @@ export class WorkStore {
 
   /**
    * Commit the transfer recorded by `requestNoProgressRetry`, once the replacement start job was accepted: the work
-   * moves to the other author and is queued again, and the transfer is recorded as dispatched. A work that moved on
-   * (another state, another block, another author) is left alone.
+   * moves to the other author and is queued again, and the transfer is recorded as dispatched. The replacement job is
+   * stored as the work's start job in the same write, so start-job recovery observes the accepted retry rather than
+   * the approval's original job (rfcclub/anima#801 review). A work that moved on (another state, another block,
+   * another author) is left alone.
    */
-  completeNoProgressRetry(input: { workId: string; block: number; author: string; reason: string; digest: string }): WorkRecord | null {
+  completeNoProgressRetry(input: { workId: string; block: number; author: string; reason: string; digest: string; jobId: string }): WorkRecord | null {
     return this.db.transaction((): WorkRecord | null => {
       const work = this.getWork(input.workId);
       const events = this.listEvents(input.workId);
@@ -596,10 +598,12 @@ export class WorkStore {
       if (!requested || (requested.detail as { author?: unknown }).author !== input.author) return null;
       if (!work || work.state !== "blocked" || work.blockedReason !== input.reason || work.author === input.author) return null;
       if (!sameApproval(work, input.digest)) return null;
-      this.db.run("UPDATE works SET author = ?, state = 'queued', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
-        [input.author, this.stamp(), work.workId]);
+      // The retry job replaces the approval's original job: recovery must observe the job that was just accepted.
+      if (input.jobId.trim() === "") return null;
+      this.db.run("UPDATE works SET author = ?, state = 'queued', blocked_reason = NULL, start_job_id = ?, updated_at = ? WHERE work_id = ?",
+        [input.author, input.jobId, this.stamp(), work.workId]);
       this.writeEvent(work.workId, "no-progress-retry", {
-        block: input.block, author: input.author, previousAuthor: work.author, reason: input.reason, head: work.prHead,
+        block: input.block, author: input.author, previousAuthor: work.author, reason: input.reason, head: work.prHead, jobId: input.jobId,
       });
       return this.mustGet(work.workId);
     }).immediate();

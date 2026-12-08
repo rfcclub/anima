@@ -646,7 +646,9 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
                 repo, issue: issue.number, workId: latest.workId, jobId: job.id,
               });
             } else {
-              const retried = store.completeNoProgressRetry({ workId: latest.workId, block, author: retryAuthor, reason, digest });
+              // The accepted job is stored with the transfer, so start-job recovery observes this retry, not the
+              // approval's original job (rfcclub/anima#801 review).
+              const retried = store.completeNoProgressRetry({ workId: latest.workId, block, author: retryAuthor, reason, digest, jobId: job.id });
               if (retried) {
                 log("info", "no-progress work retried with another author", {
                   repo, issue: issue.number, workId: retried.workId, author: retried.author, previousAuthor: latest.author, block,

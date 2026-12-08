@@ -83,11 +83,13 @@ describe("the no-progress retry decision", () => {
     // The request changes nothing about the work: a failed send leaves it blocked with the request on record.
     expect(requested).toMatchObject({ state: "blocked", author: "worker" });
     expect(store.listEvents(work.workId).filter((event) => event.kind === "no-progress-retry-requested")).toHaveLength(1);
-    const moved = store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: work.approvedDigest });
+    const moved = store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: work.approvedDigest, jobId: "job-retry" });
     expect(moved).toMatchObject({ author: "vesta", state: "queued", blockedReason: null });
+    // The accepted retry job is the work's start job: recovery observes the retry, not the approval's original job.
+    expect(moved!.startJobId).toBe("job-retry");
     expect(store.listEvents(work.workId).filter((event) => event.kind === "no-progress-retry")).toHaveLength(1);
     // The work is no longer blocked, so the same transfer is not committed twice.
-    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: work.approvedDigest })).toBeNull();
+    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: work.approvedDigest, jobId: "job-retry" })).toBeNull();
   });
 
   test("a transfer is refused when the block belongs to an older approval", () => {
@@ -101,15 +103,23 @@ describe("the no-progress retry decision", () => {
     // Its own approval digest is accepted, and a commit for another approval is refused.
     expect(store.requestNoProgressRetry({ workId: work.workId, reason, author: "vesta", block: 1, digest: "d1d1d1d1d1d1" }))
       .not.toBeNull();
-    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: "a1a1a1a1a1a1" }))
+    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: "a1a1a1a1a1a1", jobId: "job-retry" }))
       .toBeNull();
-    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: "d1d1d1d1d1d1" }))
+    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: "d1d1d1d1d1d1", jobId: "job-retry" }))
       .toMatchObject({ author: "vesta", state: "queued" });
+  });
+
+  test("a transfer without an accepted job id is refused", () => {
+    const work = blocked();
+    const reason = work.blockedReason!;
+    store.requestNoProgressRetry({ workId: work.workId, reason, author: "vesta", block: 1, digest: work.approvedDigest });
+    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: work.approvedDigest, jobId: " " })).toBeNull();
+    expect(store.getWork(work.workId)).toMatchObject({ state: "blocked", author: "worker" });
   });
 
   test("a request for a block that was never recorded is not committed", () => {
     const work = blocked();
-    expect(store.completeNoProgressRetry({ workId: work.workId, block: 9, author: "vesta", reason: work.blockedReason!, digest: work.approvedDigest })).toBeNull();
+    expect(store.completeNoProgressRetry({ workId: work.workId, block: 9, author: "vesta", reason: work.blockedReason!, digest: work.approvedDigest, jobId: "job-retry" })).toBeNull();
     expect(store.getWork(work.workId)).toMatchObject({ state: "blocked", author: "worker" });
   });
 });
@@ -231,6 +241,8 @@ describe("the retry dispatch is durable and independently keyed", () => {
     await dispatchApprovedIssues(deps as never);
     expect(store.getWork(workId)).toMatchObject({ state: "queued", author: "vesta" });
     expect(enqueued).toHaveLength(1);
+    // The accepted retry job is the work's start job, so start-job recovery observes it and not the original job.
+    expect(store.getWork(workId)!.startJobId).toBe("job-retry");
     // Its own durable identity: never the approval's original start-work key.
     expect(enqueued[0]!.idempotencyKey).toBe(`work:example/repo#${number}:${issueDigest(body)}:t1`);
     // A third poll does not transfer it again.

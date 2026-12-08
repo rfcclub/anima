@@ -166,6 +166,10 @@ describe("the status read reports the current block and the current approval", (
     const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
     expect(status.idle).toBe(false);
     expect(status.candidates.map((candidate) => candidate.issue)).toContain(7);
+    // The old block answers the older approval: the fresh approval is not offered as its retry, but as unattempted
+    // (rfcclub/anima#801 review).
+    expect(status.candidates.find((candidate) => candidate.issue === 7)!.reason).toBe("unattempted");
+    expect(status.blocked[0]).toMatchObject({ issue: 7, reasonClass: "no-progress" });
   });
 
   test("an approved issue whose current work exists is not waiting to start", async () => {

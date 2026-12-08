@@ -37,6 +37,8 @@ export interface BlockedLaneWork {
   issue: number;
   reason: string;
   reasonClass: BlockReasonClass;
+  /** The approval this block answers: a block for older text is not the retry of an edited, re-approved issue. */
+  approvedDigest: string;
   /** `delivered`: the owner was told; `pending`: recorded, not yet delivered; `not-yet`: no raise recorded. */
   raised: "delivered" | "pending" | "not-yet";
 }
@@ -130,7 +132,8 @@ function blockedWorks(store: LaneStatusDeps["store"]): BlockedLaneWork[] {
     const events = store.listEvents(work.workId);
     const key = currentBlockRaiseKey({ workId: work.workId, prHead: work.prHead, blockedReason: work.blockedReason }, events);
     const raised = blockRaiseStatus(events, key);
-    return [{ workId: work.workId, repo: work.repo, issue: work.issue, reason, reasonClass: blockReasonClass(reason), raised }];
+    return [{ workId: work.workId, repo: work.repo, issue: work.issue, reason, reasonClass: blockReasonClass(reason),
+      approvedDigest: work.approvedDigest, raised }];
   });
 }
 
@@ -211,16 +214,19 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   const candidates: LaneCandidate[] = [];
   // A blocked work whose approval is still open and whose block is retry-eligible is an approved candidate: the
   // owner can let the lane take the bounded next step for it.
+  // Keyed by issue *and* approval digest, so a block for older text is never offered as the retry of an edited,
+  // re-approved issue: only the block of the approval now being dispatched can be retried (rfcclub/anima#801 review).
   const blockedByIssue = new Map<string, BlockedLaneWork>();
   for (const work of blocked) {
     if (!retryEligible(work.reasonClass)) continue;
-    blockedByIssue.set(`${work.repo.toLowerCase()}#${work.issue}`, work);
+    blockedByIssue.set(`${work.repo.toLowerCase()}#${work.issue}#${work.approvedDigest.toLowerCase().slice(0, 12)}`, work);
   }
   for (const { repo, issue } of approved) {
-    const work = blockedByIssue.get(`${repo.toLowerCase()}#${issue.number}`);
+    const key = `${repo.toLowerCase()}#${issue.number}#${issueDigest12(issue.body)}`;
+    const work = blockedByIssue.get(key);
     if (work) {
       candidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: work.reasonClass });
-      blockedByIssue.delete(`${repo.toLowerCase()}#${issue.number}`);
+      blockedByIssue.delete(key);
     } else if (!hasWork(repo, issue)) {
       candidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt, reason: "unattempted" });
     }
