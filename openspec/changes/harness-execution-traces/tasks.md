@@ -5,6 +5,7 @@
 - [x] Implement `src/work/execution-trace.ts`: `buildExecutionTrace` (versioned, ordered, bounded, redacted), `BoundedTraceSink`, `classifyFailure` (evidence references, confidence, machine-readable repair hypothesis, `modelBlame: false`), `compareTrajectories`, and `traceFromStore` over the existing `WorkStore` reads.
 - [x] Run focused tests, the neighbouring work-store suites, and a build of the new module.
 - [x] Record the pre-existing environment failures (sandbox-exec not permitted) rather than fixing them.
+- [x] Review round: a recorded pull request is metadata, not a verifier receipt (an observation must name the session and revision); a closed tool step stays `unknown`; a step with no work session is reported as unattributed; redaction covers every free-form field and no longer over-redacts operational counters; the whole trace (diagnostics and receipt detail included) is bounded and limits are validated; the quota fallback cites the stop event and the runtime-fault matcher is anchored; harness identity compares field by field.
 
 ## Acceptance criteria mapping
 - SC-1 (fake-provider fixture per failure class): `__tests__/work/execution-trace.test.ts` -> `failure attribution: one fake-provider fixture per class`

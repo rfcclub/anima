@@ -67,3 +67,43 @@ scenarios:
     test: __tests__/work/execution-trace.test.ts
     assertion: 'collecting a trace from the existing work instrumentation > uses the recorded sessions, events and stop cause, with named gaps and no invention'
     status: passing
+  - scenario: one-versioned-bounded-execution-trace-per-work-session-and-attempt-a-recorded-pull-request-is-not-a-verifier-receipt
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'collecting a trace from the existing work instrumentation > a pull request recorded after the session closed is metadata, not a verifier receipt for that session'
+    status: passing
+  - scenario: one-versioned-bounded-execution-trace-per-work-session-and-attempt-a-closed-tool-step-is-not-a-successful-action
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'collecting a trace from the existing work instrumentation > a tool step that the store closed still has an unknown outcome: closing is not success'
+    status: passing
+  - scenario: one-versioned-bounded-execution-trace-per-work-session-and-attempt-a-step-with-no-work-session-is-reported-never-dropped
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'collecting a trace from the existing work instrumentation > a step recorded without a work session is reported as unattributed, never dropped silently'
+    status: passing
+  - scenario: redaction-by-default-and-bounded-storage-the-diagnostics-list-is-bounded-too
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: bounded storage > a long history stays small in total, and its diagnostics are summarized rather than unbounded'
+    status: passing
+  - scenario: redaction-by-default-and-bounded-storage-an-invalid-limit-falls-back-to-the-default
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: bounded storage > an invalid limit falls back to the default instead of switching a bound off'
+    status: passing
+  - scenario: redaction-by-default-and-bounded-storage-a-verifier-receipt-detail-is-bounded
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: bounded storage > an oversized verifier receipt detail is bounded too'
+    status: passing
+  - scenario: redaction-by-default-and-bounded-storage-private-data-is-redacted-in-every-field
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: redaction by default > a private value in any field of the trace is redacted, not only inside a known detail key'
+    status: passing
+  - scenario: evidence-backed-diagnostic-classifier-a-quota-stop-cites-the-stop-evidence-not-a-successful-call
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'failure attribution: one fake-provider fixture per class > a quota stop cites the stop event, not an earlier successful provider call'
+    status: passing
+  - scenario: evidence-backed-diagnostic-classifier-the-runtime-fault-matcher-is-anchored
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'failure attribution: one fake-provider fixture per class > the runtime-fault matcher is anchored: "worker" inside an ordinary message is not a fault'
+    status: passing
+  - scenario: trajectory-comparison-and-a-machine-readable-repair-hypothesis-harness-identity-does-not-depend-on-property-order
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'passing and failing trajectories > harness identity does not depend on property order'
+    status: passing

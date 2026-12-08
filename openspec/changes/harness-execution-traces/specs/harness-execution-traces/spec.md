@@ -15,6 +15,18 @@ The harness SHALL build a single execution trace from the instrumentation the wo
 - **WHEN** the session ID, end time, usage or verifier receipt is absent
 - **THEN** the field is null, the corresponding marker is listed in missing data, and no value is guessed
 
+#### Scenario: A recorded pull request is not a verifier receipt
+- **WHEN** a pull request was recorded for the work but no observation binds it to the requested session and revision
+- **THEN** the pointer is carried as pull-request metadata, the verifier receipt is null, and a verifier-receipt gap is named
+
+#### Scenario: A closed tool step is not a successful action
+- **WHEN** the store shows a tool step that was begun and whose marker was closed, with no tool result recorded
+- **THEN** the tool event has an unknown outcome, says no result was recorded, and the count of unknown tool outcomes is reported
+
+#### Scenario: A step with no work session is reported, never dropped
+- **WHEN** a tool step carries no work-session identifier and so cannot be tied to the requested session
+- **THEN** it is not attributed to the session, and the count of unattributed steps is reported as missing data
+
 ### Requirement: Redaction by default and bounded storage
 The trace SHALL redact secrets, identity and private memory by default and SHALL bound both the number of events kept and the size of a single event's detail.
 
@@ -29,6 +41,22 @@ The trace SHALL redact secrets, identity and private memory by default and SHALL
 #### Scenario: Bounded events and detail
 - **WHEN** a session produces more events than the trace limit, or one event's detail is oversized
 - **THEN** the newest events are kept and the truncation is reported, and the oversized detail is capped while the event is kept
+
+#### Scenario: The diagnostics list is bounded too
+- **WHEN** a long history produces more diagnostics (duplicates, truncations, unknown outcomes) than the diagnostics limit
+- **THEN** the kept markers plus one omitted-diagnostics summary fall within the limit, so the serialized trace stays small in total
+
+#### Scenario: An invalid limit falls back to the default
+- **WHEN** a caller passes a zero, negative, non-finite or NaN limit
+- **THEN** the default bound applies instead of switching the bound off
+
+#### Scenario: A verifier receipt detail is bounded
+- **WHEN** a verifier receipt detail is oversized
+- **THEN** it is capped by the same detail limit as an event detail
+
+#### Scenario: Private data is redacted in every field
+- **WHEN** a private value appears in a free-form field outside an event detail (an event kind, a stop reason, a harness label, an id, a timestamp) or in a detail key
+- **THEN** it is redacted there too, and operational counters such as inputTokens are not treated as credentials
 
 #### Scenario: Bounded sink
 - **WHEN** traces are held in a bounded sink
@@ -45,6 +73,14 @@ A diagnostic classifier SHALL attribute a failed trace to exactly one of provide
 - **WHEN** the provider rejects a request for length
 - **THEN** the class is context overflow, not provider/quota
 
+#### Scenario: A quota stop cites the stop evidence, not a successful call
+- **WHEN** the session recorded a quota stop but no provider error names a quota, and an earlier provider call succeeded
+- **THEN** the diagnosis cites the session-stop event and not the successful provider call
+
+#### Scenario: The runtime-fault matcher is anchored
+- **WHEN** an ordinary provider message merely contains the word "worker"
+- **THEN** it is not classified as a runtime fault
+
 #### Scenario: No evidence means unknown
 - **WHEN** a failed trace carries no evidence for any class
 - **THEN** the class is unknown, the confidence is 0, there is no hypothesis, and the reason says no evidence was found
@@ -59,6 +95,10 @@ Passing and failing trajectories SHALL be comparable, and every non-unknown diag
 #### Scenario: Different harnesses are not silently compared
 - **WHEN** the two traces come from different harnesses
 - **THEN** the comparison says so and reports no divergence
+
+#### Scenario: Harness identity does not depend on property order
+- **WHEN** two traces carry the same harness identity with properties inserted in a different order
+- **THEN** they are still compared as the same harness
 
 #### Scenario: Repair hypothesis
 - **WHEN** a diagnosis is not unknown

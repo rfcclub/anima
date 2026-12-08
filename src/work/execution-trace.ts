@@ -246,7 +246,9 @@ class Diagnostics {
 
   /** The kept markers, plus one summary of the dropped ones; never longer than the limit. */
   toArray(): string[] {
-    if (this.dropped === 0 || this.max < 2) return this.dropped === 0 ? [...this.kept] : [];
+    if (this.dropped === 0) return [...this.kept];
+    // A limit of one leaves no room for a kept marker and a summary: the summary alone names the whole overflow.
+    if (this.max < 2) return [`omitted-diagnostics:${this.dropped + this.kept.length}`];
     return [...this.kept.slice(0, this.max - 1), `omitted-diagnostics:${this.dropped}`];
   }
 }
