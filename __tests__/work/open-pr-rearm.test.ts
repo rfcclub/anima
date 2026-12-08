@@ -558,6 +558,31 @@ describe("a blocked work with a recorded pull request", () => {
     expect(refused?.detail).toMatchObject({ reason: expect.stringContaining("head differs") });
   });
 
+  test("reports a refused re-arm once per head and reason, not on every tick", async () => {
+    blockedWork();
+    const work = store.getWork(workId)!;
+    const moved = treeRead(HEAD2, work.branch);
+    const { github, reconciler } = make(moved);
+    github.reviewList = [review()];
+    await reconciler.tick();
+    await reconciler.tick();
+    await reconciler.tick();
+    const refusals = () => store.listEvents(workId).filter((event) => event.kind === "re-arm-refused");
+    expect(refusals()).toHaveLength(1);
+    expect(store.getWork(workId)!.state).toBe("blocked");
+
+    // A different reason is new information and is recorded.
+    const other = make((_tree, args) => {
+      if (args[0] === "rev-parse" && args.length === 2) return `${HEAD1}\n`;
+      throw new Error("branch cannot be read");
+    });
+    other.github.reviewList = [review()];
+    await other.reconciler.tick();
+    await other.reconciler.tick();
+    expect(refusals()).toHaveLength(2);
+    expect(refusals()[1]!.detail).not.toEqual(refusals()[0]!.detail);
+  });
+
   test("stays blocked when the pull request is open but nothing asks for changes", async () => {
     blockedWork();
     const { mesh, reconciler } = make();
