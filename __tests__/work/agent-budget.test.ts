@@ -265,6 +265,77 @@ describe("legacy records stay readable", () => {
   });
 });
 
+describe("a decision made before the decision order existed (#776 review)", () => {
+  /** Drops the decision-order column, so the record is the one a build before it wrote. */
+  function forgetDecisionOrder(db: string): void {
+    const raw = new (require("bun:sqlite").Database)(db);
+    raw.run("ALTER TABLE budget_requests DROP COLUMN decided_seq");
+    raw.close();
+  }
+
+  test("existing decisions are ordered by when they were made, not by the order their rows were stored", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-budget-seq-"));
+    const db = join(dir, "work.db");
+    const first = WorkStore.open(db, { rootBase: join(dir, "roots") });
+    first.createWork({ repo: "rfcclub/anima", issue: 9, approvedDigest: "e".repeat(12), workId: "wlegacy0002",
+      config: loadWorkConfig({}) });
+    first.close();
+    forgetDecisionOrder(db);
+    // Stored later, decided earlier: the sequence must follow the decision, not the row order.
+    const raw = new (require("bun:sqlite").Database)(db);
+    raw.run(
+      `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at, decided_at)
+       VALUES ('br-stored-later', 'wlegacy0002', 'finn', 1, '{}', 'refused', 0, '2026-01-02T00:00:00.000Z', '2026-01-05T00:00:00.000Z')`,
+    );
+    raw.run(
+      `INSERT INTO budget_requests (request_id, work_id, agent, requested_ms, evidence_json, status, needs_person, filed_at, decided_at)
+       VALUES ('br-stored-earlier', 'wlegacy0002', 'finn', 1, '{}', 'granted', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`,
+    );
+    raw.close();
+    const reopened = WorkStore.open(db, { rootBase: join(dir, "roots") });
+    try {
+      const seq = (requestId: string) => (reopened as unknown as { db: { query: (sql: string) => { get: (p: string) => { decided_seq: number | null } } } })
+        .db.query("SELECT decided_seq FROM budget_requests WHERE request_id = ?").get(requestId).decided_seq;
+      expect(seq("br-stored-earlier")).toBe(1);
+      expect(seq("br-stored-later")).toBe(2);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  test("a grant stored before the column existed still bounds the progress a later request shows", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agent-budget-upgrade-"));
+    const db = join(dir, "work.db");
+    const budget = { defaultGrantMs: SESSION_WALL, ceilingMs: SESSION_WALL };
+    const before = WorkStore.open(db, { rootBase: join(dir, "roots"), budget });
+    before.createWork({ repo: "rfcclub/anima", issue: 990, approvedDigest: "d".repeat(12), workId: "wlegacy0003",
+      config: loadWorkConfig({ author: "finn", caps: { sessionWallMs: SESSION_WALL } }) });
+    // One bounded session runs from BASE and the host records it ending on HEAD: it spends the whole grant.
+    const opened = before.reserveSession("wlegacy0003", { jobId: "j1", claimId: "c1", head: BASE });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    before.closeSession(opened.session.sessionId, { iterations: 1, execMs: opened.session.heldMs, stopCause: "done" });
+    before.recordStop({ sessionId: opened.session.sessionId, workId: "wlegacy0003", adapter: "loop", stopCause: "done",
+      cessation: "proven", cessationCheck: null, head: HEAD, status: "", evidence: "unavailable", trusted: true, interrupted: false });
+    // A person then grants more budget: that decision is what the agent's later progress is measured against.
+    const granted = before.requestBudget({ workId: "wlegacy0003", agent: "finn", requestedMs: SESSION_WALL,
+      evidence: { done: null, left: null, head: null } })!;
+    before.grantBudgetRequest(granted.requestId, { grantedBy: "owner", role: "owner" });
+    before.close();
+    // The record an older build wrote: the grant is there, but the decision order is not.
+    forgetDecisionOrder(db);
+    const reopened = WorkStore.open(db, { rootBase: join(dir, "roots"), budget });
+    try {
+      // The session ended before that grant, so the HEAD it stopped on is not progress under it: a person decides.
+      const ask = reopened.requestBudget({ workId: "wlegacy0003", agent: "finn", requestedMs: SESSION_WALL,
+        evidence: { done: "commit abc", left: "more", head: HEAD } })!;
+      expect(reopened.autoDecideBudgetRequest(ask.requestId)).toMatchObject({ status: "pending", needsPerson: true });
+    } finally {
+      reopened.close();
+    }
+  });
+});
+
 describe("a request that needs a person is told once", () => {
   test("a request the automatic rule declined is listed for a person until it is marked told", () => {
     const workId = newWork("wbudget00011");

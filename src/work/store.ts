@@ -597,6 +597,23 @@ export class WorkStore {
     // a request resolved later gets a larger sequence, so a reordered resolution never slips past a grant limit.
     if (!requestColumns.includes("decided_seq")) this.db.run("ALTER TABLE budget_requests ADD COLUMN decided_seq INTEGER");
     if (!requestColumns.includes("evaluated_at")) this.db.run("ALTER TABLE budget_requests ADD COLUMN evaluated_at TEXT");
+    // A record written before the decision order existed carries decisions (a grant, a refusal) without one. Every
+    // decided row is given its place in the order once, in the order the decisions were made (`decided_at`, with the
+    // stored row order as a stable tie-breaker), because a grant made before this column existed must still bound the
+    // progress a later request shows (#776 review): with a NULL sequence `latestGrantSeq()` reads 0, the agent looks
+    // never granted, and a session that ended *before* that grant would count as progress under it.
+    const unordered = this.db.query(
+      "SELECT COUNT(*) AS n FROM budget_requests WHERE status IN ('granted', 'refused') AND decided_seq IS NULL",
+    ).get() as { n: number };
+    if ((unordered.n ?? 0) > 0) {
+      this.db.transaction(() => {
+        const decided = this.db.query(
+          `SELECT rowid FROM budget_requests WHERE status IN ('granted', 'refused')
+           ORDER BY COALESCE(decided_at, ''), rowid`,
+        ).all() as Array<{ rowid: number }>;
+        decided.forEach((row, i) => this.db.run("UPDATE budget_requests SET decided_seq = ? WHERE rowid = ?", [i + 1, row.rowid]));
+      })();
+    }
   }
 
   private stamp(): string {
