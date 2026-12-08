@@ -167,31 +167,57 @@ interface Binding {
 }
 
 /**
- * The names a file binds from `node:crypto`/`crypto`: named imports, aliased imports (`{ createHash as hashOf }`),
- * dynamic destructuring (`const { randomBytes } = await import("node:crypto")`) and a namespace import
- * (`import * as crypto` → `crypto.createHash`). Only these names count as call sites.
+ * The names a file binds from `node:crypto`/`crypto`, in every form that puts the module's API in scope: named
+ * imports, aliased imports (`{ createHash as hashOf }`), a default import (`import crypto from "node:crypto"`, whose
+ * value is the namespace object), a namespace import (`import * as crypto`), `require(...)` as a namespace or
+ * destructured (`const crypto = require("node:crypto")`, `const { createHash } = require(..)`), and dynamic
+ * destructuring or namespace access (`const { randomBytes } = await import("node:crypto")`, `(await import(..)).sign`).
+ * A default import of another module, or a local named `crypto`, is not the crypto module and binds nothing. Only
+ * these names count as call sites.
  */
 export function cryptoBindings(text: string): Binding[] {
   const bindings: Binding[] = [];
+  const addNamespace = (ns: string): void => {
+    for (const api of CRYPTO_APIS) bindings.push({ local: `${ns}.${api}`, api, from: "import" });
+  };
   const addNamed = (spec: string): void => {
-    const parts = spec.trim().replace(/^type\s+/, "").split(/\s+as\s+/);
+    // `{ api as local }` is the import alias; `{ api: local }` is the destructuring/require alias.
+    const parts = spec.trim().replace(/^type\s+/, "").split(/\s+as\s+|\s*:\s*/);
     const api = parts[0]?.trim();
     const local = (parts[1] ?? parts[0])?.trim();
     if (api && local && API_SET.has(api)) bindings.push({ local, api, from: "import" });
   };
-  for (const m of text.matchAll(/import\s*(?:type\s*)?\{([^}]*)\}\s*from\s*["'](?:node:)?crypto["']/g)) {
+  const CRYPTO_MODULE = String.raw`["'](?:node:)?crypto["']`;
+  // A named import may share the statement with a default import: `import crypto, { createHash } from "node:crypto"`.
+  for (const m of text.matchAll(new RegExp(
+    `import\\s*(?:type\\s+)?(?:[A-Za-z_$][\\w$]*\\s*,\\s*)?\\{([^}]*)\\}\\s*from\\s*${CRYPTO_MODULE}`, "g"))) {
     for (const spec of m[1]!.split(",")) addNamed(spec);
   }
-  for (const m of text.matchAll(/\{([^}]*)\}\s*=\s*(?:await\s+)?import\(\s*["'](?:node:)?crypto["']\s*\)/g)) {
+  for (const m of text.matchAll(new RegExp(`\\{([^}]*)\\}\\s*=\\s*(?:await\\s+)?(?:import|require)\\(\\s*${CRYPTO_MODULE}\\s*\\)`, "g"))) {
     for (const spec of m[1]!.split(",")) addNamed(spec);
   }
-  for (const m of text.matchAll(/import\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s*from\s*["'](?:node:)?crypto["']/g)) {
-    const ns = m[1]!;
-    for (const api of CRYPTO_APIS) bindings.push({ local: `${ns}.${api}`, api, from: "import" });
+  for (const m of text.matchAll(new RegExp(`import\\s*\\*\\s*as\\s+([A-Za-z_$][\\w$]*)\\s*from\\s*${CRYPTO_MODULE}`, "g"))) {
+    addNamespace(m[1]!);
+  }
+  // A default import of `crypto` is the namespace object, not a named binding.
+  for (const m of text.matchAll(new RegExp(`import\\s+([A-Za-z_$][\\w$]*)\\s*(?:,\\s*\\{[^}]*\\}\\s*)?from\\s*${CRYPTO_MODULE}`, "g"))) {
+    addNamespace(m[1]!);
+  }
+  // `const crypto = require("node:crypto")`, including the TS `import crypto = require(..)` form.
+  for (const m of text.matchAll(new RegExp(
+    `(?:\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?:await\\s+)?require\\(|\\bimport\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*require\\()\\s*${CRYPTO_MODULE}\\s*\\)`, "g"))) {
+    addNamespace(m[1] ?? m[2]!);
   }
   // WebCrypto on the global `crypto` object needs no import; a function with that name does not match `crypto.<api>`.
   for (const api of WEB_CRYPTO_APIS) bindings.push({ local: `crypto.${api}`, api, from: "global" });
-  return bindings;
+  // One binding per local name and API: a namespace import and the global object can name the same call.
+  const seen = new Set<string>();
+  return bindings.filter((binding) => {
+    const key = `${binding.local}\0${binding.api}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 /**
@@ -215,9 +241,49 @@ const NOT_A_NAME = new Set([
 ]);
 
 /**
- * Replaces comment text and string/template literal text with spaces, keeping offsets, quotes and newlines. A
- * template interpolation keeps its code, so `` `m-${randomUUID()}` `` is still a use. This is what keeps an API name
- * mentioned in a comment or a SQL string from being counted, without moving any line or column.
+ * A `/` that begins a regular expression rather than a division, judged from the last token of the code before it:
+ * after a value (`x`, `)`, `]`, a closing quote) it divides; after an operator, `(`, `,` or a keyword that expects an
+ * expression (`return`) it opens a literal. Getting this wrong in either direction is visible: an unmasked literal is
+ * a false use, an over-masked line loses a real one.
+ */
+const REGEX_PRECEDING_WORDS = new Set([
+  "return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "yield",
+  "await", "default",
+]);
+
+/** True when the code emitted so far puts a value before a `/`, so that `/` divides rather than opening a literal. */
+function slashDivides(emitted: readonly string[]): boolean {
+  let i = emitted.length - 1;
+  while (i >= 0 && /\s/.test(emitted[i]!)) i--;
+  if (i < 0) return false;
+  const ch = emitted[i]!;
+  // Masked text is spaces, so a finished string is reached at its quote, not inside its body.
+  if (!/[\w$)\]"'`]/.test(ch)) return false;
+  // `return /re/` and friends: the word before the `/` expects an expression, not a division.
+  let start = i;
+  while (start >= 0 && /[\w$]/.test(emitted[start]!)) start--;
+  return !REGEX_PRECEDING_WORDS.has(emitted.slice(start + 1, i + 1).join(""));
+}
+
+/** The offset of the `/` that closes the regex literal opening at `open`, or -1 when it does not close on its line. */
+function regexEnd(text: string, open: number): number {
+  let inClass = false;
+  for (let i = open + 1; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\n") return -1;
+    if (ch === "\\") { i++; continue; }
+    if (inClass) { if (ch === "]") inClass = false; continue; }
+    if (ch === "[") { inClass = true; continue; }
+    if (ch === "/" && i > open + 1) return i;
+  }
+  return -1;
+}
+
+/**
+ * Replaces comment text, string/template literal text and regex-literal bodies with spaces, keeping offsets, quotes
+ * and newlines. A template interpolation keeps its code, so `` `m-${randomUUID()}` `` is still a use. This is what
+ * keeps an API name mentioned in a comment, a SQL string or a pattern like `const re = /createHash/;` from being
+ * counted, without moving any line or column.
  */
 export function maskCode(text: string): string {
   const out: string[] = [];
@@ -241,6 +307,18 @@ export function maskCode(text: string): string {
         }
         if (i < text.length) { out.push(" ", " "); i += 2; }
         continue;
+      }
+      if (ch === "/" && !slashDivides(out)) {
+        // A regular expression literal: mask the pattern, keep its delimiters and line count. A literal cannot span
+        // a line, so an unterminated `/` is a division after all and is emitted as code.
+        const close = regexEnd(text, i);
+        if (close > 0) {
+          out.push("/"); i++;
+          while (i < close) { out.push(" "); i++; }
+          out.push("/"); i++;
+          while (i < text.length && /[a-z]/i.test(text[i]!)) { out.push(text[i]!); i++; }
+          continue;
+        }
       }
       if (ch === '"' || ch === "'") {
         out.push(ch); i++;
@@ -367,20 +445,37 @@ export function labelAt(segments: LabelSegment[][], line: number, column: number
   return label;
 }
 
-/** The statement that holds a `digest()`: the lines from the call up to the `;` that ends it (bounded). */
-function digestStatement(lines: string[], start: number): { text: string; digestAt: number } | null {
+/** How many lines after the digest's own line a statement may continue; a chain longer than this is pathological. */
+const DIGEST_STATEMENT_LINES = 200;
+
+/**
+ * The statement that holds a `digest()`: the lines from the call up to the `;` that ends it at its own bracket depth.
+ * The window is not a fixed small number of lines, so a chain broken across many lines (one `.update` per line) is
+ * still read, and a multi-line `.digest(...)` argument list is not cut off before its closing parenthesis. The
+ * structure (where the call is, where the statement ends) is read from the masked lines, so a bracket inside a string
+ * argument cannot end the statement early; the text returned is the raw source, because the encoding argument is a
+ * string literal the mask would have blanked.
+ */
+function digestStatement(lines: string[], maskedLines: string[], start: number): { text: string; digestAt: number } | null {
   const parts: string[] = [];
   let offset = 0;
   let digestAt = -1;
-  for (let i = start; i < Math.min(lines.length, start + 8); i++) {
-    const line = lines[i]!;
+  let depth = 0;
+  for (let i = start; i < Math.min(lines.length, start + DIGEST_STATEMENT_LINES); i++) {
+    const masked = maskedLines[i] ?? "";
     if (digestAt < 0) {
-      const m = /\.digest\s*\(/.exec(line);
+      const m = /\.digest\s*\(/.exec(masked);
       if (m) digestAt = offset + m.index;
     }
-    parts.push(line);
-    offset += line.length + 1;
-    if (digestAt >= 0 && /;\s*$/.test(line)) break;
+    for (const ch of masked) {
+      if (ch === "(" || ch === "[" || ch === "{") depth++;
+      else if (ch === ")" || ch === "]" || ch === "}") depth--;
+    }
+    parts.push(lines[i]!);
+    offset += (lines[i] ?? "").length + 1;
+    // The statement ends at a `;` with every bracket it opened closed, or when a bracket closes past its start.
+    if (digestAt >= 0 && depth <= 0 && /;\s*$/.test(masked)) break;
+    if (digestAt >= 0 && depth < 0) break;
   }
   if (digestAt < 0) return null;
   return { text: parts.join("\n"), digestAt };
@@ -388,7 +483,8 @@ function digestStatement(lines: string[], start: number): { text: string; digest
 
 /** The digest encoding the `.digest(..)` call starting at `at` actually produces. */
 export function digestEncoding(text: string, at: number): DigestEncoding {
-  const m = /\.digest\s*\(\s*(?:["'](hex|base64|base64url|latin1)["'])?\s*\)/.exec(text.slice(at));
+  // A trailing comma (`digest(\n  "hex",\n)`) is the same call; the argument may also be on its own line.
+  const m = /\.digest\s*\(\s*(?:["'](hex|base64|base64url|latin1)["']\s*,?\s*)?\)/.exec(text.slice(at));
   const encoding = m?.[1];
   if (encoding === "hex" || encoding === "base64" || encoding === "base64url") return encoding;
   // No argument (or `latin1`) yields a Buffer, whose `.slice(0, n)` keeps n bytes.
@@ -402,10 +498,18 @@ export function digestEncoding(text: string, at: number): DigestEncoding {
 export function digestTruncation(text: string, at: number): Truncation | undefined {
   const encoding = digestEncoding(text, at);
   const tail = text.slice(at);
-  const close = tail.indexOf(")");
+  // The digest call's own closing parenthesis, matched by depth so a nested call in its argument does not end it.
+  const open = tail.indexOf("(");
+  if (open < 0) return undefined;
+  let depth = 0;
+  let close = -1;
+  for (let i = open; i < tail.length; i++) {
+    if (tail[i] === "(") depth++;
+    else if (tail[i] === ")" && --depth === 0) { close = i; break; }
+  }
   if (close < 0) return undefined;
-  // The shortening must apply to this digest's value: it follows the `.digest(..)` call immediately.
-  const m = /^\)?\s*\.(?:slice|substring|substr)\(\s*0\s*,\s*(\d+)\s*\)/.exec(tail.slice(close + 1));
+  // The shortening must apply to this digest's value: it follows the `.digest(..)` call, across whitespace only.
+  const m = /^\s*\.(?:slice|substring|substr)\(\s*0\s*,\s*(\d+)\s*\)/.exec(tail.slice(close + 1));
   if (!m) return undefined;
   const length = Number(m[1]);
   const bits = length * BITS_PER_CHAR[encoding];
@@ -430,8 +534,8 @@ export function scanSource(file: string, text: string): Site[] {
   for (let i = 0; i < maskedLines.length; i++) {
     const line = maskedLines[i]!;
     if (line.trim() === "") continue;
-    // The import or destructuring line itself binds the name; it is not a use.
-    if (/\bfrom\s*["'](?:node:)?crypto["']|import\(\s*["'](?:node:)?crypto["']/.test(rawLines[i]!)) continue;
+    // The import, destructuring or `require` line itself binds the name; it is not a use.
+    if (/\bfrom\s*["'](?:node:)?crypto["']|(?:import|require)\(\s*["'](?:node:)?crypto["']\s*\)/.test(rawLines[i]!)) continue;
     // Longest local name first, so `crypto.createHash` is matched before a bare `createHash` binding would be.
     for (const binding of [...bindings].sort((a, b) => b.local.length - a.local.length)) {
       const rx = new RegExp(`(?<![\\w$.])${escapeRe(binding.local)}(?![\\w$])`, "g");
@@ -443,7 +547,7 @@ export function scanSource(file: string, text: string): Site[] {
         sites.set(key, site);
 
         if (!DIGEST_APIS.has(binding.api)) continue;
-        const statement = digestStatement(rawLines, i);
+        const statement = digestStatement(rawLines, maskedLines, i);
         if (!statement) continue;
         const truncation = digestTruncation(statement.text, statement.digestAt);
         if (!truncation) continue;

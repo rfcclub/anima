@@ -27,11 +27,21 @@ the truncated approval gate described below, and they stay visible as warnings o
 
 ### What this check does and does not prove
 
-Identification is deliberately **syntactic and heuristic**: the scanner resolves the names a file imports from
-`node:crypto` (including `{ createHash as hashOf }`, dynamic destructuring and `import * as crypto`), masks
-comments and string literals so a mention is not a use, and labels each use with the **nearest named enclosing
-declaration** (`Class.method`, `function`, a `const` arrow, or `<module>`) by brace matching over the masked
-source. That means:
+Identification is deliberately **syntactic and heuristic**: the scanner resolves the names a file binds from
+`node:crypto` in every form that puts the API in scope — named and aliased imports (`{ createHash as hashOf }`),
+a default import (`import crypto from "node:crypto"`, whose value is the namespace object), `import * as crypto`,
+`require(..)` as a namespace or destructured (`const crypto = require(..)`, `const { createHash } = require(..)`),
+and dynamic destructuring — masks comments, string literals and regex literals so a mention is not a use, and
+labels each use with the **nearest named enclosing declaration** (`Class.method`, `function`, a `const` arrow, or
+`<module>`) by brace matching over the masked source. Whether a `/` opens a regex literal or divides is decided
+from the token before it: after a value (`x`, `)`, `]`, a closing quote) it divides, after an operator, `(`, `,`
+or a keyword that expects an expression (`return`) it opens a literal, and a literal that does not close on its
+line is treated as a division. This is a heuristic, and the error runs in the *visible* direction: a literal
+used where the rule expects a value (`if (x) /re/.test(y)`, a literal after `)`) is read as a division, so its
+body is not masked and a name inside it is reported as an unclassified use — a false finding a reviewer
+dismisses, never a silently skipped call. The reverse (masking real code as a pattern) would leave the catalog
+entry for that symbol with no matching site, which surfaces as a `stale-entry` warning on the same run. That
+means:
 
 - A **new use in a new function, method or class** is a separate site and must be classified. Two uses of one API
   inside *the same* symbol share one identity: a second `createHash` added to a function the catalog already
@@ -209,8 +219,11 @@ bits.
 The width is **measured from the digest operation's own statement and encoding**, not assumed: `.digest("hex")`
 keeps 4 bits per character, `.digest("base64")`/`"base64url"` keep 6, and a no-argument `.digest()` returns a
 `Buffer` whose `.slice(0, n)` keeps 8 bits per byte. The `.slice(0, n)` must be chained directly onto that digest
-value in the same statement, so an unrelated `slice` nearby is not mistaken for a truncation. Where the encoding
-or the chaining cannot be read reliably the scanner reports the case rather than inventing a width.
+value, so an unrelated `slice` nearby is not mistaken for a truncation — but the chain may break across lines
+(`.digest("hex")` then a newline then `.slice(0, 12)`, or a multi-line `.digest(...)` argument list), and the
+statement is read to its own terminating `;` rather than to a fixed small line window, so a long call chain does
+not hide a truncation. Where the encoding or the chaining cannot be read reliably the scanner reports the case
+rather than inventing a width.
 
 ### Correlation identifiers vs. authorization evidence
 

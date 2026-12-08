@@ -96,6 +96,67 @@ describe("crypto inventory binding", () => {
     expect(scanSource("src/gateway.ts", text).map((site) => `${site.api}@${site.symbol}`)).toEqual(["getRandomValues@f"]);
     expect(scanSource("src/plain.ts", "export const a = 1;\n")).toEqual([]);
   });
+
+  test("a name inside a regex literal is not a use, and a regex after a division still scans real code", () => {
+    // rfcclub/anima#768: `const re = /createHash/;` names the API without calling it.
+    const literals = [
+      IMPORT_HASH,
+      "export function f(flag: boolean) {",
+      "  const re = /createHash/;",
+      "  const gl = flag ? /randomBytes/.test(x) : /sign/gi;",
+      "  return [re, gl];",
+      "}",
+    ].join("\n");
+    expect(scanSource("src/a.ts", literals)).toEqual([]);
+    // A real use on a line that also divides is still found: masking must not swallow the rest of the line.
+    const mixed = [
+      IMPORT_HASH,
+      "export function g(total: number, n: number) {",
+      "  const half = total / n; const h = createHash(\"sha256\");",
+      "  return [half, h];",
+      "}",
+    ].join("\n");
+    expect(scanSource("src/a.ts", mixed).map((site) => site.api)).toEqual(["createHash"]);
+  });
+
+  test("a default import, a namespace require and a destructured require are all resolved", () => {
+    // rfcclub/anima#768: `import crypto from "node:crypto"` and `require(..)` must not hide new usage.
+    const def = [
+      'import crypto from "node:crypto";',
+      "export function f() {",
+      '  return crypto.createHash("sha256").update("x").digest("hex");',
+      "}",
+    ].join("\n");
+    expect(scanSource("src/a.ts", def).map((site) => `${site.api}@${site.symbol}`)).toEqual(["createHash@f"]);
+
+    const nsRequire = [
+      'const nodeCrypto = require("node:crypto");',
+      "export function f() {",
+      "  return nodeCrypto.randomBytes(16);",
+      "}",
+    ].join("\n");
+    expect(scanSource("src/b.ts", nsRequire).map((site) => `${site.api}@${site.symbol}`)).toEqual(["randomBytes@f"]);
+
+    const destructured = [
+      'const { createHash, createHmac: mac } = require("node:crypto");',
+      "export function f() {",
+      '  return [createHash("sha256"), mac("sha256", "k")];',
+      "}",
+    ].join("\n");
+    expect(scanSource("src/c.ts", destructured).map((site) => site.api).sort()).toEqual(["createHash", "createHmac"]);
+
+    // A default import may share the statement with a named one.
+    const mixed = [
+      'import crypto, { createHash as hashOf } from "node:crypto";',
+      "export function f() {",
+      "  return [crypto.randomBytes(8), hashOf(\"sha256\")];",
+      "}",
+    ].join("\n");
+    expect(scanSource("src/e.ts", mixed).map((site) => site.api).sort()).toEqual(["createHash", "randomBytes"]);
+
+    // A default import of something else, or a local `crypto` variable, is not the module.
+    expect(scanSource("src/d.ts", 'import crypto from "./local.js";\nexport const f = () => crypto.createHash("x");\n')).toEqual([]);
+  });
 });
 
 describe("crypto inventory identity", () => {
@@ -193,6 +254,52 @@ describe("crypto inventory digest measurement", () => {
       "}",
     ].join("\n"));
     expect(unrelated[0]!.truncation).toBeUndefined();
+  });
+
+  test("a truncation chained across lines is still measured, and a blank line does not hide it", () => {
+    // rfcclub/anima#768: the chain may break before `.slice`, and the statement may span more lines than a window.
+    const newlineBeforeSlice = scanSource("src/a.ts", [
+      IMPORT_HASH,
+      "export function h() {",
+      '  return createHash("sha256").update("x").digest("hex")',
+      "    .slice(0, 12);",
+      "}",
+    ].join("\n"));
+    expect(newlineBeforeSlice[0]!.truncation).toEqual({ length: 12, encoding: "hex", bits: 48 });
+
+    const blankLine = scanSource("src/b.ts", [
+      IMPORT_HASH,
+      "export function h() {",
+      '  return createHash("sha256").update("x").digest("hex")',
+      "",
+      "    .slice(0, 12);",
+      "}",
+    ].join("\n"));
+    expect(blankLine[0]!.truncation).toEqual({ length: 12, encoding: "hex", bits: 48 });
+
+    // A long chain must not fall outside the scanned window and silently look untruncated.
+    const longChain = scanSource("src/c.ts", [
+      IMPORT_HASH,
+      "export function h() {",
+      '  return createHash("sha256")',
+      ...Array.from({ length: 9 }, (_, i) => `    .update("${i}")`),
+      '    .digest("hex")',
+      "    .slice(0, 12);",
+      "}",
+    ].join("\n"));
+    expect(longChain[0]!.truncation).toEqual({ length: 12, encoding: "hex", bits: 48 });
+
+    expect(digestTruncation('x.digest("hex")\n\n  .slice(0, 12)', 1)).toEqual({ length: 12, encoding: "hex", bits: 48 });
+
+    // A bracket or `;` inside a string argument cannot end the statement before the `.slice` is read.
+    const stringBrackets = scanSource("src/d.ts", [
+      IMPORT_HASH,
+      "export function h() {",
+      '  return createHash("sha256").update("} ; )").digest("hex")',
+      "    .slice(0, 12);",
+      "}",
+    ].join("\n"));
+    expect(stringBrackets[0]!.truncation).toEqual({ length: 12, encoding: "hex", bits: 48 });
   });
 
   test("the encoding of a three-argument digest call is read from the arguments, not assumed", () => {
