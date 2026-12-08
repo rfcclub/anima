@@ -461,6 +461,26 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     expect(spent.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
   });
 
+  test("a limit block is not marked for the lane while other works hold the backlog slots", async () => {
+    // The dispatcher continues a blocked backlog work only while fewer works than `BACKLOG_IN_FLIGHT_LIMIT` hold a
+    // slot; with the slots taken it defers. The read must not advertise the continuation as the lane's step then
+    // (rfcclub/anima#801 review).
+    const workId = stalled("execution time limit reached", 7);
+    mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    const { gh } = github([issue(7, "body", ["orca:approved"])], []);
+    const free = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+    expect(free.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "lane"]]);
+
+    for (const number of [21, 22]) {
+      const other = store.createWork({ repo: "rfcclub/anima", issue: number, approvedDigest: issueDigest12(`body ${number}`),
+        config: loadWorkConfig({}) }).work;
+      store.setState(other.workId, "running");
+    }
+    const busy = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+    expect(busy.slots).toBe(2);
+    expect(busy.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+  });
+
   test("a read given no author pool cannot prove a retry and offers only the owner's action", async () => {
     stalled("no progress in 3 revise rounds", 7);
     const { gh } = github([issue(7, "body", ["orca:approved"])], []);

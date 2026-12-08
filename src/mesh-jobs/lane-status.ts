@@ -19,12 +19,12 @@ import type { GhRunner } from "./github";
 import type { MeshJobsWorkConfig } from "./config";
 import { PARKED_LABEL } from "./labels";
 import { boundedStep, type BoundedStepStore } from "./bounded-step";
+import { slotsInUse } from "./slots";
 import { blockRaiseStatus, blockReasonClass, currentBlockRaiseKey, type BlockReasonClass } from "../work/block-raise";
 import { issueDigest12 } from "../work/approval";
-import { sameApprovalDigest, type WorkRecord, type WorkStore } from "../work/store";
+import { sameApprovalDigest, type WorkStore } from "../work/store";
 import type { TreeRead } from "../work/stops";
 
-const DAY_MS = 24 * 3_600_000;
 /**
  * How many labelled issues one poll reads. `gh issue list` has no `--paginate` flag — it follows pages itself up to
  * `--limit` — so this bound is what keeps a repository with more than a hundred labelled issues (the lane's own
@@ -113,15 +113,6 @@ export function hasIntentSections(body: string | null | undefined): boolean {
   const text = body ?? "";
   if (text.trim() === "") return false;
   return SECTIONS.problem.test(text) && SECTIONS.outcome.test(text) && SECTIONS["non-goals"].test(text);
-}
-
-/** Whether a work counts against the lane: running or revising always, queued/checkpointed while recently touched. */
-function holdsSlot(store: Pick<WorkStore, "listEvents">, record: WorkRecord, now: number): boolean {
-  if (record.state === "running" || record.state === "revising") return true;
-  if (record.state !== "queued" && record.state !== "checkpointed") return false;
-  const last = Math.max(Date.parse(record.updatedAt) || 0,
-    ...store.listEvents(record.workId).map((event) => Date.parse(event.at) || 0));
-  return now - last < DAY_MS;
 }
 
 interface GitHubIssueRow {
@@ -213,7 +204,7 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   const parkedLabel = deps.parkedLabel ?? PARKED_LABEL;
 
   const works = store.listWorks();
-  const slots = works.filter((work) => holdsSlot(store, work, now())).length;
+  const slots = slotsInUse({ listWorks: () => works, listEvents: (workId) => store.listEvents(workId) }, now());
   const blocked = blockedWorks(store);
 
   const approved: Array<{ repo: string; issue: NonNullable<ReturnType<typeof toIssue>> }> = [];
@@ -277,6 +268,9 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   // re-approved issue: only the block of the approval now being dispatched can be retried (rfcclub/anima#801 review).
   const boundedStore: BoundedStepStore = {
     listEvents: (workId) => store.listEvents(workId),
+    // The slot count the dispatcher's backlog step is bounded by: a continuation the lane has no room for is the
+    // owner's to decide, never a step the read advertises and the dispatch defers (rfcclub/anima#801 review).
+    listWorks: () => works,
     ...(store.latestEndedSession ? { latestEndedSession: (workId) => store.latestEndedSession!(workId) } : {}),
     ...(store.getStop ? { getStop: (sessionId) => store.getStop!(sessionId) } : {}),
     ...(store.listSessions ? { listSessions: (workId) => store.listSessions!(workId) } : {}),
@@ -286,6 +280,7 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     ...(deps.work ? { work: deps.work } : {}),
     ...(deps.readTree ? { readTree: deps.readTree } : {}),
     ...(deps.maxStartRedispatch === undefined ? {} : { maxStartRedispatch: deps.maxStartRedispatch }),
+    now,
   };
   const blockedByIssue = new Map<string, { work: BlockedLaneWork; action: CandidateAction }>();
   for (const work of blocked) {

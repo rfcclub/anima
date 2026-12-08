@@ -24,6 +24,7 @@ import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
 import { PARKED_LABEL } from "./labels";
+import { BACKLOG_IN_FLIGHT_LIMIT, slotsInUse } from "./slots";
 import { laneStatus } from "./lane-status";
 import { blockNumber } from "../work/block-raise";
 import type { TreeRead } from "../work/stops";
@@ -32,8 +33,6 @@ import {
 } from "./bounded-step";
 
 const DAY_MS = 24 * 3_600_000;
-/** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
-const BACKLOG_IN_FLIGHT_LIMIT = 2;
 /**
  * An approved issue that also carries this label is parked by the owner: no new work, no continuation, no
  * re-dispatch. The constant lives in `labels.ts` so the status read and the dispatcher cannot disagree on it; it is
@@ -408,18 +407,6 @@ async function issueStillNeedsWork(
 }
 
 /**
- * Whether a work counts against the backlog limit: running or revising always; queued or checkpointed only while
- * something touched it within a job's lifetime, so a dead checkpoint the poll never visits cannot hold a slot forever.
- */
-function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: number): boolean {
-  if (record.state === "running" || record.state === "revising") return true;
-  if (record.state !== "queued" && record.state !== "checkpointed") return false;
-  const last = Math.max(Date.parse(record.updatedAt) || 0,
-    ...(store.listEvents ? store.listEvents(record.workId).map((event) => Date.parse(event.at) || 0) : []));
-  return now - last < DAY_MS;
-}
-
-/**
  * Configured authors that currently have no open PR waiting for or running a revision (rfcclub/anima#712, #716).
  * Reserving a revision changes the work to running, so that author keeps priority while the session executes,
  * while other idle authors in the pool remain eligible for newly approved issues.
@@ -584,7 +571,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     if (latest?.state === "blocked" && latest.sessionsUsed > 0 && latest.prNumber === null && mayContinue(store, latest)) {
       // Drain the blocked backlog slowly: a start job expires a day after it is queued, so flooding the queue
       // behind one author would only expire the jobs and block the works again.
-      const inFlight = store.listWorks().filter((record) => holdsSlot(store, record, now())).length;
+      const inFlight = slotsInUse(store, now());
       if (inFlight >= BACKLOG_IN_FLIGHT_LIMIT) {
         log("info", "blocked work continuation deferred: other works are in flight", { repo, issue: issue.number, inFlight });
         continue;

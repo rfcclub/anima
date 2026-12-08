@@ -2,10 +2,10 @@
  * The bounded next step a blocked work may take without a person (rfcclub/anima#801).
  *
  * A block is followed by an automatic step only when that step is safe and inside the work's caps: a limit block
- * continues when the work root and a continuation allowance remain, a "no progress" block is retried once with
- * another configured author when the old execution provably stopped at a verified checkpoint. The dispatcher takes
- * that step; the status read uses this same decision to say whether a candidate is one the lane can take on its own or
- * one that needs the owner, so the two can never disagree about what is retry-eligible
+ * continues when the work root, a continuation allowance and a free lane slot remain, a "no progress" block is
+ * retried once with another configured author when the old execution provably stopped at a verified checkpoint. The
+ * dispatcher takes that step; the status read uses this same decision to say whether a candidate is one the lane can
+ * take on its own or one that needs the owner, so the two can never disagree about what is retry-eligible
  * (rfcclub/anima#801 review).
  */
 
@@ -15,9 +15,11 @@ import type { MeshJobsWorkConfig } from "./config";
 import { blockNumber } from "../work/block-raise";
 import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type WorkRecord, type WorkStore } from "../work/store";
 import { checkContinuation, type TreeRead } from "../work/stops";
+import { backlogHasCapacity } from "./slots";
 
 /** The work store capabilities a step decision reads; a missing one fails closed (no automatic step). */
-export type BoundedStepStore = Partial<Pick<WorkStore, "listEvents" | "latestEndedSession" | "getStop" | "listSessions">>;
+export type BoundedStepStore =
+  Partial<Pick<WorkStore, "listEvents" | "latestEndedSession" | "getStop" | "listSessions" | "listWorks">>;
 
 export interface BoundedStepDeps {
   store: BoundedStepStore;
@@ -27,6 +29,8 @@ export interface BoundedStepDeps {
   readTree?: TreeRead;
   /** How often one block's retry may be refused by the gateway before it waits for a person (default 2). */
   maxStartRedispatch?: number;
+  /** The instant the slot count is taken at; the same clock the dispatcher polls with (default now). */
+  now?: () => number;
 }
 
 /** The mesh ID of the author a work is pinned to, or null if it cannot be resolved (rfcclub/anima#716). */
@@ -114,7 +118,11 @@ export type BoundedStepKind = "continuation" | "retry";
  * block outside them is offered only as needing the owner.
  */
 export function boundedStep(deps: BoundedStepDeps, record: WorkRecord): BoundedStepKind | null {
-  if (record.sessionsUsed > 0 && record.prNumber === null && mayContinue(deps.store, record)) return "continuation";
+  // A continuation is the dispatcher's *backlog* step: it is taken only while the lane has room for one more work
+  // (`BACKLOG_IN_FLIGHT_LIMIT`). Reading the same capacity here keeps a candidate marked `lane` one the dispatcher
+  // really continues, instead of one it defers while other works hold the slots (rfcclub/anima#801 review).
+  if (record.sessionsUsed > 0 && record.prNumber === null && mayContinue(deps.store, record) &&
+      backlogHasCapacity(deps.store, (deps.now ?? Date.now)())) return "continuation";
   const { work } = deps;
   if (!work) return null;
   const author = retryAuthor(record, work, priorRetries(deps.store, record.workId));
