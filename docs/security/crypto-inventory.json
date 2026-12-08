@@ -1,0 +1,1706 @@
+{
+  "entries": [
+    {
+      "id": "github-app-jwt-rs256",
+      "file": "src/tools/github-app.ts",
+      "apis": [
+        "createSign",
+        "createPrivateKey"
+      ],
+      "category": "asymmetric-signature",
+      "algorithm": "RSASSA-PKCS1-v1_5 with SHA-256 (JWT alg RS256)",
+      "purpose": "Authenticate the GitHub App: every REST and GraphQL call of the anima_github tool rides on this JWT",
+      "keySource": "operator file ~/.anima/secrets/<slug>.*.private-key.pem, read at call time; the key is never logged or committed",
+      "lifetime": "JWT 9 minutes (iat - 60 s, exp + 540 s)",
+      "trustBoundary": "GitHub verifies the signature; possession of the key is the App's whole authority over rfcclub repositories",
+      "retention": "no key material is copied; the installation token is cached in memory only",
+      "externalConstraints": "GitHub accepts only RS256 for App JWTs. ES256/EdDSA are not permitted for App authentication, so RSA here is an interoperability constraint, not a free choice; replacing it would break every GitHub call.",
+      "rotation": "place a newer <slug>.*.private-key.pem: readKeyPem takes the last sorted name, and a GitHub App may hold several keys at once so the old one can be retired after the new one is in use",
+      "owner": "anima src/tools, with the App registration in the rfcclub org",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "which operator holds the App private keys, and when they were last rotated",
+        "whether the in-process installation-token cache outlives a key revocation at GitHub"
+      ]
+    },
+    {
+      "id": "mesh-grant-eddsa",
+      "file": "packages/identity-runtime/src/mesh-enrollment.ts",
+      "apis": [
+        "sign",
+        "createPrivateKey"
+      ],
+      "category": "asymmetric-signature",
+      "algorithm": "EdDSA (Ed25519) over header.payload of a JWT, alg EdDSA",
+      "purpose": "Colony Mesh admission proof, and mesh:list / mesh:send grants for one agent and one scope set",
+      "keySource": "IDENTITY_RUNTIME_MESH_KEY_FILE, a PEM Ed25519 key that must be mode 0600; the key type is checked on load",
+      "lifetime": "60 s (exp = iat + 60, capped by the join's notAfter)",
+      "trustBoundary": "colony-mesh verifies with the issuer public key; a grant is the only thing that admits a session to Mesh",
+      "retention": "grants are bearer values passed to Mesh; identity-runtime keeps no copy",
+      "externalConstraints": "Mesh expects the JWT claim shape (iss/aud/sub/scope/iat/exp/jti, optional from). colony-mesh is not imported: the HTTP shape is the contract.",
+      "rotation": "install the new key and kid, publish the matching public key to Mesh, then retire the old kid",
+      "owner": "packages/identity-runtime; colony-mesh verifies (cross-repo)",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "how Mesh distributes the issuer public key, and whether the previous kid keeps verifying during a rotation",
+        "who operates the Mesh issuer key, and what happens to in-flight joins when it is replaced"
+      ]
+    },
+    {
+      "id": "issue-signature-ed25519-verify",
+      "file": "src/review-loop/issue-signature.ts",
+      "apis": [
+        "verify",
+        "createPublicKey",
+        "createHash"
+      ],
+      "category": "signature-verification",
+      "algorithm": "Ed25519 verification, plus SHA-256 over the envelope, the payload and the public key",
+      "purpose": "Inspect a signed issue-authority receipt and report whether the signature matches the supplied subject and key",
+      "keySource": "a caller-supplied 32-byte public key; nothing is stored or fetched here",
+      "lifetime": "per call",
+      "trustBoundary": "the function proves signature math only: it reports authority 'unproven' and automaticMerge false",
+      "retention": "returns SHA-256 values of the envelope, payload and key; no key material is retained",
+      "externalConstraints": "payload domain anima-issue-authority/v1; small-order public keys are refused so a torsion point cannot stand in for a key",
+      "rotation": "not applicable here: key custody, lifetime and revocation are outside this module",
+      "owner": "src/review-loop",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "who issues these receipts and where their public keys are published",
+        "no reviewed caller treats a match as merge authority; that stays an unresolved question of the approval design"
+      ]
+    },
+    {
+      "id": "web-chat-bridge-hmac",
+      "file": "src/web-chat/ipc.ts",
+      "apis": [
+        "createHmac",
+        "randomBytes",
+        "timingSafeEqual"
+      ],
+      "category": "symmetric-mac",
+      "algorithm": "HMAC-SHA-256 over `time\\nnonce\\nbody`, 128-bit nonces, 30 s window, constant-time compare",
+      "purpose": "Authenticate console-to-bridge RPC on a Unix socket and refuse a replayed request",
+      "keySource": "32 random bytes generated by the parent process at startup and handed over an inherited pipe (fd 3); never written to disk",
+      "lifetime": "the child process's lifetime; the replay set holds at most 1024 nonces of 30 s",
+      "trustBoundary": "the console and the bridge worker, both the same user on one host; the socket is 0600 in a private directory",
+      "retention": "no MAC and no nonce is persisted",
+      "externalConstraints": "none (an internal protocol)",
+      "rotation": "a restarted bridge gets a fresh key",
+      "owner": "src/web-chat",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "permissions of the bridge root on a shared multi-user host, beyond the 0700 umask already set"
+      ]
+    },
+    {
+      "id": "web-chat-bridge-key",
+      "file": "src/web-chat/host.ts",
+      "apis": [
+        "randomBytes"
+      ],
+      "category": "random-credential",
+      "algorithm": "32 random bytes from the platform CSPRNG, base64url",
+      "purpose": "The capability key of one console-to-bridge socket pair, handed to the worker over fd 3",
+      "keySource": "generated in the parent at spawn time; never persisted",
+      "lifetime": "the worker process's lifetime",
+      "trustBoundary": "parent process to child process only; it is not a user credential and never leaves the host",
+      "retention": "none",
+      "externalConstraints": "none",
+      "rotation": "a new worker gets a new key",
+      "owner": "src/web-chat",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "whether the inherited pipe could be read by another local process with ptrace-level access"
+      ]
+    },
+    {
+      "id": "console-operator-session",
+      "file": "src/web-chat/console-auth.ts",
+      "apis": [
+        "randomBytes",
+        "timingSafeEqual"
+      ],
+      "category": "random-credential",
+      "algorithm": "32 random bytes per value, base64url, compared with timingSafeEqual",
+      "purpose": "Operator console session id and CSRF token, and the exact-origin check that bounds the console",
+      "keySource": "generated in memory per session; the cookie carries the session id",
+      "lifetime": "TTL 1 hour",
+      "trustBoundary": "the local operator console, bound to an exact HTTP loopback origin unless remote access is explicitly enabled",
+      "retention": "session records live in memory for the TTL",
+      "externalConstraints": "none",
+      "rotation": "restart the console, or wait out the TTL",
+      "owner": "src/web-chat",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "the console is served over plain HTTP on loopback and on an opt-in remote origin; TLS there is the operator's responsibility"
+      ]
+    },
+    {
+      "id": "remote-talk-token-sha256",
+      "file": "src/remote-talk/handler.ts",
+      "apis": [
+        "createHash",
+        "timingSafeEqual"
+      ],
+      "category": "random-credential",
+      "algorithm": "SHA-256 of the presented bearer token, compared in constant time against stored digests",
+      "purpose": "Admit one remote turn as one agent and one caller; the agent and caller come from the grant, never from the request",
+      "keySource": "the config file holds only tokenSha256; the token itself stays with the caller",
+      "lifetime": "until the grant's expiresAt",
+      "trustBoundary": "a VPN-reachable listener; a valid token speaks as its agent",
+      "retention": "no token is logged; the digest is part of the config",
+      "externalConstraints": "none declared in code: the listener has no rate limit and no per-grant request accounting",
+      "rotation": "issue a new grant with a new token and remove the old one from the config, then restart the listener",
+      "owner": "src/remote-talk",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "where the grant tokens are minted and whether one token is reused across callers",
+        "how the token reaches the caller over the VPN, and whether a leaked token can be revoked without a restart",
+        "the full digest is stored, so a leaked config file is not brute-forceable; the token entropy is set by whoever mints it"
+      ]
+    },
+    {
+      "id": "work-gateway-bearer",
+      "file": "src/work/gateway.ts",
+      "apis": [
+        "getRandomValues",
+        "timingSafeEqual"
+      ],
+      "category": "random-credential",
+      "algorithm": "32 random bytes from the platform CSPRNG, base64url, compared with timingSafeEqual",
+      "purpose": "The bearer capability that admits an external task worker to its session's model gateway",
+      "keySource": "generated per session in memory and handed to the worker's tools",
+      "lifetime": "the session's lifetime; revoke() refuses new calls and aborts in flight ones",
+      "trustBoundary": "a loopback-only OpenAI-compatible listener; the token pins one provider and one model",
+      "retention": "no token is persisted or logged",
+      "externalConstraints": "none",
+      "rotation": "a new session gets a new token",
+      "owner": "src/work",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "the token is a bearer capability shared with the worker's tools, so a compromised worker can spend the session budget"
+      ]
+    },
+    {
+      "id": "work-broker-capability",
+      "file": "src/work/broker.ts",
+      "apis": [
+        "createHash",
+        "timingSafeEqual"
+      ],
+      "category": "constant-time-comparison",
+      "algorithm": "SHA-256 digest of the session token, compared with timingSafeEqual",
+      "purpose": "Admit a publish request on the host broker socket, on top of the claim, generation and scope fences",
+      "keySource": "the session token exists in memory; the broker hashes before comparing so length is not revealed",
+      "lifetime": "the session's lifetime",
+      "trustBoundary": "host broker to the session's untrusted tools; the write scope is the real limit, not the token",
+      "retention": "no token is persisted or logged",
+      "externalConstraints": "none",
+      "rotation": "the session token's own rotation",
+      "owner": "src/work",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "issue-digest12-approval",
+      "file": "src/work/approval.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256 of the issue body, first 12 hex characters (48 bits)",
+      "purpose": "The approval binding: a Work records the digest it was approved for and refuses to run when the issue body changes",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the Work record",
+      "trustBoundary": "the approval gate between an issue that was approved and the work that runs for it",
+      "retention": "stored in the work database as approvedDigest",
+      "externalConstraints": "the colon-mesh `mesh work` producer computes the same 12-character digest, so the value is a cross-repo format",
+      "rotation": "not a secret; no rotation needed, but the value changes on every issue edit",
+      "owner": "src/work; colony-mesh produces the same digest (cross-repo)",
+      "impact": "high",
+      "urgency": "P1",
+      "unknowns": [
+        "12 hex characters (48 bits) are found by search in minutes: anyone able to choose an issue body can construct a different body with the same digest and keep an approval alive",
+        "the digest is compared with === on a truncated value, so it is a change detector being used as a gate",
+        "whether colony-mesh can emit a longer digest without breaking the workRef format"
+      ],
+      "truncatedDigest": "approval-binding"
+    },
+    {
+      "id": "mesh-issue-digest-and-workref",
+      "file": "src/mesh-jobs/pipeline.ts",
+      "apis": [
+        "createHash",
+        "randomBytes"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256 truncated to 12 hex characters; 5 random bytes for the work id",
+      "purpose": "Build the start-work job: the issue digest and the intent revision that scope the job, and the w<10 hex>.<12 hex> work reference",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the job's lifetime (expiresAt one day, idempotency key per digest)",
+      "trustBoundary": "the queue that hands an approved issue to a work runtime",
+      "retention": "the digest travels in the job payload and in the idempotency key",
+      "externalConstraints": "colony-mesh parses the workRef shape, so the 12-character digest is a cross-repo format",
+      "rotation": "not a secret; a body edit yields a new digest",
+      "owner": "src/mesh-jobs; colony-mesh consumes the workRef (cross-repo)",
+      "impact": "high",
+      "urgency": "P1",
+      "unknowns": [
+        "the same 48-bit truncation as issue-digest12-approval, for the same reason",
+        "intentRevision (also 12 hex characters) is a genuine change detector and is fine as one"
+      ],
+      "truncatedDigest": "approval-binding"
+    },
+    {
+      "id": "intent-revision-12",
+      "file": "src/tools/review-budget.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of title and body, first 12 hex characters (48 bits)",
+      "purpose": "Identify the text of an intent under review so a verdict is only a duplicate within the same text",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one review turn",
+      "trustBoundary": "inside one review child process, to refuse a second verdict",
+      "retention": "in memory only",
+      "externalConstraints": "the same value is computed in mesh-jobs; it is a de-duplication key, never an authorization",
+      "rotation": "none",
+      "owner": "src/tools",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "a collision could let a verdict for one revision count for another; that is a duplicate-suppression question, not an approval one"
+      ],
+      "truncatedDigest": "change-detector"
+    },
+    {
+      "id": "arg-repairs-fingerprint",
+      "file": "src/work/arg-repairs.ts",
+      "apis": [
+        "createHash",
+        "randomBytes"
+      ],
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 (full for a tool schema, first 16 hex characters for a repair fingerprint); random ids",
+      "purpose": "Key learned tool-argument repairs by tool, schema, kind, field and spilled token",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the repair store file",
+      "trustBoundary": "local learning state only; nothing is authorized by it",
+      "retention": "repair store JSON under the work root",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/work",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "truncatedDigest": "change-detector"
+    },
+    {
+      "id": "dr-configguard-digest12",
+      "file": "scripts/dr/configguard.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of the live runtime file, first 12 hex characters",
+      "purpose": "Name a last-known-good copy of the runtime config so a bad config can be rolled back",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "kept as a file name until superseded",
+      "trustBoundary": "local operator tooling",
+      "retention": "a file name in the last-good directory",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts/dr",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "a collision would reuse a last-good copy for a different config; the file content is re-validated on rollback"
+      ],
+      "truncatedDigest": "change-detector"
+    },
+    {
+      "id": "dr-alerts-shortid",
+      "file": "scripts/dr/alerts.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of an incident identity, first 8 hex characters",
+      "purpose": "Keep distinct incidents distinct in an alert after redaction",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one alert",
+      "trustBoundary": "log correlation only",
+      "retention": "the alert message",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts/dr",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "32 bits of a digest appear in an alert; a collision merges two incidents in the alert text only"
+      ],
+      "truncatedDigest": "correlation"
+    },
+    {
+      "id": "import-cross-platform-hash16",
+      "file": "scripts/import-cross-platform.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of namespace and content, first 16 hex characters",
+      "purpose": "De-duplicate imported memories so a re-import cannot write the same entry twice",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the memory row",
+      "trustBoundary": "a local migration script",
+      "retention": "the memories.hash column",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "truncatedDigest": "change-detector"
+    },
+    {
+      "id": "mesh-installation-id",
+      "file": "packages/identity-runtime/src/mesh-enrollment.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of the working directory, first 8 hex characters",
+      "purpose": "Name a Mesh installation so the same harness in the same directory keeps one identity",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the installation's lifetime in Mesh",
+      "trustBoundary": "colony-mesh installation naming",
+      "retention": "inside the derived route, not stored by anima",
+      "externalConstraints": "colony-mesh describeInstallation and meshMachineName must produce the same value",
+      "rotation": "none",
+      "owner": "packages/identity-runtime; colony-mesh matches the format (cross-repo)",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "a collision between two directories would merge two installations; 32 bits are used for naming only"
+      ],
+      "truncatedDigest": "correlation"
+    },
+    {
+      "id": "identity-hash-src-identity-runtime-core-identity-compiler-ts",
+      "file": "src/identity-runtime/core-identity-compiler.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Per-block and per-projection hashes in the compiled identity manifest, re-checked on every load",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the manifest or row it belongs to",
+      "trustBoundary": "local identity state; it detects drift, it does not authenticate a peer",
+      "retention": "the compiled identity manifest or the local database",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "recomputed on every compile",
+      "owner": "src/identity-runtime",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the identity files is outside this ticket"
+      ]
+    },
+    {
+      "id": "identity-hash-src-identity-runtime-bruno-continuity-service-ts",
+      "file": "src/identity-runtime/bruno-continuity-service.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Content hash for Bruno's compiled identity",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the manifest or row it belongs to",
+      "trustBoundary": "local identity state; it detects drift, it does not authenticate a peer",
+      "retention": "the compiled identity manifest or the local database",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "recomputed on every compile",
+      "owner": "src/identity-runtime",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the identity files is outside this ticket"
+      ]
+    },
+    {
+      "id": "identity-hash-src-identity-runtime-eli-continuity-service-ts",
+      "file": "src/identity-runtime/eli-continuity-service.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Content hash for Eli's compiled identity",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the manifest or row it belongs to",
+      "trustBoundary": "local identity state; it detects drift, it does not authenticate a peer",
+      "retention": "the compiled identity manifest or the local database",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "recomputed on every compile",
+      "owner": "src/identity-runtime",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the identity files is outside this ticket"
+      ]
+    },
+    {
+      "id": "identity-hash-src-identity-runtime-agent-continuity-service-ts",
+      "file": "src/identity-runtime/agent-continuity-service.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Content hash for an agent's continuity projection",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the manifest or row it belongs to",
+      "trustBoundary": "local identity state; it detects drift, it does not authenticate a peer",
+      "retention": "the compiled identity manifest or the local database",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "recomputed on every compile",
+      "owner": "src/identity-runtime",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the identity files is outside this ticket"
+      ]
+    },
+    {
+      "id": "identity-hash-src-identity-runtime-anima-projection-compiler-ts",
+      "file": "src/identity-runtime/anima-projection-compiler.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Kernel version, per-block hashes and the projection tuple hash of a compiled identity",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the manifest or row it belongs to",
+      "trustBoundary": "local identity state; it detects drift, it does not authenticate a peer",
+      "retention": "the compiled identity manifest or the local database",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "recomputed on every compile",
+      "owner": "src/identity-runtime",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the identity files is outside this ticket"
+      ]
+    },
+    {
+      "id": "identity-hash-packages-continuity-core-src-manifest-ts",
+      "file": "packages/continuity-core/src/manifest.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Manifest hash over canonical JSON",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the manifest or row it belongs to",
+      "trustBoundary": "local identity state; it detects drift, it does not authenticate a peer",
+      "retention": "the compiled identity manifest or the local database",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "recomputed on every compile",
+      "owner": "src/identity-runtime",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the identity files is outside this ticket"
+      ]
+    },
+    {
+      "id": "identity-hash-packages-identity-runtime-src-service-continuity-ts",
+      "file": "packages/identity-runtime/src/service-continuity.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Deterministic projection state hash for a service tenant",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the manifest or row it belongs to",
+      "trustBoundary": "local identity state; it detects drift, it does not authenticate a peer",
+      "retention": "the compiled identity manifest or the local database",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "recomputed on every compile",
+      "owner": "src/identity-runtime",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the identity files is outside this ticket"
+      ]
+    },
+    {
+      "id": "identity-hash-src-identity-runtime-shared-room-commit-ts",
+      "file": "src/identity-runtime/shared-room-commit.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Idempotency fingerprint for a shared-room commit",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the manifest or row it belongs to",
+      "trustBoundary": "local identity state; it detects drift, it does not authenticate a peer",
+      "retention": "the compiled identity manifest or the local database",
+      "externalConstraints": "none: the value is internal to anima",
+      "rotation": "recomputed on every compile",
+      "owner": "src/identity-runtime",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental drift but not a deliberate local rewrite; custody of the identity files is outside this ticket"
+      ]
+    },
+    {
+      "id": "work-handoff-fingerprint",
+      "file": "src/work/production.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Fingerprint the trusted stop of a session handed off at a limit, so a handoff cannot be replayed for another stop",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the work's lifetime",
+      "trustBoundary": "the work database over one host",
+      "retention": "one event row",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/work",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "work-quarantine-sha256",
+      "file": "src/work/quarantine.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256 per quarantined file, full 64 hex characters",
+      "purpose": "Record the content hash of every file in the quarantine manifest",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the quarantine's lifetime",
+      "trustBoundary": "local disk",
+      "retention": "the quarantine manifest",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/work",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "work-recovery-tree-blob",
+      "file": "src/work/recovery-tree.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "Git blob hash: SHA-1 for 40-character object ids, SHA-256 for 64-character ones",
+      "purpose": "Verify that a recovery tree still matches the git objects it was built from",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the recovery tree's lifetime",
+      "trustBoundary": "local git objects only",
+      "retention": "none",
+      "externalConstraints": "none",
+      "rotation": "recomputed per verification",
+      "owner": "src/work",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "SHA-1 is used only to match existing git object ids, never as a security boundary; SHA-256 object ids are used when the repository has them",
+        "the collision resistance of SHA-1 is not relied on because the objects are local"
+      ]
+    },
+    {
+      "id": "work-store-random-id",
+      "file": "src/work/store.ts",
+      "apis": [
+        "randomBytes"
+      ],
+      "category": "random-correlation",
+      "algorithm": "5 random bytes, hex",
+      "purpose": "Generate a local id for a store row",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row's lifetime",
+      "trustBoundary": "local store, primary key",
+      "retention": "the work database",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/work",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "review-round-ledger-digest",
+      "file": "src/review-loop/round-ledger.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256 over a canonical tuple, full 64 hex characters",
+      "purpose": "Chain review rounds so the ledger is append-only and a row cannot be rewritten unnoticed",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the round's lifetime",
+      "trustBoundary": "local spending ledger; it proves no admission or custody",
+      "retention": "the local review ledger database",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/review-loop",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "the ledger is local: it bounds local spending, it does not prove that no other reviewer acted"
+      ]
+    },
+    {
+      "id": "cartridge-profile-hash",
+      "file": "src/cartridge/headless-profile.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 over the static prompt prefix and the tool schemas",
+      "purpose": "Share a provider routing or cache key only when instructions and tool schemas are identical",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one session",
+      "trustBoundary": "prompt routing on one host",
+      "retention": "in memory only",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/cartridge",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "agents-incarnation-hash",
+      "file": "src/agents/incarnation-adapter.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Kernel version, cartridge block versions and the substrate view version of an incarnation",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one incarnation",
+      "trustBoundary": "local continuity state",
+      "retention": "the continuity database",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/agents",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "run-checkpoint-goal-hash",
+      "file": "src/agents/run-checkpoint.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of the goal text",
+      "purpose": "Match a resumed run to the checkpoint of the same goal",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "24 hours (STALE_AFTER_MS)",
+      "trustBoundary": "local run state",
+      "retention": "the run checkpoint",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/agents",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "web-chat-digest-service-ts",
+      "file": "src/web-chat/service.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Digest a prompt and the request scope to recognise a retried send",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one turn or one validation",
+      "trustBoundary": "local bridge and console state",
+      "retention": "in memory and in the conversation record",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/web-chat",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "web-chat-digest-browser-ts",
+      "file": "src/web-chat/browser.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Recognise an on-page prompt and name a browser turn",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one turn or one validation",
+      "trustBoundary": "local bridge and console state",
+      "retention": "in memory",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/web-chat",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "web-chat-digest-client-ts",
+      "file": "src/web-chat/client.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Digest a registered private source chunk so it can be referenced without storing it again",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one turn or one validation",
+      "trustBoundary": "local bridge and console state",
+      "retention": "in memory, at most 40000 chunks",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/web-chat",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "web-chat-digest-operator-ts",
+      "file": "src/web-chat/operator.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Record prompt and answer digests in an account-validation receipt",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one turn or one validation",
+      "trustBoundary": "local bridge and console state",
+      "retention": "a receipt file under the console root",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/web-chat",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "web-chat-digest-cli-ts",
+      "file": "src/web-chat/cli.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Record the answer digest of an account-validation receipt",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one turn or one validation",
+      "trustBoundary": "local bridge and console state",
+      "retention": "a receipt file under the console root",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "src/web-chat",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "sync-skills-hash",
+      "file": "scripts/sync-skills.ts",
+      "apis": [
+        "createHash",
+        "randomUUID"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256 of the skill files; random temp names",
+      "purpose": "Detect a skill copy that drifted from its source, and write atomically through a random temp file",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one sync run",
+      "trustBoundary": "developer tooling on one host",
+      "retention": "the sync manifest",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "recall-dedup-hash",
+      "file": "scripts/claude/recall-dedup.ts",
+      "apis": [
+        "createHash",
+        "randomUUID"
+      ],
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of a normalized recall body; random temp names",
+      "purpose": "Recognise the same recalled memory across sessions, and write atomically",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one recall pass",
+      "trustBoundary": "developer tooling on one host",
+      "retention": "the dedup state",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "recall-guard-shard",
+      "file": "scripts/claude/recall-guard.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of a session id, first 32 bits as a shard index",
+      "purpose": "Pick a lock shard for a session so two processes do not race",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one process",
+      "trustBoundary": "local file lock",
+      "retention": "none",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "host-session-idempotency",
+      "file": "scripts/identity-runtime/host-session.ts",
+      "apis": [
+        "createHash"
+      ],
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Give a retried identity-runtime call the same idempotency key",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the session's lifetime",
+      "trustBoundary": "the host verification client",
+      "retention": "in memory",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts/identity-runtime",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "abel-mem-bearer-token",
+      "file": "src/services/abel-mem.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-credential",
+      "algorithm": "UUIDv4, 122 random bits, used as a bearer token",
+      "purpose": "Authenticate calls between the 2B memory service and its clients",
+      "keySource": "generated on demand, or taken from ANIMA_2B_MEM_TOKEN / BEARER_2B_TOKEN",
+      "lifetime": "until rotated; rotateBearerToken() replaces it",
+      "trustBoundary": "a loopback service shared by the 2B instances on one host",
+      "retention": "the token lives in the environment, which callers persist to .env themselves",
+      "externalConstraints": "the 2B instances share one token, so the token is an environment contract",
+      "rotation": "rotateBearerToken() and update every client",
+      "owner": "src/services",
+      "impact": "moderate",
+      "urgency": "P2",
+      "unknowns": [
+        "122 bits is enough entropy, but the value is a process-wide bearer token kept in an environment variable",
+        "who persists the token to .env and how the three 2B instances are kept in step"
+      ]
+    },
+    {
+      "id": "uuid-packages-context-engine-src-store-conversation-store-ts",
+      "file": "packages/context-engine/src/store/conversation-store.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A conversation, message and part id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-packages-continuity-core-src-promoter-ts",
+      "file": "packages/continuity-core/src/promoter.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A promotion id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-packages-identity-runtime-src-runtime-ts",
+      "file": "packages/identity-runtime/src/runtime.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "An identity-runtime record id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-packages-identity-runtime-src-tenant-runtime-ts",
+      "file": "packages/identity-runtime/src/tenant-runtime.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A tenant runtime id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-packages-identity-runtime-src-transport-ts",
+      "file": "packages/identity-runtime/src/transport.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A capability token for one runtime session, kept in memory",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-packages-openclaw-adapter-bruno-src-index-ts",
+      "file": "packages/openclaw-adapter-bruno/src/index.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A message id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-packages-openclaw-anima-adapter-src-adapter-ts",
+      "file": "packages/openclaw-anima-adapter/src/adapter.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A conversation id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-packages-openclaw-anima-adapter-src-index-ts",
+      "file": "packages/openclaw-anima-adapter/src/index.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A message id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-packages-openclaw-anima-adapter-src-memory-store-ts",
+      "file": "packages/openclaw-anima-adapter/src/memory-store.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A memory row id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-packages-openclaw-anima-adapter-src-tools-anima-memory-tools-ts",
+      "file": "packages/openclaw-anima-adapter/src/tools/anima-memory-tools.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A synapse id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-scripts-identity-runtime-verify-host-ts",
+      "file": "scripts/identity-runtime/verify-host.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A synthetic client id and probe marker",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-agents-session-ts",
+      "file": "src/agents/session.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A turn id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-continuity-activation-broker-ts",
+      "file": "src/continuity/activation-broker.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A lease id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-continuity-activation-store-ts",
+      "file": "src/continuity/activation-store.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "An attention item id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-continuity-encounter-ts",
+      "file": "src/continuity/encounter.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "An encounter id prefix",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-continuity-pulse-anima-dispatcher-ts",
+      "file": "src/continuity/pulse-anima-dispatcher.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A garden event id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-continuity-reflection-engine-ts",
+      "file": "src/continuity/reflection-engine.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A garden event and memory id prefix",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-cost-meter-ts",
+      "file": "src/cost/meter.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A provider call id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-garden-autonomy-ladder-ts",
+      "file": "src/garden/autonomy-ladder.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A garden event id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-garden-expedition-dispatcher-ts",
+      "file": "src/garden/expedition-dispatcher.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A garden event id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-garden-programming-loop-ts",
+      "file": "src/garden/programming-loop.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A garden event id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-garden-tick-engine-ts",
+      "file": "src/garden/tick-engine.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A garden tick action id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-identity-runtime-continuity-service-ts",
+      "file": "src/identity-runtime/continuity-service.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A projection grant id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-memory-anima-entity-store-ts",
+      "file": "src/memory/anima-entity-store.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A neuron id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-memory-bruno-entity-adapter-ts",
+      "file": "src/memory/bruno-entity-adapter.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A memory entry id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-memory-session-store-ts",
+      "file": "src/memory/session-store.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A run checkpoint id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-mesh-a2a-agent-inbox-ts",
+      "file": "src/mesh-a2a/agent-inbox.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A JSON-RPC request id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-mesh-a2a-agent-presence-ts",
+      "file": "src/mesh-a2a/agent-presence.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A Mesh message id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-review-loop-review-journal-ts",
+      "file": "src/review-loop/review-journal.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A review attempt id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-session-lifecycle-ts",
+      "file": "src/session/lifecycle.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A session id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-ui-features-vn-assets-api-choice-ts",
+      "file": "src/ui/features/vn-assets/api/choice.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A choice id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-web-chat-browser-process-ts",
+      "file": "src/web-chat/browser-process.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A browser turn id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-web-chat-operator-ts",
+      "file": "src/web-chat/operator.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A validation runtime owner and retry key",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-web-chat-service-ts",
+      "file": "src/web-chat/service.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A conversation id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-work-gateway-ts",
+      "file": "src/work/gateway.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "An OpenAI-compatible completion id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-packages-identity-runtime-src-mesh-enrollment-ts-randomUUID",
+      "file": "packages/identity-runtime/src/mesh-enrollment.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "The jti of one Mesh grant, so two grants from the same second are distinct",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-agents-incarnation-adapter-ts-randomUUID",
+      "file": "src/agents/incarnation-adapter.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A projection grant id",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    },
+    {
+      "id": "uuid-src-web-chat-cli-ts-randomUUID",
+      "file": "src/web-chat/cli.ts",
+      "apis": [
+        "randomUUID"
+      ],
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "A CLI turn key and a temporary file name",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the row or message that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the record it identifies",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "anima",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": []
+    }
+  ]
+}
