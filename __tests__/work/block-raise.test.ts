@@ -117,7 +117,7 @@ describe("raising a blocked work", () => {
     expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(1);
     expect(sent).toHaveLength(1);
     const recorded = raises().find((event) => event.kind === "block-raised")!;
-    expect(sent[0]!.messageId).toBe(`block-raise:${workId}@${HEAD1}:no-progress`);
+    expect(sent[0]!.messageId).toBe(`block-raise:${workId}@${HEAD1}:no-progress:1`);
     expect(recorded.detail).toMatchObject({ reasonClass: "no-progress", head: HEAD1 });
   });
 
@@ -130,6 +130,18 @@ describe("raising a blocked work", () => {
     expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(1);
     expect(sent).toHaveLength(2);
     expect(sent[1]!.messageId).toContain(HEAD2);
+  });
+
+  test("a second block after a retry is raised again, as a different block", async () => {
+    blocked("no progress in 3 revise rounds", HEAD1);
+    const sent: Array<{ target: string; text: string; messageId?: string }> = [];
+    await raiseBlockedWorks(raiseDeps(sent));
+    // The retry ran and blocked again without progress: another block, so it is raised on its own.
+    store.setState(workId, "running");
+    store.setState(workId, "blocked", "no progress in 3 revise rounds");
+    expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(1);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.messageId).not.toBe(sent[0]!.messageId);
   });
 
   test("an unblocked work is never raised", async () => {

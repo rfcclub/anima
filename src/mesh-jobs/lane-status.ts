@@ -47,6 +47,11 @@ export interface LaneStatus {
   candidates: LaneCandidate[];
 }
 
+/** One line of JSON: what the orchestrator reads in a single call, with no secret and no work start implied. */
+export function formatLaneStatus(status: LaneStatus): string {
+  return JSON.stringify(status);
+}
+
 /** Whether a block may be followed by an automatic, bounded next step instead of only a raise. */
 export function retryEligible(cls: BlockReasonClass): boolean {
   return cls === "limit" || cls === "no-progress" || cls === "start-expired";

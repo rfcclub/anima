@@ -13,7 +13,7 @@ import { join } from "node:path";
 
 import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
-import { hasIntentSections, laneStatus, retryEligible } from "../../src/mesh-jobs/lane-status";
+import { formatLaneStatus, hasIntentSections, laneStatus, retryEligible } from "../../src/mesh-jobs/lane-status";
 
 let dir: string;
 let store: WorkStore;
@@ -160,5 +160,19 @@ describe("the pipeline records an idle lane without starting anything", () => {
     expect(enqueued).toHaveLength(0);
     const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
     expect(status.candidates.map((candidate) => candidate.issue)).toEqual([11]);
+  });
+});
+
+describe("the one-call status read", () => {
+  test("one line carries the slots, the blocked works with their raise status and the candidates", async () => {
+    blockedWork("no progress in 3 revise rounds", 9);
+    const { gh } = github([issue(9, "body", ["orca:approved"])], [issue(11, FULL_INTENT, ["orca:intent"])]);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    const line = formatLaneStatus(status);
+    expect(line.includes("\n")).toBe(false);
+    const parsed = JSON.parse(line);
+    expect(parsed).toMatchObject({ slots: 0, idle: true });
+    expect(parsed.blocked[0]).toMatchObject({ issue: 9, reasonClass: "no-progress" });
+    expect(parsed.candidates.map((candidate: { issue: number }) => candidate.issue)).toEqual([9, 11]);
   });
 });

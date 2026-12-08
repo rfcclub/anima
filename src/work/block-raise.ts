@@ -58,9 +58,35 @@ export function proposedUnblock(cls: BlockReasonClass): string {
   }
 }
 
-/** The durable key of one raise: work, head and reason class. The same block is one notice. */
-export function blockRaiseKey(input: { workId: string; head: string | null; reasonClass: BlockReasonClass }): string {
-  return `block-raise:${input.workId}@${input.head?.toLowerCase() ?? "no-head"}:${input.reasonClass}`;
+/**
+ * How many distinct blocks a work has entered, read from its own `state` events: a block that repeats the previous
+ * state is the same block seen again on a later poll, while a block after another state (or another reason) is new
+ * information and is raised on its own.
+ */
+export function blockNumber(events: ReadonlyArray<{ kind: string; detail: unknown }>): number {
+  let blocks = 0;
+  let previous: string | null = null;
+  for (const event of events) {
+    if (event.kind !== "state") continue;
+    const detail = (event.detail ?? {}) as { state?: unknown; reason?: unknown };
+    if (typeof detail.state !== "string") continue;
+    if (detail.state === "blocked") {
+      const reason = typeof detail.reason === "string" ? detail.reason : "blocked";
+      if (previous !== `blocked:${reason}`) blocks += 1;
+      previous = `blocked:${reason}`;
+    } else {
+      previous = detail.state;
+    }
+  }
+  return blocks;
+}
+
+/**
+ * The durable key of one raise: the work, its head, the reason class and which block it is. The same block seen on a
+ * later poll keeps its key, so it is one notice; a later block for another reason, head or block number is new.
+ */
+export function blockRaiseKey(input: { workId: string; head: string | null; reasonClass: BlockReasonClass; block: number }): string {
+  return `block-raise:${input.workId}@${input.head?.toLowerCase() ?? "no-head"}:${input.reasonClass}:${input.block}`;
 }
 
 /** The mesh message ID of one raise, derived from its durable key, so a retry never delivers it twice. */
@@ -122,8 +148,8 @@ export async function raiseBlockedWorks(deps: BlockRaiseDeps): Promise<number> {
     const reason = work.blockedReason ?? "blocked";
     const reasonClass = blockReasonClass(reason);
     const head = work.prHead;
-    const key = blockRaiseKey({ workId: work.workId, head, reasonClass });
     const events = store.listEvents(work.workId);
+    const key = blockRaiseKey({ workId: work.workId, head, reasonClass, block: blockNumber(events) });
     if (events.some((event) => event.kind === DELIVERED && detailOf(event).key === key)) continue;
     if (!owner || !deps.contact) {
       // A block seen while no inbox exists is reported once, not on every poll; the work is raised once an inbox is
