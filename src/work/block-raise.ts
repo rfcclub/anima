@@ -224,9 +224,9 @@ export async function raiseBlockedWorks(deps: BlockRaiseDeps): Promise<number> {
 const RECEIPT_WRITE_ATTEMPTS = 2;
 
 /**
- * Record that the notice for this block was sent. A receipt that cannot be written leaves the raise recorded as sent
- * but unproven: `blockRaiseStatus` keeps reporting it as pending and the next poll resends the same mesh message ID,
- * which the Mesh keeps unique, instead of the loop forgetting that the send happened.
+ * Record that the notice for this block was sent. A receipt that cannot be written on every attempt is logged and the
+ * raise is left pending: the next poll resends it under the same mesh message ID it used before, so a repeated send
+ * carries the identity of the original notice rather than looking like a new one.
  */
 function recordDelivery(
   deps: BlockRaiseDeps,

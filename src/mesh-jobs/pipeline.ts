@@ -637,7 +637,9 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     // A "no progress" block takes one bounded automatic next step (rfcclub/anima#801): the same approved work is
     // re-queued for another configured author while the work's caps still allow it. A second block of the same kind,
     // a block without another author, or a work whose transfer cannot be verified stays for a person.
-    if (latest && store.requestNoProgressRetry && store.completeNoProgressRetry) {
+    // The refused attempt is recorded with the same store, so it is required here: without the event the transfer
+    // could not be bounded and would be enqueued on every poll (rfcclub/anima#801 review).
+    if (latest && store.requestNoProgressRetry && store.completeNoProgressRetry && store.appendEvent) {
       const retryAuthor = needsRetry(latest, work, priorRetries(store, latest.workId));
       const reason = latest.blockedReason ?? "";
       if (retryAuthor && transferIsSafe(deps, latest)) {
@@ -665,7 +667,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
             if (job.id === latest.startJobId) {
               // Recorded so the next poll counts it: a gateway that keeps answering with the same job is bounded
               // instead of being asked on every poll (rfcclub/anima#801 review).
-              store.appendEvent?.(latest.workId, RETRY_REFUSED_EVENT, { block, jobId: job.id });
+              store.appendEvent(latest.workId, RETRY_REFUSED_EVENT, { block, jobId: job.id });
               log("error", "no-progress retry got another job back; the work stays blocked", {
                 repo, issue: issue.number, workId: latest.workId, jobId: job.id,
               });
