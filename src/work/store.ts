@@ -1232,17 +1232,19 @@ export class WorkStore {
   }
 
   /**
-   * Progress since the previous grant: a HEAD the host recorded when a session ended, which differs from the HEAD that
-   * session started from and from the head the previous grant reported.
+   * Progress since the previous grant: a HEAD the host recorded when a session of this work ended, which differs from
+   * the HEAD that session started from, and whose session started after the agent's most recent grant.
    *
    * The reported HEAD must be one the host itself observed at a session end (its trusted stop record) and must be the
    * work's latest such end: a commit hash the caller chose proves nothing, and a session that ended where it started
-   * moved nothing. With a previous grant the baseline is the head that granted request reported; without one it is
-   * the tree's own HEAD when that session was reserved (`startHead`), because that is the only head a grant is known
-   * to predate. The pull request head is never that baseline: a work without a pull request records none, and a
-   * no-commit session there would report its unchanged base HEAD and be mistaken for progress (rfcclub/anima#776
-   * review). A work that recorded no baseline proves nothing either, so such a request goes to a person rather than
-   * being granted on a head that may predate the agent's grant.
+   * moved nothing. The baseline is the agent's latest grant, on whichever work it was made, because the grants extend
+   * one shared agent budget: a session that started before that decision proves nothing about what the agent did
+   * under it, even when the host recorded where it ended. The tree's own HEAD when the session was reserved
+   * (`startHead`) is not that baseline — it only tells whether the session moved at all — and the pull request head is
+   * never a baseline either: a work without a pull request records none, and a no-commit session there would report
+   * its unchanged base HEAD and be mistaken for progress (rfcclub/anima#776 review). A work whose latest ended session
+   * recorded no baseline proves nothing, so such a request goes to a person rather than being granted on a head that
+   * may predate the agent's grant. An agent that has never been granted is measured against the work alone.
    */
   private requestShowsProgress(request: BudgetRequest): boolean {
     const head = request.evidence.head?.toLowerCase() ?? null;
