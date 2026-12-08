@@ -123,7 +123,7 @@ describe("execution trace: redaction by default", () => {
         detail: {
           token: "ghp_" + "A".repeat(36),
           authorization: "Bearer abcdef0123456789abcdef0123456789",
-          path: "/Users/someone/.anima/work/private/repo",
+          path: "/Users/user/.anima/work/private/repo",
           memory: "the owner said they were upset last Tuesday",
           note: "contact someone@example.com",
           iteration: 2,
@@ -132,7 +132,7 @@ describe("execution trace: redaction by default", () => {
       verifierReceipt: { kind: "pull-request", verified: true, sessionId: "s1a2b3c4d5", head: "b".repeat(40), detail: { password: "hunter2hunter2hunter2" } },
     }));
     const serialized = JSON.stringify(trace);
-    for (const secret of ["ghp_", "Bearer abcdef", "/Users/someone", "upset last Tuesday", "someone@example.com", "hunter2hunter2hunter2"]) {
+    for (const secret of ["ghp_", "Bearer abcdef", "/Users/user", "upset last Tuesday", "someone@example.com", "hunter2hunter2hunter2"]) {
       expect(serialized).not.toContain(secret);
     }
     const detail = trace.events[0]!.detail as Record<string, unknown>;
@@ -145,7 +145,7 @@ describe("execution trace: redaction by default", () => {
 
   test("a private value in any field of the trace is redacted, not only inside a known detail key", () => {
     const secret = "ghp_" + "B".repeat(36);
-    const secretPath = "/Users/someone/private/repo";
+    const secretPath = "/Users/user/private/repo";
     const secretMail = "someone.else@example.com";
     const trace = buildExecutionTrace(baseInput({
       agent: `finn ${secretMail}`,
