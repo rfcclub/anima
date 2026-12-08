@@ -1,0 +1,159 @@
+/**
+ * Raise every block once (rfcclub/anima#801): a blocked work has no follow-up unless a person is told. One notice
+ * names the work, the issue, the reason class and one proposed unblock action, and it is recorded so the same reason
+ * on the same head is never raised again. A raise whose send failed stays pending and is retried with the same mesh
+ * message ID, so an ambiguous answer cannot deliver it twice.
+ *
+ * Nothing here unblocks a work: it only tells the owner and the work loop's inbox what a person could do.
+ */
+
+import { isActorMismatchBlock, isFallbackHeadBlock } from "./evidence";
+import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type WorkStore } from "./store";
+
+/** What kind of block a work hit; the proposed unblock action follows from it. */
+export type BlockReasonClass =
+  | "limit"
+  | "no-progress"
+  | "start-expired"
+  | "approval-changed"
+  | "actor-mismatch"
+  | "fallback-head"
+  | "operator"
+  | "other";
+
+const START_EXPIRED = /^start job expired \d+ times without running$/;
+
+/** One class per block reason, in the order the most specific reason wins. */
+export function blockReasonClass(reason: string | null | undefined): BlockReasonClass {
+  const text = reason ?? "";
+  if (LIMIT_BLOCK_REASON.test(text)) return "limit";
+  if (NO_PROGRESS_BLOCK_REASON.test(text)) return "no-progress";
+  if (START_EXPIRED.test(text)) return "start-expired";
+  if (text === "approval changed") return "approval-changed";
+  if (isActorMismatchBlock(text)) return "actor-mismatch";
+  if (isFallbackHeadBlock(text)) return "fallback-head";
+  if (/^operator\b/i.test(text)) return "operator";
+  return "other";
+}
+
+/** The one unblock action proposed for a class; a person still decides whether to take it. */
+export function proposedUnblock(cls: BlockReasonClass): string {
+  switch (cls) {
+    case "limit":
+      return "Continue the work within its remaining continuation budget.";
+    case "no-progress":
+      return "Retry once with another configured author or provider, bounded by the work's caps.";
+    case "start-expired":
+      return "Re-dispatch the start job once, or close the work if it cannot run.";
+    case "approval-changed":
+      return "Read the edited issue and approve it again, or close the work.";
+    case "actor-mismatch":
+      return "Check which author opened the pull request and correct the work's author, or close the work.";
+    case "fallback-head":
+      return "Check that the fallback push became the pull request head, or push the commit again.";
+    case "operator":
+      return "Decide whether the work continues; the lane does not retry an operator block.";
+    case "other":
+      return "Read the block reason and decide whether to recover, retry or close the work.";
+  }
+}
+
+/** The durable key of one raise: work, head and reason class. The same block is one notice. */
+export function blockRaiseKey(input: { workId: string; head: string | null; reasonClass: BlockReasonClass }): string {
+  return `block-raise:${input.workId}@${input.head?.toLowerCase() ?? "no-head"}:${input.reasonClass}`;
+}
+
+/** The mesh message ID of one raise, derived from its durable key, so a retry never delivers it twice. */
+export function blockRaiseMessageId(key: string): string {
+  return key;
+}
+
+/** The one text the owner gets: what is blocked, why it is classed so, and one proposed action. */
+export function buildBlockRaiseNotice(input: {
+  workId: string;
+  repo: string;
+  issue: number;
+  reasonClass: BlockReasonClass;
+  reason: string;
+  action: string;
+}): string {
+  return [
+    `Work blocked: ${input.workId} on ${input.repo}#${input.issue} (${input.reasonClass}).`,
+    `Reason: ${input.reason}`,
+    `Proposed unblock: ${input.action}`,
+  ].join("\n");
+}
+
+/**
+ * How a raise leaves the host: the owner's mesh ID is the target and the text is the whole message, sent as the work
+ * loop's own agent (the same port the reconciler uses to tell the owner about a waived change request).
+ */
+export type BlockRaiseContact = (input: { meshId: string; content: string; messageId: string }) => Promise<void>;
+
+const RAISED = "block-raised";
+const DELIVERED = "block-raise-delivered";
+const UNDELIVERABLE = "block-raise-undeliverable";
+
+export interface BlockRaiseDeps {
+  store: Pick<WorkStore, "listWorks" | "listEvents" | "appendEvent">;
+  /** The mesh ID the owner reads; a function is read at each raise. Absent means nothing can be sent. */
+  ownerMeshId?: string | null | (() => string | null | undefined);
+  contact?: BlockRaiseContact;
+  log?: (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
+}
+
+type RaisedEvent = { kind: string; detail: unknown };
+
+function detailOf(event: RaisedEvent): { key?: unknown; head?: unknown; reasonClass?: unknown; reason?: unknown } {
+  return (event.detail ?? {}) as { key?: unknown; head?: unknown; reasonClass?: unknown; reason?: unknown };
+}
+
+/**
+ * Raise every blocked work that has not been raised for this head and reason class yet. Returns the number of
+ * notices delivered. A raise that was recorded but not delivered is retried with the same message ID; a work with no
+ * owner inbox is recorded once as undeliverable, so the next poll stays quiet and the log is not repeated.
+ */
+export async function raiseBlockedWorks(deps: BlockRaiseDeps): Promise<number> {
+  const { store } = deps;
+  const owner = typeof deps.ownerMeshId === "function" ? deps.ownerMeshId() : deps.ownerMeshId;
+  let delivered = 0;
+  for (const work of store.listWorks()) {
+    if (work.state !== "blocked") continue;
+    const reason = work.blockedReason ?? "blocked";
+    const reasonClass = blockReasonClass(reason);
+    const head = work.prHead;
+    const key = blockRaiseKey({ workId: work.workId, head, reasonClass });
+    const events = store.listEvents(work.workId);
+    if (events.some((event) => event.kind === DELIVERED && detailOf(event).key === key)) continue;
+    if (!owner || !deps.contact) {
+      // A block seen while no inbox exists is reported once, not on every poll; the work is raised once an inbox is
+      // registered (the loop's inbox may register after the runtime is built, rfcclub/anima#734).
+      if (events.some((event) => event.kind === UNDELIVERABLE && detailOf(event).key === key)) continue;
+      store.appendEvent(work.workId, UNDELIVERABLE, { key, head, reasonClass, reason });
+      deps.log?.("error", "a work is blocked and there is no owner inbox to raise it to", {
+        workId: work.workId, repo: work.repo, issue: work.issue, reasonClass,
+      });
+      continue;
+    }
+    const recorded = events.some((event) => event.kind === RAISED && detailOf(event).key === key);
+    if (!recorded) store.appendEvent(work.workId, RAISED, { key, head, reasonClass, reason });
+    try {
+      await deps.contact({
+        meshId: owner,
+        content: buildBlockRaiseNotice({
+          workId: work.workId, repo: work.repo, issue: work.issue, reasonClass, reason,
+          action: proposedUnblock(reasonClass),
+        }),
+        messageId: blockRaiseMessageId(key),
+      });
+    } catch (error) {
+      deps.log?.("error", "block raise could not be delivered; will retry", {
+        workId: work.workId, reasonClass, error: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
+    store.appendEvent(work.workId, DELIVERED, { key, head, reasonClass, reason });
+    delivered += 1;
+  }
+  return delivered;
+}
