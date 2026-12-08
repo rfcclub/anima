@@ -38,6 +38,10 @@ The trace SHALL redact secrets, identity and private memory by default and SHALL
 - **WHEN** an event detail or a receipt detail carries a credential, an authorization header, an absolute home path, an email address or private memory text
 - **THEN** the value is replaced by `[redacted]` and non-sensitive operational facts survive unchanged
 
+#### Scenario: An operational field is not erased by a sensitive word in its name
+- **WHEN** a detail key names an operational fact but contains a content noun, such as `memoryBackend`, `transcriptPath` or `identityVersion`
+- **THEN** its value survives as an operational fact, while a key that names the content itself (`memory`, `agentIdentity`) is still `[redacted]`
+
 #### Scenario: Free text is redacted too
 - **WHEN** a credential-shaped value appears inside a free-text message
 - **THEN** it is redacted by the existing secret scanner rather than only column names being masked

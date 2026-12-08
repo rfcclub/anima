@@ -52,8 +52,13 @@ plausible value, and in particular an absent usage is never a measured zero (mat
 Redaction is the default and applies to every string that leaves the builder:
 
 - a value under a sensitive column name (`secret`, `password`, `authorization`, `credential`, `api_key`,
-  `private_key`, `memory`, `transcript`, `identity`, and `token` when it names a credential) is replaced by
-  `[redacted]`, whatever it holds; operational counters such as `inputTokens` are not credentials and survive;
+  `private_key`, and `token` when it names a credential) is replaced by `[redacted]`, whatever it holds;
+  operational counters such as `inputTokens` are not credentials and survive. A content noun (`memory`,
+  `transcript`, `identity`) marks a value as private only when it is not merely qualified by an operational
+  head: `memory` and `agentIdentity` hold remembered text or who the agent is, so their values go, while
+  `memoryBackend` (which store), `transcriptPath` (where it is written) and `identityVersion` (which revision)
+  are metadata a trace exists to explain and survive. The safe direction is content: a key that is not clearly
+  operational stays redacted;
 - every free-form string outside `detail` — event kind, outcome and stop reason, harness labels, ids,
   timestamps — goes through the same redaction and the same length bound, so no field is a way around it;
 - detail keys themselves are redacted as text, so a key cannot carry a path or an address;

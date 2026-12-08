@@ -155,8 +155,19 @@ export interface TraceInput {
 /*  Redaction                                                          */
 /* ------------------------------------------------------------------ */
 
-/** Column names whose value is never trace content, whatever it holds: a credential or private memory. */
-const SECRET_KEY = /secret|password|passwd|authorization|credential|api[-_]?key|private[-_]?key|memory|transcript|identity/i;
+/** Column names whose value is never trace content, whatever it holds: a credential. */
+const SECRET_KEY = /secret|password|passwd|authorization|credential|api[-_]?key|private[-_]?key/i;
+/** Nouns that name private content (remembered text, a conversation, who the agent is) rather than an operation. */
+const CONTENT_WORDS = new Set(["identity", "memory", "transcript"]);
+/**
+ * Heads that make a content noun an operational fact: `memoryBackend` names which store is used, `transcriptPath`
+ * where it is written, `identityVersion` which revision is running. The value is metadata, not the remembered text.
+ */
+const OPERATIONAL_HEADS = new Set([
+  "backend", "path", "version", "count", "size", "length", "limit", "enabled", "flag", "mode", "type", "adapter",
+  "provider", "dir", "file", "id", "store", "table", "format", "digest", "bytes", "chars", "tokens", "ms", "at",
+  "usage", "stats",
+]);
 /** An email address, an absolute home path: identity, not operational fact. */
 const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const HOME_PATH = /\/(?:Users|home)\/[^\s"'`,;)]+/g;
@@ -169,8 +180,32 @@ const REDACTED = "[redacted]";
  */
 function sensitiveKey(key: string): boolean {
   if (SECRET_KEY.test(key)) return true;
+  if (namesContent(key)) return true;
   if (!/token$/i.test(key)) return false;
   return !/(?:tokens|token[-_]?count)$/i.test(key);
+}
+
+/** The words of a key, whatever its casing (`memoryBackend`, `memory_backend`, `MEMORY-BACKEND`). */
+function words(key: string): string[] {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((word) => word !== "");
+}
+
+/**
+ * A key names private content only when a content word is not just qualified by an operational one. `memory` and
+ * `agentIdentity` hold remembered text or who the agent is, so their values go; `memoryBackend` and
+ * `transcriptPath` are metadata about the store, and dropping them would erase the operational facts a trace
+ * exists to explain. The safe direction is content: anything not clearly operational stays redacted.
+ */
+function namesContent(key: string): boolean {
+  const parts = words(key);
+  const content = parts.filter((part) => CONTENT_WORDS.has(part));
+  if (content.length === 0) return false;
+  const qualifiers = parts.filter((part) => !CONTENT_WORDS.has(part));
+  return qualifiers.length === 0 || !qualifiers.every((part) => OPERATIONAL_HEADS.has(part));
 }
 
 /** Free text loses credentials, absolute home paths and email addresses; `[redacted]` marks each one. */

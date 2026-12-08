@@ -79,6 +79,10 @@ scenarios:
     test: __tests__/work/execution-trace.test.ts
     assertion: 'collecting a trace from the existing work instrumentation > a step recorded without a work session is reported as unattributed, never dropped silently'
     status: passing
+  - scenario: one-versioned-bounded-execution-trace-per-work-session-and-attempt-an-open-pull-request-and-an-unattributed-step-together
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'collecting a trace from the existing work instrumentation > an open pull request does not verify a done session, and an unattributed step still counts'
+    status: passing
   - scenario: redaction-by-default-and-bounded-storage-the-diagnostics-list-is-bounded-too
     test: __tests__/work/execution-trace.test.ts
     assertion: 'execution trace: bounded storage > a long history stays small in total, and its diagnostics are summarized rather than unbounded'
@@ -98,6 +102,10 @@ scenarios:
   - scenario: redaction-by-default-and-bounded-storage-operational-counters-are-not-credentials
     test: __tests__/work/execution-trace.test.ts
     assertion: 'execution trace: redaction by default > operational token counters are not mistaken for credentials'
+    status: passing
+  - scenario: redaction-by-default-and-bounded-storage-an-operational-field-is-not-erased-by-a-sensitive-word-in-its-name
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: redaction by default > an operational field that merely mentions identity or memory survives; its content is still redacted'
     status: passing
   - scenario: evidence-backed-diagnostic-classifier-a-quota-stop-cites-the-stop-evidence-not-a-successful-call
     test: __tests__/work/execution-trace.test.ts

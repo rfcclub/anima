@@ -198,6 +198,31 @@ describe("execution trace: redaction by default", () => {
     expect(detail.token).toBe("[redacted]");
   });
 
+  test("an operational field that merely mentions identity or memory survives; its content is still redacted", () => {
+    const trace = buildExecutionTrace(baseInput({
+      events: [{
+        seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "session-start", outcome: "ok",
+        detail: {
+          // Operational facts whose names happen to contain a sensitive word: a harness label, a backend, a path.
+          identityVersion: "0.1.41", memoryBackend: "sqlite", transcriptPath: "data/transcripts/w.md",
+          iteration: 2,
+          // A column that names identity *content* stays redacted, whatever it holds.
+          agentIdentity: "finn", ownerMemory: "the owner was upset",
+        },
+      }],
+    }));
+    const detail = trace.events[0]!.detail as Record<string, unknown>;
+    // Non-sensitive operational facts survive: redaction is not blanket erasure of a whole field name.
+    expect(detail.identityVersion).toBe("0.1.41");
+    expect(detail.memoryBackend).toBe("sqlite");
+    expect(detail.transcriptPath).toBe("data/transcripts/w.md");
+    expect(detail.iteration).toBe(2);
+    // The value under a column that names private memory or identity is still replaced.
+    expect(detail.agentIdentity).toBe("[redacted]");
+    expect(detail.ownerMemory).toBe("[redacted]");
+    expect(JSON.stringify(trace)).not.toContain("upset");
+  });
+
   test("redaction is applied to free text too, not only to column names", () => {
     const trace = buildExecutionTrace(baseInput({
       events: [{
@@ -617,7 +642,7 @@ describe("passing and failing trajectories", () => {
 
 describe("collecting a trace from the existing work instrumentation", () => {
   /** A real work store row set: one work, one reserved and closed session, one tool call. */
-  function fixture() {
+  function fixture(stopCause = "quota") {
     const dir = mkdtempSync(join(tmpdir(), "trace-src-"));
     const store = WorkStore.open(join(dir, "work.db"), { rootBase: join(dir, "roots") });
     const work = store.createWork({ repo: "test/repo", issue: 773, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work;
@@ -626,7 +651,7 @@ describe("collecting a trace from the existing work instrumentation", () => {
     const session = reservation.session;
     const stepId = store.beginStep({ workId: work.workId, sessionId: "conv-1", seq: 1, kind: "tool", toolName: "bash", workSessionId: session.sessionId });
     store.endStep(stepId, "completed");
-    store.closeSession(session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "quota" });
+    store.closeSession(session.sessionId, { iterations: 1, execMs: 1_000, stopCause });
     return { dir, store, work, session };
   }
 
@@ -714,6 +739,24 @@ describe("collecting a trace from the existing work instrumentation", () => {
       // The citation is the session stop, not the tool call and not an earlier provider call.
       const stop = trace!.events.find((event) => event.kind === "session-stop")!;
       expect(diagnosis.evidence.map((e) => e.seq)).toEqual([stop.seq]);
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("an open pull request does not verify a done session, and an unattributed step still counts", () => {
+    const { dir, store, work, session } = fixture("done");
+    try {
+      // The pointer is recorded for the work, but no observation binds it to this session or a revision it saw.
+      store.recordPullRequest(work.workId, { number: 7, head: "f".repeat(40), url: "https://example.invalid/pull/7" });
+      // A tool step no work session claims: it must be counted, not dropped.
+      store.beginStep({ workId: work.workId, sessionId: "conv-2", seq: 2, kind: "tool", toolName: "read" });
+
+      const trace = traceFromStore(store, { workId: work.workId, sessionId: session.sessionId, attemptId: "a", profile: "work-engineer" });
+      // An open PR is metadata: it cannot make the receipt verified and hide the early stop.
+      expect(trace!.pullRequest).toEqual({ number: 7, head: "f".repeat(40) });
+      expect(trace!.verifierReceipt).toBeNull();
+      expect(classifyFailure(trace!).class).toBe("premature-completion");
+      // The step with no work session is accounted for in the trace's own missing data.
+      expect(trace!.missingData).toContain("unattributed-steps:1");
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 });
