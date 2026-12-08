@@ -39,7 +39,8 @@ function baseInput(over: Partial<TraceInput> = {}): TraceInput {
     endedAt: "2026-12-08T00:10:00.000Z",
     events: [],
     usage: { inputTokens: 1200, outputTokens: 300, costUsd: 0.0042 },
-    verifierReceipt: { kind: "pull-request", verified: true, head: "a".repeat(40) },
+    // A receipt is verified only when it names the session it observed; this one covers `s1a2b3c4d5`.
+    verifierReceipt: { kind: "pull-request", verified: true, sessionId: "s1a2b3c4d5", head: "a".repeat(40) },
     stopReason: "done",
     ...over,
   };
@@ -60,7 +61,7 @@ describe("execution trace: versioned and ordered", () => {
     expect(trace.harness).toEqual({ agent: "finn", provider: "fake", model: "fake-model", profile: "work-engineer", runtime: { module: "anima", version: "0.1.41", adapter: "loop" } });
     expect(trace.events.map((e) => e.seq)).toEqual([1, 2]);
     expect(trace.usage).toEqual({ inputTokens: 1200, outputTokens: 300, costUsd: 0.0042 });
-    expect(trace.verifierReceipt).toEqual({ kind: "pull-request", verified: true, head: "a".repeat(40) });
+    expect(trace.verifierReceipt).toEqual({ kind: "pull-request", verified: true, sessionId: "s1a2b3c4d5", head: "a".repeat(40) });
     expect(trace.stopReason).toBe("done");
   });
 
@@ -85,6 +86,16 @@ describe("execution trace: versioned and ordered", () => {
     expect(trace.events).toHaveLength(1);
     expect(trace.events[0]!.outcome).toBe("ok");
     expect(trace.missingData).toContain("duplicate-event-seq:1");
+  });
+
+  test("a receipt is verified only when it names this session", () => {
+    const unbound = buildExecutionTrace(baseInput({ attemptId: "unbound", verifierReceipt: { kind: "pull-request", verified: true, head: "a".repeat(40) } }));
+    expect(unbound.verifierReceipt?.verified).toBe(false);
+    const otherSession = buildExecutionTrace(baseInput({ attemptId: "other", verifierReceipt: { kind: "pull-request", verified: true, sessionId: "s9z8y7x6w5", head: "a".repeat(40) } }));
+    expect(otherSession.verifierReceipt?.verified).toBe(false);
+    const bound = buildExecutionTrace(baseInput({ attemptId: "bound" }));
+    expect(bound.verifierReceipt?.verified).toBe(true);
+    expect(bound.verifierReceipt?.sessionId).toBe("s1a2b3c4d5");
   });
 
   test("missing data is named, never invented", () => {
@@ -118,7 +129,7 @@ describe("execution trace: redaction by default", () => {
           iteration: 2,
         },
       }],
-      verifierReceipt: { kind: "pull-request", verified: true, head: "b".repeat(40), detail: { password: "hunter2hunter2hunter2" } },
+      verifierReceipt: { kind: "pull-request", verified: true, sessionId: "s1a2b3c4d5", head: "b".repeat(40), detail: { password: "hunter2hunter2hunter2" } },
     }));
     const serialized = JSON.stringify(trace);
     for (const secret of ["ghp_", "Bearer abcdef", "/Users/someone", "upset last Tuesday", "someone@example.com", "hunter2hunter2hunter2"]) {
@@ -130,6 +141,33 @@ describe("execution trace: redaction by default", () => {
     expect(detail.token).toBe("[redacted]");
     expect(detail.memory).toBe("[redacted]");
     expect(trace.verifierReceipt?.detail).toEqual({ password: "[redacted]" });
+  });
+
+  test("a private value in any field of the trace is redacted, not only inside a known detail key", () => {
+    const secret = "ghp_" + "B".repeat(36);
+    const secretPath = "/Users/someone/private/repo";
+    const secretMail = "someone.else@example.com";
+    const trace = buildExecutionTrace(baseInput({
+      agent: `finn ${secretMail}`,
+      provider: `fake ${secretPath}`,
+      model: secret,
+      profile: `work-engineer ${secretMail}`,
+      runtime: { module: `anima ${secret}`, version: `0.1.41 ${secretPath}`, adapter: `loop ${secretMail}` },
+      startedAt: `2026-12-08T00:00:00.000Z ${secretMail}`,
+      endedAt: `2026-12-08T00:10:00.000Z ${secretPath}`,
+      stopReason: `done ${secret}`,
+      events: [{
+        seq: 1, at: `2026-12-08T00:00:01.000Z ${secretMail}`, kind: `provider-call ${secretPath}`,
+        outcome: `error ${secretMail}`, stopReason: `quota ${secret}`,
+        detail: { message: `failed ${secret}`, [`note ${secretMail}`]: secretPath },
+      }],
+      verifierReceipt: { kind: `pull-request ${secretPath}`, verified: true, sessionId: "s1a2b3c4d5", head: `b`.repeat(40), detail: { note: secret } },
+    }));
+    const serialized = JSON.stringify(trace);
+    for (const privateValue of ["ghp_", secretPath, secretMail]) expect(serialized).not.toContain(privateValue);
+    // The structured fields are still there, marked rather than dropped.
+    expect(trace.harness.model).toContain("[redacted]");
+    expect(trace.stopReason).toContain("[redacted]");
   });
 
   test("redaction is applied to free text too, not only to column names", () => {
@@ -166,6 +204,41 @@ describe("execution trace: bounded storage", () => {
     expect(trace.events).toHaveLength(1);
     expect(detail.output.length).toBeLessThanOrEqual(trace.limits.maxDetailChars);
     expect(trace.missingData).toContain("detail-truncated:1");
+  });
+
+  test("a long history stays small in total, and its diagnostics are summarized rather than unbounded", () => {
+    // Every event duplicates the previous sequence and carries an oversized detail: two diagnostics per event.
+    const events: TraceEvent[] = [];
+    for (let i = 0; i < 2_000; i++) {
+      const seq = Math.floor(i / 2) + 1;
+      events.push({
+        seq, at: new Date(Date.parse("2026-12-08T00:00:00.000Z") + i * 1000).toISOString(),
+        kind: "tool-call", outcome: "ok", detail: { output: "x".repeat(20_000), [`field${i}`]: "y".repeat(500) },
+      });
+    }
+    const trace = buildExecutionTrace(baseInput({ events }));
+    expect(JSON.stringify(trace).length).toBeLessThan(1_500_000);
+    expect(trace.events.length).toBeLessThanOrEqual(trace.limits.maxEvents);
+    expect(trace.missingData.length).toBeLessThanOrEqual(trace.limits.maxMissingData);
+    expect(trace.missingData.some((entry) => entry.startsWith("omitted-diagnostics:"))).toBe(true);
+    // Every event detail is inside the per-event bound, so the bound is not merely the event count.
+    for (const event of trace.events) expect(JSON.stringify(event.detail ?? {}).length).toBeLessThanOrEqual(trace.limits.maxDetailChars);
+  });
+
+  test("an invalid limit falls back to the default instead of switching a bound off", () => {
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 0.5]) {
+      const trace = buildExecutionTrace(baseInput(), { limits: { maxEvents: bad, maxDetailChars: bad, maxMissingData: bad } });
+      expect(trace.limits.maxEvents).toBeGreaterThanOrEqual(1);
+      expect(trace.limits.maxDetailChars).toBeGreaterThanOrEqual(1);
+      expect(trace.limits.maxMissingData).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  test("an oversized verifier receipt detail is bounded too", () => {
+    const trace = buildExecutionTrace(baseInput({
+      verifierReceipt: { kind: "pull-request", verified: true, sessionId: "s1a2b3c4d5", head: "a".repeat(40), detail: { output: "z".repeat(50_000) } },
+    }));
+    expect(JSON.stringify(trace.verifierReceipt?.detail ?? {}).length).toBeLessThanOrEqual(trace.limits.maxDetailChars);
   });
 
   test("a bounded sink keeps one trace per work and attempt, newest wins, total work is capped", () => {
@@ -274,6 +347,41 @@ describe("failure attribution: one fake-provider fixture per class", () => {
     expect(diagnosis.hypothesis?.module).toContain("src/work");
   });
 
+  test("a quota stop cites the stop event, not an earlier successful provider call", () => {
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "quota",
+      verifierReceipt: null,
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "ok", detail: { iteration: 1 } },
+        { seq: 2, at: "2026-12-08T00:00:02.000Z", kind: "session-stop", outcome: "ok", stopReason: "quota" },
+      ],
+    }));
+    const diagnosis = classifyFailure(trace);
+    expect(diagnosis.class).toBe("provider-quota");
+    // The successful call is not evidence of exhaustion; the recorded stop is.
+    expect(diagnosis.evidence.map((e) => e.seq)).toEqual([2]);
+    expect(diagnosis.evidence[0]!.reason).toContain("quota stop");
+  });
+
+  test("the runtime-fault matcher is anchored: \"worker\" inside an ordinary message is not a fault", () => {
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "provider_error",
+      verifierReceipt: null,
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "error", detail: { message: "the network worker timed out" } },
+      ],
+    }));
+    expect(classifyFailure(trace).class).not.toBe("runtime-fault");
+    const anchored = buildExecutionTrace(baseInput({
+      stopReason: "worker_error",
+      verifierReceipt: null,
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "error", detail: { message: "vm-start-failed: the sandbox refused to start" } },
+      ],
+    }));
+    expect(classifyFailure(anchored).class).toBe("runtime-fault");
+  });
+
   test("unknown: no evidence means unknown, never a guess or model blame", () => {
     const trace = buildExecutionTrace(baseInput({ stopReason: "interrupted", verifierReceipt: null }));
     const diagnosis = classifyFailure(trace);
@@ -340,6 +448,23 @@ describe("passing and failing trajectories", () => {
     expect(comparison.stopReasonChanged).toEqual({ passing: "done", failing: "max_reached" });
   });
 
+  test("harness identity does not depend on property order", () => {
+    const trace = buildExecutionTrace(baseInput({ attemptId: "order-1" }));
+    // Same harness values, keys inserted in a different order: still one harness.
+    const reordered = {
+      ...trace,
+      harness: {
+        runtime: { adapter: trace.harness.runtime.adapter, version: trace.harness.runtime.version, module: trace.harness.runtime.module },
+        profile: trace.harness.profile,
+        model: trace.harness.model,
+        provider: trace.harness.provider,
+        agent: trace.harness.agent,
+      },
+    } as typeof trace;
+    expect(JSON.stringify(reordered.harness)).not.toBe(JSON.stringify(trace.harness));
+    expect(compareTrajectories(trace, reordered).sameHarness).toBe(true);
+  });
+
   test("a comparison of traces from different harnesses says so rather than comparing silently", () => {
     const other = buildExecutionTrace(baseInput({ model: "other-model" }));
     const comparison = compareTrajectories(passing(), other);
@@ -394,13 +519,48 @@ describe("collecting a trace from the existing work instrumentation", () => {
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 
-  test("a verified pull request becomes the verifier receipt", () => {
+  test("a pull request recorded after the session closed is metadata, not a verifier receipt for that session", () => {
     const { dir, store, work, session } = fixture();
     try {
       store.recordPullRequest(work.workId, { number: 7, head: "f".repeat(40), url: "https://example.invalid/pull/7" });
       const trace = traceFromStore(store, { workId: work.workId, sessionId: session.sessionId, attemptId: "a", profile: "work-engineer" });
-      expect(trace!.verifierReceipt).toEqual({ kind: "pull-request", verified: true, head: "f".repeat(40) });
-      expect(trace!.missingData).not.toContain("verifier-receipt");
+      // The pointer is kept, but it was recorded after this session ended and names no session or revision it saw.
+      expect(trace!.pullRequest).toEqual({ number: 7, head: "f".repeat(40) });
+      expect(trace!.verifierReceipt).toBeNull();
+      expect(trace!.missingData).toContain("verifier-receipt");
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("a tool step that the store closed still has an unknown outcome: closing is not success", () => {
+    const { dir, store, work, session } = fixture();
+    try {
+      const trace = traceFromStore(store, { workId: work.workId, sessionId: session.sessionId, attemptId: "a", profile: "work-engineer" });
+      const toolEvent = trace!.events.find((event) => event.kind === "tool-call")!;
+      // `endStep(stepId, "completed")` closed the marker; no tool result was recorded, so no outcome is claimed.
+      expect(toolEvent.outcome).toBe("unknown");
+      expect((toolEvent.detail as { stepState: string }).stepState).toBe("closed");
+      expect((toolEvent.detail as { resultRecorded: boolean }).resultRecorded).toBe(false);
+      expect(trace!.missingData).toContain("tool-outcomes-unknown:1");
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("a step recorded without a work session is reported as unattributed, never dropped silently", () => {
+    const { dir, store, work, session } = fixture();
+    try {
+      store.beginStep({ workId: work.workId, sessionId: "conv-2", seq: 2, kind: "tool", toolName: "read" });
+      const trace = traceFromStore(store, { workId: work.workId, sessionId: session.sessionId, attemptId: "a", profile: "work-engineer" });
+      const toolEvents = trace!.events.filter((event) => event.kind === "tool-call");
+      expect(toolEvents).toHaveLength(1);
+      expect(trace!.missingData).toContain("unattributed-steps:1");
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("the conversation-session identifier the store holds does not reach the trace", () => {
+    const { dir, store, work, session } = fixture();
+    try {
+      const trace = traceFromStore(store, { workId: work.workId, sessionId: session.sessionId, attemptId: "a", profile: "work-engineer" });
+      // The work session id is the trace's own session; the relay conversation id is unrelated and is not exported.
+      expect(JSON.stringify(trace)).not.toContain("conv-1");
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -412,13 +572,15 @@ describe("collecting a trace from the existing work instrumentation", () => {
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 
-  test("a trace collected from the store classifies its recorded stop cause", () => {
+  test("a trace collected from the store classifies its recorded stop cause from the stop event", () => {
     const { dir, store, work, session } = fixture();
     try {
       const trace = traceFromStore(store, { workId: work.workId, sessionId: session.sessionId, attemptId: "a", profile: "work-engineer" });
       const diagnosis = classifyFailure(trace!);
       expect(diagnosis.class).toBe("provider-quota");
-      expect(diagnosis.evidence.length).toBeGreaterThan(0);
+      // The citation is the session stop, not the tool call and not an earlier provider call.
+      const stop = trace!.events.find((event) => event.kind === "session-stop")!;
+      expect(diagnosis.evidence.map((e) => e.seq)).toEqual([stop.seq]);
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 });

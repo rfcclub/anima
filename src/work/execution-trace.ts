@@ -19,15 +19,39 @@ import { redactSecrets } from "./publish-secrets";
 /** The trace schema version. A reader refuses a trace it does not know. */
 export const TRACE_VERSION = 1;
 
-/** Storage bounds applied while the trace is built; they travel with the trace so a reader can see them. */
+/**
+ * Storage bounds applied while the trace is built; they travel with the trace so a reader can see them. Every bound
+ * is a finite positive integer after `resolveLimits`, so a caller cannot switch a bound off with `0`, `NaN` or `-1`.
+ */
 export interface TraceLimits {
   /** Newest events kept when a session produced more than this. */
   maxEvents: number;
   /** Longest string kept inside one event's detail. */
   maxDetailChars: number;
+  /** Entries kept in `missingData`; the overflow becomes one summary entry. */
+  maxMissingData: number;
+  /** Longest string kept in a free-form field outside `detail` (kind, outcome, stop reason, identity). */
+  maxFieldChars: number;
 }
 
-export const DEFAULT_TRACE_LIMITS: Readonly<TraceLimits> = Object.freeze({ maxEvents: 200, maxDetailChars: 2_000 });
+export const DEFAULT_TRACE_LIMITS: Readonly<TraceLimits> = Object.freeze({
+  maxEvents: 200, maxDetailChars: 2_000, maxMissingData: 50, maxFieldChars: 200,
+});
+
+/** A finite positive integer, or the fallback: a limit a caller cannot widen by accident or by `Infinity`. */
+function resolveLimit(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) return fallback;
+  return Math.floor(value);
+}
+
+function resolveLimits(over: Partial<TraceLimits> | undefined): TraceLimits {
+  return {
+    maxEvents: resolveLimit(over?.maxEvents, DEFAULT_TRACE_LIMITS.maxEvents),
+    maxDetailChars: resolveLimit(over?.maxDetailChars, DEFAULT_TRACE_LIMITS.maxDetailChars),
+    maxMissingData: resolveLimit(over?.maxMissingData, DEFAULT_TRACE_LIMITS.maxMissingData),
+    maxFieldChars: resolveLimit(over?.maxFieldChars, DEFAULT_TRACE_LIMITS.maxFieldChars),
+  };
+}
 
 export type TraceEventKind =
   | "session-start"
@@ -72,10 +96,16 @@ export interface TraceUsage {
   durationMs?: number;
 }
 
-/** What the verifier (evidence collection, checks, review) returned for this attempt. */
+/**
+ * What the verifier (evidence collection, checks, review) returned for this attempt. A receipt is only a receipt
+ * when it names what it verified: the session/attempt it belongs to and the revision it saw. A recorded pull
+ * request pointer is metadata (`ExecutionTrace.pullRequest`), never evidence that this session was verified.
+ */
 export interface VerifierReceipt {
   kind: string;
   verified: boolean;
+  /** The session the verifier observed. Absent means the receipt does not say which run it covers. */
+  sessionId?: string;
   head?: string;
   detail?: Record<string, unknown>;
 }
@@ -90,6 +120,8 @@ export interface ExecutionTrace {
   endedAt: string | null;
   events: TraceEvent[];
   usage: TraceUsage | null;
+  /** The work's recorded pull-request pointer. Metadata: a recorded PR is not a verification of this session. */
+  pullRequest: { number: number; head: string } | null;
   verifierReceipt: VerifierReceipt | null;
   stopReason: string;
   limits: TraceLimits;
@@ -111,6 +143,7 @@ export interface TraceInput {
   endedAt?: string;
   events: TraceEvent[];
   usage?: TraceUsage;
+  pullRequest?: { number: number; head: string } | null;
   verifierReceipt?: VerifierReceipt | null;
   stopReason: string;
 }
@@ -119,17 +152,36 @@ export interface TraceInput {
 /*  Redaction                                                          */
 /* ------------------------------------------------------------------ */
 
-/** Column names whose value is never trace content, whatever it holds. */
-const SENSITIVE_KEY = /token|secret|password|passwd|authorization|credential|api[-_]?key|private[-_]?key|memory|transcript|identity/i;
+/** Column names whose value is never trace content, whatever it holds: a credential or private memory. */
+const SECRET_KEY = /secret|password|passwd|authorization|credential|api[-_]?key|private[-_]?key|memory|transcript|identity/i;
 /** An email address, an absolute home path: identity, not operational fact. */
 const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const HOME_PATH = /\/(?:Users|home)\/[^\s"'`,;)]+/g;
 
 const REDACTED = "[redacted]";
 
+/**
+ * `token` names a credential; `inputTokens`, `tokenCount` and `max_tokens` are operational counters that a trace
+ * without would explain nothing. A key is sensitive only when it names a credential, not when it counts tokens.
+ */
+function sensitiveKey(key: string): boolean {
+  if (SECRET_KEY.test(key)) return true;
+  if (!/token$/i.test(key)) return false;
+  return !/(?:tokens|token[-_]?count)$/i.test(key);
+}
+
 /** Free text loses credentials, absolute home paths and email addresses; `[redacted]` marks each one. */
 function redactText(text: string): string {
   return redactSecrets(text).replace(HOME_PATH, REDACTED).replace(EMAIL, REDACTED);
+}
+
+/**
+ * A free-form field the trace copies through (an event kind, a stop reason, a harness label). Every such field is
+ * redacted and cut to the trace's string bound, so no field is a way around the redaction pass.
+ */
+function redactScalar(value: string, maxChars: number): string {
+  const redacted = redactText(value);
+  return redacted.length > maxChars ? redacted.slice(0, maxChars) : redacted;
 }
 
 function redactValue(value: unknown): unknown {
@@ -141,7 +193,10 @@ function redactValue(value: unknown): unknown {
 
 function redactRecord(record: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) out[key] = SENSITIVE_KEY.test(key) ? REDACTED : redactValue(value);
+  for (const [key, value] of Object.entries(record)) {
+    const safeKey = redactText(key);
+    out[safeKey] = sensitiveKey(key) ? REDACTED : redactValue(value);
+  }
   return out;
 }
 
@@ -174,32 +229,56 @@ function boundDetail(detail: Record<string, unknown>, maxChars: number): { detai
 /*  Builder                                                            */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Named gaps, bounded: a long history can produce one diagnostic per dropped duplicate or truncated detail, so the
+ * list itself is capped and the overflow becomes a single summary entry. Every entry is a fixed-shape marker
+ * (`name` or `name:value`) whose value is a number, never free text, so a diagnostic cannot carry private data.
+ */
+class Diagnostics {
+  private readonly kept: string[] = [];
+  private dropped = 0;
+  constructor(private readonly max: number) {}
+
+  add(entry: string): void {
+    if (this.kept.length < this.max) this.kept.push(entry);
+    else this.dropped += 1;
+  }
+
+  /** The kept markers, plus one summary of the dropped ones; never longer than the limit. */
+  toArray(): string[] {
+    if (this.dropped === 0 || this.max < 2) return this.dropped === 0 ? [...this.kept] : [];
+    return [...this.kept.slice(0, this.max - 1), `omitted-diagnostics:${this.dropped}`];
+  }
+}
+
 /** Order by sequence (a restart may append out of order), keep the first of a duplicate, and bound the result. */
-function normalizeEvents(events: TraceEvent[], limits: TraceLimits, missingData: string[]): TraceEvent[] {
+function normalizeEvents(events: TraceEvent[], limits: TraceLimits, diagnostics: Diagnostics): TraceEvent[] {
   const ordered = events
     .filter((event) => Number.isFinite(event.seq))
     .map((event, index) => ({ event, index }))
     .sort((a, b) => a.event.seq - b.event.seq || a.index - b.index);
+  if (ordered.length < events.length) diagnostics.add(`dropped-non-finite-seq:${events.length - ordered.length}`);
 
   const seen = new Set<number>();
   const unique: TraceEvent[] = [];
   for (const { event } of ordered) {
     if (seen.has(event.seq)) {
-      missingData.push(`duplicate-event-seq:${event.seq}`);
+      diagnostics.add(`duplicate-event-seq:${event.seq}`);
       continue;
     }
     seen.add(event.seq);
+    const field = (value: string) => redactScalar(value, limits.maxFieldChars);
     const base: TraceEvent = {
       seq: event.seq,
-      at: event.at,
-      kind: event.kind,
-      outcome: event.outcome,
-      ...(typeof event.durationMs === "number" ? { durationMs: event.durationMs } : {}),
-      ...(event.stopReason !== undefined ? { stopReason: event.stopReason } : {}),
+      at: field(event.at),
+      kind: field(event.kind),
+      outcome: field(event.outcome),
+      ...(typeof event.durationMs === "number" && Number.isFinite(event.durationMs) ? { durationMs: event.durationMs } : {}),
+      ...(event.stopReason !== undefined ? { stopReason: field(event.stopReason) } : {}),
     };
     if (event.detail) {
       const bounded = boundDetail(redactRecord(event.detail), limits.maxDetailChars);
-      if (bounded.truncated) missingData.push(`detail-truncated:${event.seq}`);
+      if (bounded.truncated) diagnostics.add(`detail-truncated:${event.seq}`);
       base.detail = bounded.detail;
     }
     unique.push(base);
@@ -207,7 +286,7 @@ function normalizeEvents(events: TraceEvent[], limits: TraceLimits, missingData:
 
   if (unique.length <= limits.maxEvents) return unique;
   const dropped = unique.length - limits.maxEvents;
-  missingData.push(`truncated-events:${dropped}`);
+  diagnostics.add(`truncated-events:${dropped}`);
   return unique.slice(-limits.maxEvents);
 }
 
@@ -216,52 +295,71 @@ function normalizeEvents(events: TraceEvent[], limits: TraceLimits, missingData:
  * plausible value, and no secret or identity text survives the redaction pass.
  */
 export function buildExecutionTrace(input: TraceInput, options: { limits?: Partial<TraceLimits> } = {}): ExecutionTrace {
-  const limits: TraceLimits = { ...DEFAULT_TRACE_LIMITS, ...options.limits };
-  const missingData: string[] = [];
+  const limits = resolveLimits(options.limits);
+  const diagnostics = new Diagnostics(limits.maxMissingData);
 
   const sessionId = input.sessionId && input.sessionId.trim() !== "" ? input.sessionId : null;
-  if (sessionId === null) missingData.push("session-id");
+  if (sessionId === null) diagnostics.add("session-id");
   const endedAt = input.endedAt ?? null;
-  if (endedAt === null) missingData.push("ended-at");
+  if (endedAt === null) diagnostics.add("ended-at");
 
-  const events = normalizeEvents(input.events, limits, missingData);
+  const events = normalizeEvents(input.events, limits, diagnostics);
 
   const usage = input.usage
     ? { inputTokens: input.usage.inputTokens, outputTokens: input.usage.outputTokens, costUsd: input.usage.costUsd,
         ...(typeof input.usage.durationMs === "number" ? { durationMs: input.usage.durationMs } : {}) }
     : null;
-  if (usage === null) missingData.push("usage");
+  if (usage === null) diagnostics.add("usage");
 
   const receipt = input.verifierReceipt
     ? {
-        kind: input.verifierReceipt.kind,
-        verified: input.verifierReceipt.verified,
-        ...(input.verifierReceipt.head !== undefined ? { head: input.verifierReceipt.head } : {}),
-        ...(input.verifierReceipt.detail ? { detail: redactRecord(input.verifierReceipt.detail) } : {}),
+        kind: redactScalar(input.verifierReceipt.kind, limits.maxFieldChars),
+        // A receipt that does not name the session it verified is not a receipt for this one.
+        verified: input.verifierReceipt.verified === true && input.verifierReceipt.sessionId !== undefined &&
+          sessionId !== null && input.verifierReceipt.sessionId === sessionId,
+        ...(input.verifierReceipt.sessionId !== undefined
+          ? { sessionId: redactScalar(input.verifierReceipt.sessionId, limits.maxFieldChars) } : {}),
+        ...(input.verifierReceipt.head !== undefined ? { head: redactScalar(input.verifierReceipt.head, limits.maxFieldChars) } : {}),
+        ...(input.verifierReceipt.detail
+          ? { detail: boundDetail(redactRecord(input.verifierReceipt.detail), limits.maxDetailChars).detail }
+          : {}),
       }
     : null;
-  if (receipt === null) missingData.push("verifier-receipt");
+  if (receipt === null) diagnostics.add("verifier-receipt");
+
+  const pullRequest = input.pullRequest ?? null;
+  if (pullRequest === null) diagnostics.add("pull-request");
+
+  // Every free-form string that leaves the builder goes through the same redaction and length bound as an event.
+  const field = (value: string) => redactScalar(value, limits.maxFieldChars);
 
   return {
     version: TRACE_VERSION,
-    workId: input.workId,
-    sessionId,
-    attemptId: input.attemptId,
+    workId: field(input.workId),
+    sessionId: sessionId === null ? null : field(sessionId),
+    attemptId: field(input.attemptId),
     harness: {
-      agent: input.agent,
-      provider: input.provider,
-      model: input.model,
-      profile: input.profile,
-      runtime: { module: input.runtime.module, version: input.runtime.version, adapter: input.runtime.adapter },
+      agent: field(input.agent),
+      provider: field(input.provider),
+      model: field(input.model),
+      profile: field(input.profile),
+      runtime: {
+        module: field(input.runtime.module),
+        version: field(input.runtime.version),
+        adapter: field(input.runtime.adapter),
+      },
     },
-    startedAt: input.startedAt,
-    endedAt,
+    startedAt: field(input.startedAt),
+    endedAt: endedAt === null ? null : field(endedAt),
     events,
     usage,
+    pullRequest: pullRequest
+      ? { number: pullRequest.number, head: field(pullRequest.head) }
+      : null,
     verifierReceipt: receipt,
-    stopReason: input.stopReason,
+    stopReason: field(input.stopReason),
     limits,
-    missingData,
+    missingData: diagnostics.toArray(),
   };
 }
 
@@ -372,6 +470,8 @@ export interface Diagnosis {
 const CONTEXT_OVERFLOW = /context.{0,20}(length|window)|maximum context|too many tokens|context_length_exceeded|prompt is too long/i;
 const QUOTA = /quota|rate.?limit|\b429\b|insufficient|exceeded your current|credit/i;
 const POLICY = /policy|sandbox|outside the allowed roots|not allowed|denied|permission|read-only/i;
+/** A runtime fault named at the start of a provider message: `vm-start|worker` anchored, never "worker" anywhere. */
+const RUNTIME_FAULT = /^(?:vm-start|worker)/i;
 
 function detailText(event: TraceEvent): string {
   const detail = event.detail;
@@ -419,9 +519,9 @@ export function classifyFailure(trace: ExecutionTrace): Diagnosis {
   const quotaEvent = lastWhere(trace, (event) => event.kind === "provider-call" && event.outcome === "error" &&
     (event.detail?.code === "QUOTA_EXHAUSTED" || event.detail?.code === "RATE_LIMITED" || QUOTA.test(detailText(event))));
   if (quotaEvent || trace.stopReason === "quota") {
-    // The host's own recorded stop cause is evidence too: cite the stop event when no provider event was kept.
-    const cited = quotaEvent ?? lastWhere(trace, (event) => event.kind === "provider-call") ??
-      lastWhere(trace, (event) => event.kind === "session-stop");
+    // The host's own recorded stop cause is evidence too, and it is the only honest citation then: a successful
+    // provider call earlier in the session is not evidence of a quota refusal, so cite the stop event instead.
+    const cited = quotaEvent ?? lastWhere(trace, (event) => event.kind === "session-stop");
     if (cited) {
       return {
         class: "provider-quota", confidence: quotaEvent ? 0.9 : 0.6,
@@ -433,7 +533,7 @@ export function classifyFailure(trace: ExecutionTrace): Diagnosis {
   }
 
   // 3. A fault in the runtime the harness runs, not in the provider answer.
-  const fault = lastWhere(trace, (event) => event.kind === "runtime-fault" || (event.kind === "provider-call" && /^vm-start|worker/i.test(detailText(event))));
+  const fault = lastWhere(trace, (event) => event.kind === "runtime-fault" || (event.kind === "provider-call" && RUNTIME_FAULT.test(detailText(event))));
   if (fault || trace.stopReason === "worker_error") {
     const cited = fault ?? trace.events.at(-1);
     if (cited) {
@@ -518,8 +618,20 @@ export interface TrajectoryComparison {
   stopReasonChanged: { passing: string; failing: string } | null;
 }
 
+/**
+ * Compare the harness by field, not by `JSON.stringify`: property insertion order is not part of the identity, and a
+ * serializer that happened to reorder keys would make two traces of one harness look different.
+ */
 function sameHarnessIdentity(a: ExecutionTrace, b: ExecutionTrace): boolean {
-  return JSON.stringify(a.harness) === JSON.stringify(b.harness);
+  const left = a.harness;
+  const right = b.harness;
+  return left.agent === right.agent &&
+    left.provider === right.provider &&
+    left.model === right.model &&
+    left.profile === right.profile &&
+    left.runtime.module === right.runtime.module &&
+    left.runtime.version === right.runtime.version &&
+    left.runtime.adapter === right.runtime.adapter;
 }
 
 /**
@@ -580,6 +692,11 @@ export function traceFromStore(store: TraceStoreReader, input: CollectTraceInput
   const events = store.listEvents(input.workId);
   const openStepIds = new Set(store.openSteps(input.workId).map((step) => step.id));
   const collected: TraceEvent[] = [];
+  const notes: string[] = [];
+  // Steps this collector could not tie to the requested session, and tool actions with no recorded result. Both are
+  // counted and named below rather than dropped, because a filtered-out action is a silent hole in the trace.
+  let unattributedSteps = 0;
+  let unknownToolOutcomes = 0;
 
   const detailOf = (event: { detail: unknown }) => (event.detail ?? {}) as Record<string, unknown>;
 
@@ -587,19 +704,30 @@ export function traceFromStore(store: TraceStoreReader, input: CollectTraceInput
     const detail = detailOf(event);
     if (event.kind === "session-reserved" && detail.no === session.no) {
       collected.push({ seq: event.seq, at: event.at, kind: "session-start", outcome: "ok" });
-    } else if (event.kind === "tool-started" && detail.workSessionId === session.sessionId) {
+    } else if (event.kind === "tool-started") {
+      const workSessionId = typeof detail.workSessionId === "string" ? detail.workSessionId : null;
+      if (workSessionId !== session.sessionId) {
+        // A step written without a work-session (a caller that did not pass one) is not this session's action.
+        if (workSessionId === null) unattributedSteps += 1;
+        continue;
+      }
       const tool = typeof detail.tool === "string" ? detail.tool : "unknown";
       const stepId = typeof detail.stepId === "string" ? detail.stepId : "";
+      // The store records that a step was begun and how its marker ended, never the tool's own result. A closed
+      // step says the lifecycle finished, not that the action succeeded, so the outcome stays unknown.
+      const state = openStepIds.has(stepId) ? "open" : stepId === "" ? "unrecorded" : "closed";
+      unknownToolOutcomes += 1;
       collected.push({
         seq: event.seq,
         at: event.at,
         kind: "tool-call",
-        // A step still open after a crash has an unknown outcome; that is not a failure and not a success.
-        outcome: openStepIds.has(stepId) ? "unknown" : "ok",
+        outcome: "unknown",
         detail: {
           tool,
           ...(typeof detail.iteration === "number" ? { iteration: detail.iteration } : {}),
-          ...(typeof detail.conversationSessionId === "string" ? { conversationSessionId: detail.conversationSessionId } : {}),
+          stepState: state,
+          // No result was recorded for this action, so nothing in the trace can say it succeeded.
+          resultRecorded: false,
         },
       });
     } else if (event.kind === "session-closed" && detail.no === session.no) {
@@ -610,11 +738,16 @@ export function traceFromStore(store: TraceStoreReader, input: CollectTraceInput
     }
   }
 
-  const receipt: VerifierReceipt | null = work.prNumber !== null && work.prHead !== null
-    ? { kind: "pull-request", verified: true, head: work.prHead }
+  if (unattributedSteps > 0) notes.push(`unattributed-steps:${unattributedSteps}`);
+  if (unknownToolOutcomes > 0) notes.push(`tool-outcomes-unknown:${unknownToolOutcomes}`);
+
+  // The recorded pull request is a pointer, not a verification of this session: it carries no session or revision
+  // observation. It travels as metadata and the receipt stays absent (a named gap) until an observation names both.
+  const pullRequest = work.prNumber !== null && work.prHead !== null
+    ? { number: work.prNumber, head: work.prHead }
     : null;
 
-  return buildExecutionTrace({
+  const trace = buildExecutionTrace({
     workId: work.workId,
     sessionId: session.sessionId,
     attemptId: input.attemptId,
@@ -628,9 +761,18 @@ export function traceFromStore(store: TraceStoreReader, input: CollectTraceInput
     events: collected,
     // The store keeps no per-session usage of its own; the cost ledger is the authority and a caller that has it
     // supplies the usage. Absent here is a named gap, never a measured zero.
-    verifierReceipt: receipt,
+    pullRequest,
+    verifierReceipt: null,
     stopReason: session.stopCause ?? "unknown",
   }, { ...(input.limits ? { limits: input.limits } : {}) });
+
+  // The collector's own gaps join the builder's, still under the same bound.
+  if (notes.length > 0) {
+    const bounded = new Diagnostics(trace.limits.maxMissingData);
+    for (const entry of [...trace.missingData, ...notes]) bounded.add(entry);
+    trace.missingData = bounded.toArray();
+  }
+  return trace;
 }
 
 /** The part of the work store the collector reads; the real store satisfies it without a change. */
