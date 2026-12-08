@@ -122,9 +122,9 @@ describe("publisher", () => {
 describe("publisher: host push of the staging repository as it is", () => {
   test("pushHostStaged pushes the staging repository as it is, without staging the author's branch", async () => {
     const r = rig();
-    await r.publish.pushHostStaged(work);
+    await r.publish.pushHostStaged(work, SHA);
     expect(r.calls).toHaveLength(1);
-    expect(r.calls[0]!.args).toEqual({ action: "push", repo: "rfcclub/anima", branch: "work/7-wabc1234ef0", dir: STAGING });
+    expect(r.calls[0]!.args).toEqual({ action: "push", repo: "rfcclub/anima", branch: "work/7-wabc1234ef0", dir: STAGING, expectedCommit: SHA });
     expect(r.calls[0]!.ctx.agentName).toBe("finn");
     expect(r.calls[0]!.ctx.policy.allowedRoots).toEqual([STAGING]);
     expect(r.stageCalls).toBe(0);
@@ -133,24 +133,24 @@ describe("publisher: host push of the staging repository as it is", () => {
 
   test("a successful host push is not noted against the staging repository's commit", async () => {
     const r = rig();
-    await r.publish.pushHostStaged(work);
+    await r.publish.pushHostStaged(work, SHA);
     expect(r.recorded).toEqual([]);
   });
 
   test("a failing host push returns the tool output unchanged", async () => {
     const r = rig({ handle: async () => "Error: push failed (1): rejected" });
-    expect(await r.publish.pushHostStaged(work)).toBe("Error: push failed (1): rejected");
+    expect(await r.publish.pushHostStaged(work, SHA)).toBe("Error: push failed (1): rejected");
   });
 
   test("when the host branch cannot be read from the staging repository nothing is pushed", async () => {
     const r = rig({ stageExisting: () => { throw new Error("no head"); } });
-    expect(await r.publish.pushHostStaged(work)).toMatch(/could not stage the host branch.*no head/);
+    expect(await r.publish.pushHostStaged(work, SHA)).toMatch(/could not stage the host branch.*no head/);
     expect(r.calls).toHaveLength(0);
   });
 
   test("a guard that throws stops the host push before anything is staged or pushed", async () => {
     const r = rig();
-    const out = await r.publish.pushHostStaged(work, () => { throw new Error("lease lost"); });
+    const out = await r.publish.pushHostStaged(work, SHA, () => { throw new Error("lease lost"); });
     expect(out).toBe("Error: lease lost");
     expect(r.existingCalls).toBe(0);
     expect(r.calls).toHaveLength(0);
@@ -159,6 +159,40 @@ describe("publisher: host push of the staging repository as it is", () => {
   test("the model-facing publish cannot reach the host push", async () => {
     const r = rig();
     expect(await r.publish(work, { action: "pushHostStaged" })).toMatch(/unknown publish action/);
+    expect(r.calls).toHaveLength(0);
+  });
+});
+
+describe("publisher: the push that reports the commit it staged", () => {
+  test("pushWorkBranch reports the staged commit, which is the commit the push landed", async () => {
+    const r = rig();
+    const result = await r.publish.pushWorkBranch(work);
+    expect(result.sha).toBe(SHA);
+    expect(JSON.parse(result.output).number).toBe(12);
+    expect(r.calls[0]!.args).toEqual({ action: "push", repo: "rfcclub/anima", branch: "work/7-wabc1234ef0", dir: STAGING });
+  });
+
+  test("a failed push reports no commit even though the branch was staged", async () => {
+    const r = rig({ handle: async () => "Error: push failed (1): rejected" });
+    const result = await r.publish.pushWorkBranch(work);
+    expect(result.sha).toBeUndefined();
+    expect(result.output).toContain("push failed");
+  });
+
+  test("a push that could not be staged reports the reason and no commit", async () => {
+    const r = rig({ stage: () => { throw new Error("fetch failed"); } });
+    const result = await r.publish.pushWorkBranch(work);
+    expect(result.sha).toBeUndefined();
+    expect(result.output).toMatch(/could not stage.*fetch failed/);
+    expect(r.calls).toHaveLength(0);
+  });
+
+  test("a guard that throws stops the push before anything is staged", async () => {
+    const r = rig();
+    const result = await r.publish.pushWorkBranch(work, () => { throw new Error("lease lost"); });
+    expect(result.sha).toBeUndefined();
+    expect(result.output).toBe("Error: lease lost");
+    expect(r.stageCalls).toBe(0);
     expect(r.calls).toHaveLength(0);
   });
 });

@@ -1,5 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import type {
@@ -13,7 +13,9 @@ import { randomUUID } from "node:crypto";
 import type { NewRunCheckpoint, RunCheckpoint, RunCheckpointStatus } from "../agents/run-checkpoint";
 import { configureMemoryWal } from "./sqlite-wal";
 
-const DEFAULT_DB_PATH = process.env.ANIMA_SESSIONS_DB ?? join(homedir(), ".anima", "sessions.db");
+// Match the CLI's session path so background consumers see the same sessions.
+const DEFAULT_DB_PATH = process.env.ANIMA_SESSIONS_DB
+  ?? join(process.env.ANIMA_HOME ?? join(homedir(), ".anima"), "sessions.db");
 
 export interface SessionRecord {
   id: string;
@@ -50,6 +52,21 @@ export interface BranchRecord {
 
 export class SessionStore {
   private db: Database;
+
+  /** Whether two handles refer to the same physical database, including path aliases. */
+  isSameDatabase(other: SessionStore): boolean {
+    if (this === other) return true;
+    const first = this.db.filename;
+    const second = other.db.filename;
+    if (!first || !second || first === ":memory:" || second === ":memory:") return false;
+    try {
+      const a = statSync(first);
+      const b = statSync(second);
+      return a.dev === b.dev && a.ino === b.ino;
+    } catch {
+      return first === second;
+    }
+  }
 
   constructor(dbPath: string = DEFAULT_DB_PATH, preparedDb?: Database) {
     const dir = dirname(dbPath);
@@ -118,6 +135,20 @@ export class SessionStore {
     } catch {
       // Column already exists on upgraded databases.
     }
+    try {
+      this.db.run("ALTER TABLE sessions ADD COLUMN foreground_version INTEGER NOT NULL DEFAULT 0");
+    } catch (error) {
+      // Only an already-present column is safe to ignore: the reset fence depends on it.
+      if (!(error instanceof Error) || !error.message.includes("duplicate column name")) throw error;
+    }
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS session_foreground_turns (
+        token TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        started_at TEXT NOT NULL
+      )
+    `);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_foreground_session ON session_foreground_turns(session_id)");
 
     // One durable summary per castle session (rfcclub/anima#127): the earlier conversation that compaction
     // folded away. `version` lets a compaction publish only if no other one published since its snapshot.
@@ -338,6 +369,31 @@ export class SessionStore {
     return this.mapSession(row);
   }
 
+  /** Atomically choose an open session and mark the foreground turn before its provider is called. */
+  beginForegroundTurn(agent: string, channel: string): { session: SessionRecord; token: string } {
+    return this.transaction(() => {
+      let session = this.getLatestSession(agent, channel);
+      if (!session || session.ended) session = this.createSession(agent, channel);
+      const token = randomUUID();
+      this.db.run("UPDATE sessions SET foreground_version = foreground_version + 1 WHERE id = ? AND ended IS NULL", [session.id]);
+      this.db.run("INSERT INTO session_foreground_turns (token, session_id, started_at) VALUES (?, ?, ?)", [token, session.id, new Date().toISOString()]);
+      return { session, token };
+    });
+  }
+
+  /** Release only the marker owned by this turn, after its provider has stopped. */
+  finishForegroundTurn(token: string): void {
+    this.db.run("DELETE FROM session_foreground_turns WHERE token = ?", [token]);
+  }
+
+  /** Every open session of an agent, newest first (used by the post-consolidation reset, #669). */
+  getOpenSessions(agent: string): SessionRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM sessions WHERE agent = ? AND ended IS NULL ORDER BY started DESC, rowid DESC")
+      .all(agent) as Record<string, unknown>[];
+    return rows.map((row) => this.mapSession(row));
+  }
+
   createSharedConversation(input: CreateSharedConversationInput): SharedConversationRecord {
     const readerIds = this.normalizeIds(input.readerIds, "readerIds");
     if (!input.placeId) throw new Error("shared conversation requires placeId");
@@ -533,6 +589,32 @@ export class SessionStore {
 
   endSession(id: string): void {
     this.db.run("UPDATE sessions SET ended = ? WHERE id = ?", [new Date().toISOString(), id]);
+  }
+
+  /** Snapshot the latest stored activity in one SQLite read. */
+  sessionActivity(id: string): { lastTurnId: number; lastVisibleTs: string | null; foregroundVersion: number; foregroundCount: number; oldestForegroundStartedAt: string | null } {
+    const row = this.db.query(`
+      SELECT (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = sessions.id) AS lastTurnId,
+        (SELECT ts FROM turns WHERE session_id = sessions.id AND deleted = 0 ORDER BY id DESC LIMIT 1) AS lastVisibleTs,
+        foreground_version AS foregroundVersion,
+        (SELECT COUNT(*) FROM session_foreground_turns WHERE session_id = sessions.id) AS foregroundCount,
+        (SELECT MIN(started_at) FROM session_foreground_turns WHERE session_id = sessions.id) AS oldestForegroundStartedAt
+      FROM sessions WHERE id = ?
+    `).get(id) as { lastTurnId: number; lastVisibleTs: string | null; foregroundVersion: number; foregroundCount: number; oldestForegroundStartedAt: string | null } | undefined;
+    if (!row) throw new Error("session not found");
+    return row;
+  }
+
+  /** End only if no turn was admitted or persisted since the activity snapshot and no marker remains open. */
+  endSessionIfUnchanged(id: string, lastTurnId: number, foregroundVersion: number): boolean {
+    const result = this.db.run(`
+      UPDATE sessions SET ended = ?
+      WHERE id = ? AND ended IS NULL
+        AND (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = sessions.id) = ?
+        AND foreground_version = ?
+        AND NOT EXISTS (SELECT 1 FROM session_foreground_turns WHERE session_id = sessions.id)
+    `, [new Date().toISOString(), id, lastTurnId, foregroundVersion]);
+    return Number(result.changes) === 1;
   }
 
   appendTurn(sessionId: string, role: "user" | "assistant", content: string, branchId: number | null = null): TurnRecord {

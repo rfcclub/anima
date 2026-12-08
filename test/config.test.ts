@@ -148,3 +148,47 @@ contextManagement:
 `;
   expect(() => loadRoomConfig(yamlText)).toThrow(ConfigValidationError);
 });
+
+// ── memory.dedicatedStore ────────────────────────────────────────────────
+
+test("memory.dedicatedStore is undefined when absent", () => {
+  const config = loadRoomConfig(`${validConfig}
+memory:
+  crossSessionBootstrap: true
+`);
+  expect(config.memory?.dedicatedStore).toBeUndefined();
+});
+
+test("memory.dedicatedStore parses agent and dbPath", () => {
+  const config = loadRoomConfig(`${validConfig}
+memory:
+  crossSessionBootstrap: true
+  dedicatedStore:
+    agent: fixture-agent
+    dbPath: /var/lib/anima/episodic/fixture-agent.db
+`);
+  expect(config.memory?.dedicatedStore).toEqual({
+    agent: "fixture-agent",
+    dbPath: "/var/lib/anima/episodic/fixture-agent.db",
+  });
+});
+
+test("memory.dedicatedStore rejects a block missing agent", () => {
+  const yamlText = `${validConfig}
+memory:
+  dedicatedStore:
+    dbPath: /var/lib/anima/episodic/fixture-agent.db
+`;
+  expect(() => loadRoomConfig(yamlText)).toThrow(ConfigValidationError);
+  expect(() => loadRoomConfig(yamlText)).toThrow("memory.dedicatedStore.agent");
+});
+
+test("memory.dedicatedStore rejects a block missing dbPath", () => {
+  const yamlText = `${validConfig}
+memory:
+  dedicatedStore:
+    agent: fixture-agent
+`;
+  expect(() => loadRoomConfig(yamlText)).toThrow(ConfigValidationError);
+  expect(() => loadRoomConfig(yamlText)).toThrow("memory.dedicatedStore.dbPath");
+});

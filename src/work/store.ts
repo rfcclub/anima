@@ -16,6 +16,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadWorkConfig, parseStoredCaps, type WorkCaps, type WorkConfig } from "./config";
 import { isCleanStopStatus } from "./generated-excludes";
+import type { QuarantinedFile } from "./quarantine";
+import { rereviewNoticeKey } from "./rereview";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -49,7 +51,7 @@ export interface WorkRecord {
 export interface OutboxEntry {
   key: string;
   workId: string;
-  purpose: "review" | "revise" | "confirm";
+  purpose: "review" | "revise" | "confirm" | "contact" | "owner-notice";
   payload: unknown;
   status: "pending" | "done";
   attempts: number;
@@ -133,7 +135,7 @@ export interface CreateWorkResult {
 
 export type ReserveResult =
   | { ok: true; session: SessionRecord; maxIterations: number; deadlineMs: number }
-  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" };
+  | { ok: false; reason: "no-work" | "state" | "sessions" | "time" | "stalled" };
 
 export interface StoreOptions {
   /** Base of the per-work roots; defaults to `ANIMA_WORK_ROOT` or `~/.anima/work`. */
@@ -230,6 +232,25 @@ function toStop(r: Row): StopRecord {
   };
 }
 
+export type RereviewNoticeKind = "review" | "offer" | "owner";
+
+export interface RereviewJobRecord {
+  jobId: string;
+  repo: string;
+  number: number;
+  head: string;
+  /** When the review job was handed to the mesh. */
+  enqueuedAt: number;
+  /** When one other reviewer was offered it; null until then. */
+  offeredAt: number | null;
+  /** Nobody was left to offer it to; the owner deadline still runs. */
+  noAlternate: boolean;
+  /** The mesh ID of the work's author, so the author is never offered the job. */
+  authorMeshId: string | null;
+  /** The GitHub actor of the work's author, same reason. */
+  authorLogin: string | null;
+}
+
 function toOutbox(r: Row): OutboxEntry {
   return {
     key: r.key as string, workId: r.work_id as string, purpose: r.purpose as OutboxEntry["purpose"],
@@ -242,6 +263,14 @@ const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "r
 
 /** A block written when a work reached its time or session limit; only such a block may be continued. */
 export const LIMIT_BLOCK_REASON = /^(?:execution time limit reached|sessions exhausted \(\d+ of \d+ used\))(?:; publish fallback declined: .*)?$/;
+
+/** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
+export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
+
+/** Records the no-progress block with the reason the reconciler recognizes (rfcclub/anima#712). */
+export function noProgressReason(maxStalledRounds: number): string {
+  return `no progress in ${maxStalledRounds} revise rounds`;
+}
 
 export class WorkStore {
   private readonly now: () => number;
@@ -373,6 +402,51 @@ export class WorkStore {
         recorded_at TEXT NOT NULL
       )
     `);
+    // Re-review notices (rfcclub/anima#730). One row per notice and head: the primary key makes a second observation
+    // of the same head a no-op, so a restart never notifies twice. It is keyed by repository and number rather than a
+    // work, because pull requests outside the work lane are notified too.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS rereview_notices (
+        notice_key TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        login TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        sent_at INTEGER NOT NULL,
+        delivered_at INTEGER
+      )
+    `);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_rereview_notices_head ON rereview_notices(repo, number, head)");
+    // A notice is recorded before it is sent (`delivered_at` null) and marked delivered only once the mesh took it,
+    // so a send that failed is retried on a later tick instead of being lost (rfcclub/anima#730).
+    const noticeColumns = (this.db.query("PRAGMA table_info(rereview_notices)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!noticeColumns.includes("delivered_at")) {
+      this.db.run("ALTER TABLE rereview_notices ADD COLUMN delivered_at INTEGER");
+      // Rows written before this column existed were recorded at the moment they were sent.
+      this.db.run("UPDATE rereview_notices SET delivered_at = sent_at");
+    }
+    // One row per review job that was handed to the mesh, so a later tick can tell whether a reviewer claimed it.
+    // `offered_at` is the moment one other reviewer was offered it (null until then); `no_alternate` says the pool
+    // had nobody left to offer it to, which keeps the owner deadline running.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS rereview_jobs (
+        job_id TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        enqueued_at INTEGER NOT NULL,
+        offered_at INTEGER,
+        no_alternate INTEGER NOT NULL DEFAULT 0,
+        author_mesh_id TEXT,
+        author_login TEXT,
+        finished INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    const jobColumns = (this.db.query("PRAGMA table_info(rereview_jobs)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!jobColumns.includes("no_alternate")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN no_alternate INTEGER NOT NULL DEFAULT 0");
+    if (!jobColumns.includes("author_mesh_id")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_mesh_id TEXT");
+    if (!jobColumns.includes("author_login")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_login TEXT");
     const sessionColumns = (this.db.query("PRAGMA table_info(work_sessions)").all() as Array<{ name: string }>).map((c) => c.name);
     if (!sessionColumns.includes("adapter")) this.db.run("ALTER TABLE work_sessions ADD COLUMN adapter TEXT");
     // Extra time past the deadline the executor may use for the handoff task; charged in full if the host crashes.
@@ -478,19 +552,36 @@ export class WorkStore {
     return work.prNumber === null && wallMs <= work.execMsUsed;
   }
 
-  /** Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent. */
-  reserveSession(workId: string, claim: { jobId: string; claimId: string }, adapter?: string, graceMs = 0): ReserveResult {
+  /**
+   * Reserves and counts a session before it starts. Refuses, and blocks the work, when a cap is spent.
+   *
+   * Once a pull request is recorded the work is in review (rfcclub/anima#712): maxSessions no longer bounds it,
+   * because a review round spends the same allowance as the first pass and a few rounds exhaust it. What bounds it
+   * instead is progress — consecutive revise rounds that end without a new pull request head.
+   */
+  reserveSession(
+    workId: string, claim: { jobId: string; claimId: string }, adapter?: string, graceMs = 0,
+    kind: "start-work" | "revise" = "start-work",
+  ): ReserveResult {
     return this.db.transaction((): ReserveResult => {
       const w = this.getWork(workId);
       if (!w) return { ok: false, reason: "no-work" };
       if (!RESERVABLE.has(w.state)) return { ok: false, reason: "state" };
-      if (w.sessionsUsed >= w.caps.maxSessions) {
+      const revise = kind === "revise" || w.prNumber !== null;
+      if (!revise && w.sessionsUsed >= w.caps.maxSessions) {
         this.blockIfOpen(workId, `sessions exhausted (${w.caps.maxSessions} of ${w.caps.maxSessions} used)`);
         return { ok: false, reason: "sessions" };
       }
+      if (revise) {
+        const stalled = this.countEventsSince(workId, "revise-round-stalled", "pull-request");
+        if (stalled >= w.caps.maxStalledRounds) {
+          this.blockIfOpen(workId, noProgressReason(w.caps.maxStalledRounds));
+          return { ok: false, reason: "stalled" };
+        }
+      }
       // A work that has recorded a pull request is in review or revising. Its revise sessions are bounded by
-      // sessionWallMs and maxSessions, not by the running total workWallMs, which bounds the start-work sessions
-      // before the first publish. (#379: the wall was spent by review rounds and stranded the PR.)
+      // sessionWallMs, not by the running total workWallMs, which bounds the start-work sessions before the first
+      // publish. (#379: the wall was spent by review rounds and stranded the PR.)
       const remaining = w.prNumber !== null ? w.caps.sessionWallMs : w.caps.workWallMs - w.execMsUsed;
       if (remaining <= 0) {
         this.blockIfOpen(workId, "execution time limit reached");
@@ -508,7 +599,7 @@ export class WorkStore {
         "UPDATE works SET sessions_used = ?, generation = ?, state = 'running', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [no, w.generation + 1, this.stamp(), workId],
       );
-      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs });
+      this.writeEvent(workId, "session-reserved", { no, jobId: claim.jobId, claimId: claim.claimId, deadlineMs, head: w.prHead });
       return { ok: true, session: this.mustSession(sessionId), maxIterations: w.caps.maxIterationsPerSession, deadlineMs };
     })();
   }
@@ -524,6 +615,38 @@ export class WorkStore {
       this.charge(s.workId, result.iterations, result.execMs);
       this.demoteRunning(s.workId);
       this.writeEvent(s.workId, "session-closed", { no: s.no, stopCause: result.stopCause, iterations: result.iterations, execMs: result.execMs });
+    })();
+  }
+
+  /**
+   * Records whether a revise round made progress, once its publication outcome is known (rfcclub/anima#712).
+   *
+   * The round made progress only when the work's verified pull request head differs from the head reserved when the
+   * session started; a duplicate observation of the same head is one round, not two. The work is blocked after
+   * `maxStalledRounds` consecutive rounds without a new head.
+   *
+   * Never called from `closeSession`: the last allowed round can still publish a new head after the session ends, so
+   * the consumer calls this after the host publish and the evidence collection.
+   */
+  recordRoundProgress(sessionId: string): void {
+    this.db.transaction(() => {
+      const s = this.getSession(sessionId);
+      if (!s || !s.endedAt) return;
+      const w = this.getWork(s.workId);
+      if (!w || w.prNumber === null) return;
+      const events = this.listEvents(s.workId);
+      // One round is counted once, however often the caller asks.
+      if (events.some((event) => event.kind === "revise-round-counted" && (event.detail as { sessionId?: string }).sessionId === sessionId)) return;
+      const reserved = events.find((event) => event.kind === "session-reserved" && (event.detail as { no?: number }).no === s.no);
+      const reservedHead = ((reserved?.detail as { head?: string | null } | undefined)?.head ?? null)?.toLowerCase() ?? null;
+      const head = w.prHead?.toLowerCase() ?? null;
+      this.writeEvent(s.workId, "revise-round-counted", { no: s.no, sessionId, reservedHead, head });
+      // The reserved head is the only honest comparison; without heads on both sides nothing is claimed either way.
+      if (!reservedHead || !head || head !== reservedHead) return;
+      this.writeEvent(s.workId, "revise-round-stalled", { no: s.no, sessionId, head });
+      if (this.countEventsSince(s.workId, "revise-round-stalled", "pull-request") >= w.caps.maxStalledRounds) {
+        this.blockIfOpen(s.workId, noProgressReason(w.caps.maxStalledRounds));
+      }
     })();
   }
 
@@ -632,12 +755,40 @@ export class WorkStore {
     return (this.db.query("SELECT * FROM work_sessions WHERE work_id = ? ORDER BY no").all(workId) as Row[]).map(toSession);
   }
 
+  /**
+   * Read-only preflight of the continuation predicate (rfcclub/anima#682): the same decision the granting write makes,
+   * so the host can refuse a checkpoint before it moves the branch. Nothing is written.
+   */
+  canContinueAfterLimit(input: {
+    workId: string; root: string; generation: number; sessionId: string;
+    jobType: "start-work" | "revise"; state: "checkpointed" | "blocked";
+  }): boolean {
+    return this.continuationDecision(input) !== null;
+  }
+
   /** Grant one original allowance after the current trusted terminal limit stop. The caller holds the work lock. */
   continueAfterLimit(input: {
     workId: string; root: string; generation: number; sessionId: string;
     jobType: "start-work" | "revise"; state: "checkpointed" | "blocked";
   }): WorkRecord | null {
     return this.db.transaction(() => {
+      const decision = this.continuationDecision(input);
+      if (!decision) return null;
+      const { work, latest, caps, continuations } = decision;
+      this.db.run("UPDATE works SET state = 'checkpointed', blocked_reason = NULL, caps_json = ?, updated_at = ? WHERE work_id = ?",
+        [JSON.stringify(caps), this.stamp(), work.workId]);
+      this.writeEvent(work.workId, "limit-continuation", { n: continuations.length + 1, stopCause: latest.stopCause,
+        sessionId: latest.sessionId, baseCaps: decision.baseCaps, previousCaps: work.caps, caps });
+      return this.mustGet(work.workId);
+    }).immediate();
+  }
+
+  /** The continuation predicate: everything a grant needs, or null when the work may not continue. Writes nothing. */
+  private continuationDecision(input: {
+    workId: string; root: string; generation: number; sessionId: string;
+    jobType: "start-work" | "revise"; state: "checkpointed" | "blocked";
+  }): { work: WorkRecord; latest: SessionRecord; caps: WorkCaps; baseCaps: WorkCaps; continuations: WorkEvent[] } | null {
+    {
       const work = this.getWork(input.workId);
       if (!work || input.jobType !== "start-work" || work.prNumber !== null || work.state !== input.state ||
           work.root !== input.root || work.generation !== input.generation) return null;
@@ -666,12 +817,8 @@ export class WorkStore {
         workWallMs: work.caps.workWallMs + baseCaps.workWallMs };
       if (!Number.isSafeInteger(caps.maxSessions) || !Number.isSafeInteger(caps.workWallMs) ||
           caps.maxSessions <= work.sessionsUsed || this.wallSpent(work, caps.workWallMs)) return null;
-      this.db.run("UPDATE works SET state = 'checkpointed', blocked_reason = NULL, caps_json = ?, updated_at = ? WHERE work_id = ?",
-        [JSON.stringify(caps), this.stamp(), work.workId]);
-      this.writeEvent(work.workId, "limit-continuation", { n: continuations.length + 1, stopCause: latest.stopCause,
-        sessionId: latest.sessionId, baseCaps, previousCaps: work.caps, caps });
-      return this.mustGet(work.workId);
-    }).immediate();
+      return { work, latest, caps, baseCaps, continuations };
+    }
   }
 
   /**
@@ -680,11 +827,38 @@ export class WorkStore {
    */
   recoverBlockedWork(input: {
     workId: string; root: string; caps: Partial<WorkCaps>; base: string;
+    /** `<root>/quarantine/<event sequence>`, computed here so the move lands where the event says. */
+    quarantine: (recoverySeq: number) => string;
     /** Read-only: inspect the tree and plan any generated-file cleanup. Never mutates. */
-    plan: (work: WorkRecord) => { ok: true; removed: string[] } | { ok: false; reason: string };
-    /** Mutating: perform the planned cleanup and re-verify the tree. Runs only after every check passed. */
-    apply: (removed: readonly string[]) => { ok: true; removedGenerated: string[] } | { ok: false; reason: string };
+    plan: (work: WorkRecord, checkpoint: { status: string; dest: string }) =>
+      { ok: true; removed: string[]; quarantine: string[] } | { ok: false; reason: string };
+    /**
+     * Mutating: move the planned untracked paths out of the tree and perform the generated-file cleanup, then
+     * re-verify. Runs only after every check passed. `moved` is the receipt recorded in the audit event; `undo`
+     * puts every moved byte back when a later check refuses (anima#738).
+     */
+    apply: (removed: readonly string[], quarantine: readonly string[], dest: string) =>
+      { ok: true; removedGenerated: string[]; quarantined: QuarantinedFile[]; undo?: () => void } | { ok: false; reason: string };
   }): WorkRecord {
+    // A successful apply has already moved bytes on disk while SQLite can still roll back (a failed audit event, a
+    // failed commit). SQLite cannot undo a rename, so the handle is kept here and run on any later throw: the work
+    // stays blocked and the tree is byte-identical to before (anima#738 review, lumina).
+    let undoAfterApply: (() => void) | null = null;
+    try {
+      const recovered = this.runRecoverBlockedWork(input, (undo) => { undoAfterApply = undo; });
+      undoAfterApply = null;
+      return recovered;
+    } catch (error) {
+      const undo = undoAfterApply as (() => void) | null;
+      if (undo) undo();
+      throw error;
+    }
+  }
+
+  private runRecoverBlockedWork(
+    input: Parameters<WorkStore["recoverBlockedWork"]>[0],
+    keepUndo: (undo: () => void) => void,
+  ): WorkRecord {
     return this.db.transaction(() => {
       const work = this.mustGet(input.workId);
       if (work.state !== "blocked") throw new Error(`work ${work.workId} is ${work.state}, not blocked`);
@@ -697,6 +871,8 @@ export class WorkStore {
       }
       const latest = sessions.at(-1);
       let removedGenerated: string[] = [];
+      let quarantined: QuarantinedFile[] = [];
+      let quarantineDest: string | null = null;
       let nextCaps: WorkCaps | null = null;
       if (latest) {
         if (latest.endedUnknown) throw new Error("recovery refused: latest session ended with unknown outcome");
@@ -715,11 +891,12 @@ export class WorkStore {
           throw new Error("recovery refused: checkpoint head is unavailable");
         }
         // A checkpoint whose only untracked paths were host-generated files is clean (anima#711): those bytes
-        // establish nothing, and the check removes them before verifying the tree.
-        if (!isCleanStopStatus(stop.status)) {
-          throw new Error("recovery refused: dirty checkpoint contents cannot be verified from Git status");
-        }
-        const planned = input.plan(work);
+        // establish nothing, and the check removes them before verifying the tree. Untracked work the operator
+        // names for quarantine (anima#738) is the second such case; the plan refuses a status it cannot cover.
+        const recoverySeq = this.nextEventSeq();
+        const dest = input.quarantine(recoverySeq);
+        quarantineDest = dest;
+        const planned = input.plan(work, { status: stop.status, dest });
         if (!planned.ok) throw new Error(planned.reason);
 
         // Every cap check runs before anything is removed: a refused recovery must not delete a byte.
@@ -727,9 +904,11 @@ export class WorkStore {
         if (caps.maxSessions <= work.sessionsUsed) throw new Error("recovery refused: session limit is already exhausted");
         if (this.wallSpent(work, caps.workWallMs)) throw new Error("recovery refused: execution time limit is already exhausted");
 
-        const applied = input.apply(planned.removed);
+        const applied = input.apply(planned.removed, planned.quarantine, dest);
         if (!applied.ok) throw new Error(applied.reason);
+        if (applied.undo) keepUndo(applied.undo);
         removedGenerated = applied.removedGenerated;
+        quarantined = applied.quarantined;
         nextCaps = caps;
       } else {
         throw new Error("recovery refused: no session checkpoint is available to compare with the base");
@@ -742,7 +921,7 @@ export class WorkStore {
       );
       this.writeEvent(work.workId, "operator-recovery", {
         previousReason: work.blockedReason, previousCaps: work.caps, caps, base: input.base,
-        removedGenerated,
+        removedGenerated, quarantine: quarantined, quarantineDir: quarantined.length ? quarantineDest : null,
       });
       return this.mustGet(work.workId);
     }).immediate();
@@ -838,7 +1017,95 @@ export class WorkStore {
     }).immediate();
   }
 
+  /**
+   * Moves a work blocked only because a fallback push's commit was not yet the pull request head back to review once
+   * that pull request carries exactly that commit (rfcclub/anima#726). `expected` is the work as read before GitHub
+   * answered, and the transaction reads it again and changes nothing unless it is still blocked with the same reason,
+   * author and generation. The pushed commit is written as the recorded head: unlike an author-mismatch recovery this
+   * block was written before the head was recorded. The pull request, the state, the audit event and the review
+   * operation are committed together, so a crash cannot leave the work in review without its review queued.
+   */
+  recoverFallbackHead(input: {
+    expected: Pick<WorkRecord, "workId" | "state" | "blockedReason" | "author" | "generation" | "prHead">;
+    pushed: string;
+    pr: { number: number; head: string; url: string };
+    review: { key: string; payload: unknown };
+  }): boolean {
+    return this.db.transaction((): boolean => {
+      const { expected } = input;
+      const work = this.getWork(expected.workId);
+      // The work as read before GitHub answered is still the blocked work this recovery was decided for.
+      if (!work || work.state !== "blocked" || work.blockedReason !== expected.blockedReason ||
+          work.author !== expected.author || work.generation !== expected.generation ||
+          work.prHead?.toLowerCase() !== expected.prHead?.toLowerCase() ||
+          input.pr.head.toLowerCase() !== input.pushed.toLowerCase()) {
+        return false;
+      }
+      this.recordPullRequest(work.workId, input.pr);
+      this.setState(work.workId, "in-review");
+      this.writeEvent(work.workId, "fallback-head-recovered", { number: input.pr.number, head: input.pr.head });
+      this.enqueueOutbox({ key: input.review.key, workId: work.workId, purpose: "review", payload: input.review.payload });
+      return true;
+    }).immediate();
+  }
+
   // ---- pull request and outbox -------------------------------------------------
+
+  /** Event sequence also detects a state change that returned to the same visible values. */
+  latestEventSequence(workId: string): number {
+    const row = this.db.query("SELECT COALESCE(MAX(seq), 0) AS seq FROM work_events WHERE work_id = ?")
+      .get(workId) as { seq: number };
+    return row.seq;
+  }
+
+  private matchesObservation(expected: WorkRecord, eventSeq: number, number: number): boolean {
+    const current = this.getWork(expected.workId);
+    return Boolean(current && current.state === expected.state && current.blockedReason === expected.blockedReason &&
+      current.generation === expected.generation && current.author === expected.author &&
+      current.approvedDigest === expected.approvedDigest && current.repo === expected.repo &&
+      current.prNumber === expected.prNumber && current.prNumber === number && current.prHead === expected.prHead &&
+      this.latestEventSequence(expected.workId) === eventSeq);
+  }
+
+  /** Record a moved head and its review intent only if the observed work is still current. */
+  recordObservedHead(input: {
+    expected: WorkRecord; eventSeq: number; pr: { number: number; head: string; url: string };
+    review: { key: string; payload: unknown };
+  }): boolean {
+    return this.db.transaction(() => {
+      const { expected, eventSeq, pr, review } = input;
+      if (!this.matchesObservation(expected, eventSeq, pr.number)) return false;
+      this.recordPullRequest(expected.workId, pr);
+      this.setState(expected.workId, "in-review");
+      this.enqueueOutbox({ ...review, workId: expected.workId, purpose: "review" });
+      return true;
+    }).immediate();
+  }
+
+  /** Settle terminal PR evidence without replacing a newer work decision. */
+  settleObservedWork(input: {
+    expected: WorkRecord; eventSeq: number; pr: { number: number; head: string };
+    decision: { kind: "blocked"; reason: string } | { kind: "accepted"; approvals: number[] };
+  }): boolean {
+    return this.db.transaction(() => {
+      const { expected, eventSeq, pr, decision } = input;
+      if (!this.matchesObservation(expected, eventSeq, pr.number)) return false;
+      if (decision.kind === "blocked") {
+        if (expected.state === "blocked" && expected.blockedReason === decision.reason) return true;
+        this.setState(expected.workId, "blocked", decision.reason);
+        this.writeEvent(expected.workId, "not-accepted", { reason: decision.reason, number: pr.number });
+      } else {
+        this.setState(expected.workId, "accepted");
+        this.writeEvent(expected.workId, "accepted", { number: pr.number, head: pr.head, approvals: decision.approvals });
+        const jobIds = this.listEvents(expected.workId)
+          .filter((event) => event.kind === "job-reported")
+          .map((event) => (event.detail as { jobId?: string }).jobId)
+          .filter((id): id is string => typeof id === "string");
+        this.enqueueOutbox({ key: `confirm:${expected.workId}`, workId: expected.workId, purpose: "confirm", payload: { jobIds: [...new Set(jobIds)] } });
+      }
+      return true;
+    }).immediate();
+  }
 
   recordPullRequest(workId: string, pr: { number: number; head: string; url: string }): void {
     this.db.run("UPDATE works SET pr_number = ?, pr_head = ?, pr_url = ?, updated_at = ? WHERE work_id = ?", [pr.number, pr.head, pr.url, this.stamp(), workId]);
@@ -854,6 +1121,64 @@ export class WorkStore {
     const r = this.db.run(
       "INSERT OR IGNORE INTO work_outbox (key, work_id, purpose, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
       [entry.key, entry.workId, entry.purpose, JSON.stringify(redact(entry.payload)), this.stamp()],
+    );
+    return r.changes > 0;
+  }
+
+  /** Commit a re-arm only if the evidence read before remote calls still describes the same blocked work. */
+  rearmRevision(input: {
+    workId: string; generation: number; number: number; head: string; blockedReason: string | null;
+    eventSeq: number; outboxSnapshot: string; reviews: number[];
+    operation?: { key: string; payload: unknown };
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "blocked" || work.generation !== input.generation ||
+          work.prNumber !== input.number || work.prHead?.toLowerCase() !== input.head.toLowerCase() ||
+          work.blockedReason !== input.blockedReason ||
+          (this.listEvents(input.workId).at(-1)?.seq ?? 0) !== input.eventSeq ||
+          JSON.stringify(this.listOutbox(input.workId)) !== input.outboxSnapshot) return false;
+      if (input.operation && !this.enqueueOutbox({
+        key: input.operation.key, workId: input.workId, purpose: "revise", payload: input.operation.payload,
+      })) return false;
+      this.setState(input.workId, "revising");
+      this.writeEvent(input.workId, "re-armed", { head: input.head, reviews: input.reviews, previousReason: input.blockedReason });
+      return true;
+    }).immediate();
+  }
+
+  /** Applies a reconciler observation only while the work and its revision evidence are still unchanged. */
+  settleUnrunnableRevision(input: {
+    workId: string; author: string; generation: number; number: number; head: string;
+    eventSeq: number; outboxSnapshot: string; jobIds: string[]; next: "blocked" | "in-review";
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "revising" || work.author !== input.author || work.generation !== input.generation ||
+          work.prNumber !== input.number || work.prHead?.toLowerCase() !== input.head.toLowerCase() ||
+          (this.listEvents(input.workId).at(-1)?.seq ?? 0) !== input.eventSeq ||
+          JSON.stringify(this.listOutbox(input.workId)) !== input.outboxSnapshot) return false;
+      for (const session of this.listSessions(input.workId)) {
+        if (session.endedAt === null) return false;
+        if (!input.jobIds.includes(session.jobId)) continue;
+        const stop = this.getStop(session.sessionId);
+        if (session.endedUnknown || !stop?.trusted || stop.interrupted || stop.cessation !== "proven") return false;
+      }
+      this.setState(input.workId, input.next,
+        input.next === "blocked" ? "revision job cannot run; recovery required" : undefined);
+      return true;
+    }).immediate();
+  }
+
+  /**
+   * Replace a still-pending operation's payload (rfcclub/anima#736). The review job's chosen reviewers are written
+   * here before the enqueue is attempted, so a retry sends the same eligible list the queue may already hold.
+   * Returns false when the entry is gone or already done: an operation that crossed the boundary is never rewritten.
+   */
+  setOutboxPayload(key: string, payload: unknown): boolean {
+    const r = this.db.run(
+      "UPDATE work_outbox SET payload_json = ? WHERE key = ? AND status = 'pending'",
+      [JSON.stringify(redact(payload)), key],
     );
     return r.changes > 0;
   }
@@ -929,6 +1254,12 @@ export class WorkStore {
 
   // ---- events ------------------------------------------------------------------
 
+  /** The sequence the next event for any work will get; inside a transaction, the one this recovery will use. */
+  nextEventSeq(): number {
+    const row = this.db.query("SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM work_events").get() as { next: number };
+    return row.next;
+  }
+
   appendEvent(workId: string, kind: string, detail: unknown = {}): void {
     this.writeEvent(workId, kind, detail);
   }
@@ -946,6 +1277,106 @@ export class WorkStore {
          AND seq > COALESCE((SELECT MAX(seq) FROM work_events WHERE work_id = ? AND kind = ?), 0)`,
     ).get(workId, kind, workId, resetKind) as { n: number };
     return row.n;
+  }
+
+  // ---- re-review notices (rfcclub/anima#730) -----------------------------------
+
+  /**
+   * Records one notice before it is sent, as pending. False when that exact notice was already recorded, so nothing
+   * is inserted twice; whether it still has to be sent is `rereviewNoticePending`.
+   */
+  recordRereviewNotice(input: { repo: string; number: number; head: string; kind: RereviewNoticeKind; login: string }): boolean {
+    const key = rereviewNoticeKey(input);
+    const r = this.db.run(
+      "INSERT OR IGNORE INTO rereview_notices (notice_key, repo, number, head, login, kind, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [key, input.repo.toLowerCase(), input.number, input.head.toLowerCase(), input.login.toLowerCase(), input.kind, this.now()],
+    );
+    return r.changes > 0;
+  }
+
+  /** True once the mesh took this notice, so it is never sent again. */
+  rereviewNoticeSent(input: { repo: string; number: number; head: string; kind: RereviewNoticeKind; login: string }): boolean {
+    return this.db.query("SELECT 1 FROM rereview_notices WHERE notice_key = ? AND delivered_at IS NOT NULL")
+      .get(rereviewNoticeKey(input)) !== null;
+  }
+
+  /** True when this notice was recorded and never delivered: the next tick sends it again, with the same message ID. */
+  rereviewNoticePending(input: { repo: string; number: number; head: string; kind: RereviewNoticeKind; login: string }): boolean {
+    return this.db.query("SELECT 1 FROM rereview_notices WHERE notice_key = ? AND delivered_at IS NULL")
+      .get(rereviewNoticeKey(input)) !== null;
+  }
+
+  /** The notice was accepted by the mesh; it will not be sent again. */
+  markRereviewNoticeSent(input: { repo: string; number: number; head: string; kind: RereviewNoticeKind; login: string }): void {
+    this.db.run("UPDATE rereview_notices SET delivered_at = ? WHERE notice_key = ? AND delivered_at IS NULL", [this.now(), rereviewNoticeKey(input)]);
+  }
+
+  /**
+   * The login a pending offer notice for this head was recorded for. A failed send is retried to the same reviewer
+   * with the same message ID instead of moving the offer to somebody else (rfcclub/anima#730).
+   */
+  rereviewPendingOffer(input: { repo: string; number: number; head: string }): string | null {
+    const row = this.db.query(
+      "SELECT login FROM rereview_notices WHERE repo = ? AND number = ? AND head = ? AND kind = 'offer' AND delivered_at IS NULL",
+    ).get(input.repo.toLowerCase(), input.number, input.head.toLowerCase()) as { login: string } | null;
+    return row?.login ?? null;
+  }
+
+  /** The logins a notice of one of these kinds already reached for this head; the escalation never asks them again. */
+  rereviewNoticeLogins(input: { repo: string; number: number; head: string; kinds: RereviewNoticeKind[] }): string[] {
+    if (input.kinds.length === 0) return [];
+    const marks = input.kinds.map(() => "?").join(", ");
+    return (this.db.query(
+      `SELECT login FROM rereview_notices WHERE repo = ? AND number = ? AND head = ? AND kind IN (${marks})`,
+    ).all(input.repo.toLowerCase(), input.number, input.head.toLowerCase(), ...input.kinds) as Array<{ login: string }>)
+      .map((row) => row.login);
+  }
+
+  /** One row per review job handed to the mesh, so a later tick can tell whether a reviewer claimed it. */
+  recordRereviewJob(input: {
+    jobId: string; repo: string; number: number; head: string; authorMeshId?: string | null; authorLogin?: string | null;
+  }): void {
+    this.db.run(
+      "INSERT OR IGNORE INTO rereview_jobs (job_id, repo, number, head, enqueued_at, author_mesh_id, author_login) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [
+        input.jobId, input.repo.toLowerCase(), input.number, input.head.toLowerCase(), this.now(),
+        input.authorMeshId ?? null, input.authorLogin ?? null,
+      ],
+    );
+  }
+
+  /** Review jobs whose claim is still worth checking, oldest first. */
+  dueRereviewJobs(): RereviewJobRecord[] {
+    return (this.db.query("SELECT * FROM rereview_jobs WHERE finished = 0 ORDER BY enqueued_at, rowid").all() as Row[])
+      .map((row) => ({
+        jobId: row.job_id as string,
+        repo: row.repo as string,
+        number: row.number as number,
+        head: row.head as string,
+        enqueuedAt: row.enqueued_at as number,
+        offeredAt: (row.offered_at as number | null) ?? null,
+        noAlternate: (row.no_alternate as number) === 1,
+        authorMeshId: (row.author_mesh_id as string | null) ?? null,
+        authorLogin: (row.author_login as string | null) ?? null,
+      }));
+  }
+
+  /** Marks the moment a job was offered to one other reviewer; the offer itself was recorded before it was sent. */
+  markRereviewJobOffered(jobId: string): void {
+    this.db.run("UPDATE rereview_jobs SET offered_at = ? WHERE job_id = ? AND finished = 0", [this.now(), jobId]);
+  }
+
+  /**
+   * The reviewer pool had nobody left to offer the job to. The job is not finished: the second deadline still runs
+   * from this moment and the owner is told once it passes (rfcclub/anima#730).
+   */
+  markRereviewJobNoAlternate(jobId: string): void {
+    this.db.run("UPDATE rereview_jobs SET offered_at = ?, no_alternate = 1 WHERE job_id = ? AND finished = 0", [this.now(), jobId]);
+  }
+
+  /** The escalation for this job is over: claimed, told to the owner, or unreadable. */
+  finishRereviewJob(jobId: string): void {
+    this.db.run("UPDATE rereview_jobs SET finished = 1 WHERE job_id = ?", [jobId]);
   }
 
   listEvents(workId: string): WorkEvent[] {

@@ -4,11 +4,30 @@ import { loadMeshJobsConfig } from "./config";
 import { MeshJobConsumer, type ConsumerLog, type TurnRunner, type WorkJobHandler } from "./consumer";
 import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
+import { reviewPoster, reviewTreePreparer } from "./review-tree";
+import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
+import { reviewStdoutText } from "./review-text";
+
+/**
+ * Where a review tree clones from: the work loop's `cloneUrl` when it is configured, else the repository's GitHub
+ * URL. Same source and credential as a work, so a review adds no new network or secret path (#725).
+ */
+export function cloneSource(config: { work?: { cloneUrl: string } }, repo: string): string {
+  // A job target may already name the repository with its `.git` suffix; the URL template already adds one, so
+  // strip it rather than asking for `name.git.git`, which no server serves (#725).
+  const name = repo.replace(/\.git$/i, "");
+  return (config.work?.cloneUrl ?? "https://github.com/{repo}.git").replace("{repo}", name);
+}
 
 /** The part of the server's mesh presence the workers need (rfcclub/anima#103). */
 export interface MeshJobsPresence {
   meshId(agent: string): string | null;
   inbox(agent: string): { address: string; capability: string } | null;
+  /**
+   * A direct message to another agent's mesh ID (rfcclub/anima#730, #731). Optional: a presence without it still runs
+   * the work loop, but no notice can be delivered, so nothing is waived and no change request stops blocking.
+   */
+  send?(agent: string, input: { target: string; content: string; messageId?: string }): Promise<{ status: number; body?: unknown }>;
 }
 
 export interface StartMeshJobConsumerOptions {
@@ -18,11 +37,24 @@ export interface StartMeshJobConsumerOptions {
   log: ConsumerLog;
 }
 
-/** The child's environment: ours, with the intent-review target set for an intent review and never inherited otherwise. */
-export function intentReviewEnv(intent?: IntentTarget): Record<string, string | undefined> {
+/** Timer and dispatcher share an in-flight reconciliation rather than racing two ticks. */
+export function singleFlightReconcile(run: () => Promise<void>): () => Promise<void> {
+  let pending: Promise<void> | undefined;
+  return () => {
+    if (!pending) pending = Promise.resolve().then(run).finally(() => { pending = undefined; });
+    return pending;
+  };
+}
+
+/** The child's environment: ours, with the intent-review target and the reviewed head set per turn, never inherited. */
+export function intentReviewEnv(intent?: IntentTarget, head?: { repo: string; pr: number; headSha: string }): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
   if (intent) env[INTENT_REVIEW_ENV] = formatIntentTarget(intent);
   else delete env[INTENT_REVIEW_ENV];
+  // A review's GitHub tool binds its POST to this exact revision, so a verdict on the old checkout cannot land on
+  // a newer head (#725).
+  if (head && /^[0-9a-f]{40}$/i.test(head.headSha)) env[REVIEW_HEAD_ENV] = formatReviewHead(head);
+  else delete env[REVIEW_HEAD_ENV];
   return env;
 }
 
@@ -31,24 +63,32 @@ export function intentReviewEnv(intent?: IntentTarget): Record<string, string | 
  * in a child process, killed when the consumer aborts the turn.
  */
 export function cliTurnRunner(cliPath = join(process.env.HOME ?? "~", ".anima", "dist", "cli.js"), log?: ConsumerLog): TurnRunner {
-  return async ({ agent, message, signal, provider, model, profile, repo, intent }) => {
+  return async ({ agent, message, signal, provider, model, profile, repo, pr, headSha, intent, reviewTree }) => {
     // The message goes through stdin: a long diff would exceed Linux's per-argument limit.
     const reviewModel = provider && model ? ["--provider", provider, "--model", model] : [];
     if (profile === "review" && !repo) throw new Error("headless review requires a repository");
-    const headless = profile === "review" ? ["--headless-review", "--review-repo", repo!] : [];
+    const headless = profile === "review"
+      ? ["--headless-review", "--review-repo", repo!, ...(pr ? ["--review-pr", String(pr)] : []), ...(reviewTree ? ["--review-tree", reviewTree] : [])]
+      : [];
     const proc = Bun.spawn([process.execPath, cliPath, "talk", "-a", agent, "-m", "-", "--permission", "auto", ...reviewModel, ...headless], {
       stdin: new Blob([message]),
-      // The child is where the GitHub tool runs, so it is told which issue it reviews (#300). Never inherited.
-      env: intentReviewEnv(intent),
-      stdout: "ignore",
+      // The child is where the GitHub tool runs, so it is told which issue it reviews (#300) and, for a review,
+      // which revision its verdict is for (#725). Never inherited.
+      env: intentReviewEnv(intent, profile === "review" && repo && pr && headSha ? { repo, pr, headSha } : undefined),
+      // A review's stdout is the turn's final text: the host may post it when the agent skipped the review tool.
+      stdout: profile === "review" ? "pipe" : "ignore",
       stderr: "pipe",
       signal,
     });
     const stderrOutput = profile === "review" && log
       ? captureReviewStderr(proc.stderr, agent, log)
       : new Response(proc.stderr).text();
-    const [stderr, code] = await Promise.all([stderrOutput, proc.exited]);
+    const stdoutOutput = profile === "review" && proc.stdout ? new Response(proc.stdout).text() : Promise.resolve("");
+    const [stderr, stdout, code] = await Promise.all([stderrOutput, stdoutOutput, proc.exited]);
     if (code !== 0) throw new Error(`anima talk exited ${code}: ${stderr.trim().slice(-200)}`);
+    // The child frames its answer with one newline; the review itself is kept exactly as the agent wrote it, with
+    // its own whitespace, so the host never edits review content before posting it (#725).
+    if (profile === "review") return { finalText: reviewStdoutText(stdout) };
   };
 }
 
@@ -115,6 +155,10 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       })),
       github: ghReader(spawnGh()),
       runTurn: cliTurnRunner(undefined, log),
+      // A review reads the code at its head, and a review the agent wrote but never submitted is posted for it
+      // through the agent's own App (#725). The body is passed through unchanged and never logged here.
+      prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo)),
+      postReview: reviewPoster(),
       heartbeatMs: config.heartbeatMs,
       turnTimeoutMs: config.turnTimeoutMs,
       ...(work ? { work } : {}),
@@ -148,11 +192,17 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     void (async () => {
       let handler: WorkJobHandler | undefined;
       let reconcile: (() => Promise<void>) | undefined;
+      // The consumer is built after the runtime (it needs the handler), but the reconciler needs the consumer's busy
+      // set. The closure is only read on a reconcile tick, long after both exist, so the reference is safe.
+      let consumerRef: MeshJobConsumer | null = null;
       try {
         const { createProductionWorkRuntime } = await import("../work/production");
-        const runtime = await createProductionWorkRuntime({ config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log });
+        const runtime = await createProductionWorkRuntime({
+          config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log,
+          busyAgents: () => consumerRef?.busyAgents() ?? [],
+        });
         handler = runtime.handler;
-        reconcile = () => runtime.reconciler.tick();
+        reconcile = singleFlightReconcile(() => runtime.reconciler.tick());
       } catch (error) {
         log("error", "work loop could not start — reviews only, work jobs handed back", { error: error instanceof Error ? error.message : String(error) });
       }
@@ -164,6 +214,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         // The pipeline start below reports a bad config; the consumer keeps the default label.
       }
       const consumer = makeConsumer(handler);
+      consumerRef = consumer;
       timers.push(setInterval(() => { void consumer.tick(); }, config.intervalMs));
       if (reconcile) {
         let running = false;
@@ -178,6 +229,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           const { defaultPipelineConfigPath, startPipeline } = await import("./pipeline");
           stopPipeline = startPipeline({
             configPath: defaultPipelineConfigPath(), gatewayUrl: config.gatewayUrl, work, presence, log,
+            beforeIssueDispatch: reconcile,
           });
         } catch (error) {
           log("error", "issue dispatch failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });

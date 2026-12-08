@@ -94,3 +94,7 @@ This repository is public. Everything committed, and every issue, pull request a
 - Evidence logs, receipts, handoffs, run state and transcripts stay on the machine and are gitignored.
 - Before pushing, run `bun scripts/publish-guard.ts . --public --history` and fix every error.
 - If you are unsure whether something may be published, ask before publishing it.
+
+## Merge standard
+
+Every pull request is judged by [docs/merge-standard.md](docs/merge-standard.md): normal operation and the main flows decide a merge, only a severe finding blocks it, non-severe findings become bugs, and review stops after two rounds.

@@ -13,6 +13,7 @@
 import { defaultDeps, handleGithubTool, type GithubCtx, type GithubDeps } from "../tools/github-app";
 import type { WorkRecord } from "./store";
 import { baseForRepo } from "./config";
+import { formatUnknownPublishAction } from "./tool-errors";
 import { recordPushed, stageBranchForPush, stagedCommit } from "./workspace";
 
 export interface PublisherDeps {
@@ -49,8 +50,14 @@ export type Guard = () => void | Promise<void>;
 export type DraftPrArgs = { title: unknown; body: unknown };
 export type Publisher = ((work: WorkRecord, args: Record<string, unknown>, guard?: Guard) => Promise<string>) & {
   openDraftPr(work: WorkRecord, args: DraftPrArgs, guard?: Guard): Promise<string>;
-  /** Pushes the host's staging repository as it is; only the host can choose this, the model cannot (#392). */
-  pushHostStaged(work: WorkRecord, guard?: Guard): Promise<string>;
+  /** Pushes the exact host-created commit from its staging repository; the model cannot choose this path (#392). */
+  pushHostStaged(work: WorkRecord, expectedCommit: string, guard?: Guard, expectedHead?: string): Promise<string>;
+  /**
+   * Pushes the work's own branch and reports the commit the host staged for that push, which is the commit that
+   * landed on the branch: evidence is collected against it, not against a second read of the branch (#726).
+   * `sha` is set only when the push succeeded. Optional so a plain-function publisher in a test need not have it.
+   */
+  pushWorkBranch?(work: WorkRecord, guard?: Guard): Promise<{ output: string; sha?: string }>;
 };
 
 const MAX_TITLE = 256;
@@ -94,23 +101,13 @@ export function createPublisher(deps: PublisherDeps): Publisher {
     }
     switch (args.action) {
       case "push": {
-        let staged: { dir: string; sha: string };
-        try {
-          staged = stage(work);
-        } catch (error) {
-          return `Error: could not stage the branch for pushing: ${error instanceof Error ? error.message : String(error)}`;
-        }
-        const out = await handle({ action: "push", repo: work.repo, branch: work.branch, dir: staged.dir }, context(work, staged.dir, guard));
-        if (pushed(out)) {
-          try { record(work, staged.sha); } catch { /* the push happened; only the local note is missing */ }
-        }
-        return out;
+        return (await pushWorkBranch(work, guard)).output;
       }
       case "open_pr": {
         return openPr(work, args.title, args.body, false, guard);
       }
       default:
-        return `Error: unknown publish action ${JSON.stringify(String(args.action ?? ""))}; use push or open_pr`;
+        return formatUnknownPublishAction(args.action);
     }
   };
   publish.openDraftPr = async (work, args, guard = () => {}) => {
@@ -121,7 +118,25 @@ export function createPublisher(deps: PublisherDeps): Publisher {
     }
     return openPr(work, args.title, args.body, true, guard);
   };
-  publish.pushHostStaged = async (work, guard = () => {}) => {
+  async function pushWorkBranch(work: WorkRecord, guard: Guard = () => {}): Promise<{ output: string; sha?: string }> {
+    try {
+      await guard();
+    } catch (error) {
+      return { output: `Error: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    let staged: { dir: string; sha: string };
+    try {
+      staged = stage(work);
+    } catch (error) {
+      return { output: `Error: could not stage the branch for pushing: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    const out = await handle({ action: "push", repo: work.repo, branch: work.branch, dir: staged.dir }, context(work, staged.dir, guard));
+    if (!pushed(out)) return { output: out };
+    try { record(work, staged.sha); } catch { /* the push happened; only the local note is missing */ }
+    return { output: out, sha: staged.sha };
+  }
+  publish.pushWorkBranch = pushWorkBranch;
+  publish.pushHostStaged = async (work, expectedCommit, guard = () => {}, expectedHead) => {
     try {
       await guard();
     } catch (error) {
@@ -133,7 +148,8 @@ export function createPublisher(deps: PublisherDeps): Publisher {
     } catch (error) {
       return `Error: could not stage the host branch for pushing: ${error instanceof Error ? error.message : String(error)}`;
     }
-    return handle({ action: "push", repo: work.repo, branch: work.branch, dir: staged.dir }, context(work, staged.dir, guard));
+    return handle({ action: "push", repo: work.repo, branch: work.branch, dir: staged.dir, expectedCommit,
+      ...(expectedHead === undefined ? {} : { expectedHead }) }, context(work, staged.dir, guard));
   };
   return publish;
 

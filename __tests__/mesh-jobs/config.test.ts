@@ -130,6 +130,36 @@ describe("loadMeshJobsConfig", () => {
     });
   });
 
+  describe("work.staleChangeRequestMs", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn",
+        base: "master", reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], ...extra,
+      },
+    });
+
+    test("absent means two hours", () => {
+      write(work());
+      expect(loadMeshJobsConfig(path)!.work!.staleChangeRequestMs).toBe(7_200_000);
+    });
+
+    test("an accepted deadline is kept", () => {
+      write(work({ staleChangeRequestMs: 60_000 }));
+      expect(loadMeshJobsConfig(path)!.work!.staleChangeRequestMs).toBe(60_000);
+    });
+
+    test.each([
+      ["a string", "7200000"],
+      ["below the minimum", 59_999],
+      ["above the maximum", 7 * 24 * 3_600_000 + 1],
+      ["not an integer", 60_000.5],
+    ])("%s is rejected", (_name, value) => {
+      write(work({ staleChangeRequestMs: value }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.staleChangeRequestMs/);
+    });
+  });
+
   describe("work.fallback", () => {
     const work = (extra: Record<string, unknown> = {}) => valid({
       workers: [{ agent: "finn" }],

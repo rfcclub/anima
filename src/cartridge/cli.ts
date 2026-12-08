@@ -1,12 +1,19 @@
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { CartridgeRegistry, validateEntry } from "./registry";
+import { CartridgeLoader } from "./loader";
+import { previewCartridgeComposition, type CartridgePreview } from "./preview";
+import type { PermissionMode } from "../config/types";
+import { AgentLoader } from "../agents/loader";
 
 export interface CartridgeCliOptions {
+  /** Cartridge project root; defaults to the runtime's `resolve(roomsDir, "..")`. */
   projectRoot?: string;
   globalRoot?: string;
   colonyRoot?: string;
+  /** Rooms directory; defaults to `ANIMA_ROOMS_DIR` or `~/.anima/rooms` exactly like `AgentLoader`. */
+  roomsDir?: string;
   write?: (s: string) => void;
   error?: (s: string) => void;
 }
@@ -21,6 +28,10 @@ export async function runCartridgeCli(argv: string[], opts: CartridgeCliOptions 
     colonyRoot: opts.colonyRoot,
   });
   const [sub, name] = argv;
+
+  if (sub === "preview") {
+    return previewCommand(argv.slice(1), opts, write, error);
+  }
 
   if (sub === "validate") {
     let failures = 0;
@@ -66,8 +77,115 @@ export async function runCartridgeCli(argv: string[], opts: CartridgeCliOptions 
     return 0;
   }
 
-  error("usage: anima cartridge <validate|expand <name>|list>\n");
+  error("usage: anima cartridge <validate|expand <name>|list|preview <agent> [--message <text>] [--mode <plan|edit|auto>]>\n");
   return 1;
+}
+
+interface PreviewArgs {
+  agent?: string;
+  message: string;
+  mode: PermissionMode;
+}
+
+function parsePreviewArgs(args: string[]): { parsed?: PreviewArgs; error?: string } {
+  let agent: string | undefined;
+  let message = "";
+  let mode: PermissionMode = "edit";
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--message" || arg === "--mode") {
+      const value = args[i + 1] ?? "";
+      if (arg === "--message") message = value;
+      else if (!["plan", "edit", "auto"].includes(value)) return { error: `invalid mode: ${value}` };
+      else mode = value as PermissionMode;
+      i++;
+    } else if (arg.startsWith("--")) {
+      return { error: `unknown flag: ${arg}` };
+    } else {
+      agent = arg;
+    }
+  }
+  return { parsed: { agent, message, mode } };
+}
+
+async function previewCommand(
+  args: string[],
+  opts: CartridgeCliOptions,
+  write: (s: string) => void,
+  error: (s: string) => void,
+): Promise<number> {
+  const usage = "usage: anima cartridge preview <agent> [--message <text>] [--mode <plan|edit|auto>]\n";
+  const { parsed, error: parseError } = parsePreviewArgs(args);
+  if (parseError) {
+    error(`${parseError}\n${usage}`);
+    return 1;
+  }
+  const agent = parsed!.agent;
+  if (!agent) {
+    error(usage);
+    return 1;
+  }
+
+  // Same room resolver as the runtime, and the same loader instance that resolves
+  // it: ANIMA_ROOMS_DIR or ~/.anima/rooms, never an implicit ./rooms in whatever
+  // directory the command happens to run from.
+  const agentLoader = new AgentLoader({ roomsDir: opts.roomsDir, log: () => {} });
+  const roomsDir = agentLoader.resolveRoomsDir();
+
+  let config;
+  try {
+    // Read-only lookup: no boot actions, no substrate, no memory.
+    config = await agentLoader.loadConfig(agent);
+  } catch (err) {
+    if (err instanceof Error && err.name === "RoomNotFoundError") {
+      error(`room config not found: ${join(roomsDir, agent, "config.yaml")}\n`);
+      return 1;
+    }
+    error(`${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+
+  const preview = await previewCartridgeComposition({
+    agent,
+    config,
+    registry: new CartridgeRegistry({
+      projectRoot: opts.projectRoot ?? resolve(roomsDir, ".."),
+      globalRoot: opts.globalRoot,
+      colonyRoot: opts.colonyRoot,
+    }),
+    loader: new CartridgeLoader(),
+    mode: parsed!.mode,
+    message: parsed!.message,
+  });
+
+  write(formatPreview(preview));
+  return 0;
+}
+
+function formatPreview(preview: CartridgePreview): string {
+  const lines: string[] = [
+    `agent: ${preview.agent}`,
+    "",
+    "## cartridges block ignored (legacy activation, no block values)",
+    ...formatComposition(preview.ignored),
+    "",
+    "## cartridges block honored (the path this room config selects)",
+    ...formatComposition(preview.honored),
+  ];
+  if (preview.warnings.length > 0) {
+    lines.push("", "## names that resolve to no cartridge");
+    for (const warning of preview.warnings) lines.push(`${warning.field}: ${warning.name}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatComposition(composition: CartridgePreview["ignored"]): string[] {
+  const names = composition.blocks.map((block) => block.name);
+  return [
+    `blocks: ${names.length > 0 ? names.join(", ") : "(none)"}`,
+    `tokens: ~${composition.estimatedTokens}`,
+    `write scopes: ${composition.writeScopes.join(", ")}`,
+  ];
 }
 
 async function findUnparseable(projectRoot: string, opts: CartridgeCliOptions): Promise<string[]> {

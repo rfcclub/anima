@@ -77,6 +77,10 @@ export interface SessionConfig {
   maxTokens?: number;
   /** Token budget for the substrate section of the compiled prompt (default 2000). */
   substrateViewMaxTokens?: number;
+  /** End this agent's idle conversational sessions after the nightly consolidation. Default true. */
+  resetAfterDream?: boolean;
+  /** Idle threshold for that reset; a session with a newer turn is left alone. Default 30 minutes. */
+  resetIdleMs?: number;
 }
 
 export interface BootConfig {
@@ -120,6 +124,20 @@ export interface MemoryConfig {
   hindsightTimeoutMs?: number;
   /** Rows the Hindsight leg may add on top of the normal topK rows. Default 2. */
   hindsightTopK?: number;
+  /**
+   * Route this agent's episodic memory to a dedicated backend database instead
+   * of the per-agent `~/.anima/agents/<agent>/memory.db`. `agent` is the row
+   * owner written into the backend; `dbPath` is the backend database file.
+   * When set, no memory is written to or read from the per-agent store.
+   */
+  dedicatedStore?: DedicatedStoreConfig;
+}
+
+export interface DedicatedStoreConfig {
+  /** Row owner name recorded on every memory written to the dedicated backend. */
+  agent: string;
+  /** Absolute (or `~`-prefixed) path to the dedicated backend database. */
+  dbPath: string;
 }
 
 export type GateProfile = "gentle" | "standard" | "full";
@@ -149,6 +167,22 @@ export interface RoomIdentity {
   identityAnchor?: string;
 }
 
+/** Room-level cartridge preferences — all optional; no block keeps today's behaviour. */
+export interface CartridgesConfig {
+  /** Always-on cartridge names. */
+  universal?: string[];
+  /** Tie-break preference for cartridge names. */
+  defaults?: string[];
+  /** Cartridge name preferred on a turn with no stronger signal. */
+  defaultRole?: string;
+  /** Cartridge name or category the agent picks for itself. */
+  selfSelect?: string;
+  /** Per-turn cartridge token budget. */
+  budgetTokens?: number;
+  /** Legacy path: category -> keywords. */
+  taskPatterns?: Record<string, string[]>;
+}
+
 export interface RoomConfig {
   identity: RoomIdentity;
   provider: ProviderConfig;
@@ -161,6 +195,7 @@ export interface RoomConfig {
   contextManagement?: ContextManagementConfig;
   reflection?: ReflectionConfig;
   continuity?: ContinuityConfig;
+  cartridges?: CartridgesConfig;
 }
 
 /** Phase 0 (`continuity-ports`): opt-in IncarnationPort.join() call site. Default off. */
@@ -235,6 +270,8 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
       idleTimeoutMs: readNumber(session, "session.idleTimeoutMs"),
       maxTokens: readNumber(session, "session.maxTokens"),
       substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
+      resetAfterDream: readOptionalBoolean(session, "session.resetAfterDream"),
+      resetIdleMs: readNumber(session, "session.resetIdleMs"),
     },
     boot: {
       gene,
@@ -260,6 +297,9 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
           hindsightBank: readString(memory, "memory.hindsightBank"),
           hindsightTimeoutMs: readNumber(memory, "memory.hindsightTimeoutMs"),
           hindsightTopK: readNumber(memory, "memory.hindsightTopK"),
+          dedicatedStore: isRecord(readAtPath(memory, "memory.dedicatedStore"))
+            ? readDedicatedStore(memory, "memory.dedicatedStore")
+            : undefined,
         }
       : undefined,
     mcp: isRecord(mcp) ? readMcpConfig(mcp, "mcp") : undefined,
@@ -277,7 +317,55 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
           identityRuntime: readOptionalBoolean(parsed.continuity as Record<string, unknown>, "continuity.identityRuntime"),
         }
       : undefined,
+    cartridges: readCartridgesConfig(parsed.cartridges, "cartridges"),
   };
+}
+
+function readCartridgesConfig(value: unknown, path: string): CartridgesConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return withoutUndefined({
+    universal: readStringArray(value, `${path}.universal`),
+    defaults: readStringArray(value, `${path}.defaults`),
+    defaultRole: readNullableString(value, `${path}.defaultRole`),
+    selfSelect: readNullableString(value, `${path}.selfSelect`),
+    budgetTokens: readNumber(value, `${path}.budgetTokens`),
+    taskPatterns: readTaskPatterns(value, `${path}.taskPatterns`),
+  });
+}
+
+function readTaskPatterns(parent: Record<string, unknown>, path: string): Record<string, string[]> | undefined {
+  const value = readAtPath(parent, path);
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  const patterns: Record<string, string[]> = {};
+  for (const [category, keywords] of Object.entries(value)) {
+    if (!Array.isArray(keywords) || keywords.some((keyword) => typeof keyword !== "string")) {
+      throw new ConfigValidationError(`invalid field: ${path}.${category}`);
+    }
+    patterns[category] = keywords as string[];
+  }
+  return patterns;
+}
+
+function readNullableString(parent: Record<string, unknown>, path: string): string | undefined {
+  const value = readAtPath(parent, path);
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return value;
+}
+
+function withoutUndefined<T extends Record<string, unknown>>(value: T): T {
+  for (const key of Object.keys(value)) {
+    if (value[key] === undefined) delete value[key];
+  }
+  return value;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -513,6 +601,22 @@ function readRecallMode(parent: Record<string, unknown>, path: string): RecallMo
     throw new ConfigValidationError(`invalid field: ${path}`);
   }
   return value as RecallMode;
+}
+
+function readDedicatedStore(parent: Record<string, unknown>, path: string): DedicatedStoreConfig {
+  const value = readAtPath(parent, path);
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  const agent = value["agent"];
+  if (typeof agent !== "string" || agent.length === 0) {
+    throw new ConfigValidationError(`missing required field: ${path}.agent`);
+  }
+  const dbPath = value["dbPath"];
+  if (typeof dbPath !== "string" || dbPath.length === 0) {
+    throw new ConfigValidationError(`missing required field: ${path}.dbPath`);
+  }
+  return { agent, dbPath };
 }
 
 function readRecallScope(parent: Record<string, unknown>, path: string): "full" | "pin" | "none" | undefined {
