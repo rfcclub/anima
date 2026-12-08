@@ -189,6 +189,18 @@ describe("the status read reports the current block and the current approval", (
     expect(status.blocked[0]).toMatchObject({ issue: 7, reasonClass: "no-progress" });
   });
 
+  test("an issue labelled both approved and intent still waits to start as an approved issue", async () => {
+    // The approval label wins: the issue is dispatchable now, so it must not be hidden behind the intent draft poll
+    // (rfcclub/anima#801 review).
+    const { gh } = github([issue(7, "body", ["orca:intent", "orca:approved"])], [issue(7, "body", ["orca:intent", "orca:approved"])]);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.idle).toBe(false);
+    // It is offered once, as the approved start it is, never as an intent to approve.
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.kind, candidate.reason]))
+      .toEqual([[7, "approved", "unattempted"]]);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(0);
+  });
+
   test("an approved issue whose current work exists is not waiting to start", async () => {
     blockedWork("no progress in 3 revise rounds", 7, "body");
     const { gh } = github([issue(7, "body", ["orca:approved"])], []);

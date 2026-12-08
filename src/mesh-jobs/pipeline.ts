@@ -17,7 +17,7 @@ import { spawnGh, type GhRunner } from "./github";
 import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
-import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, WorkStore, type WorkRecord, type WorkState } from "../work/store";
+import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, sameApprovalDigest, WorkStore, type WorkRecord, type WorkState } from "../work/store";
 import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
 import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
@@ -696,7 +696,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     }
     // Any terminal work for the same approval digest is final: accepted, blocked, or otherwise. An edited
     // issue changes the digest and is the only way to ask for a new attempt.
-    if (records.some((record) => record.approvedDigest === digest)) {
+    if (records.some((record) => sameApprovalDigest(record.approvedDigest, digest))) {
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
       continue;
     }

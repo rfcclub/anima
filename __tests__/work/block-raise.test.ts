@@ -186,6 +186,35 @@ describe("raising a blocked work", () => {
     expect(raises().filter((event) => event.kind === "block-raise-delivered")).toHaveLength(1);
   });
 
+  test("a raise whose receipt never persists is healed later, never sent a second time", async () => {
+    blocked("no progress in 3 revise rounds", HEAD1);
+    const sent: Array<{ target: string; text: string; messageId?: string }> = [];
+    // The store refuses the receipt on every attempt, so the raise is left pending with no receipt at all.
+    let broken = true;
+    const flaky = {
+      listWorks: () => store.listWorks(),
+      listEvents: (id: string) => store.listEvents(id),
+      appendEvent: (id: string, kind: string, detail: unknown) => {
+        if (kind === "block-raise-delivered" && broken) throw new Error("db busy");
+        store.appendEvent(id, kind, detail);
+      },
+    };
+    const deps = { store: flaky, ownerMeshId: "loop@anima", log: () => {},
+      contact: async (input: { meshId: string; content: string; messageId: string }) => {
+        sent.push({ target: input.meshId, text: input.content, messageId: input.messageId });
+      } };
+    await raiseBlockedWorks(deps);
+    expect(sent).toHaveLength(1);
+    // The store works again: the missing receipt is written, and the owner is not told the same block twice.
+    broken = false;
+    await raiseBlockedWorks(deps);
+    expect(sent).toHaveLength(1);
+    expect(raises().filter((event) => event.kind === "block-raise-delivered")).toHaveLength(1);
+    // And a third poll is quiet, because the receipt is now there.
+    expect(await raiseBlockedWorks(deps)).toBe(0);
+    expect(sent).toHaveLength(1);
+  });
+
   test("an unblocked work is never raised", async () => {
     const sent: Array<{ target: string; text: string; messageId?: string }> = [];
     expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(0);

@@ -283,10 +283,15 @@ export function retryBlockOf(detail: unknown): number | null {
 
 /**
  * Whether a stored work is approved for the digest being dispatched. The dispatch digest is the 12 hex `issueDigest`;
- * a stored digest may be longer, so its prefix is the shared comparison (rfcclub/anima#801 review).
+ * a stored digest may be longer or differ in case, so its 12-char prefix, compared without regard to case, is the one
+ * comparison every reader shares: the store, the lane read and the dispatcher (rfcclub/anima#801 review).
  */
+export function sameApprovalDigest(stored: string, digest: string): boolean {
+  return stored.toLowerCase().slice(0, 12) === digest.toLowerCase().slice(0, 12);
+}
+
 function sameApproval(work: WorkRecord, digest: string): boolean {
-  return work.approvedDigest.toLowerCase().slice(0, 12) === digest.toLowerCase().slice(0, 12);
+  return sameApprovalDigest(work.approvedDigest, digest);
 }
 
 /** Records the no-progress block with the reason the reconciler recognizes (rfcclub/anima#712). */

@@ -13,7 +13,7 @@
 import type { GhRunner } from "./github";
 import { blockRaiseStatus, blockReasonClass, currentBlockRaiseKey, type BlockReasonClass } from "../work/block-raise";
 import { issueDigest12 } from "../work/approval";
-import type { WorkRecord, WorkStore } from "../work/store";
+import { sameApprovalDigest, type WorkRecord, type WorkStore } from "../work/store";
 
 const DAY_MS = 24 * 3_600_000;
 
@@ -194,7 +194,9 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
         if (!issue || !issue.labels.includes(label)) continue;
         // The owner parked it: never a candidate for a start or an approval.
         if (issue.labels.includes(parkedLabel)) continue;
-        if (label === issueLabel && issue.labels.includes(intentLabel)) continue;
+        // An issue carrying both labels is approved already: it is a start the work loop owes, so it is read from
+        // the approved poll only and never offered again as an intent to approve (rfcclub/anima#801 review).
+        if (label === intentLabel && issue.labels.includes(issueLabel)) continue;
         into.push({ repo, issue });
       }
     }
@@ -207,9 +209,9 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   // over, never passed on as a null (rfcclub/anima#801 review).
   const hasWork = (repo: string, issue: { number: number; body: string | null }): boolean => {
     const digest = issueDigest12(issue.body ?? "");
-    // The stored digest may be longer than the 12 hex `issueDigest12` produces; the shared comparison is its prefix.
+    // The stored digest may be longer than the 12 hex `issueDigest12` produces; one shared comparison reads it.
     return works.some((work) => work.repo.toLowerCase() === repo.toLowerCase() && work.issue === issue.number &&
-      work.approvedDigest.toLowerCase().slice(0, 12) === digest);
+      sameApprovalDigest(work.approvedDigest, digest));
   };
   const approvedWaiting = approved.some(({ repo, issue }) => !hasWork(repo, issue));
   const idle = polled && slots === 0 && !approvedWaiting;

@@ -195,6 +195,13 @@ export async function raiseBlockedWorks(deps: BlockRaiseDeps): Promise<number> {
       });
       continue;
     }
+    // The notice already left this host on an earlier poll: only its receipt is missing. Healing that receipt is
+    // this poll's whole job, so a store that will not persist the receipt cannot make the owner hear the block
+    // again on every poll (rfcclub/anima#801 review).
+    if (sentNotices(deps).has(key)) {
+      if (recordDelivery(deps, { workId: work.workId, key, head, reasonClass, reason })) sentNotices(deps).delete(key);
+      continue;
+    }
     const recorded = events.some((event) => event.kind === RAISED && detailOf(event).key === key);
     if (!recorded) store.appendEvent(work.workId, RAISED, { key, head, reasonClass, reason });
     try {
@@ -216,17 +223,36 @@ export async function raiseBlockedWorks(deps: BlockRaiseDeps): Promise<number> {
     // failed write once must not send the same notice again on the next poll (rfcclub/anima#801 review), so it is
     // retried here before the raise is counted.
     if (recordDelivery(deps, { workId: work.workId, key, head, reasonClass, reason })) delivered += 1;
+    else sentNotices(deps).add(key);
   }
   return delivered;
 }
 
-/** How many times the delivery receipt is written before the raise is left pending for the next poll. */
+/**
+ * How many times the delivery receipt is written before the raise is left pending for the next poll.
+ */
 const RECEIPT_WRITE_ATTEMPTS = 2;
 
 /**
+ * Notices this process has already sent whose receipt could not be written, per store. The send returned, so the owner
+ * was told; the key stays here until the receipt heals, so a store that refuses the receipt write cannot turn one
+ * raise into one notice per poll. A restart loses the set, and the retry then carries the original mesh message ID, so
+ * the notice still has the identity of the first send rather than looking like a new one.
+ */
+const sentWithoutReceipt = new WeakMap<object, Set<string>>();
+
+function sentNotices(deps: BlockRaiseDeps): Set<string> {
+  const existing = sentWithoutReceipt.get(deps.store);
+  if (existing) return existing;
+  const created = new Set<string>();
+  sentWithoutReceipt.set(deps.store, created);
+  return created;
+}
+
+/**
  * Record that the notice for this block was sent. A receipt that cannot be written on every attempt is logged and the
- * raise is left pending: the next poll resends it under the same mesh message ID it used before, so a repeated send
- * carries the identity of the original notice rather than looking like a new one.
+ * key is remembered as sent: the next poll writes the receipt (in this process) instead of sending the notice again.
+ * After a restart the same mesh message ID is used, so a repeat carries the identity of the original notice.
  */
 function recordDelivery(
   deps: BlockRaiseDeps,
@@ -239,7 +265,7 @@ function recordDelivery(
       return true;
     } catch (error) {
       if (attempt === RECEIPT_WRITE_ATTEMPTS) {
-        deps.log?.("error", "block raise was sent but its receipt could not be recorded; the next poll reuses the message ID", {
+        deps.log?.("error", "block raise was sent but its receipt could not be recorded; the next poll only heals the receipt", {
           workId: input.workId, reasonClass: input.reasonClass, error: error instanceof Error ? error.message : String(error),
         });
       }

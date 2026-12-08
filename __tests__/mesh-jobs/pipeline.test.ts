@@ -269,6 +269,25 @@ describe("dispatchApprovedIssues", () => {
     expect(enqueued).toHaveLength(0);
   });
 
+  test("an existing work is recognized whatever the case or length of its stored digest", async () => {
+    // `store.sameApproval` and the lane read compare the 12-char prefix without regard to case; dispatch must agree,
+    // or a stored digest that differs only in case or truncation starts a duplicate work (rfcclub/anima#801 review).
+    const body = "accepted body";
+    const digest = issueDigest(body);
+    for (const stored of [digest.toUpperCase(), `${digest}${"0".repeat(52)}`]) {
+      const enqueued: unknown[] = [];
+      const count = await dispatchApprovedIssues({
+        config: CONFIG, work: WORK,
+        store: { listWorks: () => [workRecord({ issue: 7, state: "accepted", approvedDigest: stored })] },
+        mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+        gh: async () => JSON.stringify([issue(7, body)]),
+        log: () => {},
+      });
+      expect(count).toBe(0);
+      expect(enqueued).toHaveLength(0);
+    }
+  });
+
   describe("a start job that expired without running (#643)", () => {
     const body = "orphan body";
     const digest = issueDigest(body);
