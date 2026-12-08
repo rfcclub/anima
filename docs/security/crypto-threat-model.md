@@ -47,9 +47,10 @@ The check runs in two layers, and they are distinct:
 
 1. **`bun test`** runs `__tests__/scripts/crypto-inventory.test.ts`, which both exercises the scanner on synthetic
    fixtures and rebuilds the report over the real tree (so CI's existing `bun test` step fails on a new site).
-2. **`bun run crypto:check`** is the same check as a standalone command for local use and review. There is no
-   separate `crypto:check` step in `.github/workflows/ci.yml`; the tree check is covered by the test suite that
-   the workflow already runs. Adding a dedicated step would be belt-and-braces, not new coverage.
+2. **`bun run crypto:check`** is the same check as a standalone command for local use and review. It is *not* a
+   separate step in `.github/workflows/ci.yml`: the tree check is covered by the `bun test` step the workflow
+   already runs, through the repository test above. A dedicated step would only make the gate visible as its own
+   red check, not add coverage.
 
 ## How to read this inventory
 
