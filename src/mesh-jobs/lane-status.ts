@@ -11,11 +11,19 @@
  */
 
 import type { GhRunner } from "./github";
+import { PARKED_LABEL } from "./labels";
 import { blockRaiseStatus, blockReasonClass, currentBlockRaiseKey, type BlockReasonClass } from "../work/block-raise";
 import { issueDigest12 } from "../work/approval";
 import { sameApprovalDigest, type WorkRecord, type WorkStore } from "../work/store";
 
 const DAY_MS = 24 * 3_600_000;
+/**
+ * How many labelled issues one poll reads. `gh issue list` has no `--paginate` flag — it follows pages itself up to
+ * `--limit` — so this bound is what keeps a repository with more than a hundred labelled issues (the lane's own
+ * backlog had 307 open issues and 79 intents on 2026-12-08) from truncating the candidates the owner is offered
+ * (rfcclub/anima#801 review).
+ */
+const ISSUE_POLL_LIMIT = 1000;
 
 /** What kind of candidate the owner is offered: an approved issue to unblock, or an intent to approve. */
 export type CandidateKind = "approved" | "intent";
@@ -124,7 +132,7 @@ export interface LaneStatusDeps {
   /** Labels read as approved and as a draft intent; defaults to the lane's own labels. */
   issueLabel?: string;
   intentLabel?: string;
-  /** An issue carrying this label is parked by the owner: never a candidate (`PARKED_LABEL` in the pipeline). */
+  /** An issue carrying this label is parked by the owner: never a candidate; defaults to the shared `PARKED_LABEL`. */
   parkedLabel?: string;
   now?: () => number;
 }
@@ -170,7 +178,9 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   const now = deps.now ?? Date.now;
   const issueLabel = deps.issueLabel ?? "orca:approved";
   const intentLabel = deps.intentLabel ?? "orca:intent";
-  const parkedLabel = deps.parkedLabel ?? "orca:backlog";
+  // The one shared default: the dispatcher and this read must never disagree on which label is parked
+  // (rfcclub/anima#801 review).
+  const parkedLabel = deps.parkedLabel ?? PARKED_LABEL;
 
   const works = store.listWorks();
   const slots = works.filter((work) => holdsSlot(store, work, now())).length;
@@ -184,7 +194,7 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
       let raw: string;
       try {
         raw = await gh(["issue", "list", "--repo", repo, "--state", "open", "--label", label,
-          "--json", "number,title,body,createdAt,labels", "--limit", "100"]);
+          "--json", "number,title,body,createdAt,labels", "--limit", String(ISSUE_POLL_LIMIT)]);
       } catch {
         // An unreadable poll is not an idle lane: nothing is claimed about what waits, and no idle event is written.
         polled = false;

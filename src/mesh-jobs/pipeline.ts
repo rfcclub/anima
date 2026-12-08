@@ -23,6 +23,7 @@ import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
+import { PARKED_LABEL } from "./labels";
 import { laneStatus } from "./lane-status";
 import { blockNumber } from "../work/block-raise";
 import { checkContinuation, type TreeRead } from "../work/stops";
@@ -30,8 +31,12 @@ import { checkContinuation, type TreeRead } from "../work/stops";
 const DAY_MS = 24 * 3_600_000;
 /** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
 const BACKLOG_IN_FLIGHT_LIMIT = 2;
-/** An approved issue that also carries this label is parked by the owner: no new work, no continuation, no re-dispatch. */
-export const PARKED_LABEL = "orca:backlog";
+/**
+ * An approved issue that also carries this label is parked by the owner: no new work, no continuation, no
+ * re-dispatch. The constant lives in `labels.ts` so the status read and the dispatcher cannot disagree on it; it is
+ * re-exported here for the callers that already import it from this module (rfcclub/anima#801 review).
+ */
+export { PARKED_LABEL };
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const LABEL = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$/;
 const ACTIVE_STATES: ReadonlySet<WorkState> = new Set(["queued", "running", "checkpointed", "in-review", "revising"]);

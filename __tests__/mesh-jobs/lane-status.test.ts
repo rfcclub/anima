@@ -7,7 +7,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -338,6 +338,40 @@ describe("the one-call status read", () => {
     expect(parsed).toMatchObject({ slots: 0, idle: true });
     expect(parsed.blocked[0]).toMatchObject({ issue: 9, reasonClass: "no-progress" });
     expect(parsed.candidates.map((candidate: { issue: number }) => candidate.issue)).toEqual([9, 11]);
+  });
+});
+
+describe("the poll reads the whole labelled set and the one shared parked label", () => {
+  test("the labelled poll is not cut at 100 issues", async () => {
+    // The lane reads a repository with more than three hundred open issues; a 100-row poll would truncate the
+    // candidates the owner is offered (rfcclub/anima#801 review).
+    const { gh, calls } = github([], []);
+    await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(calls).toHaveLength(2);
+    for (const args of calls) {
+      const limit = args[args.indexOf("--limit") + 1];
+      expect(Number(limit)).toBeGreaterThan(100);
+      // `gh issue list` has no `--paginate` flag: the page size is raised through `--limit`, which it follows itself.
+      expect(args).not.toContain("--paginate");
+    }
+  });
+
+  test("the default parked label is the constant the dispatcher reads", async () => {
+    // One constant for both readers: a change to it cannot leave the status read offering an issue the dispatcher
+    // would never start, so the status read names it and never its own copy of the value (rfcclub/anima#801 review).
+    const { PARKED_LABEL } = await import("../../src/mesh-jobs/labels");
+    expect(PARKED_LABEL).toBe("orca:backlog");
+    const { PARKED_LABEL: reExported } = await import("../../src/mesh-jobs/pipeline");
+    expect(reExported).toBe(PARKED_LABEL);
+    // A default of its own would drift from the constant unnoticed; the source may still explain itself in a comment.
+    const source = readFileSync(new URL("../../src/mesh-jobs/lane-status.ts", import.meta.url), "utf8");
+    const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+    expect(code).toContain('import { PARKED_LABEL } from "./labels";');
+    expect(code).not.toContain('"orca:backlog"');
+    // And the read still parks the default label.
+    const { gh } = github([issue(7, "body", ["orca:approved", "orca:backlog"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.candidates).toEqual([]);
   });
 });
 
