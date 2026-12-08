@@ -96,7 +96,7 @@ describe("loadPipelineConfig", () => {
     write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z" });
     expect(loadPipelineConfig(path)).toEqual({
       repos: ["rfcclub/anima"], reviewRepos: ["rfcclub/anima"], intervalMs: 300_000,
-      issueLabel: "orca:approved", intentLabel: "orca:intent",
+      issueLabel: "orca:approved", intentLabel: "orca:intent", parkedLabel: "orca:backlog",
       notBefore: Date.parse("2026-11-01T20:00:00Z"),
       maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3, maxStartRedispatch: 2,
     });
@@ -107,6 +107,13 @@ describe("loadPipelineConfig", () => {
     expect(loadPipelineConfig(path)!.maxStartRedispatch).toBe(0);
     write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", maxStartRedispatch: 11 });
     expect(errorOf(() => loadPipelineConfig(path))).toContain("maxStartRedispatch");
+  });
+
+  test("a custom parked label is parsed and invalid ones are refused", () => {
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", parkedLabel: "orca:parked" });
+    expect(loadPipelineConfig(path)!.parkedLabel).toBe("orca:parked");
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", parkedLabel: "bad label" });
+    expect(errorOf(() => loadPipelineConfig(path))).toContain("parkedLabel");
   });
 
   test("notBefore is required so a missing field cannot drain the backlog", () => {
@@ -217,6 +224,22 @@ describe("dispatchApprovedIssues", () => {
       now: () => 1_000,
     });
     expect(enqueued[0]!.eligible).toEqual([WORK.authorMeshId, "jade@anima"]);
+  });
+
+  test("a configured parked label keeps an approved issue from starting", async () => {
+    const enqueued: unknown[] = [];
+    const config = { ...CONFIG, parkedLabel: "orca:hold" };
+    const gh = async () => JSON.stringify([issue(7, "body", ["orca:approved", "orca:hold"]), issue(8, "other", ["orca:approved"])]);
+    const count = await dispatchApprovedIssues({
+      config, work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
+      gh, log: () => {}, now: () => 1_000,
+    });
+    // Only the issue the custom label does not park starts; the default label would have let both through.
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({ target: { number: 8 } });
   });
 
   test("skips an issue whose work is still active", async () => {

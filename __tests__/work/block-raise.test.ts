@@ -110,15 +110,43 @@ describe("raising a blocked work", () => {
   test("a failed send is retried with the same message ID, not recorded as raised twice", async () => {
     blocked("no progress in 3 revise rounds", HEAD1);
     const sent: Array<{ target: string; text: string; messageId?: string }> = [];
-    const failing = raiseDeps(sent, async () => { throw new Error("mesh down"); });
+    let clock = 1_000_000;
+    const failing = { ...raiseDeps(sent, async () => { throw new Error("mesh down"); }), now: () => clock };
     expect(await raiseBlockedWorks(failing)).toBe(0);
     expect(sent).toHaveLength(0);
     expect(raises().filter((event) => event.kind === "block-raise-delivered")).toHaveLength(0);
-    expect(await raiseBlockedWorks(raiseDeps(sent))).toBe(1);
+    // The retry waits out the backoff of the failed send, then reuses the same message ID.
+    clock += 61_000;
+    expect(await raiseBlockedWorks({ ...raiseDeps(sent), now: () => clock })).toBe(1);
     expect(sent).toHaveLength(1);
     const recorded = raises().find((event) => event.kind === "block-raised")!;
     expect(sent[0]!.messageId).toBe(`block-raise:${workId}@${HEAD1}:no-progress:1`);
     expect(recorded.detail).toMatchObject({ reasonClass: "no-progress", head: HEAD1 });
+  });
+
+  test("a send failure is recorded, and a prolonged outage is not retried on every poll", async () => {
+    blocked("no progress in 3 revise rounds", HEAD1);
+    let clock = 1_000_000;
+    let attempts = 0;
+    const failing = {
+      store, ownerMeshId: "loop@anima", log: () => {}, now: () => clock, retryBackoffMs: 60_000,
+      contact: async () => { attempts += 1; throw new Error("mesh down"); },
+    };
+    expect(await raiseBlockedWorks(failing)).toBe(0);
+    expect(attempts).toBe(1);
+    // The failed attempt is recorded, so a mesh outage is a bounded retry and not a send on every poll.
+    expect(raises().filter((event) => event.kind === "block-raise-failed")).toHaveLength(1);
+    clock += 30_000;
+    expect(await raiseBlockedWorks(failing)).toBe(0);
+    expect(attempts).toBe(1);
+    // Once the backoff has passed the notice is retried, and it is still the same block.
+    clock += 31_000;
+    const sent: Array<{ target: string; text: string; messageId?: string }> = [];
+    const deps = raiseDeps(sent);
+    expect(await raiseBlockedWorks({ ...deps, now: () => clock, retryBackoffMs: 60_000 })).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.messageId).toBe(`block-raise:${workId}@${HEAD1}:no-progress:1`);
+    expect(raises().filter((event) => event.kind === "block-raise-failed")).toHaveLength(1);
   });
 
   test("a later block for another head is new information and is raised", async () => {

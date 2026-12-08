@@ -137,7 +137,7 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
         try {
           const status = await laneStatus({
             store, repos: pipeline.repos, gh: spawnGh(),
-            issueLabel: pipeline.issueLabel, intentLabel: pipeline.intentLabel,
+            issueLabel: pipeline.issueLabel, intentLabel: pipeline.intentLabel, parkedLabel: pipeline.parkedLabel,
           });
           process.stdout.write(`${formatLaneStatus(status)}\n`);
         } finally {

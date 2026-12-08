@@ -201,6 +201,21 @@ describe("the status read reports the current block and the current approval", (
     expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(0);
   });
 
+  test("a configured parked label keeps an issue out of the candidate list", async () => {
+    // The pipeline config may name another parked label; the status read must use that one, not the default, or a
+    // parked issue leaks into the candidates the owner is offered (rfcclub/anima#801 review).
+    const { gh } = github(
+      [issue(7, "body", ["orca:approved", "orca:hold"])],
+      [issue(8, FULL_INTENT, ["orca:intent", "orca:hold"]), issue(9, FULL_INTENT, ["orca:intent"])],
+    );
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, parkedLabel: "orca:hold" });
+    expect(status.candidates.map((candidate) => candidate.issue)).toEqual([9]);
+    // The default label is not parked when the config names another one.
+    const other = github([issue(7, "body", ["orca:approved", "orca:backlog"])], []);
+    const withHold = await laneStatus({ store, repos: ["rfcclub/anima"], gh: other.gh, parkedLabel: "orca:hold" });
+    expect(withHold.candidates.map((candidate) => candidate.issue)).toEqual([7]);
+  });
+
   test("an approved issue whose current work exists is not waiting to start", async () => {
     blockedWork("no progress in 3 revise rounds", 7, "body");
     const { gh } = github([issue(7, "body", ["orca:approved"])], []);
@@ -255,6 +270,32 @@ describe("the pipeline records an idle lane without starting anything", () => {
     expect(enqueued).toHaveLength(0);
     const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
     expect(status.candidates.map((candidate) => candidate.issue)).toEqual([11]);
+  });
+});
+
+describe("the pipeline records the lane with the configured parked label", () => {
+  test("the automatic status read parks the label the config names, not the default", async () => {
+    // The pipeline config names another parked label: the automatic idle record must read it, or a parked issue is
+    // counted as waiting and the lane never records the idle it is in (rfcclub/anima#801 review).
+    const enqueued: Array<Record<string, unknown>> = [];
+    const gh = async (args: string[]) => JSON.stringify(args.includes("orca:approved")
+      ? [issue(7, "body", ["orca:approved", "orca:hold"])]
+      : []);
+    const { recordLaneStatus } = await import("../../src/mesh-jobs/pipeline");
+    await recordLaneStatus({
+      config: { repos: ["rfcclub/anima"], reviewRepos: [], intervalMs: 300_000, issueLabel: "orca:approved",
+        intentLabel: "orca:intent", parkedLabel: "orca:hold", notBefore: 0,
+        maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3 },
+      work: { author: "finn", authorMeshId: "finn@anima", enqueuer: "finn", base: "master", reviewers: [] } as never,
+      store: store as never,
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1" } as never; } },
+      gh, log: () => {},
+    } as never);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
+    expect(enqueued).toHaveLength(0);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, parkedLabel: "orca:hold" });
+    expect(status.idle).toBe(true);
+    expect(status.candidates).toEqual([]);
   });
 });
 

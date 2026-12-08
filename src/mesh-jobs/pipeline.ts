@@ -44,6 +44,8 @@ export interface PipelineConfig {
   issueLabel: string;
   /** Label that marks a draft intent awaiting review. */
   intentLabel: string;
+  /** Label that parks an issue for the owner; defaults to `PARKED_LABEL` (rfcclub/anima#801). */
+  parkedLabel?: string;
   /** Only issues and PRs created at or after this instant (ms). Required so a missing field cannot drain a backlog. */
   notBefore: number;
   /** Maximum number of start-work jobs enqueued in one poll. */
@@ -74,7 +76,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
     throw new Error("pipeline config must contain valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("pipeline config must be an object");
-  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
+  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "intentLabel", "parkedLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) throw new Error(`pipeline config: unknown field ${key}`);
 
   if (!Array.isArray(raw.repos) || raw.repos.length === 0) throw new Error("pipeline config: repos must be a non-empty array");
@@ -103,6 +105,9 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   const intentLabel = raw.intentLabel === undefined ? "orca:intent" : raw.intentLabel;
   if (typeof intentLabel !== "string" || !LABEL.test(intentLabel)) throw new Error("pipeline config: invalid intentLabel");
 
+  const parkedLabel = raw.parkedLabel === undefined ? PARKED_LABEL : raw.parkedLabel;
+  if (typeof parkedLabel !== "string" || !LABEL.test(parkedLabel)) throw new Error("pipeline config: invalid parkedLabel");
+
   if (raw.notBefore === undefined) throw new Error("pipeline config: notBefore is required");
   const parsedNotBefore = typeof raw.notBefore === "string" ? Date.parse(raw.notBefore) : Number.NaN;
   if (!Number.isFinite(parsedNotBefore)) throw new Error("pipeline config: notBefore must be an ISO timestamp");
@@ -127,7 +132,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   }
 
   return {
-    repos, reviewRepos, intervalMs, issueLabel, intentLabel, notBefore,
+    repos, reviewRepos, intervalMs, issueLabel, intentLabel, parkedLabel, notBefore,
     maxPerPoll, maxIntentPerPoll, maxReviewPerPoll, maxStartRedispatch,
   };
 }
@@ -301,6 +306,7 @@ export async function recordLaneStatus(deps: IssueDispatchDeps): Promise<void> {
     await laneStatus({
       store,
       repos: deps.config.repos, gh: deps.gh, issueLabel: deps.config.issueLabel, intentLabel: deps.config.intentLabel,
+      parkedLabel: deps.config.parkedLabel ?? PARKED_LABEL,
       ...(deps.now ? { now: deps.now } : {}),
     });
   } catch (error) {
@@ -370,7 +376,9 @@ async function recoverQueuedWork(
 }
 
 /** Confirm a blocked issue is still approved, not parked, and has no merged closing PR. Any incomplete response fails closed. */
-async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, digest: string, label: string): Promise<boolean> {
+async function issueStillNeedsWork(
+  gh: GhRunner, repo: string, issue: number, digest: string, label: string, parkedLabel: string,
+): Promise<boolean> {
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){state body labels(first:100){nodes{name} pageInfo{hasNextPage}} closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
   try {
@@ -384,7 +392,7 @@ async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, di
     const prs = current?.closedByPullRequestsReferences;
     return !parsed.errors && current?.state === "OPEN" && typeof current.body === "string" && issueDigest(current.body) === digest &&
       Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false && labels.nodes.some((entry) => entry.name === label) &&
-      !labels.nodes.some((entry) => entry.name === PARKED_LABEL) &&
+      !labels.nodes.some((entry) => entry.name === parkedLabel) &&
       Array.isArray(prs?.nodes) && prs.pageInfo?.hasNextPage === false && prs.nodes.every((entry) => entry.merged === false);
   } catch {
     return false;
@@ -523,7 +531,7 @@ async function recoverCheckpointedWork(
       const current = await mesh.getJob(currentId);
       if (current.id !== currentId || !(await startJobIsDead(mesh, current, authorMeshId))) return false;
       // Every replacement enqueue rechecks the issue, including a retry after an allowance was already granted.
-      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel))) return false;
+      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.parkedLabel ?? PARKED_LABEL))) return false;
       if (!unchanged(fresh())) return false;
       const competing = store.listWorks().some((candidate) => candidate.workId !== record.workId &&
         candidate.repo.toLowerCase() === repo.toLowerCase() && candidate.issue === issue && ACTIVE_STATES.has(candidate.state));
@@ -585,7 +593,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       issues = (JSON.parse(raw) as GitHubIssue[]).filter((issue) =>
         Number.isInteger(issue?.number) && issue.number > 0
         && (issue.labels ?? []).some((label) => label?.name === config.issueLabel)
-        && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
+        && !(issue.labels ?? []).some((label) => label?.name === (config.parkedLabel ?? PARKED_LABEL))
         && (config.notBefore === undefined
           || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore)));
     } catch {

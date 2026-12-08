@@ -267,6 +267,8 @@ export class Reconciler {
         store: this.deps.store,
         ownerMeshId: this.deps.ownerMeshId,
         ...(this.deps.contact ? { contact: this.deps.contact } : {}),
+        now: () => this.now(),
+        retryBackoffMs: this.deps.config.retryBackoffMs,
         log: (level, message, fields) => this.log(level, message, fields),
       });
     } catch (error) {
