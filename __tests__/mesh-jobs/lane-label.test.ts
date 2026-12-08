@@ -57,7 +57,15 @@ async function poll(config: PipelineConfig, listed: unknown[]) {
     config, work: WORK,
     store: { listWorks: () => [] },
     mesh: { enqueue: async (input) => { enqueued.push(input); return { id: `job-${enqueued.length}`, state: "queued", createdAt: Date.now() } as never; } },
-    gh: async (args) => { calls.push(args); return JSON.stringify(listed); },
+    gh: async (args) => {
+      calls.push(args);
+      // The dispatcher re-reads one issue's labels right before the first enqueue (fail closed when unreadable).
+      if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) {
+        const number = Number(args[1]!.split("/").pop());
+        return JSON.stringify((listed.find((entry) => entry.number === number)?.labels ?? []).map((label) => label.name));
+      }
+      return JSON.stringify(listed);
+    },
     log: () => {},
     now: () => 1_000,
   });
