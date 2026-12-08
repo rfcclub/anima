@@ -232,6 +232,14 @@ function toStop(r: Row): StopRecord {
   };
 }
 
+/** One lane-level event (rfcclub/anima#801): `idle` while no work holds a slot and no approved issue waits. */
+export interface LaneEvent {
+  seq: number;
+  at: string;
+  kind: string;
+  detail: unknown;
+}
+
 export type RereviewNoticeKind = "review" | "offer" | "owner";
 
 export interface RereviewJobRecord {
@@ -266,6 +274,25 @@ export const LIMIT_BLOCK_REASON = /^(?:execution time limit reached|sessions exh
 
 /** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
 export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
+
+/** The block a stored retry event answers, or null when it carries none (rfcclub/anima#801). */
+export function retryBlockOf(detail: unknown): number | null {
+  const block = (detail as { block?: unknown } | null)?.block;
+  return typeof block === "number" && Number.isSafeInteger(block) ? block : null;
+}
+
+/**
+ * Whether a stored work is approved for the digest being dispatched. The dispatch digest is the 12 hex `issueDigest`;
+ * a stored digest may be longer or differ in case, so its 12-char prefix, compared without regard to case, is the one
+ * comparison every reader shares: the store, the lane read and the dispatcher (rfcclub/anima#801 review).
+ */
+export function sameApprovalDigest(stored: string, digest: string): boolean {
+  return stored.toLowerCase().slice(0, 12) === digest.toLowerCase().slice(0, 12);
+}
+
+function sameApproval(work: WorkRecord, digest: string): boolean {
+  return sameApprovalDigest(work.approvedDigest, digest);
+}
 
 /** Records the no-progress block with the reason the reconciler recognizes (rfcclub/anima#712). */
 export function noProgressReason(maxStalledRounds: number): string {
@@ -426,6 +453,15 @@ export class WorkStore {
       // Rows written before this column existed were recorded at the moment they were sent.
       this.db.run("UPDATE rereview_notices SET delivered_at = sent_at");
     }
+    // Lane-level events (rfcclub/anima#801): the lane records that it was idle so the next poll stays quiet.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS lane_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        at TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        detail_json TEXT NOT NULL
+      )
+    `);
     // One row per review job that was handed to the mesh, so a later tick can tell whether a reviewer claimed it.
     // `offered_at` is the moment one other reviewer was offered it (null until then); `no_alternate` says the pool
     // had nobody left to offer it to, which keeps the owner deadline running.
@@ -525,6 +561,57 @@ export class WorkStore {
     const reason = state === "blocked" ? (blockedReason ?? "blocked") : null;
     this.db.run("UPDATE works SET state = ?, blocked_reason = ?, updated_at = ? WHERE work_id = ?", [state, reason, this.stamp(), workId]);
     this.writeEvent(workId, "state", { state, reason });
+  }
+
+  /**
+   * Record, durably and before anything moves, that the current block of this work is to be retried with another
+   * configured author (rfcclub/anima#801). The work itself is unchanged: a retry whose send fails leaves the work
+   * blocked and the request on record, so the next poll resumes the same transfer instead of stranding the work as
+   * `queued` with a spent session. The request is keyed by the block it answers, so one block is one transfer.
+   *
+   * The work's approval digest must be the one being dispatched: a block of an older approval text (the issue was
+   * edited and approved again) is not transferred, and the fresh approval starts on its own (rfcclub/anima#801 review).
+   */
+  requestNoProgressRetry(input: { workId: string; reason: string; author: string; block: number; digest: string }): WorkRecord | null {
+    return this.db.transaction((): WorkRecord | null => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "blocked" || work.blockedReason !== input.reason) return null;
+      if (!sameApproval(work, input.digest)) return null;
+      if (work.prNumber !== null || work.author === input.author) return null;
+      const events = this.listEvents(work.workId);
+      if (events.some((event) => event.kind === "no-progress-retry-requested" && retryBlockOf(event.detail) === input.block)) return work;
+      this.writeEvent(work.workId, "no-progress-retry-requested", {
+        block: input.block, author: input.author, previousAuthor: work.author, reason: input.reason, head: work.prHead,
+      });
+      return this.mustGet(work.workId);
+    }).immediate();
+  }
+
+  /**
+   * Commit the transfer recorded by `requestNoProgressRetry`, once the replacement start job was accepted: the work
+   * moves to the other author and is queued again, and the transfer is recorded as dispatched. The replacement job is
+   * stored as the work's start job in the same write, so start-job recovery observes the accepted retry rather than
+   * the approval's original job (rfcclub/anima#801 review). A work that moved on (another state, another block,
+   * another author) is left alone.
+   */
+  completeNoProgressRetry(input: { workId: string; block: number; author: string; reason: string; digest: string; jobId: string }): WorkRecord | null {
+    return this.db.transaction((): WorkRecord | null => {
+      const work = this.getWork(input.workId);
+      const events = this.listEvents(input.workId);
+      const requested = events.filter((event) => event.kind === "no-progress-retry-requested" &&
+        retryBlockOf(event.detail) === input.block).at(-1);
+      if (!requested || (requested.detail as { author?: unknown }).author !== input.author) return null;
+      if (!work || work.state !== "blocked" || work.blockedReason !== input.reason || work.author === input.author) return null;
+      if (!sameApproval(work, input.digest)) return null;
+      // The retry job replaces the approval's original job: recovery must observe the job that was just accepted.
+      if (input.jobId.trim() === "") return null;
+      this.db.run("UPDATE works SET author = ?, state = 'queued', blocked_reason = NULL, start_job_id = ?, updated_at = ? WHERE work_id = ?",
+        [input.author, input.jobId, this.stamp(), work.workId]);
+      this.writeEvent(work.workId, "no-progress-retry", {
+        block: input.block, author: input.author, previousAuthor: work.author, reason: input.reason, head: work.prHead, jobId: input.jobId,
+      });
+      return this.mustGet(work.workId);
+    }).immediate();
   }
 
   /** Blocks a work that is not already finished or blocked; keeps an earlier blocked reason. */
@@ -1377,6 +1464,26 @@ export class WorkStore {
   /** The escalation for this job is over: claimed, told to the owner, or unreadable. */
   finishRereviewJob(jobId: string): void {
     this.db.run("UPDATE rereview_jobs SET finished = 1 WHERE job_id = ?", [jobId]);
+  }
+
+  // ---- lane events (rfcclub/anima#801) -----------------------------------------
+
+  /**
+   * A lane-level record that belongs to no single work: the lane was idle with no work holding a slot and no approved
+   * issue waiting. Recorded so a second poll in the same idle period writes nothing.
+   */
+  appendLaneEvent(kind: string, detail: unknown = {}): void {
+    this.db.run("INSERT INTO lane_events (at, kind, detail_json) VALUES (?, ?, ?)", [this.stamp(), kind, JSON.stringify(redact(detail))]);
+  }
+
+  listLaneEvents(): LaneEvent[] {
+    return (this.db.query("SELECT * FROM lane_events ORDER BY seq").all() as Row[]).map((r) => ({
+      seq: r.seq as number, at: r.at as string, kind: r.kind as string, detail: JSON.parse(r.detail_json as string),
+    }));
+  }
+
+  latestLaneEvent(): LaneEvent | null {
+    return this.listLaneEvents().at(-1) ?? null;
   }
 
   listEvents(workId: string): WorkEvent[] {

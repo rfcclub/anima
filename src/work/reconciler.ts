@@ -20,6 +20,7 @@ import { checkRecoveryCheckpoint } from "./recover";
 import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type OutboxEntry, type WorkRecord, type WorkStore } from "./store";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
+import { raiseBlockedWorks } from "./block-raise";
 
 /** Above start-work jobs (-10): a pull request that is waiting for its author is finished before new work starts. */
 /**
@@ -252,7 +253,25 @@ export class Reconciler {
       }
     }
     await this.runOutbox();
+    await this.raiseBlocks();
     await this.escalateUnclaimedReviews();
+  }
+
+  /**
+   * Every block raises once (rfcclub/anima#801): the owner is told, with the reason class and one proposed unblock
+   * action. The notice is recorded, so the same reason on the same head is never raised again.
+   */
+  private async raiseBlocks(): Promise<void> {
+    try {
+      await raiseBlockedWorks({
+        store: this.deps.store,
+        ownerMeshId: this.deps.ownerMeshId,
+        ...(this.deps.contact ? { contact: this.deps.contact } : {}),
+        log: (level, message, fields) => this.log(level, message, fields),
+      });
+    } catch (error) {
+      this.log("error", "block raise failed", { error: errorText(error) });
+    }
   }
 
   private async observe(work: WorkRecord): Promise<void> {

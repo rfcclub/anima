@@ -1,0 +1,300 @@
+/**
+ * The lane always has something to do (rfcclub/anima#801). When no work holds a slot and no approved issue is
+ * waiting, the lane records one `idle` event and offers the owner a candidate list: approved issues whose block is
+ * retry-eligible first, then intents that already carry every required section, oldest first. One read returns the
+ * slots, the blocked works with their raise status, and the candidates. Nothing here starts a work on an issue that
+ * is not approved.
+ */
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { loadWorkConfig } from "../../src/work/config";
+import { WorkStore } from "../../src/work/store";
+import { issueDigest12 } from "../../src/work/approval";
+import { formatLaneStatus, hasIntentSections, laneFingerprint, laneStatus, retryEligible } from "../../src/mesh-jobs/lane-status";
+import { currentBlockRaiseKey } from "../../src/work/block-raise";
+
+let dir: string;
+let store: WorkStore;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "lane-status-"));
+  store = WorkStore.open(":memory:", { rootBase: dir });
+});
+afterEach(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+const FULL_INTENT = [
+  "## Problem",
+  "Something waits for a person.",
+  "## Desired Outcome",
+  "The lane always has something to do.",
+  "## Non-Goals",
+  "Approving intents automatically.",
+].join("\n");
+
+function issue(number: number, body: string | null, labels: string[], createdAt = "2026-11-01T00:00:00Z") {
+  return { number, title: `issue ${number}`, body, createdAt, labels: labels.map((name) => ({ name })) };
+}
+
+/** The `gh issue list` answer for the approved poll, then for the intent poll. */
+function github(approved: unknown[], intents: unknown[]) {
+  const calls: string[][] = [];
+  const gh = async (args: string[]) => {
+    calls.push(args);
+    return JSON.stringify(args.includes("orca:approved") ? approved : intents);
+  };
+  return { gh, calls };
+}
+
+/** A blocked work for the approval of `body`: the digest is the one dispatch would use for that issue text. */
+function blockedWork(reason: string, issueNumber = 7, body = "body"): void {
+  const work = store.createWork({ repo: "rfcclub/anima", issue: issueNumber, approvedDigest: issueDigest12(body), config: loadWorkConfig({}) }).work;
+  store.setState(work.workId, "blocked", reason);
+}
+
+describe("required intent sections", () => {
+  test("an intent with Problem, Desired Outcome and Non-Goals is complete", () => {
+    expect(hasIntentSections(FULL_INTENT)).toBe(true);
+  });
+
+  test("an empty body or a missing section is not complete", () => {
+    expect(hasIntentSections(null)).toBe(false);
+    expect(hasIntentSections("")).toBe(false);
+    expect(hasIntentSections(FULL_INTENT.replace("## Non-Goals", "## Notes"))).toBe(false);
+  });
+
+  test("headings are matched without regard to case or the wording of one document", () => {
+    expect(hasIntentSections("## Problem\nx\n## Desired outcome\ny\n## Non-goals\nz")).toBe(true);
+    expect(hasIntentSections("## Problem\nx\n## Outcome and scope\ny\n## Non-goals and limits\nz")).toBe(true);
+  });
+});
+
+describe("retry eligibility", () => {
+  test("only a limit, no-progress or expired-start block may be retried automatically", () => {
+    expect(retryEligible("limit")).toBe(true);
+    expect(retryEligible("no-progress")).toBe(true);
+    expect(retryEligible("start-expired")).toBe(true);
+    for (const cls of ["approval-changed", "actor-mismatch", "fallback-head", "operator", "other"] as const) {
+      expect(retryEligible(cls)).toBe(false);
+    }
+  });
+});
+
+describe("lane status", () => {
+  test("only blocked works and intents: one idle event, with the candidates oldest first", async () => {
+    // Its work is blocked, so no approved issue is waiting to start: the lane is idle and offers what the owner can
+    // approve from (the blocked work's own issue first, then the complete intents).
+    blockedWork("no progress in 3 revise rounds", 9);
+    const { gh, calls } = github(
+      [issue(9, "body", ["orca:approved"], "2026-11-03T00:00:00Z")],
+      [
+        issue(12, FULL_INTENT, ["orca:intent"], "2026-11-05T00:00:00Z"),
+        issue(11, FULL_INTENT, ["orca:intent"], "2026-11-04T00:00:00Z"),
+        issue(13, "## Problem\nonly a problem", ["orca:intent"], "2026-11-02T00:00:00Z"),
+      ],
+    );
+    const first = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(first.idle).toBe(true);
+    expect(first.candidates.map((candidate) => candidate.issue)).toEqual([9, 11, 12]);
+    expect(first.candidates[0]!.kind).toBe("approved");
+    expect(first.candidates.slice(1).every((candidate) => candidate.kind === "intent")).toBe(true);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
+    // Every candidate is an offer to the owner, never a start.
+    expect(first.slots).toBe(0);
+
+    await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
+    expect(calls.length).toBe(4);
+  });
+
+  test("a blocked work is listed with its class and raise status, and its approved issue is a candidate", async () => {
+    blockedWork("no progress in 3 revise rounds", 7, "blocked body");
+    const { gh } = github(
+      [issue(7, "blocked body", ["orca:approved"])],
+      [issue(21, FULL_INTENT, ["orca:intent"]), issue(22, FULL_INTENT, ["orca:intent", "orca:backlog"])],
+    );
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    // No work holds a slot and no approved issue waits to start: the lane is idle, and the read still lists everything.
+    expect(status.idle).toBe(true);
+    expect(status.blocked).toHaveLength(1);
+    expect(status.blocked[0]).toMatchObject({ issue: 7, reasonClass: "no-progress", raised: "not-yet" });
+    expect(status.candidates.map((candidate) => candidate.issue)).toEqual([7, 21]);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
+  });
+
+  test("approved candidates are ordered by age, whatever order the poll returns them in", async () => {
+    // Two blocked, retry-eligible works and one unattempted approval, all returned newest first by GitHub.
+    blockedWork("no progress in 3 revise rounds", 16, "body 16");
+    blockedWork("no progress in 3 revise rounds", 15, "body 15");
+    const { gh } = github(
+      [
+        issue(16, "body 16", ["orca:approved"], "2026-11-06T00:00:00Z"),
+        issue(17, "body 17", ["orca:approved"], "2026-11-03T00:00:00Z"),
+        issue(15, "body 15", ["orca:approved"], "2026-11-02T00:00:00Z"),
+      ],
+      [],
+    );
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.candidates.map((candidate) => candidate.issue)).toEqual([15, 17, 16]);
+    expect(status.candidates.map((candidate) => candidate.kind)).toEqual(["approved", "approved", "approved"]);
+  });
+
+  test("a work holding a slot means the lane is not idle", async () => {
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 8, approvedDigest: "d2d2d2d2d2d2", config: loadWorkConfig({}) }).work;
+    store.setState(work.workId, "running");
+    const { gh } = github([], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.slots).toBe(1);
+    expect(status.idle).toBe(false);
+    expect(store.listLaneEvents()).toHaveLength(0);
+  });
+
+  test("a failed poll is not read as an idle lane", async () => {
+    const gh = async () => { throw new Error("gh failed"); };
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.idle).toBe(false);
+    expect(store.listLaneEvents()).toHaveLength(0);
+  });
+});
+
+describe("the status read reports the current block and the current approval", () => {
+  test("a second block that has not been delivered is not reported as delivered", async () => {
+    blockedWork("no progress in 3 revise rounds", 7);
+    const work = store.listWorks()[0]!;
+    // The first block was raised and delivered; the work then ran again and blocked the same way.
+    store.appendEvent(work.workId, "block-raise-delivered", {
+      key: currentBlockRaiseKey({ workId: work.workId, prHead: null, blockedReason: work.blockedReason }, store.listEvents(work.workId)),
+    });
+    store.setState(work.workId, "running");
+    store.setState(work.workId, "blocked", "no progress in 3 revise rounds");
+    const { gh } = github([issue(7, "body", ["orca:approved"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    // The current block is a different episode: its own raise has not gone out.
+    expect(status.blocked[0]).toMatchObject({ issue: 7, raised: "not-yet" });
+  });
+
+  test("an edited, re-approved issue waits to start instead of hiding behind the old work", async () => {
+    // The work belongs to the older text; the issue has since been edited and approved again.
+    blockedWork("no progress in 3 revise rounds", 7, "the old body");
+    const { gh } = github([issue(7, "the new body", ["orca:approved"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.idle).toBe(false);
+    expect(status.candidates.map((candidate) => candidate.issue)).toContain(7);
+    // The old block answers the older approval: the fresh approval is not offered as its retry, but as unattempted
+    // (rfcclub/anima#801 review).
+    expect(status.candidates.find((candidate) => candidate.issue === 7)!.reason).toBe("unattempted");
+    expect(status.blocked[0]).toMatchObject({ issue: 7, reasonClass: "no-progress" });
+  });
+
+  test("an issue labelled both approved and intent still waits to start as an approved issue", async () => {
+    // The approval label wins: the issue is dispatchable now, so it must not be hidden behind the intent draft poll
+    // (rfcclub/anima#801 review).
+    const { gh } = github([issue(7, "body", ["orca:intent", "orca:approved"])], [issue(7, "body", ["orca:intent", "orca:approved"])]);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.idle).toBe(false);
+    // It is offered once, as the approved start it is, never as an intent to approve.
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.kind, candidate.reason]))
+      .toEqual([[7, "approved", "unattempted"]]);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(0);
+  });
+
+  test("an approved issue whose current work exists is not waiting to start", async () => {
+    blockedWork("no progress in 3 revise rounds", 7, "body");
+    const { gh } = github([issue(7, "body", ["orca:approved"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.idle).toBe(true);
+  });
+});
+
+describe("an issue the poll returns without a body", () => {
+  test("a null or empty body is read as no text instead of failing the status read", async () => {
+    // GitHub returns a null body for an issue created without one: the read must not crash on it.
+    blockedWork("no progress in 3 revise rounds", 7, "");
+    const { gh } = github(
+      [issue(7, null, ["orca:approved"]), issue(8, null, ["orca:approved"])],
+      [issue(21, null, ["orca:intent"])],
+    );
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    // The blocked work's approval is the empty body, so it is a retry candidate; issue 8 has no work and waits.
+    expect(status.blocked.map((work) => work.issue)).toEqual([7]);
+    expect(status.candidates.map((candidate) => candidate.issue)).toEqual([7, 8]);
+    expect(status.candidates.find((candidate) => candidate.issue === 8)!.reason).toBe("unattempted");
+  });
+});
+
+describe("the idle record carries a canonical string", () => {
+  test("the fingerprint is built from validated candidates only, sorted", () => {
+    expect(laneFingerprint([
+      { repo: "z/repo", issue: 2 }, { repo: "a/repo", issue: 5 }, { repo: "A/Repo", issue: 1 },
+    ])).toBe("a/repo#1,a/repo#5,z/repo#2");
+    // A row that is not of the expected shape is left out rather than written as free text.
+    expect(laneFingerprint([{ repo: "not a repo\n{}", issue: 1 }])).toBe("");
+  });
+});
+
+describe("the pipeline records an idle lane without starting anything", () => {
+  test("a blocked work plus a complete intent records idle and enqueues no job", async () => {
+    blockedWork("no progress in 3 revise rounds", 9);
+    const enqueued: Array<Record<string, unknown>> = [];
+    const gh = async (args: string[]) => JSON.stringify(args.includes("orca:approved")
+      ? []
+      : [issue(11, FULL_INTENT, ["orca:intent"], "2026-11-04T00:00:00Z")]);
+    const { recordLaneStatus } = await import("../../src/mesh-jobs/pipeline");
+    await recordLaneStatus({
+      config: { repos: ["rfcclub/anima"], reviewRepos: [], intervalMs: 300_000, issueLabel: "orca:approved",
+        intentLabel: "orca:intent", notBefore: 0, maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3 },
+      work: { author: "finn", authorMeshId: "finn@anima", enqueuer: "finn", base: "master", reviewers: [] } as never,
+      store: store as never,
+      mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1" } as never; } },
+      gh, log: () => {},
+    });
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
+    expect(enqueued).toHaveLength(0);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(status.candidates.map((candidate) => candidate.issue)).toEqual([11]);
+  });
+});
+
+describe("the one-call status read", () => {
+  test("one line carries the slots, the blocked works with their raise status and the candidates", async () => {
+    blockedWork("no progress in 3 revise rounds", 9);
+    const { gh } = github([issue(9, "body", ["orca:approved"])], [issue(11, FULL_INTENT, ["orca:intent"])]);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    const line = formatLaneStatus(status);
+    expect(line.includes("\n")).toBe(false);
+    const parsed = JSON.parse(line);
+    expect(parsed).toMatchObject({ slots: 0, idle: true });
+    expect(parsed.blocked[0]).toMatchObject({ issue: 9, reasonClass: "no-progress" });
+    expect(parsed.candidates.map((candidate: { issue: number }) => candidate.issue)).toEqual([9, 11]);
+  });
+});
+
+describe("an idle stretch is a stretch, not the last fingerprint", () => {
+  test("leaving idle and idling again with the same candidates records a new idle event", async () => {
+    blockedWork("no progress in 3 revise rounds", 9);
+    const { gh } = github([issue(9, "body", ["orca:approved"])], []);
+    const first = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(first.idle).toBe(true);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
+
+    // The lane becomes active: a work holds a slot. The exit from the idle stretch is recorded.
+    const running = store.createWork({ repo: "rfcclub/anima", issue: 10, approvedDigest: "d3d3d3d3d3d3", config: loadWorkConfig({}) }).work;
+    store.setState(running.workId, "running");
+    const active = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(active.idle).toBe(false);
+    expect(store.listLaneEvents().map((event) => event.kind)).toEqual(["idle", "idle-end"]);
+
+    // Still active on a second poll: nothing more is written for the same stretch.
+    await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(store.listLaneEvents().map((event) => event.kind)).toEqual(["idle", "idle-end"]);
+
+    // The work ends and the lane is idle again with the same candidates: this is a new stretch, so a new record.
+    store.setState(running.workId, "blocked", "operator stopped it");
+    const again = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    expect(again.idle).toBe(true);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(2);
+  });
+});

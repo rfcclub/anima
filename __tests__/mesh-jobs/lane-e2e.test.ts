@@ -1,0 +1,104 @@
+/**
+ * The lane always has something to do (rfcclub/anima#801), end to end: a lane whose only work is blocked raises that
+ * block once, records one `idle` event and lists the candidates; then a newly approved issue arrives and starts on the
+ * next poll with no operator action. No path starts a work on an issue that is not approved.
+ */
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { dispatchApprovedIssues, issueDigest, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
+import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
+import { laneStatus } from "../../src/mesh-jobs/lane-status";
+import { raiseBlockedWorks } from "../../src/work/block-raise";
+import { loadWorkConfig } from "../../src/work/config";
+import { WorkStore } from "../../src/work/store";
+
+const config: PipelineConfig = {
+  repos: ["example/repo"], reviewRepos: ["example/repo"], intervalMs: 300_000,
+  issueLabel: "orca:approved", intentLabel: "orca:intent", notBefore: 0,
+  maxPerPoll: 3, maxIntentPerPoll: 1, maxReviewPerPoll: 1,
+};
+const workConfig = { author: "worker", authorMeshId: "worker@mesh", enqueuer: "worker", base: "master", reviewers: [] } as unknown as MeshJobsWorkConfig;
+
+let root: string;
+let store: WorkStore;
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "lane-e2e-"));
+  store = WorkStore.open(":memory:", { rootBase: root });
+});
+afterEach(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
+
+const FULL_INTENT = "## Problem\nx\n## Desired Outcome\ny\n## Non-Goals\nz";
+const approvedBody = "approved issue";
+
+/** An approved issue list (`orca:approved`) and an intent list (`orca:intent`) the poll can be re-fed. */
+function feed(state: { approved: unknown[]; intents: unknown[] }) {
+  const enqueued: Array<Record<string, unknown>> = [];
+  const gh = async (args: string[]) => JSON.stringify(args.includes("orca:approved") ? state.approved : state.intents);
+  const gated = async () => JSON.stringify({ data: { repository: { issue: { state: "OPEN", body: approvedBody,
+    labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
+    closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
+  const ghDispatch = async (args: string[]) => (args[0] === "issue" ? gh(args) : gated());
+  const mesh = {
+    async enqueue(input: Record<string, unknown>) {
+      enqueued.push(input);
+      return { id: `job-${enqueued.length}`, state: "queued", createdAt: 1000 } as never;
+    },
+    async getJob(id: string) { return { id, state: "expired", claims: [], eligible: ["worker@mesh"] } as never; },
+  };
+  return { enqueued, gh, ghDispatch, mesh };
+}
+
+const issue = (number: number, body: string, label: string, createdAt = "2026-11-01T00:00:00Z") =>
+  ({ number, title: `issue ${number}`, body, createdAt, labels: [{ name: label }] });
+
+describe("a lane that is blocked, then idle, then fed a new approval", () => {
+  test("the block raises once, the idle lane lists candidates, and the new approval starts", async () => {
+    const blockedIssue = issue(7, approvedBody, "orca:approved");
+    const state = { approved: [blockedIssue], intents: [issue(11, FULL_INTENT, "orca:intent")] };
+    const lane = feed(state);
+
+    // The work for issue 7 exists and is blocked; nothing else has ever run.
+    const work = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: issueDigest(approvedBody), config: loadWorkConfig({}) }).work;
+    store.setState(work.workId, "blocked", "start job expired 3 times without running");
+
+    // 1. The block raises exactly once, and a second poll raises nothing.
+    const sent: Array<{ meshId: string; content: string; messageId: string }> = [];
+    const raiseDeps = { store, ownerMeshId: "loop@mesh", contact: async (input: { meshId: string; content: string; messageId: string }) => { sent.push(input); } };
+    expect(await raiseBlockedWorks(raiseDeps)).toBe(1);
+    expect(await raiseBlockedWorks(raiseDeps)).toBe(0);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.content).toContain("start-expired");
+
+    // 2. No approved issue waits to start (its only work is blocked): one idle event and a candidate list.
+    const idle = await laneStatus({ store, repos: ["example/repo"], gh: lane.gh });
+    expect(idle.idle).toBe(true);
+    expect(idle.candidates.map((candidate) => candidate.issue)).toEqual([7, 11]);
+    expect(idle.blocked[0]).toMatchObject({ issue: 7, raised: "delivered" });
+    await laneStatus({ store, repos: ["example/repo"], gh: lane.gh });
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
+
+    // 3. A new approved issue arrives: the next poll starts it with no operator action.
+    const freshBody = "a newly approved change";
+    state.approved = [blockedIssue, issue(8, freshBody, "orca:approved", "2026-11-06T00:00:00Z")];
+    const started = await dispatchApprovedIssues({ config, work: workConfig, store, mesh: lane.mesh, gh: lane.ghDispatch, log: () => {}, now: () => 1000 });
+    const starts = lane.enqueued.filter((job) => job.type === "start-work");
+    expect(starts).toHaveLength(1);
+    expect(starts[0]).toMatchObject({ target: { repo: "example/repo", kind: "issue", number: 8 } });
+    expect(started).toBe(1);
+  });
+
+  test("an unapproved intent is never started, even when it is the only thing left", async () => {
+    const state = { approved: [] as unknown[], intents: [issue(11, FULL_INTENT, "orca:intent")] };
+    const lane = feed(state);
+    await dispatchApprovedIssues({ config, work: workConfig, store, mesh: lane.mesh, gh: lane.ghDispatch, log: () => {}, now: () => 1000 });
+    expect(lane.enqueued).toHaveLength(0);
+    const status = await laneStatus({ store, repos: ["example/repo"], gh: lane.gh });
+    expect(status.idle).toBe(true);
+    // The intent is offered to the owner, not started.
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.kind])).toEqual([[11, "intent"]]);
+  });
+});

@@ -123,6 +123,28 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
         }
         return;
       }
+      if (rest[0] === "status") {
+        // One read for the orchestrator (rfcclub/anima#801): the slots, every blocked work with its raise status and
+        // the candidates the owner can approve from. It never starts or approves anything.
+        const { defaultPipelineConfigPath, loadPipelineConfig } = await import("./mesh-jobs/pipeline");
+        const { defaultMeshJobsConfigPath, loadMeshJobsConfig } = await import("./mesh-jobs/config");
+        const { spawnGh } = await import("./mesh-jobs/github");
+        const { formatLaneStatus, laneStatus } = await import("./mesh-jobs/lane-status");
+        const pipeline = loadPipelineConfig(defaultPipelineConfigPath());
+        const work = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work;
+        if (!pipeline || !work) throw new Error("work status refused: the pipeline and work loop must be configured");
+        const store = WorkStore.open();
+        try {
+          const status = await laneStatus({
+            store, repos: pipeline.repos, gh: spawnGh(),
+            issueLabel: pipeline.issueLabel, intentLabel: pipeline.intentLabel,
+          });
+          process.stdout.write(`${formatLaneStatus(status)}\n`);
+        } finally {
+          store.close();
+        }
+        return;
+      }
       const { parseRecoveryArgs, recoverWork } = await import("./work/recover");
       const input = parseRecoveryArgs(rest);
       const store = WorkStore.open();
@@ -1087,6 +1109,7 @@ function usage(): never {
     '  anima beam <agent> --content "<text>" [--source <source>] [--keywords a,b] [--session <id>]',
     '  anima mode [chatting|programming|image|private|philosophy|creative]',
     '  anima status',
+    '  anima work status',
     '  anima work recover <workId> --base <full SHA> [--caps key=value ...] [--quarantine <path> ...]',
     '  anima work retry-revise <workId> --job <failed-job-id> --head <full-sha> [--reviewer <login> ...]',
     '  anima seed <agent> <path>',
