@@ -232,6 +232,14 @@ function toStop(r: Row): StopRecord {
   };
 }
 
+/** One lane-level event (rfcclub/anima#801): `idle` while no work holds a slot and no approved issue waits. */
+export interface LaneEvent {
+  seq: number;
+  at: string;
+  kind: string;
+  detail: unknown;
+}
+
 export type RereviewNoticeKind = "review" | "offer" | "owner";
 
 export interface RereviewJobRecord {
@@ -426,6 +434,15 @@ export class WorkStore {
       // Rows written before this column existed were recorded at the moment they were sent.
       this.db.run("UPDATE rereview_notices SET delivered_at = sent_at");
     }
+    // Lane-level events (rfcclub/anima#801): the lane records that it was idle so the next poll stays quiet.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS lane_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        at TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        detail_json TEXT NOT NULL
+      )
+    `);
     // One row per review job that was handed to the mesh, so a later tick can tell whether a reviewer claimed it.
     // `offered_at` is the moment one other reviewer was offered it (null until then); `no_alternate` says the pool
     // had nobody left to offer it to, which keeps the owner deadline running.
@@ -525,6 +542,26 @@ export class WorkStore {
     const reason = state === "blocked" ? (blockedReason ?? "blocked") : null;
     this.db.run("UPDATE works SET state = ?, blocked_reason = ?, updated_at = ? WHERE work_id = ?", [state, reason, this.stamp(), workId]);
     this.writeEvent(workId, "state", { state, reason });
+  }
+
+  /**
+   * Move a still-blocked work to another configured author and queue it again (rfcclub/anima#801): the automatic next
+   * step after a "no progress" block. It changes nothing unless the work is still blocked with the same reason and no
+   * pull request is recorded, because a pull request is verified against the actor of the author that opened it.
+   * Records one `no-progress-retry` event; returns the work as it is after the change, or null when refused.
+   */
+  retryWithAuthor(input: { workId: string; reason: string; author: string }): WorkRecord | null {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "blocked" || work.blockedReason !== input.reason) return null;
+      if (work.prNumber !== null || work.author === input.author) return null;
+      this.db.run("UPDATE works SET author = ?, state = 'queued', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
+        [input.author, this.stamp(), work.workId]);
+      this.writeEvent(work.workId, "no-progress-retry", {
+        author: input.author, previousAuthor: work.author, reason: input.reason, head: work.prHead,
+      });
+      return this.mustGet(work.workId);
+    }).immediate();
   }
 
   /** Blocks a work that is not already finished or blocked; keeps an earlier blocked reason. */
@@ -1377,6 +1414,26 @@ export class WorkStore {
   /** The escalation for this job is over: claimed, told to the owner, or unreadable. */
   finishRereviewJob(jobId: string): void {
     this.db.run("UPDATE rereview_jobs SET finished = 1 WHERE job_id = ?", [jobId]);
+  }
+
+  // ---- lane events (rfcclub/anima#801) -----------------------------------------
+
+  /**
+   * A lane-level record that belongs to no single work: the lane was idle with no work holding a slot and no approved
+   * issue waiting. Recorded so a second poll in the same idle period writes nothing.
+   */
+  appendLaneEvent(kind: string, detail: unknown = {}): void {
+    this.db.run("INSERT INTO lane_events (at, kind, detail_json) VALUES (?, ?, ?)", [this.stamp(), kind, JSON.stringify(redact(detail))]);
+  }
+
+  listLaneEvents(): LaneEvent[] {
+    return (this.db.query("SELECT * FROM lane_events ORDER BY seq").all() as Row[]).map((r) => ({
+      seq: r.seq as number, at: r.at as string, kind: r.kind as string, detail: JSON.parse(r.detail_json as string),
+    }));
+  }
+
+  latestLaneEvent(): LaneEvent | null {
+    return this.listLaneEvents().at(-1) ?? null;
   }
 
   listEvents(workId: string): WorkEvent[] {
