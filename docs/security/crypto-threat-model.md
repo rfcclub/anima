@@ -33,15 +33,19 @@ a default import (`import crypto from "node:crypto"`, whose value is the namespa
 `require(..)` as a namespace or destructured (`const crypto = require(..)`, `const { createHash } = require(..)`),
 and dynamic destructuring — masks comments, string literals and regex literals so a mention is not a use, and
 labels each use with the **nearest named enclosing declaration** (`Class.method`, `function`, a `const` arrow, or
-`<module>`) by brace matching over the masked source. Whether a `/` opens a regex literal or divides is decided
-from the token before it: after a value (`x`, `)`, `]`, a closing quote) it divides, after an operator, `(`, `,`
-or a keyword that expects an expression (`return`) it opens a literal, and a literal that does not close on its
-line is treated as a division. This is a heuristic, and the error runs in the *visible* direction: a literal
-used where the rule expects a value (`if (x) /re/.test(y)`, a literal after `)`) is read as a division, so its
-body is not masked and a name inside it is reported as an unclassified use — a false finding a reviewer
-dismisses, never a silently skipped call. The reverse (masking real code as a pattern) would leave the catalog
-entry for that symbol with no matching site, which surfaces as a `stale-entry` warning on the same run. That
-means:
+`<module>`) by brace matching over the masked source. A declaration statement itself *binds* a name rather than
+using it, so only that statement's own span is blanked: a call written on the same line as its import
+(`import { createHash } from "node:crypto"; createHash("sha256");`) is still counted. A template interpolation
+`${ ... }` is scanned as code and the braces it opens are counted, so an object literal or block inside it does
+not end the interpolation early and swallow the code after it. Whether a `/` opens a regex literal or divides is
+decided from the token before it: after a value (`x`, `)`, `]`, a closing quote or a `:`) it divides, after an
+operator, `(`, `,` or a keyword that expects an expression (`return`) it opens a literal, and a literal that does
+not close on its line is treated as a division. This is a heuristic, and the error runs in the *visible*
+direction: a literal used where the rule expects a value (`if (x) /re/.test(y)`, a literal after `)`, or one
+written straight after a `:`) is read as a division, so its body is not masked and a name inside it is reported
+as an unclassified use — a false finding a reviewer dismisses, never a silently skipped call. The reverse
+(masking real code as a pattern) would leave the catalog entry for that symbol with no matching site, which
+surfaces as a `stale-entry` warning on the same run. That means:
 
 - A **new use in a new function, method or class** is a separate site and must be classified. Two uses of one API
   inside *the same* symbol share one identity: a second `createHash` added to a function the catalog already
@@ -112,12 +116,16 @@ HTTP contract, not a local decision.
 | `src/web-chat/console-auth.ts` | 32 random bytes base64url session id + CSRF, `timingSafeEqual`, 1 h TTL | CSPRNG, in memory | 1 h | operator console HTTP surface |
 | `src/remote-talk/handler.ts` | SHA-256 of the presented token vs. stored `tokenSha256`, `timingSafeEqual`, expiry check | `~/.anima/secrets/remote-talk.json` holds only digests | grant `expiresAt` | VPN-reachable listener ↔ remote caller |
 | `src/services/abel-mem.ts` | `crypto.randomUUID()` reused as a shared bearer token | process environment (`BEARER_2B_TOKEN`) | process lifetime | 2B memory service ↔ its clients |
+| `packages/identity-runtime/src/transport.ts` | `randomUUID()` per-session capability token, `!==` comparison | `node:crypto` CSPRNG, in memory | the joined lease | Tailscale-reachable listener ↔ a joined client |
 
 The bridge is the strongest of these: a high-entropy key that never touches disk, a replay window, and a
 constant-time comparison. The remote-talk listener is the weakest: it is reachable over the VPN, has no rate
 limit and no per-grant accounting, and a leaked token stays valid until `expiresAt` (documented as unknowns in
 its entry). `abel-mem` uses a UUID (122 bits) as a bearer token shared by three instances and kept in an
-environment variable — adequate entropy, weak custody.
+environment variable — adequate entropy, weak custody. Identity-runtime's per-session capability token is the
+same shape of decision (a UUID as a bearer credential) reached from the other side: it is minted per join and
+kept only in memory, so custody is better, but the comparison is not constant-time and a captured token is
+replayable until its lease ends.
 
 ### Truncated digests: `issueDigest12`
 
@@ -168,8 +176,9 @@ turn; a collision there suppresses or allows a comment, it does not authorize wo
 
 - *Approval forgery via digest collision.* 48 bits, see above. Highest-impact finding in this inventory
   (`P1`). Mitigation now: re-read at run time and block on any change. Remediation: full digest.
-- *Bearer-token forgery.* Every bearer token in the tree is 122–256 bits from the CSPRNG, and every comparison
-  is constant-time over equal-length buffers. Forging is not the risk; theft is.
+- *Bearer-token forgery.* Every bearer token in the tree is 122–256 bits from the CSPRNG. Forging is not the
+  risk; theft is. Comparisons are constant-time over equal-length buffers everywhere except the identity-runtime
+  transport's per-session capability token, which is a plain string `!==` (recorded below and in its entry).
 - *Mesh grant forgery.* Ed25519 with a mode-0600 key file whose type is checked. The residual risk is who holds
   the issuer key and whether Mesh pins the `kid` (both recorded as unknowns).
 - *GitHub App JWT forgery.* Requires the App private key. The repository never reads it into a log or a commit;
@@ -179,6 +188,9 @@ turn; a collision there suppresses or allows a comment, it does not authorize wo
 
 - The bridge RPC is the only surface with explicit replay defence: nonce set plus a 30 s timestamp window plus
   a 1024-entry cap that returns `429` instead of growing. Good.
+- The identity-runtime transport admits a per-session capability token for every non-`join`/non-`promote`
+  operation, and that token is replayable for the life of the lease (documented as an unknown in its entry and
+  as a P2 item in the migration plan).
 - The model gateway, broker and console are bearer-token surfaces without nonces: replaying a captured request
   inside its validity window is possible if the token is captured. Impact is bounded by the token's scope
   (one session, one loopback listener, 1 h console session).
@@ -220,16 +232,26 @@ The width is **measured from the digest operation's own statement and encoding**
 keeps 4 bits per character, `.digest("base64")`/`"base64url"` keep 6, and a no-argument `.digest()` returns a
 `Buffer` whose `.slice(0, n)` keeps 8 bits per byte. The `.slice(0, n)` must be chained directly onto that digest
 value, so an unrelated `slice` nearby is not mistaken for a truncation — but the chain may break across lines
-(`.digest("hex")` then a newline then `.slice(0, 12)`, or a multi-line `.digest(...)` argument list), and the
-statement is read to its own terminating `;` rather than to a fixed small line window, so a long call chain does
-not hide a truncation. Where the encoding or the chaining cannot be read reliably the scanner reports the case
-rather than inventing a width.
+(`.digest("hex")` then a newline then `.slice(0, 12)`, or a multi-line `.digest(...)` argument list) and a comment
+may sit between the digest call and its `.slice` (the structure is located on the masked text), and the statement
+is read to its own terminating `;` rather than to a fixed small line window, so a long call chain does not hide a
+truncation. Because the same masking applies, a `.slice(0, n)` written inside a string, a template literal or a
+comment after the digest is not read as the digest's own shortening. Where the encoding or the chaining cannot be
+read reliably the scanner reports the case rather than inventing a width.
 
 ### Correlation identifiers vs. authorization evidence
 
-`randomUUID` is used in 56 symbols and is never evidence of anything: ids for neurons, garden events, Mesh
-messages, review attempts, conversations, provider calls, leases. They are `random-correlation`, low impact,
-and the catalog says so explicitly so that no future change promotes one to a check by accident. `Math.random`
+`randomUUID` is used in 56 symbols. Almost all of them are `random-correlation`, low impact, and are never
+evidence of anything: ids for neurons, garden events, Mesh messages, review attempts, conversations, provider
+calls, leases. The catalog says so explicitly so that no future change promotes one to a check by accident.
+
+The exception is `VersionedIdentityTransport.join` (`packages/identity-runtime/src/transport.ts`): there the UUID
+is the **per-session capability token** — join returns it and every later `recall`/`remember`/`propose`/`events`
+call presents it in place of the transport's static token, and `handle()` admits the caller on it. A value that
+admits a caller is a bearer credential, not an identifier, so that entry is `random-credential` (impact high,
+urgency P2) even though its entropy is a UUID. Two consequences follow: the comparison is a plain `!==` rather
+than a constant-time one, and a capability token can be replayed for the life of its lease. Callers cannot get
+away with treating the `randomUUID` category as uniformly harmless. `Math.random`
 also appears in the OpenAI/Anthropic-compatible proxy response ids — those are wire-format identifiers, not
 security values, and they are outside the `node:crypto` scan by design; converting them to `crypto.randomUUID`
 is cosmetic and is not scheduled.
@@ -295,12 +317,16 @@ Ordered by impact and urgency, and deliberately small. **No item here is impleme
    rotate on a schedule. No code change to RS256 — it is GitHub's interoperability constraint.
 7. Mesh issuer key: document who holds it, how Mesh pins the `kid`, and the rotation order. Owner:
    `packages/identity-runtime` with colony-mesh.
+8. Identity-runtime transport: the per-session capability token is a UUID used as a bearer credential with a
+   plain `!==` comparison and no per-token revocation. Mint 32 CSPRNG bytes instead, compare with
+   `timingSafeEqual` and add a way to expire one lease's token. Owner: `packages/identity-runtime`. No wire
+   change: the token is opaque to the client — only its entropy and its comparison change.
 
 **P3 — hygiene, no algorithm change.**
-8. Keep the inventory check wired into review (`bun run crypto:check`); a new call site without an entry is a
+9. Keep the inventory check wired into review (`bun run crypto:check`); a new call site without an entry is a
    red build.
-9. Fill the remaining unknowns recorded in the catalog (transport operators, token minting, key custody dates).
-10. Optional and cosmetic: move the proxy response ids off `Math.random` — not a security value.
+10. Fill the remaining unknowns recorded in the catalog (transport operators, token minting, key custody dates).
+11. Optional and cosmetic: move the proxy response ids off `Math.random` — not a security value.
 
 **Explicitly not planned:** replacing RS256 with EdDSA (GitHub does not accept it), replacing Ed25519 with
 anything else (Mesh verifies it), rehashing SHA-256 to "something stronger" (nothing here is broken by

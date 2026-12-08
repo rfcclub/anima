@@ -257,8 +257,11 @@ function slashDivides(emitted: readonly string[]): boolean {
   while (i >= 0 && /\s/.test(emitted[i]!)) i--;
   if (i < 0) return false;
   const ch = emitted[i]!;
-  // Masked text is spaces, so a finished string is reached at its quote, not inside its body.
-  if (!/[\w$)\]"'`]/.test(ch)) return false;
+  // Masked text is spaces, so a finished string is reached at its quote, not inside its body. A `:` counts as a
+  // value position: a `/` straight after a colon (a labelled or `case` body, an object member) is read as a
+  // division, so a later `/` on the line cannot mask real code. The cost is the visible direction: a regex
+  // literal written directly after a colon is not masked, so a name inside it becomes a false finding.
+  if (!/[\w$)\]"'`:]/.test(ch)) return false;
   // `return /re/` and friends: the word before the `/` expects an expression, not a division.
   let start = i;
   while (start >= 0 && /[\w$]/.test(emitted[start]!)) start--;
@@ -288,8 +291,14 @@ function regexEnd(text: string, open: number): number {
 export function maskCode(text: string): string {
   const out: string[] = [];
   let i = 0;
-  /** Modes: code, quoted string, template literal. A template interpolation pushes back to code. */
-  const stack: Array<{ mode: "code" | "template"; closes: string }> = [{ mode: "code", closes: "" }];
+  /**
+   * Modes: code, quoted string, template literal. A template interpolation pushes back to code and counts the
+   * braces it opens, so a `}` that closes an object literal or a block inside `${ ... }` does not end the
+   * interpolation early and mask the code after it as template text.
+   */
+  const stack: Array<{ mode: "code" | "template"; closes: string; depth: number }> = [
+    { mode: "code", closes: "", depth: 0 },
+  ];
   const top = () => stack[stack.length - 1]!;
   while (i < text.length) {
     const ch = text[i]!;
@@ -322,7 +331,7 @@ export function maskCode(text: string): string {
       }
       if (ch === '"' || ch === "'") {
         out.push(ch); i++;
-        stack.push({ mode: "code", closes: ch });
+        stack.push({ mode: "code", closes: ch, depth: 0 });
         // A quoted string is masked by a nested loop until its closing quote.
         while (i < text.length && text[i] !== ch && text[i] !== "\n") {
           if (text[i] === "\\") { out.push(" "); i++; if (i < text.length) { out.push(" "); i++; } continue; }
@@ -332,9 +341,13 @@ export function maskCode(text: string): string {
         if (i < text.length && text[i] === ch) { out.push(ch); i++; }
         continue;
       }
-      if (ch === "`") { out.push(ch); i++; stack.push({ mode: "template", closes: "`" }); continue; }
-      // `}` closing a template interpolation returns to the template literal.
-      if (ch === "}" && stack.length > 1 && top().closes === "}") { stack.pop(); out.push(ch); i++; continue; }
+      if (ch === "`") { out.push(ch); i++; stack.push({ mode: "template", closes: "`", depth: 0 }); continue; }
+      // A brace inside a template interpolation is ordinary code: only the `}` that matches the `${` leaves it.
+      if (ch === "{" && top().closes === "}") { top().depth++; out.push(ch); i++; continue; }
+      if (ch === "}" && stack.length > 1 && top().closes === "}") {
+        if (top().depth > 0) { top().depth--; out.push(ch); i++; continue; }
+        stack.pop(); out.push(ch); i++; continue;
+      }
       out.push(ch); i++;
       continue;
     }
@@ -343,7 +356,7 @@ export function maskCode(text: string): string {
     if (ch === "`") { out.push(ch); i++; stack.pop(); continue; }
     if (ch === "$" && next === "{") {
       out.push("$", "{"); i += 2;
-      stack.push({ mode: "code", closes: "}" });
+      stack.push({ mode: "code", closes: "}", depth: 0 });
       continue;
     }
     out.push(ch === "\n" ? "\n" : " "); i++;
@@ -445,6 +458,29 @@ export function labelAt(segments: LabelSegment[][], line: number, column: number
   return label;
 }
 
+/**
+ * Statements that only *bind* a crypto name: a named/default/namespace import, a `require(..)` namespace or
+ * destructured binding, and the TS `import x = require(..)` form. Their span is blanked before matching, so the
+ * import's own names are not counted as uses while a real call written on the same line still is.
+ */
+const BINDING_STATEMENTS: readonly RegExp[] = [
+  /\bimport\s[^;\n]*?from\s*["'](?:node:)?crypto["']\s*;?/g,
+  /\bimport\s+[A-Za-z_$][\w$]*\s*=\s*require\(\s*["'](?:node:)?crypto["']\s*\)\s*;?/g,
+  /(?:\b(?:const|let|var)\s+)?\{[^}\n]*\}\s*=\s*(?:await\s+)?(?:import|require)\(\s*["'](?:node:)?crypto["']\s*\)\s*;?/g,
+];
+
+/** The line with every binding statement blanked, so only the code beside it is matched. */
+function withoutBindings(rawLine: string, maskedLine: string): string {
+  const out = [...maskedLine];
+  for (const rx of BINDING_STATEMENTS) {
+    for (const m of rawLine.matchAll(rx)) {
+      const start = m.index ?? 0;
+      for (let k = start; k < start + m[0].length && k < out.length; k++) if (out[k] !== "\n") out[k] = " ";
+    }
+  }
+  return out.join("");
+}
+
 /** How many lines after the digest's own line a statement may continue; a chain longer than this is pathological. */
 const DIGEST_STATEMENT_LINES = 200;
 
@@ -494,10 +530,14 @@ export function digestEncoding(text: string, at: number): DigestEncoding {
 /**
  * The prefix a `.slice`/`.substring`/`.substr` keeps directly after this digest call, in bits for the encoding that
  * call actually produces. A prefix of at least `MIN_UNDECLARED_BITS` is not reported: 32 hex characters is 128 bits.
+ * Comment and literal text is masked before the search, so only a shortening applied to the value counts.
  */
 export function digestTruncation(text: string, at: number): Truncation | undefined {
-  const encoding = digestEncoding(text, at);
-  const tail = text.slice(at);
+  // The structure is located on the masked text, so a `.slice(0, n)` written inside a string, a template or a
+  // comment after the digest is not read as the digest's own shortening, and a comment between `.digest(..)` and
+  // `.slice(..)` does not break the match. Offsets are preserved, so `at` and `close` are the raw positions.
+  const masked = maskCode(text);
+  const tail = masked.slice(at);
   // The digest call's own closing parenthesis, matched by depth so a nested call in its argument does not end it.
   const open = tail.indexOf("(");
   if (open < 0) return undefined;
@@ -508,7 +548,10 @@ export function digestTruncation(text: string, at: number): Truncation | undefin
     else if (tail[i] === ")" && --depth === 0) { close = i; break; }
   }
   if (close < 0) return undefined;
-  // The shortening must apply to this digest's value: it follows the `.digest(..)` call, across whitespace only.
+  // The encoding argument is a string literal, which the mask blanks, so it is read from the raw call text.
+  const encoding = digestEncoding(text.slice(at, at + close + 1), 0);
+  // The shortening must apply to this digest's value: it follows the `.digest(..)` call, across whitespace and
+  // comments (already masked) only.
   const m = /^\s*\.(?:slice|substring|substr)\(\s*0\s*,\s*(\d+)\s*\)/.exec(tail.slice(close + 1));
   if (!m) return undefined;
   const length = Number(m[1]);
@@ -532,10 +575,11 @@ export function scanSource(file: string, text: string): Site[] {
   const sites = new Map<string, Site>();
   const truncated = new Map<string, Truncation>();
   for (let i = 0; i < maskedLines.length; i++) {
-    const line = maskedLines[i]!;
+    const maskedLine = maskedLines[i]!;
+    if (maskedLine.trim() === "") continue;
+    // Only the binding statement's own span is blanked: a use written on the same line is still counted.
+    const line = withoutBindings(rawLines[i]!, maskedLine);
     if (line.trim() === "") continue;
-    // The import, destructuring or `require` line itself binds the name; it is not a use.
-    if (/\bfrom\s*["'](?:node:)?crypto["']|(?:import|require)\(\s*["'](?:node:)?crypto["']\s*\)/.test(rawLines[i]!)) continue;
     // Longest local name first, so `crypto.createHash` is matched before a bare `createHash` binding would be.
     for (const binding of [...bindings].sort((a, b) => b.local.length - a.local.length)) {
       const rx = new RegExp(`(?<![\\w$.])${escapeRe(binding.local)}(?![\\w$])`, "g");

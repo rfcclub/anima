@@ -159,6 +159,88 @@ describe("crypto inventory binding", () => {
   });
 });
 
+describe("crypto inventory scanner blind spots", () => {
+  test("a use on the same line as its import is still counted", () => {
+    // rfcclub/anima#768: skipping the whole import line hid a use written beside the import.
+    const sameLine = 'import { createHash } from "node:crypto"; createHash("sha256");';
+    expect(scanSource("src/a.ts", sameLine).map((site) => site.api)).toEqual(["createHash"]);
+    // The import statement itself is still not a use, so a plain import line stays quiet.
+    expect(scanSource("src/b.ts", 'import { createHash } from "node:crypto";\n')).toEqual([]);
+    // `require` forms behave the same way.
+    const requireLine = 'const { randomBytes } = require("node:crypto"); randomBytes(16);';
+    expect(scanSource("src/c.ts", requireLine).map((site) => site.api)).toEqual(["randomBytes"]);
+  });
+
+  test("a brace inside a template interpolation does not end it, so later code is still scanned", () => {
+    // rfcclub/anima#768: an object literal inside `${...}` used to close the interpolation at its own `}`.
+    const text = [
+      IMPORT_HASH,
+      'export const f = (x: number) => `a ${JSON.stringify({ x })} b`;',
+      'export const h = () => createHash("sha256");',
+    ].join("\n");
+    expect(scanSource("src/a.ts", text).map((site) => `${site.api}@${site.symbol}`)).toEqual(["createHash@h"]);
+    // A use inside the interpolation is still found after a nested brace.
+    const nested = [
+      'import { randomUUID } from "node:crypto";',
+      "export const g = () => `${ { a: 1 } }`;",
+      "export const k = () => `${ ({ a: randomUUID() }).a }`;",
+    ].join("\n");
+    expect(scanSource("src/b.ts", nested).map((site) => site.api)).toEqual(["randomUUID"]);
+  });
+
+  test("a comment between the digest call and its slice does not hide the truncation", () => {
+    expect(digestTruncation('x.digest("hex") /* 12 chars */ .slice(0, 12)', 1))
+      .toEqual({ length: 12, encoding: "hex", bits: 48 });
+    expect(digestTruncation('x.digest("hex") // 12 chars\n  .slice(0, 12)', 1))
+      .toEqual({ length: 12, encoding: "hex", bits: 48 });
+    const scanned = scanSource("src/a.ts", [
+      IMPORT_HASH,
+      "export function h() {",
+      '  return createHash("sha256").update("x").digest("hex") /* keep 12 */ .slice(0, 12);',
+      "}",
+    ].join("\n"));
+    expect(scanned[0]!.truncation).toEqual({ length: 12, encoding: "hex", bits: 48 });
+  });
+
+  test("a `.slice(0, n)` in a string or template body is not read as the digest's truncation", () => {
+    // The masking already blanks these, but digestTruncation works on raw text: it must ignore literal bodies.
+    expect(digestTruncation('x.digest("hex") + ".slice(0, 12)"', 1)).toBeUndefined();
+    expect(digestTruncation('x.digest("hex") + `.slice(0, 12)`', 1)).toBeUndefined();
+    expect(digestTruncation("x.digest(\"hex\") /* .slice(0, 12) */", 1)).toBeUndefined();
+    // Template text right after an interpolation is the common shape: the `.slice` is not the digest's.
+    expect(digestTruncation('const s = `${x.digest("hex")}.slice(0, 12)`', 12)).toBeUndefined();
+    // A digest-shaped fragment that is entirely inside a literal is not a digest at all, so it cannot truncate.
+    expect(digestTruncation('"x.digest(\\"hex\\").slice(0, 12)"', 1)).toBeUndefined();
+    expect(digestTruncation('`x.digest("hex").slice(0, 12)`', 1)).toBeUndefined();
+    const scanned = scanSource("src/a.ts", [
+      IMPORT_HASH,
+      "export function h() {",
+      '  return [createHash("sha256").update("x").digest("hex"), ".slice(0, 12)"];',
+      "}",
+    ].join("\n"));
+    expect(scanned[0]!.truncation).toBeUndefined();
+  });
+
+  test("a `/` after a colon divides, so a later `/` on the line does not mask real code", () => {
+    // rfcclub/anima#768: `:` was missing from the value set, so `/` was taken as a regex start and the code
+    // between it and a later `/` was masked — hiding a crypto use.
+    const text = [
+      IMPORT_HASH,
+      "export const o = { ratio: 1 / 2, label: \"x\" };",
+      'export const h = () => createHash("sha256");',
+    ].join("\n");
+    expect(scanSource("src/a.ts", text).map((site) => site.api)).toEqual(["createHash"]);
+    const label = [
+      IMPORT_HASH,
+      "export function f(flag: boolean) {",
+      "  const x = flag ? 4 / 2 : 8 / 2;",
+      '  return [x, createHash("sha256")];',
+      "}",
+    ].join("\n");
+    expect(scanSource("src/b.ts", label).map((site) => site.api)).toEqual(["createHash"]);
+  });
+});
+
 describe("crypto inventory identity", () => {
   test("two uses of one API in different functions are two sites, one per symbol", () => {
     const text = [
@@ -453,6 +535,25 @@ describe("crypto inventory of this repository", () => {
       expect(finding.detail).toMatch(/48 bits/);
     }
     expect(approval.some((finding) => finding.where.endsWith(join("src", "work", "approval.ts")))).toBe(true);
+  });
+
+  test("a credential is never classified as a correlation id", () => {
+    // rfcclub/anima#768: a value that admits a caller is a bearer credential. The identity-runtime transport mints
+    // a capability token, so an entry for it must be random-credential, not random-correlation.
+    const report = buildReport(root);
+    // A correlation entry's *purpose* may not name a credential while its trust boundary says it admits a caller.
+    // The boilerplate "an identifier, never an authorization" states the negation, so it is not counted as admitting.
+    const credentialWords = /\b(bearer|capability|token|credential|secret|session id|csrf)\b/i;
+    for (const entry of report.entries) {
+      if (entry.category !== "random-correlation") continue;
+      const admits = /\b(authoriz\w*|admits?|admitting|authenticat\w*)\b/i.test(entry.trustBoundary)
+        && !/never\s+(?:an?\s+)?authoriz/i.test(entry.trustBoundary);
+      expect({ id: entry.id, credentialish: credentialWords.test(entry.purpose) && admits })
+        .toEqual({ id: entry.id, credentialish: false });
+    }
+    const transport = report.entries.filter((entry) =>
+      entry.file === "packages/identity-runtime/src/transport.ts" && entry.apis.includes("randomUUID"));
+    expect(transport.map((entry) => entry.category)).toEqual(["random-credential"]);
   });
 
   test("the catalog classifies individual symbols, so a new use in a new function is not silently covered", () => {
