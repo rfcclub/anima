@@ -556,7 +556,7 @@ describe("dispatchApprovedIssues", () => {
         const poll = () => dispatchApprovedIssues({
           config: CONFIG, work: WORK, store,
           mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
-          gh: async () => JSON.stringify([issue(7, "body")]), log: () => {}, now: () => 1_000,
+          gh: ghList([issue(7, "body")]), log: () => {}, now: () => 1_000,
         });
         expect(await poll()).toBe(0);
         expect(enqueued).toHaveLength(0);
@@ -578,7 +578,7 @@ describe("dispatchApprovedIssues", () => {
         const count = await dispatchApprovedIssues({
           config: CONFIG, work: WORK, store: { listWorks: () => [current] },
           mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: 1_000 } as never; } },
-          gh: async () => JSON.stringify([issue(7, "body")]), log: () => {}, now: () => 1_000,
+          gh: ghList([issue(7, "body")]), log: () => {}, now: () => 1_000,
         });
         expect(count).toBe(1);
         expect(enqueued).toHaveLength(1);
@@ -592,7 +592,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: WORK,
         store: { listWorks: () => [revising()] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ghList([issue(7, "body")]),
         log: (level, message, fields) => logs.push({ level, message, fields }),
         now: () => 1_000,
       });
@@ -607,7 +607,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: WORK,
         store: { listWorks: () => [revising({ author: "jade" })] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ghList([issue(7, "body")]),
         log: () => {},
         now: () => 1_000,
       });
@@ -622,7 +622,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: multiWork,
         store: { listWorks: () => [revising({ author: "jade" })] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ghList([issue(7, "body")]),
         log: () => {},
         now: () => 1_000,
       });
@@ -635,7 +635,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: multiWork,
         store: { listWorks: () => [revising({ author: "finn" }), revising({ workId: "w2222222222", author: "jade", issue: 8, prNumber: 13 })] },
         mesh: { enqueue: async (input) => { deferred.push(input); return { id: "job-2", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ghList([issue(7, "body")]),
         log: () => {},
         now: () => 1_000,
       });
@@ -651,7 +651,7 @@ describe("dispatchApprovedIssues", () => {
         store: { listWorks: () => [current] },
         beforeIssueDispatch: async () => { current = revising(); },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ghList([issue(7, "body")]),
         log: () => {},
         now: () => 1_000,
       });
@@ -665,7 +665,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: WORK,
         store: { listWorks: () => [revising({ state: "blocked", prHead: null, blockedReason: "sessions exhausted (3 of 3 used)" })] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ghList([issue(7, "body")]),
         log: () => {},
         now: () => 1_000,
       });
@@ -679,7 +679,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: WORK,
         store: { listWorks: () => [revising({ state: "blocked", blockedReason: "approval changed" })] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ghList([issue(7, "body")]),
         log: () => {},
         now: () => 1_000,
       });
@@ -693,7 +693,7 @@ describe("dispatchApprovedIssues", () => {
         config: CONFIG, work: WORK,
         store: { listWorks: () => [revising({ state: "in-review" })] },
         mesh: { enqueue: async (input) => { enqueued.push(input); return { id: "job-1", state: "queued", createdAt: Date.now() } as never; } },
-        gh: async () => JSON.stringify([issue(7, "body")]),
+        gh: ghList([issue(7, "body")]),
         log: () => {},
         now: () => 1_000,
       });
