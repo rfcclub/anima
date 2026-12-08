@@ -11,7 +11,7 @@ describe("ghReader", () => {
     const outputs: Record<string, string> = {
       "pr view": JSON.stringify({ headRefOid: "abc1234def", state: "OPEN", mergedAt: null, title: "Queue", body: "closes #76", author: { login: "example-author" } }),
       "pr diff": "diff --git a/x b/x\n",
-      "issue view": JSON.stringify({ title: "Intent", body: "BODY" }),
+      "issue view": JSON.stringify({ title: "Intent", body: "BODY", labels: [{ name: "orca:approved" }] }),
       api: [
         JSON.stringify({ commitId: "abc1234def", body: "Reviewer: jade", submittedAt: "2026-10-14T01:02:00Z", url: "https://github.com/r/p/pull/80#pullrequestreview-1", authorType: "Bot" }),
         JSON.stringify({ commitId: "abc1234def", body: "", submittedAt: null, url: "https://github.com/r/p/pull/80#pullrequestreview-2" }),
@@ -25,14 +25,14 @@ describe("ghReader", () => {
 
     expect(await reader.pullRequest("rfcclub/anima", 80)).toEqual({ headSha: "abc1234def", state: "open", merged: false, title: "Queue", body: "closes #76", author: "example-author" });
     expect(await reader.diff("rfcclub/anima", 80)).toBe("diff --git a/x b/x\n");
-    expect(await reader.issue("rfcclub/anima", 76)).toEqual({ title: "Intent", body: "BODY" });
+    expect(await reader.issue("rfcclub/anima", 76)).toEqual({ title: "Intent", body: "BODY", labels: ["orca:approved"] });
     expect(await reader.reviews("rfcclub/anima", 80)).toEqual([
       { commitId: "abc1234def", body: "Reviewer: jade", submittedAt: "2026-10-14T01:02:00Z", url: "https://github.com/r/p/pull/80#pullrequestreview-1", authorType: "Bot" },
     ]);
 
     expect(calls[0]).toEqual(["pr", "view", "80", "--repo", "rfcclub/anima", "--json", "headRefOid,state,mergedAt,title,body,author"]);
     expect(calls[1]).toEqual(["pr", "diff", "80", "--repo", "rfcclub/anima"]);
-    expect(calls[2]).toEqual(["issue", "view", "76", "--repo", "rfcclub/anima", "--json", "title,body"]);
+    expect(calls[2]).toEqual(["issue", "view", "76", "--repo", "rfcclub/anima", "--json", "title,body,labels"]);
     expect(calls[3]!.slice(0, 3)).toEqual(["api", "repos/rfcclub/anima/pulls/80/reviews", "--paginate"]);
     expect(calls[3]![4]).toContain("authorType: .user.type");
   });
@@ -45,6 +45,12 @@ describe("ghReader", () => {
       headRefOid: "abc1234def", state, mergedAt, title: "Queue", body: "", author: { login: "author" },
     }));
     expect(await reader.pullRequest("rfcclub/anima", 80)).toMatchObject({ state: expectedState, merged });
+  });
+
+  test("an issue response without a labels array is refused, not read as unlabeled", async () => {
+    const reader = ghReader(async (args) =>
+      args[0] === "issue" ? JSON.stringify({ title: "Intent", body: "BODY" }) : "{}");
+    await expect(reader.issue("rfcclub/anima", 76)).rejects.toThrow(/issue labels unreadable/);
   });
 
   test("refuses an incomplete PR lifecycle response", async () => {

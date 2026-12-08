@@ -662,7 +662,11 @@ describe("author scheduling after reconciliation", () => {
       work: { author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn", base: "master", reviewers: config.reviewers, releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "/tmp/{repo}" },
       store,
       mesh: { enqueue: async (input: unknown) => { enqueued.push(input); return { id: "job-new", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([{ number: 8, title: "new approved work", body: "approved body", createdAt: "2026-11-01T00:00:00Z", labels: [{name:"orca:intent"},{name:"orca:approved"}] }]),
+      gh: async (args: string[]) => {
+        // The dispatcher re-reads one issue's labels right before the first enqueue (fail closed when unreadable).
+        if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:intent", "orca:approved"]);
+        return JSON.stringify([{ number: 8, title: "new approved work", body: "approved body", createdAt: "2026-11-01T00:00:00Z", labels: [{name:"orca:intent"},{name:"orca:approved"}] }]);
+      },
       log: (_level: string, message: string) => { logs.push(message); }, now: () => 1_000_000,
       beforeIssueDispatch,
     };

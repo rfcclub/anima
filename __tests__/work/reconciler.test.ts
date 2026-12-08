@@ -602,7 +602,11 @@ describe("revise cycle", () => {
       } as MeshJobsWorkConfig,
       store, beforeIssueDispatch: () => reconciler.tick(),
       mesh: { enqueue: async (job) => { sent.push(job); return { id: "next", state: "queued", createdAt: clock } as never; } },
-      gh: async () => JSON.stringify([{ number: 8, body: "approved", labels: [{ name: "orca:approved" }], createdAt: "2026-01-01T00:00:00Z" }]),
+      gh: async (args) => {
+        // The guard re-reads the issue labels right before the first enqueue.
+        if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:approved"]);
+        return JSON.stringify([{ number: 8, body: "approved", labels: [{ name: "orca:approved" }], createdAt: "2026-01-01T00:00:00Z" }]);
+      },
       log: () => {}, now: () => clock,
     });
     return { result, sent };
