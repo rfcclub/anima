@@ -313,3 +313,80 @@ describe("the retry dispatch is durable and independently keyed", () => {
     expect(enqueued.map((job) => (job.target as { number: number }).number)).toEqual([independent]);
   });
 });
+
+describe("the dispatch finds the block of the current approval with one digest comparison", () => {
+  const CONFIG = {
+    repos: ["example/repo"], reviewRepos: [], intervalMs: 300_000,
+    issueLabel: "orca:approved", intentLabel: "orca:intent", notBefore: 0,
+    maxPerPoll: 3, maxIntentPerPoll: 1, maxReviewPerPoll: 1,
+  };
+  const body = "approved body";
+  const head = "c".repeat(40);
+  const atCheckpoint = (rev: string) => (_tree: string, args: string[]): string => (args[0] === "rev-parse" ? `${rev}\n` : "");
+
+  test("a stored digest longer than the dispatch digest is still the current approval's block", async () => {
+    // The store keeps whatever digest the approval recorded, 12 to 64 hex. The dispatcher's digest is the 12 hex
+    // `issueDigest`; one shared comparison reads both, or the block is hidden behind "work already exists".
+    const number = nextIssue++;
+    const digest = issueDigest(body);
+    const work = store.createWork({ repo: "example/repo", issue: number, approvedDigest: digest.repeat(4).slice(0, 40),
+      config: loadWorkConfig({ author: "worker" }) }).work;
+    const reserved = store.reserveSession(work.workId, { jobId: "old", claimId: "claim-old" });
+    if (!reserved.ok) throw new Error(reserved.reason);
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 10, stopCause: "done" });
+    store.recordStop({ sessionId: reserved.session.sessionId, workId: work.workId, adapter: "local", stopCause: "done",
+      cessation: "proven", cessationCheck: null, head, status: "", evidence: "unavailable", trusted: true, interrupted: false });
+    store.setState(work.workId, "blocked", "no progress in 3 revise rounds");
+
+    const gh = async (args: string[]) => (args[0] === "issue"
+      ? JSON.stringify([{ number, title: "issue", body, createdAt: "2026-11-01T00:00:00Z", labels: [{ name: "orca:approved" }] }])
+      : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body, labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
+        closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } }));
+    const enqueued: Array<Record<string, unknown>> = [];
+    const mesh = { async enqueue(input: Record<string, unknown>) { enqueued.push(input);
+      return { id: "job-retry", state: "queued", createdAt: 1_000 } as never; } };
+    await dispatchApprovedIssues({ config: CONFIG, work: workConfig, store, mesh, gh, log: () => {},
+      now: () => 1_000, readTree: atCheckpoint(head) } as never);
+
+    // The block belongs to the approval being dispatched: it is retried with the other configured author, not
+    // skipped as an already-existing work.
+    expect(store.getWork(work.workId)).toMatchObject({ state: "queued", author: "vesta" });
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.workRef).toBe(`${work.workId}.${digest}`);
+  });
+
+  test("an older approval's block is never mistaken for the block of the current approval", async () => {
+    // Two works for one issue: an older block from the previous approval text, and the current approval's block.
+    // Only the work of the digest being dispatched may be retried (rfcclub/anima#801 review).
+    const number = nextIssue++;
+    const olderBody = "the body the owner approved first";
+    const older = store.createWork({ repo: "example/repo", issue: number, approvedDigest: issueDigest(olderBody),
+      config: loadWorkConfig({ author: "worker" }) }).work;
+    store.setState(older.workId, "blocked", "no progress in 3 revise rounds");
+    const digest = issueDigest(body);
+    const current = store.createWork({ repo: "example/repo", issue: number, approvedDigest: digest,
+      config: loadWorkConfig({ author: "worker" }) }).work;
+    const reserved = store.reserveSession(current.workId, { jobId: "old", claimId: "claim-old" });
+    if (!reserved.ok) throw new Error(reserved.reason);
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 10, stopCause: "done" });
+    store.recordStop({ sessionId: reserved.session.sessionId, workId: current.workId, adapter: "local", stopCause: "done",
+      cessation: "proven", cessationCheck: null, head, status: "", evidence: "unavailable", trusted: true, interrupted: false });
+    store.setState(current.workId, "blocked", "no progress in 3 revise rounds");
+
+    const gh = async (args: string[]) => (args[0] === "issue"
+      ? JSON.stringify([{ number, title: "issue", body, createdAt: "2026-11-01T00:00:00Z", labels: [{ name: "orca:approved" }] }])
+      : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body, labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
+        closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } }));
+    const enqueued: Array<Record<string, unknown>> = [];
+    const mesh = { async enqueue(input: Record<string, unknown>) { enqueued.push(input);
+      return { id: "job-retry", state: "queued", createdAt: 1_000 } as never; } };
+    await dispatchApprovedIssues({ config: CONFIG, work: workConfig, store, mesh, gh, log: () => {},
+      now: () => 1_000, readTree: atCheckpoint(head) } as never);
+
+    // The current approval's block is the one retried; the older approval's block stays for a person.
+    expect(store.getWork(current.workId)).toMatchObject({ state: "queued", author: "vesta" });
+    expect(enqueued.map((job) => job.workRef)).toEqual([`${current.workId}.${digest}`]);
+    expect(store.getWork(older.workId)).toMatchObject({ state: "blocked", author: "worker" });
+    expect(store.listEvents(older.workId).filter((event) => event.kind.startsWith("no-progress-retry"))).toHaveLength(0);
+  });
+});

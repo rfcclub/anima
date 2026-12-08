@@ -605,15 +605,15 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       record.repo.toLowerCase() === repo.toLowerCase() && record.issue === issue.number);
     let open = records.filter((record) => ACTIVE_STATES.has(record.state));
     // A work that never started and was approved for older text is superseded by the edited issue.
-    for (const stale of open.filter((r) => r.state === "queued" && r.sessionsUsed === 0 && r.approvedDigest.toLowerCase() !== digest)) {
+    for (const stale of open.filter((r) => r.state === "queued" && r.sessionsUsed === 0 && !sameApprovalDigest(r.approvedDigest, digest))) {
       if (!store.setState) continue;
       store.setState(stale.workId, "blocked", "superseded: the approved issue text changed before the work started");
       log("info", "queued work superseded by a new approval", { repo, issue: issue.number, workId: stale.workId });
       open = open.filter((r) => r.workId !== stale.workId);
     }
     if (open.length > 0) {
-      const orphan = open.find((r) => r.state === "queued" && r.sessionsUsed === 0 && r.approvedDigest.toLowerCase() === digest);
-      const checkpoint = open.find((r) => r.state === "checkpointed" && r.sessionsUsed > 0 && r.prNumber === null && r.approvedDigest.toLowerCase() === digest);
+      const orphan = open.find((r) => r.state === "queued" && r.sessionsUsed === 0 && sameApprovalDigest(r.approvedDigest, digest));
+      const checkpoint = open.find((r) => r.state === "checkpointed" && r.sessionsUsed > 0 && r.prNumber === null && sameApprovalDigest(r.approvedDigest, digest));
       if (orphan && open.length === 1) {
         if (await recoverQueuedWork(deps, repo, issue.number, digest, orphan, now, priority)) dispatched += 1;
       } else if (checkpoint && open.length === 1) {
@@ -621,7 +621,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       } else log("info", "issue dispatch skipped: work already active", { repo, issue: issue.number });
       continue;
     }
-    const matching = records.filter((record) => record.approvedDigest.toLowerCase() === digest);
+    const matching = records.filter((record) => sameApprovalDigest(record.approvedDigest, digest));
     const latest = matching.at(-1);
     if (latest?.state === "blocked" && latest.sessionsUsed > 0 && latest.prNumber === null && mayContinue(store, latest)) {
       // Drain the blocked backlog slowly: a start job expires a day after it is queued, so flooding the queue
