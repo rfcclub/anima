@@ -632,7 +632,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
         const authorMeshId = resolveAuthorMeshId(work, retryAuthor);
         // Durable before anything moves: a failed enqueue leaves the work blocked with the request on record, so the
         // next poll resumes the same transfer under the same distinct key instead of stranding the work as queued.
-        const requested = store.requestNoProgressRetry({ workId: latest.workId, reason, author: retryAuthor, block });
+        const requested = store.requestNoProgressRetry({ workId: latest.workId, reason, author: retryAuthor, block, digest });
         if (requested && authorMeshId) {
           try {
             const job = await mesh.enqueue(buildStartWorkJob({
@@ -646,7 +646,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
                 repo, issue: issue.number, workId: latest.workId, jobId: job.id,
               });
             } else {
-              const retried = store.completeNoProgressRetry({ workId: latest.workId, block, author: retryAuthor, reason });
+              const retried = store.completeNoProgressRetry({ workId: latest.workId, block, author: retryAuthor, reason, digest });
               if (retried) {
                 log("info", "no-progress work retried with another author", {
                   repo, issue: issue.number, workId: retried.workId, author: retried.author, previousAuthor: latest.author, block,

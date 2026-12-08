@@ -281,6 +281,14 @@ export function retryBlockOf(detail: unknown): number | null {
   return typeof block === "number" && Number.isSafeInteger(block) ? block : null;
 }
 
+/**
+ * Whether a stored work is approved for the digest being dispatched. The dispatch digest is the 12 hex `issueDigest`;
+ * a stored digest may be longer, so its prefix is the shared comparison (rfcclub/anima#801 review).
+ */
+function sameApproval(work: WorkRecord, digest: string): boolean {
+  return work.approvedDigest.toLowerCase().slice(0, 12) === digest.toLowerCase().slice(0, 12);
+}
+
 /** Records the no-progress block with the reason the reconciler recognizes (rfcclub/anima#712). */
 export function noProgressReason(maxStalledRounds: number): string {
   return `no progress in ${maxStalledRounds} revise rounds`;
@@ -555,11 +563,15 @@ export class WorkStore {
    * configured author (rfcclub/anima#801). The work itself is unchanged: a retry whose send fails leaves the work
    * blocked and the request on record, so the next poll resumes the same transfer instead of stranding the work as
    * `queued` with a spent session. The request is keyed by the block it answers, so one block is one transfer.
+   *
+   * The work's approval digest must be the one being dispatched: a block of an older approval text (the issue was
+   * edited and approved again) is not transferred, and the fresh approval starts on its own (rfcclub/anima#801 review).
    */
-  requestNoProgressRetry(input: { workId: string; reason: string; author: string; block: number }): WorkRecord | null {
+  requestNoProgressRetry(input: { workId: string; reason: string; author: string; block: number; digest: string }): WorkRecord | null {
     return this.db.transaction((): WorkRecord | null => {
       const work = this.getWork(input.workId);
       if (!work || work.state !== "blocked" || work.blockedReason !== input.reason) return null;
+      if (!sameApproval(work, input.digest)) return null;
       if (work.prNumber !== null || work.author === input.author) return null;
       const events = this.listEvents(work.workId);
       if (events.some((event) => event.kind === "no-progress-retry-requested" && retryBlockOf(event.detail) === input.block)) return work;
@@ -575,7 +587,7 @@ export class WorkStore {
    * moves to the other author and is queued again, and the transfer is recorded as dispatched. A work that moved on
    * (another state, another block, another author) is left alone.
    */
-  completeNoProgressRetry(input: { workId: string; block: number; author: string; reason: string }): WorkRecord | null {
+  completeNoProgressRetry(input: { workId: string; block: number; author: string; reason: string; digest: string }): WorkRecord | null {
     return this.db.transaction((): WorkRecord | null => {
       const work = this.getWork(input.workId);
       const events = this.listEvents(input.workId);
@@ -583,6 +595,7 @@ export class WorkStore {
         retryBlockOf(event.detail) === input.block).at(-1);
       if (!requested || (requested.detail as { author?: unknown }).author !== input.author) return null;
       if (!work || work.state !== "blocked" || work.blockedReason !== input.reason || work.author === input.author) return null;
+      if (!sameApproval(work, input.digest)) return null;
       this.db.run("UPDATE works SET author = ?, state = 'queued', blocked_reason = NULL, updated_at = ? WHERE work_id = ?",
         [input.author, this.stamp(), work.workId]);
       this.writeEvent(work.workId, "no-progress-retry", {

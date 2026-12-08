@@ -79,20 +79,37 @@ describe("the no-progress retry decision", () => {
   test("the store records the transfer before it moves, then commits it once", () => {
     const work = blocked();
     const reason = work.blockedReason!;
-    const requested = store.requestNoProgressRetry({ workId: work.workId, reason, author: "vesta", block: 1 });
+    const requested = store.requestNoProgressRetry({ workId: work.workId, reason, author: "vesta", block: 1, digest: work.approvedDigest });
     // The request changes nothing about the work: a failed send leaves it blocked with the request on record.
     expect(requested).toMatchObject({ state: "blocked", author: "worker" });
     expect(store.listEvents(work.workId).filter((event) => event.kind === "no-progress-retry-requested")).toHaveLength(1);
-    const moved = store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason });
+    const moved = store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: work.approvedDigest });
     expect(moved).toMatchObject({ author: "vesta", state: "queued", blockedReason: null });
     expect(store.listEvents(work.workId).filter((event) => event.kind === "no-progress-retry")).toHaveLength(1);
     // The work is no longer blocked, so the same transfer is not committed twice.
-    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason })).toBeNull();
+    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: work.approvedDigest })).toBeNull();
+  });
+
+  test("a transfer is refused when the block belongs to an older approval", () => {
+    const work = blocked();
+    const reason = work.blockedReason!;
+    // The issue has since been edited and approved again: this block answers the previous approval text.
+    expect(store.requestNoProgressRetry({ workId: work.workId, reason, author: "vesta", block: 1, digest: "a1a1a1a1a1a1" }))
+      .toBeNull();
+    expect(store.getWork(work.workId)).toMatchObject({ state: "blocked", author: "worker" });
+    expect(store.listEvents(work.workId).filter((event) => event.kind === "no-progress-retry-requested")).toHaveLength(0);
+    // Its own approval digest is accepted, and a commit for another approval is refused.
+    expect(store.requestNoProgressRetry({ workId: work.workId, reason, author: "vesta", block: 1, digest: "d1d1d1d1d1d1" }))
+      .not.toBeNull();
+    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: "a1a1a1a1a1a1" }))
+      .toBeNull();
+    expect(store.completeNoProgressRetry({ workId: work.workId, block: 1, author: "vesta", reason, digest: "d1d1d1d1d1d1" }))
+      .toMatchObject({ author: "vesta", state: "queued" });
   });
 
   test("a request for a block that was never recorded is not committed", () => {
     const work = blocked();
-    expect(store.completeNoProgressRetry({ workId: work.workId, block: 9, author: "vesta", reason: work.blockedReason! })).toBeNull();
+    expect(store.completeNoProgressRetry({ workId: work.workId, block: 9, author: "vesta", reason: work.blockedReason!, digest: work.approvedDigest })).toBeNull();
     expect(store.getWork(work.workId)).toMatchObject({ state: "blocked", author: "worker" });
   });
 });
@@ -231,6 +248,30 @@ describe("the retry dispatch is durable and independently keyed", () => {
       gh: ghFor([number]), log: () => {}, now: () => 1_000, readTree: atCheckpoint(head) } as never);
     expect(store.getWork(workId)).toMatchObject({ state: "blocked", author: "worker" });
     expect(store.listEvents(workId).filter((event) => event.kind === "no-progress-retry")).toHaveLength(0);
+  });
+
+  test("a block from an older approval is not retried; the fresh approval is dispatched instead", async () => {
+    // The work is blocked for the previous body: the issue has since been edited and approved again.
+    const { workId } = stalled();
+    const edited = "a body the owner approved after the block";
+    const gh = async (args: string[]) => (args[0] === "issue"
+      ? JSON.stringify([{ number: store.getWork(workId)!.issue, title: "edited", body: edited, createdAt: "2026-11-01T00:00:00Z",
+        labels: [{ name: "orca:approved" }] }])
+      : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body: edited, labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
+        closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } }));
+    const enqueued: Array<Record<string, unknown>> = [];
+    const mesh = { async enqueue(input: Record<string, unknown>) { enqueued.push(input);
+      return { id: `job-${enqueued.length}`, state: "queued", createdAt: 1_000 } as never; } };
+    await dispatchApprovedIssues({ config: CONFIG, work: workConfig, store, mesh, gh, log: () => {},
+      now: () => 1_000, readTree: atCheckpoint("c".repeat(40)) } as never);
+    // The old block stays for a person: no transfer of the older approval's work.
+    expect(store.getWork(workId)).toMatchObject({ state: "blocked", author: "worker" });
+    expect(store.listEvents(workId).filter((event) => event.kind === "no-progress-retry" ||
+      event.kind === "no-progress-retry-requested")).toHaveLength(0);
+    // The fresh approval starts on its own, under its own digest.
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.workRef).not.toContain(workId);
+    expect((enqueued[0]!.workRef as string).endsWith(issueDigest(edited))).toBe(true);
   });
 
   test("a refused transfer never holds back independent approved work", async () => {
