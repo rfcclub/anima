@@ -67,23 +67,26 @@ const sessionStores: SessionStore[] = [];
 const memoryStores: AnimaEntityStore[] = [];
 
 for (const path of sessions) {
+  let store: SessionStore | undefined;
   try {
-    sessionStores.push(apply ? new SessionStore(path) : SessionStore.openReadOnly(path));
+    store = apply ? new SessionStore(path) : SessionStore.openReadOnly(path);
+    sessionStores.push(store);
   } catch (error) {
+    try { store?.close(); } catch { /* nothing left to close */ }
     failures.push({ kind: "sessions", store: path, error: error instanceof Error ? error.message : String(error) });
   }
 }
 
 for (const path of memories) {
+  let store: AnimaEntityStore | undefined;
   try {
-    if (apply) {
-      const store = new AnimaEntityStore(path);
-      await store.initialize();
-      memoryStores.push(store);
-    } else {
-      memoryStores.push(AnimaEntityStore.openReadOnly(path));
-    }
+    // Construction and initialization are both inside the try: a store that fails to open is
+    // closed here, not handed on to the sweep, so no half-initialized handle outlives this loop.
+    store = apply ? new AnimaEntityStore(path) : AnimaEntityStore.openReadOnly(path);
+    if (apply) await store.initialize();
+    memoryStores.push(store);
   } catch (error) {
+    try { store?.close(); } catch { /* nothing left to close */ }
     failures.push({ kind: "memory", store: path, error: error instanceof Error ? error.message : String(error) });
   }
 }
