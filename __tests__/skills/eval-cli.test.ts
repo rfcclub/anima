@@ -95,6 +95,18 @@ describe("anima skills eval", () => {
     expect(await Bun.file(skillEvalPath(skillPath)).exists()).toBe(false);
   });
 
+  test("--description is refused when it would be recorded", async () => {
+    const { root, roomsDir, evalSet } = await setup("guides: [recall-history]\n");
+    const errors: string[] = [];
+    const code = await runSkillsCli(
+      ["eval", "recall-history", "--eval-set", evalSet, "--agent", "cleo", "--description", "a draft"],
+      { projectRoot: root, resolveRoomsDir: () => roomsDir, loadRoomConfig: roomConfigLoader(), createProvider: async () => fakeProvider(), write: () => {}, error: (s) => errors.push(s) },
+    );
+
+    expect(code).toBe(1);
+    expect(errors.join("")).toContain("--dry-run");
+  });
+
   test("an unknown skill fails and names it", async () => {
     const { root, roomsDir, evalSet } = await setup("guides: [recall-history]\n");
     const errors: string[] = [];

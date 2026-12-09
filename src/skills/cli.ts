@@ -81,6 +81,11 @@ function parseEvalArgs(args: string[]): { parsed?: EvalArgs; error?: string } {
   }
   if (!parsed.skill) return { error: "missing skill name or path" };
   if (!parsed.evalSet) return { error: "missing --eval-set" };
+  if (parsed.description !== undefined && !parsed.dryRun) {
+    // A result is tied to the description it measured; one recorded against an
+    // override would never match the skill file, so recording it is refused.
+    return { error: "--description measures a draft and is only valid with --dry-run" };
+  }
   if (!parsed.agent && !parsed.dryRun) return { error: "missing --agent (the room whose provider and model the eval runs on)" };
   return { parsed };
 }
@@ -154,7 +159,9 @@ export async function runSkillsCli(argv: string[], opts: SkillsCliOptions = {}):
     const createProvider = opts.createProvider ?? defaultCreateProvider;
     provider = await createProvider(args.agent, config.provider);
   }
-  if (args.dryRun) {
+  if (!provider || !model) {
+    // --dry-run without --agent: the skill and eval set resolve, but there is no
+    // provider and model to measure with, so nothing is called or stored.
     write(`${args.skill}: dry run, no result stored\n`);
     return 0;
   }
@@ -169,7 +176,7 @@ export async function runSkillsCli(argv: string[], opts: SkillsCliOptions = {}):
     maxRuns: args.budget,
     tool: args.tool,
     descriptionOverride: args.description,
-    record: true,
+    record: !args.dryRun,
   });
 
   write(`${evalResultLine(report, skillPath)}\n`);
