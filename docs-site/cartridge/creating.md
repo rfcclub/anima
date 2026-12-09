@@ -39,7 +39,7 @@ Content that enters the prompt when this cartridge is active.
 | `category` | `craft` \| `think` \| `create` \| `operate` | Required. Anything else skips the file |
 | `kind` | see [Kinds](./kinds.md) | Optional. An invalid value skips the file |
 | `guides` | string[] | Skill names. `skills` is the legacy name, used only when `guides` is empty |
-| `rules` | string[] | Skill names |
+| `rules` | string[] | Skill names. Always inlined: review-time knowledge is never on-demand |
 | `persona` | string | Text inlined after the skills |
 | `requires` | string[] | Cartridge names, expanded transitively |
 | `conflicts` | string[] | Cartridge names |
@@ -56,7 +56,25 @@ When a cartridge is expanded, the parts are joined with `---` in this order: gui
 
 ## Skills
 
-A skill is `skills/<name>.md` in the project, global or colony root (searched in that order). The file needs frontmatter. Only the text after it is inlined. A missing skill is logged and skipped.
+A skill is `skills/<name>.md` in the project, global or colony root (searched in that order). The file needs frontmatter. Only the text after it is inlined. A missing skill is logged and skipped. A directory skill (`skills/<name>/SKILL.md`, the Agent Skills layout) is read the same way.
+
+## Inline or on-demand
+
+A skill declared in `guides` enters the prompt in one of two ways:
+
+```yaml
+guides: [always-inline]                      # a plain name: inlined (the default)
+guides:
+  - name: recall-history
+    activation: inline                       # explicit default
+  - name: pdf-forms
+    activation: on-demand                    # catalog entry, body loaded by the model
+```
+
+`activation` defaults to `inline`. A skill declared `on-demand` is served as a catalog line (name and
+description) **only when a stored eval result for the same description and the turn's model passes**;
+otherwise it stays inlined and a warning names it. A rule is never on-demand, whatever an eval says.
+See [Skill activation eval](./skills.md) for the measurement and the result file.
 
 ## Where to put it
 

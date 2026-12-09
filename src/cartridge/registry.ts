@@ -13,9 +13,26 @@ import {
 import { CARTRIDGE_KINDS } from "./types";
 import type { CartridgeMemoryPolicy, CartridgeKind, RetrievalPolicy } from "./types";
 import { estimateTokens } from "../utils/tokens";
+import { declineMessage, evalAllowsOnDemand, readSkillEval } from "../skills/eval-store";
 export { estimateTokens };
 
 export type CartridgeScope = "shared" | "agent" | "pluggable" | "dynamic";
+
+/** How a declared skill enters the prompt: inlined always, or as a catalog entry once an eval passes. */
+export type SkillActivationMode = "inline" | "on-demand";
+export const SKILL_ACTIVATION_MODES: readonly SkillActivationMode[] = ["inline", "on-demand"];
+
+/** Options that affect how a cartridge expands. `model` decides which stored eval the gate reads. */
+export interface ExpandOptions {
+  /** The model the turn runs on. Without it a stored eval cannot be checked, so nothing goes on-demand. */
+  model?: string;
+}
+
+interface ResolvedSkill {
+  path: string;
+  description: string;
+  body: string;
+}
 
 export interface CartridgeEntry {
   category: CartridgeCategory;
@@ -26,6 +43,8 @@ export interface CartridgeEntry {
   scope: CartridgeScope;
   guides?: string[];
   rules?: string[];
+  /** Declared activation per skill name; a skill not listed here is `inline`. */
+  skillActivation?: Record<string, SkillActivationMode>;
   /** @deprecated Use guides/rules instead. Legacy fallback — treated as guides. */
   skills?: string[];
   requires?: string[];
@@ -99,9 +118,15 @@ export class CartridgeRegistry {
     return entries.find(e => e.category === category && e.name === name) ?? null;
   }
 
-  /** Expand a cartridge by inlining referenced skills before the cartridge body.
-   *  Guides (or legacy skills) come first, then rules, then persona, then body. */
-  async expand(entry: CartridgeEntry): Promise<string> {
+  /** Expand a cartridge: referenced skills before the cartridge body.
+   *  Guides (or legacy skills) come first, then rules, then persona, then body.
+   *
+   *  A guide declared `activation: on-demand` becomes a catalog line (name and
+   *  description) instead of its body, and only when a stored eval result for the
+   *  same description and the turn's model passes. Everything else — a plain
+   *  string declaration, `activation: inline`, a rule, or an on-demand
+   *  declaration the gate declined — is inlined exactly as before. */
+  async expand(entry: CartridgeEntry, options: ExpandOptions = {}): Promise<string> {
     const hasGuides = entry.guides?.length;
     const hasRules = entry.rules?.length;
     const hasLegacySkills = entry.skills?.length;
@@ -114,9 +139,9 @@ export class CartridgeRegistry {
     // Guides (generation-time content)
     const guideNames = entry.guides ?? [];
     for (const skillName of guideNames) {
-      const content = await this.readSkill(skillName);
-      if (content) {
-        parts.push(content);
+      const part = await this.skillPart(entry, skillName, "guide", options);
+      if (part) {
+        parts.push(part);
       } else {
         console.warn(`[cartridge] ${entry.name}: guide "${skillName}" not found — skipped`);
       }
@@ -134,12 +159,13 @@ export class CartridgeRegistry {
       }
     }
 
-    // Rules (review-time content)
+    // Rules (review-time content) — always inlined: they are the safety and
+    // publication rules an agent must have on every turn.
     if (entry.rules?.length) {
       for (const skillName of entry.rules) {
-        const content = await this.readSkill(skillName);
-        if (content) {
-          parts.push(content);
+        const part = await this.skillPart(entry, skillName, "rule", options);
+        if (part) {
+          parts.push(part);
         } else {
           console.warn(`[cartridge] ${entry.name}: rule "${skillName}" not found — skipped`);
         }
@@ -153,6 +179,60 @@ export class CartridgeRegistry {
 
     parts.push(entry.content);
     return parts.join("\n\n---\n\n");
+  }
+
+  /**
+   * One declared skill as prompt text: its body, or a catalog line when the
+   * declaration is `on-demand` and the gate allows it. `null` means the skill
+   * file was not found. A rule is never served on-demand — review-time knowledge
+   * (safety and publication rules) must stay in the prompt whatever an eval says.
+   */
+  private async skillPart(
+    entry: CartridgeEntry,
+    skillName: string,
+    role: "guide" | "rule",
+    options: ExpandOptions,
+  ): Promise<string | null> {
+    const found = await this.resolveSkill(skillName);
+    if (!found) return null;
+    const declared = entry.skillActivation?.[skillName] ?? "inline";
+    if (declared !== "on-demand") return found.body;
+    if (role === "rule") {
+      console.warn(declineMessage(skillName, "a rule is always inlined"));
+      return found.body;
+    }
+    const stored = await readSkillEval(found.path);
+    const decision = evalAllowsOnDemand(stored, options.model, found.description);
+    if (!decision.allowed) {
+      console.warn(declineMessage(skillName, decision.reason ?? "no passing stored eval"));
+      return found.body;
+    }
+    return `- ${skillName}: ${found.description}`;
+  }
+
+  /**
+   * A skill file's path, description and body, from the same roots `readSkill`
+   * searches. Both forms are recognized: a flat `skills/<name>.md` and an Agent
+   * Skills directory `skills/<name>/SKILL.md`.
+   */
+  private async resolveSkill(name: string): Promise<ResolvedSkill | null> {
+    for (const root of [this.projectRoot, this.globalRoot, this.colonyRoot]) {
+      for (const path of [join(root, "skills", `${name}.md`), join(root, "skills", name, "SKILL.md")]) {
+        if (!existsSync(path)) continue;
+        try {
+          const raw = await readFile(path, "utf8");
+          const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+          if (!match) continue;
+          const frontmatter = (yaml.load(match[1]) ?? {}) as Record<string, unknown>;
+          return {
+            path,
+            description: typeof frontmatter.description === "string" ? frontmatter.description : "",
+            body: match[2].trim(),
+          };
+        } catch { /* try the next candidate */ }
+      }
+    }
+    return null;
   }
 
   async budgetCheck(entry: CartridgeEntry): Promise<{ over: boolean; estimate: number; budget: number }> {
@@ -253,8 +333,12 @@ export class CartridgeRegistry {
           return null;
         }
       }
-      const guides = Array.isArray(frontmatter.guides) ? (frontmatter.guides as string[]) : undefined;
-      const rules = Array.isArray(frontmatter.rules) ? (frontmatter.rules as string[]) : undefined;
+      const declaredGuides = parseSkillDeclarations(frontmatter.guides, `${path}: guides`);
+      // An absent key stays absent; a declared empty list stays an empty list.
+      const guides = frontmatter.guides === undefined ? undefined : declaredGuides.names;
+      const declaredRules = parseSkillDeclarations(frontmatter.rules, `${path}: rules`);
+      const rules = frontmatter.rules === undefined ? undefined : declaredRules.names;
+      const skillActivation = { ...declaredGuides.activation, ...declaredRules.activation };
       const skills = Array.isArray(frontmatter.skills) ? (frontmatter.skills as string[]) : undefined;
       const requires = Array.isArray(frontmatter.requires) ? (frontmatter.requires as string[]) : undefined;
       const conflicts = Array.isArray(frontmatter.conflicts) ? (frontmatter.conflicts as string[]) : undefined;
@@ -299,6 +383,7 @@ export class CartridgeRegistry {
         scope,
         guides,
         rules,
+        skillActivation: Object.keys(skillActivation).length > 0 ? skillActivation : undefined,
         skills,
         requires,
         conflicts,
@@ -313,6 +398,46 @@ export class CartridgeRegistry {
       return null;
     }
   }
+}
+
+/**
+ * Parse a `guides`/`rules` list, which accepts both a plain skill name and a
+ * mapping with an `activation`. A malformed entry is reported and dropped, and an
+ * unknown `activation` falls back to `inline`: a declaration error must never
+ * drop the cartridge's own content from the prompt.
+ */
+function parseSkillDeclarations(
+  value: unknown,
+  where: string,
+): { names: string[]; activation: Record<string, SkillActivationMode> } {
+  const names: string[] = [];
+  const activation: Record<string, SkillActivationMode> = {};
+  if (value === undefined || value === null) return { names, activation };
+  if (!Array.isArray(value)) {
+    console.warn(`[cartridge] ${where}: expected a list — ignored`);
+    return { names, activation };
+  }
+  for (const item of value) {
+    if (typeof item === "string") {
+      names.push(item);
+      continue;
+    }
+    if (item && typeof item === "object" && typeof (item as Record<string, unknown>).name === "string") {
+      const record = item as Record<string, unknown>;
+      const name = record.name as string;
+      const mode = record.activation;
+      names.push(name);
+      if (mode === undefined) continue;
+      if (!SKILL_ACTIVATION_MODES.includes(mode as SkillActivationMode)) {
+        console.warn(`[cartridge] ${where}: "${name}" has invalid activation "${String(mode)}" — inlined`);
+        continue;
+      }
+      if (mode === "on-demand") activation[name] = "on-demand";
+      continue;
+    }
+    console.warn(`[cartridge] ${where}: each entry must be a skill name — ignored`);
+  }
+  return { names, activation };
 }
 
 export const LOCKED_WRITE_SCOPES: readonly string[] = ["identity", "private", "heartwood"];

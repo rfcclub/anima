@@ -155,6 +155,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
         identity: request.identity,
         ...planPreferences(cartridges),
         cartridgeOverride: request.cartridgeOverride,
+        model: agent.config.provider.model,
         recentTasks: recentTasksFromEvents(this.options.recentEvents ?? []),
       },
     );

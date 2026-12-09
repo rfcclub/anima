@@ -1,0 +1,109 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { runSkillsCli } from "../../src/skills/cli";
+import { skillEvalPath } from "../../src/skills/eval-store";
+import { ACTIVATE_TOOL } from "../../src/skills/eval";
+import type { Provider } from "../../src/providers/interface";
+
+/** A read-only room config lookup, so the test never loads the runtime's AgentLoader. */
+function roomConfigLoader() {
+  return async () => ({ provider: { type: "fake", model: "model-a" } });
+}
+
+const DESCRIPTION = "Query long-term memory before answering a question about past decisions.";
+
+async function setup(activation: string): Promise<{ root: string; roomsDir: string; skillPath: string; evalSet: string }> {
+  const root = await mkdtemp(join(tmpdir(), "skill-eval-cli-"));
+  const skills = join(root, "skills");
+  const shared = join(root, "cartridges", "shared");
+  const roomsDir = join(root, "rooms");
+  await mkdir(skills, { recursive: true });
+  await mkdir(shared, { recursive: true });
+  await mkdir(join(roomsDir, "cleo"), { recursive: true });
+  const skillPath = join(skills, "recall-history.md");
+  await writeFile(skillPath, `---\ntype: skill\nname: recall-history\ndescription: ${DESCRIPTION}\n---\n\nRECALL BODY\n`);
+  await writeFile(join(shared, "programming.md"), `---\ncategory: craft\nkind: role\nname: programming\n${activation}---\n\n# Programming\n`);
+  await writeFile(join(roomsDir, "cleo", "config.yaml"), `
+identity:
+  name: cleo
+  label: cleo
+provider:
+  type: fake
+  model: model-a
+policy:
+  allowedRoots: ["/tmp"]
+session:
+  defaultMode: edit
+boot:
+  gene: gene.md
+  sessionContext:
+    - AGENTS.md
+`);
+  const evalSet = join(root, "eval-set.json");
+  await writeFile(evalSet, JSON.stringify([
+    { query: "what did we decide about the retry budget", should_trigger: true },
+    { query: "write a function that reverses a string", should_trigger: false },
+  ]));
+  return { root, roomsDir, skillPath, evalSet };
+}
+
+function fakeProvider(): Provider {
+  return {
+    name: "fake",
+    async query(request) {
+      const last = request.messages[request.messages.length - 1];
+      const text = typeof last?.content === "string" ? last.content : "";
+      return text.startsWith("what did we decide")
+        ? { message: { role: "assistant", content: null }, tool_calls: [{ id: "c1", name: ACTIVATE_TOOL, arguments: "{}" }] }
+        : { message: { role: "assistant", content: "answer" } };
+    },
+  };
+}
+
+describe("anima skills eval", () => {
+  test("runs the eval and stores a passing result next to the skill", async () => {
+    const { root, roomsDir, skillPath, evalSet } = await setup("guides:\n  - name: recall-history\n    activation: on-demand\n");
+    const out: string[] = [];
+    const code = await runSkillsCli(
+      ["eval", "recall-history", "--eval-set", evalSet, "--agent", "cleo"],
+      {
+        projectRoot: root,
+        resolveRoomsDir: () => roomsDir,
+        loadRoomConfig: roomConfigLoader(),
+        createProvider: async () => fakeProvider(),
+        write: (s) => out.push(s),
+        error: (s) => { throw new Error(s); },
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(out.join("")).toContain("PASS");
+    const stored = JSON.parse(await Bun.file(skillEvalPath(skillPath)).text());
+    expect(stored.results["model-a"].passed).toBe(true);
+  });
+
+  test("--dry-run measures without storing a result", async () => {
+    const { root, roomsDir, skillPath, evalSet } = await setup("guides:\n  - name: recall-history\n    activation: on-demand\n");
+    const code = await runSkillsCli(
+      ["eval", "recall-history", "--eval-set", evalSet, "--agent", "cleo", "--dry-run"],
+      { projectRoot: root, resolveRoomsDir: () => roomsDir, loadRoomConfig: roomConfigLoader(), createProvider: async () => fakeProvider(), write: () => {}, error: () => {} },
+    );
+
+    expect(code).toBe(0);
+    expect(await Bun.file(skillEvalPath(skillPath)).exists()).toBe(false);
+  });
+
+  test("an unknown skill fails and names it", async () => {
+    const { root, roomsDir, evalSet } = await setup("guides: [recall-history]\n");
+    const errors: string[] = [];
+    const code = await runSkillsCli(
+      ["eval", "nope", "--eval-set", evalSet, "--agent", "cleo"],
+      { projectRoot: root, resolveRoomsDir: () => roomsDir, loadRoomConfig: roomConfigLoader(), createProvider: async () => fakeProvider(), write: () => {}, error: (s) => errors.push(s) },
+    );
+
+    expect(code).toBe(1);
+    expect(errors.join("")).toContain("nope");
+  });
+});

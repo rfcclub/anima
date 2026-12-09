@@ -574,6 +574,7 @@ export class AgentSession {
             mode,
             message: options.message,
             identity: options.agent.name,
+            model: options.modelOverride ?? options.agent.config.provider.model,
             ...planPreferences(cartridgesConfig),
             cartridgeOverride: options.cartridgeOverride,
             recentTasks: this.recentTasksFromEvents(recentEvents),
@@ -588,6 +589,7 @@ export class AgentSession {
             loader: cartridgeLoader,
             mode,
             message: options.message,
+            model: options.modelOverride ?? options.agent.config.provider.model,
             cartridgeOverride: options.cartridgeOverride,
             ...legacyActivationPreferences(cartridgesConfig),
           });

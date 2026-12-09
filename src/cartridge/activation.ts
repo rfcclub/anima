@@ -20,6 +20,8 @@ export interface ActivationInput {
   budgetTokens?: number;
   /** Skip budget refusal (SC-008 force escape hatch). */
   force?: boolean;
+  /** The turn's model, so a stored skill eval can be checked (on-demand gate). */
+  model?: string;
 }
 
 export interface ActivationResult {
@@ -79,7 +81,7 @@ export async function resolveActivation(
     return { base, events };
   }
 
-  const expanded = await registry.expand(entry);
+  const expanded = await registry.expand(entry, { model: input.model });
   events.push({
     type: "cartridge_activated",
     name: entry.name,
@@ -109,6 +111,8 @@ export interface ExecutionPlanInput {
   cartridgeOverride?: string | null;
   /** Fallback topK for cartridges without a retrieval policy. */
   fallbackTopK?: number;
+  /** The turn's model, so a stored skill eval can be checked (on-demand gate). */
+  model?: string;
 }
 
 /** Resolve a full ExecutionPlan — multi-layer composition replacing single-slot activation. */
@@ -129,7 +133,7 @@ export async function resolveExecutionPlan(
     const entry = entries.find(e => e.name === name);
     if (entry) {
       universalEntries.push(entry);
-      const expanded = await registry.expand(entry);
+      const expanded = await registry.expand(entry, { model: input.model });
       universal.push(toBlock(entry, expanded));
     }
   }
@@ -155,7 +159,7 @@ export async function resolveExecutionPlan(
   if (input.cartridgeOverride === null) {
     // Force no pluggable layer winners; universal/dependencies still apply.
   } else if (overrideEntry && overrideEntry.kind) {
-    const expanded = await registry.expand(overrideEntry);
+    const expanded = await registry.expand(overrideEntry, { model: input.model });
     layerWinners.set(overrideEntry.kind, { entry: overrideEntry, expanded });
     events.push({ type: "cartridge_activated", name: overrideEntry.name, kind: overrideEntry.kind, scope: overrideEntry.scope, source: "override" });
   } else if (input.cartridgeOverride) {
@@ -168,7 +172,7 @@ export async function resolveExecutionPlan(
     const candidates = loader.resolveLayer(kind, entries, layerCtx);
     if (candidates.length > 0) {
       const winner = candidates[0].entry;
-      const expanded = await registry.expand(winner);
+      const expanded = await registry.expand(winner, { model: input.model });
       layerWinners.set(kind, { entry: winner, expanded });
     }
   }
@@ -186,7 +190,7 @@ export async function resolveExecutionPlan(
   // 4. Expand dependencies
   const dependencies: CartridgeBlock[] = [];
   for (const dep of dependencyEntries) {
-    const expanded = await registry.expand(dep);
+    const expanded = await registry.expand(dep, { model: input.model });
     dependencies.push(toBlock(dep, expanded));
   }
 
