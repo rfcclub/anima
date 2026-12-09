@@ -24,8 +24,8 @@ import {
   type KnowledgePassage,
 } from "./knowledge-index.ts";
 import {
+  sharedKnowledgeMayReachContinuityRecipient,
   sharedKnowledgeMayReachProvider,
-  sharedKnowledgeMayReachRemoteRecipient,
 } from "./boundary.ts";
 
 export interface SharedKnowledgeComposition {
@@ -34,8 +34,8 @@ export interface SharedKnowledgeComposition {
   dispatcher: (request: KnowledgeQuery) => KnowledgeRecallResult;
   /**
    * The short catalog every agent is told about; empty until something is
-   * indexed. Pass the recipient's provider: by default only a local provider
-   * receives it, and a remote one receives nothing.
+   * indexed. Pass the recipient's provider: only a local provider receives it,
+   * and a remote one receives nothing.
    */
   catalog: (provider?: { localOnly?: boolean }) => string;
   /** Run the bounded refresh job once, on this process's own schedule. */
@@ -66,16 +66,22 @@ export function createSharedKnowledge(options: {
   };
 }
 
-let defaultComposition: SharedKnowledgeComposition | undefined;
+const defaultCompositions = new Map<string, SharedKnowledgeComposition>();
 
 /**
  * The process-wide composition, created on first use. Catalog and reader stay
  * read-only; a host without a shared directory (or without an index) pays
- * nothing, and no file is created by a query or a prompt.
+ * nothing, and no file is created by a query or a prompt. Keyed by the
+ * configured index path, so a reconfiguration is not masked by the cached one.
  */
 export function defaultSharedKnowledgeComposition(): SharedKnowledgeComposition {
-  defaultComposition ??= createSharedKnowledge();
-  return defaultComposition;
+  const index = defaultKnowledgeIndexPath();
+  let composition = defaultCompositions.get(index);
+  if (!composition) {
+    composition = createSharedKnowledge({ index });
+    defaultCompositions.set(index, composition);
+  }
+  return composition;
 }
 
 /**
@@ -102,14 +108,15 @@ export function startSharedKnowledgeRefreshJob(options: {
 }
 
 /**
- * The catalog for a continuity recipient: a joining runtime on another host. It
- * receives the catalog only when the owner opted in with
- * `ANIMA_SHARED_KNOWLEDGE_SHARE=1`; the default is no source metadata.
+ * The catalog a continuity recipient (the joining runtime of one of this
+ * machine's own agents) receives. Local by default, because that recipient runs
+ * on this machine; an owner whose joining runtimes live elsewhere withholds it
+ * with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
  */
-export function sharedKnowledgeCatalogForRemoteRecipient(
+export function sharedKnowledgeCatalogForContinuityRecipient(
   env: Record<string, string | undefined> = Bun.env,
 ): string {
-  if (!sharedKnowledgeMayReachRemoteRecipient(env)) return "";
+  if (!sharedKnowledgeMayReachContinuityRecipient(env)) return "";
   try {
     return defaultSharedKnowledgeComposition().catalog({ localOnly: true });
   } catch {
@@ -119,17 +126,17 @@ export function sharedKnowledgeCatalogForRemoteRecipient(
 
 /**
  * The shared-knowledge passages a continuity recall may return to the joining
- * runtime. The default is none: a remote recipient receives neither passages nor
- * source metadata unless the owner opted in with `ANIMA_SHARED_KNOWLEDGE_SHARE=1`.
+ * runtime. Local by default, for the same reason as the catalog; the owner keeps
+ * them on this machine with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
  */
-export function sharedKnowledgeReaderForRemoteRecipient(
+export function sharedKnowledgeReaderForContinuityRecipient(
   env: Record<string, string | undefined> = Bun.env,
 ): (request: {
   query: string;
   kind?: string;
   since?: string;
 }) => KnowledgePassage[] {
-  if (!sharedKnowledgeMayReachRemoteRecipient(env)) return () => [];
+  if (!sharedKnowledgeMayReachContinuityRecipient(env)) return () => [];
   const composition = defaultSharedKnowledgeComposition();
   return (request) => composition.reader(request);
 }

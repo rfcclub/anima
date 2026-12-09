@@ -4,7 +4,6 @@ import {
 } from "./anima-continuity-client.ts";
 import { createDirectRecallPolicy } from "./bruno-recall-policy.ts";
 import { defaultSharedKnowledgeComposition } from "../../../src/shared-knowledge/composition.ts";
-import { sharedKnowledgeMayReachRemoteRecipient } from "../../../src/shared-knowledge/boundary.ts";
 import type {
   TenantMeshRegistrationPort,
   TenantRuntimeTenant,
@@ -65,13 +64,10 @@ export function createDefaultTenantDefinitions(
         mesh: options.mesh,
         platform: options.brunoPlatform,
         recallPolicy: createDirectRecallPolicy({
-          // A direct-recall answer travels to the joining runtime, which is a
-          // remote recipient by default: the shared-knowledge passages are only
-          // wired in when the owner opted in with ANIMA_SHARED_KNOWLEDGE_SHARE=1.
-          // Without them the `rag` placeholder is still dropped, never surfaced.
-          dispatchers: sharedKnowledgeMayReachRemoteRecipient()
-            ? { rag: defaultSharedKnowledgeComposition().dispatcher }
-            : {},
+          // A local bruno agent queries the machine's own shared-knowledge index
+          // by default; an empty index simply yields no `rag` result. (The
+          // placeholder is still dropped rather than surfaced as memory.)
+          dispatchers: { rag: defaultSharedKnowledgeComposition().dispatcher },
         }),
       },
     ],

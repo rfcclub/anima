@@ -8,7 +8,7 @@ import { readBrunoCoreIdentityProjection, type BrunoCoreIdentityPaths } from "./
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
 import type { RuntimeProjection } from "./contract/runtime-projection.ts";
 import { idempotentRemember } from "./idempotent-remember";
-import { sharedKnowledgeCatalogForRemoteRecipient } from "../shared-knowledge/composition";
+import { sharedKnowledgeCatalogForContinuityRecipient } from "../shared-knowledge/composition";
 import { ProjectionGrantStore } from "./projection-grant-store";
 
 function brunoCoreIdentityPaths(): BrunoCoreIdentityPaths {
@@ -86,8 +86,9 @@ export async function createBrunoContinuityService(
  */
 function appendSharedKnowledgeCatalog(projection: RuntimeProjection): RuntimeProjection {
   let catalog = "";
-  // Remote joining runtime: catalog only with the owner's explicit opt-in.
-  try { catalog = sharedKnowledgeCatalogForRemoteRecipient(); } catch { catalog = ""; }
+  // The joining runtime is this machine's own agent: local by default, withheld
+  // only when the owner opts out with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
+  try { catalog = sharedKnowledgeCatalogForContinuityRecipient(); } catch { catalog = ""; }
   if (!catalog.trim()) return projection;
   return { ...projection, prompt: `${projection.prompt}\n\n${catalog}` };
 }

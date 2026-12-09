@@ -78,6 +78,26 @@ describe("shared knowledge through the recall path", () => {
     }
   });
 
+  test("a configured reader that finds no passage leaves no empty rag result in direct recall", async () => {
+    const { root, index } = fixture();
+    try {
+      runKnowledgeRefresh({ root, index });
+      const reader = createKnowledgeReader({ index });
+      const policy = createDirectRecallPolicy({
+        classifier: new FixedClassifier(["rag"]),
+        dispatchers: {
+          rag: createKnowledgeDispatcher(reader),
+          bruno_entity: async () => ({ source: "bruno_entity", content: "own memory" }),
+        },
+      });
+      const results = await policy.recall("nothing-matches-this");
+      expect(results.map((result) => result.source)).toEqual(["bruno_entity"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(index, { force: true });
+    }
+  });
+
   test("the reader answers one question with no matches as an empty, honest result", async () => {
     const { root, index } = fixture();
     try {

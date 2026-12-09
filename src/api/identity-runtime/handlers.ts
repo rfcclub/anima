@@ -7,6 +7,7 @@ import {
   type RemoteRememberRequest,
 } from "../../identity-runtime/contract/remote-continuity.ts";
 import type { MemoryScope } from "../../memory/contract";
+import { isCalendarDay } from "../../shared-knowledge/calendar.ts";
 
 const ELI_COMPILE_PATH = "/internal/continuity/eli/compile";
 const ELI_REMEMBER_PATH = "/internal/continuity/eli/remember";
@@ -231,9 +232,7 @@ function optionalStringField(value: Record<string, unknown>, name: string): stri
 
 function optionalDayField(value: Record<string, unknown>, name: string): string {
   const field = value[name];
-  if (typeof field !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(field)) {
-    throw new Error(`${name} must be a YYYY-MM-DD date`);
-  }
+  if (!isCalendarDay(field)) throw new Error(`${name} must be a YYYY-MM-DD calendar day`);
   return field;
 }
 
