@@ -95,7 +95,7 @@ export function hashDescription(description: string): string {
 }
 
 /** The compact catalog the agent sees for the skill under measurement. */
-export function renderEvalCatalog(subject: SkillEvalSubject): string {
+function renderEvalCatalog(subject: SkillEvalSubject): string {
   const description = subject.descriptionOverride ?? subject.description;
   return `- ${subject.name}: ${description}`;
 }
@@ -119,7 +119,7 @@ function evalTools(subject: SkillEvalSubject): ProviderToolDefinition[] {
 }
 
 /** The system prompt a run sees: the catalog and the activation protocol, never a body. */
-export function buildEvalSystem(subject: SkillEvalSubject, catalogLine?: string): string {
+function buildEvalSystem(subject: SkillEvalSubject, catalogLine?: string): string {
   return [
     `# Skills`,
     `Skills are loaded on demand. Their catalog is below; a skill's body is loaded by calling ${ACTIVATE_TOOL}.`,
