@@ -16,7 +16,7 @@ Where a head relies on a Hindsight memory, that is a past record: check it again
 
 A prompt triggers a head when it names the project as a whole token, **or** when the working directory belongs to that project. A bare project name counts: "orca", "garden-hub" and "colony-mesh" are all shorter than the ordinary recall minimum (`MIN_QUERY_CHARS = 12`), and ordinary recall still skips them, but the orientation does not.
 
-The head for the working directory's project is also injected when the prompt names none of the four.
+The head for the working directory's project is also injected **only** when the prompt names none of the four. A prompt that names a project is answered with that project's head alone, so the cwd head does not split the budget with it.
 
 ## Output budget
 
@@ -34,7 +34,7 @@ Set `IDENTITY_HOOK_ORIENTATION=0` to disable orientation injection. Nothing else
 
 ## Keeping it current
 
-The heads are regenerated from the projects' own docs and approved plans; they are not one-off writing. `bun scripts/claude/orientation-freshness.ts` compares each head's recorded date against the last commit date of its source file (README) in a local checkout:
+The heads are regenerated from the projects' own docs and approved plans; they are not one-off writing. `bun scripts/claude/orientation-freshness.ts` compares each head's recorded date against the last commit date of exactly the repository paths that head declares it was written from (`checks` in `scripts/claude/orientation.ts`), in a local checkout. The orca head, for instance, was written from anima's `openspec/changes`, not from an orca README, so that is what its freshness follows:
 
 - `stale` — the source changed after the recorded date; the command warns and `--check` exits 1;
 - `unverified` — no checkout was found, or the source has no readable date;

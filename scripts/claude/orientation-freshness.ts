@@ -1,9 +1,9 @@
 /**
  * Freshness check for the committed project orientation heads.
  *
- * Each head records the source file and date it was written from
- * (scripts/claude/orientation.ts). This check reads the current date of that
- * source file from a local checkout, when one can be found, and reports every
+ * Each head records the repository paths it was written from and its date
+ * (scripts/claude/orientation.ts). This check reads the current date of exactly
+ * those paths from a local checkout, when one can be found, and reports every
  * head whose source is newer than the recorded date. It never edits a head:
  * a stale report is the signal to review the repository and rewrite the head.
  *
@@ -18,14 +18,6 @@ import { existsSync, readdirSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { ORIENTATIONS, orientationWarning, type Orientation } from "./orientation.ts";
 
-/** The file in each project's repository the head was written from. */
-const SOURCE_FILE: Record<string, { repository: string; file: string }> = {
-  anima: { repository: "anima", file: "README.md" },
-  orca: { repository: "orca", file: "README.md" },
-  "colony-mesh": { repository: "colony-mesh", file: "README.md" },
-  "garden-hub": { repository: "garden-hub", file: "README.md" },
-};
-
 export type FreshnessReport =
   | { project: string; status: "current" }
   | { project: string; status: "stale"; message: string }
@@ -39,7 +31,7 @@ export interface FreshnessOptions {
    * that already know the layout (tests, a scheduled job).
    */
   checkout?(repository: string): string | undefined;
-  /** Date lookup for a repository + file; defaults to git's last commit date for that path. */
+  /** Date lookup for a repository path; defaults to git's last commit date for that path. */
   sourceDate?(repositoryPath: string, file: string): string | undefined;
 }
 
@@ -80,13 +72,29 @@ function locate(repository: string, roots: string[]): string | undefined {
 export function checkFreshness(orientations: readonly Orientation[], options: FreshnessOptions): FreshnessReport[] {
   const readDate = options.sourceDate ?? gitSourceDate;
   return orientations.map((orientation): FreshnessReport => {
-    const source = SOURCE_FILE[orientation.project];
-    if (!source) return { project: orientation.project, status: "unverified", reason: "no source file is recorded" };
-    const path = options.checkout?.(source.repository) ?? locate(source.repository, options.roots);
-    if (!path) return { project: orientation.project, status: "unverified", reason: `no checkout of ${source.repository} was found` };
-    const date = readDate(path, source.file);
-    if (!date) return { project: orientation.project, status: "unverified", reason: `${source.file} has no readable date in ${basename(path)}` };
-    const message = orientationWarning(orientation, date);
+    if (orientation.checks.length === 0) {
+      return { project: orientation.project, status: "unverified", reason: "no source file is recorded" };
+    }
+    // Follow exactly the paths the head says it was written from: a change to
+    // any of them makes the head stale, so a file it never read cannot mask one
+    // it did (the earlier check passed orca on a README the head never saw).
+    let newest: string | undefined;
+    for (const check of orientation.checks) {
+      const path = options.checkout?.(check.repository) ?? locate(check.repository, options.roots);
+      if (!path) {
+        return { project: orientation.project, status: "unverified", reason: `no checkout of ${check.repository} was found` };
+      }
+      const date = readDate(path, check.path);
+      if (!date) {
+        return {
+          project: orientation.project,
+          status: "unverified",
+          reason: `${check.path} has no readable date in ${basename(path)}`,
+        };
+      }
+      if (!newest || date > newest) newest = date;
+    }
+    const message = orientationWarning(orientation, newest);
     return message ? { project: orientation.project, status: "stale", message } : { project: orientation.project, status: "current" };
   });
 }

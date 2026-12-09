@@ -35,7 +35,7 @@ describe("checkFreshness", () => {
     mkdirSync(join(tree, ".git"), { recursive: true });
     const reports = checkFreshness([ORIENTATIONS.find((entry) => entry.project === "anima")!], {
       roots: [root],
-      sourceDate: (_path, file) => (file === "README.md" ? "2999-01-01" : undefined),
+      sourceDate: (_path, file) => (file === "CLAUDE.md" ? "2000-01-01" : "2999-01-01"),
     });
     expect(reports).toEqual([
       { project: "anima", status: "stale", message: expect.stringContaining("older than its source") },
@@ -51,5 +51,46 @@ describe("checkFreshness", () => {
     const reports = checkFreshness([anima], { roots: [root], sourceDate: () => anima.date });
     expect(reports).toEqual([{ project: "anima", status: "current" }]);
     rmSync(root, { recursive: true, force: true });
+  });
+});
+
+describe("freshness sources match what each head was written from", () => {
+  test("every head declares the repository and paths it was written from", () => {
+    for (const entry of ORIENTATIONS) {
+      expect(entry.checks.length).toBeGreaterThan(0);
+      for (const check of entry.checks) {
+        expect(check.repository.length).toBeGreaterThan(0);
+        expect(check.path.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  test("orca's freshness follows the anima files its head was written from, not an orca README", () => {
+    const orca = ORIENTATIONS.find((entry) => entry.project === "orca")!;
+    expect(orca.checks.every((check) => check.repository === "anima")).toBe(true);
+    expect(orca.checks.map((check) => check.path)).toContain("openspec/changes");
+    const paths: string[] = [];
+    const reports = checkFreshness([orca], {
+      roots: [],
+      checkout: (repository) => (repository === "anima" ? "/checkout/anima" : undefined),
+      sourceDate: (_path, file) => {
+        paths.push(file);
+        return file === "openspec/changes" ? "2999-01-01" : orca.date;
+      },
+    });
+    expect(paths).toContain("openspec/changes");
+    expect(reports).toEqual([{ project: "orca", status: "stale", message: expect.stringContaining("older than its source") }]);
+  });
+
+  test("the anima head checks both of the files its source names", () => {
+    const anima = ORIENTATIONS.find((entry) => entry.project === "anima")!;
+    expect(anima.checks.map((check) => check.path).sort()).toEqual(["CLAUDE.md", "README.md"]);
+  });
+
+  test("a head whose sources cannot be read is unverified, never current", () => {
+    const orca = ORIENTATIONS.find((entry) => entry.project === "orca")!;
+    expect(checkFreshness([orca], { roots: [], checkout: () => undefined })).toEqual([
+      { project: "orca", status: "unverified", reason: expect.stringContaining("no checkout of anima") },
+    ]);
   });
 });

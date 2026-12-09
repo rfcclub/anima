@@ -15,6 +15,14 @@
  * credentials or private content.
  */
 
+/** One repository path a head was written from; freshness follows exactly these. */
+export interface SourceCheck {
+  /** Checkout name of the repository the path lives in. */
+  repository: string;
+  /** File or directory, relative to the repository root. */
+  path: string;
+}
+
 export interface Orientation {
   /** Canonical project name as it appears in the injected text. */
   project: string;
@@ -24,6 +32,8 @@ export interface Orientation {
   source: string;
   /** ISO date (YYYY-MM-DD) of the recorded source. */
   date: string;
+  /** The exact repository paths the date covers, so freshness checks what the head was written from. */
+  checks: readonly SourceCheck[];
   /** The head itself: what / where / how driven / relation / state, plus the live-state caveat. */
   summary: string;
 }
@@ -41,6 +51,10 @@ export const ORIENTATIONS: readonly Orientation[] = [
     aliases: ["anima"],
     source: "rfcclub/anima README.md and CLAUDE.md @ ab7cb77 (2026-12-09)",
     date: "2026-12-09",
+    checks: [
+      { repository: "anima", path: "README.md" },
+      { repository: "anima", path: "CLAUDE.md" },
+    ],
     summary: [
       "Repo facts: the colony runtime hosting persistent, identity-grounded agents (rooms) as a Bun/TypeScript server (agents, memory, narrative, garden) with a React SPA in src/ui (Agent Town). Repo rfcclub/anima; docs/ and docs-site/, contributor guide CLAUDE.md.",
       "Driven with Bun 1.4.4: `bun start` (src/server.ts, port 3700), `ANIMA_UI_ENABLED=true bun start` for the UI, `bun cli talk <agent> <message>`, `bun test`, `bun run typecheck`, `bun run deploy` (scripts/deploy.sh).",
@@ -54,6 +68,7 @@ export const ORIENTATIONS: readonly Orientation[] = [
     aliases: ["orca"],
     source: "rfcclub/anima openspec/changes/*/tasks.md @ ab7cb77 (2026-12-09); the rfcclub/orca checkout was not read on this host",
     date: "2026-12-09",
+    checks: [{ repository: "anima", path: "openspec/changes" }],
     summary: [
       "Repo facts: the workflow framework (formerly LoomKit) that drives OpenSpec changes from intent to verified code. Repo rfcclub/orca (remote rfcclub/orca), which carries openspec/ and no docs/ directory.",
       "Driven from inside a change: `orca gate-plan`, `orca record-red`, `orca verify`, `orca gate-code`, as recorded in anima's openspec/changes/*/tasks.md.",
@@ -67,6 +82,10 @@ export const ORIENTATIONS: readonly Orientation[] = [
     aliases: ["colony-mesh"],
     source: "rfcclub/anima package.json and docs/mesh-mcp-runtime-usage.md @ ab7cb77 (2026-12-09)",
     date: "2026-12-09",
+    checks: [
+      { repository: "anima", path: "package.json" },
+      { repository: "anima", path: "docs/mesh-mcp-runtime-usage.md" },
+    ],
     summary: [
       "Repo facts: the agent-to-agent bus with mesh IDs, A2A only, exposed to CLI runtimes as one MCP server named `colony-mesh`. Repo rfcclub/colony-mesh; in anima it is a private Git dependency pinned in package.json and the lockfile, so a sibling checkout is unnecessary.",
       "Driven with `colony-mesh` (MCP): mesh_send, mesh_peek, mesh_pull, mesh_ack, mesh_status, mesh_thread, mesh_subscribe, mesh_unsubscribe, mesh_register_recipient, mesh_unregister_recipient. Usage is documented in docs/mesh-mcp-runtime-usage.md.",
@@ -80,6 +99,7 @@ export const ORIENTATIONS: readonly Orientation[] = [
     aliases: ["garden-hub"],
     source: "rfcclub/garden-hub README.md @ 494b8a7 (2026-12-08)",
     date: "2026-12-08",
+    checks: [{ repository: "garden-hub", path: "README.md" }],
     summary: [
       "Repo facts: a small local-first control plane for running several coding agents side by side, as four plain Node.js parts: tools/ghub-log.mjs (append-only JSONL event log), tools/ghub-mcp-server.mjs (durable threaded messages plus GitHub PR handoff), tools/ghub-dashboard.mjs (read-only loopback dashboard), extensions/garden-hub-wake.mjs (opt-in wake bridge). Repo rfcclub/garden-hub; docs: README.md, INSTALL.md, docs/channel-wake.md.",
       "Driven with Node: `node tools/ghub-log.mjs emit --type <type> --agent <id> --payload <json>`, `node tools/ghub-dashboard.mjs` (http://127.0.0.1:47820/), and one MCP registration per client (`claude mcp add garden-hub ...`). Its venice/ advisory layer is a one-line pointer only.",
@@ -210,7 +230,10 @@ export function selectOrientations(
   options: { budgetChars?: number; freshness?(orientation: Orientation): Freshness } = {},
 ): { blocks: string[]; deferred: string[] } {
   const projects = projectMentions(prompt);
-  if (directoryProject && !projects.includes(directoryProject)) projects.unshift(directoryProject);
+  // The working directory's project joins only when the prompt names none of the
+  // four: a prompt that names a project asks about that project, and adding the
+  // cwd project as well would split the budget and crowd it out.
+  if (projects.length === 0 && directoryProject) projects.push(directoryProject);
   const blocks: string[] = [];
   const deferred: string[] = [];
   if (projects.length === 0) return { blocks, deferred };

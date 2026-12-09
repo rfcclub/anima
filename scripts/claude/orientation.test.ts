@@ -182,3 +182,20 @@ describe("orientationWarning", () => {
     expect(orientationWarning(ORIENTATIONS[0], undefined)).toBeUndefined();
   });
 });
+
+describe("working directory allocation", () => {
+  test("the cwd project is not added when the prompt names another project", () => {
+    // Reviewer finding: in an anima cwd, naming orca must inject orca alone and
+    // spend the whole share on it, not split the budget with anima.
+    const { blocks } = selectOrientations("how do I verify a change with orca", "anima");
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toContain("Orientation: orca");
+    expect(blocks.some((block) => block.includes("Orientation: anima"))).toBe(false);
+  });
+
+  test("the cwd project is still added when the prompt names none of the four", () => {
+    const { blocks } = selectOrientations("what does this repo do", "anima");
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toContain("Orientation: anima");
+  });
+});
