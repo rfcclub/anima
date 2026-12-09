@@ -86,10 +86,6 @@ export interface ReconcilerConfig {
    * waived.
    */
   staleChangeRequestMs?: number;
-  /** Cap on open pull requests one reviewer may hold at once. Unset means no cap. */
-  maxOpenReviewsPerReviewer?: number;
-  /** Cap on pool reviewers one pull request may have at once. Unset means no cap. */
-  maxReviewersPerPr?: number;
   retryBackoffMs: number;
 }
 

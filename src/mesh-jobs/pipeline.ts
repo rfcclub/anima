@@ -226,7 +226,7 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
 export interface IssueDispatchDeps {
   config: PipelineConfig;
   work: MeshJobsWorkConfig;
-  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins">>;
+  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins" | "reviewClaimNumbers" | "finishReviewClaims">>;
   mesh: Pick<MeshJobsClient, "enqueue"> & Partial<Pick<MeshJobsClient, "getJob">>;
   gh: GhRunner;
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice outside the lane. */
@@ -750,6 +750,9 @@ const LANE_BRANCH = /^work\/[0-9]+-w[0-9a-f]{6,16}$/;
 /** The shortest backoff after a failed re-review poll; longer poll intervals start at half the interval. */
 const REREVIEW_POLL_BACKOFF_BASE_MS = 60_000;
 
+/** How many open pull requests one dispatch poll reads; a shorter list is the whole open set for that repository. */
+const POLL_LIMIT = 100;
+
 /**
  * One poll for open pull requests outside the work loop whose head moved on: a reviewer with a standing review
  * (approval or change request) on an earlier head is told once that the new head needs one (rfcclub/anima#730).
@@ -863,25 +866,36 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
     try {
       raw = await gh([
         "pr", "list", "--repo", repo, "--state", "open",
-        "--json", "number,headRefOid,isDraft,author,createdAt,labels", "--limit", "100",
+        "--json", "number,headRefOid,isDraft,author,createdAt,labels", "--limit", String(POLL_LIMIT),
       ]);
     } catch (error) {
       log("error", "PR review dispatch poll failed", { repo, error: errorText(error) });
       continue;
     }
 
-    let prs: GitHubPullRequest[];
+    let listed: GitHubPullRequest[];
     try {
-      prs = (JSON.parse(raw) as GitHubPullRequest[]).filter((pr) =>
-        Number.isInteger(pr?.number) && pr.number > 0
-        && pr.isDraft !== true
-        && typeof pr.headRefOid === "string" && /^[0-9a-f]{40}$/i.test(pr.headRefOid)
-        && (config.notBefore === undefined
-          || (typeof pr.createdAt === "string" && Date.parse(pr.createdAt) >= config.notBefore))
-        && !workPrs.has(`${repo.toLowerCase()}#${pr.number}`));
+      const parsed = JSON.parse(raw) as GitHubPullRequest[];
+      if (!Array.isArray(parsed)) throw new Error("not a list");
+      listed = parsed;
     } catch {
       log("error", "PR review dispatch poll returned invalid JSON", { repo });
       continue;
+    }
+    const prs = listed.filter((pr) =>
+      Number.isInteger(pr?.number) && pr.number > 0
+      && pr.isDraft !== true
+      && typeof pr.headRefOid === "string" && /^[0-9a-f]{40}$/i.test(pr.headRefOid)
+      && (config.notBefore === undefined
+        || (typeof pr.createdAt === "string" && Date.parse(pr.createdAt) >= config.notBefore))
+      && !workPrs.has(`${repo.toLowerCase()}#${pr.number}`));
+    // A pull request the poll no longer lists as open has closed or merged, so the reviews it held stop counting
+    // (rfcclub/anima#823). The list is the only read this needs; a truncated one proves nothing, so it frees no claim.
+    if (listed.length < POLL_LIMIT) {
+      const open = new Set(listed.map((entry) => entry?.number).filter((n): n is number => Number.isInteger(n)));
+      for (const number of deps.store.reviewClaimNumbers?.(repo) ?? []) {
+        if (!open.has(number)) deps.store.finishReviewClaims?.({ repo, number });
+      }
     }
     for (const pr of prs) polled.push({ repo, pr });
   }

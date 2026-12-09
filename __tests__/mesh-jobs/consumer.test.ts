@@ -35,6 +35,12 @@ class FakeJobs implements JobsPort {
   async report(id: string, report: MeshJobReport) { this.calls.push(`report:${id}`); this.reports.push(report); return CLAIM; }
 }
 
+/** A port that can hand a claim back, as the gateway's `release` route allows (rfcclub/anima#823). */
+class ReleasingJobs extends FakeJobs {
+  released: string[] = [];
+  async release(id: string) { this.calls.push(`release:${id}`); this.released.push(id); return CLAIM; }
+}
+
 function github(reviews: PullRequestReview[] = [], headSha = HEAD): GitHubReader & { reviewReads: number } {
   return {
     reviewReads: 0,
@@ -709,5 +715,35 @@ describe("MeshJobConsumer: review tree (#725)", () => {
     });
     await failing.tick();
     expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+  });
+});
+
+describe("MeshJobConsumer: review load caps (rfcclub/anima#823)", () => {
+  test("a refused claim is handed back, writes one log line, and is not run", async () => {
+    const jobs = new ReleasingJobs();
+    const t = turn();
+    const lines: string[] = [];
+    // Build a consumer whose review-load guard refuses this claim.
+    const c2 = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: github([review()]), runTurn: t.run, heartbeatMs: 60_000, turnTimeoutMs: 600_000,
+      now: () => CLAIM_AT,
+      reviewLoad: {
+        refusal: () => ({ limit: "open-reviews", reason: "jade already holds 2 open reviews; the pool limit is 2" }),
+        record: () => {},
+        complete: () => {},
+        drop: () => {},
+      },
+      log: (level, message, fields) => lines.push(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
+    });
+    await c2.tick();
+    expect(t.calls.length).toBe(0);
+    expect(jobs.calls).toContain("claim");
+    // The claim was handed back rather than reported failed: a release, and the job is not dropped.
+    expect(jobs.reports).toEqual([]);
+    expect(jobs.released).toEqual(["claim-1"]);
+    const refusal = lines.filter((line) => line.includes("review claim refused"));
+    expect(refusal).toHaveLength(1);
+    expect(refusal[0]).toContain("open-reviews");
   });
 });

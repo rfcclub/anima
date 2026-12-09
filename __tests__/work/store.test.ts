@@ -362,3 +362,66 @@ describe("database path", () => {
     expect(resolveWorkDbPath({ HOME: "/home/user" })).toBe("/home/user/.anima/work.db");
   });
 });
+
+describe("review claims (rfcclub/anima#823)", () => {
+  const HEAD = "a".repeat(40);
+  const claim = (s: WorkStore, over: Partial<Parameters<WorkStore["recordReviewClaim"]>[0]> = {}) => s.recordReviewClaim({
+    claimId: "c1", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: HEAD, ...over,
+  });
+
+  test("a reviewer's open count is its distinct pull requests, whatever the head", () => {
+    const s = open();
+    expect(claim(s)).toBe(true);
+    expect(claim(s, { claimId: "c2", head: "b".repeat(40) })).toBe(true);
+    // The same pull request on a second claim is one open review, not two.
+    claim(s, { claimId: "c3", head: "b".repeat(40) });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    expect(s.openReviewCountForReviewer("CLEO@anima")).toBe(1);
+    expect(s.openReviewCountForReviewer("jade@anima")).toBe(0);
+  });
+
+  test("a posted review keeps counting until the pull request closes", () => {
+    const s = open();
+    claim(s);
+    s.completeReviewClaim("c1");
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD })).toBe(1);
+    s.finishReviewClaims({ repo: "rfcclub/anima", number: 7 });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD })).toBe(0);
+  });
+
+  test("a dropped claim frees the slot at once and the head counts one reviewer fewer", () => {
+    const s = open();
+    claim(s, { claimId: "c1", reviewerMeshId: "cleo@anima" });
+    claim(s, { claimId: "c2", reviewerMeshId: "jade@anima" });
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD })).toBe(2);
+    s.dropReviewClaim("c1");
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: HEAD })).toBe(1);
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+  });
+
+  test("the head count is per revision: a moved head carries no reviewers yet", () => {
+    const s = open();
+    claim(s);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: "b".repeat(40) })).toBe(0);
+  });
+
+  test("the same claim recorded twice is one row", () => {
+    const s = open();
+    expect(claim(s)).toBe(true);
+    expect(claim(s)).toBe(false);
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+  });
+
+  test("a row untouched past the retention window stops counting", () => {
+    let clock = Date.parse("2026-11-01T00:00:00Z");
+    const s = WorkStore.open(":memory:", { now: () => clock });
+    stores.push(s);
+    claim(s, { claimId: "old", reviewerMeshId: "cleo@anima" });
+    clock += 8 * 24 * 3_600_000;
+    claim(s, { claimId: "new", reviewerMeshId: "jade@anima", number: 8 });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+    expect(s.openReviewCountForReviewer("jade@anima")).toBe(1);
+  });
+});

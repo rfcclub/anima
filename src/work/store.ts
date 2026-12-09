@@ -1466,12 +1466,11 @@ export class WorkStore {
     return row.n;
   }
 
-  /** Mesh IDs a reviewer holds reviews on, for the "already at the limit" log line. */
-  reviewerHeldPullRequests(reviewerMeshId: string): string[] {
+  /** The pull requests of one repository that carry a review-claim row right now. */
+  reviewClaimNumbers(repo: string): number[] {
     return (this.db.query(
-      "SELECT DISTINCT repo, number FROM review_claims WHERE reviewer_mesh_id = ? ORDER BY repo, number",
-    ).all(reviewerMeshId.toLowerCase()) as Array<{ repo: string; number: number }>)
-      .map((row) => `${row.repo}#${row.number}`);
+      "SELECT DISTINCT number FROM review_claims WHERE repo = ? ORDER BY number",
+    ).all(repo.toLowerCase()) as Array<{ number: number }>).map((row) => row.number);
   }
 
   /** Rows older than the retention window cannot describe a live claim or an open pull request any more. */
