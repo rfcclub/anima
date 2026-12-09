@@ -531,8 +531,22 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     for (const issue of issues) polled.push({ repo, issue });
   }
 
-  // One order across every repository, so the shared per-poll cap goes to a labelled item first wherever it sits.
-  for (const { repo, issue } of labelledFirst(polled, (entry) => entry.issue.labels)) {
+  // Give already-started backlog work a turn before fresh issues consume the shared poll cap (#844).
+  // This snapshot only sets the order; recovery still re-reads the work, issue and old claim under the same gates.
+  const approvalKey = (repo: string, number: number, digest: string) => `${repo.toLowerCase()}#${number}@${digest.toLowerCase()}`;
+  const latestByApproval = new Map<string, WorkRecord>(store.listWorks().map((record) =>
+    [approvalKey(record.repo, record.issue, record.approvedDigest), record]));
+  const recovering: typeof polled = [];
+  const other: typeof polled = [];
+  for (const entry of labelledFirst(polled, ({ issue }) => issue.labels)) {
+    const latest = latestByApproval.get(approvalKey(entry.repo, entry.issue.number, issueDigest(entry.issue.body)));
+    const continuation = latest?.prNumber === null && latest.sessionsUsed > 0 && (
+      (latest.state === "blocked" && LIMIT_BLOCK_REASON.test(latest.blockedReason ?? "")) ||
+      (latest.state === "checkpointed" && hasContinuedAfterLimit(store, latest))
+    );
+    (continuation ? recovering : other).push(entry);
+  }
+  for (const { repo, issue } of [...recovering, ...other]) {
     if (dispatched >= config.maxPerPoll) break;
     const high = hasHighPriority(issue.labels);
     const priority = high ? HIGH_PRIORITY : undefined;

@@ -140,6 +140,38 @@ describe("Slice 1 checkpointed work dispatch", () => {
     expect(enqueued).toHaveLength(1);
   });
 
+  function freshAheadOfBlocked(args: string[]) {
+    const labels = [{ name: "orca:approved" }];
+    if (args[0] === "issue") return Promise.resolve(JSON.stringify([
+      { number: 20, body, labels, createdAt: "2026-11-02T00:00:00Z" },
+      { number: 7, body, labels, createdAt: "2026-11-01T00:00:00Z" },
+    ]));
+    if (args[0] === "api" && args[1] !== "graphql") return Promise.resolve(JSON.stringify(["orca:approved"]));
+    return gh(args);
+  }
+
+  test("the sole poll slot resumes the pinned work before a new approval (#844)", async () => {
+    const blocked = stopped(7, true);
+    const { mesh, enqueued } = gateway("expired");
+    expect(await dispatch(mesh, freshAheadOfBlocked)).toBe(1);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({
+      workRef: `${blocked.workId}.${digest}`, eligible: ["worker@mesh"],
+    });
+    expect(store.getWork(blocked.workId)?.state).toBe("checkpointed");
+  });
+
+  test("fresh work may use the poll slot while the continuation cap is full (#844)", async () => {
+    continued(30);
+    continued(31);
+    const blocked = stopped(7, true);
+    const { mesh, enqueued } = gateway("expired");
+    expect(await dispatch(mesh, freshAheadOfBlocked)).toBe(1);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({ target: { number: 20 } });
+    expect(store.getWork(blocked.workId)?.state).toBe("blocked");
+  });
+
   test("Slice 1 the blocked backlog waits while two continued works already hold slots (#844)", async () => {
     continued(30);
     continued(31);
