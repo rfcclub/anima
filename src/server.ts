@@ -261,6 +261,17 @@ async function resolveAgentMemoryStore(roomDir: string): Promise<AgentMemoryStor
   return createAgentMemoryStore(config, roomDir);
 }
 
+/** The agent's own Hindsight bank (`memory.hindsightBank`) from her room config, read per agent (#664). */
+async function resolveAgentHindsightBank(roomDir: string): Promise<string | undefined> {
+  const configPath = join(roomDir, "config.yaml");
+  if (!existsSync(configPath)) return undefined;
+  try {
+    return loadRoomConfig(readFileSync(configPath, "utf-8")).memory?.hindsightBank;
+  } catch {
+    return undefined;
+  }
+}
+
 async function createProviderForType(type: ProviderType): Promise<Provider> {
   // Try registry first — supports any provider defined in providers.d/
   const registry = await getRegistry();
@@ -951,6 +962,9 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
         roomsDir: roomsDir(),
         resolveProvider: resolveDreamProvider,
         resolveMemoryStore: resolveAgentMemoryStore,
+        // A reflection lands in the agent's own Hindsight bank only when her room opted in (#664).
+        resolveHindsightBank: resolveAgentHindsightBank,
+        hindsight: { log: (level, msg, fields) => log(level, msg, fields) },
         prompt: LUCID_DREAM_SWEEP_PROMPT,
       });
       log("info", "lucid dream sweep completed", {});
@@ -1297,7 +1311,7 @@ if (import.meta.main) {
     // file exists; each worker works as its agent's mesh ID (rfcclub/anima#103). Never throws.
     const { startMeshJobConsumer } = await import("./mesh-jobs/start");
     const { defaultMeshJobsConfigPath } = await import("./mesh-jobs/config");
-    startMeshJobConsumer({ configPath: defaultMeshJobsConfigPath(), presence: meshJobsPresence, log });
+    startMeshJobConsumer({ configPath: defaultMeshJobsConfigPath(), presence: meshJobsPresence, roomsDir: roomsDir(), log });
   } catch (error) {
     log("error", "server failed to start", {
       stack: error instanceof Error ? error.stack : undefined,

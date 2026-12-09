@@ -7,6 +7,7 @@ import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../too
 import { reviewPoster, reviewTreePreparer } from "./review-tree";
 import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
 import { reviewStdoutText } from "./review-text";
+import { reviewVerdictRetainer } from "./verdict-retain";
 
 /**
  * Where a review tree clones from: the work loop's `cloneUrl` when it is configured, else the repository's GitHub
@@ -35,6 +36,8 @@ export interface StartMeshJobConsumerOptions {
   /** Null when ANIMA_MESH_PRESENCE is off: the workers then have no mesh ID to work as. */
   presence: MeshJobsPresence | null;
   log: ConsumerLog;
+  /** The deployment's room root, for the per-agent `memory.hindsightBank` gate (#664). Defaults to `ANIMA_ROOMS_DIR` or `./rooms`. */
+  roomsDir?: string;
 }
 
 /** Timer and dispatcher share an in-flight reconciliation rather than racing two ticks. */
@@ -139,6 +142,7 @@ async function captureReviewStderr(stream: ReadableStream<Uint8Array>, agent: st
  */
 export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() => void) | null {
   const { configPath, presence, log } = options;
+  const roomsDir = options.roomsDir ?? process.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms");
   try {
     const config = loadMeshJobsConfig(configPath);
     if (!config) return null;
@@ -159,6 +163,9 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       // through the agent's own App (#725). The body is passed through unchanged and never logged here.
       prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo)),
       postReview: reviewPoster(),
+      // A landed review's verdict also reaches her own Hindsight bank and the colony bank (#664), gated per agent
+      // on `memory.hindsightBank`: a room that did not opt in makes no network call.
+      retainReviewVerdict: reviewVerdictRetainer(roomsDir, { log: (level, msg, fields) => log(level === "info" ? "info" : "error", msg, fields) }),
       heartbeatMs: config.heartbeatMs,
       turnTimeoutMs: config.turnTimeoutMs,
       ...(work ? { work } : {}),

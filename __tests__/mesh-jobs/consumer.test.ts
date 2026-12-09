@@ -711,3 +711,55 @@ describe("MeshJobConsumer: review tree (#725)", () => {
     expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
   });
 });
+
+describe("MeshJobConsumer: a completed review's verdict reaches Hindsight (#664)", () => {
+  function consumerWithRetain(jobs: FakeJobs, gh: GitHubReader, t: FakeTurn, retain: (input: any) => Promise<void>, log?: (line: string) => void) {
+    const c = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: gh, runTurn: t.run, heartbeatMs: 60_000, turnTimeoutMs: 600_000,
+      now: () => CLAIM_AT,
+      retainReviewVerdict: retain,
+      log: (level, message, fields) => log?.(`${level} ${message} ${JSON.stringify(fields ?? {})}`),
+    });
+    return { c };
+  }
+
+  test("the verdict and its short conclusion are handed over once, without the review transcript", async () => {
+    const seen: any[] = [];
+    const jobs = new FakeJobs();
+    const gh = github([review({ body: "Reviewer: Jade\nAPPROVE\nThe change is one concrete step and its open question is answered." })]);
+    const t = turn();
+    const { c } = consumerWithRetain(jobs, gh, t, async (input) => { seen.push(input); });
+    await c.tick();
+
+    expect(seen).toEqual([{
+      agent: "jade", repo: "rfcclub/anima", pr: 80, verdict: "APPROVE",
+      conclusion: "The change is one concrete step and its open question is answered.",
+    }]);
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+  });
+
+  test("a failing retain never changes the review outcome and never logs the conclusion", async () => {
+    const lines: string[] = [];
+    const jobs = new FakeJobs();
+    const gh = github([review()]);
+    const t = turn();
+    const { c } = consumerWithRetain(jobs, gh, t, async () => { throw new Error("hindsight down"); }, (line) => lines.push(line));
+    await c.tick();
+
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+    expect(lines.join("\n")).not.toContain("No findings"); // the review body never reaches the log
+    expect(lines.some((line) => line.includes("hindsight retain"))).toBe(true);
+  });
+
+  test("a review that never lands retains nothing", async () => {
+    let calls = 0;
+    const jobs = new FakeJobs();
+    const gh = github([github([], "def5678000000000000000000000000000000000").reviews]).reviews;
+    const t = turn(async () => {});
+    const { c } = consumerWithRetain(jobs, { ...github([]), reviews: async () => [] }, t, async () => { calls++; });
+    await c.tick();
+    expect(calls).toBe(0);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+  });
+});

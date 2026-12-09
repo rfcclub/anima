@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { LucidDream } from "./lucid-dream";
 import type { Provider } from "../providers/interface";
 import type { AgentMemoryStore } from "../memory/contract";
+import { retainConclusion, type RetainConclusionOptions, type RetainConclusionResult } from "../memory/hindsight-retain";
 
 export interface LucidDreamSweepState {
   startedAt: string;
@@ -32,6 +33,18 @@ export interface LucidDreamSweepOptions {
    *  directly via AgentMemoryStore.remember(). Omitting it keeps the sweep
    *  file-only, same as before this was added. */
   resolveMemoryStore?: (roomDir: string) => Promise<AgentMemoryStore | undefined>;
+  /** Optional — the agent's own Hindsight bank (`memory.hindsightBank`), read per agent. Absent or
+   *  undefined keeps the reflection out of Hindsight: no network call is made at all. */
+  resolveHindsightBank?: (roomDir: string) => Promise<string | undefined>;
+  /** Where the retain sends the conclusion and how it reports it; read per call, never logged. */
+  hindsight?: {
+    configPath?: string;
+    timeoutMs?: number;
+    fetchFn?: typeof fetch;
+    log?: RetainConclusionOptions["log"];
+  };
+  /** Overridable for tests. */
+  retainConclusionFn?: typeof retainConclusion;
   prompt: string;
 }
 
@@ -49,7 +62,8 @@ export interface LucidDreamSweepOptions {
  */
 export class LucidDreamSweep {
   async run(options: LucidDreamSweepOptions): Promise<void> {
-    const { roomsDir, resolveProvider, resolveMemoryStore, prompt } = options;
+    const { roomsDir, resolveProvider, resolveMemoryStore, resolveHindsightBank, hindsight } = options;
+    const { prompt } = options;
     try {
       const stagingDir = join(roomsDir, "staging");
       await mkdir(stagingDir, { recursive: true });
@@ -83,8 +97,11 @@ export class LucidDreamSweep {
           const roomDir = join(roomsDir, agent);
           const provider = await resolveProvider(roomDir);
           const memoryStore = await resolveMemoryStore?.(roomDir);
-          await lucidDream.run({ roomDir, roomsDir, agentName: agent, userPrompt: prompt, provider, memoryStore });
+          const result = await lucidDream.run({ roomDir, roomsDir, agentName: agent, userPrompt: prompt, provider, memoryStore });
           reflected = true;
+          // The agent's conclusion, not the transcript, goes into her own bank. Only a finished
+          // reflection is retained, and a retain failure can never change the reflection outcome.
+          await this.retainReflection(options, agent, result.response);
         } catch (err) {
           console.error(
             JSON.stringify({
@@ -144,6 +161,45 @@ export class LucidDreamSweep {
         }),
       );
     }
+  }
+
+  /**
+   * Retain one reflection conclusion to the agent's own Hindsight bank (rfcclub/anima#664).
+   *
+   * Opt-in per agent: without a configured bank nothing is called, so no network call is made and a
+   * room that has not opted in behaves exactly as before. `retainConclusion` never throws and refuses
+   * a bank that belongs to another agent or to a repository, so an outage or a misconfigured room
+   * cannot fail the sweep and cannot move one agent's learning into someone else's bank.
+   */
+  private async retainReflection(
+    options: LucidDreamSweepOptions,
+    agent: string,
+    response: string,
+  ): Promise<RetainConclusionResult | undefined> {
+    let bank: string | undefined;
+    try {
+      bank = await options.resolveHindsightBank?.(join(options.roomsDir, agent));
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: "warn",
+          ts: new Date().toISOString(),
+          msg: "lucid dream sweep: hindsight bank could not be resolved",
+          agent,
+          error: String(err),
+        }),
+      );
+      return undefined;
+    }
+    if (!bank) return undefined;
+    return (options.retainConclusionFn ?? retainConclusion)({
+      agent,
+      bank,
+      content: response,
+      context: "lucid dream reflection",
+      tags: ["lucid-dream"],
+      ...options.hindsight,
+    });
   }
 
   /**

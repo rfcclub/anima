@@ -2,7 +2,7 @@ import { redactSecrets } from "../work/publish-secrets";
 import { intentRevision, type IntentTarget } from "../tools/review-budget";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
 import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
-import { parseReviewText, type ReviewEvent } from "./review-text";
+import { parseReviewText, reviewConclusion, type ReviewEvent } from "./review-text";
 
 /** The `/jobs` calls one worker makes; `MeshJobsClient` implements it. */
 export interface JobsPort {
@@ -105,6 +105,12 @@ export interface MeshJobConsumerOptions {
    * tree and must review from the diff alone. The checkout is disposed by the consumer when the turn ends.
    */
   prepareReviewTree?(input: { repo: string; headSha: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
+  /**
+   * Retains a completed review's verdict to Hindsight (#664). Optional: absent means nothing leaves the process.
+   * It is failure-soft — a throw is logged without the review text and never changes the review's outcome — and it
+   * is called only when the review actually landed on GitHub.
+   */
+  retainReviewVerdict?(input: { agent: string; repo: string; pr: number; verdict: string; conclusion: string }): Promise<void>;
   /** How long a worker leaves the queue alone after handing a claim back, so a released job is not re-claimed in a loop. Default 30 s. */
   releaseBackoffMs?: number;
   now?: () => number;
@@ -497,7 +503,10 @@ export class MeshJobConsumer {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
         return "lease-lost";
       }
-      if (evidence) return { outcome: "done", evidenceRef: evidence.url };
+      if (evidence) {
+        await this.retainVerdict(worker, repo, number, evidence.body);
+        return { outcome: "done", evidenceRef: evidence.url };
+      }
 
       // A timed-out turn always fails as a timeout: text it happened to write before the abort is not a review the
       // host may post (#725).
@@ -543,7 +552,10 @@ export class MeshJobConsumer {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
         return "lease-lost";
       }
-      if (posted) return { outcome: "done", evidenceRef: posted.url };
+      if (posted) {
+        await this.retainVerdict(worker, repo, number, posted.body);
+        return { outcome: "done", evidenceRef: posted.url };
+      }
       return failed("review-not-posted", { posted: "review tool accepted the text but no review is on the head" });
     } catch (error) {
       // A lost lease is never a review failure: the claim belongs to someone else, so nothing is reported and the
@@ -559,6 +571,27 @@ export class MeshJobConsumer {
       return failed("tool-error", { tool: "anima_github", error: redactSecrets(errorText(error)) });
     } finally {
       lease.stop();
+    }
+  }
+
+  /**
+   * Hand a landed review's verdict to the agent's learning (#664). Only the verdict and its short conclusion go:
+   * the review body is parsed to a conclusion and never logged or retained whole. A failure here is the agent's
+   * learning not landing, not a review failing, so it is logged and the review keeps its `done` outcome.
+   */
+  private async retainVerdict(worker: Worker, repo: string, pr: number, body: string): Promise<void> {
+    const retain = this.options.retainReviewVerdict;
+    if (!retain) return;
+    const parsed = parseReviewText(body, worker.agent);
+    if (!parsed) return;
+    try {
+      await retain({
+        agent: worker.agent, repo, pr, verdict: parsed.event, conclusion: reviewConclusion(body, worker.agent),
+      });
+    } catch (error) {
+      this.log("error", "hindsight retain of the review verdict failed", {
+        agent: worker.agent, repo, pr, error: redactSecrets(errorText(error)),
+      });
     }
   }
 

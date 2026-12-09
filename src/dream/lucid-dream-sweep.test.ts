@@ -242,3 +242,107 @@ test("consecutive failing runs raise the failure streak recorded for that agent"
   await sweep.run({ roomsDir, resolveProvider: async () => fakeProvider, prompt: "reflect" });
   expect((await readState()).failureStreak).toEqual({});
 });
+
+// rfcclub/anima#664 — reflections reach the agent's own Hindsight bank, opt-in and failure-soft.
+import { writeFileSync as writeCfg } from "node:fs";
+
+function hindsightConfig(): string {
+  const dir = mkdtempSync(join(tmpdir(), "lucid-sweep-hs-"));
+  const path = join(dir, "coding-agent.json");
+  writeCfg(path, JSON.stringify({ apiUrl: "http://hs.test:8891", apiToken: "tok-SECRET" }), "utf-8");
+  return path;
+}
+
+test("with a bank configured for an agent, a completed reflection retains one conclusion to her own bank", async () => {
+  const seen: Array<{ url: string; body: { mode: string; items: Array<{ content: string; context: string }> } }> = [];
+  const fetchFn = (async (url: string, init: RequestInit) => {
+    seen.push({ url, body: JSON.parse(String(init.body)) });
+    return new Response(JSON.stringify({ success: true, items_count: 1, async: false }), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  await new LucidDreamSweep().run({
+    roomsDir,
+    resolveProvider: async () => fakeProvider,
+    prompt: "reflect",
+    resolveHindsightBank: async (roomDir) => (roomDir.endsWith("/lena") ? "anima-lena" : undefined),
+    hindsight: { configPath: hindsightConfig(), fetchFn },
+  });
+
+  expect(seen).toHaveLength(1); // lena is the only opted-in agent
+  expect(seen[0]!.url).toBe("http://hs.test:8891/v1/default/banks/anima-lena/memories");
+  expect(seen[0]!.body.mode).toBe("concise");
+  expect(seen[0]!.body.items).toHaveLength(1);
+  expect(seen[0]!.body.items[0]!.content).toBe("reflection");
+  expect(seen[0]!.body.items[0]!.context).toBe("lucid dream reflection");
+});
+
+test("without a configured bank no network call is made", async () => {
+  let calls = 0;
+  const fetchFn = (async () => {
+    calls++;
+    return new Response(JSON.stringify({ success: true, items_count: 1 }), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  await new LucidDreamSweep().run({
+    roomsDir,
+    resolveProvider: async () => fakeProvider,
+    prompt: "reflect",
+    resolveHindsightBank: async () => undefined,
+    hindsight: { configPath: hindsightConfig(), fetchFn },
+  });
+
+  expect(calls).toBe(0);
+  expect((await readState()).completed).toBe(true);
+});
+
+test("a Hindsight failure does not change the sweep outcome and is logged without the reflection text", async () => {
+  const logged: string[] = [];
+  const realError = console.error;
+  console.error = (line: unknown) => { logged.push(String(line)); };
+  try {
+    await new LucidDreamSweep().run({
+      roomsDir,
+      resolveProvider: async () => fakeProvider,
+      prompt: "reflect",
+      resolveHindsightBank: async () => "anima-lena",
+      hindsight: {
+        configPath: hindsightConfig(),
+        fetchFn: (async () => { throw new Error("hindsight down"); }) as unknown as typeof fetch,
+        log: (level, msg, fields) => console.error(JSON.stringify({ level, msg, ...fields })),
+      },
+    });
+  } finally {
+    console.error = realError;
+  }
+
+  const state = await readState();
+  expect(state.completed).toBe(true);
+  expect(state.failedAgents).toEqual([]);
+  const atHindsight = logged.filter((line) => line.includes("hindsight retain conclusion"));
+  expect(atHindsight).toHaveLength(2);
+  expect(atHindsight.every((line) => line.includes('"outcome":"error"'))).toBe(true);
+  expect(logged.join("\n")).not.toContain("reflection"); // never the content
+});
+
+test("a reflection for agent A is never retained into agent B's bank or the repository bank", async () => {
+  const seen: string[] = [];
+  const fetchFn = (async (url: string) => {
+    seen.push(url);
+    return new Response(JSON.stringify({ success: true, items_count: 1 }), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  const logged: string[] = [];
+  await new LucidDreamSweep().run({
+    roomsDir,
+    resolveProvider: async () => fakeProvider,
+    prompt: "reflect",
+    // A misconfigured room: lena's bank is hana's, hana's bank is the repository bank.
+    resolveHindsightBank: async (roomDir) => (roomDir.endsWith("/lena") ? "anima-hana" : "coding-agent::anima"),
+    hindsight: { configPath: hindsightConfig(), fetchFn, log: (_l, msg, fields) => logged.push(`${msg} ${JSON.stringify(fields)}`) },
+  });
+
+  expect(seen).toEqual([]); // neither bank is reachable for either agent
+  expect(logged.join("\n")).toContain("not-agent-bank");
+  expect(logged.join("\n")).toContain("repository-bank");
+  expect((await readState()).completed).toBe(true);
+});
