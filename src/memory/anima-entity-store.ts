@@ -358,9 +358,13 @@ export class AnimaEntityStore implements AgentMemoryStore {
     const where: string[] = [];
     const params: SQLQueryBindings[] = [];
     if (options.scopes && options.scopes.length > 0) {
+      // Match the scope a record reports, falling back to its type only for
+      // legacy rows that predate the scope column. Testing scope and type
+      // independently would return a record whose (e.g. locked) scope differs
+      // from the requested kind just because its type happens to match.
       const placeholders = options.scopes.map(() => "?").join(", ");
-      where.push(`(scope IN (${placeholders}) OR type IN (${placeholders}))`);
-      params.push(...options.scopes, ...options.scopes);
+      where.push(`(CASE WHEN scope IS NULL OR scope = '' THEN type ELSE scope END) IN (${placeholders})`);
+      params.push(...options.scopes);
     }
     if (options.since !== undefined) {
       where.push("created_at >= ?");

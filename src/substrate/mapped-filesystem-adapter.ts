@@ -879,7 +879,8 @@ function renderMemoryRecords(
     const reference = evidenceReference(entry);
     const citation = `(id: ${entry.id}, ${entry.createdAt}${reference ? `, ref: ${reference}` : ""})`;
     const prefix = `- [${entry.scope}] `;
-    const separator = lines.length + 1;
+    // Every appended line costs exactly one separator: the newline before it.
+    const separator = 1;
     const available = maxChars - used - separator;
     const text = entry.content.trim();
     const full = `${prefix}${text} ${citation}`;
