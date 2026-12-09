@@ -1,3 +1,4 @@
+import { MEMORY_SCOPES, isMemoryScope } from "./scope";
 import type {
   AgentMemoryEntry,
   AgentMemoryStore,
@@ -15,7 +16,8 @@ export const DEFAULT_WRITE_SCOPES: readonly MemoryScope[] = [
 ];
 
 export interface ScopedStorePolicy {
-  cartridge: string;
+  /** Absent when no cartridge is active: locked scopes and scope validation still apply. */
+  cartridge?: string;
   writeScopes?: MemoryScope[];
 }
 
@@ -28,10 +30,22 @@ export interface ScopeViolation {
 export class MemoryScopeViolationError extends Error {
   constructor(
     public readonly scope: MemoryScope,
-    public readonly cartridge: string,
+    public readonly cartridge?: string,
   ) {
-    super(`memory scope "${scope}" is not writable while cartridge "${cartridge}" is active`);
+    super(
+      cartridge
+        ? `memory scope "${scope}" is not writable while cartridge "${cartridge}" is active`
+        : `memory scope "${scope}" is locked and cannot be written by an agent`,
+    );
     this.name = "MemoryScopeViolationError";
+  }
+}
+
+/** Thrown when a write carries a scope value that is not one of the contract's scopes. */
+export class InvalidMemoryScopeError extends Error {
+  constructor(public readonly value: unknown) {
+    super(`memory scope "${String(value)}" is not a known scope`);
+    this.name = "InvalidMemoryScopeError";
   }
 }
 
@@ -47,7 +61,8 @@ export class ScopedMemoryStore implements AgentMemoryStore {
     private readonly inner: AgentMemoryStore,
     private readonly policy: ScopedStorePolicy,
   ) {
-    const declared = policy.writeScopes ?? [...DEFAULT_WRITE_SCOPES];
+    // Without a cartridge no policy is declared, so every non-locked scope stays writable.
+    const declared = policy.writeScopes ?? (policy.cartridge ? DEFAULT_WRITE_SCOPES : MEMORY_SCOPES);
     this.allowed = new Set(declared.filter((s) => !LOCKED_SCOPES.includes(s)));
   }
 
@@ -56,18 +71,20 @@ export class ScopedMemoryStore implements AgentMemoryStore {
   }
 
   async remember(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): Promise<AgentMemoryEntry> {
+    // The scope arrives from a tool argument, so validate it instead of trusting the cast.
+    if (!isMemoryScope(entry.scope)) throw new InvalidMemoryScopeError(entry.scope);
     if (!this.allowed.has(entry.scope)) {
       this.audit.push({
-        cartridge: this.policy.cartridge,
+        cartridge: this.policy.cartridge ?? "none",
         scope: entry.scope,
         timestamp: new Date().toISOString(),
       });
       throw new MemoryScopeViolationError(entry.scope, this.policy.cartridge);
     }
-    return this.inner.remember({
-      ...entry,
-      metadata: { ...entry.metadata, cartridge: this.policy.cartridge },
-    });
+    const cartridge = this.policy.cartridge;
+    return this.inner.remember(
+      cartridge ? { ...entry, metadata: { ...entry.metadata, cartridge } } : entry,
+    );
   }
 
   recall(query: string, options?: RecallOptions): Promise<AgentMemoryEntry[]> {
@@ -83,7 +100,16 @@ export class ScopedMemoryStore implements AgentMemoryStore {
   }
 }
 
-/** Wrap a store when a cartridge is active; identity function otherwise. */
+/**
+ * Guard a store with the write policy of the cartridge that is active, if any.
+ *
+ * With a cartridge the decorated store keeps the narrow cartridge policy; with
+ * none the raw store is returned unchanged, so a session without a cartridge
+ * keeps every capability its backend offers (stats, listing, scratchpad, …).
+ * The locked scopes and the scope-value check still hold for every agent write,
+ * because the agent-write boundary (`anima_remember`) applies the default policy
+ * itself when the store it was handed is not already guarded.
+ */
 export function guardMemoryStore(
   store: AgentMemoryStore | undefined,
   active?: { name: string; memory?: { writeScopes: MemoryScope[] } },
@@ -93,4 +119,14 @@ export function guardMemoryStore(
     cartridge: active.name,
     writeScopes: active.memory?.writeScopes,
   });
+}
+
+/**
+ * The store agent writes must go through. An already-guarded store keeps its
+ * cartridge policy; anything else (a raw `agent.memoryStore`, as the CLI `talk`
+ * path supplies) gets the default no-cartridge policy, so a valid-but-locked
+ * scope is refused at every entry point, not only inside `AgentSession`.
+ */
+export function guardAgentWrites(store: AgentMemoryStore): AgentMemoryStore {
+  return store instanceof ScopedMemoryStore ? store : new ScopedMemoryStore(store, {});
 }

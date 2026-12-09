@@ -26,6 +26,7 @@ import { McpManager } from "../mcp/manager";
 import { resolveActivation, resolveExecutionPlan } from "../cartridge/activation";
 import { cartridgeCompositionPath, legacyActivationPreferences, planPreferences, planWriteScopes } from "../cartridge/composition";
 import { guardMemoryStore, DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
+import { untrustedSection } from "../memory/untrusted";
 import type { ScopedMemoryStore } from "../memory/scoped-store";
 import { DefaultPromptAssembler } from "../substrate/default-prompt-assembler";
 import type { SubstrateView } from "../substrate/substrate-view";
@@ -786,7 +787,7 @@ export class AgentSession {
       });
     }
     if (recallEntries.length > 0) {
-      const memorySection = "[Memory Context]\n" + recallEntries.map((c) => `- ${c}`).join("\n");
+      const memorySection = untrustedSection("[Memory Context]", recallEntries);
       system = `${system}\n\n${memorySection}`;
     }
 
@@ -799,7 +800,7 @@ export class AgentSession {
           maxEntries: 8,
         });
         if (bootstrapEntries.length > 0) {
-          const memorySection = "[Memory Context]\n" + bootstrapEntries.map((e) => `- ${e.content}`).join("\n");
+          const memorySection = untrustedSection("[Memory Context]", bootstrapEntries.map((e) => e.content));
           system = `${system}\n\n${memorySection}`;
         }
       } catch (err) {
