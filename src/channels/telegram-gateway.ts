@@ -3,7 +3,7 @@ import type { MemoryAdapter } from "../memory/adapter";
 import type { SessionStore } from "../memory/session-store";
 import type { ThreadStore } from "../memory/thread-store";
 import { TelegramSessionStore, type TelegramSessionChannel, type TelegramSessionOptions } from "./telegram-session";
-import { parseOwnerSenderIds, type IngressContentOrigin } from "./ingress-trust";
+import { classifyIngress, parseOwnerSenderIds, type IngressContentOrigin } from "./ingress-trust";
 import type { IngressEnvelope } from "./telegram-session";
 
 const TELEGRAM_API = "https://api.telegram.org";
@@ -435,6 +435,33 @@ export class TelegramGateway {
     }
   }
 
+  /**
+   * A callback query is the presser's own action: its sender is `cq.from`, never the
+   * message the keyboard sits on. A forwarded message underneath does not make the press
+   * forwarded, and only an allowlisted presser may act while trust mode is on.
+   */
+  private callbackRefusal(cq: NonNullable<TelegramUpdate["callback_query"]>): string | undefined {
+    const ownerSenderIds = this.sessionOptions.ownerSenderIds ?? [];
+    if (ownerSenderIds.length === 0) return undefined;
+    const senderId = String(cq.from?.id ?? "");
+    const decision = classifyIngress({
+      channel: "telegram",
+      senderId,
+      ownerSenderIds,
+      addressedTo: true,
+    });
+    if (decision.trust === "owner") return undefined;
+    this.log("info", "channel callback refused for untrusted sender", {
+      type: "channel_callback_refused",
+      channel: "telegram",
+      chatId: String(cq.message?.chat.id ?? ""),
+      messageId: String(cq.message?.message_id ?? "(none)"),
+      senderId: senderId || "(none)",
+      reason: decision.reason,
+    });
+    return "This sender is not on the owner allowlist, so channel buttons are not available.";
+  }
+
   /** Handle an incoming callback_query (inline keyboard button press). */
   private async handleCallbackQuery(cq: NonNullable<TelegramUpdate["callback_query"]>): Promise<void> {
     const chatId = String(cq.message?.chat.id ?? "");
@@ -442,6 +469,12 @@ export class TelegramGateway {
     const data = cq.data;
     if (!chatId || !data) {
       await this.answerCallbackQuery(cq.id);
+      return;
+    }
+
+    const refusal = this.callbackRefusal(cq);
+    if (refusal !== undefined) {
+      await this.answerCallbackQuery(cq.id, refusal);
       return;
     }
 
