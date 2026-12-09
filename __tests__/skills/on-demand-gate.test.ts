@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { CartridgeRegistry } from "../../src/cartridge/registry";
 import { hashDescription } from "../../src/skills/eval";
-import { recordSkillEval, skillEvalPath, type StoredSkillEval } from "../../src/skills/eval-store";
+import { evalResultKey, recordSkillEval, skillEvalPath, type StoredSkillEval } from "../../src/skills/eval-store";
+import { createSkillCatalogBuilder, type SkillCatalogBuilder } from "../../src/skills/activation";
 
 const DESCRIPTION = "Query long-term memory before answering a question about past decisions.";
 
@@ -39,7 +40,12 @@ async function storeResult(root: string, model: string, passed: boolean, descrip
   await writeFile(skillEvalPath(join(root, "skills", "recall-history.md")), `${JSON.stringify(stored, null, 2)}\n`);
 }
 
-async function expand(registry: CartridgeRegistry, model?: string): Promise<{ text: string; warnings: string[] }> {
+async function expand(
+  registry: CartridgeRegistry,
+  model?: string,
+  catalog: SkillCatalogBuilder | undefined = createSkillCatalogBuilder(),
+  provider?: string,
+): Promise<{ text: string; warnings: string[] }> {
   const warnings: string[] = [];
   const original = console.warn;
   console.warn = (message: unknown) => { warnings.push(String(message)); };
@@ -47,7 +53,7 @@ async function expand(registry: CartridgeRegistry, model?: string): Promise<{ te
     // The registry parses (and warns about) declarations at list time; the gate
     // warns at expand time, so both run under the capture.
     const entry = (await registry.list("tester")).find((e) => e.name === "programming")!;
-    return { text: await registry.expand(entry, { model }), warnings };
+    return { text: await registry.expand(entry, { model, provider, catalog }), warnings };
   } finally {
     console.warn = original;
   }
@@ -151,6 +157,47 @@ describe("a malformed declaration never drops the cartridge", () => {
     const { text } = await expand(registry, "model-a");
 
     expect(text).toContain("# Programming");
+  });
+});
+
+describe("a malformed stored result fails closed", () => {
+  test("a non-boolean passed keeps the skill inlined", async () => {
+    const { root, registry } = await setup("", "guides:\n  - name: recall-history\n    activation: on-demand\n");
+    await writeFile(
+      skillEvalPath(join(root, "skills", "recall-history.md")),
+      JSON.stringify({
+        version: 1,
+        results: { "model-a": { description_hash: hashDescription(DESCRIPTION), passed: "yes", evaluated_at: "2026-11-26T00:00:00.000Z" } },
+      }),
+    );
+    const { text, warnings } = await expand(registry, "model-a");
+
+    expect(text).toContain("RECALL SKILL BODY");
+    expect(warnings.some((warning) => warning.includes("recall-history"))).toBe(true);
+  });
+
+  test("a missing description hash keeps the skill inlined", async () => {
+    const { root, registry } = await setup("", "guides:\n  - name: recall-history\n    activation: on-demand\n");
+    await writeFile(
+      skillEvalPath(join(root, "skills", "recall-history.md")),
+      JSON.stringify({ version: 1, results: { "model-a": { passed: true, evaluated_at: "2026-11-26T00:00:00.000Z" } } }),
+    );
+    const { text } = await expand(registry, "model-a");
+
+    expect(text).toContain("RECALL SKILL BODY");
+  });
+
+  test("a result for another provider with the same model name does not carry over", async () => {
+    const { root, registry } = await setup("", "guides:\n  - name: recall-history\n    activation: on-demand\n");
+    const stored: StoredSkillEval = {
+      version: 1,
+      results: { [evalResultKey("model-a", "other")]: { description_hash: hashDescription(DESCRIPTION), passed: true, evaluated_at: "2026-11-26T00:00:00.000Z" } },
+    };
+    await writeFile(skillEvalPath(join(root, "skills", "recall-history.md")), `${JSON.stringify(stored)}\n`);
+    const { text, warnings } = await expand(registry, "model-a", createSkillCatalogBuilder(), "mine");
+
+    expect(text).toContain("RECALL SKILL BODY");
+    expect(warnings.some((warning) => warning.includes("recall-history"))).toBe(true);
   });
 });
 

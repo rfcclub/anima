@@ -22,6 +22,7 @@ import type { RetrievedMemory } from "../cartridge/types";
 import type { EvaluationPipeline, EvalOutput } from "../evaluation/pipeline";
 import type { TrustDomain } from "../evaluation/trust-system";
 import { buildToolDefinitions } from "../tools/definitions";
+import { ACTIVATE_TOOL, activationToolDefinition, createSkillCatalogBuilder, type SkillCatalog } from "../skills/activation";
 import { McpManager } from "../mcp/manager";
 import { resolveActivation, resolveExecutionPlan } from "../cartridge/activation";
 import { cartridgeCompositionPath, legacyActivationPreferences, planPreferences, planWriteScopes } from "../cartridge/composition";
@@ -162,6 +163,8 @@ interface PreparedTurnContext {
   mcpManager: McpManagerLike | undefined;
   autoGuard: AutoGuard | undefined;
   tools: Array<ProviderToolDefinition | ProviderTool>;
+  /** The skills served as catalog lines this turn; present only when the turn can activate them. */
+  skillCatalog?: SkillCatalog;
   /** Phase 0 (`continuity-ports`): present only when `continuity.incarnationPort` is on. */
   manifest?: ProjectionManifest;
   leaseId?: string;
@@ -360,6 +363,7 @@ export class AgentSession {
       system: ctx.system, cachePrefix: ctx.staticPrefix, staticHash: ctx.staticHash,
       signal: options.signal, memoryStore: ctx.memoryStore, contextEngine: options.contextEngine,
       webChatClient: this.webChatClient, guard: ctx.autoGuard?.handler, mcpManager: ctx.mcpManager,
+      skillCatalog: ctx.skillCatalog,
       limits: { maxIterations: MAX_TOOL_ITERATIONS },
       onEvent: (event) => {
         if (event.type !== "tool-result" || event.blocked) return;
@@ -553,6 +557,13 @@ export class AgentSession {
     if (runtimeEnabled && incarnationPortEnabled) {
       throw new Error("identityRuntime and incarnationPort cannot both be enabled");
     }
+    // A skill is only served as a catalog line when this turn can answer the
+    // activation tool for it: the builder collects the lines the expansion serves.
+    const skillCatalogBuilder = createSkillCatalogBuilder();
+    const turnModel = options.modelOverride ?? options.agent.config.provider.model;
+    // Provider identity for the on-demand gate: a stored eval is keyed by provider too,
+    // since two providers may expose the same model name.
+    const turnProvider = options.agent.config.provider.type;
     let activation: Awaited<ReturnType<typeof resolveActivation>> = { base: [], events: [] };
     let executionPlan: Awaited<ReturnType<typeof resolveExecutionPlan>> | null = null;
     let guardEntry: { name: string; memory?: { writeScopes: import("../memory/contract").MemoryScope[] } } | undefined;
@@ -574,7 +585,9 @@ export class AgentSession {
             mode,
             message: options.message,
             identity: options.agent.name,
-            model: options.modelOverride ?? options.agent.config.provider.model,
+            model: turnModel,
+            provider: turnProvider,
+            catalog: skillCatalogBuilder,
             ...planPreferences(cartridgesConfig),
             cartridgeOverride: options.cartridgeOverride,
             recentTasks: this.recentTasksFromEvents(recentEvents),
@@ -589,7 +602,9 @@ export class AgentSession {
             loader: cartridgeLoader,
             mode,
             message: options.message,
-            model: options.modelOverride ?? options.agent.config.provider.model,
+            model: turnModel,
+            provider: turnProvider,
+            catalog: skillCatalogBuilder,
             cartridgeOverride: options.cartridgeOverride,
             ...legacyActivationPreferences(cartridgesConfig),
           });
@@ -605,9 +620,14 @@ export class AgentSession {
 
     // Adapter is needed for both cartridge retrieval and flat memory recall.
     const adapter = options.memoryAdapter ?? new NullMemoryAdapter();
+    // The activation tool is offered by the turn itself when a catalog line was
+    // served, never by the room's policy list; in auto mode that tool must not be
+    // blocked as undeclared. Other undeclared tools stay blocked.
     const autoGuard = mode === "auto" ? createAutoGuard(
       (event) => this.append(options.agent.name, { ...event, sessionId }),
-      options.agent.config.policy.allowedTools,
+      skillCatalogBuilder.empty
+        ? (options.agent.config.policy.allowedTools ?? [])
+        : [...(options.agent.config.policy.allowedTools ?? []), ACTIVATE_TOOL],
       (stats) => this.log("info", "auto execution complete", {
         type: "auto_execution_complete", agent: options.agent.name, sessionId, ...stats,
       }),
@@ -893,7 +913,10 @@ export class AgentSession {
       throw error;
     }
 
+    // A catalog line is only ever served together with the tool that loads its body.
+    const skillCatalog = skillCatalogBuilder.build();
     const tools = options.disableTools ? [] : buildToolDefinitions(options.agent.config.policy.allowedTools ?? []);
+    const activationTools = skillCatalog ? [activationToolDefinition(skillCatalog)] : [];
     const mcpTools = mcpManager?.getTools() ?? [];
 
     return {
@@ -907,7 +930,8 @@ export class AgentSession {
       adapter,
       mcpManager,
       autoGuard,
-      tools: [...tools, ...mcpTools],
+      tools: [...tools, ...activationTools, ...mcpTools],
+      skillCatalog,
       manifest,
       leaseId,
     };

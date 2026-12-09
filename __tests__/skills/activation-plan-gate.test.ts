@@ -6,7 +6,8 @@ import { CartridgeRegistry } from "../../src/cartridge/registry";
 import { CartridgeLoader } from "../../src/cartridge/loader";
 import { resolveExecutionPlan } from "../../src/cartridge/activation";
 import { hashDescription } from "../../src/skills/eval";
-import { skillEvalPath, type StoredSkillEval } from "../../src/skills/eval-store";
+import { createSkillCatalogBuilder } from "../../src/skills/activation";
+import { evalResultKey, skillEvalPath, type StoredSkillEval } from "../../src/skills/eval-store";
 
 const DESCRIPTION = "Query long-term memory before answering a question about past decisions.";
 
@@ -30,10 +31,10 @@ async function setup(): Promise<{ root: string; registry: CartridgeRegistry }> {
   };
 }
 
-async function storePassing(root: string, model: string): Promise<void> {
+async function storePassing(root: string, model: string, provider?: string): Promise<void> {
   const stored: StoredSkillEval = {
     version: 1,
-    results: { [model]: { description_hash: hashDescription(DESCRIPTION), passed: true, evaluated_at: "2026-11-26T00:00:00.000Z" } },
+    results: { [evalResultKey(model, provider)]: { description_hash: hashDescription(DESCRIPTION), passed: true, evaluated_at: "2026-11-26T00:00:00.000Z" } },
   };
   await writeFile(skillEvalPath(join(root, "skills", "recall-history.md")), `${JSON.stringify(stored)}\n`);
 }
@@ -52,6 +53,7 @@ describe("the session's model reaches the on-demand gate", () => {
       identity: "tester",
       universal: ["engineering"],
       model: "model-a",
+      catalog: createSkillCatalogBuilder(),
     });
 
     expect(universalContent(plan)).toContain("RECALL SKILL BODY");
@@ -59,13 +61,15 @@ describe("the session's model reaches the on-demand gate", () => {
 
   test("with a passing eval for the turn's model, the body becomes a catalog line", async () => {
     const { root, registry } = await setup();
-    await storePassing(root, "model-a");
+    await storePassing(root, "model-a", "fake");
     const plan = await resolveExecutionPlan(registry, new CartridgeLoader(), await registry.list("tester"), {
       mode: "plan",
       message: "hello",
       identity: "tester",
       universal: ["engineering"],
       model: "model-a",
+      provider: "fake",
+      catalog: createSkillCatalogBuilder(),
     });
 
     const content = universalContent(plan);

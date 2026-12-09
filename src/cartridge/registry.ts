@@ -14,6 +14,7 @@ import { CARTRIDGE_KINDS } from "./types";
 import type { CartridgeMemoryPolicy, CartridgeKind, RetrievalPolicy } from "./types";
 import { estimateTokens } from "../utils/tokens";
 import { declineMessage, evalAllowsOnDemand, readSkillEval } from "../skills/eval-store";
+import type { SkillCatalogBuilder } from "../skills/activation";
 export { estimateTokens };
 
 export type CartridgeScope = "shared" | "agent" | "pluggable" | "dynamic";
@@ -26,6 +27,14 @@ export const SKILL_ACTIVATION_MODES: readonly SkillActivationMode[] = ["inline",
 export interface ExpandOptions {
   /** The model the turn runs on. Without it a stored eval cannot be checked, so nothing goes on-demand. */
   model?: string;
+  /** The provider the turn runs on; a stored eval is keyed by provider too when known. */
+  provider?: string;
+  /**
+   * Where a served catalog line is recorded. Without a builder the turn has no way
+   * to load a body, so every skill stays inlined: a catalog line is never served
+   * into a prompt that cannot activate it.
+   */
+  catalog?: SkillCatalogBuilder;
 }
 
 interface ResolvedSkill {
@@ -201,12 +210,17 @@ export class CartridgeRegistry {
       console.warn(declineMessage(skillName, "a rule is always inlined"));
       return found.body;
     }
+    if (!options.catalog) {
+      console.warn(declineMessage(skillName, "the turn offers no activation tool"));
+      return found.body;
+    }
     const stored = await readSkillEval(found.path);
-    const decision = evalAllowsOnDemand(stored, options.model, found.description);
+    const decision = evalAllowsOnDemand(stored, options.model, found.description, options.provider);
     if (!decision.allowed) {
       console.warn(declineMessage(skillName, decision.reason ?? "no passing stored eval"));
       return found.body;
     }
+    options.catalog.add({ name: skillName, description: found.description, body: found.body });
     return `- ${skillName}: ${found.description}`;
   }
 

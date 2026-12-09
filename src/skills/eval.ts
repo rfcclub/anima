@@ -4,18 +4,25 @@
  * decision instead of assuming it.
  *
  * One run = one provider call with the shipped catalog (name + description) and the
- * activation tool, stopped at the first tool call. A run is recorded as `activated`
- * (the activation tool fired), `direct_tool` (the tool a wrapper skill exists to call fired)
- * or `other`. Nothing here writes memory, inboxes or the work queue: the runner has no
- * store handles at all, and the only tools a run sees are the activation tool and, for a
- * wrapper skill, its own tool.
+ * activation tool, stopped at the first complete tool call. A run is recorded as
+ * `activated` (the activation tool fired *for the measured skill*), `direct_tool` (the
+ * tool a wrapper skill exists to call fired) or `other`. Nothing here writes memory,
+ * inboxes or the work queue: the runner has no store handles at all, and the only tools a
+ * run sees are the activation tool and, for a wrapper skill, its own tool.
  */
 import { createHash } from "node:crypto";
-import type { Provider, ProviderRequest, ProviderToolDefinition } from "../providers/interface";
+import type {
+  Provider,
+  ProviderChunk,
+  ProviderRequest,
+  ProviderResponse,
+  ProviderToolCall,
+  ProviderToolDefinition,
+} from "../providers/interface";
 import { isAsyncGenerator } from "../utils/async-generator";
+import { ACTIVATE_TOOL } from "./activation";
 
-/** Name of the tool a run must call to load a skill's body. */
-export const ACTIVATE_TOOL = "activate_skill";
+export { ACTIVATE_TOOL };
 
 /** The activation threshold: a query passes a positive label at or above this rate. */
 export const ACTIVATION_THRESHOLD = 0.5;
@@ -41,6 +48,12 @@ export interface SkillEvalOptions {
   provider: Provider;
   agent: string;
   model: string;
+  /**
+   * Identity of the provider/model the eval is pinned to, for the stored receipt. A
+   * caller must hand in a provider without a failover chain: a substituted model may not
+   * earn a receipt for the configured one.
+   */
+  providerId?: string;
   /** Runs per query; the measured run used 3. */
   runsPerQuery?: number;
   /** Total runs a single eval may spend; stops early when reached. */
@@ -76,10 +89,21 @@ export interface SkillEvalReport {
   /** Ties the report to this description text: a changed description invalidates it. */
   description_hash: string;
   model: string;
+  /** The provider the eval ran against, when known. */
+  provider?: string;
   threshold: number;
   runs_per_query: number;
   /** True when the run budget stopped the eval before every query got its runs. */
   truncated: boolean;
+  /**
+   * The set needs positive and near-miss cases before it can justify a switch: a
+   * negative-only set would let a provider that always does nothing pass.
+   */
+  complete_evidence: boolean;
+  /** Models that actually answered, when the provider reports them. */
+  observed_models: string[];
+  /** A run was answered by a model other than the pinned one: no receipt. */
+  model_mismatch: boolean;
   queries: SkillEvalQueryResult[];
   summary: SkillEvalSummary;
   passed: boolean;
@@ -126,20 +150,40 @@ function buildEvalSystem(subject: SkillEvalSubject): string {
   ].join("\n");
 }
 
-/** Classify the first tool call of a run. */
-function classify(toolNames: string[], subject: SkillEvalSubject): SkillEvalOutcome {
-  if (toolNames.length === 0) return "other";
-  if (toolNames.includes(ACTIVATE_TOOL)) return "activated";
-  if (subject.tool && toolNames.includes(subject.tool)) return "direct_tool";
+/** The skill an activation call asks for, or "" when the arguments do not name one. */
+function activatedName(call: ProviderToolCall): string {
+  try {
+    const args = JSON.parse(call.arguments || "{}") as Record<string, unknown>;
+    return typeof args.name === "string" ? args.name : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Classify the first tool call of a run. Only that call counts: a wrong-target
+ * activation, or an unrelated call followed by an activation, is not an activation of the
+ * measured skill.
+ */
+function classify(call: ProviderToolCall | undefined, subject: SkillEvalSubject): SkillEvalOutcome {
+  if (!call) return "other";
+  if (call.name === ACTIVATE_TOOL && activatedName(call) === subject.name) return "activated";
+  if (subject.tool && call.name === subject.tool) return "direct_tool";
   return "other";
 }
 
-/** One run: one provider call, stopped at its first tool call. */
+interface RunOutcome {
+  outcome: SkillEvalOutcome;
+  /** The model the provider says answered, when it says so. */
+  observedModel?: string;
+}
+
+/** One run: one provider call, stopped at its first complete tool call. */
 async function runOnce(
   options: SkillEvalOptions,
   subject: SkillEvalSubject,
   query: SkillEvalQuery,
-): Promise<SkillEvalOutcome> {
+): Promise<RunOutcome> {
   const request: ProviderRequest = {
     agent: options.agent,
     mode: "plan",
@@ -150,19 +194,22 @@ async function runOnce(
     signal: options.signal,
   };
   const answer = options.provider.query(request);
-  if (isAsyncGenerator<never>(answer)) {
-    for await (const chunk of answer as AsyncGenerator<{ type: string; tool_call?: { name: string }; tool_use?: { name: string } }>) {
+  if (isAsyncGenerator<ProviderChunk>(answer)) {
+    for await (const chunk of answer) {
       if (chunk.type === "tool_call" || chunk.type === "tool_use") {
-        const name = chunk.tool_call?.name ?? chunk.tool_use?.name;
         // Return from inside the loop: the generator is closed and nothing after the
-        // first tool call is read.
-        return classify(name ? [name] : [], subject);
+        // first complete tool call is read.
+        return { outcome: classify(chunk.tool_call ?? chunk.tool_use, subject) };
       }
     }
-    return "other";
+    return { outcome: "other" };
   }
-  const response = await answer;
-  return classify((response.tool_calls ?? []).map((call) => call.name), subject);
+  const response = await (answer as Promise<ProviderResponse>);
+  // Only the first call is classified, exactly like the streamed path.
+  return {
+    outcome: classify(response.tool_calls?.[0], subject),
+    observedModel: response.usage?.model,
+  };
 }
 
 /**
@@ -175,6 +222,7 @@ export async function runSkillActivationEval(options: SkillEvalOptions): Promise
   const budget = options.maxRuns ?? Number.POSITIVE_INFINITY;
   const subject = options.skill;
   const results: SkillEvalQueryResult[] = [];
+  const observedModels = new Set<string>();
   let spent = 0;
 
   for (const query of options.evalSet) {
@@ -182,7 +230,9 @@ export async function runSkillActivationEval(options: SkillEvalOptions): Promise
     let runs = 0;
     while (runs < runsPerQuery && spent < budget) {
       if (options.signal?.aborted) break;
-      counts[await runOnce(options, subject, query)]++;
+      const run = await runOnce(options, subject, query);
+      if (run.observedModel) observedModels.add(run.observedModel);
+      counts[run.outcome]++;
       runs++;
       spent++;
     }
@@ -205,15 +255,22 @@ export async function runSkillActivationEval(options: SkillEvalOptions): Promise
   const description = subject.descriptionOverride ?? subject.description;
   const directCalls = results.reduce((sum, result) => sum + result.direct_tool, 0);
   const activations = results.reduce((sum, result) => sum + result.activated, 0);
+  const truncated = spent >= budget && results.some((result) => result.runs < runsPerQuery);
+  const completeEvidence = positives.length > 0 && negatives.length > 0;
+  const modelMismatch = [...observedModels].some((model) => model !== options.model);
 
   return {
     skill: subject.name,
     description,
     description_hash: hashDescription(description),
     model: options.model,
+    ...(options.providerId ? { provider: options.providerId } : {}),
     threshold,
     runs_per_query: runsPerQuery,
-    truncated: spent >= budget && results.some((result) => result.runs < runsPerQuery),
+    truncated,
+    complete_evidence: completeEvidence,
+    observed_models: [...observedModels],
+    model_mismatch: modelMismatch,
     queries: results,
     summary: {
       positives_passing: positives.filter((result) => result.pass).length,
@@ -221,7 +278,9 @@ export async function runSkillActivationEval(options: SkillEvalOptions): Promise
       negatives_passing: negatives.filter((result) => result.pass).length,
       negatives_total: negatives.length,
     },
-    passed: results.length > 0 && results.every((result) => result.pass),
+    // A negative-only set, a truncated run or an answer from another model is not
+    // evidence that the switch is safe.
+    passed: completeEvidence && !truncated && !modelMismatch && results.every((result) => result.pass),
     redundant: Boolean(subject.tool) && directCalls > activations,
   };
 }

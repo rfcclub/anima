@@ -3,6 +3,7 @@ import type { CartridgeLoader } from "./loader";
 import type { CartridgeEntry, CartridgeRegistry } from "./registry";
 import { estimateTokens } from "./registry";
 import type { CartridgeBlock, CartridgeKind, ExecutionPlan, SubstrateRetrievalPlan } from "./types";
+import type { SkillCatalogBuilder } from "../skills/activation";
 
 const LAYER_ORDER: CartridgeKind[] = ["kernel", "persona", "role", "language", "framework", "project", "review", "task"];
 
@@ -22,6 +23,10 @@ export interface ActivationInput {
   force?: boolean;
   /** The turn's model, so a stored skill eval can be checked (on-demand gate). */
   model?: string;
+  /** The turn's provider; a stored eval is keyed by provider too when known. */
+  provider?: string;
+  /** Where a served catalog line is recorded; without it nothing goes on-demand. */
+  catalog?: SkillCatalogBuilder;
 }
 
 export interface ActivationResult {
@@ -81,7 +86,7 @@ export async function resolveActivation(
     return { base, events };
   }
 
-  const expanded = await registry.expand(entry, { model: input.model });
+  const expanded = await registry.expand(entry, { model: input.model, provider: input.provider, catalog: input.catalog });
   events.push({
     type: "cartridge_activated",
     name: entry.name,
@@ -113,6 +118,10 @@ export interface ExecutionPlanInput {
   fallbackTopK?: number;
   /** The turn's model, so a stored skill eval can be checked (on-demand gate). */
   model?: string;
+  /** The turn's provider; a stored eval is keyed by provider too when known. */
+  provider?: string;
+  /** Where a served catalog line is recorded; without it nothing goes on-demand. */
+  catalog?: SkillCatalogBuilder;
 }
 
 /** Resolve a full ExecutionPlan — multi-layer composition replacing single-slot activation. */
@@ -133,7 +142,7 @@ export async function resolveExecutionPlan(
     const entry = entries.find(e => e.name === name);
     if (entry) {
       universalEntries.push(entry);
-      const expanded = await registry.expand(entry, { model: input.model });
+      const expanded = await registry.expand(entry, { model: input.model, provider: input.provider, catalog: input.catalog });
       universal.push(toBlock(entry, expanded));
     }
   }
@@ -159,7 +168,7 @@ export async function resolveExecutionPlan(
   if (input.cartridgeOverride === null) {
     // Force no pluggable layer winners; universal/dependencies still apply.
   } else if (overrideEntry && overrideEntry.kind) {
-    const expanded = await registry.expand(overrideEntry, { model: input.model });
+    const expanded = await registry.expand(overrideEntry, { model: input.model, provider: input.provider, catalog: input.catalog });
     layerWinners.set(overrideEntry.kind, { entry: overrideEntry, expanded });
     events.push({ type: "cartridge_activated", name: overrideEntry.name, kind: overrideEntry.kind, scope: overrideEntry.scope, source: "override" });
   } else if (input.cartridgeOverride) {
@@ -172,7 +181,7 @@ export async function resolveExecutionPlan(
     const candidates = loader.resolveLayer(kind, entries, layerCtx);
     if (candidates.length > 0) {
       const winner = candidates[0].entry;
-      const expanded = await registry.expand(winner, { model: input.model });
+      const expanded = await registry.expand(winner, { model: input.model, provider: input.provider, catalog: input.catalog });
       layerWinners.set(kind, { entry: winner, expanded });
     }
   }
@@ -190,7 +199,7 @@ export async function resolveExecutionPlan(
   // 4. Expand dependencies
   const dependencies: CartridgeBlock[] = [];
   for (const dep of dependencyEntries) {
-    const expanded = await registry.expand(dep, { model: input.model });
+    const expanded = await registry.expand(dep, { model: input.model, provider: input.provider, catalog: input.catalog });
     dependencies.push(toBlock(dep, expanded));
   }
 

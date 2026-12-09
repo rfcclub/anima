@@ -4,6 +4,7 @@ import type {
 } from "../providers/interface";
 import { isAsyncGenerator } from "../utils/async-generator";
 import { executeTool, type ExecuteToolOptions } from "../tools/executor";
+import type { SkillCatalog } from "../skills/activation";
 
 export type TurnEvent =
   | { type: "text-delta"; content: string }
@@ -30,6 +31,8 @@ export interface TurnContext {
   staticHash?: string;
   signal?: AbortSignal;
   memoryStore?: ExecuteToolOptions["memoryStore"];
+  /** Skills this turn served as catalog lines; the executor answers their activation. */
+  skillCatalog?: SkillCatalog;
   contextEngine?: ExecuteToolOptions["contextEngine"];
   webChatClient?: ExecuteToolOptions["webChatClient"];
   guard?: ProviderPermissionHandler;
@@ -112,6 +115,7 @@ export class TurnRunner {
               cwd: context.cwd, agentName: context.agentName, sessionId: context.sessionId,
               signal: context.signal, webChatClient: context.webChatClient,
               memoryStore: context.memoryStore, contextEngine: context.contextEngine, policy: context.policy,
+              skillCatalog: context.skillCatalog,
             });
           }
           yield emit({ type: "tool-result", call, result, iteration, blocked: false });

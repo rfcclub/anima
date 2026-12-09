@@ -70,6 +70,8 @@ export interface RunSkillEvalFileOptions {
   provider: Provider;
   agent: string;
   model: string;
+  /** The provider the eval is pinned to; part of the stored key when known. */
+  providerId?: string;
   runsPerQuery?: number;
   maxRuns?: number;
   tool?: string;
@@ -91,11 +93,12 @@ export async function runSkillEvalFile(options: RunSkillEvalFileOptions): Promis
     provider: options.provider,
     agent: options.agent,
     model: options.model,
+    ...(options.providerId ? { providerId: options.providerId } : {}),
     runsPerQuery: options.runsPerQuery,
     maxRuns: options.maxRuns,
   });
   if (options.record !== false) {
-    await recordSkillEval(subject.path, options.model, storedEntryFromReport(report));
+    await recordSkillEval(subject.path, options.model, storedEntryFromReport(report), options.providerId);
   }
   return report;
 }
@@ -113,8 +116,15 @@ export function evalResultLine(report: SkillEvalReport, skillPath: string): stri
   const { positives_passing, positives_total, negatives_passing, negatives_total } = report.summary;
   const status = report.passed ? "PASS" : "FAIL";
   const redundant = report.redundant ? " — redundant: the tool is called directly" : "";
+  // Incomplete evidence is named, so a FAIL is not mistaken for a measured no.
+  const incomplete = report.complete_evidence
+    ? ""
+    : " — incomplete evidence: the set needs both should-trigger and near-miss queries";
+  const mismatch = report.model_mismatch
+    ? ` — answered by ${report.observed_models.join(", ")} instead of ${report.model}`
+    : "";
   return [
-    `${report.skill} on ${report.model}: ${status}${redundant}`,
+    `${report.skill} on ${report.model}: ${status}${redundant}${incomplete}${mismatch}`,
     `positives ${positives_passing}/${positives_total}, negatives ${negatives_passing}/${negatives_total}`,
     `result: ${skillEvalPath(skillPath)}`,
   ].join(" — ");

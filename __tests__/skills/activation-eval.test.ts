@@ -20,10 +20,10 @@ const EVAL_SET: SkillEvalQuery[] = [
 /** The queries (as a prefix) the fake provider activates the skill for. */
 const ACTIVATES_FOR = ["what did we decide", "why did the schema"];
 
-function toolCall(name: string): ProviderResponse {
+function toolCall(name: string, args: Record<string, unknown> = { name: SKILL.name }): ProviderResponse {
   return {
     message: { role: "assistant", content: null },
-    tool_calls: [{ id: "call-1", name, arguments: "{}" }],
+    tool_calls: [{ id: "call-1", name, arguments: JSON.stringify(args) }],
   };
 }
 
@@ -101,7 +101,10 @@ describe("skill activation eval runner", () => {
       query() {
         return (async function* () {
           activations++;
-          yield { type: "tool_call" as const, tool_call: { id: "c1", name: ACTIVATE_TOOL, arguments: "{}" } };
+          yield {
+            type: "tool_call" as const,
+            tool_call: { id: "c1", name: ACTIVATE_TOOL, arguments: JSON.stringify({ name: SKILL.name }) },
+          };
           // Anything after the first tool call must not be read or executed.
           yieldedAfterToolCall++;
           yield { type: "text" as const, content: "second chunk" };
@@ -146,13 +149,21 @@ describe("skill activation eval runner", () => {
       name: "fake",
       async query(request: ProviderRequest): Promise<ProviderResponse> {
         requests.push(request);
-        return toolCall("recall_search");
+        const last = request.messages[request.messages.length - 1];
+        const text = typeof last?.content === "string" ? last.content : "";
+        // The agent calls the wrapper's tool directly instead of loading the skill.
+        return text.startsWith("what did we decide")
+          ? toolCall("recall_search")
+          : { message: { role: "assistant", content: "Here is an answer." } };
       },
     };
 
     const report = await runSkillActivationEval({
       skill: { ...SKILL, tool: "recall_search" },
-      evalSet: [{ query: "what did we decide", should_trigger: true }],
+      evalSet: [
+        { query: "what did we decide", should_trigger: true },
+        { query: "write a function that reverses a string", should_trigger: false },
+      ],
       provider,
       agent: "tester",
       model: "model-a",
@@ -184,6 +195,130 @@ describe("skill activation eval runner", () => {
 
     expect(report.queries[0]).toMatchObject({ activated: 0, direct_tool: 0, other: 3, activation_rate: 0, pass: false });
     expect(report.redundant).toBe(false);
+  });
+
+  test("an activation of a different skill is not an activation of the measured one", async () => {
+    const provider: Provider = {
+      name: "fake",
+      async query(): Promise<ProviderResponse> {
+        return toolCall(ACTIVATE_TOOL, { name: "some-other-skill" });
+      },
+    };
+
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [{ query: "what did we decide", should_trigger: true }],
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 3,
+    });
+
+    expect(report.queries[0]).toMatchObject({ activated: 0, direct_tool: 0, other: 3, pass: false });
+  });
+
+  test("only the first tool call counts: an unrelated call followed by an activation is not one", async () => {
+    const provider: Provider = {
+      name: "fake",
+      async query(): Promise<ProviderResponse> {
+        return {
+          message: { role: "assistant", content: null },
+          tool_calls: [
+            { id: "c1", name: "read", arguments: "{}" },
+            { id: "c2", name: ACTIVATE_TOOL, arguments: JSON.stringify({ name: SKILL.name }) },
+          ],
+        };
+      },
+    };
+
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [{ query: "what did we decide", should_trigger: true }],
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 3,
+    });
+
+    expect(report.queries[0]).toMatchObject({ activated: 0, direct_tool: 0, other: 3, pass: false });
+  });
+
+  test("the streamed and non-streamed paths agree on the first-call rule", async () => {
+    const calls = [
+      { id: "c1", name: "read", arguments: "{}" },
+      { id: "c2", name: ACTIVATE_TOOL, arguments: JSON.stringify({ name: SKILL.name }) },
+    ];
+    const streamed: Provider = {
+      name: "streaming",
+      query() {
+        return (async function* () {
+          yield { type: "tool_call" as const, tool_call: calls[0]! };
+          yield { type: "tool_call" as const, tool_call: calls[1]! };
+        })();
+      },
+    };
+    const plain: Provider = {
+      name: "plain",
+      async query(): Promise<ProviderResponse> {
+        return { message: { role: "assistant", content: null }, tool_calls: calls };
+      },
+    };
+
+    const options = {
+      skill: SKILL,
+      evalSet: [{ query: "what did we decide", should_trigger: true }],
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 2,
+    } as const;
+    const a = await runSkillActivationEval({ ...options, provider: streamed });
+    const b = await runSkillActivationEval({ ...options, provider: plain });
+
+    expect(a.queries[0]!.other).toBe(b.queries[0]!.other);
+    expect(a.queries[0]!.activated).toBe(b.queries[0]!.activated);
+    expect(a.queries[0]!.pass).toBe(b.queries[0]!.pass);
+  });
+
+  test("a negative-only set never passes: it demonstrates no activation at all", async () => {
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [{ query: "write a function that reverses a string", should_trigger: false }],
+      provider: fakeProvider([]),
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 3,
+    });
+
+    expect(report.complete_evidence).toBe(false);
+    expect(report.passed).toBe(false);
+  });
+
+  test("an answer from another model earns no receipt", async () => {
+    const provider: Provider = {
+      name: "fake",
+      async query(request: ProviderRequest): Promise<ProviderResponse> {
+        const last = request.messages[request.messages.length - 1];
+        const text = typeof last?.content === "string" ? last.content : "";
+        const activates = ACTIVATES_FOR.some((prefix) => text.startsWith(prefix));
+        return {
+          ...(activates ? toolCall(ACTIVATE_TOOL) : { message: { role: "assistant" as const, content: "answer" } }),
+          usage: { input_tokens: 1, output_tokens: 1, model: "fallback-model" },
+        };
+      },
+    };
+
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: EVAL_SET,
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 3,
+    });
+
+    expect(report.model_mismatch).toBe(true);
+    expect(report.observed_models).toEqual(["fallback-model"]);
+    expect(report.passed).toBe(false);
   });
 
   test("an eval run writes nothing to memory, inboxes or the work queue", async () => {

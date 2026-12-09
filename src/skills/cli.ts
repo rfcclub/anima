@@ -137,6 +137,7 @@ export async function runSkillsCli(argv: string[], opts: SkillsCliOptions = {}):
 
   let model: string | undefined;
   let provider: Provider | undefined;
+  let providerType: string | undefined;
   if (args.agent) {
     const loadRoomConfig = opts.loadRoomConfig ?? defaultLoadRoomConfig(opts.roomsDir);
     let config: { provider: ProviderConfig };
@@ -152,12 +153,15 @@ export async function runSkillsCli(argv: string[], opts: SkillsCliOptions = {}):
       return 1;
     }
     model = config.provider.model;
+    providerType = config.provider.type;
     if (!model) {
       error(`room ${args.agent} declares no provider.model — an eval result is tied to a model\n`);
       return 1;
     }
     const createProvider = opts.createProvider ?? defaultCreateProvider;
-    provider = await createProvider(args.agent, config.provider);
+    // The eval is pinned: a provider that can fall back to another model would let
+    // that model earn a receipt for the configured one (#685 review, P1).
+    provider = await createProvider(args.agent, pinnedProviderConfig(config.provider));
   }
   if (!provider || !model) {
     // --dry-run without --agent: the skill and eval set resolve, but there is no
@@ -172,6 +176,7 @@ export async function runSkillsCli(argv: string[], opts: SkillsCliOptions = {}):
     provider: provider!,
     agent: args.agent!,
     model: model!,
+    providerId: providerType,
     runsPerQuery: args.runs,
     maxRuns: args.budget,
     tool: args.tool,
@@ -182,6 +187,17 @@ export async function runSkillsCli(argv: string[], opts: SkillsCliOptions = {}):
   write(`${evalResultLine(report, skillPath)}\n`);
   write(`${JSON.stringify(report, null, 2)}\n`);
   return report.passed ? 0 : 1;
+}
+
+/**
+ * The agent's provider config without its fallback chain. An eval receipt is tied to
+ * the model that actually answered, so the eval never offers a route to another
+ * model — one that fails is a failed eval, not a receipt for the configured model
+ * (#685 review, P1).
+ */
+export function pinnedProviderConfig(config: ProviderConfig): ProviderConfig {
+  const { fallback: _fallback, ...pinned } = config;
+  return pinned;
 }
 
 /** Lazy room lookup, so argument errors and a bad skill path never load the runtime. */

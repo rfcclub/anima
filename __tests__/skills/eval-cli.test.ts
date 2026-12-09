@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runSkillsCli } from "../../src/skills/cli";
-import { skillEvalPath } from "../../src/skills/eval-store";
+import { evalResultKey, skillEvalPath } from "../../src/skills/eval-store";
 import { ACTIVATE_TOOL } from "../../src/skills/eval";
 import type { Provider } from "../../src/providers/interface";
 
@@ -56,7 +56,10 @@ function fakeProvider(): Provider {
       const last = request.messages[request.messages.length - 1];
       const text = typeof last?.content === "string" ? last.content : "";
       return text.startsWith("what did we decide")
-        ? { message: { role: "assistant", content: null }, tool_calls: [{ id: "c1", name: ACTIVATE_TOOL, arguments: "{}" }] }
+        ? {
+            message: { role: "assistant", content: null },
+            tool_calls: [{ id: "c1", name: ACTIVATE_TOOL, arguments: JSON.stringify({ name: "recall-history" }) }],
+          }
         : { message: { role: "assistant", content: "answer" } };
     },
   };
@@ -81,7 +84,7 @@ describe("anima skills eval", () => {
     expect(code).toBe(0);
     expect(out.join("")).toContain("PASS");
     const stored = JSON.parse(await Bun.file(skillEvalPath(skillPath)).text());
-    expect(stored.results["model-a"].passed).toBe(true);
+    expect(stored.results[evalResultKey("model-a", "fake")]!.passed).toBe(true);
   });
 
   test("--dry-run measures without storing a result", async () => {
@@ -134,7 +137,36 @@ describe("anima skills eval", () => {
     expect(code).toBe(0);
     expect(out.join("")).toContain("redundant");
     const stored = JSON.parse(await Bun.file(skillEvalPath(skillPath)).text());
-    expect(stored.results["model-a"].passed).toBe(true);
+    expect(stored.results[evalResultKey("model-a", "fake")]!.passed).toBe(true);
+  });
+
+  test("the eval pins the provider config: a fallback chain is stripped before the provider is created", async () => {
+    const { root, roomsDir, evalSet } = await setup("guides: [recall-history]\n");
+    const seen: Array<Record<string, unknown>> = [];
+    const code = await runSkillsCli(
+      ["eval", "recall-history", "--eval-set", evalSet, "--agent", "cleo"],
+      {
+        projectRoot: root,
+        resolveRoomsDir: () => roomsDir,
+        loadRoomConfig: async () => ({
+          provider: {
+            type: "fake",
+            model: "model-a",
+            fallback: [{ type: "fake", model: "model-b" }],
+          },
+        }),
+        createProvider: async (_agent, config) => {
+          seen.push(config as unknown as Record<string, unknown>);
+          return fakeProvider();
+        },
+        write: () => {},
+        error: (s) => { throw new Error(s); },
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(seen[0]).not.toHaveProperty("fallback");
+    expect(seen[0]!.model).toBe("model-a");
   });
 
   test("an unknown skill fails and names it", async () => {
