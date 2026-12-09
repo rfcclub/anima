@@ -929,6 +929,14 @@
       },
       "reflectionEnabled": true,
       "reflectionIntervalHours": 1
+    },
+    {
+      "name": "mira",
+      "platforms": [
+        "openai-cloud"
+      ],
+      "note": "OpenAI cloud agent, outside the ANIMA runtime. Listed in agents[] only so identity-runtime can admit her to the mesh; deliberately not a member of any company.",
+      "reflectionEnabled": false
     }
   ],
   "legio": {
