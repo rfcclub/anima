@@ -221,6 +221,29 @@ describe("a broken index is an empty source, never an error an agent handles", (
       rmSync(brokenIndexPath(), { force: true });
     }
   });
+
+  test("a refresh over an unopenable index degrades instead of crashing", () => {
+    // Refresh findings and catalog readings alike: a broken index must not throw,
+    // not even while closing a handle that was never opened.
+    mkdirSync(brokenIndexPath(), { recursive: true });
+    try {
+      expect(() => refreshKnowledgeIndex({ root, index: brokenIndexPath() })).not.toThrow();
+      expect(refreshKnowledgeIndex({ root, index: brokenIndexPath() }))
+        .toEqual({ indexed: 0, updated: 0, removed: 0, unchanged: 0 });
+    } finally {
+      rmSync(brokenIndexPath(), { recursive: true, force: true });
+    }
+  });
+
+  test("a refresh over a corrupt index file degrades instead of crashing", () => {
+    writeFileSync(brokenIndexPath(), "this is not a SQLite database, it is corruption");
+    try {
+      expect(refreshKnowledgeIndex({ root, index: brokenIndexPath() }))
+        .toEqual({ indexed: 0, updated: 0, removed: 0, unchanged: 0 });
+    } finally {
+      rmSync(brokenIndexPath(), { force: true });
+    }
+  });
 });
 
 describe("symlinks never reach content outside the shared directory", () => {

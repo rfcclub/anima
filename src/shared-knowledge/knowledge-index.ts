@@ -338,7 +338,18 @@ export function refreshKnowledgeIndex(input: { root: string; index: string }): K
     // If we cannot create the parent directory, degrade gracefully: nothing to index.
     return result;
   }
-  const db = openIndex(input.index);
+  // Construction can throw (a directory at the index path, an unopenable or
+  // corrupt file), so it is guarded on its own: a broken index is a refresh that
+  // indexed nothing, never an error the scheduler has to handle. Guarding here
+  // also keeps `db` assigned before the `finally` below ever runs.
+  let db: Database;
+  try {
+    db = openIndex(input.index);
+  } catch {
+    // An unopenable or corrupt index is a no-op refresh: whatever was indexed
+    // before stays queryable, and the scheduler never sees a crash.
+    return result;
+  }
   try {
     const known = new Map(
       (db.prepare("SELECT path, content_hash FROM knowledge_files").all() as Array<{ path: string; content_hash: string }>)
