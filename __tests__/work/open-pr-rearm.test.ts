@@ -134,6 +134,26 @@ function make(read?: TreeRead) {
 }
 
 /**
+ * The record an older deployment left when a per-work allowance ran out: the session that pushed the pull request
+ * ended normally, and the block was written when the next session was refused. No limit stop exists.
+ */
+function legacyAllowanceBlock(stop: "trusted" | "untrusted" = "trusted", head = HEAD1): void {
+  const work = store.getWork(workId)!;
+  mkdirSync(work.root, { recursive: true, mode: 0o700 });
+  store.setState(workId, "checkpointed");
+  const reserved = store.reserveSession(workId, { jobId: "job-legacy", claimId: "claim-legacy" });
+  if (!reserved.ok) throw new Error(`reserve refused: ${reserved.reason}`);
+  store.setStartJob(workId, "job-legacy");
+  store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1_000, stopCause: "done" });
+  store.recordStop({
+    sessionId: reserved.session.sessionId, workId, adapter: "loop", stopCause: "done", cessation: "proven",
+    cessationCheck: null, head, status: "", evidence: "unavailable", trusted: stop === "trusted", interrupted: false,
+  });
+  store.recordPullRequest(workId, { number: 12, head, url });
+  store.setState(workId, "blocked", "sessions exhausted (3 of 3 used)");
+}
+
+/**
  * A work whose last session stopped at a limit with a trusted, proven record, its pull request recorded on `head`,
  * and the block the store writes for that limit. The tree is clean and its HEAD is `head`.
  */
@@ -583,12 +603,37 @@ describe("a blocked work with a recorded pull request", () => {
     expect(refusals()[1]!.detail).not.toEqual(refusals()[0]!.detail);
   });
 
-  test("stays blocked when the pull request is open but nothing asks for changes", async () => {
-    blockedWork();
+  test("keeps non-allowance blocks when an open pull request has no change request", async () => {
+    blockedWork("approval changed");
     const { mesh, reconciler } = make();
     await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("blocked");
     expect(mesh.jobs("revise")).toEqual([]);
+  });
+
+  test("an open pull request with no change request lifts an old allowance block (#776)", async () => {
+    // A work blocked only because a per-work allowance ran out is not finished: with its tree passing the recovery
+    // checks it goes back to review, so the merge or a later review finishes it. No session runs and no revise job
+    // is enqueued for it.
+    blockedWork();
+    const { mesh, reconciler } = make();
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("in-review");
+    expect(mesh.jobs("revise")).toEqual([]);
+    expect(store.listEvents(workId).some((event) => event.kind === "limit-block-lifted")).toBe(true);
+  });
+
+  test("a legacy allowance block with an open pull request and a failing tree stays blocked and listed (#776)", async () => {
+    blockedWork();
+    const work = store.getWork(workId)!;
+    const { mesh, reconciler } = make(treeRead(HEAD2, work.branch));
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toEqual([]);
+    const refused = store.listEvents(workId).find((event) => event.kind === "re-arm-refused");
+    expect(refused?.detail).toMatchObject({ reason: expect.stringContaining("head differs") });
+    // Once per tick, not once per check: the block is still the one written for the old allowance.
+    expect(store.getWork(workId)!.blockedReason).toBe("sessions exhausted (2 of 2 used)");
   });
 
   test("is not re-armed for a block that is not a session or time limit", async () => {
@@ -742,5 +787,129 @@ describe("author scheduling after reconciliation", () => {
     await expect(run()).rejects.toThrow("unavailable");
     await expect(run()).rejects.toThrow("unavailable");
     expect(calls).toBe(2);
+  });
+});
+
+describe("a legacy allowance block on a work with an open pull request (#776 review)", () => {
+  /**
+   * The production path: the lane's own poll runs reconciliation first (`beforeIssueDispatch`) and only then decides
+   * what to dispatch. A work blocked for a per-work allowance with an open pull request must come out of that poll
+   * watched again once its tree passes the recovery checks, without an operator command and without a session.
+   */
+  const issueBody = "approved body";
+  // The work this block is about must carry the digest of the issue the poll lists, or the poll would be deciding
+  // about a different approval. The work is therefore rebuilt here for the body the fake `gh` returns.
+  beforeEach(async () => {
+    const { issueDigest } = await import("../../src/mesh-jobs/pipeline");
+    store.close();
+    store = WorkStore.open(":memory:", { rootBase });
+    workId = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: issueDigest(issueBody),
+      config: loadWorkConfig({}) }).work.workId;
+    store.setState(workId, "running");
+  });
+  async function poll(before: () => Promise<void>, enqueued: unknown[]) {
+    const { dispatchApprovedIssues } = await import("../../src/mesh-jobs/pipeline");
+    return dispatchApprovedIssues({
+      config: { repos: ["rfcclub/anima"], reviewRepos: ["rfcclub/anima"], intervalMs: 300_000,
+        issueLabel: "orca:approved", intentLabel: "orca:intent", notBefore: 0,
+        maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3 },
+      work: { author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn",
+        base: "master", reviewers: config.reviewers, releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000,
+        perToolCallMs: 120_000, cloneUrl: "/tmp/{repo}" } as unknown as MeshJobsWorkConfig,
+      store,
+      mesh: { enqueue: async (input: unknown) => { enqueued.push(input); return { id: "job-new", state: "queued", createdAt: clock } as never; } },
+      gh: async () => JSON.stringify([{ number: 7, title: "t", body: issueBody, createdAt: "2026-11-01T00:00:00Z",
+        labels: [{ name: "orca:approved" }] }]),
+      log: () => {}, now: () => clock,
+      beforeIssueDispatch: before,
+    } as never);
+  }
+
+  test("the lane's poll lifts the block so the open pull request is watched again", async () => {
+    blockedWork();
+    const { mesh, reconciler } = make();
+    const enqueued: unknown[] = [];
+    expect(await poll(() => reconciler.tick(), enqueued)).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("in-review");
+    expect(mesh.jobs("revise")).toEqual([]);
+    expect(store.listEvents(workId).some((event) => event.kind === "limit-block-lifted")).toBe(true);
+    // Nothing is started for the issue either: the work is still the one carrying it.
+    expect(enqueued).toEqual([]);
+  });
+
+  test("a block written when the old per-work allowance ran out is lifted from the lane's own poll", async () => {
+    // What an older deployment left behind: the allowance was charged when a session was *reserved*, so the block
+    // names a count, not a limit stop, and the last session ended normally with its pull request already pushed.
+    legacyAllowanceBlock();
+    const { reconciler } = make();
+    const enqueued: unknown[] = [];
+    expect(await poll(() => reconciler.tick(), enqueued)).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("in-review");
+    expect(store.listEvents(workId).some((event) => event.kind === "limit-block-lifted")).toBe(true);
+    expect(enqueued).toEqual([]);
+  });
+
+  test("an untrusted stop never lifts an old allowance block", async () => {
+    legacyAllowanceBlock("untrusted");
+    const { reconciler } = make();
+    const enqueued: unknown[] = [];
+    expect(await poll(() => reconciler.tick(), enqueued)).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(store.listEvents(workId).some((event) => event.kind === "limit-block-lifted")).toBe(false);
+  });
+
+  test("a tree that fails the recovery checks leaves it blocked and listed, and starts nothing", async () => {
+    blockedWork();
+    const work = store.getWork(workId)!;
+    const { reconciler } = make(treeRead(HEAD2, work.branch));
+    const enqueued: unknown[] = [];
+    expect(await poll(() => reconciler.tick(), enqueued)).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(store.getWork(workId)!.blockedReason).toBe("sessions exhausted (2 of 2 used)");
+    expect(store.listEvents(workId).some((event) => event.kind === "re-arm-refused")).toBe(true);
+    expect(enqueued).toEqual([]);
+  });
+});
+
+describe("a lifted legacy allowance block keeps the work runnable (#776 review)", () => {
+  /**
+   * The block is lifted with no standing review, so the work is watched again rather than revised. A change request
+   * that arrives afterwards must still reach its author: the revise job the reconciler enqueues has to reserve a
+   * session on the work it belongs to, whatever state the lift left it in.
+   */
+  test("a revise job enqueued after a lift can still reserve its session", async () => {
+    legacyAllowanceBlock();
+    const { github, mesh, reconciler } = make();
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("in-review");
+
+    // A review now asks for changes on the head the lift left the work on.
+    clock += 60_000;
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("revising");
+    const revise = mesh.jobs("revise");
+    expect(revise.length).toBe(1);
+    // The queued job is the one that will run; its reservation must be admitted, or the work waits for ever.
+    const reserved = store.reserveSession(workId,
+      { jobId: "revise-job", claimId: "revise-claim" }, undefined, 0, "revise");
+    expect(reserved.ok).toBe(true);
+  });
+
+  test("a revise job already queued for the head is still admitted after the lift", async () => {
+    // The revise row for this head is already in the outbox when the block is lifted (a round left it done), so the
+    // reconciler cannot insert another row and leaves the state as the lift left it. That queued job must run.
+    legacyAllowanceBlock();
+    store.enqueueOutbox({ key: `revise:${workId}@${HEAD1}`, workId, purpose: "revise",
+      payload: { repo: pr().repo, number: 12, head: HEAD1 } });
+    store.appendEvent(workId, "revise-dispatched", { jobId: "queued-job", head: HEAD1, number: 12 });
+    const { github, reconciler } = make();
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("in-review");
+    github.reviewList = [review()];
+    await reconciler.tick();
+    const reserved = store.reserveSession(workId,
+      { jobId: "queued-job", claimId: "queued-claim" }, undefined, 0, "revise");
+    expect(reserved.ok).toBe(true);
   });
 });

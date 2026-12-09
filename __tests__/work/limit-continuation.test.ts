@@ -14,7 +14,7 @@ afterEach(() => store.close());
 
 function stopped(over: { trusted?: boolean; cessation?: "proven" | "unproven"; interrupted?: boolean; stopCause?: string; sessionCause?: string; stop?: boolean } = {}) {
   const work = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: "a".repeat(12),
-    config: loadWorkConfig({ caps: { maxSessions: 1, sessionWallMs: 1000, workWallMs: 1000 } }) }).work;
+    config: loadWorkConfig({ caps: { sessionWallMs: 1000 } }) }).work;
   const reserved = store.reserveSession(work.workId, { jobId: "job", claimId: "claim" });
   if (!reserved.ok) throw new Error(reserved.reason);
   const session = reserved.session;
@@ -36,11 +36,12 @@ describe("Slice 1 continuation transaction", () => {
   test("Slice 1 grants the original allowance only once for a trusted stopped session", () => {
     const { work, session } = stopped();
     const continued = continueWork(work, session.sessionId)!;
-    expect(continued).toMatchObject({ state: "checkpointed", caps: { maxSessions: 2, workWallMs: 2000, maxContinuations: 2 } });
+    // A work carries no allowance any more (#776): continuing it adds no sessions and no time.
+    expect(continued.state).toBe("checkpointed");
+    expect(continued.caps).toEqual(work.caps);
     const events = store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation");
     expect(events).toHaveLength(1);
-    expect(events[0]!.detail).toMatchObject({ n: 1, sessionId: session.sessionId, stopCause: "deadline", previousCaps: work.caps,
-      baseCaps: work.caps, caps: continued.caps });
+    expect(events[0]!.detail).toMatchObject({ sessionId: session.sessionId, stopCause: "deadline" });
     expect(continueWork(continued, session.sessionId)).toBeNull();
     expect(store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation")).toHaveLength(1);
   });
@@ -79,7 +80,7 @@ describe("Slice 1 continuation refusal boundaries", () => {
     expect(store.listEvents(work.workId)).toEqual(events);
   });
 
-  test("Slice 1 two grants use the first allowance and a third stop cannot receive another", () => {
+  test("Slice 1 each trusted limit stop re-arms the work once, and no allowance is added", () => {
     const { work, session } = stopped();
     let current = continueWork(work, session.sessionId)!;
     for (let n = 2; n <= 3; n++) {
@@ -90,12 +91,11 @@ describe("Slice 1 continuation refusal boundaries", () => {
       store.recordStop({ sessionId: next.session.sessionId, workId: work.workId, adapter: "loop", stopCause: "max_reached",
         cessation: "proven", cessationCheck: null, head: "a".repeat(40), status: "", evidence: "unavailable", trusted: true, interrupted: false });
       current = store.getWork(work.workId)!;
-      const result = continueWork(current, next.session.sessionId);
-      if (n === 2) {
-        expect(result).toMatchObject({ caps: { maxSessions: 3, workWallMs: 3000 } });
-        current = result!;
-      } else expect(result).toBeNull();
+      // The same stop never re-arms twice; a new trusted stop may re-arm once.
+      expect(continueWork(current, next.session.sessionId)).not.toBeNull();
+      expect(continueWork(store.getWork(work.workId)!, next.session.sessionId)).toBeNull();
+      current = store.getWork(work.workId)!;
     }
-    expect(store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation")).toHaveLength(2);
+    expect(store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation")).toHaveLength(3);
   });
 });

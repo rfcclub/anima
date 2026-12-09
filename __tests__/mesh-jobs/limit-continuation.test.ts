@@ -19,7 +19,7 @@ afterEach(() => { store.close(); rmSync(root, { recursive: true, force: true });
 
 function stopped(issue = 7, blocked = false, trusted = true, author = "worker") {
   const work = store.createWork({ repo: "example/repo", issue, approvedDigest: digest,
-    config: loadWorkConfig({ author, caps: { maxSessions: 1, workWallMs: 1000, sessionWallMs: 1000 } }) }).work;
+    config: loadWorkConfig({ author, caps: { sessionWallMs: 1000 } }) }).work;
   const reserved = store.reserveSession(work.workId, { jobId: `old-${issue}`, claimId: `claim-${issue}` });
   if (!reserved.ok) throw new Error(reserved.reason);
   store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1000, stopCause: "deadline" });
@@ -50,6 +50,22 @@ const gh = async (args: string[]) => args[0] === "issue"
 async function dispatch(mesh: ReturnType<typeof gateway>["mesh"], ghRunner = gh) {
   return dispatchApprovedIssues({ config, work: workConfig, store, mesh, gh: ghRunner, log: () => {}, now: () => 1000 });
 }
+
+test("assigned issue with an open PR stays out of legacy allowance recovery dispatch", async () => {
+  const work = stopped(7, true);
+  store.recordPullRequest(work.workId, { number: 12, head: "a".repeat(40), url: "https://github.com/example/repo/pull/12" });
+  store.setState(work.workId, "blocked", "sessions exhausted (2 of 2 used)");
+  const { mesh, enqueued } = gateway("expired");
+  const labels = [{ name: "orca:approved" }, { name: "orca:assigned" }];
+  const readIssue = async (args: string[]) => args[0] === "issue"
+    ? JSON.stringify([{ number: 7, body, labels, createdAt: "2026-11-01T00:00:00Z" }])
+    : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body,
+        labels: { nodes: labels, pageInfo: { hasNextPage: false } },
+        closedByPullRequestsReferences: { nodes: [{ number: 12, state: "OPEN" }], pageInfo: { hasNextPage: false } } } } } });
+  expect(await dispatch(mesh, readIssue)).toBe(0);
+  expect(enqueued).toEqual([]);
+  expect(store.getWork(work.workId)).toMatchObject({ state: "blocked", prNumber: 12 });
+});
 
 describe("Slice 1 checkpointed work dispatch", () => {
   for (const blocked of [false, true]) {
@@ -110,11 +126,23 @@ describe("Slice 1 checkpointed work dispatch", () => {
     expect(enqueued).toHaveLength(0);
   });
 
+  test("a work blocked only because a per-work allowance ran out is eligible again (#776)", async () => {
+    // The reason an older deployment wrote: nothing about the work itself, only the allowance it used to carry.
+    const work = stopped(7, true);
+    store.setState(work.workId, "blocked", "sessions exhausted (3 of 3 used)");
+    const { mesh, enqueued } = gateway("expired");
+    expect(await dispatch(mesh)).toBe(1);
+    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed", blockedReason: null });
+    expect(enqueued).toHaveLength(1);
+  });
+
   test("Slice 1 a qualifying blocked work continues and dispatches", async () => {
     const work = stopped(7, true);
     const { mesh, enqueued } = gateway("expired");
     expect(await dispatch(mesh)).toBe(1);
-    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed", caps: { maxSessions: 2 } });
+    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed" });
+    // A work carries no allowance any more: the continuation only re-arms it, and the agent's budget decides the session.
+    expect(store.getWork(work.workId)?.blockedReason).toBeNull();
     expect(enqueued).toHaveLength(1);
   });
 

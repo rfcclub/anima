@@ -415,11 +415,13 @@ function freeAuthorsForNewWork(store: IssueDispatchDeps["store"], work: MeshJobs
   return configured.filter((entry) => !busy.has(entry.agent));
 }
 
-/** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
+/**
+ * Cheap, local checks first: only a limit block with a work root may cost remote calls. A work carries no allowance
+ * any more (rfcclub/anima#776): the store re-arms it once per trusted limit stop, and the next session is then
+ * decided by the agent's budget.
+ */
 function mayContinue(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
-  if (!LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") || !existsSync(record.root)) return false;
-  const used = store.listEvents ? store.listEvents(record.workId).filter((event) => event.kind === "limit-continuation").length : 0;
-  return used < record.caps.maxContinuations;
+  return LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") && existsSync(record.root);
 }
 
 /** Recover an existing checkpoint without guessing about the original job or racing a local supervisor. */
