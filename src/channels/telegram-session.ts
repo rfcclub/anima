@@ -10,7 +10,11 @@ import { TrustSystem, TRUST_DOMAINS, type TrustDomain } from "../evaluation/trus
 import { EscalationSystem } from "../evaluation/escalation";
 import { ProviderRegistry } from "../providers/registry";
 import type { InlineKeyboard } from "./telegram-gateway";
-import { classifyIngress, type IngressTrustDecision } from "./ingress-trust";
+import {
+  classifyIngress,
+  type IngressContentOrigin,
+  type IngressTrustDecision,
+} from "./ingress-trust";
 import { join } from "node:path";
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
@@ -21,6 +25,19 @@ type LogFn = (level: "info" | "error", msg: string, fields?: Record<string, unkn
 export type TelegramSessionChannel = Pick<TelegramChannel,
   "parseMention" | "parseCommand" | "observe" | "handleInbound" | "modelOverride" | "providerTypeOverride"
 >;
+
+/**
+ * Channel metadata that travels with an inbound message. It comes from the channel's
+ * own authenticated fields, never from the message body, so trust is decided from it.
+ */
+export interface IngressEnvelope {
+  /** Stable inbound channel message id (Telegram message_id). Part of the action receipt. */
+  messageId?: string;
+  /** Channel update id, for correlation when a message id is not enough. */
+  updateId?: number;
+  /** Forward/quote provenance reported by the channel. */
+  origin?: IngressContentOrigin;
+}
 
 export interface TelegramSessionOptions {
   channel?: TelegramSessionChannel;
@@ -94,14 +111,20 @@ export class TelegramMeetingSession {
   async process(
     text: string,
     userId?: string,
+    envelope: IngressEnvelope = {},
   ): Promise<{ reply: string | null; observed: string[]; inlineKeyboard?: import("./telegram-gateway").InlineKeyboard }> {
     this.resetInactivityTimer();
     this.channel.modelOverride = this.modelOverride ?? undefined;
     this.channel.providerTypeOverride = this.providerTypeOverride ?? undefined;
 
-    // Check for session-level commands
+    // Check for session-level commands. With trust mode on, only a verified owner may run
+    // them: a command from any other sender must not bypass the trust decision.
     const cmd = this.channel.parseCommand(text);
     if (cmd) {
+      const refusal = this.commandRefusal(userId, envelope);
+      if (refusal !== undefined) {
+        return { reply: refusal, observed: [] };
+      }
       const result = await this.handleCommand(cmd);
       if (typeof result === "string") return { reply: result, observed: [] };
       return { reply: result.text, observed: [], inlineKeyboard: result.inlineKeyboard };
@@ -149,7 +172,7 @@ export class TelegramMeetingSession {
           text,
           this.participants,
           userId,
-          this.decideIngress(userId),
+          this.decideIngress(userId, envelope),
         );
         const observedAll = new Set([...mentioned.agentNames, ...this.participants]);
         return { reply: this.applyThinkFilter(result.text || null), observed: [...observedAll] };
@@ -179,7 +202,7 @@ export class TelegramMeetingSession {
           `@${first} ${text}`,
           this.participants,
           userId,
-          this.decideIngress(userId),
+          this.decideIngress(userId, envelope),
         );
         return { reply: this.applyThinkFilter(result.text || null), observed: [...this.participants] };
       } catch (err) {
@@ -203,7 +226,7 @@ export class TelegramMeetingSession {
       await this.lifecycle.onOpen(name, this.chatId, text);
       this.log("info", "agent joined session (default)", { type: "telegram_agent_join", chatId: this.chatId, agent: name });
       try {
-        const result = await this.channel.handleInbound(this.chatId, `@${name} ${text}`, this.participants, userId, this.decideIngress(userId));
+        const result = await this.channel.handleInbound(this.chatId, `@${name} ${text}`, this.participants, userId, this.decideIngress(userId, envelope));
         return { reply: this.applyThinkFilter(result.text || null), observed: [name] };
       } catch (err) {
         const errMsg = err instanceof Error ? `${err.message}\n${err.stack}` : String(err);
@@ -221,23 +244,59 @@ export class TelegramMeetingSession {
    * trust is decided by the authenticated sender id and by the addressee, never by
    * arrival timing, and every routed turn records its decision so a receipt exists.
    */
-  private decideIngress(userId: string | undefined): IngressTrustDecision | undefined {
+  private decideIngress(
+    userId: string | undefined,
+    envelope: IngressEnvelope = {},
+  ): IngressTrustDecision | undefined {
     if (this.ownerSenderIds.length === 0) return undefined;
     const decision = classifyIngress({
       channel: "telegram",
       senderId: userId,
       ownerSenderIds: this.ownerSenderIds,
       addressedTo: true,
+      origin: envelope.origin,
     });
     this.log("info", "channel ingress classified", {
       type: "channel_ingress",
       channel: "telegram",
       chatId: this.chatId,
+      // The receipt for an irreversible action needs the specific message, not only the sender.
+      messageId: envelope.messageId ?? "(none)",
       senderId: userId ?? "(none)",
       trust: decision.trust,
       ...(decision.trust === "untrusted" ? { reason: decision.reason } : {}),
+      ...(decision.trust === "untrusted" && decision.reason === "forwarded-content"
+        ? { forwardedFrom: decision.forwardedFrom }
+        : {}),
     });
     return decision;
+  }
+
+  /**
+   * With trust mode off commands work as before; with it on only a verified owner may run
+   * them. Returns the refusal text when the command must not run.
+   */
+  private commandRefusal(userId: string | undefined, envelope: IngressEnvelope): string | undefined {
+    if (this.ownerSenderIds.length === 0) return undefined;
+    const decision = classifyIngress({
+      channel: "telegram",
+      senderId: userId,
+      ownerSenderIds: this.ownerSenderIds,
+      addressedTo: true,
+      origin: envelope.origin,
+    });
+    if (decision.trust === "owner") return undefined;
+    this.log("info", "channel command refused for untrusted sender", {
+      type: "channel_ingress_refused",
+      channel: "telegram",
+      chatId: this.chatId,
+      messageId: envelope.messageId ?? "(none)",
+      senderId: userId ?? "(none)",
+      reason: decision.reason,
+    });
+    return decision.reason === "forwarded-content"
+      ? "Forwarded content is not authenticated, so channel commands are not available. Send your own message instead."
+      : "This sender is not on the owner allowlist, so channel commands are not available. Send a normal message instead.";
   }
 
   /** End the session now. */

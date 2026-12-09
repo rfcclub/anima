@@ -145,3 +145,68 @@ test("trust mode off (no owner allowlist) leaves messages unrelabelled, exactly 
     expect(f.logs.some((entry) => (entry.fields as { type?: string } | undefined)?.type === "channel_ingress")).toBe(false);
   } finally { await f.cleanup(); }
 });
+
+test("with trust mode on a command from a sender who is not the owner is refused, not executed", async () => {
+  const f = withSession("tg-cmd-stranger", [OWNER]);
+  try {
+    f.session.participants.add("bruno");
+    const result = await f.session.process("/who", STRANGER);
+    expect(result.reply).toContain("not on the owner allowlist");
+    expect(f.logs.some((entry) => (entry.fields as { type?: string } | undefined)?.type === "channel_ingress_refused")).toBe(true);
+    // The refused command never becomes a turn for the agent.
+    expect(f.inbound).toHaveLength(0);
+  } finally { await f.cleanup(); }
+});
+
+test("with trust mode on the owner may still run commands", async () => {
+  const f = withSession("tg-cmd-owner", [OWNER]);
+  try {
+    f.session.participants.add("bruno");
+    const result = await f.session.process("/who", OWNER);
+    expect(result.reply).toBe("bruno");
+  } finally { await f.cleanup(); }
+});
+
+test("with trust mode off commands behave as before", async () => {
+  const f = withSession("tg-cmd-off", []);
+  try {
+    f.session.participants.add("bruno");
+    const result = await f.session.process("/who", STRANGER);
+    expect(result.reply).toBe("bruno");
+  } finally { await f.cleanup(); }
+});
+
+test("the channel refuses a command when the ingress decision is not owner", async () => {
+  const channel = new TelegramChannel({ reply: async () => {}, roomsDir: join(mkdtempSync(join(tmpdir(), "telegram-cmd-")), "rooms") });
+  try {
+    const result = await channel.handleInbound("tg", "/who", new Set(["bruno"]), STRANGER, {
+      trust: "untrusted",
+      reason: "sender-not-allowlisted",
+    });
+    expect(result.text).toContain("not on the owner allowlist");
+    expect(result.text).not.toContain("bruno");
+  } finally { /* channel holds no handles to close */ }
+});
+
+test("the receipt records the inbound message id next to the sender", async () => {
+  const f = withSession("tg-receipt", [OWNER]);
+  try {
+    await f.session.process("@bruno delete the handoff files", OWNER, { messageId: "4242", updateId: 7 });
+    const ingress = f.logs.find((entry) => (entry.fields as { type?: string } | undefined)?.type === "channel_ingress");
+    expect(ingress?.fields).toMatchObject({ channel: "telegram", messageId: "4242", senderId: OWNER, trust: "owner" });
+  } finally { await f.cleanup(); }
+});
+
+test("a forwarded message from the owner's sender id stays untrusted data and never runs a command", async () => {
+  const f = withSession("tg-fwd", [OWNER]);
+  try {
+    f.session.participants.add("bruno");
+    const forwarded = { forwardedFrom: "user 999" };
+    const cmd = await f.session.process("/who", OWNER, { messageId: "5000", origin: forwarded });
+    expect(cmd.reply).toContain("Forwarded content is not authenticated");
+    await f.session.process("@bruno delete the handoff files", OWNER, { messageId: "5001", origin: forwarded });
+    expect(f.inbound[0]!.trust).toBe("untrusted");
+    const ingress = f.logs.find((entry) => (entry.fields as { type?: string; reason?: string } | undefined)?.type === "channel_ingress" && (entry.fields as { reason?: string }).reason === "forwarded-content");
+    expect(ingress?.fields).toMatchObject({ messageId: "5001", senderId: OWNER, forwardedFrom: "user 999" });
+  } finally { await f.cleanup(); }
+});

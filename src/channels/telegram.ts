@@ -82,8 +82,14 @@ export class TelegramChannel implements ChannelHandler {
     userId?: string,
     ingress?: IngressTrustDecision,
   ): Promise<TelegramChannelResult> {
+    // Commands are gated by the same trust decision as messages: with trust mode on, a
+    // sender who is not on the owner allowlist cannot run a command and so bypass the
+    // untrusted frame. Trust mode off (no decision) keeps the previous behaviour.
     const parsed = this.parseCommand(text);
     if (parsed) {
+      if (ingress !== undefined && ingress.trust !== "owner") {
+        return { text: "This sender is not on the owner allowlist, so channel commands are not available.", agentNames: [], isObservation: false };
+      }
       const cmdText = await this.handleSlashCommand(chatId, parsed, knownAgents);
       return { text: cmdText, agentNames: [], isObservation: false };
     }
