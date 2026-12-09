@@ -26,7 +26,10 @@ export type GardenEventType =
   | "ACTIVATION_COMPLETED"
   | "ACTIVATION_RELEASED"
   | "PULSE_STAGE_STARTED"
-  | "PULSE_STAGE_COMPLETED";
+  | "PULSE_STAGE_COMPLETED"
+  | "DECISION_RECORDED"
+  | "DECISION_OUTCOME"
+  | "DECISION_RECORD_FAILED";
 
 export type GardenRuntime = "cli" | "daemon" | "hub" | "mesh" | "test";
 export type GardenConfidence = "low" | "medium" | "high";
@@ -82,6 +85,9 @@ const EVENT_TYPES = new Set<GardenEventType>([
   "ACTIVATION_RELEASED",
   "PULSE_STAGE_STARTED",
   "PULSE_STAGE_COMPLETED",
+  "DECISION_RECORDED",
+  "DECISION_OUTCOME",
+  "DECISION_RECORD_FAILED",
 ]);
 
 const RUNTIMES = new Set<GardenRuntime>(["cli", "daemon", "hub", "mesh", "test"]);

@@ -1,0 +1,254 @@
+import { createGardenEvent, type GardenEvent } from "./events";
+
+/**
+ * Pilot (#744): record the orient/decide step at one existing decision point.
+ *
+ * Decision point: the garden tick engine's task dispatch (`TickEngine.tick`),
+ * where an idle agent picks the next claimable task. The record is additive: it
+ * does not change how the choice is made. The store is the existing garden JSONL
+ * event log (`JsonlGardenEventStore`), so records are durable, human readable and
+ * need no viewer. The action link is the task id; the outcome link is a
+ * `DECISION_OUTCOME` event that points at the ids of the existing outcome events
+ * (`VERIFY_RESULT` / `HANDOFF_WRITTEN` / `BLOCKER_REPORTED`).
+ *
+ * Reuse note: Jev `choice` (`packages/identity-runtime/src/jev-choice.ts`) is a
+ * remote TypeSafe transport for classifying a query through `api.typesafe.ai`.
+ * It returns a `{ choice, confidence, probabilities }` answer but keeps no
+ * record, needs an API key and network access, and applies to text classification,
+ * not to an in-process queue ordering. It is therefore not reused; the smallest
+ * existing typed record (`GardenEvent`, already the home of tick actions) is used
+ * instead. See `docs/decision-record-pilot.md`.
+ */
+
+export const TICK_DISPATCH_DECISION_KIND = "garden-tick-dispatch";
+
+export interface DecisionRecordPayload {
+  /** Stable id of this decision record; equals the event id. */
+  decisionId: string;
+  decisionKind: string;
+  agentId: string;
+  /** The option taken. */
+  chosen: string;
+  /** The other options that were considered at decision time. */
+  alternatives: string[];
+  /** Why the chosen option was taken, in one defensible sentence. */
+  rationale: string;
+  /** What the decision is expected to produce. */
+  expected: string;
+  /** Id of the action this decision triggered (the dispatched task). */
+  actionRef: string;
+}
+
+export interface DecisionOutcomePayload {
+  decisionId: string;
+  actionRef: string;
+  expected: string;
+  actual: string;
+  /** Ids of the existing outcome events that justify `actual`. */
+  outcomeEventIds: string[];
+}
+
+export interface DecisionRecordFailurePayload {
+  decisionId: string;
+  actionRef: string;
+  error: string;
+}
+
+export interface CreateDecisionRecordInput {
+  id: string;
+  timestamp: string;
+  agentId: string;
+  instanceId: string;
+  project: string;
+  chosen: string;
+  alternatives: string[];
+  rationale: string;
+  expected: string;
+  actionRef: string;
+  decisionKind?: string;
+  evidence?: GardenEvent["evidence"];
+}
+
+export function createDecisionRecord(input: CreateDecisionRecordInput): GardenEvent<DecisionRecordPayload> {
+  return createGardenEvent({
+    id: input.id,
+    type: "DECISION_RECORDED",
+    timestamp: input.timestamp,
+    agentId: input.agentId,
+    instanceId: input.instanceId,
+    runtime: "hub",
+    project: input.project,
+    payload: {
+      decisionId: input.id,
+      decisionKind: input.decisionKind ?? TICK_DISPATCH_DECISION_KIND,
+      agentId: input.agentId,
+      chosen: input.chosen,
+      alternatives: [...input.alternatives],
+      rationale: input.rationale,
+      expected: input.expected,
+      actionRef: input.actionRef,
+    },
+    evidence: input.evidence,
+    confidence: "high",
+  });
+}
+
+export interface CreateDecisionOutcomeInput {
+  id: string;
+  timestamp: string;
+  agentId: string;
+  instanceId: string;
+  project: string;
+  decisionId: string;
+  actionRef: string;
+  expected: string;
+  actual: string;
+  outcomeEventIds: string[];
+}
+
+export function createDecisionOutcome(input: CreateDecisionOutcomeInput): GardenEvent<DecisionOutcomePayload> {
+  return createGardenEvent({
+    id: input.id,
+    type: "DECISION_OUTCOME",
+    timestamp: input.timestamp,
+    agentId: input.agentId,
+    instanceId: input.instanceId,
+    runtime: "hub",
+    project: input.project,
+    payload: {
+      decisionId: input.decisionId,
+      actionRef: input.actionRef,
+      expected: input.expected,
+      actual: input.actual,
+      outcomeEventIds: [...input.outcomeEventIds],
+    },
+    confidence: "high",
+  });
+}
+
+export interface CreateDecisionRecordFailureInput {
+  id: string;
+  timestamp: string;
+  agentId: string;
+  instanceId: string;
+  project: string;
+  decisionId: string;
+  actionRef: string;
+  error: string;
+}
+
+export function createDecisionRecordFailure(
+  input: CreateDecisionRecordFailureInput,
+): GardenEvent<DecisionRecordFailurePayload> {
+  return createGardenEvent({
+    id: input.id,
+    type: "DECISION_RECORD_FAILED",
+    timestamp: input.timestamp,
+    agentId: input.agentId,
+    instanceId: input.instanceId,
+    runtime: "hub",
+    project: input.project,
+    payload: {
+      decisionId: input.decisionId,
+      actionRef: input.actionRef,
+      error: input.error,
+    },
+    confidence: "high",
+  });
+}
+
+export interface DecisionReportRow {
+  decisionId: string;
+  decisionKind: string;
+  agentId: string;
+  chosen: string;
+  alternatives: string[];
+  rationale: string;
+  expected: string;
+  actionRef: string;
+  actual: string | null;
+  matchesExpectation: boolean | null;
+  outcomeEventIds: string[];
+}
+
+export interface DecisionReport {
+  rows: DecisionReportRow[];
+  totals: {
+    decisions: number;
+    withOutcome: number;
+    matched: number;
+    mismatched: number;
+    /** Mean JSONL bytes a decision costs (record plus outcome link). */
+    bytesPerDecision: number;
+  };
+}
+
+/** Reads the pilot window off the existing event log and pairs decisions with outcomes. */
+export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
+  const records = events.filter((event) => event.type === "DECISION_RECORDED");
+  const outcomes = new Map<string, GardenEvent<DecisionOutcomePayload>>();
+  for (const event of events) {
+    if (event.type !== "DECISION_OUTCOME") continue;
+    const payload = event.payload as DecisionOutcomePayload;
+    if (payload && typeof payload.decisionId === "string") {
+      outcomes.set(payload.decisionId, event as GardenEvent<DecisionOutcomePayload>);
+    }
+  }
+
+  const rows: DecisionReportRow[] = records.map((event) => {
+    const payload = event.payload as DecisionRecordPayload;
+    const outcome = outcomes.get(payload.decisionId);
+    const actual = outcome ? outcome.payload.actual : null;
+    return {
+      decisionId: payload.decisionId,
+      decisionKind: payload.decisionKind,
+      agentId: payload.agentId,
+      chosen: payload.chosen,
+      alternatives: [...(payload.alternatives ?? [])],
+      rationale: payload.rationale,
+      expected: payload.expected,
+      actionRef: payload.actionRef,
+      actual,
+      matchesExpectation: actual === null ? null : actual === payload.expected,
+      outcomeEventIds: outcome ? [...outcome.payload.outcomeEventIds] : [],
+    };
+  });
+
+  const withOutcome = rows.filter((row) => row.actual !== null).length;
+  const matched = rows.filter((row) => row.matchesExpectation === true).length;
+  const accounted = events.filter(
+    (event) => event.type === "DECISION_RECORDED" || event.type === "DECISION_OUTCOME",
+  );
+  const bytes = accounted.reduce(
+    (sum, event) => sum + new TextEncoder().encode(JSON.stringify(event) + "\n").length,
+    0,
+  );
+
+  return {
+    rows,
+    totals: {
+      decisions: rows.length,
+      withOutcome,
+      matched,
+      mismatched: withOutcome - matched,
+      bytesPerDecision: rows.length === 0 ? 0 : Math.round(bytes / rows.length),
+    },
+  };
+}
+
+/** Renders the pilot report as plain text for an operator reading existing tools. */
+export function renderDecisionReport(report: DecisionReport): string {
+  const lines = [
+    `decisions=${report.totals.decisions} withOutcome=${report.totals.withOutcome} ` +
+      `matched=${report.totals.matched} mismatched=${report.totals.mismatched} ` +
+      `bytesPerDecision=${report.totals.bytesPerDecision}`,
+  ];
+  for (const row of report.rows) {
+    lines.push(
+      `${row.decisionId} ${row.decisionKind} chosen=${row.chosen} expected=${row.expected} ` +
+        `actual=${row.actual ?? "pending"} match=${row.matchesExpectation === null ? "unknown" : String(row.matchesExpectation)}`,
+    );
+    lines.push(`  rationale: ${row.rationale}`);
+  }
+  return lines.join("\n");
+}
