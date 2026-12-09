@@ -180,6 +180,26 @@ describe("retainConclusion", () => {
     expect(result.reason).toBe("timeout");
   });
 
+  test("a completed retain leaves no deadline timer behind to abort it later", async () => {
+    // The reviewer's case: a caller reusing one `fetchFn` across calls. If a successful call left its
+    // deadline timer running, it would fire after the call returned and abort the signal it was given.
+    const signals: AbortSignal[] = [];
+    const fetchFn = (async (_url: string, init: RequestInit) => {
+      signals.push(init.signal!);
+      return okResponse();
+    }) as unknown as typeof fetch;
+
+    for (let i = 0; i < 3; i++) {
+      const result = await retainConclusion({
+        agent: "lena", bank: "anima-lena", content: `conclusion ${i}`,
+        configPath: configFile(), timeoutMs: 20, fetchFn,
+      });
+      expect(result.outcome).toBe("ok");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(signals.every((signal) => signal.aborted === false)).toBe(true);
+  });
+
   test("a timeout that fires on a stub ignoring the signal still comes back as timeout", async () => {
     const signals: AbortSignal[] = [];
     const result = await retainConclusion({
