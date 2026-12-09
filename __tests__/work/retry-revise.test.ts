@@ -106,11 +106,13 @@ describe("operator retry of a recovered revision", () => {
     expect(result.outbox.status).toBe("pending");
   });
 
-  test.each(["open session", "untrusted stop", "exhausted budget"] as const)(
+  // A work carries no per-work allowance any more (#776), so a spent one is no reason to refuse a retry; the
+  // checkpoint itself is what the retry is bound to.
+  test.each(["open session", "untrusted stop"] as const)(
     "retry refuses a recovered work with %s",
     (problem) => {
       const work = store.createWork({ repo: "test/anima", issue: 8, approvedDigest: DIGEST,
-        config: loadWorkConfig({ caps: { maxSessions: problem === "exhausted budget" ? 1 : 3 } }) }).work;
+        config: loadWorkConfig({}) }).work;
       store.recordPullRequest(work.workId, { number: 12, head: HEAD, url: pr.url });
       const session = store.reserveSession(work.workId, { jobId: "old", claimId: "claim" });
       if (!session.ok) throw new Error("fixture session was not reserved");
@@ -124,7 +126,7 @@ describe("operator retry of a recovered revision", () => {
       store.appendEvent(work.workId, "operator-recovery", {});
       const recovery = store.listEvents(work.workId).at(-1)!;
       expect(() => store.enqueueRecoveredRevision({ workId: work.workId, root: work.root, generation: session.session.generation,
-        number: 12, head: HEAD, recoverySeq: recovery.seq, failedJobId: JOB, reviewers: [] })).toThrow(/checkpoint|budget/i);
+        number: 12, head: HEAD, recoverySeq: recovery.seq, failedJobId: JOB, reviewers: [] })).toThrow(/checkpoint/i);
       expect(store.listOutbox(work.workId)).toHaveLength(0);
     },
   );

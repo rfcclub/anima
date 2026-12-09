@@ -98,6 +98,46 @@ describe("loadMeshJobsConfig", () => {
     }
   });
 
+  describe("work.budget", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn",
+        base: "master", reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], ...extra,
+      },
+    });
+
+    test("absent means the defaults, and a partial grant is kept", () => {
+      write(work());
+      expect(loadMeshJobsConfig(path)!.work!.budget).toBeUndefined();
+      write(work({ budget: { autoGrantMax: 4, defaultGrantMs: 7_200_000, ceilingMs: 7_200_000 } }));
+      expect(loadMeshJobsConfig(path)!.work!.budget).toEqual({ autoGrantMax: 4, defaultGrantMs: 7_200_000, ceilingMs: 7_200_000 });
+    });
+
+    test("budget decisions require distinct full Mesh installation IDs, not workers", () => {
+      const owner = "owner-operator@mesh";
+      const coordinator = "coordinator-operator@mesh";
+      write(work({ budgetOwnerMeshId: owner, budgetOrchestratorMeshId: coordinator }));
+      expect(loadMeshJobsConfig(path)!.work).toMatchObject({ budgetOwnerMeshId: owner, budgetOrchestratorMeshId: coordinator });
+      write(work({ budgetOwnerMeshId: "owner" }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toContain("budgetOwnerMeshId");
+      write(work({ budgetOwnerMeshId: owner, budgetOrchestratorMeshId: owner }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toContain("budgetOrchestratorMeshId");
+      write(work({ budgetOwnerMeshId: coordinator, authorMeshId: coordinator }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toContain("budgetOwnerMeshId");
+    });
+
+    test.each([
+      ["an unknown key", { moneyPerHour: 3 }],
+      ["a non-integer", { defaultGrantMs: 1.5 }],
+      ["a ceiling above the grant", { ceilingMs: 10 * 60 * 60_000 }],
+      ["a non-object", "5h"],
+    ])("%s is rejected", (_name, value) => {
+      write(work({ budget: value }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.budget/);
+    });
+  });
+
   describe("work.externalReviewers", () => {
     const work = (extra: Record<string, unknown> = {}) => valid({
       workers: [{ agent: "finn" }, { agent: "jade" }],

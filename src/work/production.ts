@@ -36,7 +36,7 @@ import { readRecoveryTreeGit, readTreeGit } from "./workspace";
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
 import { createWorkProvider } from "./provider-fallback";
-import type { StopRecord, WorkRecord } from "./store";
+import type { BudgetEvidence, StopRecord, WorkRecord } from "./store";
 
 export interface ProductionWorkInput {
   config: MeshJobsWorkConfig;
@@ -160,6 +160,29 @@ export function captureLimitHandoff(store: WorkStore, work: WorkRecord, stop: St
   }
 }
 
+/**
+ * What an agent can show when its budget is spent and its next session is refused (rfcclub/anima#776): the trusted
+ * handoff note of its last session (what is done, what is left) and the head that session stopped on. A work with no
+ * trusted handoff shows only the head it recorded; nothing unproven is claimed as progress.
+ */
+export function budgetEvidenceFromHandoff(store: WorkStore, work: WorkRecord): BudgetEvidence {
+  const covered = readLimitHandoff(store, work);
+  const session = store.latestEndedSession(work.workId);
+  const stop = session ? store.getStop(session.sessionId) : null;
+  const head = stop?.trusted && stop.cessation === "proven" && !stop.interrupted && /^[0-9a-f]{40}$/i.test(stop.head)
+    ? stop.head
+    : work.prHead;
+  if (!covered) return { done: null, left: null, head };
+  const lines = covered.text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+  const doneLine = lines.find((line) => /done|completed|finished/i.test(line)) ?? lines[0] ?? null;
+  const leftLine = lines.find((line) => /next|left|remaining|todo/i.test(line)) ?? lines[1] ?? null;
+  return {
+    done: doneLine === null ? null : doneLine.slice(0, 500),
+    left: leftLine === null ? null : leftLine.slice(0, 500),
+    head,
+  };
+}
+
 export function readLimitHandoff(store: WorkStore, work: WorkRecord): { text: string; covered: true } | undefined {
   const session = store.latestEndedSession(work.workId);
   const stop = session && store.getStop(session.sessionId);
@@ -196,7 +219,7 @@ export function shouldContinueAfterLimit(store: WorkStore, input: PublishFallbac
 
 export async function createProductionWorkRuntime(input: ProductionWorkInput): Promise<WorkRuntime> {
   const { config, log } = input;
-  const store = WorkStore.open();
+  const store = WorkStore.open(undefined, config.budget ? { budget: config.budget } : {});
   const sessionStore = new SessionStore(join(defaultStateDir(), "sessions.db"));
   const sessionManager = new SessionManager({ store: sessionStore, maxTokens: 200_000 });
   const loader = new AgentLoader({ roomsDir: defaultRoomsDir() });
@@ -294,12 +317,19 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     from: config.enqueuer,
   });
 
+  const budgetNotify = config.budgetOwnerMeshId ? meshRereviewNotify({
+    presence: input.presence, reviewers: [], ownerMeshId: config.budgetOwnerMeshId, from: config.enqueuer,
+  }) : undefined;
+
   log("info", "work loop enabled", { author: config.author, base: config.base, ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
+    // The evidence a refused session's budget request carries: the handoff note and the head its agent stopped on.
+    budgetEvidence: (work) => budgetEvidenceFromHandoff(store, work),
     ...(input.busyAgents ? { busyAgents: input.busyAgents } : {}),
     publishFallback, treeRead: gitInTree, checkpointCommit,
     ...(notify ? { notify } : {}),
+    ...(budgetNotify && config.budgetOwnerMeshId ? { budgetNotice: { target: config.budgetOwnerMeshId, notify: budgetNotify } } : {}),
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),
     // The work loop's own inbox, which the operator reads; without it the owner is never told and nothing is waived.
     // Read at each notice, not once at startup: the presence may register the loop's inbox after the runtime is built
