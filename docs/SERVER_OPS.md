@@ -66,6 +66,24 @@ ANIMA_TELEGRAM_WEBHOOK_SECRET=my-secret
 ANIMA_TELEGRAM_WEBHOOK_URL=https://example.trycloudflare.com
 ```
 
+### Core HTTP binding and trusted hosts
+
+The core server (port `3700`) binds to `127.0.0.1` by default. Local callers —
+deploy health checks, the CLI and identity-runtime — keep working with no
+configuration because they send no `Origin`. Every route is refused for an
+untrusted `Host` and for a cross-origin browser mutation before dispatch.
+
+| Variable | Purpose |
+|----------|---------|
+| `ANIMA_CORE_HOST` | Address the core API binds to (default `127.0.0.1`; any other value exposes it to the network) |
+| `ANIMA_CORE_ALLOWED_ORIGINS` | Comma-separated origins (for example `https://core.example.com`) that may call the core API besides loopback; also the trusted `Host` names for a reverse proxy or tunnel |
+
+Exposing the core server trusts that network: the Host/Origin check is not bearer
+authentication. Restrict remote access with a firewall or an authenticated
+reverse proxy. Telegram polling needs no inbound path; a webhook must arrive
+through a proxy whose `Host` is listed in `ANIMA_CORE_ALLOWED_ORIGINS`, and its
+secret token check is unchanged.
+
 ## Logging
 
 ANIMA uses structured JSON logging. Every log line is a JSON object:
