@@ -6,12 +6,16 @@ import { extractResolvedImports, listSourceFiles } from "./scan-imports";
 const ROOT = join(import.meta.dir, "..", "..");
 
 // Direction:
-//   packages/identity-runtime  ->  src/identity-runtime/contract, src/memory, src/providers
+//   packages/identity-runtime  ->  src/identity-runtime/contract, src/memory, src/providers, src/shared-knowledge
 //   src/identity-runtime       ->  never packages/identity-runtime
 const ALLOWED_SRC_FROM_PACKAGE = [
   join("src", "memory"),
   join("src", "providers"),
   join("src", "identity-runtime", "contract"),
+  // The identity-runtime process is where a tenant's direct-recall policy runs,
+  // including bruno's `rag` source: that source reads the colony's shared-knowledge
+  // index, which lives on this machine (rfcclub/anima#822).
+  join("src", "shared-knowledge"),
 ];
 const PACKAGE_DIR = join("packages", "identity-runtime");
 

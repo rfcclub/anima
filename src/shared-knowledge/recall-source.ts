@@ -12,7 +12,6 @@
  * validated before they reach SQLite.
  */
 
-import type { RecallQuery, RecallResult } from "../../packages/identity-runtime/src/bruno-recall-policy.ts";
 import {
   defaultKnowledgeIndexPath,
   defaultKnowledgeRoot,
@@ -32,6 +31,17 @@ export interface KnowledgeQuery {
 }
 
 export type KnowledgeReader = (query: KnowledgeQuery) => KnowledgePassage[];
+
+/**
+ * The shape the existing recall path dispatches: a `{source, content}` result.
+ * Declared structurally here so this module never imports the identity runtime
+ * package (the package imports *this* module for bruno's `rag` source, and a
+ * round trip would be a cycle).
+ */
+export interface KnowledgeRecallResult {
+  source: "rag";
+  content: string;
+}
 
 /**
  * The request-time reader. It never refreshes: an agent's recall question reads
@@ -101,7 +111,7 @@ export function formatKnowledgePassages(passages: readonly KnowledgePassage[]): 
 /** The `rag` dispatcher the recall path uses when a knowledge reader is configured. */
 export function createKnowledgeDispatcher(
   reader: KnowledgeReader,
-): (request: RecallQuery) => RecallResult {
+): (request: KnowledgeQuery) => KnowledgeRecallResult {
   return (request) => ({
     source: "rag",
     content: formatKnowledgePassages(reader(request)),

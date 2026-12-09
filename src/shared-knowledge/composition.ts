@@ -12,7 +12,9 @@ import {
   createKnowledgeReader,
   runKnowledgeRefresh,
   startKnowledgeRefreshJob,
+  type KnowledgeQuery,
   type KnowledgeReader,
+  type KnowledgeRecallResult,
 } from "./recall-source.ts";
 import {
   DEFAULT_STALE_AFTER_DAYS,
@@ -25,12 +27,11 @@ import {
   sharedKnowledgeMayReachProvider,
   sharedKnowledgeMayReachRemoteRecipient,
 } from "./boundary.ts";
-import type { RecallResult } from "../../packages/identity-runtime/src/bruno-recall-policy.ts";
 
 export interface SharedKnowledgeComposition {
   reader: KnowledgeReader;
   /** The `rag` dispatch, wired into the identity runtime's existing recall path. */
-  dispatcher: (request: { query: string; kind?: string; since?: string }) => RecallResult;
+  dispatcher: (request: KnowledgeQuery) => KnowledgeRecallResult;
   /**
    * The short catalog every agent is told about; empty until something is
    * indexed. Pass the recipient's provider: by default only a local provider
