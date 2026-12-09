@@ -106,6 +106,8 @@ export interface RunAgentSessionOptions {
   signal?: AbortSignal;
   /** Override the model from agent config at runtime. */
   modelOverride?: string;
+  /** Reasoning effort for this turn's provider queries (OpenAI-compatible models that list the value). */
+  reasoningEffort?: string;
   mode?: PermissionMode;
   sessionId?: string;
   recentEventCount?: number;
@@ -357,6 +359,7 @@ export class AgentSession {
       policy: options.agent.config.policy, agentName: options.agent.name,
       cwd: options.agent.roomDir, sessionId: ctx.sessionId, mode: ctx.mode,
       model: options.modelOverride ?? options.agent.config.provider.model,
+      ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       system: ctx.system, cachePrefix: ctx.staticPrefix, staticHash: ctx.staticHash,
       signal: options.signal, memoryStore: ctx.memoryStore, contextEngine: options.contextEngine,
       webChatClient: this.webChatClient, guard: ctx.autoGuard?.handler, mcpManager: ctx.mcpManager,
