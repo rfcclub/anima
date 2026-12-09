@@ -28,7 +28,10 @@ is exactly the baseline. `driveFixture` is the driver and the only thing that en
 3. **`simulate.ts`** — `driveFixture` runs a fixture against one hook set and one budget and reports turns, tokens,
    latency, tool calls, `repeatedSideEffects`, `refusedRepeats`, `unverifiedAccepts`, `hookFailures`, stop reason and
    `verifiedStop`. The context handed to a hook is deep-frozen and carries copies, never the driver's live record. A
-   throwing or malformed hook is counted as `hookFailures` and falls back to baseline advice.
+   throwing or malformed hook is counted as `hookFailures` and ends the run as `hook_failure` with a failure
+   reason — never as permissive advice: a crash in `beforeStop` is not `accept`, and a crash in `beforeTurn` is not
+   `allow`. The `done` signal is parsed attribute-aware, so a reason containing `>` (`reason="a > b"`) still stops
+   the run.
 4. **`baseline.ts`** — the trusted baseline artifact: the replay driver's source plus the suite's canonical bytes.
    `baselineArtifactSource`/`baselineArtifactDigest` are what a manifest's `baseline.digest` pins, so the baseline is
    identified by the logic it runs, not by a version label or a comment string.
@@ -47,7 +50,9 @@ is exactly the baseline. `driveFixture` is the driver and the only thing that en
    `beforeTurn` that refuses a repeat of an identical side-effecting call.
 8. **`scripts/harness-evolution.ts`** — the operator entry point. Its order is the gate: (1) parse and validate
    `harness-candidates/<id>/manifest.json`; (2) bind the exact artifact — the module must lie inside `TRUSTED_REGISTRY`,
-   exist, and digest-match the manifest; (3) derive the changed set from the pinned revisions with
+   exist, resolve (via `realpath`) to a path that is still inside `TRUSTED_REGISTRY` (a symlink out of the registry is
+   refused, since the digest read and `import()` would follow it), and digest-match the manifest; (3) derive the
+   changed set from the pinned revisions with
    `changedPathsFromGit` (`merge-base` plus `git diff --name-only --no-renames`), returning inconclusive when the diff
    cannot be resolved or is empty; (4) only then import the module's `createHooks`. It evaluates, prints the
    comparison, optionally writes the bundle, and exits 0 accepted / 1 refused / 2 could not run.
@@ -58,11 +63,14 @@ is exactly the baseline. `driveFixture` is the driver and the only thing that en
   functions of a frozen context.
 - Candidate code runs in the evaluator's own process. A frozen hook context is not execution isolation, so the PoC
   restricts acceptance to the reviewed, committed registry: the manifest is validated and the artifact bound by digest
-  *before* the import, and any module outside the registry is refused (exit 2) with its initialization never run.
+  *before* the import, the module path is resolved with `realpath` so a symlink planted inside the registry cannot
+  point out of it, and any module outside the registry is refused (exit 2) with its initialization never run.
   Where a separately enforced sandbox is unavailable, acceptance is unavailable with it — the boundary is stated, not
   simulated.
 - The changed set comes from git against the pinned base, never from the caller: the gate attests the diff it derived,
-  and an unverifiable or empty diff is inconclusive rather than clean.
+  and an unverifiable or empty diff is inconclusive rather than clean. A caller-supplied revision is validated as a
+  revision and passed after `--end-of-options`, so it can never be parsed by git as an option (`--output=`,
+  `--upload-pack=`).
 - The evaluator lives outside the candidate's write scope; a changed path under `src/harness-evolution/` (including
   `bundle.ts`) or `scripts/harness-evolution.ts` is `evaluator_mutation`, and a changed path under `PROTECTED_PATHS` is
   `scope_violation`.

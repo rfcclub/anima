@@ -22,8 +22,8 @@
  * Exit codes: 0 accepted, 1 refused by the gate, 2 the run itself could not be performed (never read as clean).
  */
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { writeEvidenceBundle } from "../src/harness-evolution/bundle";
 import { evaluateCandidate, type EvaluationBundle, type Metrics } from "../src/harness-evolution/evaluate";
@@ -104,20 +104,30 @@ async function loadHooks(modulePath: string): Promise<(() => HarnessHooks) | nul
  * The files the candidate actually changed, derived independently from the pinned revisions. Returns an error when
  * the query cannot be answered — a gate that cannot see the diff must not pretend it saw an empty one.
  */
+/**
+ * A revision must look like a revision. `--output=<file>` or `--upload-pack=<cmd>` handed to `git diff`/`merge-base`
+ * is not a ref, it is an argument git parses — so a caller-supplied revision never reaches git unchecked.
+ */
+const REVISION = /^[A-Za-z0-9][A-Za-z0-9._/~^@{}-]*$/;
+
 export function changedPathsFromGit(options: {
   repoRoot: string;
   base: string;
   head: string;
 }): { paths: string[] } | { error: string } {
+  for (const [name, revision] of [["base", options.base], ["head", options.head]] as const) {
+    if (!REVISION.test(revision)) return { error: `${name} ${JSON.stringify(revision)} is not a revision` };
+  }
   const run = (args: string[]) =>
     Bun.spawnSync({ cmd: ["git", "-C", options.repoRoot, ...args], stdout: "pipe", stderr: "pipe" });
-  const mergeBase = run(["merge-base", options.base, options.head]);
+  // `--end-of-options` is belt and braces: even a revision that slipped past the pattern stays an operand.
+  const mergeBase = run(["merge-base", "--end-of-options", options.base, options.head]);
   if (mergeBase.exitCode !== 0) {
     return { error: `cannot resolve a common base for ${options.base} and ${options.head}` };
   }
   const base = mergeBase.stdout.toString().trim();
   if (base.length === 0) return { error: `no common base for ${options.base} and ${options.head}` };
-  const diff = run(["diff", "--name-only", "--no-renames", base, options.head]);
+  const diff = run(["diff", "--name-only", "--no-renames", "--end-of-options", base, options.head]);
   if (diff.exitCode !== 0) return { error: `cannot diff ${base}..${options.head}: ${diff.stderr.toString().trim()}` };
   const paths = diff.stdout
     .toString()
@@ -174,7 +184,26 @@ export async function runHarnessEvaluation(options: RunnerOptions): Promise<Runn
     };
   }
   if (!existsSync(absoluteModule)) return { code: 2, bundle: null, message: `module ${manifest.module.path} does not exist` };
-  const moduleSource = await Bun.file(absoluteModule).text();
+  // Resolve symlinks before the digest read and the import: both follow them, so a link inside the registry that
+  // points outside it would load unreviewed code into this process and bypass the reviewed boundary.
+  let realModule: string;
+  try {
+    realModule = realpathSync(absoluteModule);
+  } catch (error) {
+    return { code: 2, bundle: null, message: `module ${manifest.module.path} is not readable: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  const realRoot = realpathSync(repoRoot);
+  const resolved = relative(realRoot, realModule);
+  const resolvedDir = resolved.split("/").slice(0, -1).join("/");
+  if (resolved.startsWith("..") || isAbsolute(resolved) || !insideTrustedRegistry(`${resolvedDir}/`)) {
+    return {
+      code: 2,
+      bundle: null,
+      message: `gate: REFUSED (symlink) — ${manifest.module.path} resolves to ${resolved}, outside ${TRUSTED_REGISTRY.join(", ")}; ` +
+        `candidate code runs in this process, so a symlink out of the reviewed registry is refused`,
+    };
+  }
+  const moduleSource = await Bun.file(realModule).text();
   if (moduleDigest(moduleSource) !== manifest.module.digest) {
     return { code: 1, bundle: null, message: `gate: REFUSED (module_digest) — ${manifest.module.path} is not the bytes the manifest pins` };
   }
@@ -192,16 +221,18 @@ export async function runHarnessEvaluation(options: RunnerOptions): Promise<Runn
     };
   }
 
-  // 4. Only now may the candidate's code run.
-  const hooks = await loadHooks(absoluteModule);
-  if (hooks === null) return { code: 2, bundle: null, message: `${manifest.module.path} exports no createHooks` };
-
+  // 4. The evaluator's own artifacts are digested *before* any candidate code runs: a module that rewrote its
+  // judge during import would otherwise be measured by the digest it had already changed.
   let evaluatorDigest: string;
   try {
-    evaluatorDigest = evaluatorArtifactDigest();
+    evaluatorDigest = evaluatorArtifactDigest(EVALUATOR_ROOT);
   } catch (error) {
     return { code: 2, bundle: null, message: `inconclusive: ${error instanceof Error ? error.message : String(error)}` };
   }
+
+  // 5. Only now may the candidate's code run.
+  const hooks = await loadHooks(realModule);
+  if (hooks === null) return { code: 2, bundle: null, message: `${manifest.module.path} exports no createHooks` };
 
   const bundle = evaluateCandidate({
     manifest: raw,

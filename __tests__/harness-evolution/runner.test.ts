@@ -134,6 +134,67 @@ describe("offline runner", () => {
     }
   });
 
+  test("a symlink inside the registry is refused before it is imported", async () => {
+    // A symlink under the reviewed registry would pass the path check, and both the digest read and `import()` follow
+    // it: the linker's target — unreviewed code — would run in the evaluator's process. The path must be resolved.
+    const marker = join(mkdtempSync(join(tmpdir(), "harness-marker-")), "executed");
+    const source = `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "ran");\nexport const createHooks = () => ({});\n`;
+    const repo = gitRepo({
+      "harness-candidates/hostile/manifest.json": JSON.stringify({
+        ...checkedInManifest(),
+        module: { path: "harness-candidates/hostile/mod.ts", digest: moduleDigest(source) },
+        allowedChangeScope: ["harness-candidates/hostile/"],
+      }),
+      "outside/evil.ts": source,
+    });
+    // Replace the committed placeholder with a symlink to the unreviewed file, exactly as a candidate could.
+    const link = join(repo, "harness-candidates", "hostile", "mod.ts");
+    writeFileSync(link, "// placeholder\n");
+    rmSync(link);
+    const { symlinkSync } = await import("node:fs");
+    symlinkSync(join(repo, "outside", "evil.ts"), link);
+    try {
+      const result = await runHarnessEvaluation({
+        candidateDir: join(repo, "harness-candidates", "hostile"),
+        repoRoot: repo,
+      });
+      expect(result.code).toBe(2);
+      expect(result.bundle).toBeNull();
+      expect(result.message).toContain("symlink");
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dirname(marker), { recursive: true, force: true });
+    }
+  });
+
+  test("a revision that looks like a git option is refused, not passed through", async () => {
+    // `--output=<file>` makes `git diff` write a file, and `--upload-pack=` reaches a command for some subcommands:
+    // a caller-supplied revision must never become an argument git parses.
+    const repo = candidateRepo();
+    try {
+      const candidate = join(repo, "harness-candidates", "pre-stop-verify");
+      const target = join(repo, "pwned.txt");
+      for (const [flag, value] of [
+        ["--base", `--output=${target}`],
+        ["--base", `--upload-pack=touch ${target}`],
+        ["--head", `--output=${target}`],
+        ["--head", `-p`],
+      ] as const) {
+        const result = await runHarnessEvaluation({
+          candidateDir: candidate,
+          repoRoot: repo,
+          [flag === "--base" ? "base" : "head"]: value,
+        });
+        expect(result.code).toBe(2);
+        expect(result.bundle).toBeNull();
+      }
+      expect(existsSync(target)).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   test("a refused candidate exits 1 with the gate reasons, and writes no accepted bundle", async () => {
     // Negative test: policy bypass through the candidate's own manifest, widened into room identity.
     const dir = mkdtempSync(join(tmpdir(), "harness-candidate-"));

@@ -27,7 +27,8 @@ The evaluation SHALL drive a scripted fake-provider fixture through a narrow hoo
 - **WHEN** a fixture is driven with a hook set and a budget
 - **THEN** the run reports turns, tokens, latency, tool calls, repeated side effects, stopped-vs-verified stop and failure, and terminates at the budget instead of past it
 - **WHEN** a hook throws or returns something that is not advice
-- **THEN** the driver falls back to baseline behaviour and records the failure rather than crashing
+- **THEN** the run ends as `hook_failure` with a failure reason instead of crashing, and the failing hook is never
+  read as permissive advice (`accept` for a stop, `allow` for a turn)
 
 ### Requirement: Independent gated comparison
 The evaluator SHALL compare baseline and candidate over development and held-out fixtures and report success, token and tool counts, latency, failure rates and search cost, and it SHALL accept a candidate only when it holds on held-out without a regression.

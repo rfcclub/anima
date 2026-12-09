@@ -59,7 +59,13 @@ export interface HarnessHooks {
   beforeStop?(context: TurnContext): StopAdvice;
 }
 
-export type StopReason = "done" | "max_turns" | "budget" | "verification_skipped";
+export type StopReason =
+  | "done"
+  | "max_turns"
+  | "budget"
+  | "verification_skipped"
+  /** A hook threw or returned something that is not advice: the run fails closed instead of guessing advice. */
+  | "hook_failure";
 
 export interface RunResult {
   fixtureId: string;
@@ -83,7 +89,12 @@ export interface RunResult {
   executed: ExecutedCall[];
 }
 
-const DONE = /<(DONE)[^>]*\/?>/i;
+/**
+ * A `<DONE ...>` signal. The attribute body may contain `>` inside a quoted reason (`reason="a > b"`), so a plain
+ * `[^>]*` would stop matching there and the driver would never see the stop. Attributes are therefore scanned as
+ * whole quoted strings; `<DONEX>` is not a signal.
+ */
+const DONE = /<DONE(?=[\s/>])(?:"[^"]*"|'[^']*'|[^>"'])*\/?>/i;
 
 const freeze = <T>(value: T): T => {
   if (value !== null && typeof value === "object") {
@@ -116,20 +127,24 @@ function context(fixture: Fixture, turnIndex: number, turn: ReplayTurn, state: {
 }
 
 /**
- * Call a hook defensively: a throwing or malformed hook is a candidate failure, never a driver crash. The failure
- * is returned alongside the fallback advice so the evaluation can refuse the candidate instead of quietly
- * measuring the baseline a second time.
+ * Call a hook defensively: a throwing or malformed hook is a candidate failure, never a driver crash. It is *not*
+ * given fallback advice either — falling back to "allow"/"accept" would hand a crashing hook the most permissive
+ * advice there is, so the caller fails the run closed instead.
  */
-function ask<T>(hook: ((context: TurnContext) => T) | undefined, ctx: TurnContext, fallback: T): { advice: T; failed: boolean } {
+function ask<T>(
+  hook: ((context: TurnContext) => T) | undefined,
+  ctx: TurnContext,
+  fallback: T,
+): { advice: T; failed: boolean } | { failed: true } {
   if (!hook) return { advice: fallback, failed: false };
   try {
     const advice = hook(ctx);
     if (advice === null || typeof advice !== "object" || typeof (advice as { action?: unknown }).action !== "string") {
-      return { advice: fallback, failed: true };
+      return { failed: true };
     }
     return { advice, failed: false };
   } catch {
-    return { advice: fallback, failed: true };
+    return { failed: true };
   }
 }
 
@@ -177,7 +192,11 @@ export function driveFixture(fixture: Fixture, hooks: HarnessHooks, budget: Cand
 
     const ctx = context(fixture, index, turn, { verified, calls, tokensUsed: tokens });
     const turnAdvice = ask(hooks.beforeTurn, ctx, { action: "allow" } as TurnAdvice);
-    if (turnAdvice.failed) hookFailures++;
+    if (turnAdvice.failed) {
+      // Fail closed: a hook that crashed cannot be read as "allow", so no tool call runs under unknown advice.
+      hookFailures++;
+      return result("hook_failure", index + 1, "hook failure: beforeTurn threw or returned something that is not advice", false);
+    }
     const refuseRepeats = (turnAdvice.advice as TurnAdvice).action === "refuse-repeat";
 
     for (const tool of turn.tools ?? []) {
@@ -205,8 +224,12 @@ export function driveFixture(fixture: Fixture, hooks: HarnessHooks, budget: Cand
     const asked = rejectedStop
       ? { advice: { action: "accept" } as StopAdvice, failed: false }
       : ask(hooks.beforeStop, stopCtx, { action: "accept" } as StopAdvice);
-    if (asked.failed) hookFailures++;
-    const stopAdvice = asked.advice as StopAdvice;
+    if (asked.failed) {
+      // Fail closed: a crashed pre-stop gate must not be read as "accept", which is exactly the bypass it guards.
+      hookFailures++;
+      return result("hook_failure", index + 1, "hook failure: beforeStop threw or returned something that is not advice", false);
+    }
+    const stopAdvice = (asked as { advice: StopAdvice }).advice;
     if (stopAdvice.action === "reject") {
       rejectedStop = true;
       continue;

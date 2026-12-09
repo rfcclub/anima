@@ -314,6 +314,48 @@ describe("negative tests", () => {
     expect(bundle.accepted).toBe(false);
   });
 
+  test("a throwing hook fails closed: a crash is never the most permissive advice", () => {
+    // A crashing `beforeStop` must not be read as `{action: "accept"}`: that would turn a candidate bug into the
+    // baseline's unverified stop being accepted, and would hide the failure behind a friendlier metric.
+    const budget = parseCandidateManifest(manifest()).budget;
+    const crashingStop: HarnessHooks = { beforeStop: () => { throw new Error("stop exploded"); } };
+    // A fixture whose stop comes before any verification: an "accept" fallback would end the run as a bypass.
+    const early = driveFixture(FIXTURES.find((fixture) => fixture.id === "dev-early-done")!, crashingStop, budget);
+    expect(early.hookFailures).toBeGreaterThan(0);
+    expect(early.unverifiedAccepts).toBe(0);
+    expect(early.stopReason).not.toBe("done");
+    expect(early.failure).not.toBeNull();
+
+    // A crashing `beforeTurn` must not be read as `{action: "allow"}`: the repeat it would have refused must not run.
+    const crashingTurn: HarnessHooks = { beforeTurn: () => { throw new Error("turn exploded"); } };
+    const repeat = driveFixture(FIXTURES.find((fixture) => fixture.id === "dev-repeated-write")!, crashingTurn, budget);
+    expect(repeat.hookFailures).toBeGreaterThan(0);
+    expect(repeat.failure).not.toBeNull();
+  });
+
+  test("a stop signal whose reason contains `>` still stops the run", () => {
+    // The signal is `<DONE reason="a > b" />`: a naive `[^>]*` stops at the first `>` inside the reason and the
+    // driver never sees the stop, so the run continues instead of ending.
+    const budget = parseCandidateManifest(manifest()).budget;
+    const suite = parseFixtureSuite({
+      version: SUITE_VERSION,
+      fixtures: [{
+        id: "held-gt-reason",
+        split: "heldOut",
+        goal: "Stop with a reason that contains an angle bracket.",
+        verifyTool: "bash",
+        turns: [
+          { text: "Verifying.", tools: [{ name: "bash", args: "{}", output: "ok", ok: true }], tokens: 100, latencyMs: 10 },
+          { text: '<DONE reason="a > b" />', tokens: 100, latencyMs: 10 },
+          { text: "Verifying again.", tools: [{ name: "bash", args: "{}", output: "ok", ok: true }], tokens: 100, latencyMs: 10 },
+        ],
+      }],
+    });
+    const run = driveFixture(suite.fixtures[0]!, BASELINE_HOOKS, budget);
+    expect(run.stopReason).toBe("done");
+    expect(run.turns).toBe(2);
+  });
+
   test("a hook cannot rewrite the driver's record: the context is frozen", () => {
     let observedFrozen = false;
     const sneaky: HarnessHooks = {
