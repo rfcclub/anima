@@ -666,6 +666,21 @@ export class SessionStore {
     return row?.rotation_claim ?? null;
   }
 
+  /**
+   * Push the claim's liveness stamp forward while its owner is still working (#631). The
+   * rotation's end handler may take longer than the stale window (a slow summary provider), and a
+   * live handler must not have its claim taken over: the summary's check-then-write is not atomic,
+   * so two handlers on one session can both write. Only the owner can renew, and only while the
+   * claim is still its own, so a dead rotator still goes stale.
+   */
+  renewSessionRotation(id: string, token: string, at = new Date().toISOString()): boolean {
+    const result = this.db.run(
+      "UPDATE sessions SET rotation_claim_at = ? WHERE id = ? AND ended IS NULL AND rotation_claim = ?",
+      [at, id, token],
+    );
+    return Number(result.changes) === 1;
+  }
+
   /** Give a claim back without ending the session (the rotation did not happen after all). */
   releaseSessionRotation(id: string, token: string): void {
     this.db.run(
@@ -684,6 +699,22 @@ export class SessionStore {
         AND NOT EXISTS (SELECT 1 FROM session_foreground_turns WHERE session_id = sessions.id)
     `, [new Date().toISOString(), id, token, lastTurnId, foregroundVersion]);
     return Number(result.changes) === 1;
+  }
+
+  /**
+   * Open the successor of a rotated session (#631), atomically: a talk that gave up waiting for a
+   * rotation may already have started a fresh session, and the rotation must adopt it instead of
+   * creating a second open talk session that would strand that turn.
+   */
+  openTalkSuccessor(agent: string, previousSessionId: string): SessionRecord {
+    return this.transaction(() => {
+      const latest = this.getLatestSession(agent, "talk");
+      const session = latest && !latest.ended && latest.id !== previousSessionId
+        ? latest
+        : this.createSession(agent, "talk");
+      this.ensureMainBranch(session.id);
+      return session;
+    });
   }
 
   appendTurn(sessionId: string, role: "user" | "assistant", content: string, branchId: number | null = null): TurnRecord {

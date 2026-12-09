@@ -457,6 +457,100 @@ describe("rotateTalkSession", () => {
     store.close();
   });
 
+  test("a slow summary keeps its claim alive instead of being taken over", async () => {
+    const dbPath = join(tmpdir(), `test-rotate-talk-renew-${Date.now()}-${Math.random()}.db`);
+    const first = new SessionStore(dbPath);
+    const second = new SessionStore(dbPath);
+    const old = first.createSession("finn", "talk");
+    first.appendTurn(old.id, "user", "old context");
+
+    let summaries = 0;
+    const summaryStarted = new Promise<void>((resolve) => {
+      // Signalled from inside the first handler once it has the claim.
+      (globalThis as any).__started = resolve;
+    });
+    const options = {
+      agent: "finn",
+      now: AFTER_ONE_DAY,
+      claimStaleMs: 60,
+      waitForPendingRotationMs: 3000,
+      log: () => {},
+    };
+    const holder = rotateTalkSession({
+      ...options,
+      store: first,
+      onEnd: async () => {
+        summaries++;
+        (globalThis as any).__started?.();
+        // Longer than the stale window: without renewal the other caller takes the claim over.
+        await new Promise((r) => setTimeout(r, 400));
+      },
+    });
+    await summaryStarted;
+    // Wait past the stale window, then let the second talk process try the same rotation.
+    await new Promise((r) => setTimeout(r, 150));
+    const other = await rotateTalkSession({
+      ...options,
+      store: second,
+      onEnd: async () => { summaries++; },
+    });
+    const winner = await holder;
+
+    // The live handler renewed its claim, so nobody took over and the session was summarized once.
+    expect(summaries).toBe(1);
+    expect(winner.rotated).toBe(true);
+    expect(other.session?.id).toBe(winner.session!.id);
+    expect(first.getOpenSessions("finn").map((s) => s.id)).toEqual([winner.session!.id]);
+    first.close();
+    second.close();
+    rmSync(dbPath, { force: true });
+  });
+
+  test("a caller that stopped waiting does not strand a turn in a duplicate session", async () => {
+    const dbPath = join(tmpdir(), `test-rotate-talk-adopt-${Date.now()}-${Math.random()}.db`);
+    const holderStore = new SessionStore(dbPath);
+    const waiterStore = new SessionStore(dbPath);
+    const old = holderStore.createSession("finn", "talk");
+    holderStore.appendTurn(old.id, "user", "old context");
+
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => { openGate = resolve; });
+    let claimed!: () => void;
+    const claimHeld = new Promise<void>((resolve) => { claimed = resolve; });
+    const holder = rotateTalkSession({
+      store: holderStore,
+      agent: "finn",
+      now: AFTER_ONE_DAY,
+      onEnd: async () => { claimed(); await gate; },
+      log: () => {},
+    });
+    await claimHeld;
+
+    // This talk gives up waiting and starts its turn; the claim makes beginForegroundTurn open a
+    // fresh session, which the rotation must then adopt instead of creating a second successor.
+    const timedOut = await rotateTalkSession({
+      store: waiterStore,
+      agent: "finn",
+      now: AFTER_ONE_DAY,
+      waitForPendingRotationMs: 30,
+      log: () => {},
+    });
+    expect(timedOut.rotated).toBe(false);
+    const turn = waiterStore.beginForegroundTurn("finn", "talk");
+    expect(turn.session.id).not.toBe(old.id);
+    waiterStore.appendTurn(turn.session.id, "user", "turn that must not be stranded");
+    waiterStore.finishForegroundTurn(turn.token);
+
+    openGate();
+    const result = await holder;
+    expect(result.rotated).toBe(true);
+    expect(result.session?.id).toBe(turn.session.id);
+    expect(holderStore.getOpenSessions("finn").map((s) => s.id)).toEqual([turn.session.id]);
+    holderStore.close();
+    waiterStore.close();
+    rmSync(dbPath, { force: true });
+  });
+
   test("defaults bound the session to one day and a turn count", () => {
     expect(DEFAULT_TALK_ROTATE_AGE_MS).toBe(24 * 60 * 60 * 1000);
     expect(DEFAULT_TALK_ROTATE_TURNS).toBeGreaterThan(0);
