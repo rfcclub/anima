@@ -157,9 +157,25 @@ export class SessionManager {
     this.pendingEnds.add(pending);
   }
 
-  /** Await every session-end write this manager started. Call before process exit. */
-  async drain(): Promise<void> {
-    while (this.pendingEnds.size > 0) await Promise.all([...this.pendingEnds]);
+  /**
+   * Await every session-end write this manager started. Call before process
+   * exit.
+   *
+   * Bounded: an `onEnd` handler that stalls (a hung provider call) must not
+   * hang shutdown or the send-agents-home cron forever. Settles with `false`
+   * when the deadline passed with writes still pending, so the caller can log
+   * an unsettled persistence distinctly from a clean drain.
+   */
+  async drain(timeoutMs = 10_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.pendingEnds.size > 0) {
+      const settled = await Promise.race([
+        Promise.all([...this.pendingEnds]).then(() => true),
+        Bun.sleep(Math.max(0, deadline - Date.now())).then(() => false),
+      ]);
+      if (!settled) return false;
+    }
+    return true;
   }
 
   resetSession(sessionId: string): void {

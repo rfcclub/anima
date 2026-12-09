@@ -1,5 +1,5 @@
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const BEAM_KEYWORDS = ["insight", "learned", "discovered", "realized", "pattern"];
@@ -54,17 +54,20 @@ export async function appendBeamEntries(roomDir: string, beams: BeamEntry[]): Pr
 
 const LOCK_RETRY_MS = 10;
 const LOCK_TIMEOUT_MS = 5_000;
-/** A lock marker is stale once its owner has had this long to finish a write. */
-const LOCK_STALE_MS = 30_000;
 
 /**
  * Run `fn` while holding `<filePath>.lock`.
  *
- * The beam file is read, extended and rewritten, so two sessions closing at
- * the same moment must not interleave: the second writer's read would miss the
- * first writer's beam and the rewrite would drop it. The lock is a file created
- * exclusively (`wx`) holding the owner PID and timestamp; a marker whose process
- * is gone, or that is older than `LOCK_STALE_MS`, is reclaimed.
+ * The beam file is read, extended and replaced, so two sessions closing at the
+ * same moment must not interleave: the second writer's read would miss the
+ * first writer's beam and the rewrite would drop it.
+ *
+ * The lock is a file created exclusively (`wx`) holding the owner PID. Only a
+ * demonstrably dead owner is reclaimed — never one that is merely old, because
+ * elapsed time does not prove that a live writer has stopped, and reclaiming a
+ * stalled-but-live holder would let it and its successor both write. A live or
+ * unverified holder is waited on and then the write is abandoned with no
+ * mutation of the beam file.
  */
 async function withBeamFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
   const lockPath = `${filePath}.lock`;
@@ -81,10 +84,11 @@ async function withBeamFileLock<T>(filePath: string, fn: () => Promise<T>): Prom
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (reclaimStaleBeamLock(lockPath)) continue;
+      if (reclaimDeadBeamLock(lockPath)) continue;
       if (performance.now() >= deadline) {
         throw new Error(`beam file is locked by another writer: ${lockPath}`);
       }
+      // Sleep before retrying: an unreadable or live marker must not spin.
       await Bun.sleep(LOCK_RETRY_MS);
     }
   }
@@ -100,27 +104,35 @@ async function withBeamFileLock<T>(filePath: string, fn: () => Promise<T>): Prom
   }
 }
 
-function reclaimStaleBeamLock(lockPath: string): boolean {
+/**
+ * Reclaim `lockPath` only when its recorded owner is gone.
+ *
+ * Every other state — a live PID, an unparseable marker, an unreadable file
+ * (`EACCES`), a marker that changed under us — is left alone; the caller times
+ * out instead. Returning `false` is always safe, returning `true` wrongly would
+ * create a second live holder.
+ */
+function reclaimDeadBeamLock(lockPath: string): boolean {
   let raw: string;
   try {
     raw = readFileSync(lockPath, "utf-8");
-  } catch {
-    return true; // released between our attempt and the read
+  } catch (error) {
+    // Released between our attempt and the read: retry immediately.
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
   }
-  let owner: { pid?: unknown; at?: unknown };
+  let owner: { pid?: unknown };
   try {
-    owner = JSON.parse(raw) as { pid?: unknown; at?: unknown };
+    owner = JSON.parse(raw) as { pid?: unknown };
   } catch {
-    return false; // unreadable marker: an operator recovery case
+    return false; // unparseable marker: an operator recovery case
   }
   const pid = owner.pid;
-  const at = owner.at;
-  const dead = typeof pid === "number" && Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid);
-  const expired = typeof at === "number" && Date.now() - at > LOCK_STALE_MS;
-  if (!dead && !expired) return false;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return false;
+  if (isProcessAlive(pid)) return false;
   try {
-    // Re-read immediately before unlinking so a release/reacquire is never
-    // mistaken for the stale owner inspected above.
+    // Re-read immediately before unlinking: a release/reacquire must never be
+    // mistaken for the dead owner inspected above.
     if (readFileSync(lockPath, "utf-8") !== raw) return false;
     unlinkSync(lockPath);
     return true;
@@ -177,7 +189,17 @@ async function writeBeamsForDate(
     lines.push("");
   }
 
-  await writeFile(filePath, existing + lines.join("\n"), "utf-8");
+  // Publish by atomic replacement: an interrupted write must never truncate
+  // the beams already on disk. The temporary file lives beside the target so
+  // the rename stays on one filesystem.
+  const tempPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    await writeFile(tempPath, existing + lines.join("\n"), "utf-8");
+    await rename(tempPath, filePath);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 export class LightNap {

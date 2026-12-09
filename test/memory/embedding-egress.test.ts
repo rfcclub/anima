@@ -88,3 +88,41 @@ describe("backfill keeps locked neurons off the provider", () => {
     expect(store.getEmbedding(legacyId)).toBeNull();
   });
 });
+
+describe("backfill paging", () => {
+  test("a long run of ineligible rows does not starve a later eligible one", async () => {
+    const double = withEmbeddings(store);
+    double.embeddingsAvailable = false;
+
+    // More locked rows than one scan batch, all older than the eligible one.
+    for (let i = 0; i < 150; i++) {
+      store.addNeuronRecord({
+        type: "private",
+        scope: "private",
+        content: `private note ${i}`,
+        tags: [],
+        source: "diary",
+        confidence: 0.9,
+        metadata: {},
+        createdAt: `2026-01-01T00:00:${String(i % 60).padStart(2, "0")}.000Z`,
+      });
+    }
+    const publicId = store.addNeuronRecord({
+      type: "fact",
+      scope: "fact",
+      content: "the one public memory",
+      tags: [],
+      source: "log",
+      confidence: 0.9,
+      metadata: {},
+      createdAt: "2026-02-01T00:00:00.000Z",
+    });
+
+    const sent: string[] = [];
+    double.embeddingsAvailable = true;
+    double.generateEmbedding = async (text: string) => { sent.push(text); return [1, 1, 1]; };
+
+    expect(await store.backfillEmbeddings()).toEqual([publicId]);
+    expect(sent).toEqual(["the one public memory"]);
+  });
+});

@@ -406,35 +406,61 @@ export class AnimaEntityStore {
    * This runs unattended, long after the memory was written, so each row goes
    * through `embeddingEgressDecision` before its content leaves the process:
    * a locked scope (column or legacy metadata marker) or an explicit
-   * confidentiality flag keeps the neuron out of the selection entirely.
+   * confidentiality flag keeps the neuron off the provider entirely.
+   *
+   * The scan pages by `(created_at, id)` and reads content only for rows that
+   * are eligible, so an ineligible row neither starves a later eligible one
+   * nor has its content loaded to decide.
    */
   async backfillEmbeddings(limit = 100): Promise<string[]> {
     if (!this.embeddingsAvailable) return [];
-    const rows = this.stmt(
-      `SELECT n.id AS id, n.content AS content, n.scope AS scope, n.type AS type, n.metadata AS metadata
-       FROM neurons n
-       LEFT JOIN embeddings e ON e.neuron_id = n.id AND e.model = ?
-       WHERE e.neuron_id IS NULL
-       ORDER BY n.created_at ASC`,
-    ).all(EMBEDDING_MODEL) as Array<{
-      id: string;
-      content: string;
-      scope: string | null;
-      type: string | null;
-      metadata: string | null;
-    }>;
+    const batchSize = 100;
     const filled: string[] = [];
-    for (const row of rows) {
-      if (filled.length >= limit) break;
-      const decision = embeddingEgressDecision({
-        scope: row.scope,
-        type: row.type,
-        metadata: parseMeta(row.metadata ?? undefined),
-      });
-      if (!decision.eligible) continue;
-      // storeEmbedding reports success by leaving a row in `embeddings`.
-      await this.storeEmbedding(row.id, row.content);
-      if (this.getEmbedding(row.id) !== null) filled.push(row.id);
+    let cursor: { createdAt: string; id: string } | null = null;
+
+    while (filled.length < limit) {
+      const pending = this.stmt(
+        `SELECT n.id AS id, n.created_at AS created_at, n.scope AS scope, n.type AS type, n.metadata AS metadata
+         FROM neurons n
+         LEFT JOIN embeddings e ON e.neuron_id = n.id AND e.model = ?
+         WHERE e.neuron_id IS NULL
+           AND (? IS NULL OR n.created_at > ? OR (n.created_at = ? AND n.id > ?))
+         ORDER BY n.created_at ASC, n.id ASC
+         LIMIT ?`,
+      ).all(
+        EMBEDDING_MODEL,
+        cursor?.createdAt ?? null,
+        cursor?.createdAt ?? null,
+        cursor?.createdAt ?? null,
+        cursor?.id ?? null,
+        batchSize,
+      ) as Array<{
+        id: string;
+        created_at: string;
+        scope: string | null;
+        type: string | null;
+        metadata: string | null;
+      }>;
+      if (pending.length === 0) break;
+      cursor = { createdAt: pending[pending.length - 1].created_at, id: pending[pending.length - 1].id };
+
+      for (const row of pending) {
+        if (filled.length >= limit) break;
+        const decision = embeddingEgressDecision({
+          scope: row.scope,
+          type: row.type,
+          metadata: parseMeta(row.metadata ?? undefined),
+        });
+        if (!decision.eligible) continue;
+        // Content is read only for a row that may leave the process.
+        const content = this.stmt("SELECT content FROM neurons WHERE id = ?").get(row.id) as
+          | { content: string }
+          | undefined;
+        if (!content) continue;
+        // storeEmbedding reports success by leaving a row in `embeddings`.
+        await this.storeEmbedding(row.id, content.content);
+        if (this.getEmbedding(row.id) !== null) filled.push(row.id);
+      }
     }
     return filled;
   }

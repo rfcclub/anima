@@ -1,0 +1,97 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SessionStore } from "../../src/memory/session-store";
+import { SessionManager } from "../../src/session/manager";
+import { closeOpenSessions } from "../../src/session/close-open-sessions";
+import {
+  beginShutdown,
+  isShuttingDown,
+  onShutdown,
+  resetShutdown,
+} from "../../src/session/shutdown";
+
+function makeStore() {
+  return new SessionStore(join(tmpdir(), `test-shutdown-${Date.now()}-${Math.random()}.db`));
+}
+
+afterEach(() => {
+  resetShutdown();
+});
+
+describe("SessionManager.drain is bounded", () => {
+  test("a hung onEnd handler does not hang drain", async () => {
+    const store = makeStore();
+    new SessionManager({ store }).openSession("bruno", "ui");
+
+    const manager = new SessionManager({
+      store,
+      onEnd: () => new Promise<void>(() => {}),
+    });
+    manager.closeSession("bruno", "ui");
+
+    const started = performance.now();
+    const drained = await manager.drain(50);
+    expect(drained).toBe(false);
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  test("a completed handler reports a clean drain", async () => {
+    const store = makeStore();
+    new SessionManager({ store }).openSession("bruno", "ui");
+
+    const manager = new SessionManager({ store, onEnd: async () => {} });
+    manager.closeSession("bruno", "ui");
+    expect(await manager.drain(1_000)).toBe(true);
+  });
+});
+
+describe("closeOpenSessions drain is bounded", () => {
+  test("a stalled handler settles as unsettled instead of hanging the caller", async () => {
+    const store = makeStore();
+    store.createSession("bruno", "ui");
+
+    const result = closeOpenSessions({
+      store,
+      agents: ["bruno"],
+      channel: "ui",
+      onEnd: () => new Promise<void>(() => {}),
+      drainTimeoutMs: 50,
+    });
+
+    const started = performance.now();
+    expect(await result.drained).toBe(false);
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+});
+
+describe("shutdown quiesce", () => {
+  test("hooks run once, in registration order, before admission closes", async () => {
+    const calls: string[] = [];
+    onShutdown(() => { calls.push("first"); });
+    onShutdown(async () => { calls.push("second"); });
+
+    expect(isShuttingDown()).toBe(false);
+    await beginShutdown();
+    await beginShutdown();
+
+    expect(calls).toEqual(["first", "second"]);
+    expect(isShuttingDown()).toBe(true);
+  });
+
+  test("a later hook still runs when an earlier one throws", async () => {
+    const calls: string[] = [];
+    onShutdown(() => { throw new Error("stop failed"); });
+    onShutdown(() => { calls.push("mesh"); });
+
+    await beginShutdown();
+    expect(calls).toEqual(["mesh"]);
+  });
+
+  test("admission closes before hooks run, so a hook cannot start new work", async () => {
+    let admitting: boolean | null = null;
+    onShutdown(() => { admitting = !isShuttingDown(); });
+    await beginShutdown();
+    expect(admitting).toBe(false);
+  });
+});
