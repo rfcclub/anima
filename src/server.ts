@@ -37,6 +37,7 @@ import { buildSessionEndHandler, lightNapFromTurns } from "./session/cross-sessi
 import { MemoryHealthRegistry } from "./memory/health-registry";
 import type { ReflectionScheduler } from "./continuity/reflection-engine";
 import { PULSE_ANIMA_HEALTH_FIELD, pulseAnimaHealthField } from "./continuity/pulse-readiness";
+import { startSharedKnowledgeRefreshJob } from "./shared-knowledge/composition";
 
 let reflectionScheduler: ReflectionScheduler | null = null;
 /** Set true only when `ReflectionScheduler.start()` installed the Pulse
@@ -958,6 +959,26 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
       log("error", "lucid dream sweep cron failed", { error: String(err) });
     }
   }, 5 * 60 * 1000);
+
+  // Shared knowledge: the index is refreshed on its own interval, never by a
+  // request. The first tick is immediate, so a fresh install bootstraps the
+  // index without waiting a period; a query or a prompt only ever reads it.
+  let sharedKnowledgeJob: { stop(): void } | undefined;
+  try {
+    sharedKnowledgeJob = startSharedKnowledgeRefreshJob({
+      onResult: (result) => log("info", "shared knowledge index refreshed", {
+        indexed: result.indexed,
+        updated: result.updated,
+        removed: result.removed,
+        unchanged: result.unchanged,
+      }),
+    });
+    process.once("SIGTERM", () => sharedKnowledgeJob?.stop());
+    process.once("SIGINT", () => sharedKnowledgeJob?.stop());
+  } catch (err) {
+    // A host with no shared directory (or no writable index) keeps serving.
+    log("warn", "shared knowledge refresh job not started", { error: String(err) });
+  }
 
   // Reflection Engine: start autonomous tick loops for enabled agents
   reflectionScheduler = null;

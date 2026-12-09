@@ -23,6 +23,8 @@ export type ClaudeProviderOptions = AnthropicProviderOptions;
 
 export class AnthropicProvider implements Provider {
   readonly name = "claude" as const;
+  /** The Claude Agent SDK calls a remote endpoint: never a local-only recipient. */
+  readonly localOnly = false;
 
   private readonly roomsDir: string;
   private readonly log: (level: "info" | "error", msg: string, fields?: LogFields) => void;

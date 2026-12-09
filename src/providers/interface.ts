@@ -185,6 +185,12 @@ export interface Provider {
    *  Protocol compatibility (e.g. speaking OpenAI's chat format) never implies
    *  this on its own; it must be explicitly configured true per endpoint. */
   readonly sharedSafe?: boolean;
+  /** True only when this provider keeps prompt content on this machine (a
+   *  loopback endpoint or a purely local process). Absent means unknown, and
+   *  every local-only payload (the shared-knowledge catalog and passages) fails
+   *  closed to a provider that is not explicitly local (see
+   *  src/shared-knowledge/boundary.ts). */
+  readonly localOnly?: boolean;
   query(
     req: ProviderRequest,
   ): AsyncGenerator<ProviderChunk> | Promise<ProviderResponse>;

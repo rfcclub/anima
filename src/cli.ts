@@ -9,11 +9,13 @@ import { headlessAgent } from "./agents/headless";
 import { AutoModeNotEnabledError } from "./agents/session";
 import { createAutoGuard } from "./agents/auto-guard";
 import { buildSystemPrompt } from "./agents/prompter";
+import { sharedKnowledgeCatalogText } from "./shared-knowledge/composition";
 import { buildSessionMessages, buildSessionMessagesFromTurns } from "./agents/messages";
 import { runLoopMode } from "./agents/loop";
 import { createTalkProvider, runTalkToolLoop, type TalkProviderDeps } from "./agents/talk-runtime";
 import { buildToolDefinitions } from "./tools/definitions";
 import type { ExecuteToolOptions } from "./tools/executor";
+
 export { buildSessionMessages } from "./agents/messages";
 import { resolveTalkMessage } from "./utils/talk-message";
 import type { ModeMap, PermissionMode, ProviderDef, ProviderType, TaskMode } from "./config/types";
@@ -326,7 +328,14 @@ async function talk(args: ParsedArgs): Promise<void> {
     const memoryRecall = headlessReview ? [] : await recallTalkMemory(agent, message, sessionStore, sessionId);
     const toolDefinitions = buildToolDefinitions(agent.config.policy.allowedTools ?? []);
     const prompt = () => {
-      if (!headlessReview) return buildSystemPrompt(agent, { mode: effectiveMode, memoryRecall });
+      if (!headlessReview) {
+        return buildSystemPrompt(agent, {
+          mode: effectiveMode,
+          memoryRecall,
+          sharedKnowledgeCatalog: sharedKnowledgeCatalogText(provider),
+          provider,
+        });
+      }
       return buildHeadlessPromptParts({ name: agent.name, label: agent.label, repo: reviewRepo as string, profile: "review" });
     };
     const { full: system, staticPrefix, staticHash } = prompt();

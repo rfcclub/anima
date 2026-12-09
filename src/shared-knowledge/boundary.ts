@@ -1,0 +1,118 @@
+/**
+ * The local-only boundary of the shared-knowledge index.
+ *
+ * The index and its content never leave the machine. Two things can carry it
+ * off-host: a provider request (the catalog and recalled passages become prompt
+ * text sent to the provider's endpoint) and a continuity recall response (the
+ * passages travel to the joining runtime). Both are gated here, and both fail
+ * closed: an unknown recipient is treated as remote.
+ *
+ * The continuity boundary is local by default, because the joining runtime is
+ * the same machine's own agent process. The owner can withhold shared knowledge
+ * from it with `ANIMA_SHARED_KNOWLEDGE_SHARE=0` (a host whose joining runtimes
+ * live elsewhere), and may deliberately allow a provider too with `=1`.
+ */
+
+/** Loopback names. `0.0.0.0`/`[::]` are *not* here: they mean "all interfaces". */
+const LOOPBACK_HOSTNAMES = new Set(["localhost", "[::1]", "::1"]);
+
+/** One dotted-quad octet, 0–255. A value outside that range is not an address. */
+const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+
+/**
+ * A dotted quad naming `127.0.0.0/8`. Every octet is validated as 0–255, so a
+ * malformed value such as `127.256.0.1` is not an address at all and never
+ * matches: the boundary fails closed rather than calling it local.
+ */
+const IPV4_LOOPBACK = new RegExp(`^127(?:\\.${IPV4_OCTET}){3}$`);
+
+/**
+ * A scheme-less endpoint that positively names this machine, e.g.
+ * `127.0.0.1:11434` or `localhost:1234/v1`. Anything else without a scheme is a
+ * host name or an unknown destination and is treated as remote.
+ */
+const SCHEMELESS_LOOPBACK = new RegExp(
+  `^(?:127(?:\\.${IPV4_OCTET}){3}|localhost|\\[::1\\]|::1)(?::\\d+)?(?:[/?#]|$)`,
+  "i",
+);
+
+function isLoopbackHostname(hostname: string): boolean {
+  if (LOOPBACK_HOSTNAMES.has(hostname.toLowerCase())) return true;
+  // All of 127.0.0.0/8 is loopback; `0.0.0.0` and `[::]` are every interface.
+  return IPV4_LOOPBACK.test(hostname);
+}
+
+/**
+ * True when a provider's base URL points at this machine (nothing leaves the host).
+ * Fail closed: only a positively identified local executable/socket path, a
+ * loopback URL, or a `file:` URL is local. A malformed value or a scheme-less
+ * remote host such as `api.openai.com/v1` is remote.
+ */
+export function isLoopbackBaseUrl(baseUrl: string | undefined): boolean {
+  if (!baseUrl) return false;
+  const value = baseUrl.trim();
+  if (!value) return false;
+  // A network-path reference (`//host/share`) starts with `/` but names a host, so
+  // it is a UNC share like `\\server\share`: local only when that host is loopback.
+  // Judging it as a filesystem path would fail open for a remote machine. WHATWG
+  // URL resolution for special schemes treats `\` exactly like `/`, so `/\host/x`,
+  // `\\host\x` and `\host\x` name that host too and must be judged the same way.
+  const leadingSeparators = /^[/\\]+/.exec(value)?.[0];
+  if (leadingSeparators && (leadingSeparators.length > 1 || leadingSeparators === "\\")) {
+    try {
+      return isLoopbackHostname(new URL(`http:${value}`).hostname);
+    } catch {
+      // No authority to judge: unidentifiable, so remote.
+      return false;
+    }
+  }
+  // A local executable or unix socket is named by a filesystem path, never a host.
+  // A Windows drive path (`C:\models\llama.exe`) is local too; a UNC share
+  // (`\\server\share`) is a remote host and stays remote.
+  if (/^(?:\/|\.{1,2}\/|~\/)/.test(value)) return true;
+  if (/^[A-Za-z]:[\\/]/.test(value)) return true;
+  if (SCHEMELESS_LOOPBACK.test(value)) return true;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    // Scheme-less and not a local path or loopback name: unidentifiable, so remote.
+    return false;
+  }
+  // A `file:` URL names a path on this machine only when it carries no host (three
+  // slashes) or a loopback one; `file://server/share` is another machine's file.
+  if (url.protocol === "file:") return url.hostname === "" || isLoopbackHostname(url.hostname);
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  return isLoopbackHostname(url.hostname);
+}
+
+/** True when the owner explicitly allowed shared knowledge to cross hosts. */
+export function sharedKnowledgeShareOptIn(env: Record<string, string | undefined> = Bun.env): boolean {
+  return env.ANIMA_SHARED_KNOWLEDGE_SHARE === "1";
+}
+
+/**
+ * May indexed content and its source metadata reach this provider? A provider
+ * that does not declare itself local fails closed, so a test double or a new
+ * remote provider receives nothing by default.
+ */
+export function sharedKnowledgeMayReachProvider(
+  provider: { localOnly?: boolean } | undefined,
+  env: Record<string, string | undefined> = Bun.env,
+): boolean {
+  if (sharedKnowledgeShareOptIn(env)) return true;
+  return provider?.localOnly === true;
+}
+
+/**
+ * May indexed content and its source metadata reach a continuity recipient (the
+ * joining runtime of one of this machine's own agents)? Yes by default: that
+ * recipient is local, and the intent requires local access without any opt-in.
+ * An owner whose joining runtimes live on another host sets
+ * `ANIMA_SHARED_KNOWLEDGE_SHARE=0` to withhold it.
+ */
+export function sharedKnowledgeMayReachContinuityRecipient(
+  env: Record<string, string | undefined> = Bun.env,
+): boolean {
+  return env.ANIMA_SHARED_KNOWLEDGE_SHARE !== "0";
+}

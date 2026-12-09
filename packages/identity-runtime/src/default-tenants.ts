@@ -3,6 +3,7 @@ import {
   type AnimaContinuityFetcher,
 } from "./anima-continuity-client.ts";
 import { createDirectRecallPolicy } from "./bruno-recall-policy.ts";
+import { defaultSharedKnowledgeComposition } from "../../../src/shared-knowledge/composition.ts";
 import type {
   TenantMeshRegistrationPort,
   TenantRuntimeTenant,
@@ -62,7 +63,12 @@ export function createDefaultTenantDefinitions(
         continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, "bruno", fetcher),
         mesh: options.mesh,
         platform: options.brunoPlatform,
-        recallPolicy: createDirectRecallPolicy(),
+        recallPolicy: createDirectRecallPolicy({
+          // A local bruno agent queries the machine's own shared-knowledge index
+          // by default; an empty index simply yields no `rag` result. (The
+          // placeholder is still dropped rather than surfaced as memory.)
+          dispatchers: { rag: defaultSharedKnowledgeComposition().dispatcher },
+        }),
       },
     ],
     ...(options.agentIds ?? ["abel"])

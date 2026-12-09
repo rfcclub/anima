@@ -7,6 +7,7 @@ import {
   type RemoteRememberRequest,
 } from "../../identity-runtime/contract/remote-continuity.ts";
 import type { MemoryScope } from "../../memory/contract";
+import { isCalendarDay } from "../../shared-knowledge/calendar.ts";
 
 const ELI_COMPILE_PATH = "/internal/continuity/eli/compile";
 const ELI_REMEMBER_PATH = "/internal/continuity/eli/remember";
@@ -72,6 +73,8 @@ export async function handleTenantContinuityRequest(
         grantId: stringField(payload, "grantId"),
         stateHash: stringField(payload, "stateHash"),
         query: stringField(payload, "query"),
+        ...(payload.kind !== undefined ? { kind: optionalStringField(payload, "kind") } : {}),
+        ...(payload.since !== undefined ? { since: optionalDayField(payload, "since") } : {}),
       }));
     }
     if (route[2] === "read-room") {
@@ -217,6 +220,19 @@ function optionalNullableString(value: Record<string, unknown>, name: string): s
   const field = value[name];
   if (field === undefined || field === null) return field;
   if (typeof field !== "string") throw new Error(`${name} must be a string or null`);
+  return field;
+}
+
+function optionalStringField(value: Record<string, unknown>, name: string): string {
+  const field = value[name];
+  if (typeof field !== "string" || !field.trim()) throw new Error(`${name} must be a non-empty string`);
+  if (field.length > 128) throw new Error(`${name} is too long`);
+  return field;
+}
+
+function optionalDayField(value: Record<string, unknown>, name: string): string {
+  const field = value[name];
+  if (!isCalendarDay(field)) throw new Error(`${name} must be a YYYY-MM-DD calendar day`);
   return field;
 }
 

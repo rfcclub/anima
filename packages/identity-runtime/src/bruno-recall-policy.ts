@@ -4,12 +4,41 @@ import { BrunoEntityAdapter } from "../../../src/memory/bruno-entity-adapter.ts"
 import type { ProviderMessage } from "../../../src/providers/interface.ts";
 import { ModeRouter } from "../../../src/providers/router.ts";
 import { decideQueryChoices } from "./jev-choice.ts";
+import { isCalendarDay } from "../../../src/shared-knowledge/calendar.ts";
 
 export type RecallSource = "hive" | "bruno_entity" | "rag";
 
 export interface RecallResult {
   source: RecallSource;
   content: string;
+}
+
+/**
+ * The public recall request: one question, plus the optional source kind and
+ * since date the shared-knowledge source understands. A bare string is still
+ * accepted everywhere, so existing callers are unchanged.
+ */
+export interface RecallQuery {
+  query: string;
+  /** Restrict to one source kind (the shared knowledge's top-level directory), e.g. `notes`. */
+  kind?: string;
+  /** Keep documents dated on or after this `YYYY-MM-DD` day. */
+  since?: string;
+}
+
+/**
+ * Normalize the public recall boundary's string-or-object request. A `since` that
+ * is not a real calendar day is rejected here rather than dropped: silently
+ * dropping the predicate would answer with documents the caller excluded.
+ */
+export function normalizeRecallQuery(input: string | RecallQuery): RecallQuery {
+  if (typeof input === "string") return { query: input };
+  const kind = typeof input.kind === "string" && input.kind.trim() ? input.kind.trim() : undefined;
+  if (input.since !== undefined && !isCalendarDay(input.since)) {
+    throw new RangeError("since must be a YYYY-MM-DD calendar day");
+  }
+  const since = input.since;
+  return { query: input.query, ...(kind ? { kind } : {}), ...(since ? { since } : {}) };
 }
 
 export interface QueryClassifier {
@@ -198,23 +227,24 @@ export interface RecallDeps {
   /** Asked whatever the classifier says (deduplicated; the classifier's own picks keep their order). */
   alwaysSources?: readonly RecallSource[];
   /** Replaces a source's dispatch; used by tests, never by production wiring. */
-  dispatchers?: Partial<Record<RecallSource, (query: string) => RecallResult | Promise<RecallResult>>>;
+  dispatchers?: Partial<Record<RecallSource, (request: RecallQuery) => RecallResult | Promise<RecallResult>>>;
   /** Test seam for the bruno_entity dispatch's relevance cut; production always uses a real BrunoEntityAdapter. */
   brunoEntityAdapter?: Pick<BrunoEntityAdapter, "recall">;
 }
 
-export async function recall(query: string, deps: RecallDeps = {}): Promise<RecallResult[]> {
+export async function recall(input: string | RecallQuery, deps: RecallDeps = {}): Promise<RecallResult[]> {
+  const request = normalizeRecallQuery(input);
   const classifier = deps.classifier ?? (await defaultClassifier());
-  const picked = await classifier.classify(query);
+  const picked = await classifier.classify(request.query);
   const sources = [...picked, ...(deps.alwaysSources ?? []).filter((source) => !picked.includes(source))];
   const dispatch = {
-    hive: dispatchHive,
-    bruno_entity: (q: string) => dispatchBrunoEntity(q, deps.brunoEntityAdapter),
+    hive: (q: RecallQuery) => dispatchHive(q.query),
+    bruno_entity: (q: RecallQuery) => dispatchBrunoEntity(q.query, deps.brunoEntityAdapter),
     rag: dispatchRag,
     ...deps.dispatchers,
   };
   const results: RecallResult[] = [];
-  for (const source of sources) results.push(await dispatch[source](query));
+  for (const source of sources) results.push(await dispatch[source](request));
   return results;
 }
 
@@ -222,16 +252,27 @@ export async function recall(query: string, deps: RecallDeps = {}): Promise<Reca
  * identity-runtime's own direct-recall policy. Unlike `recall`, it always asks
  * bruno_entity: an HTTP-only host (Windows) has no local bruno-entity to fall back
  * to, and the classifier sends repo/engineering queries nowhere. The `rag` source
- * is not implemented, so its placeholder is never surfaced as memory.
+ * is a real shared-knowledge reader when one is wired into `dispatchers`; without
+ * one its "not yet implemented" placeholder is never surfaced as memory.
  */
-export function createDirectRecallPolicy(deps: RecallDeps = {}): { recall(query: string): Promise<RecallResult[]> } {
+export function createDirectRecallPolicy(deps: RecallDeps = {}): {
+  /** `filters` is the tenant boundary's optional shared-knowledge narrowing; a bare string carries none. */
+  recall(input: string | RecallQuery, filters?: { kind?: string; since?: string }): Promise<RecallResult[]>;
+} {
   return {
-    recall: async (query) => {
-      const results = await recall(query, {
+    recall: async (input, filters) => {
+      const request = normalizeRecallQuery(
+        typeof input === "string" ? { query: input, ...filters } : { ...filters, ...normalizeRecallQuery(input) },
+      );
+      const results = await recall(request, {
         ...deps,
         alwaysSources: [...(deps.alwaysSources ?? []), "bruno_entity"],
       });
-      return results.filter((result) => result.source !== "rag");
+      // The `rag` source is kept only when it is both wired and has something to
+      // say: a configured reader that finds no passage must not surface an empty
+      // result as if it were memory.
+      const realRag = Boolean(deps.dispatchers?.rag);
+      return results.filter((result) => result.source !== "rag" || (realRag && result.content.trim() !== ""));
     },
   };
 }
