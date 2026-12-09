@@ -187,3 +187,55 @@ test("polling: owner, forwarded and stranger updates get the same treatment as t
     f.cleanup();
   }
 });
+
+test("webhook: an inline keyboard press is decided by the presser's sender id, not by a forwarded message it sits on", async () => {
+  const f = withGateway([String(OWNER)]);
+  const originalFetch = globalThis.fetch;
+  const answered: Array<{ callbackId?: string; text?: string }> = [];
+  const keyboardEdits: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const payload = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (url.includes("answerCallbackQuery")) {
+      answered.push({ callbackId: payload.callback_query_id as string, text: payload.text as string | undefined });
+    } else if (url.includes("editMessageReplyMarkup")) {
+      keyboardEdits.push(url);
+    }
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const press = async (updateId: number, from: Record<string, unknown>) => {
+    const req = new Request("http://localhost:3700/webhook/telegram", {
+      method: "POST",
+      headers: { "x-telegram-bot-api-secret-token": "test-secret", "content-type": "application/json" },
+      body: JSON.stringify({
+        update_id: updateId,
+        callback_query: {
+          id: `cb-${updateId}`,
+          from,
+          data: "model:reset",
+          // The keyboard sits on a message the owner forwarded; the press itself is the presser's.
+          message: { message_id: 9300 + updateId, chat: { id: 456, type: "private" }, forward_origin: { type: "user", sender_user: { id: 999 } } },
+        },
+      }),
+    });
+    const resp = await f.gateway.handleWebhook(req);
+    expect(resp.status).toBe(200);
+  };
+
+  try {
+    await press(20, { id: OWNER, first_name: "Owner" });
+    await press(21, { id: STRANGER, first_name: "Stranger" });
+    for (let n = 0; n < 200 && answered.length < 2; n++) await Bun.sleep(5);
+    expect(answered).toHaveLength(2);
+    // The owner's press on a forwarded message is not treated as forwarded content: it is not refused.
+    expect(answered[0]!.text ?? "").not.toContain("allowlist");
+    // The stranger's press is refused even though the message under it was forwarded by the owner.
+    expect(answered[1]!.text ?? "").toContain("allowlist");
+    expect(keyboardEdits).toHaveLength(0);
+    const refusal = f.logs.find((entry) => (entry.fields as { type?: string } | undefined)?.type === "channel_callback_refused");
+    expect(refusal?.fields).toMatchObject({ channel: "telegram", senderId: String(STRANGER) });
+  } finally {
+    globalThis.fetch = originalFetch;
+    f.cleanup();
+  }
+});
