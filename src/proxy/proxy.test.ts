@@ -167,6 +167,33 @@ describe("streamProxyRequest OpenCode Go session routing", () => {
     expect(headers?.get("user-agent")).toBe(`anima/${version} (proxy-gateway)`);
   });
 
+  test("replaces configured header aliases and keeps unrelated provider headers", async () => {
+    let headers: Headers | undefined;
+    globalThis.fetch = (async (_input, init = {}) => {
+      headers = new Headers(init.headers);
+      return new Response("data: [DONE]\\n\\n", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }) as typeof fetch;
+
+    const provider: ProviderDef = {
+      ...opencodeProvider("openai-completions"),
+      headers: {
+        "user-agent": "configured-agent/9.9",
+        "X-OpenCode-Session": "configured-session",
+        "x-custom-provider": "kept",
+      },
+    };
+
+    await streamProxyRequest(
+      { agent: "codex", sessionId: "conversation-123", mode: "auto", model: "test-model", messages: [] },
+      provider,
+      "openai",
+    );
+
+    expect(headers?.get("user-agent")).toBe(`anima/${version} (codex)`);
+    expect(headers?.get("x-opencode-session")).toBe("conversation-123");
+    expect(headers?.get("x-custom-provider")).toBe("kept");
+  });
+
   test("does not add the OpenCode header for other streaming providers", async () => {
     let headers: Headers | undefined;
     globalThis.fetch = (async (_input, init = {}) => {

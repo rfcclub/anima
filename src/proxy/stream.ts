@@ -66,16 +66,18 @@ function buildUrl(def: ProviderDef, upstream: Protocol): string {
   return `${def.baseUrl}${def.endpoint ?? defaultEndpoint}`;
 }
 
-function buildHeaders(req: ProviderRequest, def: ProviderDef, upstream: Protocol): Record<string, string> {
+function buildHeaders(req: ProviderRequest, def: ProviderDef, upstream: Protocol): Headers {
   const base: Record<string, string> = upstream === "anthropic"
     ? { "x-api-key": def.apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" }
     : { "Authorization": `Bearer ${def.apiKey}`, "Content-Type": "application/json" };
+  const headers = new Headers({ ...base, ...def.headers });
   const metadata = openCodeGoMetadata(def, req);
-  return {
-    ...base,
-    ...def.headers,
-    ...(metadata ? { "User-Agent": metadata.userAgent, "x-opencode-session": metadata.sessionId } : {}),
-  };
+  if (metadata) {
+    // set() replaces any configured alias (HTTP header names are case-insensitive).
+    headers.set("User-Agent", metadata.userAgent);
+    headers.set("x-opencode-session", metadata.sessionId);
+  }
+  return headers;
 }
 
 function sseHeaders(): Record<string, string> {
