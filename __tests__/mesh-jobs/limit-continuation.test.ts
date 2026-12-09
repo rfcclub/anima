@@ -118,21 +118,41 @@ describe("Slice 1 checkpointed work dispatch", () => {
     expect(enqueued).toHaveLength(1);
   });
 
-  test("Slice 1 the blocked backlog waits while two works are already in flight", async () => {
+  /** A blocked work that already continued once: it holds a backlog slot while it runs or waits for its job. */
+  function continued(issue: number) {
+    const work = stopped(issue, true);
+    const session = store.listSessions(work.workId).at(-1)!;
+    const next = store.continueAfterLimit({ workId: work.workId, root: work.root, generation: work.generation,
+      sessionId: session.sessionId, jobType: "start-work", state: "blocked" });
+    expect(next?.state).toBe("checkpointed");
+    return work.workId;
+  }
+
+  test("Slice 1 new work in the lane does not hold the blocked backlog back (#844)", async () => {
     const blocked = stopped(7, true);
-    for (const issue of [20, 21]) {
+    for (const issue of [20, 21, 22, 23]) {
       const other = store.createWork({ repo: "example/repo", issue, approvedDigest: digest, config: loadWorkConfig({}) }).work;
       expect(other.state).toBe("queued");
     }
+    const { mesh, enqueued } = gateway("expired");
+    expect(await dispatch(mesh)).toBe(1);
+    expect(store.getWork(blocked.workId)?.state).toBe("checkpointed");
+    expect(enqueued).toHaveLength(1);
+  });
+
+  test("Slice 1 the blocked backlog waits while two continued works already hold slots (#844)", async () => {
+    continued(30);
+    continued(31);
+    const blocked = stopped(7, true);
     const { mesh, enqueued } = gateway("expired");
     expect(await dispatch(mesh)).toBe(0);
     expect(store.getWork(blocked.workId)?.state).toBe("blocked");
     expect(enqueued).toHaveLength(0);
   });
 
-  test("Slice 1 the blocked backlog continues while fewer than two works are in flight", async () => {
+  test("Slice 1 the blocked backlog continues while one continued work holds a slot (#844)", async () => {
+    continued(30);
     const blocked = stopped(7, true);
-    store.createWork({ repo: "example/repo", issue: 20, approvedDigest: digest, config: loadWorkConfig({}) });
     const { mesh, enqueued } = gateway("expired");
     expect(await dispatch(mesh)).toBe(1);
     expect(store.getWork(blocked.workId)?.state).toBe("checkpointed");
