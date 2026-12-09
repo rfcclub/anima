@@ -11,6 +11,7 @@ import { EscalationSystem } from "../evaluation/escalation";
 import { ProviderRegistry } from "../providers/registry";
 import type { InlineKeyboard } from "./telegram-gateway";
 import {
+  channelActionReceipt,
   classifyIngress,
   type IngressContentOrigin,
   type IngressTrustDecision,
@@ -121,11 +122,13 @@ export class TelegramMeetingSession {
     // them: a command from any other sender must not bypass the trust decision.
     const cmd = this.channel.parseCommand(text);
     if (cmd) {
-      const refusal = this.commandRefusal(userId, envelope);
-      if (refusal !== undefined) {
-        return { reply: refusal, observed: [] };
+      const gate = this.commandGate(userId, envelope);
+      if (gate.refusal !== undefined) {
+        return { reply: gate.refusal, observed: [] };
       }
       const result = await this.handleCommand(cmd);
+      // The action ran: record which inbound message and authenticated sender authorized it.
+      this.recordActionReceipt(`/${cmd.command}`, gate.decision, envelope);
       if (typeof result === "string") return { reply: result, observed: [] };
       return { reply: result.text, observed: [], inlineKeyboard: result.inlineKeyboard };
     }
@@ -281,10 +284,14 @@ export class TelegramMeetingSession {
 
   /**
    * With trust mode off commands work as before; with it on only a verified owner may run
-   * them. Returns the refusal text when the command must not run.
+   * them. Returns the refusal text when the command must not run, together with the trust
+   * decision so a performed command can be receipted against the message that authorized it.
    */
-  private commandRefusal(userId: string | undefined, envelope: IngressEnvelope): string | undefined {
-    if (this.ownerSenderIds.length === 0) return undefined;
+  private commandGate(
+    userId: string | undefined,
+    envelope: IngressEnvelope,
+  ): { refusal?: string; decision?: IngressTrustDecision } {
+    if (this.ownerSenderIds.length === 0) return {};
     // A command is typed at the session, not at a named agent, so it counts as addressed to
     // this session: addressing decides which agent acts on a message, and a command's
     // addressee is the chat it was typed in.
@@ -295,7 +302,7 @@ export class TelegramMeetingSession {
       addressedTo: true,
       origin: envelope.origin,
     });
-    if (decision.trust === "owner") return undefined;
+    if (decision.trust === "owner") return { decision };
     this.log("info", "channel command refused for untrusted sender", {
       type: "channel_ingress_refused",
       channel: "telegram",
@@ -304,9 +311,28 @@ export class TelegramMeetingSession {
       senderId: userId ?? "(none)",
       reason: decision.reason,
     });
-    return decision.reason === "forwarded-content"
-      ? "Forwarded content is not authenticated, so channel commands are not available. Send your own message instead."
-      : "This sender is not on the owner allowlist, so channel commands are not available. Send a normal message instead.";
+    return {
+      decision,
+      refusal: decision.reason === "forwarded-content"
+        ? "Forwarded content is not authenticated, so channel commands are not available. Send your own message instead."
+        : "This sender is not on the owner allowlist, so channel commands are not available. Send a normal message instead.",
+    };
+  }
+
+  /**
+   * Receipt of a performed action: which inbound message, from which authenticated sender,
+   * authorized it. Written only after the action ran and only when the trust decision names
+   * a verified owner and an inbound message id, so a receipt never vouches for an action
+   * that no message can be pointed at.
+   */
+  private recordActionReceipt(
+    action: string,
+    decision: IngressTrustDecision | undefined,
+    envelope: IngressEnvelope,
+  ): void {
+    const receipt = channelActionReceipt("telegram", action, { decision, messageId: envelope.messageId });
+    if (receipt === undefined) return;
+    this.log("info", "channel action receipt", { ...receipt, chatId: this.chatId });
   }
 
   /** End the session now. */
@@ -575,6 +601,8 @@ export class TelegramMeetingSession {
         editKeyboard: null, // remove keyboard
         answerText: `Selected: ${modelId} @ ${providerId}`,
         text: `✅ Model set to *${modelId}* @ *${providerId}*`,
+        // A performed action: the gateway receipts it against the presser and the message.
+        action: `callback:model:select:${providerId}/${modelId}`,
       };
     }
 
@@ -586,6 +614,7 @@ export class TelegramMeetingSession {
         editKeyboard: null,
         answerText: "Model reset to config default",
         text: "✅ Model reset to config default",
+        action: "callback:model:reset",
       };
     }
 
@@ -637,6 +666,11 @@ export interface CallbackResult {
   text?: string;
   editKeyboard?: import("./telegram-gateway").InlineKeyboard | null;
   answerText?: string;
+  /**
+   * Set only when the press performed an action (a model change, for example). Paging a
+   * keyboard changes nothing, so it writes no action receipt.
+   */
+  action?: string;
 }
 
 /** Singleton storage of per-chat sessions. */

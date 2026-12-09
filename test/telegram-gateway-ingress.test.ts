@@ -61,7 +61,7 @@ function withGateway(ownerSenderIds: string[]) {
     sessionOptions: { lifecycle: new FixtureLifecycle({ store }), roomsDir: join(root, "rooms") },
   });
   const cleanup = () => rmSync(root, { recursive: true, force: true });
-  return { gateway, inbound, logs, cleanup };
+  return { gateway, inbound, logs, root, cleanup };
 }
 
 async function webhook(gateway: TelegramGateway, updateId: number, message: Record<string, unknown>) {
@@ -236,6 +236,69 @@ test("webhook: an inline keyboard press is decided by the presser's sender id, n
     expect(refusal?.fields).toMatchObject({ channel: "telegram", senderId: String(STRANGER) });
   } finally {
     globalThis.fetch = originalFetch;
+    f.cleanup();
+  }
+});
+
+test("webhook: an owner's keyboard press writes an action receipt naming the presser and the message", async () => {
+  const f = withGateway([String(OWNER)]);
+  const { mkdirSync, cpSync } = await import("node:fs");
+  // The model picker resolves its providers from <roomsDir>/../providers.d.
+  const providersDir = join(f.root, "providers.d");
+  mkdirSync(providersDir, { recursive: true });
+  cpSync(join(import.meta.dir, "fixtures", "providers.d", "exampleprov.yaml"), join(providersDir, "exampleprov.yaml"));
+  const previousRoomsDir = process.env.ANIMA_ROOMS_DIR;
+  process.env.ANIMA_ROOMS_DIR = join(f.root, "rooms");
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const press = async (updateId: number, from: Record<string, unknown>) => {
+    const req = new Request("http://localhost:3700/webhook/telegram", {
+      method: "POST",
+      headers: { "x-telegram-bot-api-secret-token": "test-secret", "content-type": "application/json" },
+      body: JSON.stringify({
+        update_id: updateId,
+        callback_query: {
+          id: `cb-receipt-${updateId}`,
+          from,
+          data: "model:reset",
+          message: { message_id: 9400 + updateId, chat: { id: 456, type: "private" } },
+        },
+      }),
+    });
+    const resp = await f.gateway.handleWebhook(req);
+    expect(resp.status).toBe(200);
+  };
+
+  try {
+    // A chat session exists only after a message: the model keyboard lives in one.
+    await webhook(f.gateway, 29, { from: owner, text: "@bruno hello" });
+    await waitFor(f.inbound, 1);
+    await press(30, { id: OWNER, first_name: "Owner" });
+    await press(31, { id: STRANGER, first_name: "Stranger" });
+    let receipts: Array<Record<string, unknown>> = [];
+    for (let n = 0; n < 200 && receipts.length === 0; n++) {
+      await Bun.sleep(5);
+      receipts = f.logs
+        .filter((entry) => (entry.fields as { type?: string } | undefined)?.type === "channel_action")
+        .map((entry) => entry.fields as Record<string, unknown>);
+    }
+    // Only the owner's press performed an action; the stranger's press was refused before it ran.
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({
+      type: "channel_action",
+      channel: "telegram",
+      action: "callback:model:reset",
+      messageId: "9430",
+      senderId: String(OWNER),
+      callbackId: "cb-receipt-30",
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (previousRoomsDir === undefined) delete process.env.ANIMA_ROOMS_DIR;
+    else process.env.ANIMA_ROOMS_DIR = previousRoomsDir;
     f.cleanup();
   }
 });
