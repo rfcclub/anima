@@ -784,6 +784,26 @@ export class SessionStore {
     this.db.run("DELETE FROM turns WHERE session_id = ?", [sessionId]);
   }
 
+  /**
+   * Hard-delete soft-deleted turns older than `cutoffIso`, returning how many rows went.
+   *
+   * A soft-deleted turn is already invisible to every read path, so the row only grows the
+   * table — but three things can still point at one: a narrative choice (deleted with its
+   * turn), a shared utterance, and a branch fork point. Rows the last two still reference are
+   * kept: dropping them would break the reference or silently rewrite a branch's history.
+   */
+  purgeDeletedTurns(cutoffIso: string): number {
+    return this.transaction(() => {
+      const purgeable = `
+        SELECT id FROM turns
+        WHERE deleted = 1 AND ts < ?
+          AND id NOT IN (SELECT turn_id FROM shared_utterances)
+          AND id NOT IN (SELECT fork_from_turn_id FROM branches WHERE fork_from_turn_id IS NOT NULL)`;
+      this.db.run(`DELETE FROM narrative_choices WHERE turn_id IN (${purgeable})`, [cutoffIso]);
+      return this.db.run(`DELETE FROM turns WHERE id IN (${purgeable})`, [cutoffIso]).changes;
+    });
+  }
+
   countTurns(sessionId: string): number {
     const row = this.db.query("SELECT COUNT(*) as c FROM turns WHERE session_id = ? AND deleted = 0").get(sessionId) as { c: number };
     return row.c;

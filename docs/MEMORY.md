@@ -70,6 +70,37 @@ session:
   compactThreshold: 60000   # tokens; lower = more frequent compaction
 ```
 
+## Retention and expiry
+
+Memory has an operation, not just features: `bun scripts/memory-retention.ts` applies the
+retention policy and is a dry run unless given `--apply`. It sweeps every session database and
+every per-agent `memory.db` under `ANIMA_HOME` (default `~/.anima`), so run it from a cron/timer
+beside `rotate-sessions.ts`, not from the server process.
+
+| Rule | Default | Override |
+|------|---------|----------|
+| Purge soft-deleted turns older than `deletedTurnDays` | 30 days | `ANIMA_MEMORY_DELETED_TURN_DAYS` |
+| Expire neurons not updated for `neuronDays` | 180 days | `ANIMA_MEMORY_NEURON_DAYS` |
+
+A soft-deleted turn is already invisible to every read path, so purging it changes nothing a
+reader can see; it only stops the table growing. A turn still referenced by a shared utterance or
+by a branch fork point is kept, and a purged turn's narrative choices go with it.
+
+Expiring a neuron deletes its synapses and its embedding through the existing foreign keys.
+
+## What may leave the machine
+
+Neurons in the `identity`, `private` and `heartwood` scopes are never sent to an embedding
+provider. That decision lives in one place (`src/memory/embedding-policy.ts`,
+`mayLeaveMachine`) instead of at each call site, and it is the same set that cartridges cannot
+write and retention never expires: content an agent cannot rebuild is also content that cannot be
+re-derived once disclosed. Every other scope, and rows written before scoping existed, may be
+embedded.
+
+Write-time is not enough on its own: `purgeDisallowedEmbeddings` removes embeddings already stored
+for a locked scope, so a row embedded by an older build or by a caller that bypassed the check does
+not stay behind.
+
 ## Context Branching
 
 Branches allow forking a session's context at a specific turn — useful for exploring alternatives or isolating experimental work without losing the main thread.

@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { GoogleGenerativeAI, TaskType } from "@google/generative-ai";
 import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope } from "./contract";
 import { configureMemoryWal } from "./sqlite-wal";
+import { mayLeaveMachine } from "./embedding-policy";
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -255,8 +256,8 @@ export class AnimaEntityStore {
       "INSERT INTO neurons (id, type, content, scope, tags, source, confidence, metadata, parent_ids, constraints, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     ).run(id, entry.scope, entry.content, entry.scope, tagsJson, entry.source, entry.confidence ?? 0.5, JSON.stringify(metadata), parentIdsJson, constraintsJson, now, now);
 
-    // Fire-and-forget embedding generation
-    if (this.embeddingsAvailable) {
+    // Fire-and-forget embedding generation, only for content allowed to leave the machine
+    if (this.embeddingsAvailable && mayLeaveMachine(entry.scope)) {
       this.storeEmbedding(id, entry.content).catch((err) => {
         console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
       });
@@ -375,8 +376,8 @@ export class AnimaEntityStore {
       "INSERT INTO neurons (id, type, content, metadata, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)",
     ).run(id, type, content, metaJson, now, now);
 
-    // Fire-and-forget embedding generation
-    if (this.embeddingsAvailable) {
+    // Fire-and-forget embedding generation; `type` is this row's effective scope
+    if (this.embeddingsAvailable && mayLeaveMachine(type)) {
       this.storeEmbedding(id, content).catch((err) => {
         console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
       });
@@ -401,7 +402,7 @@ export class AnimaEntityStore {
     this.stmt(
       "INSERT INTO neurons (id, type, content, scope, tags, source, confidence, metadata, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     ).run(id, n.type, n.content, n.scope, JSON.stringify(n.tags), n.source, n.confidence, JSON.stringify(n.metadata), now, now);
-    if (this.embeddingsAvailable) {
+    if (this.embeddingsAvailable && mayLeaveMachine(n.scope)) {
       const pending: Promise<void> = this.storeEmbedding(id, n.content)
         .catch((err) => {
           console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
@@ -453,7 +454,7 @@ export class AnimaEntityStore {
       "UPDATE neurons SET content = ?, metadata = ?, updated_at = ?, confidence = COALESCE(?, confidence) WHERE id = ?",
     ).run(newContent, newMeta, now, confidence ?? null, id);
 
-    if (content && this.embeddingsAvailable) {
+    if (content && this.embeddingsAvailable && mayLeaveMachine(this.neuronScope(id))) {
       this.storeEmbedding(id, content).catch((err) => {
         console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
       });
@@ -665,6 +666,38 @@ export class AnimaEntityStore {
     return { total_entries, by_scope, low_confidence_count, stale_count, db_size_bytes };
   }
 
+  /**
+   * Expire neurons not updated since `cutoffIso`, except those in an exempt scope.
+   * Synapses and embeddings go with them: both cascade from `neurons` through a
+   * foreign key, so one delete keeps the graph consistent.
+   */
+  purgeStaleNeurons(cutoffIso: string, exemptScopes: readonly string[] = []): number {
+    const placeholders = exemptScopes.map(() => "?").join(", ");
+    const where = `updated_at < ?${exemptScopes.length > 0 ? ` AND COALESCE(scope, type) NOT IN (${placeholders})` : ""}`;
+    const params = [cutoffIso, ...exemptScopes] as SQLQueryBindings[];
+    // Count before deleting: the FTS sync trigger's own writes are part of `changes`.
+    const matching = (this.stmt(`SELECT COUNT(*) AS c FROM neurons WHERE ${where}`).get(...params) as { c: number }).c;
+    if (matching > 0) this.db.run(`DELETE FROM neurons WHERE ${where}`, params);
+    return matching;
+  }
+
+  /**
+   * Drop embeddings already stored for neurons in a scope that may not leave the
+   * machine. Rows written before the policy existed, or by a caller that bypassed
+   * it, are the reason this sweep exists rather than trusting write-time checks.
+   */
+  purgeDisallowedEmbeddings(disallowedScopes: readonly string[]): number {
+    if (disallowedScopes.length === 0) return 0;
+    const placeholders = disallowedScopes.map(() => "?").join(", ");
+    const result = this.db.run(
+      `DELETE FROM embeddings WHERE neuron_id IN (
+         SELECT id FROM neurons WHERE COALESCE(scope, type) IN (${placeholders})
+       )`,
+      disallowedScopes as SQLQueryBindings[],
+    );
+    return result.changes;
+  }
+
   invalidateBySource(source: string): number {
     const result = this.db.run("UPDATE neurons SET confidence = 0, updated_at = ? WHERE source = ?", [new Date().toISOString(), source]);
     return result.changes;
@@ -846,6 +879,13 @@ export class AnimaEntityStore {
       parentIds,
       constraints,
     };
+  }
+
+  /** The effective scope of a stored neuron: the `scope` column, falling back to `type`. */
+  private neuronScope(id: string): string | null {
+    const row = this.stmt("SELECT COALESCE(scope, type) AS scope FROM neurons WHERE id = ?").get(id) as
+      { scope: string | null } | undefined;
+    return row?.scope ?? null;
   }
 
   private mapNeuron(row: Row): Neuron {
