@@ -8,7 +8,7 @@
  * review job per head and one revise job per head.
  */
 
-import { HIGH_PRIORITY, hasHighPriority } from "./priority";
+import { HIGH_PINNED_REVISE_PRIORITY, HIGH_PRIORITY, PINNED_REVISE_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
 import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
 import { anyCurrentChangeRequest, authorActorFor, fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, checksGreen, decideAcceptance, readReviews, staleChangeRequests, standingChangeRequestLogins, verifyPullRequest, type WorkGitHub } from "./evidence";
@@ -22,7 +22,12 @@ import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 
 /** Above start-work jobs (-10): a pull request that is waiting for its author is finished before new work starts. */
-export const REVISE_PRIORITY = 0;
+/**
+ * Pinned revise job rows created by the updated producer sit strictly above HIGH_PRIORITY (100), so a large backlog of
+ * high-priority start-work issues does not delay an author's open pull request revision on Mesh. Rows created earlier
+ * (priority 0, or 100 for a high-priority pull request) keep their priority and are not raised (see PINNED_REVISE_PRIORITY).
+ */
+export const REVISE_PRIORITY = PINNED_REVISE_PRIORITY;
 
 export interface MeshEnqueuer {
   enqueue(input: Record<string, unknown>): Promise<{ id: string }>;
@@ -422,10 +427,8 @@ export class Reconciler {
    * a proven dead revision hold every later issue for its author forever.
    */
   private async settleUnrunnableRevision(work: WorkRecord, pr: PullRequestInfo, next: "blocked" | "in-review"): Promise<void> {
-    const { store, mesh, config, github } = this.deps;
-    const author = config.authorMeshIdByAgent
-      ? config.authorMeshIdByAgent[work.author]
-      : config.authorMeshIds.length === 1 ? config.authorMeshIds[0] : undefined;
+    const { store, mesh, github } = this.deps;
+    const author = this.pinnedAuthorMeshId(work);
     if (!author || !mesh.getJob) return;
     const outbox = store.listOutbox(work.workId);
     const rows = outbox.filter((entry) => entry.purpose === "revise");
@@ -467,15 +470,19 @@ export class Reconciler {
           job.target?.repo?.toLowerCase() !== work.repo.toLowerCase() || job.target.kind !== "pr" ||
           job.target.number !== pr.number || job.target.headSha?.toLowerCase() !== binding.head ||
           job.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` ||
-          !Array.isArray(job.eligible) || job.eligible.length !== 1 || typeof job.eligible[0] !== "string" ||
-          job.eligible[0].toLowerCase() !== author.toLowerCase() ||
-          !Array.isArray(job.claims) || job.claims.some((claim) =>
-            claim.jobId !== binding.id || typeof claim.worker !== "string" ||
-            claim.worker.toLowerCase() !== author.toLowerCase() || !["failed", "reported"].includes(claim.state))) return;
-      if (job.state === "queued" && (job.claims.length === 0 || job.claims.some((claim) => claim.state !== "failed"))) return;
-      if (job.state === "expired" && job.claims.some((claim) => claim.state !== "failed")) return;
+          !this.eligibleIncludesPinnedAuthor(job.eligible, author) ||
+          !Array.isArray(job.claims)) return;
+      const authorLower = author.toLowerCase();
+      if (job.claims.some((claim) =>
+        claim.jobId !== binding.id || typeof claim.worker !== "string" || !claim.worker ||
+        !["failed", "reported", "lost", "released"].includes(claim.state) ||
+        (claim.state === "reported" && claim.worker.toLowerCase() !== authorLower))) return;
+      if (job.state === "queued" && (
+        !job.claims.some((claim) => claim.worker.toLowerCase() === authorLower && claim.state === "failed") ||
+        job.claims.some((claim) => claim.state === "reported"))) return;
+      if (job.state === "expired" && job.claims.some((claim) => claim.state === "reported")) return;
       if ((job.state === "reported" || job.state === "completed") &&
-          (job.claims.length === 0 || job.claims.some((claim) => claim.state !== "reported"))) return;
+          !job.claims.some((claim) => claim.worker.toLowerCase() === authorLower && claim.state === "reported")) return;
       if (!["queued", "expired", "reported", "completed"].includes(job.state)) return;
     }
 
@@ -814,10 +821,15 @@ export class Reconciler {
           current.prHead?.toLowerCase() !== pr.headSha.toLowerCase()) return;
       const checkpoint = checkRecoveryCheckpoint({ store, read }, current, null);
       if (!checkpoint.ok) {
-        this.log("info", "blocked work not re-armed: its tree fails the recovery checks", {
-          workId: work.workId, reason: checkpoint.reason,
-        });
-        store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
+        // The same refusal on the same head is final until the tree or the head moves: report it once, not every poll.
+        const lastRefusal = store.listEvents(work.workId).filter((event) => event.kind === "re-arm-refused").at(-1)?.detail as
+          { head?: unknown, reason?: unknown } | undefined;
+        if (lastRefusal?.head !== pr.headSha || lastRefusal?.reason !== checkpoint.reason) {
+          this.log("info", "blocked work not re-armed: its tree fails the recovery checks", {
+            workId: work.workId, reason: checkpoint.reason,
+          });
+          store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
+        }
         return;
       }
       const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
@@ -941,15 +953,14 @@ export class Reconciler {
 
   private async rearmJobState(session: PinnedMesh, work: WorkRecord, head: string, jobId: string): Promise<"runnable" | "terminal"> {
     const job = await session.getJob(jobId);
-    const author = this.deps.config.authorMeshIdByAgent?.[work.author];
-    const eligible = author ? [author] : this.deps.config.authorMeshIds;
-    if ((this.deps.config.authorMeshIdByAgent && !author) || eligible.length !== 1 || !eligible[0] ||
+    const author = this.pinnedAuthorMeshId(work);
+    if (!author ||
         job.id !== jobId || job.enqueuer !== session.enqueuer || job.type !== "revise" || job.slots !== 1 ||
         job.target?.repo?.toLowerCase() !== work.repo.toLowerCase() || job.target.kind !== "pr" ||
         job.target.number !== work.prNumber || job.target.headSha?.toLowerCase() !== head.toLowerCase() ||
-        job.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` || !Array.isArray(job.eligible) ||
-        job.eligible.length !== 1 || job.eligible[0]?.toLowerCase() !== eligible[0].toLowerCase() ||
-        !Array.isArray(job.excluded) || job.excluded.some((id) => id.toLowerCase() === eligible[0]!.toLowerCase()) ||
+        job.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` ||
+        !this.eligibleIncludesPinnedAuthor(job.eligible, author) ||
+        !Array.isArray(job.excluded) || job.excluded.some((id) => id.toLowerCase() === author.toLowerCase()) ||
         !Array.isArray(job.claims)) throw new Error(`prior job ${jobId} does not match this revision`);
     for (const claim of job.claims) {
       if (claim.state === "active" || claim.state === "reported") {
@@ -962,7 +973,7 @@ export class Reconciler {
     }
     if (job.state === "expired" || job.state === "completed") return "terminal";
     if (job.state !== "queued" || !Number.isFinite(job.expiresAt)) throw new Error(`prior job ${jobId} has an uncertain state`);
-    if (job.claims.some((claim) => claim.state === "failed" && claim.worker.toLowerCase() === eligible[0]!.toLowerCase())) return "terminal";
+    if (job.claims.some((claim) => claim.state === "failed" && claim.worker.toLowerCase() === author.toLowerCase())) return "terminal";
     if (job.expiresAt <= this.now()) throw new Error(`prior job ${jobId} may have expired; wait for Mesh state`);
     return "runnable";
   }
@@ -1124,9 +1135,9 @@ export class Reconciler {
         });
       }
     } else if (entry.purpose === "revise") {
-      const pinned = config.authorMeshIdByAgent?.[work.author];
-      if (config.authorMeshIdByAgent && !pinned) throw new Error("revise refused: the work's author has no mesh ID");
-      const reviseEligible = pinned ? [pinned] : config.authorMeshIds;
+      const pinned = this.pinnedAuthorMeshId(work);
+      if (!pinned) throw new Error("revise refused: the work's author has no mesh ID");
+      const reviseEligible = [pinned];
       const retry = entry.key.startsWith("revise-retry:");
       const isRearm = Object.hasOwn(payload, "rearm");
       const session = retry || isRearm ? mesh.retrySession?.() : undefined;
@@ -1230,7 +1241,7 @@ export class Reconciler {
         }
       }
       const job = await port.enqueue({
-        type: "revise", target, slots: 1, eligible: reviseEligible, priority: high ? HIGH_PRIORITY : REVISE_PRIORITY, expiresAt,
+        type: "revise", target, slots: 1, eligible: reviseEligible, priority: high ? HIGH_PINNED_REVISE_PRIORITY : REVISE_PRIORITY, expiresAt,
         workRef: `${work.workId}.${work.approvedDigest.slice(0, 12)}`,
         idempotencyKey: isRearm ? payload.rearm!.meshKey : retry ? entry.key : `revise:work:${work.workId}@${payload.head}`,
       });
@@ -1238,6 +1249,35 @@ export class Reconciler {
       store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head: payload.head, number: payload.number,
         ...(isRearm ? { outboxKey: entry.key, producer: payload.rearm!.producer } : {}) });
     }
+  }
+
+  /**
+   * Whether a prior revise job's eligible list contains the pinned author.
+   * Accepts both pinned single-author jobs and legacy wide-eligibility jobs (even if a historical co-author was
+   * later removed from config) so terminal legacy rows can settle or be replaced by a pinned re-arm (rfcclub/anima#716).
+   */
+  private eligibleIncludesPinnedAuthor(eligible: unknown, author: string): boolean {
+    if (!Array.isArray(eligible) || eligible.length === 0) return false;
+    const authorLower = author.toLowerCase();
+    return eligible.every((id) => typeof id === "string" && id.trim().length > 0) &&
+      eligible.some((id) => (id as string).toLowerCase() === authorLower);
+  }
+
+  /**
+   * The mesh ID of the agent this work is pinned to, or null when it cannot be resolved unambiguously.
+   * Never falls back to multiple authors (rfcclub/anima#716).
+   */
+  private pinnedAuthorMeshId(work: WorkRecord): string | null {
+    const { authorMeshIdByAgent, authorMeshIds } = this.deps.config;
+    if (authorMeshIdByAgent) {
+      const mapped = authorMeshIdByAgent[work.author]?.trim();
+      return mapped ? mapped : null;
+    }
+    if (authorMeshIds.length === 1) {
+      const only = authorMeshIds[0]?.trim();
+      return only ? only : null;
+    }
+    return null;
   }
 
   /** Whether the pull request carries orca:high-priority. A label that cannot be read never holds a job back. */

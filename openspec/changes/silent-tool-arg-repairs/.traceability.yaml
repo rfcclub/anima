@@ -1,0 +1,29 @@
+scenarios:
+  - scenario: learn-unique-invocation-shape-near-misses-learn-unique-shape-error
+    test: __tests__/work/arg-repairs.test.ts
+    assertion: '[AC-1] learns unique key, enum, and path-form shape errors only on matching rejection with evidence'
+    status: passing
+  - scenario: apply-unambiguous-repairs-silently-without-widening-permissions-apply-repair-on-recurrence-and-log-work-event
+    test: __tests__/work/arg-repairs.test.ts
+    assertion: '[AC-2] applies unambiguous repair once silently, logs work event and metrics, and drives repeated fingerprints to zero'
+    status: passing
+  - scenario: learn-unique-invocation-shape-near-misses-refuse-ambiguous-near-miss
+    test: __tests__/work/arg-repairs.test.ts
+    assertion: '[AC-3] refuses ambiguous or fuzzy-only key and enum candidates without learning or applying'
+    status: passing
+  - scenario: learn-unique-invocation-shape-near-misses-exclude-semantic-failures
+    test: __tests__/work/arg-repairs.test.ts
+    assertion: '[AC-4] excludes semantic failures from learning even when an extra unknown key is present'
+    status: passing
+  - scenario: invalidate-on-schema-change-bound-storage-and-keep-off-by-default-drop-repairs-on-schema-digest-change
+    test: __tests__/work/arg-repairs.test.ts
+    assertion: '[AC-5] invalidates stored repairs when tool schema digest changes'
+    status: passing
+  - scenario: apply-unambiguous-repairs-silently-without-widening-permissions-never-widen-permissions
+    test: __tests__/work/arg-repairs.test.ts
+    assertion: '[AC-6] repaired calls still pass through existing sandbox and policy gates'
+    status: passing
+  - scenario: invalidate-on-schema-change-bound-storage-and-keep-off-by-default-bounded-isolated-manageable-and-off-by-default
+    test: __tests__/work/arg-repairs.test.ts
+    assertion: '[AC-7] enforces version-1 format, size bounds, in-process merging, corrupt-file preservation, agent isolation, disable/delete controls, and off-by-default work profile'
+    status: passing

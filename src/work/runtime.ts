@@ -97,12 +97,10 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       ...(config.repoBases ? { repoBases: config.repoBases } : {}),
       authorActorByAgent: authorActorsByAgent(config),
       authorMeshIds: [config.authorMeshId, ...(config.extraAuthors ?? []).map((extra) => extra.meshId)],
-      ...((config.extraAuthors ?? []).length > 0 ? {
-        authorMeshIdByAgent: {
-          [config.author]: config.authorMeshId,
-          ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
-        },
-      } : {}),
+      authorMeshIdByAgent: {
+        [config.author]: config.authorMeshId,
+        ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
+      },
       reviewers: config.reviewers,
       externalReviewers: config.externalReviewers,
       ...(config.ownerMeshId ? { ownerMeshId: config.ownerMeshId } : {}),
@@ -157,6 +155,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       ...(config.provider && config.model ? { provider: config.provider, model: config.model } : {}),
       ...(config.caps !== undefined ? { caps: config.caps } : {}),
       ...(config.budget !== undefined ? { budget: config.budget } : {}),
+      ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
     }),
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
     now: deps.now,

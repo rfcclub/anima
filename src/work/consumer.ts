@@ -10,9 +10,9 @@
  */
 
 import { mkdirSync } from "node:fs";
-import { LeaseLostError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
+import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
-import { issueDigest12, parseWorkRef } from "./approval";
+import { ASSIGNED_LABEL, issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
 import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
@@ -228,7 +228,16 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   /** Consecutive temporary lookup failures recorded for this work since the last successful lookup. */
   const lookupRetries = (workId: string): number => store.countEventsSince(workId, LOOKUP_RETRY_EVENT, LOOKUP_RECOVERED_EVENT);
 
+  const hasRevisingPr = (worker: string): boolean => store.listWorks().some((record) =>
+    record.prNumber !== null && record.author === worker && (record.state === "revising" || record.state === "running"));
+
   const handler: WorkJobHandler = {
+    shouldDefer(worker, job) {
+      if (job.type !== "start-work" || !authors.has(worker)) return false;
+      const ref = parseWorkRef(job.workRef);
+      if (!ref || store.getWork(ref.workId)) return false;
+      return hasRevisingPr(worker);
+    },
     async run({ worker, claim, job, jobs }): Promise<WorkOutcome> {
       const ref = parseWorkRef(job.workRef);
       if (!ref) {
@@ -241,10 +250,11 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
 
       const existing = store.getWork(ref.workId);
-      // Another listed author owns this work: leave the job for it. Failing it would end a live work.
+      // Another listed author owns this work: report this worker's claim failed so Mesh never offers this
+      // job to this worker again while leaving the job queued for its pinned author (rfcclub/anima#716).
       if (existing && existing.author !== worker && authors.has(existing.author)) {
         log("info", "work job is pinned to another author", { agent: worker, workId: existing.workId, claimId: claim.id });
-        return { kind: "release" };
+        return { kind: "report", report: { outcome: "failed" }, retryClaim: true };
       }
       let work: WorkRecord;
       if (existing) {
@@ -253,6 +263,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         if (job.type === "revise") {
           log("info", "revision refused: work does not exist", { workId: ref.workId });
           return failed;
+        }
+        // An author with an open PR waiting for or running a revision leaves newly approved work for idle authors,
+        // without failing the job so this author can still claim it once its own revision finishes (#712, #716).
+        if (hasRevisingPr(worker)) {
+          log("info", "new work deferred: author has a pull request waiting for changes", { agent: worker, claimId: claim.id });
+          return { kind: "release" };
         }
         const created = store.createWork({
           repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
@@ -309,6 +325,13 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         return failed;
       }
 
+      // An issue the owner gave directly to an agent is not started by the lane. This only guards the first session:
+      // a work that already ran keeps running, and removing the label lets the next claim start it.
+      if (work.sessionsUsed === 0 && issue.labels?.includes(ASSIGNED_LABEL)) {
+        log("info", "work not started: the issue was assigned directly", { workId: work.workId });
+        return { kind: "release" };
+      }
+
       const ready = await executor.ready();
       if (!ready.ok) return block(work.workId, ready.reason);
 
@@ -350,6 +373,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   };
 
   return {
+    shouldDefer: handler.shouldDefer,
     async run(input) {
       if (!authors.has(input.worker)) return handler.run(input);
       if (activeWorks >= maxConcurrentWorks) return { kind: "release" };
@@ -449,7 +473,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           leaseLost = true;
           round.leaseLost = true;
           controller.abort();
-        } else if (error instanceof HeartbeatUnanswered) {
+        } else if (error instanceof HeartbeatUnanswered || error instanceof MeshJobsTimeoutError) {
           // Whether the lease still holds is unknown: stop writing, as for a lost lease.
           leaseLost = true;
           round.leaseLost = true;

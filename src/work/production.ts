@@ -283,6 +283,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     denyReadRoots: defaultDenyReadRoots(),
     perToolCallMs: config.perToolCallMs,
     parentEnv: process.env,
+    ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
     ...(adapter ? { adapter: {
       kind: adapter.kind,
       run: async (input) => {

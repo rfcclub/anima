@@ -104,7 +104,6 @@ interface RoomConfig {
     defaultMode: PermissionMode;  // "plan" | "edit" | "auto"
     autoModeOptIn: boolean;       // must be true for auto mode
     compactThreshold: number;     // token threshold for compaction (default: 60000)
-    idleTimeoutMs?: number;       // auto-sleep timeout
     maxTokens?: number;           // response token cap
     resetAfterDream?: boolean;    // reset idle sessions after the nightly consolidation (default true)
     resetIdleMs?: number;         // idle threshold for that reset (default 30 minutes)

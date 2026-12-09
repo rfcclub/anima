@@ -92,11 +92,12 @@ class FakeJobs implements JobsPort {
 const github: GitHubReader = {
   async pullRequest() { return { headSha: "a".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }; },
   async diff() { throw new Error("not used"); },
-  async issue(_repo, n) { return { title: "t", body: n === 7 || n === 8 ? currentBody : `PR #${n} body` }; },
+  async issue(_repo, n) { return { title: "t", body: n === 7 || n === 8 ? currentBody : `PR #${n} body`, labels: currentLabels }; },
   async reviews() { return []; },
 };
 let currentBody = BODY;
-beforeEach(() => { currentBody = BODY; });
+let currentLabels: string[] = [];
+beforeEach(() => { currentBody = BODY; currentLabels = []; });
 
 class FakeExecutor implements SessionExecutor {
   inputs: Array<{ workId: string; sessionNo: number; maxIterations: number; deadlineMs: number; provider: string; model: string }> = [];
@@ -203,6 +204,24 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
   expect(jobs.reports).toEqual([]);
   expect(new Set(started.map(({ author }) => author)).size).toBe(4);
   expect(new Set(started.map(({ issue }) => issue)).size).toBe(4);
+});
+
+describe("an issue given directly to an agent", () => {
+  test("is released before its first session, and starts once the assigned label is removed", async () => {
+    currentLabels = ["orca:approved", "orca:assigned"];
+    const { jobs, executor, consumer, logs } = build();
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toEqual([]);
+    expect(jobs.released).toEqual(["claim-1"]);
+    expect(store.listWorks()[0]?.sessionsUsed ?? 0).toBe(0);
+    expect(logs).toContain("work not started: the issue was assigned directly");
+
+    currentLabels = ["orca:approved"];
+    clock += 60_000;
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(1);
+  });
 });
 
 describe("a bounded session and release", () => {
@@ -388,7 +407,7 @@ describe("who may run it", () => {
     expect(store.listWorks().length).toBe(0);
   });
 
-  test("a work pinned to one author is handed back, not failed, when another listed author claims it", async () => {
+  test("a work pinned to one author fails the non-pinned author's claim so it stops re-claiming without touching the work (#716)", async () => {
     const first = build({ agent: "finn", authors: ["jade"] });
     first.jobs.queued.push(workJob());
     await first.consumer.tick();
@@ -399,8 +418,8 @@ describe("who may run it", () => {
     second.jobs.queued.push(workJob());
     await second.consumer.tick();
     expect(second.executor.inputs.length).toBe(0);
-    expect(second.jobs.reports).toEqual([]);
-    expect(second.jobs.released.length).toBe(1);
+    expect(second.jobs.reports.map((r) => r.report.outcome)).toEqual(["failed"]);
+    expect(second.jobs.released).toEqual([]);
     expect(store.listWorks().map((w) => w.author)).toEqual(["finn"]);
     expect(first.executor.inputs.length).toBe(before);
   });

@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkStore } from "../../src/work/store";
-import { HIGH_PRIORITY } from "../../src/work/priority";
+import { HIGH_PINNED_REVISE_PRIORITY, HIGH_PRIORITY, PINNED_REVISE_PRIORITY } from "../../src/work/priority";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
 import { dispatchApprovedIssues, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
@@ -206,7 +206,9 @@ describe("orca:high-priority on a work's pull request", () => {
     github.current = pr({ labels: [HIGH] });
     github.reviewList = [review()];
     await reconciler.tick();
-    expect(mesh.jobs("revise")[0]!.input.priority).toBe(HIGH_PRIORITY);
+    expect(mesh.jobs("revise")[0]!.input.priority).toBe(HIGH_PINNED_REVISE_PRIORITY);
+    expect(HIGH_PINNED_REVISE_PRIORITY).toBeGreaterThan(PINNED_REVISE_PRIORITY);
+    expect(PINNED_REVISE_PRIORITY).toBeGreaterThan(HIGH_PRIORITY);
   });
 
   test("a label that cannot be read does not stop the job", async () => {
@@ -600,7 +602,11 @@ describe("revise cycle", () => {
       } as MeshJobsWorkConfig,
       store, beforeIssueDispatch: () => reconciler.tick(),
       mesh: { enqueue: async (job) => { sent.push(job); return { id: "next", state: "queued", createdAt: clock } as never; } },
-      gh: async () => JSON.stringify([{ number: 8, body: "approved", labels: [{ name: "orca:approved" }], createdAt: "2026-01-01T00:00:00Z" }]),
+      gh: async (args) => {
+        // The guard re-reads the issue labels right before the first enqueue.
+        if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:approved"]);
+        return JSON.stringify([{ number: 8, body: "approved", labels: [{ name: "orca:approved" }], createdAt: "2026-01-01T00:00:00Z" }]);
+      },
       log: () => {}, now: () => clock,
     });
     return { result, sent };

@@ -578,6 +578,39 @@ describe("a blocked work with a recorded pull request", () => {
     expect(refused?.detail).toMatchObject({ reason: expect.stringContaining("head differs") });
   });
 
+  test("reports a refused re-arm once per head and reason, not on every tick", async () => {
+    blockedWork();
+    const work = store.getWork(workId)!;
+    const moved = treeRead(HEAD2, work.branch);
+    const { github, reconciler } = make(moved);
+    github.reviewList = [review()];
+    await reconciler.tick();
+    await reconciler.tick();
+    await reconciler.tick();
+    const refusals = () => store.listEvents(workId).filter((event) => event.kind === "re-arm-refused");
+    expect(refusals()).toHaveLength(1);
+    expect(store.getWork(workId)!.state).toBe("blocked");
+
+    // A different reason is new information and is recorded.
+    const other = make((_tree, args) => {
+      if (args[0] === "rev-parse" && args.length === 2) return `${HEAD1}\n`;
+      throw new Error("branch cannot be read");
+    });
+    other.github.reviewList = [review()];
+    await other.reconciler.tick();
+    await other.reconciler.tick();
+    expect(refusals()).toHaveLength(2);
+    expect(refusals()[1]!.detail).not.toEqual(refusals()[0]!.detail);
+  });
+
+  test("keeps non-allowance blocks when an open pull request has no change request", async () => {
+    blockedWork("approval changed");
+    const { mesh, reconciler } = make();
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(mesh.jobs("revise")).toEqual([]);
+  });
+
   test("an open pull request with no change request lifts an old allowance block (#776)", async () => {
     // A work blocked only because a per-work allowance ran out is not finished: with its tree passing the recovery
     // checks it goes back to review, so the merge or a later review finishes it. No session runs and no revise job
@@ -674,7 +707,11 @@ describe("author scheduling after reconciliation", () => {
       work: { author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn", base: "master", reviewers: config.reviewers, releaseBackoffMs: 30_000, reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "/tmp/{repo}" },
       store,
       mesh: { enqueue: async (input: unknown) => { enqueued.push(input); return { id: "job-new", state: "queued", createdAt: Date.now() } as never; } },
-      gh: async () => JSON.stringify([{ number: 8, title: "new approved work", body: "approved body", createdAt: "2026-11-01T00:00:00Z", labels: [{name:"orca:intent"},{name:"orca:approved"}] }]),
+      gh: async (args: string[]) => {
+        // The dispatcher re-reads one issue's labels right before the first enqueue (fail closed when unreadable).
+        if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:intent", "orca:approved"]);
+        return JSON.stringify([{ number: 8, title: "new approved work", body: "approved body", createdAt: "2026-11-01T00:00:00Z", labels: [{name:"orca:intent"},{name:"orca:approved"}] }]);
+      },
       log: (_level: string, message: string) => { logs.push(message); }, now: () => 1_000_000,
       beforeIssueDispatch,
     };

@@ -44,12 +44,23 @@ export class MeshJobsOfflineError extends Error {
   constructor() { super("mesh jobs worker is not online in Mesh"); }
 }
 
+/** Per-request client timeout expired before headers and body finished. */
+export class MeshJobsTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`mesh jobs gateway request timed out after ${timeoutMs}ms`);
+  }
+}
+
+/** Conservative per-request application timeout so stalled gateway calls cannot hang a worker tick. */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+
 export class MeshJobsClient {
   constructor(
     private readonly gatewayUrl: string,
     /** The agent's current mesh credential, read on every call; it changes after a rejoin (rfcclub/anima#103). */
     private readonly capability: () => string | null,
     private readonly fetchImpl: typeof fetch = fetch,
+    private readonly requestTimeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
   ) {}
 
   async pending(): Promise<number> {
@@ -92,15 +103,58 @@ export class MeshJobsClient {
     if (!capability) throw new MeshJobsOfflineError();
     const headers: Record<string, string> = { authorization: `Bearer ${capability}` };
     if (body !== undefined) headers["content-type"] = "application/json";
-    const response = await this.fetchImpl(`${this.gatewayUrl}${path}`, {
-      method,
-      headers,
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-    if (response.status === 204) return null;
-    if (response.ok) return response.json();
-    const detail = (await response.text().catch(() => "")).slice(0, 200).split(capability).join("[redacted]");
-    if (response.status === 409) throw new LeaseLostError(409, detail);
-    throw new MeshJobsHttpError(response.status, detail);
+    const bounded = Number.isFinite(this.requestTimeoutMs) && this.requestTimeoutMs > 0;
+    const controller = bounded ? new AbortController() : null;
+    let timedOut = false;
+    let onAbortReject: ((err: Error) => void) | null = null;
+    const abortRace = controller
+      ? new Promise<never>((_, reject) => { onAbortReject = reject; })
+      : null;
+    const timer = controller ? setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      onAbortReject?.(new MeshJobsTimeoutError(this.requestTimeoutMs));
+    }, this.requestTimeoutMs) : null;
+    try {
+      const response = await (abortRace
+        ? Promise.race([
+            this.fetchImpl(`${this.gatewayUrl}${path}`, {
+              method,
+              headers,
+              ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+              signal: controller!.signal,
+            }),
+            abortRace,
+          ])
+        : this.fetchImpl(`${this.gatewayUrl}${path}`, {
+            method,
+            headers,
+            ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+          }));
+      if (response.status === 204) return null;
+      if (response.ok) {
+        return await (abortRace ? Promise.race([response.json(), abortRace]) : response.json());
+      }
+      if (response.status === 409) {
+        let rawText = "";
+        try {
+          rawText = await (abortRace ? Promise.race([response.text().catch(() => ""), abortRace]) : response.text().catch(() => ""));
+        } catch {
+          // Optional 409 error body timed out after lease-denial headers arrived: preserve LeaseLostError.
+          rawText = "";
+        }
+        const detail = rawText.slice(0, 200).split(capability).join("[redacted]");
+        throw new LeaseLostError(409, detail);
+      }
+      const rawText = await (abortRace ? Promise.race([response.text().catch(() => ""), abortRace]) : response.text().catch(() => ""));
+      const detail = rawText.slice(0, 200).split(capability).join("[redacted]");
+      throw new MeshJobsHttpError(response.status, detail);
+    } catch (error) {
+      if (error instanceof LeaseLostError || error instanceof MeshJobsHttpError) throw error;
+      if (timedOut) throw new MeshJobsTimeoutError(this.requestTimeoutMs);
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 }

@@ -23,6 +23,7 @@ import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
+import { ASSIGNED_LABEL } from "../work/approval";
 
 const DAY_MS = 24 * 3_600_000;
 /** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
@@ -39,6 +40,11 @@ export interface PipelineConfig {
   reviewRepos: string[];
   intervalMs: number;
   issueLabel: string;
+  /**
+   * Optional second gate: when set, an approved issue is dispatched only if it also carries this label, so approved
+   * issues meant for other agents are left alone. Unset leaves dispatch exactly as it was.
+   */
+  laneLabel?: string;
   /** Label that marks a draft intent awaiting review. */
   intentLabel: string;
   /** Only issues and PRs created at or after this instant (ms). Required so a missing field cannot drain a backlog. */
@@ -71,7 +77,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
     throw new Error("pipeline config must contain valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("pipeline config must be an object");
-  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
+  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "laneLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) throw new Error(`pipeline config: unknown field ${key}`);
 
   if (!Array.isArray(raw.repos) || raw.repos.length === 0) throw new Error("pipeline config: repos must be a non-empty array");
@@ -96,6 +102,11 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
 
   const issueLabel = raw.issueLabel === undefined ? "orca:approved" : raw.issueLabel;
   if (typeof issueLabel !== "string" || !LABEL.test(issueLabel)) throw new Error("pipeline config: invalid issueLabel");
+
+  if (raw.laneLabel !== undefined && (typeof raw.laneLabel !== "string" || !LABEL.test(raw.laneLabel))) {
+    throw new Error("pipeline config: invalid laneLabel");
+  }
+  const laneLabel = raw.laneLabel as string | undefined;
 
   const intentLabel = raw.intentLabel === undefined ? "orca:intent" : raw.intentLabel;
   if (typeof intentLabel !== "string" || !LABEL.test(intentLabel)) throw new Error("pipeline config: invalid intentLabel");
@@ -124,7 +135,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   }
 
   return {
-    repos, reviewRepos, intervalMs, issueLabel, intentLabel, notBefore,
+    repos, reviewRepos, intervalMs, issueLabel, ...(laneLabel === undefined ? {} : { laneLabel }), intentLabel, notBefore,
     maxPerPoll, maxIntentPerPoll, maxReviewPerPoll, maxStartRedispatch,
   };
 }
@@ -163,7 +174,7 @@ export function buildStartWorkJob(input: StartWorkJobInput): Record<string, unkn
     type: "start-work",
     target: { repo: input.repo, kind: "issue", number: input.issue },
     slots: 1,
-    eligible: [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
+    eligible: input.workId ? [input.authorMeshId] : [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
     priority: input.priority ?? -10,
     workRef: `${input.workId ?? `w${randomBytes(5).toString("hex")}`}.${input.digest}`,
     expiresAt: input.now + DAY_MS,
@@ -265,6 +276,15 @@ async function startJobIsDead(
 
 const REDISPATCH_EVENT = "start-job-redispatched";
 
+/** The mesh ID of the author a work is pinned to, or null if it cannot be resolved (rfcclub/anima#716). */
+function resolveAuthorMeshId(work: MeshJobsWorkConfig, agent: string): string | null {
+  const id = agent === work.author
+    ? work.authorMeshId
+    : work.extraAuthors?.find((author) => author.agent === agent)?.meshId;
+  const trimmed = id?.trim();
+  return trimmed ? trimmed : null;
+}
+
 /**
  * A work that was created for a start job but never ran (`queued`, no session) is orphaned when that job expires
  * unclaimed: the work stays queued and every later poll skips the issue. Returns true when the issue is handled here
@@ -282,9 +302,7 @@ async function recoverQueuedWork(
   }
   const attempts = listEvents.call(store, record.workId).filter((event) => event.kind === REDISPATCH_EVENT).length;
   const max = config.maxStartRedispatch ?? 2;
-  const authorMeshId = record.author === work.author
-    ? work.authorMeshId
-    : work.extraAuthors?.find((author) => author.agent === record.author)?.meshId;
+  const authorMeshId = resolveAuthorMeshId(work, record.author);
   if (!authorMeshId) {
     log("error", "start job recovery skipped: work author has no mesh ID", { repo, issue, workId: record.workId });
     return false;
@@ -319,8 +337,24 @@ async function recoverQueuedWork(
   }
 }
 
-/** Confirm a blocked issue is still approved, not parked, and has no merged closing PR. Any incomplete response fails closed. */
-async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, digest: string, label: string): Promise<boolean> {
+/** Whether the issue's current labels leave it to the lane: readable, and not given directly to an agent. */
+async function issueIsLaneEligible(gh: GhRunner, repo: string, issue: number): Promise<boolean> {
+  try {
+    const raw = await gh(["api", `repos/${repo}/issues/${issue}`, "--jq", "[.labels[].name]"]);
+    const names = JSON.parse(raw) as unknown;
+    return Array.isArray(names) && names.every((name) => typeof name === "string") && !names.includes(ASSIGNED_LABEL);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Confirm a blocked issue is still approved (and, when a lane label is configured, still in the lane), not parked,
+ * and has no merged closing PR. Any incomplete response fails closed.
+ */
+export async function issueStillNeedsWork(
+  gh: GhRunner, repo: string, issue: number, digest: string, label: string, laneLabel?: string,
+): Promise<boolean> {
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){state body labels(first:100){nodes{name} pageInfo{hasNextPage}} closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
   try {
@@ -334,7 +368,9 @@ async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, di
     const prs = current?.closedByPullRequestsReferences;
     return !parsed.errors && current?.state === "OPEN" && typeof current.body === "string" && issueDigest(current.body) === digest &&
       Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false && labels.nodes.some((entry) => entry.name === label) &&
+      (laneLabel === undefined || labels.nodes.some((entry) => entry.name === laneLabel)) &&
       !labels.nodes.some((entry) => entry.name === PARKED_LABEL) &&
+      !labels.nodes.some((entry) => entry.name === ASSIGNED_LABEL) &&
       Array.isArray(prs?.nodes) && prs.pageInfo?.hasNextPage === false && prs.nodes.every((entry) => entry.merged === false);
   } catch {
     return false;
@@ -354,14 +390,21 @@ function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: n
 }
 
 /**
- * Whether the author group has a revision waiting or running (rfcclub/anima#712). Reserving a revision changes the
- * work to running, so keep its priority while the session executes. The pre-dispatch reconcile has checked blocked
- * works against the current PR and recovery evidence; a work still blocked cannot be treated as runnable.
+ * Configured authors that currently have no open PR waiting for or running a revision (rfcclub/anima#712, #716).
+ * Reserving a revision changes the work to running, so that author keeps priority while the session executes,
+ * while other idle authors in the pool remain eligible for newly approved issues.
  */
-function reviseWaiting(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): boolean {
-  const authors = new Set([work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]);
-  return store.listWorks().some((record) =>
-    record.prNumber !== null && authors.has(record.author) && (record.state === "revising" || record.state === "running"));
+function freeAuthorsForNewWork(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): Array<{ agent: string; meshId: string }> {
+  const busy = new Set(
+    store.listWorks()
+      .filter((record) => record.prNumber !== null && (record.state === "revising" || record.state === "running"))
+      .map((record) => record.author),
+  );
+  const configured = [
+    { agent: work.author, meshId: work.authorMeshId },
+    ...(work.extraAuthors ?? []).map((extra) => ({ agent: extra.agent, meshId: extra.meshId })),
+  ];
+  return configured.filter((entry) => !busy.has(entry.agent));
 }
 
 /**
@@ -381,9 +424,7 @@ async function recoverCheckpointedWork(
   const { store, mesh, config, work, log } = deps;
   if (!store.listEvents || !store.appendEvent || !store.setState || !store.latestEndedSession || !mesh.getJob ||
       (record.state === "blocked" && !store.continueAfterLimit)) return false;
-  const authorMeshId = record.author === work.author
-    ? work.authorMeshId
-    : work.extraAuthors?.find((author) => author.agent === record.author)?.meshId;
+  const authorMeshId = resolveAuthorMeshId(work, record.author);
   if (!authorMeshId) {
     log("error", "checkpoint recovery skipped: work author has no mesh ID", { repo, issue, workId: record.workId });
     return false;
@@ -409,7 +450,7 @@ async function recoverCheckpointedWork(
       const current = await mesh.getJob(currentId);
       if (current.id !== currentId || !(await startJobIsDead(mesh, current, authorMeshId))) return false;
       // Every replacement enqueue rechecks the issue, including a retry after an allowance was already granted.
-      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel))) return false;
+      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.laneLabel))) return false;
       if (!unchanged(fresh())) return false;
       const competing = store.listWorks().some((candidate) => candidate.workId !== record.workId &&
         candidate.repo.toLowerCase() === repo.toLowerCase() && candidate.issue === issue && ACTIVE_STATES.has(candidate.state));
@@ -459,6 +500,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     try {
       raw = await gh([
         "issue", "list", "--repo", repo, "--state", "open", "--label", config.issueLabel,
+        ...(config.laneLabel === undefined ? [] : ["--label", config.laneLabel]),
         "--json", "number,body,labels,createdAt", "--limit", "100",
       ]);
     } catch (error) {
@@ -471,7 +513,9 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       issues = (JSON.parse(raw) as GitHubIssue[]).filter((issue) =>
         Number.isInteger(issue?.number) && issue.number > 0
         && (issue.labels ?? []).some((label) => label?.name === config.issueLabel)
+        && (config.laneLabel === undefined || (issue.labels ?? []).some((label) => label?.name === config.laneLabel))
         && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
+        && !(issue.labels ?? []).some((label) => label?.name === ASSIGNED_LABEL)
         && (config.notBefore === undefined
           || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore)));
     } catch {
@@ -526,8 +570,18 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
       continue;
     }
-    // Open pull requests come first (rfcclub/anima#712): the deferred approval stays queued and starts on a later poll.
-    if (reviseWaiting(store, work)) {
+    // The list above is a snapshot; the owner may have given the issue to an agent since it was read. Read the labels
+    // again right before the first enqueue and fail closed when they cannot be read.
+    if (!(await issueIsLaneEligible(deps.gh, repo, issue.number))) {
+      log("info", "issue dispatch skipped: assigned directly or labels unreadable", { repo, issue: issue.number });
+      continue;
+    }
+    // Open pull requests come first per author (rfcclub/anima#712, #716): defer only when every configured
+    // author is revising/running a PR. Keep all configured authors eligible on a new-issue job because Mesh
+    // idempotency preserves the original row's eligible list across polls; busy authors release new-work claims
+    // in the consumer until their own revision settles.
+    const eligibleAuthors = freeAuthorsForNewWork(store, work);
+    if (eligibleAuthors.length === 0) {
       log("info", "issue dispatch deferred: the author has a pull request waiting for changes", { repo, issue: issue.number });
       continue;
     }

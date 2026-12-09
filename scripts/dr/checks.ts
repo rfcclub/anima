@@ -1,8 +1,54 @@
 import type { CheckResult } from "./types.ts";
 
+export interface ParsedLaunchdStatus {
+  /** Single top-level `state = ...` value (lowercased), or null if absent/ambiguous. */
+  state: string | null;
+  /** Single positive top-level `pid = <N>` (> 0), or null if absent, <= 0, or duplicated. */
+  pid: number | null;
+  /** True when multiple top-level `state` or `pid` lines appear. */
+  ambiguous: boolean;
+}
+
 export interface LaunchdProbe {
   label: string;
   output: string | null;
+  /** Strict structured view of single-tab top-level service fields, populated by live probes. */
+  parsed?: ParsedLaunchdStatus;
+}
+
+const TOP_LEVEL_STATE_RE = /^\tstate\s*=\s*(\S+)\s*$/;
+const TOP_LEVEL_PID_RE = /^\tpid\s*=\s*(-?\d+)\s*$/;
+
+/**
+ * Parse top-level service `state` and `pid` from `launchctl print` output (lines indented with
+ * exactly one leading tab, excluding nested `\t\t...` blocks; format observed on live macOS
+ * for running jobs). Duplicate top-level `state` or `pid` lines mark the view ambiguous.
+ */
+export function parseLaunchdTopLevel(output: string): ParsedLaunchdStatus {
+  let state: string | null = null;
+  let stateCount = 0;
+  let pid: number | null = null;
+  let pidCount = 0;
+  for (const line of output.split(/\r?\n/)) {
+    const sm = TOP_LEVEL_STATE_RE.exec(line);
+    if (sm) {
+      stateCount += 1;
+      state = stateCount === 1 ? sm[1]!.toLowerCase() : null;
+      continue;
+    }
+    const pm = TOP_LEVEL_PID_RE.exec(line);
+    if (pm) {
+      pidCount += 1;
+      if (pidCount === 1) {
+        const n = Number(pm[1]);
+        pid = Number.isSafeInteger(n) && n > 0 ? n : null;
+      } else {
+        pid = null;
+      }
+    }
+  }
+  const ambiguous = stateCount > 1 || pidCount > 1;
+  return { state: ambiguous ? null : state, pid: ambiguous ? null : pid, ambiguous };
 }
 
 export interface PortProbe {
@@ -16,10 +62,16 @@ export interface PortProbe {
 }
 
 export function checkLaunchd(probes: LaunchdProbe[]): CheckResult[] {
-  return probes.map(({ label, output }) => {
+  return probes.map(({ label, output, parsed }) => {
     if (output === null) return { id: "launchd.loaded", subject: label, status: "unknown" };
+    if (parsed !== undefined) {
+      if (parsed.ambiguous) return { id: "launchd.loaded", subject: label, status: "unknown" };
+      return parsed.state === "running" && parsed.pid !== null
+        ? { id: "launchd.loaded", subject: label, status: "pass" }
+        : { id: "launchd.loaded", subject: label, status: "fail", reason: "not running" };
+    }
     const running = /^\s*state\s*=\s*running\s*$/m.test(output);
-    const hasPid = /^\s*pid\s*=\s*\d+\s*$/m.test(output);
+    const hasPid = /^\s*pid\s*=\s*[1-9]\d*\s*$/m.test(output);
     return running || hasPid
       ? { id: "launchd.loaded", subject: label, status: "pass" }
       : { id: "launchd.loaded", subject: label, status: "fail", reason: "not running" };
