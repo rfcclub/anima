@@ -71,16 +71,28 @@ const LOCK_TIMEOUT_MS = 5_000;
  */
 async function withBeamFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
   const lockPath = `${filePath}.lock`;
-  const marker = JSON.stringify({ pid: process.pid, at: Date.now() });
+  // Only the owning PID is recorded: it is the only fact the reclaim pass can
+  // verify (liveness). An age field would invite reclaiming a merely slow
+  // holder, which lets two writers hold the lock at once.
+  const marker = JSON.stringify({ pid: process.pid });
   const deadline = performance.now() + LOCK_TIMEOUT_MS;
   for (;;) {
     try {
       const fd = openSync(lockPath, "wx", 0o600);
       try {
-        writeSync(fd, marker);
-      } finally {
+        // `fs.writeSync` takes bytes, not a string: passing the marker string
+        // throws under Node, which would leave an empty — permanently
+        // unreclaimable — lock file behind.
+        writeSync(fd, Buffer.from(marker, "utf-8"));
+      } catch (error) {
+        // Never leave a lock we failed to stamp: an unparseable marker is
+        // treated as an operator recovery case, so it would block every later
+        // writer.
         closeSync(fd);
+        try { unlinkSync(lockPath); } catch { /* already gone */ }
+        throw error;
       }
+      closeSync(fd);
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;

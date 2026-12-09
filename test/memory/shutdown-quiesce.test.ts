@@ -9,6 +9,7 @@ import {
   isShuttingDown,
   onShutdown,
   resetShutdown,
+  stopIndependently,
 } from "../../src/session/shutdown";
 
 function makeStore() {
@@ -93,5 +94,39 @@ describe("shutdown quiesce", () => {
     onShutdown(() => { admitting = !isShuttingDown(); });
     await beginShutdown();
     expect(admitting).toBe(false);
+  });
+});
+
+describe("stopIndependently", () => {
+  test("a stop that throws does not skip the stops after it", async () => {
+    const calls: string[] = [];
+    const failures: string[] = [];
+
+    await stopIndependently(
+      [
+        { name: "inboxes", stop: () => { calls.push("inboxes"); throw new Error("stop failed"); } },
+        { name: "presence", stop: async () => { calls.push("presence"); } },
+      ],
+      (name) => { failures.push(name); },
+    );
+
+    expect(calls).toEqual(["inboxes", "presence"]);
+    expect(failures).toEqual(["inboxes"]);
+  });
+
+  test("a rejected async stop is reported, not propagated", async () => {
+    const calls: string[] = [];
+    const failures: string[] = [];
+
+    await stopIndependently(
+      [
+        { name: "inboxes", stop: async () => { throw new Error("stop failed"); } },
+        { name: "presence", stop: () => { calls.push("presence"); } },
+      ],
+      (name) => { failures.push(name); },
+    );
+
+    expect(calls).toEqual(["presence"]);
+    expect(failures).toEqual(["inboxes"]);
   });
 });

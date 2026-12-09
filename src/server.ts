@@ -35,7 +35,7 @@ import { detectReboot } from "./session/boot-id";
 import { buildSessionEndHandler, lightNapFromTurns } from "./session/cross-session-memory";
 import { MemoryHealthRegistry } from "./memory/health-registry";
 import { drainBackgroundWrites, trackBackgroundWrite } from "./session/background-writes";
-import { beginShutdown, isShuttingDown, onShutdown } from "./session/shutdown";
+import { beginShutdown, isShuttingDown, onShutdown, stopIndependently } from "./session/shutdown";
 import { runEmbeddingBackfill } from "./memory/embedding-backfill-job";
 import type { ReflectionScheduler } from "./continuity/reflection-engine";
 import { PULSE_ANIMA_HEALTH_FIELD, pulseAnimaHealthField } from "./continuity/pulse-readiness";
@@ -1334,7 +1334,20 @@ if (import.meta.main) {
         void mainServer.then(() => { inboxes.start(); return meshPresence.start(); }).catch((error) => log("error", "mesh presence failed to start — non-fatal", {
           error: error instanceof Error ? error.message : String(error),
         }));
-        onShutdown(() => { inboxes.stop(); void meshPresence.stop(); });
+        // Each producer gets its own error boundary: a throwing inbox stop
+        // must not leave presence (and its in-flight writes) running past the
+        // drain.
+        onShutdown(() =>
+          stopIndependently(
+            [
+              { name: "mesh-inboxes", stop: () => inboxes.stop() },
+              { name: "mesh-presence", stop: () => meshPresence.stop() },
+            ],
+            (name, error) => log("error", "mesh presence stop failed", {
+              producer: name, error: error instanceof Error ? error.message : String(error),
+            }),
+          ),
+        );
         log("info", "colony-mesh presence started", { agents: agentNames });
       }
     } catch (meshErr) {

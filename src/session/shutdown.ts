@@ -56,6 +56,28 @@ export function beginShutdown(): Promise<void> {
   return inFlight;
 }
 
+/**
+ * Stop several producers without letting one failure skip the rest.
+ *
+ * A shutdown hook that stops more than one producer must give each its own
+ * error boundary: a throwing `start()`-owning socket or inbox would otherwise
+ * leave the remaining producers running past the drain, and their in-flight
+ * writes would be lost after the exit status said success. `onError` reports
+ * the failed name and its error; it must not throw.
+ */
+export async function stopIndependently(
+  stops: ReadonlyArray<{ name: string; stop: () => void | Promise<void> }>,
+  onError: (name: string, error: unknown) => void,
+): Promise<void> {
+  for (const { name, stop } of stops) {
+    try {
+      await stop();
+    } catch (error) {
+      onError(name, error);
+    }
+  }
+}
+
 /** Tests only: reopen admission and forget hooks. */
 export function resetShutdown(): void {
   hooks.length = 0;
