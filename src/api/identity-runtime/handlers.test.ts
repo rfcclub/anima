@@ -187,6 +187,25 @@ describe("Tenant Continuity HTTP handler: direct recall", () => {
     expect((await withFilters({ kind: "  " })).status).toBe(400);
     expect(seen).toEqual([]);
   });
+
+  test("a blank or over-long kind is a 400 client error, never a 500", async () => {
+    const seen: unknown[] = [];
+    const withKind = (kind: unknown) => handleTenantContinuityRequest(
+      new Request("http://anima/internal/continuity/abel/direct-recall", {
+        method: "POST",
+        body: JSON.stringify({ grantId: "g", stateHash: "s", query: "lantern", kind }),
+      }),
+      async () => ({ ...service, directRecall: async (r) => { seen.push(r); return []; } }),
+    );
+
+    for (const kind of ["   ", "notes".repeat(64), 42]) {
+      const response = await withKind(kind);
+      expect(response.status).toBe(400);
+      const body = await response.json() as { error: string };
+      expect(body.error === "kind must be a non-empty string" || body.error === "kind is too long").toBe(true);
+    }
+    expect(seen).toEqual([]);
+  });
 });
 
 describe("Tenant Continuity HTTP handler", () => {

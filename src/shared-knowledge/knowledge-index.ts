@@ -222,6 +222,17 @@ function walkDocuments(root: string): WalkResult {
 }
 
 /**
+ * True when the resolved file lives inside the resolved root. The root itself is
+ * not a document. A filesystem root (`/`) already ends in the separator, so
+ * appending another one would make every file look outside the tree.
+ */
+export function isWithinKnowledgeRoot(realRoot: string, realFile: string): boolean {
+  if (realFile === realRoot) return false;
+  const prefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+  return realFile.startsWith(prefix);
+}
+
+/**
  * Read a document, or return null when it is not a regular file inside the root.
  *
  * The walk only descends real directories and only records real files, but a
@@ -238,7 +249,7 @@ function readDocumentWithinRoot(
   try {
     const realRoot = realpathSync(root);
     const realFile = realpathSync(join(root, relativePath));
-    if (realFile === realRoot || !realFile.startsWith(realRoot + sep)) return null;
+    if (!isWithinKnowledgeRoot(realRoot, realFile)) return null;
     fd = openSync(realFile, "r");
     const stat = fstatSync(fd);
     if (!stat.isFile()) return null;
