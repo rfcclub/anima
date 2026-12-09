@@ -11,6 +11,7 @@ import {
 import {
   createKnowledgeDispatcher,
   createKnowledgeReader,
+  runKnowledgeRefresh,
 } from "../../../src/shared-knowledge/recall-source.ts";
 
 class FixedClassifier implements QueryClassifier {
@@ -30,7 +31,8 @@ describe("shared knowledge through the recall path", () => {
   test("a rag query returns ranked cited passages from the local index", async () => {
     const { root, index } = fixture();
     try {
-      const reader = createKnowledgeReader({ index, root, refresh: true });
+      runKnowledgeRefresh({ root, index });
+      const reader = createKnowledgeReader({ index });
       const results = await recall("lantern protocol", {
         classifier: new FixedClassifier(["rag"]),
         dispatchers: { rag: createKnowledgeDispatcher(reader) },
@@ -55,7 +57,8 @@ describe("shared knowledge through the recall path", () => {
   test("direct recall keeps real shared knowledge and still drops the placeholder", async () => {
     const { root, index } = fixture();
     try {
-      const reader = createKnowledgeReader({ index, root, refresh: true });
+      runKnowledgeRefresh({ root, index });
+      const reader = createKnowledgeReader({ index });
       const withKnowledge = createDirectRecallPolicy({
         classifier: new FixedClassifier(["rag"]),
         dispatchers: { rag: createKnowledgeDispatcher(reader), bruno_entity: async () => ({ source: "bruno_entity", content: "own memory" }) },
@@ -78,7 +81,8 @@ describe("shared knowledge through the recall path", () => {
   test("the reader answers one question with no matches as an empty, honest result", async () => {
     const { root, index } = fixture();
     try {
-      const reader = createKnowledgeReader({ index, root, refresh: true });
+      runKnowledgeRefresh({ root, index });
+      const reader = createKnowledgeReader({ index });
       expect(reader({ query: "nothing-matches-this" })).toEqual([]);
     } finally {
       rmSync(root, { recursive: true, force: true });
