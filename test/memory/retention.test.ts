@@ -8,10 +8,15 @@ import {
   DEFAULT_RETENTION,
   RETENTION_EXEMPT_SCOPES,
   daysAgo,
+  previewMemoryRetention,
   runMemoryRetention,
 } from "../../src/memory/retention";
 import { SessionStore } from "../../src/memory/session-store";
-import { NO_EGRESS_SCOPES, mayLeaveMachine } from "../../src/memory/embedding-policy";
+import {
+  NO_EGRESS_SCOPES,
+  isHeldScope,
+  mayLeaveMachine,
+} from "../../src/memory/embedding-policy";
 
 let dir: string;
 let sessions: SessionStore;
@@ -32,15 +37,20 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-/** Backdate a turn so a retention cutoff can reach it. */
-function backdateTurn(turnId: number, ms: number): void {
-  const db = (sessions as unknown as { db: { run(sql: string, params: unknown[]): void } }).db;
-  db.run("UPDATE turns SET ts = ? WHERE id = ?", [new Date(ms).toISOString(), turnId]);
+function sessionDb() {
+  return (sessions as unknown as {
+    db: { run(sql: string, params: unknown[]): void; query(sql: string): { get(): unknown } };
+  }).db;
 }
 
-function softDelete(turnId: number): void {
-  const db = (sessions as unknown as { db: { run(sql: string, params: unknown[]): void } }).db;
-  db.run("UPDATE turns SET deleted = 1 WHERE id = ?", [turnId]);
+/** Backdate a turn's creation time. Retention does not read this any more. */
+function backdateTurn(turnId: number, ms: number): void {
+  sessionDb().run("UPDATE turns SET ts = ? WHERE id = ?", [new Date(ms).toISOString(), turnId]);
+}
+
+/** Soft-delete a turn through the store, which records `deleted_at`. */
+function softDelete(turnId: number, at: number = NOW): void {
+  sessionDb().run("UPDATE turns SET deleted = 1, deleted_at = ? WHERE id = ?", [new Date(at).toISOString(), turnId]);
 }
 
 const turnCount = () => (sessions as unknown as { db: { query(sql: string): { get(): unknown } } }).db
@@ -53,9 +63,9 @@ describe("turn retention", () => {
     const recent = sessions.appendTurn(session.id, "assistant", "recent");
     const visible = sessions.appendTurn(session.id, "user", "visible");
     backdateTurn(old.id, NOW - 40 * 86_400_000);
-    softDelete(old.id);
+    softDelete(old.id, NOW - 40 * 86_400_000);
     backdateTurn(recent.id, NOW - 60_000);
-    softDelete(recent.id);
+    softDelete(recent.id, NOW - 60_000);
     backdateTurn(visible.id, NOW - 40 * 86_400_000);
 
     expect(sessions.purgeDeletedTurns(daysAgo(NOW, 30))).toBe(1);
@@ -77,7 +87,7 @@ describe("turn retention", () => {
       choiceIndex: 0,
     });
     backdateTurn(turn.id, NOW - 40 * 86_400_000);
-    softDelete(turn.id);
+    softDelete(turn.id, NOW - 40 * 86_400_000);
 
     expect(sessions.purgeDeletedTurns(daysAgo(NOW, 30))).toBe(1);
     const db = (sessions as unknown as { db: { query(sql: string): { get(): unknown } } }).db;
@@ -93,7 +103,7 @@ describe("turn retention", () => {
     sessions.createBranch(branchSession.id, "alt", main, fork.id);
     for (const id of [sharedTurn.id, fork.id]) {
       backdateTurn(id, NOW - 40 * 86_400_000);
-      softDelete(id);
+      softDelete(id, NOW - 40 * 86_400_000);
     }
 
     const db = (sessions as unknown as { db: { run(sql: string, params: unknown[]): void } }).db;
@@ -110,6 +120,50 @@ describe("turn retention", () => {
 
     expect(sessions.purgeDeletedTurns(daysAgo(NOW, 30))).toBe(0);
     expect(turnCount()).toEqual({ c: 2 });
+  });
+
+  test("an old turn fresh in the tombstone keeps its full grace period", () => {
+    const session = sessions.createSession("jade", "ui");
+    const ancient = sessions.appendTurn(session.id, "user", "ancient");
+    // Written a year ago, compacted a minute ago: creation time says "expire me", deletion time does not.
+    backdateTurn(ancient.id, NOW - 400 * 86_400_000);
+    softDelete(ancient.id, NOW - 60_000);
+
+    expect(sessions.countDeletedTurns(daysAgo(NOW, 30))).toBe(0);
+    expect(sessions.purgeDeletedTurns(daysAgo(NOW, 30))).toBe(0);
+    expect(turnCount()).toEqual({ c: 1 });
+  });
+
+  test("a tombstone with no recorded deletion time is not purged", () => {
+    const session = sessions.createSession("jade", "ui");
+    const turn = sessions.appendTurn(session.id, "user", "unknown tombstone");
+    sessionDb().run("UPDATE turns SET deleted = 1, deleted_at = NULL WHERE id = ?", [turn.id]);
+
+    expect(sessions.purgeDeletedTurns(daysAgo(NOW, 30))).toBe(0);
+    expect(turnCount()).toEqual({ c: 1 });
+  });
+
+  test("compaction and branch deletion record when the turn was tombstoned", () => {
+    const session = sessions.createSession("jade", "ui");
+    const compacted = sessions.appendTurn(session.id, "user", "compacted");
+    sessions.publishSummary({
+      sessionId: session.id,
+      expectedVersion: 0,
+      summary: "s",
+      coversThroughTurn: compacted.id,
+      turnIds: [compacted.id],
+    });
+    const row = sessionDb().query("SELECT deleted_at FROM turns WHERE id = ?").get(compacted.id) as { deleted_at: string | null };
+    expect(row.deleted_at).not.toBeNull();
+    expect(Date.parse(row.deleted_at!)).toBeGreaterThan(NOW - 60_000);
+
+    const branchSession = sessions.createSession("jade", "ui");
+    const main = sessions.ensureMainBranch(branchSession.id);
+    const alt = sessions.createBranch(branchSession.id, "alt", main);
+    const onBranch = sessions.appendTurn(branchSession.id, "user", "branch", alt.id);
+    sessions.deleteBranch(alt.id);
+    const branchRow = sessionDb().query("SELECT deleted_at FROM turns WHERE id = ?").get(onBranch.id) as { deleted_at: string | null };
+    expect(branchRow.deleted_at).not.toBeNull();
   });
 });
 
@@ -145,7 +199,7 @@ describe("neuron retention", () => {
     const session = sessions.createSession("jade", "ui");
     const turn = sessions.appendTurn(session.id, "user", "old");
     backdateTurn(turn.id, NOW - 40 * 86_400_000);
-    softDelete(turn.id);
+    softDelete(turn.id, NOW - 40 * 86_400_000);
     const stale = entities.addNeuron("fact", "stale fact");
     backdateNeuron(stale, NOW - 400 * 86_400_000);
 
@@ -155,7 +209,7 @@ describe("neuron retention", () => {
       now: NOW,
     });
 
-    expect(report).toEqual({ turns: 1, neurons: 1, embeddings: 0 });
+    expect(report).toEqual({ turns: 1, neurons: 1, embeddings: 0, failures: [] });
     expect(DEFAULT_RETENTION).toEqual({ deletedTurnDays: 30, neuronDays: 180 });
   });
 });
@@ -211,5 +265,117 @@ describe("embedding egress policy", () => {
     expect(report.embeddings).toBe(1);
     expect(entities.getEmbedding(privateNeuron)).toBeNull();
     expect(entities.getEmbedding(fact)).not.toBeNull();
+  });
+});
+describe("legacy confidentiality markers", () => {
+  function legacyRow(input: { type: string; metadata: string; updatedAt: number }): string {
+    const db = (entities as unknown as { db: { run(sql: string, params: unknown[]): void } }).db;
+    const id = crypto.randomUUID();
+    db.run(
+      "INSERT INTO neurons (id, type, content, metadata, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)",
+      [id, input.type, "legacy content", input.metadata, new Date(input.updatedAt).toISOString(), new Date(input.updatedAt).toISOString()],
+    );
+    return id;
+  }
+
+  test("a null-scope legacy row marked private in metadata is neither expired nor embedded", async () => {
+    const db = (entities as unknown as { db: { run(sql: string, params: unknown[]): void } }).db;
+    const legacyPrivate = legacyRow({ type: "fact", metadata: JSON.stringify({ scope: "private" }), updatedAt: NOW - 400 * 86_400_000 });
+    const legacyFact = legacyRow({ type: "fact", metadata: JSON.stringify({ scope: "fact" }), updatedAt: NOW - 400 * 86_400_000 });
+    for (const id of [legacyPrivate, legacyFact]) {
+      db.run(
+        "INSERT INTO embeddings (neuron_id, embedding, model) VALUES (?, ?, ?)",
+        [id, Buffer.from(new Float32Array([0.1, 0.2, 0.3]).buffer), "models/gemini-embedding-2"],
+      );
+    }
+
+    expect(entities.countStaleNeurons(daysAgo(NOW, 180), RETENTION_EXEMPT_SCOPES)).toBe(1);
+    expect(entities.purgeStaleNeurons(daysAgo(NOW, 180), RETENTION_EXEMPT_SCOPES)).toBe(1);
+    expect(entities.getNeuron(legacyPrivate)).not.toBeNull();
+    expect(entities.getNeuron(legacyFact)).toBeNull();
+
+    const report = await runMemoryRetention({ sessionStores: [], memoryStores: [entities], now: NOW });
+    expect(report.embeddings).toBe(1);
+    expect(entities.getEmbedding(legacyPrivate)).toBeNull();
+  });
+
+  test("an unreadable legacy metadata marker holds the row", () => {
+    legacyRow({ type: "fact", metadata: "not json", updatedAt: NOW - 400 * 86_400_000 });
+    expect(entities.countStaleNeurons(daysAgo(NOW, 180), RETENTION_EXEMPT_SCOPES)).toBe(0);
+    expect(entities.purgeStaleNeurons(daysAgo(NOW, 180), RETENTION_EXEMPT_SCOPES)).toBe(0);
+    const db = (entities as unknown as { db: { query(sql: string): { get(): unknown } } }).db;
+    expect(db.query("SELECT COUNT(*) AS c FROM neurons").get()).toEqual({ c: 1 });
+  });
+
+  test("update() does not re-embed a legacy row whose privacy marker lives in metadata", async () => {
+    const raw = entities as unknown as {
+      embeddingsAvailable: boolean;
+      generateEmbedding: (t: string) => Promise<number[]>;
+    };
+    const embedded: string[] = [];
+    raw.embeddingsAvailable = true;
+    raw.generateEmbedding = async (text: string) => { embedded.push(text); return [0.1, 0.2, 0.3]; };
+
+    const legacyPrivate = legacyRow({ type: "fact", metadata: JSON.stringify({ scope: "private" }), updatedAt: NOW });
+    entities.updateNeuron(legacyPrivate, "revised secret");
+    await entities.flushEmbeddings();
+
+    expect(embedded).toEqual([]);
+    expect(entities.getEmbedding(legacyPrivate)).toBeNull();
+  });
+});
+
+describe("preview and isolation", () => {
+  test("a dry-run preview reports the same counts apply would remove, and writes nothing", () => {
+    const session = sessions.createSession("jade", "ui");
+    const turn = sessions.appendTurn(session.id, "user", "old");
+    backdateTurn(turn.id, NOW - 40 * 86_400_000);
+    softDelete(turn.id, NOW - 40 * 86_400_000);
+    const stale = entities.addNeuron("fact", "stale fact");
+    (entities as unknown as { db: { run(sql: string, params: unknown[]): void } }).db
+      .run("UPDATE neurons SET updated_at = ? WHERE id = ?", [new Date(NOW - 400 * 86_400_000).toISOString(), stale]);
+
+    const preview = previewMemoryRetention({ sessionStores: [sessions], memoryStores: [entities], now: NOW });
+    expect(preview).toEqual({ turns: 1, neurons: 1, embeddings: 0, failures: [] });
+    // Nothing was written by the preview.
+    expect(turnCount()).toEqual({ c: 1 });
+    expect(entities.getNeuron(stale)).not.toBeNull();
+  });
+
+  test("read-only stores can count candidates but refuse to write", () => {
+    const session = sessions.createSession("jade", "ui");
+    const turn = sessions.appendTurn(session.id, "user", "old");
+    backdateTurn(turn.id, NOW - 40 * 86_400_000);
+    softDelete(turn.id, NOW - 40 * 86_400_000);
+    sessions.close();
+
+    const readOnly = SessionStore.openReadOnly(join(dir, "sessions.db"));
+    try {
+      expect(readOnly.countDeletedTurns(daysAgo(NOW, 30))).toBe(1);
+    } finally {
+      readOnly.close();
+    }
+  });
+
+  test("one failing store does not stop the sweep, and failures are reported", async () => {
+    const session = sessions.createSession("jade", "ui");
+    const turn = sessions.appendTurn(session.id, "user", "old");
+    backdateTurn(turn.id, NOW - 40 * 86_400_000);
+    softDelete(turn.id, NOW - 40 * 86_400_000);
+
+    const failing = {
+      get path() { return "broken.db"; },
+      purgeDeletedTurns() { throw new Error("database is locked"); },
+      countDeletedTurns() { throw new Error("database is locked"); },
+    } as unknown as SessionStore;
+
+    const report = await runMemoryRetention({
+      sessionStores: [failing, sessions],
+      memoryStores: [],
+      now: NOW,
+    });
+
+    expect(report.turns).toBe(1);
+    expect(report.failures).toEqual([{ kind: "sessions", store: "broken.db", error: "database is locked" }]);
   });
 });

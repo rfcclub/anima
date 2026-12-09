@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { GoogleGenerativeAI, TaskType } from "@google/generative-ai";
 import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope } from "./contract";
 import { configureMemoryWal } from "./sqlite-wal";
-import { mayLeaveMachine } from "./embedding-policy";
+import { isHeldScope } from "./embedding-policy";
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -60,6 +60,24 @@ export class AnimaEntityStore {
   private readonly pendingEmbeddings = new Set<Promise<void>>();
 
   constructor(private readonly dbPath: string) {}
+
+  /** The database this handle is attached to, used to report which store failed. */
+  get path(): string {
+    return this.dbPath;
+  }
+
+  /**
+   * Open an existing database without creating, migrating or writing anything — the
+   * dry-run side of the retention sweep. The schema is assumed present; a database
+   * that is not a memory store fails on the first query and is reported, not migrated.
+   */
+  static openReadOnly(dbPath: string): AnimaEntityStore {
+    const store = new AnimaEntityStore(dbPath);
+    store.db = new Database(dbPath, { readonly: true });
+    store.db.run("PRAGMA busy_timeout=5000");
+    store.db.run("PRAGMA foreign_keys=ON");
+    return store;
+  }
 
   /* ------------------------------------------------------------------ */
   /*  Lifecycle                                                          */
@@ -257,7 +275,7 @@ export class AnimaEntityStore {
     ).run(id, entry.scope, entry.content, entry.scope, tagsJson, entry.source, entry.confidence ?? 0.5, JSON.stringify(metadata), parentIdsJson, constraintsJson, now, now);
 
     // Fire-and-forget embedding generation, only for content allowed to leave the machine
-    if (this.embeddingsAvailable && mayLeaveMachine(entry.scope)) {
+    if (this.embeddingsAvailable && !this.neuronHeld(id)) {
       this.storeEmbedding(id, entry.content).catch((err) => {
         console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
       });
@@ -377,7 +395,7 @@ export class AnimaEntityStore {
     ).run(id, type, content, metaJson, now, now);
 
     // Fire-and-forget embedding generation; `type` is this row's effective scope
-    if (this.embeddingsAvailable && mayLeaveMachine(type)) {
+    if (this.embeddingsAvailable && !this.neuronHeld(id)) {
       this.storeEmbedding(id, content).catch((err) => {
         console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
       });
@@ -402,7 +420,7 @@ export class AnimaEntityStore {
     this.stmt(
       "INSERT INTO neurons (id, type, content, scope, tags, source, confidence, metadata, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     ).run(id, n.type, n.content, n.scope, JSON.stringify(n.tags), n.source, n.confidence, JSON.stringify(n.metadata), now, now);
-    if (this.embeddingsAvailable && mayLeaveMachine(n.scope)) {
+    if (this.embeddingsAvailable && !this.neuronHeld(id)) {
       const pending: Promise<void> = this.storeEmbedding(id, n.content)
         .catch((err) => {
           console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
@@ -454,7 +472,7 @@ export class AnimaEntityStore {
       "UPDATE neurons SET content = ?, metadata = ?, updated_at = ?, confidence = COALESCE(?, confidence) WHERE id = ?",
     ).run(newContent, newMeta, now, confidence ?? null, id);
 
-    if (content && this.embeddingsAvailable && mayLeaveMachine(this.neuronScope(id))) {
+    if (content && this.embeddingsAvailable && !this.neuronHeld(id)) {
       this.storeEmbedding(id, content).catch((err) => {
         console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
       });
@@ -667,35 +685,81 @@ export class AnimaEntityStore {
   }
 
   /**
-   * Expire neurons not updated since `cutoffIso`, except those in an exempt scope.
-   * Synapses and embeddings go with them: both cascade from `neurons` through a
-   * foreign key, so one delete keeps the graph consistent.
+   * Every neuron not updated since `cutoffIso`, with the scope markers a
+   * confidentiality decision needs. Used by both the preview and the purge, so
+   * the two cannot drift apart.
    */
-  purgeStaleNeurons(cutoffIso: string, exemptScopes: readonly string[] = []): number {
-    const placeholders = exemptScopes.map(() => "?").join(", ");
-    const where = `updated_at < ?${exemptScopes.length > 0 ? ` AND COALESCE(scope, type) NOT IN (${placeholders})` : ""}`;
-    const params = [cutoffIso, ...exemptScopes] as SQLQueryBindings[];
-    // Count before deleting: the FTS sync trigger's own writes are part of `changes`.
-    const matching = (this.stmt(`SELECT COUNT(*) AS c FROM neurons WHERE ${where}`).get(...params) as { c: number }).c;
-    if (matching > 0) this.db.run(`DELETE FROM neurons WHERE ${where}`, params);
-    return matching;
+  private staleNeuronRows(cutoffIso: string): Array<Row & { id: string }> {
+    return this.stmt("SELECT id, scope, type, metadata FROM neurons WHERE updated_at < ?").all(
+      cutoffIso,
+    ) as Array<Row & { id: string }>;
+  }
+
+  /** The stale neurons a purge would remove: confidential rows are never expired. */
+  private purgeableNeuronIds(cutoffIso: string, exemptScopes: readonly string[]): string[] {
+    return this.staleNeuronRows(cutoffIso)
+      .filter((row) => !isHeldScope(row, exemptScopes))
+      .map((row) => row.id);
+  }
+
+  /** How many neurons `purgeStaleNeurons` would remove, without removing them. */
+  countStaleNeurons(cutoffIso: string, exemptScopes: readonly string[] = []): number {
+    return this.purgeableNeuronIds(cutoffIso, exemptScopes).length;
   }
 
   /**
-   * Drop embeddings already stored for neurons in a scope that may not leave the
-   * machine. Rows written before the policy existed, or by a caller that bypassed
-   * it, are the reason this sweep exists rather than trusting write-time checks.
+   * Expire neurons not updated since `cutoffIso`, except those held by a
+   * confidentiality marker. Synapses and embeddings go with them: both cascade
+   * from `neurons` through a foreign key, so one delete keeps the graph
+   * consistent.
    */
+  purgeStaleNeurons(cutoffIso: string, exemptScopes: readonly string[] = []): number {
+    const ids = this.purgeableNeuronIds(cutoffIso, exemptScopes);
+    for (const chunk of chunkIds(ids)) {
+      this.db.run(`DELETE FROM neurons WHERE id IN (${chunk.map(() => "?").join(", ")})`, chunk);
+    }
+    return ids.length;
+  }
+
+  /**
+   * The embeddings stored for neurons that must be held — rows written before
+   * the policy existed, or by a caller that bypassed it. This is why the sweep
+   * exists rather than trusting write-time checks.
+   */
+  private disallowedEmbeddingRows(disallowedScopes: readonly string[]): Array<Row & { neuron_id: string }> {
+    // A memory database written before embeddings existed has no table to sweep.
+    if (!this.hasTable("embeddings")) return [];
+    const rows = this.stmt(
+      `SELECT e.neuron_id AS neuron_id, n.scope AS scope, n.type AS type, n.metadata AS metadata
+         FROM embeddings e JOIN neurons n ON n.id = e.neuron_id`,
+    ).all() as Array<Row & { neuron_id: string }>;
+    return rows.filter((row) => isHeldScope(row, disallowedScopes));
+  }
+
+  /** Whether this database has `name`; a read-only preview must not create it to find out. */
+  private hasTable(name: string): boolean {
+    return this.db
+      .query("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(name) !== null;
+  }
+
+  /** How many stored embeddings `purgeDisallowedEmbeddings` would remove, without removing them. */
+  countDisallowedEmbeddings(disallowedScopes: readonly string[]): number {
+    return this.disallowedEmbeddingRows(disallowedScopes).length;
+  }
+
+  /** Drop embeddings already stored for neurons that must be held. */
   purgeDisallowedEmbeddings(disallowedScopes: readonly string[]): number {
     if (disallowedScopes.length === 0) return 0;
-    const placeholders = disallowedScopes.map(() => "?").join(", ");
-    const result = this.db.run(
-      `DELETE FROM embeddings WHERE neuron_id IN (
-         SELECT id FROM neurons WHERE COALESCE(scope, type) IN (${placeholders})
-       )`,
-      disallowedScopes as SQLQueryBindings[],
-    );
-    return result.changes;
+    const ids = [...new Set(this.disallowedEmbeddingRows(disallowedScopes).map((row) => row.neuron_id))];
+    let removed = 0;
+    for (const chunk of chunkIds(ids)) {
+      removed += this.db.run(
+        `DELETE FROM embeddings WHERE neuron_id IN (${chunk.map(() => "?").join(", ")})`,
+        chunk,
+      ).changes;
+    }
+    return removed;
   }
 
   invalidateBySource(source: string): number {
@@ -881,11 +945,16 @@ export class AnimaEntityStore {
     };
   }
 
-  /** The effective scope of a stored neuron: the `scope` column, falling back to `type`. */
-  private neuronScope(id: string): string | null {
-    const row = this.stmt("SELECT COALESCE(scope, type) AS scope FROM neurons WHERE id = ?").get(id) as
-      { scope: string | null } | undefined;
-    return row?.scope ?? null;
+  /**
+   * Whether a stored row must be held: any of its scope markers is locked, or its
+   * metadata cannot be classified. Checked before an update re-embeds content, so a
+   * legacy row whose privacy lives in `metadata.scope` is not disclosed.
+   */
+  private neuronHeld(id: string): boolean {
+    const row = this.stmt("SELECT scope, type, metadata FROM neurons WHERE id = ?").get(id) as
+      | { scope: string | null; type: string; metadata: string }
+      | undefined;
+    return row ? isHeldScope(row) : true;
   }
 
   private mapNeuron(row: Row): Neuron {
@@ -893,7 +962,7 @@ export class AnimaEntityStore {
       id: row.id as string,
       type: row.type as string,
       content: row.content as string,
-      metadata: JSON.parse((row.metadata as string) || "{}"),
+      metadata: parseMeta(row.metadata as string | undefined),
       accessCount: row.access_count as number,
       createdAt: row.created_at as string,
       updatedAt: row.updated_at as string,
@@ -917,6 +986,15 @@ export class AnimaEntityStore {
 /* ------------------------------------------------------------------ */
 
 type Row = Record<string, unknown>;
+
+/** SQLite caps bound parameters per statement; a big sweep is deleted in batches. */
+const DELETE_BATCH_SIZE = 500;
+
+function chunkIds(ids: readonly string[]): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += DELETE_BATCH_SIZE) chunks.push(ids.slice(i, i + DELETE_BATCH_SIZE));
+  return chunks;
+}
 
 function parseMeta(raw: string | undefined): Record<string, unknown> {
   if (!raw) return {};

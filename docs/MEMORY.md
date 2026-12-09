@@ -86,20 +86,42 @@ A soft-deleted turn is already invisible to every read path, so purging it chang
 reader can see; it only stops the table growing. A turn still referenced by a shared utterance or
 by a branch fork point is kept, and a purged turn's narrative choices go with it.
 
+The clock starts at the tombstone (`turns.deleted_at`), not at the turn's creation (`ts`). Every
+soft-delete path — compaction, branch deletion, windowed deletion — records `deleted_at`, so a turn
+written a year ago and compacted today still has the full 30 days to be recovered. Rows tombstoned
+before `deleted_at` existed are backfilled with the migration time and therefore also wait out a
+full grace period; a row whose tombstone date is unknown is never purged until it is set.
+
 Expiring a neuron deletes its synapses and its embedding through the existing foreign keys.
+
+`--apply` is the only mode that writes. Without it the script opens every database read-only (no
+WAL switch, no schema creation, no migration) and reports the same candidate counts the apply path
+would remove, using the same predicates. One busy or unreadable database does not stop the sweep:
+each store is attempted, every failure is listed in `failures`, and the process exits nonzero when
+any store failed.
 
 ## What may leave the machine
 
 Neurons in the `identity`, `private` and `heartwood` scopes are never sent to an embedding
-provider. That decision lives in one place (`src/memory/embedding-policy.ts`,
-`mayLeaveMachine`) instead of at each call site, and it is the same set that cartridges cannot
-write and retention never expires: content an agent cannot rebuild is also content that cannot be
-re-derived once disclosed. Every other scope, and rows written before scoping existed, may be
-embedded.
+provider. That decision lives in one place (`src/memory/embedding-policy.ts`), and it is the same
+set that cartridges cannot write and retention never expires: content an agent cannot rebuild is
+also content that cannot be re-derived once disclosed. Every other scope may be embedded.
+
+A stored row is classified by every marker it carries, not one: the `scope` column, the legacy
+`type` column, and `metadata.scope`/`metadata._scope` (the form older exports use). One locked
+marker in any field wins, so a restored legacy record with `scope IS NULL` and
+`metadata.scope = "private"` is treated as locked. A row whose metadata cannot be parsed is held
+too: an unclassified row is neither disclosed nor deleted.
 
 Write-time is not enough on its own: `purgeDisallowedEmbeddings` removes embeddings already stored
-for a locked scope, so a row embedded by an older build or by a caller that bypassed the check does
+for a held scope, so a row embedded by an older build or by a caller that bypassed the check does
 not stay behind.
+
+**Limits of this guard.** It covers neuron *writes* (`remember`, `addNeuron`, `addNeuronRecord`,
+`updateNeuron`) and the retention sweep. It does not wrap the remote helpers themselves:
+`search()` sends a caller-supplied query, and `generateEmbedding`/`generateEmbeddings` embed whatever
+they are handed. A caller that pipes stored neuron content into those helpers bypasses the policy —
+resolve the row with `isHeldScope` first, or do not send it.
 
 ## Context Branching
 

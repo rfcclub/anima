@@ -68,9 +68,19 @@ export class SessionStore {
     }
   }
 
-  constructor(dbPath: string = DEFAULT_DB_PATH, preparedDb?: Database) {
+  constructor(
+    dbPath: string = DEFAULT_DB_PATH,
+    preparedDb?: Database,
+    options: { readOnly?: boolean } = {},
+  ) {
     const dir = dirname(dbPath);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    if (options.readOnly) {
+      // A preview must not create, migrate or switch journal mode on the database it inspects.
+      this.db = preparedDb ?? new Database(dbPath, { readonly: true });
+      this.db.run("PRAGMA busy_timeout=5000");
+      return;
+    }
     this.db = preparedDb ?? new Database(dbPath);
     if (!preparedDb) {
       this.db.run("PRAGMA busy_timeout=5000");
@@ -95,7 +105,8 @@ export class SessionStore {
         role       TEXT NOT NULL CHECK(role IN ('user','assistant')),
         content    TEXT NOT NULL,
         ts         TEXT NOT NULL,
-        deleted    INTEGER NOT NULL DEFAULT 0
+        deleted    INTEGER NOT NULL DEFAULT 0,
+        deleted_at TEXT
       )
     `);
 
@@ -125,6 +136,17 @@ export class SessionStore {
     } catch {
       // Column already exists on upgraded databases.
     }
+    // `deleted_at` is when a turn was tombstoned, which is not its `ts` (creation). Rows tombstoned
+    // before this column existed have no known deletion time: they get the migration time, so an old
+    // turn compacted long ago still waits out the full grace period instead of expiring immediately.
+    try {
+      this.db.run("ALTER TABLE turns ADD COLUMN deleted_at TEXT");
+    } catch {
+      // Column already exists on upgraded databases.
+    }
+    // A tombstone with no recorded deletion time is treated as "deleted now": withholding the
+    // purge from it for a full grace period is the conservative reading of an unknown date.
+    this.db.run("UPDATE turns SET deleted_at = ? WHERE deleted = 1 AND deleted_at IS NULL", [new Date().toISOString()]);
     try {
       this.db.run("ALTER TABLE sessions ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0");
     } catch {
@@ -262,6 +284,19 @@ export class SessionStore {
     const checkpointColumns = this.db.query("PRAGMA table_info(run_checkpoints)").all() as Array<{ name: string }>;
     if (!checkpointColumns.some((column) => column.name === "work_id")) this.db.run("ALTER TABLE run_checkpoints ADD COLUMN work_id TEXT");
     this.db.run("CREATE INDEX IF NOT EXISTS idx_run_checkpoints_work ON run_checkpoints(work_id, created_at)");
+  }
+
+  /** The database this handle is attached to, used to report which store failed. */
+  get path(): string {
+    return this.db.filename ?? "unknown";
+  }
+
+  /**
+   * Open an existing database without creating, migrating or writing anything — the
+   * dry-run side of the retention sweep.
+   */
+  static openReadOnly(dbPath: string): SessionStore {
+    return new SessionStore(dbPath, undefined, { readOnly: true });
   }
 
   static async open(dbPath: string = DEFAULT_DB_PATH): Promise<SessionStore> {
@@ -680,7 +715,7 @@ export class SessionStore {
       throw new Error(`cannot delete branch with descendants: ${names}`);
     }
 
-    this.db.run("UPDATE turns SET deleted = 1 WHERE branch_id = ?", [branchId]);
+    this.db.run("UPDATE turns SET deleted = 1, deleted_at = ? WHERE branch_id = ? AND deleted = 0", [new Date().toISOString(), branchId]);
     this.db.run("UPDATE turns SET branch_id = NULL WHERE branch_id = ?", [branchId]);
     this.db.run("DELETE FROM branches WHERE id = ?", [branchId]);
   }
@@ -737,7 +772,10 @@ export class SessionStore {
     if (deleteCount === 0) return 0;
 
     const ids = rows.slice(0, deleteCount).map((row) => row.id);
-    this.db.run(`UPDATE turns SET deleted = 1 WHERE id IN (${ids.map(() => "?").join(", ")})`, ids);
+    this.db.run(
+      `UPDATE turns SET deleted = 1, deleted_at = ? WHERE id IN (${ids.map(() => "?").join(", ")})`,
+      [new Date().toISOString(), ...ids],
+    );
     return ids.length;
   }
 
@@ -768,15 +806,18 @@ export class SessionStore {
         [input.sessionId, input.summary, input.coversThroughTurn, current + 1, new Date().toISOString()],
       );
       this.db.run(
-        "UPDATE turns SET deleted = 1 WHERE session_id = ? AND deleted = 0 AND id IN (SELECT value FROM json_each(?))",
-        [input.sessionId, JSON.stringify(input.turnIds)],
+        "UPDATE turns SET deleted = 1, deleted_at = ? WHERE session_id = ? AND deleted = 0 AND id IN (SELECT value FROM json_each(?))",
+        [new Date().toISOString(), input.sessionId, JSON.stringify(input.turnIds)],
       );
       return true;
     });
   }
 
   softDeleteTurns(sessionId: string, olderThanTurnId: number): number {
-    const result = this.db.run("UPDATE turns SET deleted = 1 WHERE session_id = ? AND id < ? AND deleted = 0", [sessionId, olderThanTurnId]);
+    const result = this.db.run(
+      "UPDATE turns SET deleted = 1, deleted_at = ? WHERE session_id = ? AND id < ? AND deleted = 0",
+      [new Date().toISOString(), sessionId, olderThanTurnId],
+    );
     return result.changes;
   }
 
@@ -785,20 +826,39 @@ export class SessionStore {
   }
 
   /**
-   * Hard-delete soft-deleted turns older than `cutoffIso`, returning how many rows went.
+   * Soft-deleted turns whose tombstone is older than `cutoffIso` and that nothing still
+   * references. The one predicate behind both the preview and the purge, so a dry run cannot
+   * report a different set than an apply would delete.
    *
    * A soft-deleted turn is already invisible to every read path, so the row only grows the
    * table — but three things can still point at one: a narrative choice (deleted with its
    * turn), a shared utterance, and a branch fork point. Rows the last two still reference are
    * kept: dropping them would break the reference or silently rewrite a branch's history.
+   *
+   * The cutoff compares `deleted_at`, not `ts`: a turn written a year ago but compacted
+   * yesterday has only been recoverable for a day. Rows tombstoned before `deleted_at` existed
+   * were backfilled at migration time, so they keep a full grace period.
    */
+  private purgeableTurnIds(cutoffIso: string): string {
+    return `
+      SELECT id FROM turns
+      WHERE deleted = 1 AND deleted_at IS NOT NULL AND deleted_at < ?
+        AND id NOT IN (SELECT turn_id FROM shared_utterances)
+        AND id NOT IN (SELECT fork_from_turn_id FROM branches WHERE fork_from_turn_id IS NOT NULL)`;
+  }
+
+  /** How many turns `purgeDeletedTurns` would hard-delete, without deleting them. */
+  countDeletedTurns(cutoffIso: string): number {
+    const row = this.db
+      .query(`SELECT COUNT(*) AS c FROM (${this.purgeableTurnIds(cutoffIso)})`)
+      .get(cutoffIso) as { c: number };
+    return row.c;
+  }
+
+  /** Hard-delete soft-deleted turns whose tombstone is older than `cutoffIso`, returning how many went. */
   purgeDeletedTurns(cutoffIso: string): number {
     return this.transaction(() => {
-      const purgeable = `
-        SELECT id FROM turns
-        WHERE deleted = 1 AND ts < ?
-          AND id NOT IN (SELECT turn_id FROM shared_utterances)
-          AND id NOT IN (SELECT fork_from_turn_id FROM branches WHERE fork_from_turn_id IS NOT NULL)`;
+      const purgeable = this.purgeableTurnIds(cutoffIso);
       this.db.run(`DELETE FROM narrative_choices WHERE turn_id IN (${purgeable})`, [cutoffIso]);
       return this.db.run(`DELETE FROM turns WHERE id IN (${purgeable})`, [cutoffIso]).changes;
     });

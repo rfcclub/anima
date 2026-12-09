@@ -13,10 +13,22 @@ export {
   DEFAULT_RETENTION,
   RETENTION_EXEMPT_SCOPES,
   daysAgo,
+  previewMemoryRetention,
   runMemoryRetention,
 } from "./retention";
-export type { RetentionPolicy, RetentionReport, RunRetentionOptions } from "./retention";
-export { NO_EGRESS_SCOPES, mayLeaveMachine } from "./embedding-policy";
+export type {
+  RetentionFailure,
+  RetentionPolicy,
+  RetentionReport,
+  RunRetentionOptions,
+} from "./retention";
+export {
+  NO_EGRESS_SCOPES,
+  isHeldScope,
+  mayLeaveMachine,
+  storedScopeMarkers,
+} from "./embedding-policy";
+export type { ResolvedScopeMarkers, StoredScopeMarkers } from "./embedding-policy";
 
 // Cross-session memory contracts
 export type {

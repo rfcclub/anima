@@ -4,9 +4,15 @@
  *
  * Run: bun scripts/memory-retention.ts [--apply]
  *
- * Dry run by default: prints what would be purged, writes nothing. Run it from a
- * cron/timer next to `rotate-sessions.ts`; it is not started by the server, so a
- * running server is never holding these deletes mid-turn.
+ * Dry run by default: it opens every database read-only (no WAL switch, no schema
+ * creation, no migration) and prints what would be purged, using the same
+ * predicates the apply path uses. Run it from a cron/timer next to
+ * `rotate-sessions.ts`; it is not started by the server, so a running server is
+ * never holding these deletes mid-turn.
+ *
+ * One busy or unreadable database does not stop the sweep: every store is
+ * attempted, each failure is reported, and the process exits nonzero at the end
+ * when any store failed.
  *
  * Policy defaults live in `src/memory/retention.ts`; the two day counts can be
  * overridden with ANIMA_MEMORY_DELETED_TURN_DAYS and ANIMA_MEMORY_NEURON_DAYS.
@@ -19,9 +25,10 @@ import { AnimaEntityStore } from "../src/memory/anima-entity-store";
 import { SessionStore } from "../src/memory/session-store";
 import {
   DEFAULT_RETENTION,
-  RETENTION_EXEMPT_SCOPES,
-  daysAgo,
+  type RetentionFailure,
   type RetentionPolicy,
+  previewMemoryRetention,
+  runMemoryRetention,
 } from "../src/memory/retention";
 
 function dayCount(raw: string | undefined, fallback: number): number {
@@ -51,41 +58,60 @@ const policy: RetentionPolicy = {
   neuronDays: dayCount(Bun.env.ANIMA_MEMORY_NEURON_DAYS, DEFAULT_RETENTION.neuronDays),
 };
 const now = Date.now();
-const turnCutoff = daysAgo(now, policy.deletedTurnDays);
-const neuronCutoff = daysAgo(now, policy.neuronDays);
 
 const { sessions, memories } = databasePaths();
-const report = { turns: 0, neurons: 0, embeddings: 0 };
+
+/** Open every store the mode allows, keeping the ones that opened. Failures are recorded. */
+const failures: RetentionFailure[] = [];
+const sessionStores: SessionStore[] = [];
+const memoryStores: AnimaEntityStore[] = [];
 
 for (const path of sessions) {
-  const store = new SessionStore(path);
   try {
-    if (apply) report.turns += store.purgeDeletedTurns(turnCutoff);
-  } finally {
-    store.close();
+    sessionStores.push(apply ? new SessionStore(path) : SessionStore.openReadOnly(path));
+  } catch (error) {
+    failures.push({ kind: "sessions", store: path, error: error instanceof Error ? error.message : String(error) });
   }
 }
 
 for (const path of memories) {
-  const store = new AnimaEntityStore(path);
-  await store.initialize();
   try {
     if (apply) {
-      report.neurons += store.purgeStaleNeurons(neuronCutoff, RETENTION_EXEMPT_SCOPES);
-      report.embeddings += store.purgeDisallowedEmbeddings(RETENTION_EXEMPT_SCOPES);
+      const store = new AnimaEntityStore(path);
+      await store.initialize();
+      memoryStores.push(store);
+    } else {
+      memoryStores.push(AnimaEntityStore.openReadOnly(path));
     }
-  } finally {
-    store.close();
+  } catch (error) {
+    failures.push({ kind: "memory", store: path, error: error instanceof Error ? error.message : String(error) });
   }
 }
 
-console.log(JSON.stringify({
-  level: "info",
-  msg: apply ? "memory-retention: applied" : "memory-retention: dry run (pass --apply to write)",
-  policy,
-  turnCutoff,
-  neuronCutoff,
-  sessionDatabases: sessions.length,
-  memoryDatabases: memories.length,
-  ...report,
-}));
+try {
+  const options = { sessionStores, memoryStores, now, policy };
+  const result = apply ? await runMemoryRetention(options) : previewMemoryRetention(options);
+  const allFailures = [...failures, ...result.failures];
+
+  console.log(JSON.stringify({
+    level: allFailures.length > 0 ? "error" : "info",
+    msg: apply ? "memory-retention: applied" : "memory-retention: dry run (pass --apply to write)",
+    policy,
+    sessionDatabases: sessions.length,
+    memoryDatabases: memories.length,
+    turns: result.turns,
+    neurons: result.neurons,
+    embeddings: result.embeddings,
+    failedStores: allFailures.length,
+    failures: allFailures,
+  }));
+
+  if (allFailures.length > 0) process.exitCode = 1;
+} finally {
+  for (const store of sessionStores) {
+    try { store.close(); } catch { /* already closed */ }
+  }
+  for (const store of memoryStores) {
+    try { store.close(); } catch { /* already closed */ }
+  }
+}
