@@ -130,6 +130,50 @@ export function frameIngress(text: string, decision: IngressTrustDecision): stri
   return `${header}\n${quoted}${text}`;
 }
 
+/**
+ * The receipt of an action that was actually performed, bound to the inbound message
+ * and authenticated sender that authorized it. The trust decision classifies the turn;
+ * this receipt names the specific message behind a performed action.
+ */
+export interface ChannelActionReceipt {
+  type: "channel_action";
+  channel: IngressChannel;
+  /** What was performed, e.g. "/leave" or "callback:model:reset". */
+  action: string;
+  /** Channel id of the message the action came from: the typed command or the keyboard's message. */
+  messageId: string;
+  /** Authenticated sender id of the message, from channel metadata. */
+  senderId: string;
+  /** The button press itself, when the action came from an inline keyboard. */
+  callbackId?: string;
+}
+
+/**
+ * Build the receipt for a performed action. It exists only for an owner decision that
+ * names a verified sender and an inbound message id: with no authorizing message there is
+ * nothing to bind the action to, so no receipt is written rather than one that vouches
+ * for nothing.
+ */
+export function channelActionReceipt(
+  channel: IngressChannel,
+  action: string,
+  authorizer: { decision?: IngressTrustDecision; messageId?: string; callbackId?: string },
+): ChannelActionReceipt | undefined {
+  const decision = authorizer.decision;
+  if (decision?.trust !== "owner") return undefined;
+  const messageId = nonEmpty(authorizer.messageId);
+  if (messageId === undefined) return undefined;
+  const callbackId = nonEmpty(authorizer.callbackId);
+  return {
+    type: "channel_action",
+    channel,
+    action,
+    messageId,
+    senderId: decision.senderId,
+    ...(callbackId === undefined ? {} : { callbackId }),
+  };
+}
+
 /** Owner allowlist from configuration: numeric ids only, blanks and junk ignored. */
 export function parseOwnerSenderIds(raw: string | undefined): string[] {
   if (!raw) return [];

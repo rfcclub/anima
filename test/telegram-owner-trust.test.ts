@@ -7,6 +7,7 @@ import { TelegramChannel } from "../src/channels/telegram";
 import { SessionLifecycle } from "../src/session/lifecycle";
 import type { Store } from "../src/memory/jsonl-store";
 import {
+  channelActionReceipt,
   classifyIngress,
   frameIngress,
   parseOwnerSenderIds,
@@ -249,4 +250,53 @@ test("quoted text cannot forge the end-of-quote marker to pose as the verified s
   expect(closingLines).toHaveLength(1);
   expect(lines.indexOf(closingLines[0]!)).toBe(lines.length - 2);
   expect(lines[lines.length - 1]).toBe("summarise the above");
+});
+
+test("an action receipt exists only for an owner decision that names an authorizing message", () => {
+  const owner = classifyIngress({ channel: "telegram", senderId: OWNER, ownerSenderIds: [OWNER], addressedTo: true });
+  expect(channelActionReceipt("telegram", "/who", { decision: owner, messageId: "6000" }))
+    .toEqual({ type: "channel_action", channel: "telegram", action: "/who", messageId: "6000", senderId: OWNER });
+  // No authorizing message, no verified owner, or no decision at all: nothing to bind the action to.
+  expect(channelActionReceipt("telegram", "/who", { decision: owner })).toBeUndefined();
+  expect(channelActionReceipt("telegram", "/who", { decision: undefined, messageId: "6000" })).toBeUndefined();
+  const stranger = classifyIngress({ channel: "telegram", senderId: STRANGER, ownerSenderIds: [OWNER], addressedTo: true });
+  expect(channelActionReceipt("telegram", "/who", { decision: stranger, messageId: "6000" })).toBeUndefined();
+});
+
+test("a performed command writes an action receipt naming the authorizing message and sender", async () => {
+  const f = withSession("tg-action-cmd", [OWNER]);
+  try {
+    f.session.participants.add("bruno");
+    const result = await f.session.process("/who", OWNER, { messageId: "6000" });
+    expect(result.reply).toBe("bruno");
+    const receipt = f.logs.find((entry) => (entry.fields as { type?: string } | undefined)?.type === "channel_action");
+    expect(receipt?.fields).toMatchObject({
+      type: "channel_action",
+      channel: "telegram",
+      action: "/who",
+      messageId: "6000",
+      senderId: OWNER,
+    });
+  } finally { await f.cleanup(); }
+});
+
+test("no action receipt is written for a refused command or when there is no authorizing message", async () => {
+  const f = withSession("tg-action-refused", [OWNER]);
+  try {
+    f.session.participants.add("bruno");
+    // A stranger's command is refused before it runs.
+    await f.session.process("/who", STRANGER, { messageId: "6001" });
+    // The owner's command runs, but no inbound message id can be named as its authorizer.
+    await f.session.process("/who", OWNER);
+    expect(f.logs.some((entry) => (entry.fields as { type?: string } | undefined)?.type === "channel_action")).toBe(false);
+  } finally { await f.cleanup(); }
+});
+
+test("with trust mode off a performed command writes no action receipt, as before", async () => {
+  const f = withSession("tg-action-off", []);
+  try {
+    f.session.participants.add("bruno");
+    await f.session.process("/who", OWNER, { messageId: "6002" });
+    expect(f.logs.some((entry) => (entry.fields as { type?: string } | undefined)?.type === "channel_action")).toBe(false);
+  } finally { await f.cleanup(); }
 });

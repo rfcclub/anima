@@ -3,7 +3,13 @@ import type { MemoryAdapter } from "../memory/adapter";
 import type { SessionStore } from "../memory/session-store";
 import type { ThreadStore } from "../memory/thread-store";
 import { TelegramSessionStore, type TelegramSessionChannel, type TelegramSessionOptions } from "./telegram-session";
-import { classifyIngress, parseOwnerSenderIds, type IngressContentOrigin } from "./ingress-trust";
+import {
+  channelActionReceipt,
+  classifyIngress,
+  parseOwnerSenderIds,
+  type IngressContentOrigin,
+  type IngressTrustDecision,
+} from "./ingress-trust";
 import type { IngressEnvelope } from "./telegram-session";
 
 const TELEGRAM_API = "https://api.telegram.org";
@@ -438,28 +444,67 @@ export class TelegramGateway {
   /**
    * A callback query is the presser's own action: its sender is `cq.from`, never the
    * message the keyboard sits on. A forwarded message underneath does not make the press
-   * forwarded, and only an allowlisted presser may act while trust mode is on.
+   * forwarded, and only an allowlisted presser may act while trust mode is on. The trust
+   * decision travels back to the caller so a performed press can be receipted against the
+   * presser and the message the keyboard sits on.
    */
-  private callbackRefusal(cq: NonNullable<TelegramUpdate["callback_query"]>): string | undefined {
-    const ownerSenderIds = this.sessionOptions.ownerSenderIds ?? [];
-    if (ownerSenderIds.length === 0) return undefined;
+  private callbackGate(cq: NonNullable<TelegramUpdate["callback_query"]>): {
+    refusal?: string;
+    decision?: IngressTrustDecision;
+    senderId: string;
+    messageId: string;
+    callbackId: string;
+    /** The message id a receipt may name: absent when the press carries no message. */
+    receiptMessageId?: string;
+  } {
     const senderId = String(cq.from?.id ?? "");
+    const messageId = cq.message?.message_id === undefined ? "(none)" : String(cq.message.message_id);
+    const receiptMessageId = cq.message?.message_id === undefined ? undefined : messageId;
+    const callbackId = cq.id;
+    const ownerSenderIds = this.sessionOptions.ownerSenderIds ?? [];
+    if (ownerSenderIds.length === 0) return { senderId, messageId, callbackId, receiptMessageId };
     const decision = classifyIngress({
       channel: "telegram",
       senderId,
       ownerSenderIds,
       addressedTo: true,
     });
-    if (decision.trust === "owner") return undefined;
+    if (decision.trust === "owner") return { decision, senderId, messageId, callbackId, receiptMessageId };
     this.log("info", "channel callback refused for untrusted sender", {
       type: "channel_callback_refused",
       channel: "telegram",
       chatId: String(cq.message?.chat.id ?? ""),
-      messageId: String(cq.message?.message_id ?? "(none)"),
+      messageId,
       senderId: senderId || "(none)",
       reason: decision.reason,
     });
-    return "This sender is not on the owner allowlist, so channel buttons are not available.";
+    return {
+      decision,
+      senderId,
+      messageId,
+      callbackId,
+      receiptMessageId,
+      refusal: "This sender is not on the owner allowlist, so channel buttons are not available.",
+    };
+  }
+
+  /**
+   * Receipt of a performed callback action: which message, from which authenticated sender,
+   * authorized it. Written only after the action ran and only for an owner decision with a
+   * message id, so the receipt never vouches for an action nothing can be pointed at.
+   */
+  private logActionReceipt(
+    action: string,
+    gate: { decision?: IngressTrustDecision; receiptMessageId?: string; callbackId?: string },
+    chatId: string,
+  ): void {
+    const receipt = channelActionReceipt("telegram", action, {
+      decision: gate.decision,
+      messageId: gate.receiptMessageId,
+      callbackId: gate.callbackId,
+    });
+    if (receipt === undefined) return;
+    this.log("info", "channel action receipt", { ...receipt, chatId });
   }
 
   /** Handle an incoming callback_query (inline keyboard button press). */
@@ -472,9 +517,9 @@ export class TelegramGateway {
       return;
     }
 
-    const refusal = this.callbackRefusal(cq);
-    if (refusal !== undefined) {
-      await this.answerCallbackQuery(cq.id, refusal);
+    const gate = this.callbackGate(cq);
+    if (gate.refusal !== undefined) {
+      await this.answerCallbackQuery(cq.id, gate.refusal);
       return;
     }
 
@@ -483,6 +528,11 @@ export class TelegramGateway {
       if (!result) {
         await this.answerCallbackQuery(cq.id);
         return;
+      }
+      // Only a press that performed an action writes a receipt: paging a keyboard changes
+      // nothing, and refused presses and trust mode off never reach here.
+      if (result.action !== undefined) {
+        this.logActionReceipt(result.action, gate, chatId);
       }
       await this.answerCallbackQuery(cq.id, result.answerText);
       if (result.editKeyboard !== undefined && messageId) {
