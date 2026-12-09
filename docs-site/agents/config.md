@@ -130,7 +130,8 @@ boot:
 | `crossSessionBootstrap` | boolean | Load bootstrap memories at boot and enable the per-agent memory store |
 | `recallScope` | `full`, `pin`, `none` | Per-turn recall scope |
 | `dedicatedStore` | `{ agent, dbPath }` | Route this agent's episodic memory to a dedicated backend database instead of `~/.anima/agents/<agent>/memory.db`. `agent` is the row owner, `dbPath` the database file (`~/` expands). No dual-write, no fallback. See [Memory](../substrate/memory.md) |
-| `hindsightBank` | `anima-<agent>` | Opts this agent into Hindsight: her reflections and review verdicts are also retained to that bank, and (later) recalled beside the normal adapter. Absent means no network call at all. Must name her own bank, never another agent's and never `coding-agent::<repo>`. See [Agent banks](../../docs/hindsight-agent-banks.md) |
+| `hindsightBank` | `anima-<agent>` | The Hindsight bank this agent recalls beside the normal adapter. Recall only: alone it writes nothing. Absent means no Hindsight leg at all. See [Agent banks](../../docs/hindsight-agent-banks.md) |
+| `hindsightRetain` | boolean | Opts this agent into outbound retaining: her restructured reflection conclusions and review verdicts are written to `hindsightBank`, which must be exactly her own `anima-<agent>`. Default off; a room that sets only `hindsightBank` makes no write. See [Agent banks](../../docs/hindsight-agent-banks.md) |
 | `hindsightTimeoutMs`, `hindsightTopK` | number | Deadline for one Hindsight call (default `6000`) and the rows the recall leg may add beyond `topK` (default `2`) |
 
 ## mcp
