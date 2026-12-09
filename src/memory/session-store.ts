@@ -12,6 +12,10 @@ import type {
 import { randomUUID } from "node:crypto";
 import type { NewRunCheckpoint, RunCheckpoint, RunCheckpointStatus } from "../agents/run-checkpoint";
 import { configureMemoryWal } from "./sqlite-wal";
+import { addColumnIfMissing, applyMigrations } from "./schema-version";
+
+/** Current on-disk schema version for sessions.db (see `schema-version.ts`). */
+const SCHEMA_VERSION = 1;
 
 // Match the CLI's session path so background consumers see the same sessions.
 const DEFAULT_DB_PATH = process.env.ANIMA_SESSIONS_DB
@@ -78,6 +82,19 @@ export class SessionStore {
     }
     this.db.run("PRAGMA foreign_keys=ON");
 
+    applyMigrations(this.db, {
+      dbPath,
+      version: SCHEMA_VERSION,
+      migrate: () => this.migrateSchema(),
+    });
+  }
+
+  /**
+   * Create or upgrade the schema. Every statement is idempotent so a database
+   * from before versioning (version 0) migrates in place; the whole body runs
+   * in one transaction (see `applyMigrations`).
+   */
+  private migrateSchema(): void {
     this.db.run(`
       CREATE TABLE IF NOT EXISTS sessions (
         id      TEXT PRIMARY KEY,
@@ -110,37 +127,14 @@ export class SessionStore {
         UNIQUE(session_id, name)
       )
     `);
-    try {
-      this.db.run("ALTER TABLE turns ADD COLUMN branch_id INTEGER REFERENCES branches(id)");
-    } catch {
-      // Column already exists on upgraded databases.
-    }
-    try {
-      this.db.run("ALTER TABLE sessions ADD COLUMN active_branch_id INTEGER REFERENCES branches(id)");
-    } catch {
-      // Column already exists on upgraded databases.
-    }
-    try {
-      this.db.run("ALTER TABLE turns ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0");
-    } catch {
-      // Column already exists on upgraded databases.
-    }
-    try {
-      this.db.run("ALTER TABLE sessions ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0");
-    } catch {
-      // Column already exists on upgraded databases.
-    }
-    try {
-      this.db.run("ALTER TABLE sessions ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0");
-    } catch {
-      // Column already exists on upgraded databases.
-    }
-    try {
-      this.db.run("ALTER TABLE sessions ADD COLUMN foreground_version INTEGER NOT NULL DEFAULT 0");
-    } catch (error) {
-      // Only an already-present column is safe to ignore: the reset fence depends on it.
-      if (!(error instanceof Error) || !error.message.includes("duplicate column name")) throw error;
-    }
+    // Upgraded databases predate these columns. Only the already-present case
+    // is absorbed; a locked or full database aborts the whole migration.
+    addColumnIfMissing(this.db, "turns", "branch_id", "INTEGER REFERENCES branches(id)");
+    addColumnIfMissing(this.db, "sessions", "active_branch_id", "INTEGER REFERENCES branches(id)");
+    addColumnIfMissing(this.db, "turns", "deleted", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(this.db, "sessions", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(this.db, "sessions", "cache_write_tokens", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(this.db, "sessions", "foreground_version", "INTEGER NOT NULL DEFAULT 0");
     this.db.run(`
       CREATE TABLE IF NOT EXISTS session_foreground_turns (
         token TEXT PRIMARY KEY,
@@ -200,11 +194,7 @@ export class SessionStore {
         UNIQUE(session_id, place_id)
       )
     `);
-    try {
-      this.db.run("ALTER TABLE shared_conversations ADD COLUMN inherited_from_conversation_id TEXT REFERENCES shared_conversations(session_id)");
-    } catch {
-      // Column already exists on upgraded databases.
-    }
+    addColumnIfMissing(this.db, "shared_conversations", "inherited_from_conversation_id", "TEXT REFERENCES shared_conversations(session_id)");
     this.db.run(`
       CREATE UNIQUE INDEX IF NOT EXISTS shared_one_open_ambient
       ON shared_conversations(place_id)
@@ -259,8 +249,7 @@ export class SessionStore {
     `);
     this.db.run("CREATE INDEX IF NOT EXISTS idx_run_checkpoints_lookup ON run_checkpoints(agent, goal_hash, status, created_at)");
     // anima #135: a checkpoint can belong to a castle work. Nullable, so older rows and callers are unaffected.
-    const checkpointColumns = this.db.query("PRAGMA table_info(run_checkpoints)").all() as Array<{ name: string }>;
-    if (!checkpointColumns.some((column) => column.name === "work_id")) this.db.run("ALTER TABLE run_checkpoints ADD COLUMN work_id TEXT");
+    addColumnIfMissing(this.db, "run_checkpoints", "work_id", "TEXT");
     this.db.run("CREATE INDEX IF NOT EXISTS idx_run_checkpoints_work ON run_checkpoints(work_id, created_at)");
   }
 

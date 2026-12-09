@@ -34,6 +34,8 @@ import { acquireSharedWriterLock, type SharedWriterLock } from "./conversation/w
 import { detectReboot } from "./session/boot-id";
 import { buildSessionEndHandler, lightNapFromTurns } from "./session/cross-session-memory";
 import { MemoryHealthRegistry } from "./memory/health-registry";
+import { drainBackgroundWrites } from "./session/background-writes";
+import { runEmbeddingBackfill } from "./memory/embedding-backfill-job";
 import type { ReflectionScheduler } from "./continuity/reflection-engine";
 import { PULSE_ANIMA_HEALTH_FIELD, pulseAnimaHealthField } from "./continuity/pulse-readiness";
 
@@ -1021,6 +1023,17 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
 
 if (import.meta.main) {
   try {
+    // A session that closes during shutdown still has a summary and a beam in
+    // flight; process exit kills both. Drain them (bounded) before leaving.
+    const drainOnExit = (signal: NodeJS.Signals) => {
+      void drainBackgroundWrites().then((drained) => {
+        if (!drained) log("error", "background memory writes did not finish before shutdown", { signal });
+        process.exit(0);
+      });
+    };
+    process.once("SIGTERM", () => drainOnExit("SIGTERM"));
+    process.once("SIGINT", () => drainOnExit("SIGINT"));
+
     const { startWebChatFromEnv } = await import("./web-chat/host");
     const webChatHost = await startWebChatFromEnv();
     if (webChatHost) {
@@ -1105,11 +1118,30 @@ if (import.meta.main) {
           log("error", "town send-agents-home failed for agent", { agent: f.agent, error: f.error });
         }
         if (sent.endHandlerMissing) log("error", "send-agents-home closed sessions without an end handler (no summary written)", {});
+        // The sessions are marked ended before their summary/beam is written;
+        // wait for those writes so a completion log never precedes a lost beam.
+        await sent.drained;
         log("info", "town/castle send-agents-home completed", { closed: sent.closed.length });
       } catch (err) {
         log("error", "town send-agents-home cron failed", { error: String(err) });
       }
     }, 5 * 60 * 1000);
+
+    // Embedding backfill — hourly. A write-time embedding failure (provider
+    // rate limit or outage) leaves the neuron unreachable by vector search;
+    // nothing ever retried it. This repairs those neurons from the stores in
+    // the health registry, which is where every memory store registers.
+    const embeddingBackfillTimer = setInterval(async () => {
+      try {
+        const result = await runEmbeddingBackfill(
+          MemoryHealthRegistry.getInstance().getAll(),
+          (agent, error) => log("error", "embedding backfill failed for agent", { agent, error: error.message }),
+        );
+        if (result.filled > 0) log("info", "embedding backfill filled neurons", result);
+      } catch (err) {
+        log("error", "embedding backfill job failed", { error: String(err) });
+      }
+    }, 60 * 60 * 1000);
 
     const threadDbPath = join(process.env.ANIMA_STATE_DIR ?? join(process.cwd(), "state"), "threads.db");
     const threadStore = new PersistentThreadStore(new Database(threadDbPath));

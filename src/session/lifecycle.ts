@@ -8,6 +8,7 @@ import { LightNap, parseBeamEntries } from "../dream/light-nap";
 import type { JsonlEvent, Store } from "../memory/jsonl-store";
 import { NullMemoryAdapter } from "../memory/null-adapter";
 import type { MemoryAdapter } from "../memory/adapter";
+import { trackBackgroundWrite } from "./background-writes";
 
 type LogFields = Record<string, unknown>;
 type LogFn = (level: "info" | "error", msg: string, fields?: LogFields) => void;
@@ -223,6 +224,9 @@ export class SessionLifecycle {
     );
     this.pendingLightNaps.add(lightNapDone);
     lightNapDone.finally(() => this.pendingLightNaps.delete(lightNapDone));
+    // Process-wide as well: this lifecycle belongs to one chat, but a restart
+    // must still wait for the beam write to reach the file.
+    trackBackgroundWrite(lightNapDone);
 
     try {
       await this.crossingManager.write(session.roomDir, this.crossingManager.buildEntry(
@@ -242,9 +246,11 @@ export class SessionLifecycle {
       });
     }
 
-    // Fire-and-forget: write a short session-close entry to daily memory jsonl
+    // The session-close entry in daily memory is written by a child process:
+    // don't wait for it here, but track the exit so a restart cannot kill the
+    // write half-way.
     const memScript = new URL("../../scripts/write-daily-memory.mjs", import.meta.url).pathname;
-    Bun.spawn(
+    const child = Bun.spawn(
       ["bun", memScript,
         "--type", "session",
         "--topic", "session-close",
@@ -256,6 +262,7 @@ export class SessionLifecycle {
         env: { ...process.env, ANIMA_ROOM_DIR: session.roomDir },
       },
     );
+    trackBackgroundWrite(child.exited.catch(() => {}));
   }
 
   getContext(agentId: string, channelId: string): SessionLifecycleContext | null {

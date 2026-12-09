@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -52,6 +52,92 @@ export async function appendBeamEntries(roomDir: string, beams: BeamEntry[]): Pr
   }
 }
 
+const LOCK_RETRY_MS = 10;
+const LOCK_TIMEOUT_MS = 5_000;
+/** A lock marker is stale once its owner has had this long to finish a write. */
+const LOCK_STALE_MS = 30_000;
+
+/**
+ * Run `fn` while holding `<filePath>.lock`.
+ *
+ * The beam file is read, extended and rewritten, so two sessions closing at
+ * the same moment must not interleave: the second writer's read would miss the
+ * first writer's beam and the rewrite would drop it. The lock is a file created
+ * exclusively (`wx`) holding the owner PID and timestamp; a marker whose process
+ * is gone, or that is older than `LOCK_STALE_MS`, is reclaimed.
+ */
+async function withBeamFileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+  const lockPath = `${filePath}.lock`;
+  const marker = JSON.stringify({ pid: process.pid, at: Date.now() });
+  const deadline = performance.now() + LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      try {
+        writeSync(fd, marker);
+      } finally {
+        closeSync(fd);
+      }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (reclaimStaleBeamLock(lockPath)) continue;
+      if (performance.now() >= deadline) {
+        throw new Error(`beam file is locked by another writer: ${lockPath}`);
+      }
+      await Bun.sleep(LOCK_RETRY_MS);
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      if (readFileSync(lockPath, "utf-8") === marker) unlinkSync(lockPath);
+    } catch {
+      // Another writer reclaimed it; never unlink a lock we do not own.
+    }
+  }
+}
+
+function reclaimStaleBeamLock(lockPath: string): boolean {
+  let raw: string;
+  try {
+    raw = readFileSync(lockPath, "utf-8");
+  } catch {
+    return true; // released between our attempt and the read
+  }
+  let owner: { pid?: unknown; at?: unknown };
+  try {
+    owner = JSON.parse(raw) as { pid?: unknown; at?: unknown };
+  } catch {
+    return false; // unreadable marker: an operator recovery case
+  }
+  const pid = owner.pid;
+  const at = owner.at;
+  const dead = typeof pid === "number" && Number.isInteger(pid) && pid > 0 && !isProcessAlive(pid);
+  const expired = typeof at === "number" && Date.now() - at > LOCK_STALE_MS;
+  if (!dead && !expired) return false;
+  try {
+    // Re-read immediately before unlinking so a release/reacquire is never
+    // mistaken for the stale owner inspected above.
+    if (readFileSync(lockPath, "utf-8") !== raw) return false;
+    unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 async function appendBeamsForDate(
   roomDir: string,
   date: string,
@@ -61,7 +147,14 @@ async function appendBeamsForDate(
   await mkdir(beamsDir, { recursive: true });
 
   const filePath = join(beamsDir, `${date}.md`);
+  await withBeamFileLock(filePath, () => writeBeamsForDate(filePath, date, beams));
+}
 
+async function writeBeamsForDate(
+  filePath: string,
+  date: string,
+  beams: BeamEntry[],
+): Promise<void> {
   let existing = "";
   if (existsSync(filePath)) {
     existing = await readFile(filePath, "utf-8");

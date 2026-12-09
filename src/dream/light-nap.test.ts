@@ -67,3 +67,13 @@ test("appendBeamEntries groups entries with different dates into separate files"
   expect(day1[0].agent).toBe("hana");
   expect(day2[0].agent).toBe("lena");
 });
+
+test("appendBeamEntries serialises concurrent writers to the same date file (no lost beam)", async () => {
+  const first = makeBeam({ timestamp: "2026-09-13T18:00:00.000Z", agent: "hana" });
+  const second = makeBeam({ timestamp: "2026-09-13T19:00:00.000Z", agent: "lena" });
+
+  await Promise.all([appendBeamEntries(dir, [first]), appendBeamEntries(dir, [second])]);
+
+  const parsed = parseBeamEntries(readFileSync(join(dir, "staging", "beams", "2026-09-13.md"), "utf-8"));
+  expect(parsed.map((b) => b.agent).sort()).toEqual(["hana", "lena"]);
+});

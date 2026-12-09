@@ -13,6 +13,12 @@ export interface CloseOpenSessionsResult {
   /** True when no onEnd was given: sessions end without a summary or beam. */
   endHandlerMissing: boolean;
   failed: Array<{ agent: string; error: string }>;
+  /**
+   * Settles when every end handler started here has finished. `closeSession`
+   * returns as soon as the session is marked ended, so a caller that is about
+   * to exit must await this or the summary and the beam write are lost.
+   */
+  drained: Promise<void>;
 }
 
 /** Ends each agent's latest open session on `channel`. One agent failing does not stop the rest. */
@@ -28,7 +34,13 @@ export function closeOpenSessions(options: CloseOpenSessionsOptions): CloseOpenS
       }
     : undefined;
   const manager = new SessionManager({ store, onEnd: serialEnd });
-  const result: CloseOpenSessionsResult = { closed: [], failed: [], endHandlerMissing: !onEnd };
+  const result: CloseOpenSessionsResult = {
+    closed: [],
+    failed: [],
+    endHandlerMissing: !onEnd,
+    // Assigned after the loop: only then is every handler scheduled.
+    drained: Promise.resolve(),
+  };
   for (const agent of agents) {
     try {
       const session = store.getLatestSession(agent, channel);
@@ -39,6 +51,7 @@ export function closeOpenSessions(options: CloseOpenSessionsOptions): CloseOpenS
       result.failed.push({ agent, error: err instanceof Error ? err.message : String(err) });
     }
   }
+  result.drained = manager.drain();
   return result;
 }
 
