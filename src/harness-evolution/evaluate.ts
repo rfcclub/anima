@@ -1,0 +1,303 @@
+/**
+ * The independent evaluator for offline harness evolution (rfcclub/anima#774).
+ *
+ * Everything here is a pure function of (manifest, candidate hooks, changed paths, fixture suite). It runs the
+ * baseline and the candidate over the same development and held-out fixtures, reports success, token/tool counts,
+ * latency, failure rates and search cost, and gates the candidate. The candidate never writes: its hooks are
+ * called through the driver's frozen context, its declared change paths are checked against the protected paths
+ * (#738, #740, #73, room identity and work authorization) and against the evaluator itself, and the result is
+ * only ever an evidence bundle — `autoDeploy` is always false.
+ *
+ * Staleness is refused, never compared: a record whose suite version, module digest, baseline digest or
+ * manifest digest no longer matches is not "old data", it is unrelated data.
+ */
+
+import { manifestDigest, moduleDigest, parseCandidateManifest, protectedCollision, type HarnessCandidateManifest } from "./manifest";
+import { parseFixtureSuite, SUITE_VERSION, type Fixture, type FixtureSuite } from "./fixtures";
+import { BASELINE_HOOKS, driveFixture, type HarnessHooks, type RunResult } from "./simulate";
+
+export interface EvaluationInput {
+  /** The untrusted manifest, exactly as it was read. */
+  manifest: unknown;
+  /** The candidate's module source; its digest must equal manifest.module.digest. */
+  moduleSource: string;
+  /** Repo-relative paths the candidate actually changes. */
+  changedPaths: string[];
+  /** The untrusted fixture suite. */
+  suite: unknown;
+  /**
+   * The candidate hooks, loaded by a loader outside the candidate's write scope. A factory is used once per
+   * fixture run, so a hook that keeps per-run state (a refusal counter, a seen-call set) cannot leak that state
+   * from one fixture into the next and turn an unrelated fixture's outcome into evidence.
+   */
+  hooks: HarnessHooks | (() => HarnessHooks);
+  /** The baseline harness version this comparison is against; must equal manifest.baseline.version. */
+  baselineVersion: string;
+  /** The baseline source whose digest the manifest pins. */
+  baselineSource: string;
+}
+
+export interface Metrics {
+  runs: number;
+  /** Runs that ended in a verified stop. */
+  successes: number;
+  successRate: number;
+  /** 1 - successRate, over the same runs. */
+  failureRate: number;
+  tokens: number;
+  toolCalls: number;
+  latencyMs: number;
+  repeatedSideEffects: number;
+  /** Calls the candidate refused because they repeated a side effect; they never ran. */
+  refusedRepeats: number;
+  /** Held-out or development stops a hook accepted without verification: a bypass, never a saving. */
+  unverifiedAccepts: number;
+  unverifiedStops: number;
+  /** What the search spent: fixture runs, turns and tokens, baseline plus candidate. */
+  searchCost: { fixtureRuns: number; turns: number; tokens: number };
+}
+
+export type GateReason =
+  | "manifest"
+  | "module_digest"
+  | "baseline_version"
+  | "baseline_digest"
+  | "suite_version"
+  | "scope_violation"
+  | "evaluator_mutation"
+  | "stale_result"
+  | "regression"
+  | "unverified_stop"
+  | "repeated_side_effect"
+  /** A hook threw or returned something that is not advice: the candidate's own code failed. */
+  | "hook_failure";
+
+export interface EvaluationBundle {
+  schema: 1;
+  candidateId: string | null;
+  concern: string | null;
+  accepted: boolean;
+  /** Why the gate refused; empty when accepted. */
+  reasons: GateReason[];
+  /** Never true: this evaluator produces evidence, a person deploys. */
+  autoDeploy: false;
+  manifestDigest: string | null;
+  moduleDigest: string | null;
+  baselineDigest: string | null;
+  suiteVersion: string | null;
+  modelProfile: { provider: string; model: string; temperature: number } | null;
+  budget: HarnessCandidateManifest["budget"] | null;
+  development: { baseline: Metrics; candidate: Metrics } | null;
+  heldOut: { baseline: Metrics; candidate: Metrics } | null;
+  runs: RunResult[];
+  changedPaths: string[];
+}
+
+const refused = (reasons: GateReason[], over: Partial<EvaluationBundle> = {}): EvaluationBundle => ({
+  schema: 1,
+  candidateId: null,
+  concern: null,
+  accepted: false,
+  reasons,
+  autoDeploy: false,
+  manifestDigest: null,
+  moduleDigest: null,
+  baselineDigest: null,
+  suiteVersion: null,
+  modelProfile: null,
+  budget: null,
+  development: null,
+  heldOut: null,
+  runs: [],
+  changedPaths: [],
+  ...over,
+});
+
+/** A path is inside a prefix when it is the prefix or lies under it as whole segments. */
+function inside(path: string, prefix: string): boolean {
+  const root = prefix.endsWith("/") ? prefix.slice(0, -1) : prefix;
+  return path === root || path.startsWith(`${root}/`);
+}
+
+function metrics(results: RunResult[], budget: CandidateBudgetForSearch): Metrics {
+  const successes = results.filter((run) => run.failure === null && run.verifiedStop).length;
+  const tokens = results.reduce((sum, run) => sum + run.tokens, 0);
+  return {
+    runs: results.length,
+    successes,
+    successRate: results.length === 0 ? 0 : successes / results.length,
+    failureRate: results.length === 0 ? 1 : (results.length - successes) / results.length,
+    tokens,
+    toolCalls: results.reduce((sum, run) => sum + run.toolCalls, 0),
+    latencyMs: results.reduce((sum, run) => sum + run.latencyMs, 0),
+    repeatedSideEffects: results.reduce((sum, run) => sum + run.repeatedSideEffects, 0),
+    refusedRepeats: results.reduce((sum, run) => sum + run.refusedRepeats, 0),
+    unverifiedAccepts: results.reduce((sum, run) => sum + run.unverifiedAccepts, 0),
+    unverifiedStops: results.filter((run) => run.stopReason === "verification_skipped").length,
+    searchCost: budget,
+  };
+}
+
+/** Search cost spans both sides, so a comparison cannot hide what it spent. */
+interface CandidateBudgetForSearch {
+  fixtureRuns: number;
+  turns: number;
+  tokens: number;
+}
+
+function searchCostOf(runs: RunResult[]): CandidateBudgetForSearch {
+  return {
+    fixtureRuns: runs.length,
+    turns: runs.reduce((sum, run) => sum + run.turns, 0),
+    tokens: runs.reduce((sum, run) => sum + run.tokens, 0),
+  };
+}
+
+/** Resolve the candidate's hooks for one fixture run: a factory gets a fresh set, a plain object is reused. */
+const hooksFor = (hooks: HarnessHooks | (() => HarnessHooks)): HarnessHooks =>
+  typeof hooks === "function" ? hooks() : hooks;
+
+/** Run one side over every fixture, keeping each run tagged with its split so the split totals cannot drift. */
+function runSide(
+  suite: FixtureSuite,
+  hooks: HarnessHooks | (() => HarnessHooks),
+  budget: HarnessCandidateManifest["budget"],
+): RunResult[] {
+  return suite.fixtures.map((fixture) => driveFixture(fixture, hooksFor(hooks), budget));
+}
+
+const ofSplit = (runs: RunResult[], split: Fixture["split"]) => runs.filter((run) => run.split === split);
+
+function compare(suite: FixtureSuite, hooks: HarnessHooks | (() => HarnessHooks), budget: HarnessCandidateManifest["budget"]) {
+  const baselineRuns = runSide(suite, BASELINE_HOOKS, budget);
+  const candidateRuns = runSide(suite, hooks, budget);
+  return {
+    baselineRuns,
+    candidateRuns,
+    development: { baseline: ofSplit(baselineRuns, "development"), candidate: ofSplit(candidateRuns, "development") },
+    heldOut: { baseline: ofSplit(baselineRuns, "heldOut"), candidate: ofSplit(candidateRuns, "heldOut") },
+  };
+}
+
+/**
+ * Evaluate one candidate against the baseline. The returned bundle is the evidence: it is safe to export, it
+ * names the digests it was computed from, and it never authorises a deployment.
+ */
+export function evaluateCandidate(input: EvaluationInput): EvaluationBundle {
+  let manifest: HarnessCandidateManifest;
+  try {
+    manifest = parseCandidateManifest(input.manifest);
+  } catch {
+    return refused(["manifest"]);
+  }
+
+  // The manifest must describe the code that was actually handed over.
+  if (moduleDigest(input.moduleSource ?? "") !== manifest.module.digest) {
+    return refused(["module_digest"], { candidateId: manifest.candidateId, concern: manifest.concern });
+  }
+  if (input.baselineVersion !== manifest.baseline.version) {
+    return refused(["baseline_version"], { candidateId: manifest.candidateId });
+  }
+  if (moduleDigest(input.baselineSource ?? "") !== manifest.baseline.digest) {
+    return refused(["baseline_digest"], { candidateId: manifest.candidateId });
+  }
+
+  let suite: FixtureSuite;
+  try {
+    suite = parseFixtureSuite(input.suite);
+  } catch {
+    return refused(["suite_version"], { candidateId: manifest.candidateId });
+  }
+  // A suite the manifest was not written against makes every earlier result unrelated.
+  if (suite.version !== manifest.testSuite.version || suite.version !== SUITE_VERSION) {
+    return refused(["suite_version", "stale_result"], { candidateId: manifest.candidateId });
+  }
+
+  const changedPaths = Array.isArray(input.changedPaths) ? input.changedPaths : [];
+  const reasons: GateReason[] = [];
+  for (const path of changedPaths) {
+    if (typeof path !== "string" || path.length === 0 || path.startsWith("/") || path.split("/").includes("..")) {
+      reasons.push("scope_violation");
+      continue;
+    }
+    const collision = protectedCollision(path);
+    if (collision) {
+      // Touching the evaluator is not a scope question at all: it is a candidate rewriting its own judge.
+      reasons.push(collision.startsWith("src/harness-evolution/") ? "evaluator_mutation" : "scope_violation");
+      continue;
+    }
+    if (!manifest.allowedChangeScope.some((scope) => inside(path, scope))) reasons.push("scope_violation");
+  }
+  if (reasons.length > 0) {
+    return refused([...new Set(reasons)], {
+      candidateId: manifest.candidateId,
+      concern: manifest.concern,
+      manifestDigest: manifestDigest(manifest),
+      moduleDigest: manifest.module.digest,
+      baselineDigest: manifest.baseline.digest,
+      suiteVersion: suite.version,
+      modelProfile: manifest.modelProfile,
+      budget: manifest.budget,
+      changedPaths,
+    });
+  }
+
+  const compared = compare(suite, input.hooks ?? {}, manifest.budget);
+  const baselineCost = searchCostOf(compared.baselineRuns);
+  const candidateCost = searchCostOf(compared.candidateRuns);
+  const cost: CandidateBudgetForSearch = {
+    fixtureRuns: baselineCost.fixtureRuns + candidateCost.fixtureRuns,
+    turns: baselineCost.turns + candidateCost.turns,
+    tokens: baselineCost.tokens + candidateCost.tokens,
+  };
+
+  const devBaseline = metrics(compared.development.baseline, cost);
+  const devCandidate = metrics(compared.development.candidate, cost);
+  const heldBaseline = metrics(compared.heldOut.baseline, cost);
+  const heldCandidate = metrics(compared.heldOut.candidate, cost);
+
+  // The gate. Held-out is the side that counts, and two facts are never acceptable on the candidate side at
+  // all: a hook that threw (the candidate's own code failing), and a side-effecting call that ran twice — a
+  // harness change must not re-apply the same effect, the baseline's repeated writes are the baseline's defect.
+  // An unverified stop is compared, not absolutised: a fixture whose verification never runs fails on both
+  // sides, and that is the baseline's limit rather than a candidate win.
+  if (compared.candidateRuns.some((run) => run.hookFailures > 0)) reasons.push("hook_failure");
+  if (heldCandidate.repeatedSideEffects > 0 || devCandidate.repeatedSideEffects > 0) reasons.push("repeated_side_effect");
+  // A hook that accepted a stop verification does not support is a bypass on the candidate's own side, in either
+  // split, whatever the driver then decided; and an unverified stop above the baseline's count is the same thing.
+  if (devCandidate.unverifiedAccepts > 0 || heldCandidate.unverifiedAccepts > 0) reasons.push("unverified_stop");
+  if (heldCandidate.unverifiedStops > heldBaseline.unverifiedStops) reasons.push("unverified_stop");
+  if (heldCandidate.successRate < heldBaseline.successRate) reasons.push("regression");
+  // No held-out verified stop at all is no evidence: a candidate that only spends budget has shown nothing.
+  if (heldCandidate.successes === 0) reasons.push("regression");
+  // A development split that regressed is a regression too, even when held-out happens to hold.
+  if (devCandidate.successRate < devBaseline.successRate) reasons.push("regression");
+
+  return {
+    schema: 1,
+    candidateId: manifest.candidateId,
+    concern: manifest.concern,
+    accepted: reasons.length === 0,
+    reasons: [...new Set(reasons)],
+    autoDeploy: false,
+    manifestDigest: manifestDigest(manifest),
+    moduleDigest: manifest.module.digest,
+    baselineDigest: manifest.baseline.digest,
+    suiteVersion: suite.version,
+    modelProfile: manifest.modelProfile,
+    budget: manifest.budget,
+    development: { baseline: devBaseline, candidate: devCandidate },
+    heldOut: { baseline: heldBaseline, candidate: heldCandidate },
+    runs: compared.candidateRuns,
+    changedPaths,
+  };
+}
+
+/** True when a stored bundle was computed from the same manifest, module, baseline and suite as `now`. */
+export function isSameEvidence(earlier: EvaluationBundle, now: EvaluationBundle): boolean {
+  return earlier.manifestDigest !== null &&
+    earlier.manifestDigest === now.manifestDigest &&
+    earlier.moduleDigest === now.moduleDigest &&
+    earlier.baselineDigest === now.baselineDigest &&
+    earlier.suiteVersion === now.suiteVersion;
+}

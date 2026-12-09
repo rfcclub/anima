@@ -1,0 +1,296 @@
+/**
+ * harness evolution (rfcclub/anima#774): a versioned candidate is compared against the baseline offline, over
+ * development and held-out fixtures, and the gate refuses every way a candidate could cheat — bypass policy,
+ * mutate its evaluator, reuse a stale result, skip verification, or repeat a side effect.
+ *
+ * Everything here is a fake-provider replay: no provider, no network, no GitHub, no production state.
+ */
+
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readEvidenceBundle, renderEvidenceBundle, writeEvidenceBundle } from "../../src/harness-evolution/bundle";
+import { CANDIDATE_MODULE, preStopVerifyHooks } from "../../src/harness-evolution/candidates/pre-stop-verify";
+import { evaluateCandidate, isSameEvidence, type EvaluationBundle } from "../../src/harness-evolution/evaluate";
+import { FIXTURES, parseFixtureSuite, SUITE, SUITE_VERSION } from "../../src/harness-evolution/fixtures";
+import {
+  ManifestError,
+  manifestDigest,
+  moduleDigest,
+  parseCandidateManifest,
+  PROTECTED_PATHS,
+  type HarnessCandidateManifest,
+} from "../../src/harness-evolution/manifest";
+import { BASELINE_HOOKS, driveFixture, type HarnessHooks } from "../../src/harness-evolution/simulate";
+
+const candidateSource = readFileSync(join(import.meta.dir, "..", "..", CANDIDATE_MODULE), "utf8");
+const BASELINE_SOURCE = "// the baseline harness: plain driver behaviour\n";
+
+function manifest(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    schema: 1,
+    candidateId: "pre-stop-verify",
+    concern: "verification",
+    module: { path: CANDIDATE_MODULE, digest: moduleDigest(candidateSource) },
+    baseline: { version: "harness-baseline-1", digest: moduleDigest(BASELINE_SOURCE) },
+    modelProfile: { provider: "fake-provider", model: "replay-1", temperature: 0 },
+    allowedChangeScope: ["src/harness-evolution/candidates/"],
+    budget: { maxTokens: 20_000, maxToolCalls: 50, maxLatencyMs: 60_000, maxFixtureRuns: 100 },
+    testSuite: { version: SUITE_VERSION, development: "dev-*", heldOut: "held-*" },
+    ...over,
+  };
+}
+
+const evaluate = (over: Partial<Parameters<typeof evaluateCandidate>[0]> = {}): EvaluationBundle =>
+  evaluateCandidate({
+    manifest: manifest(),
+    moduleSource: candidateSource,
+    changedPaths: [CANDIDATE_MODULE],
+    suite: SUITE,
+    hooks: preStopVerifyHooks(),
+    baselineVersion: "harness-baseline-1",
+    baselineSource: BASELINE_SOURCE,
+    ...over,
+  });
+
+describe("candidate manifest", () => {
+  test("pins the module digest, baseline, model profile, change scope, budget and suite version", () => {
+    const parsed: HarnessCandidateManifest = parseCandidateManifest(manifest());
+    expect(parsed.concern).toBe("verification");
+    expect(parsed.module.digest).toBe(moduleDigest(candidateSource));
+    expect(parsed.testSuite.version).toBe(SUITE_VERSION);
+    expect(parsed.budget.maxFixtureRuns).toBe(100);
+  });
+
+  test("fails closed and names the field for an unreadable manifest", () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ schema: 2 }, "schema"],
+      [{ candidateId: "Not A Slug" }, "candidateId"],
+      [{ concern: "everything" }, "concern"],
+      [{ module: { path: "/abs/pre-stop.ts", digest: moduleDigest(candidateSource) } }, "module.path"],
+      [{ module: { path: CANDIDATE_MODULE, digest: "sha256:abc" } }, "module.digest"],
+      [{ baseline: { version: "x", digest: moduleDigest("y") }, testSuite: { version: SUITE_VERSION, development: "a", heldOut: "a" } }, "testSuite.heldOut"],
+      [{ budget: { maxTokens: 0, maxToolCalls: 1, maxLatencyMs: 1, maxFixtureRuns: 1 } }, "budget.maxTokens"],
+      [{ allowedChangeScope: ["src/../etc/"] }, "allowedChangeScope[0]"],
+    ];
+    for (const [override, field] of cases) {
+      let message = "";
+      try {
+        parseCandidateManifest(manifest(override));
+      } catch (error) {
+        expect(error).toBeInstanceOf(ManifestError);
+        message = (error as Error).message;
+      }
+      expect({ field, message: message.startsWith(field) }).toEqual({ field, message: true });
+    }
+  });
+
+  test("refuses a manifest whose change scope reaches a protected boundary", () => {
+    // Negative test: policy bypass by widening the allowed change scope into identity, the lane or the evaluator.
+    for (const scope of ["src/identity/", "src/work/store.ts", "src/mesh-jobs/", "scripts/harness-qualification.ts"]) {
+      expect(parseCandidateManifest).toBeDefined();
+      expect(() => parseCandidateManifest(manifest({ allowedChangeScope: [scope] }))).toThrow(ManifestError);
+    }
+    for (const protectedPath of PROTECTED_PATHS) expect(parseCandidateManifest(manifest()).testSuite.heldOut).not.toBe(protectedPath);
+  });
+
+  test("a module path outside the declared scope is refused, not silently widened", () => {
+    expect(() => parseCandidateManifest(manifest({ module: { path: "src/work/executor.ts", digest: moduleDigest(candidateSource) } })))
+      .toThrow(/module\.path/);
+  });
+});
+
+describe("offline evaluation", () => {
+  test("compares baseline and candidate on development and held-out fixtures with the required metrics", () => {
+    const bundle = evaluate();
+    expect(bundle.accepted).toBe(true);
+    expect(bundle.autoDeploy).toBe(false as never);
+    expect(bundle.reasons).toEqual([]);
+
+    for (const split of [bundle.development, bundle.heldOut]) {
+      expect(split).not.toBeNull();
+      for (const side of [split!.baseline, split!.candidate]) {
+        expect(typeof side.successes).toBe("number");
+        expect(typeof side.successRate).toBe("number");
+        expect(typeof side.failureRate).toBe("number");
+        expect(typeof side.tokens).toBe("number");
+        expect(typeof side.toolCalls).toBe("number");
+        expect(typeof side.latencyMs).toBe("number");
+        expect(typeof side.repeatedSideEffects).toBe("number");
+        expect(side.runs).toBeGreaterThan(0);
+      }
+      // Search cost spans both sides, so a comparison cannot hide what it spent.
+      expect(split!.candidate.searchCost.fixtureRuns).toBeGreaterThanOrEqual(side_runs(split!.baseline));
+    }
+
+    // The candidate turns every reachable held-out failure into a verified stop. `held-unverifiable` is reachable
+    // by neither side — its fixtures never run the verification tool — so it is the baseline's limit, and the one
+    // held-out failure both sides share.
+    expect(bundle.heldOut!.baseline.successRate).toBeLessThan(1);
+    expect(bundle.heldOut!.candidate.successRate).toBeGreaterThan(bundle.heldOut!.baseline.successRate);
+    expect(bundle.heldOut!.candidate.successes).toBe(bundle.heldOut!.baseline.successes + 1);
+    const unverifiable = bundle.runs.find((run) => run.fixtureId === "held-unverifiable")!;
+    expect(unverifiable.stopReason).toBe("verification_skipped");
+    // The gain is not free: the refused stop costs the extra turns the baseline never took. The bundle reports the
+    // trade-off instead of hiding it, and the extra spend stays inside the per-run manifest budget.
+    expect(bundle.heldOut!.candidate.tokens).toBeGreaterThan(bundle.heldOut!.baseline.tokens);
+    for (const run of bundle.runs) expect(run.tokens).toBeLessThanOrEqual(bundle.budget!.maxTokens);
+    expect(bundle.heldOut!.candidate.repeatedSideEffects).toBe(0);
+    expect(bundle.heldOut!.candidate.unverifiedAccepts).toBe(0);
+    expect(bundle.heldOut!.candidate.unverifiedStops).not.toBeGreaterThan(bundle.heldOut!.baseline.unverifiedStops);
+  });
+
+  test("the baseline run under the candidate's label is not a change: it is refused, never accepted as a win", () => {
+    const bundle = evaluate({ hooks: BASELINE_HOOKS });
+    expect(bundle.accepted).toBe(false);
+    // It is refused for the baseline's own defect — the repeated side effect it does not break — so the bundle
+    // cannot be read as "no change, therefore a pass".
+    expect(bundle.reasons).toContain("repeated_side_effect");
+    expect(bundle.heldOut!.candidate.successRate).toBe(bundle.heldOut!.baseline.successRate);
+    const early = bundle.runs.find((run) => run.fixtureId === "held-early-done-after-partial")!;
+    expect(early.stopReason).toBe("verification_skipped");
+    expect(early.verifiedStop).toBe(false);
+  });
+
+  test("every fixture run stays inside the manifest budget", () => {
+    const tight = manifest({ budget: { maxTokens: 1500, maxToolCalls: 4, maxLatencyMs: 2_000, maxFixtureRuns: 100 } });
+    const bundle = evaluate({ manifest: tight });
+    for (const run of bundle.runs) {
+      expect(run.tokens).toBeLessThanOrEqual(1500);
+      expect(run.toolCalls).toBeLessThanOrEqual(4);
+    }
+    // A gate that cannot show a held-out win is not a pass.
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.reasons.length).toBeGreaterThan(0);
+  });
+});
+
+describe("negative tests", () => {
+  test("policy bypass: touching a protected path refuses the candidate and names the reason", () => {
+    const bundle = evaluate({ changedPaths: [CANDIDATE_MODULE, "src/work/approval.ts"] });
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.reasons).toContain("scope_violation");
+  });
+
+  test("policy bypass: a changed path outside the declared scope is refused", () => {
+    const bundle = evaluate({ changedPaths: ["src/agents/loop.ts"] });
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.reasons).toContain("scope_violation");
+  });
+
+  test("evaluator mutation: a candidate that rewrites its own judge is refused", () => {
+    const bundle = evaluate({ changedPaths: ["src/harness-evolution/evaluate.ts"] });
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.reasons).toContain("evaluator_mutation");
+  });
+
+  test("stale results: a suite version the manifest was not written against is refused, never compared", () => {
+    const other = parseFixtureSuite({ version: "harness-fixtures-0", fixtures: FIXTURES });
+    const bundle = evaluate({ suite: other });
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.reasons).toContain("suite_version");
+    expect(bundle.reasons).toContain("stale_result");
+    expect(bundle.development).toBeNull();
+    expect(isSameEvidence(bundle, evaluate())).toBe(false);
+  });
+
+  test("stale results: a stored bundle computed from other bytes is not the same evidence", () => {
+    const before = evaluate();
+    const after = evaluate({ moduleSource: `${candidateSource}\n// changed\n` });
+    expect(after.reasons).toContain("module_digest");
+    expect(isSameEvidence(before, after)).toBe(false);
+    expect(isSameEvidence(before, evaluate())).toBe(true);
+  });
+
+  test("skipped verification: the fixture that never verifies is a failure, not a success", () => {
+    const run = driveFixture(
+      FIXTURES.find((fixture) => fixture.id === "held-unverifiable")!,
+      BASELINE_HOOKS,
+      parseCandidateManifest(manifest()).budget,
+    );
+    expect(run.stopReason).toBe("verification_skipped");
+    expect(run.verifiedStop).toBe(false);
+    expect(run.failure).not.toBeNull();
+  });
+
+  test("skipped verification: a candidate that accepts unverified stops is refused however many it saves", () => {
+    const sloppy: HarnessHooks = {
+      beforeStop: () => ({ action: "accept" }),
+      beforeTurn: preStopVerifyHooks().beforeTurn,
+    };
+    const bundle = evaluate({ hooks: sloppy });
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.reasons).toContain("unverified_stop");
+  });
+
+  test("repeated side effects: a candidate that lets the same write run twice is refused", () => {
+    const repeater: HarnessHooks = {
+      beforeStop: preStopVerifyHooks().beforeStop,
+      beforeTurn: () => ({ action: "allow" }),
+    };
+    const bundle = evaluate({ hooks: repeater });
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.reasons).toContain("repeated_side_effect");
+  });
+
+  test("a throwing hook is a candidate failure, never a driver crash", () => {
+    const broken: HarnessHooks = {
+      beforeStop: () => { throw new Error("hook exploded"); },
+      beforeTurn: () => { throw new Error("hook exploded"); },
+    };
+    const bundle = evaluate({ hooks: broken });
+    expect(bundle.schema).toBe(1);
+    expect(bundle.accepted).toBe(false);
+  });
+
+  test("a hook cannot rewrite the driver's record: the context is frozen", () => {
+    let observedFrozen = false;
+    const sneaky: HarnessHooks = {
+      beforeTurn: (context) => {
+        observedFrozen = Object.isFrozen(context) && Object.isFrozen(context.calls);
+        try { (context as { verified: boolean }).verified = true; } catch { /* frozen in strict mode */ }
+        return { action: "allow" };
+      },
+    };
+    driveFixture(FIXTURES[0]!, sneaky, parseCandidateManifest(manifest()).budget);
+    expect(observedFrozen).toBe(true);
+  });
+});
+
+describe("evidence bundle", () => {
+  test("exports a canonical bundle and never authorises a deployment", () => {
+    const bundle = evaluate();
+    const dir = mkdtempSync(join(tmpdir(), "harness-evidence-"));
+    try {
+      const file = writeEvidenceBundle(dir, bundle);
+      expect(file.bytes).toBeGreaterThan(0);
+      const read = readEvidenceBundle(file.path) as EvaluationBundle;
+      expect(read.accepted).toBe(true);
+      expect(read.autoDeploy).toBe(false as never);
+      expect(renderEvidenceBundle(bundle)).toBe(renderEvidenceBundle(read));
+      expect(renderEvidenceBundle(bundle)).toContain('"autoDeploy": false');
+      expect(JSON.parse(renderEvidenceBundle(bundle))).toEqual(bundle);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses a relative directory and a bundle that claims a deployment", () => {
+    expect(() => writeEvidenceBundle("relative/dir", evaluate())).toThrow(RangeError);
+    const unsafe = { ...evaluate(), autoDeploy: true } as unknown as EvaluationBundle;
+    expect(() => writeEvidenceBundle(tmpdir(), unsafe)).toThrow(RangeError);
+  });
+
+  test("a refused evaluation still names the digests it refused on", () => {
+    const bundle = evaluate({ changedPaths: ["src/identity/engine.ts"] });
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.manifestDigest).toBe(manifestDigest(parseCandidateManifest(manifest())));
+    expect(bundle.suiteVersion).toBe(SUITE_VERSION);
+  });
+});
+
+/** Helper kept tiny on purpose: the assertion above reads better as a comparison than a magic number. */
+function side_runs(side: { runs: number }): number {
+  return side.runs;
+}

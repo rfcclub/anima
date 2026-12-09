@@ -1,0 +1,21 @@
+scenarios:
+  - scenario: versioned-candidate-manifest-pin-and-refuse
+    test: __tests__/harness-evolution/evaluate.test.ts
+    assertion: "pins the module digest, baseline, model profile, change scope, budget and suite version"
+    status: passing
+  - scenario: offline-replay-over-the-existing-loop-contract-bounded-replay
+    test: __tests__/harness-evolution/evaluate.test.ts
+    assertion: "every fixture run stays inside the manifest budget"
+    status: passing
+  - scenario: independent-gated-comparison-report-and-gate
+    test: __tests__/harness-evolution/evaluate.test.ts
+    assertion: "compares baseline and candidate on development and held-out fixtures with the required metrics"
+    status: passing
+  - scenario: negative-gates-each-refusal-names-its-reason
+    test: __tests__/harness-evolution/evaluate.test.ts
+    assertion: "policy bypass: touching a protected path refuses the candidate and names the reason"
+    status: passing
+  - scenario: evidence-export-no-deployment-export-only-runner
+    test: __tests__/harness-evolution/runner.test.ts
+    assertion: "offline runner > evaluates a candidate directory, exports a bundle, and never deploys"
+    status: passing
