@@ -3,18 +3,25 @@ import {
   type AnimaContinuityFetcher,
 } from "./anima-continuity-client.ts";
 import { createDirectRecallPolicy } from "./bruno-recall-policy.ts";
-import type {
-  TenantMeshRegistrationPort,
-  TenantRuntimeTenant,
+import {
+  assertServiceAdmission,
+  type ServiceTenantAdmission,
+  type TenantMeshRegistrationPort,
+  type TenantRuntimeTenant,
 } from "./tenant-runtime.ts";
 import { StaticServiceContinuity } from "./service-continuity.ts";
 
 /**
  * A non-model service installation admitted by explicit owner configuration.
  * Absent from the option means the service is not registered at all.
+ *
+ * `clientId` and `installation` are the admission itself: they are the only proof that a join is
+ * this service, since a service has no identity file to compile.
  */
 export interface ServiceTenantDefinition {
   agentId: string;
+  clientId: string;
+  installation: ServiceTenantAdmission["installation"];
   platform?: string;
 }
 
@@ -77,14 +84,53 @@ export function createDefaultTenantDefinitions(
       ]),
   ]);
   // Service tenants are added after the roster entries so an explicitly configured service name can
-  // never be silently re-admitted as a model agent.
+  // never be silently re-admitted as a model agent. An overlap is a refusal, not an override: the
+  // operator must not be able to turn a compiled agent into a service by naming it here.
   for (const service of options.serviceTenants ?? []) {
+    if (tenants.has(service.agentId)) {
+      throw new Error("service tenant may not reuse an agent tenant: " + service.agentId);
+    }
+    // A bare name admits nothing: the client and installation are the service's whole proof.
+    assertServiceAdmission({ clientId: service.clientId, installation: service.installation });
     tenants.set(service.agentId, {
       kind: "service",
       continuity: new StaticServiceContinuity(service.agentId),
       mesh: options.mesh,
       platform: service.platform,
+      serviceAdmission: { clientId: service.clientId, installation: service.installation },
     });
   }
   return tenants;
+}
+
+/**
+ * Service admission is operator configuration, so a malformed value is a startup failure rather
+ * than a silently empty allowlist: an operator who wrote a service must learn it was not admitted.
+ */
+export function parseServiceTenants(value: string | undefined): ServiceTenantDefinition[] {
+  if (!value || !value.trim()) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error("IDENTITY_RUNTIME_SERVICE_TENANTS must be a JSON array of explicit service admissions");
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error("IDENTITY_RUNTIME_SERVICE_TENANTS must be a JSON array of explicit service admissions");
+  }
+  return parsed.map((entry) => {
+    const record = entry as Partial<ServiceTenantDefinition> | null;
+    const installation = record?.installation;
+    if (typeof record?.agentId !== "string" || typeof record.clientId !== "string"
+      || typeof installation?.harness !== "string" || typeof installation.cwd !== "string"
+      || typeof installation.machine !== "string") {
+      throw new Error("IDENTITY_RUNTIME_SERVICE_TENANTS entries need agentId, clientId and installation");
+    }
+    return {
+      agentId: record.agentId,
+      clientId: record.clientId,
+      installation: { harness: installation.harness, cwd: installation.cwd, machine: installation.machine },
+      ...(typeof record.platform === "string" ? { platform: record.platform } : {}),
+    };
+  });
 }

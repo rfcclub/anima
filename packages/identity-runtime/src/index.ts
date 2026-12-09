@@ -51,6 +51,7 @@ export {
   type TenantMeshRegistrationPort,
   type TenantRuntimeTenant,
   type TenantKind,
+  type ServiceTenantAdmission,
 } from "./tenant-runtime.ts";
 export {
   StaticServiceContinuity,
@@ -68,6 +69,7 @@ export {
 } from "./tenant-security.ts";
 export {
   createDefaultTenantDefinitions,
+  parseServiceTenants,
   type DefaultTenantDefinitionsOptions,
   type ServiceTenantDefinition,
 } from "./default-tenants.ts";

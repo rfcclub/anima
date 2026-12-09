@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { MeshBus } from "colony-mesh";
-import { createDefaultTenantDefinitions } from "./default-tenants.ts";
+import { createDefaultTenantDefinitions, parseServiceTenants } from "./default-tenants.ts";
 import { loadEnvKeys } from "./load-env-keys.ts";
 import { loadMeshEnrollmentConfig } from "./mesh-enrollment.ts";
 import { installRuntimeShutdown } from "./lifecycle.ts";
@@ -27,14 +27,13 @@ const rosterAgentIds = colonyPath ? readRosterAgentIds(colonyPath) : [];
 console.log(`identity-runtime roster: ${rosterAgentIds.length} agents from ${colonyPath ?? "(no colony.json found; only eli, bruno, abel)"}`);
 
 /**
- * Non-model service tenants, comma-separated. Absent means none, so deploying
- * this code admits no service installation until an operator names it explicitly.
+ * Non-model service tenants as a JSON array of explicit admissions:
+ * `[{"agentId":"...","clientId":"...","installation":{"harness":"...","cwd":"...","machine":"..."}}]`.
+ * Absent means none, so deploying this code admits no service installation until an operator names
+ * one with its client and installation. A bare name is refused: a name alone proves nothing.
  */
-const serviceTenantIds = (Bun.env.IDENTITY_RUNTIME_SERVICE_TENANTS ?? "")
-  .split(",")
-  .map((value) => value.trim())
-  .filter(Boolean);
-console.log(`identity-runtime service tenants: ${serviceTenantIds.length ? serviceTenantIds.join(", ") : "none"}`);
+const serviceTenants = parseServiceTenants(Bun.env.IDENTITY_RUNTIME_SERVICE_TENANTS);
+console.log(`identity-runtime service tenants: ${serviceTenants.length ? serviceTenants.map((service) => service.agentId).join(", ") : "none"}`);
 
 const mesh = new MeshBus(Bun.env.IDENTITY_RUNTIME_MESH_DB);
 // Colony Mesh admission is off unless IDENTITY_RUNTIME_MESH_URL, _KEY_FILE and _KID are all set.
@@ -50,7 +49,7 @@ const runtime = new TenantIdentityRuntime({
     brunoPlatform: Bun.env.IDENTITY_RUNTIME_BRUNO_PLATFORM ?? Bun.env.BRUNO_RUNTIME_PLATFORM ?? "macos",
     agentIds: rosterAgentIds,
     agentPlatform: Bun.env.IDENTITY_RUNTIME_AGENT_PLATFORM ?? "macos",
-    serviceTenants: serviceTenantIds.map((agentId) => ({ agentId })),
+    serviceTenants,
   }),
 });
 const server = startTenantIdentityRuntimeHttp(

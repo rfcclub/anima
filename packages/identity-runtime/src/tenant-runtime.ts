@@ -28,6 +28,32 @@ function resolveTenantKind(tenant: TenantRuntimeTenant): TenantKind {
   return tenant.kind ?? "agent";
 }
 
+export function assertServiceAdmission(admission: ServiceTenantAdmission | undefined): asserts admission is ServiceTenantAdmission {
+  if (!admission) throw new Error("service tenant requires an explicit admission");
+  if (!admission.clientId) throw new Error("service tenant admission is invalid");
+  assertMeshInstallationHint(admission.installation);
+}
+
+/**
+ * The service join must name the configured client and the configured installation exactly.
+ * An absent `mesh` is a refusal too: a service that cannot state its installation cannot be one.
+ */
+function assertServiceJoin(
+  admission: ServiceTenantAdmission | undefined,
+  input: Pick<TenantJoinInput, "clientId" | "mesh">,
+): void {
+  assertServiceAdmission(admission);
+  const mesh = input.mesh;
+  if (!mesh || input.clientId !== admission.clientId) {
+    throw new Error("service tenant admission is invalid");
+  }
+  for (const field of ["harness", "cwd", "machine"] as const) {
+    if (mesh[field] !== admission.installation[field]) {
+      throw new Error("service tenant admission is invalid");
+    }
+  }
+}
+
 export interface TenantMeshRegistrationPort {
   registerRecipient(registration: {
     instance_id: string;
@@ -48,12 +74,26 @@ export interface TenantDirectRecallPolicy {
  */
 export type TenantKind = "agent" | "service";
 
+/**
+ * The one client and the one installation a service tenant admits.
+ *
+ * A service is not a model agent and has no identity file to compile, so the only thing that can
+ * establish "this is the poller" is the operator's configuration here. A join must present both
+ * exactly; anything else is a forged service claim and is refused before a lease exists.
+ */
+export interface ServiceTenantAdmission {
+  clientId: string;
+  installation: Pick<MeshInstallationHint, "harness" | "cwd" | "machine">;
+}
+
 export interface TenantRuntimeTenant {
   kind?: TenantKind;
   continuity: RemoteContinuityPort;
   mesh?: TenantMeshRegistrationPort;
   platform?: string;
   recallPolicy?: TenantDirectRecallPolicy;
+  /** Required for, and only meaningful on, a `"service"` tenant. */
+  serviceAdmission?: ServiceTenantAdmission;
 }
 
 export interface TenantIdentityRuntimeOptions {
@@ -224,6 +264,8 @@ export class TenantIdentityRuntime {
       if (!(tenant.continuity instanceof StaticServiceContinuity)) {
         throw new Error("service tenant requires a static service continuity port");
       }
+      // No admission contract means the join would accept any client from any installation.
+      assertServiceAdmission(tenant.serviceAdmission);
       void agentId;
     }
   }
@@ -241,6 +283,10 @@ export class TenantIdentityRuntime {
       throw new Error("identity runtime mutation recovery required");
     }
     if (input.mesh) assertMeshInstallationHint(input.mesh);
+    // A service tenant has no compiled identity to fall back on: its explicit admission is the
+    // whole proof. Check it after the generic installation validation so a malformed hint is
+    // reported as malformed, and before any lease, session or Mesh enrollment exists.
+    if (resolveTenantKind(tenant) === "service") assertServiceJoin(tenant.serviceAdmission, input);
 
     const now = this.now();
     // One explicit branch at the single place a compiled identity would be produced. A service

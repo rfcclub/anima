@@ -65,6 +65,10 @@ function agentContinuity(prompt: string) {
   return { port, calls };
 }
 
+/** The one client and installation the poller service is admitted as. */
+const installation = { harness: "poller", cwd: "/srv/anima/github-poller", machine: "poller-host" };
+const admission = { clientId: "poller", installation };
+
 function sessionKinds(dbPath: string): string[] {
   const db = new Database(dbPath);
   try {
@@ -83,6 +87,7 @@ function serviceRuntime(dbPath: string, mesh?: { registerRecipient: (r: unknown)
       {
         kind: "service" as const,
         continuity: new StaticServiceContinuity("github-poller"),
+        serviceAdmission: admission,
         ...(mesh ? { mesh } : {}),
       },
     ]]),
@@ -113,8 +118,8 @@ describe("service tenant admission", () => {
     const dbPath = join(root, "runtime.db");
     const runtime = serviceRuntime(dbPath);
 
-    await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller", message: "join" });
-    await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller", message: "join" });
+    await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller", message: "join", mesh: installation });
+    await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller", message: "join", mesh: installation });
 
     expect(sessionKinds(dbPath)).toEqual(["service", "service"]);
   });
@@ -125,7 +130,7 @@ describe("service tenant admission", () => {
     const service = new StaticServiceContinuity("github-poller");
     const runtime = new TenantIdentityRuntime({
       dbPath,
-      tenants: new Map([["github-poller", { kind: "service" as const, continuity: service }]]),
+      tenants: new Map([["github-poller", { kind: "service" as const, continuity: service, serviceAdmission: admission }]]),
       now: () => 1_000,
       idGenerator: sequence("id"),
     });
@@ -134,7 +139,7 @@ describe("service tenant admission", () => {
     await expect(service.compile()).rejects.toThrow("service tenants are not compiled");
 
     const joined = await runtime.join("github-poller", {
-      clientId: "poller", surfaceId: "poller", message: "join",
+      clientId: "poller", surfaceId: "poller", message: "join", mesh: installation,
     });
     expect(joined.kernelVersion).toBe("service-static");
   });
@@ -147,7 +152,7 @@ describe("service tenant admission", () => {
 
     const runtime = serviceRuntime(join(root, "runtime.db"));
     const joined = await runtime.join("github-poller", {
-      clientId: "poller", surfaceId: "poller", message: "join",
+      clientId: "poller", surfaceId: "poller", message: "join", mesh: installation,
     });
 
     expect(joined.writeScopes).toEqual([]);
@@ -159,7 +164,7 @@ describe("service tenant admission", () => {
     const runtime = serviceRuntime(join(root, "runtime.db"));
 
     const joined = await runtime.join("github-poller", {
-      clientId: "poller", surfaceId: "poller", message: "join",
+      clientId: "poller", surfaceId: "poller", message: "join", mesh: installation,
     });
 
     expect(joined.leaseId).not.toBe("");
@@ -187,7 +192,7 @@ describe("service tenant admission", () => {
     const runtime = serviceRuntime(join(root, "runtime.db"));
 
     const joined = await runtime.join("github-poller", {
-      clientId: "poller", surfaceId: "poller", message: "join",
+      clientId: "poller", surfaceId: "poller", message: "join", mesh: installation,
     });
 
     expect(joined.writeScopes).toEqual([]);
@@ -205,7 +210,7 @@ describe("service tenant admission", () => {
     });
 
     await expect(runtime.join("github-poller", {
-      clientId: "poller", surfaceId: "poller", message: "join",
+      clientId: "poller", surfaceId: "poller", message: "join", mesh: installation,
     })).rejects.toThrow("identity tenant is not registered");
     expect(sessionKinds(dbPath)).toEqual([]);
   });
@@ -242,7 +247,7 @@ describe("service tenant admission", () => {
     const dbPath = join(root, "runtime.db");
     const runtime = serviceRuntime(dbPath);
 
-    await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller", message: "join" });
+    await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller", message: "join", mesh: installation });
 
     expect(sessionKinds(dbPath)).toEqual(["service"]);
   });
@@ -257,12 +262,12 @@ describe("service tenant admission", () => {
         dbPath: join(root, `runtime-${index}.db`),
         tenants: new Map([[
           "github-poller",
-          { kind: "service" as const, continuity: new StaticServiceContinuity("github-poller"), mesh },
+          { kind: "service" as const, continuity: new StaticServiceContinuity("github-poller"), serviceAdmission: admission, mesh },
         ]]),
         now: () => 1_000,
         idGenerator: sequence(`id${index}`),
       });
-      await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller", message: "join" });
+      await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller", message: "join", mesh: installation });
     }
 
     expect(ids.length).toBe(2);
@@ -275,8 +280,8 @@ describe("service tenant admission", () => {
     const mesh = { registerRecipient: (r: unknown) => { ids.push((r as { instance_id: string }).instance_id); } };
     const runtime = serviceRuntime(join(root, "runtime.db"), mesh);
 
-    await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller", message: "join" });
-    await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller-2", message: "join" });
+    await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller", message: "join", mesh: installation });
+    await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller-2", message: "join", mesh: installation });
 
     expect(ids.length).toBe(2);
     expect(ids[0]).not.toBe(ids[1]);
@@ -299,7 +304,7 @@ describe("service tenant registration gate", () => {
     const definitions = createDefaultTenantDefinitions({
       animaOrigin: "http://127.0.0.1:1",
       agentIds: ["bruno", "eli", "abel"],
-      serviceTenants: [{ agentId: "github-poller" }],
+      serviceTenants: [{ agentId: "github-poller", ...admission }],
       fetcher: async () => new Response("{}"),
     });
 

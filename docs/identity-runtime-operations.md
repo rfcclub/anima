@@ -18,6 +18,22 @@ Promotion additionally requires an authority-configured, actor-bound approval cr
 
 Set `continuity.identityRuntime: true` for a surface to use the server projection. The ANIMA bridge joins before provider invocation and compares the server projection with the legacy prompt byte-for-byte. A mismatch fails the opted-in turn rather than silently falling back. Disabling `continuity.identityRuntime` returns the surface to the legacy prompt path, which is unchanged.
 
+## Service tenants
+
+A non-model installation (for example the GitHub poller) can be registered as a `service` tenant instead of a compiled model agent. A service tenant is never compiled: it receives an honestly static, empty projection (`kernelVersion` and `substrateViewVersion` are `service-static`), no read or write scopes, and no recall or remember path. Any call that would compile, remember or recall through a service tenant throws.
+
+Admission is operator configuration, and a name alone proves nothing. `IDENTITY_RUNTIME_SERVICE_TENANTS` holds a JSON array of explicit admissions:
+
+```json
+[{"agentId":"github-poller","clientId":"poller","installation":{"harness":"poller","cwd":"/srv/anima/github-poller","machine":"poller-host"}}]
+```
+
+- Absent or blank means no service is registered, so deploying the code admits nothing by itself.
+- A bare name, a non-array value, or an entry missing `clientId` or any installation field fails startup instead of silently admitting nothing.
+- A service `agentId` may not reuse a roster agent name; that is a refusal, never an override that turns a compiled agent into a service.
+
+A join is admitted only when its `clientId` and its installation `harness`, `cwd` and `machine` all match the configured admission exactly. Any other client, a different installation, or a join that states no installation is refused before a lease, session or Mesh enrollment exists. A service therefore holds only its own authenticated Mesh session; it gains no model-agent memory or identity, and it can only ever enroll as its own stable installation ID.
+
 ## Observability and recovery
 
 Inspect only bounded event metadata: projection id, state hash, lease id, source client, outcome, and timestamps. Event records deliberately exclude prompts, recalled memories, proposal content, database paths, and capability tokens. Events returned to a client are restricted to that client's active lease.
