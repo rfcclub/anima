@@ -1,6 +1,7 @@
 import { version } from "../../package.json";
 import type { ProviderDef, ProviderModelDef } from "../config/types";
 import { ProviderError, type Provider, type ProviderMessage, type ProviderRequest, type ProviderResponse } from "./interface";
+import { isLoopbackBaseUrl } from "../shared-knowledge/boundary";
 
 export function openCodeGoMetadata(
   config: Pick<ProviderDef, "id" | "baseUrl">,
@@ -24,10 +25,12 @@ export function openCodeGoMetadata(
 export class OpenAIv1ChatProvider implements Provider {
   readonly name: string;
   readonly sharedSafe: boolean;
+  readonly localOnly: boolean;
 
   constructor(private readonly config: ProviderDef) {
     this.name = config.id;
     this.sharedSafe = config.sharedSafe ?? false;
+    this.localOnly = isLoopbackBaseUrl(config.baseUrl);
   }
 
   // Providers using api: anthropic-messages that require explicit cache_control breakpoints.

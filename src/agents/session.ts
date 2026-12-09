@@ -717,7 +717,7 @@ export class AgentSession {
         currentIdentitySummary,
         trustedMemories,
         unverifiedMemories,
-        sharedKnowledgeCatalog: sharedKnowledgeCatalogText(),
+        sharedKnowledgeCatalog: sharedKnowledgeCatalogText(this.provider),
       });
     } else {
       systemPromptResult = buildSystemPrompt(options.agent, {
@@ -726,7 +726,7 @@ export class AgentSession {
         currentIdentitySummary,
         baseCartridges: activation.base,
         activeCartridge: activation.active,
-        sharedKnowledgeCatalog: sharedKnowledgeCatalogText(),
+        sharedKnowledgeCatalog: sharedKnowledgeCatalogText(this.provider),
       });
     }
     ({ full: system, staticPrefix, staticHash } = systemPromptResult);

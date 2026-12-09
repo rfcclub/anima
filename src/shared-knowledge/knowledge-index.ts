@@ -267,6 +267,12 @@ function matchExpression(query: string): string {
 export function refreshKnowledgeIndex(input: { root: string; index: string }): KnowledgeRefreshResult {
   const result: KnowledgeRefreshResult = { indexed: 0, updated: 0, removed: 0, unchanged: 0 };
   if (!existsSync(input.root)) return result;
+  try {
+    mkdirSync(join(input.index, ".."), { recursive: true });
+  } catch {
+    // If we cannot create the parent directory, degrade gracefully: nothing to index.
+    return result;
+  }
   const db = openIndex(input.index);
   try {
     const known = new Map(

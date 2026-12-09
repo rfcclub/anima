@@ -154,6 +154,10 @@ export interface TenantDirectRecallInput {
   /** Same guard as recall/remember: the caller must hold the lease's current projection state. */
   stateHash: string;
   query: string;
+  /** Optional: restrict shared-knowledge results to one source kind (a top-level directory). */
+  kind?: string;
+  /** Optional: keep shared-knowledge documents dated on or after this `YYYY-MM-DD` day. */
+  since?: string;
 }
 
 export interface TenantRoomReadInput extends Omit<TenantDirectRecallInput, "query"> {
@@ -475,7 +479,13 @@ export class TenantIdentityRuntime {
     if (!input.query.trim()) {
       throw new Error("query is required");
     }
-    if (tenant.recallPolicy) return tenant.recallPolicy.recall(input.query);
+    if (tenant.recallPolicy) {
+      return tenant.recallPolicy.recall({
+        query: input.query,
+        ...(input.kind ? { kind: input.kind } : {}),
+        ...(input.since ? { since: input.since } : {}),
+      });
+    }
     if (tenant.continuity.directRecall) {
       return tenant.continuity.directRecall({
         grantId: session.grantId,

@@ -108,6 +108,8 @@ export function startTenantIdentityRuntimeHttp(
             sessionToken: stringField(body, "sessionToken"),
             stateHash: stringField(body, "stateHash"),
             query: stringField(body, "query"),
+            ...(body.kind !== undefined ? { kind: optionalLimitField(body, "kind", 128) } : {}),
+            ...(body.since !== undefined ? { since: optionalDayField(body, "since") } : {}),
           }));
         }
         if (url.pathname === "/identity-runtime/shared/commit-room") {
@@ -233,6 +235,21 @@ function nullableStringField(
   const value = body[name];
   if (value === undefined || value === null) return value;
   if (typeof value !== "string") throw new Error(name + " must be a string or null");
+  return value;
+}
+
+function optionalLimitField(body: Record<string, unknown>, name: string, maxLength: number): string {
+  const value = body[name];
+  if (typeof value !== "string" || !value.trim()) throw new Error(name + " must be a non-empty string");
+  if (value.length > maxLength) throw new Error(name + " is too long");
+  return value;
+}
+
+function optionalDayField(body: Record<string, unknown>, name: string): string {
+  const value = body[name];
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new Error(name + " must be a YYYY-MM-DD date");
+  }
   return value;
 }
 

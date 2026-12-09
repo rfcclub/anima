@@ -12,6 +12,27 @@ export interface RecallResult {
   content: string;
 }
 
+/**
+ * The public recall request: one question, plus the optional source kind and
+ * since date the shared-knowledge source understands. A bare string is still
+ * accepted everywhere, so existing callers are unchanged.
+ */
+export interface RecallQuery {
+  query: string;
+  /** Restrict to one source kind (the shared knowledge's top-level directory), e.g. `notes`. */
+  kind?: string;
+  /** Keep documents dated on or after this `YYYY-MM-DD` day. */
+  since?: string;
+}
+
+/** Normalize the public recall boundary's string-or-object request. */
+export function normalizeRecallQuery(input: string | RecallQuery): RecallQuery {
+  if (typeof input === "string") return { query: input };
+  const kind = typeof input.kind === "string" && input.kind.trim() ? input.kind.trim() : undefined;
+  const since = typeof input.since === "string" && /^\d{4}-\d{2}-\d{2}$/.test(input.since) ? input.since : undefined;
+  return { query: input.query, ...(kind ? { kind } : {}), ...(since ? { since } : {}) };
+}
+
 export interface QueryClassifier {
   classify(query: string): Promise<RecallSource[]>;
 }
@@ -198,23 +219,24 @@ export interface RecallDeps {
   /** Asked whatever the classifier says (deduplicated; the classifier's own picks keep their order). */
   alwaysSources?: readonly RecallSource[];
   /** Replaces a source's dispatch; used by tests, never by production wiring. */
-  dispatchers?: Partial<Record<RecallSource, (query: string) => RecallResult | Promise<RecallResult>>>;
+  dispatchers?: Partial<Record<RecallSource, (request: RecallQuery) => RecallResult | Promise<RecallResult>>>;
   /** Test seam for the bruno_entity dispatch's relevance cut; production always uses a real BrunoEntityAdapter. */
   brunoEntityAdapter?: Pick<BrunoEntityAdapter, "recall">;
 }
 
-export async function recall(query: string, deps: RecallDeps = {}): Promise<RecallResult[]> {
+export async function recall(input: string | RecallQuery, deps: RecallDeps = {}): Promise<RecallResult[]> {
+  const request = normalizeRecallQuery(input);
   const classifier = deps.classifier ?? (await defaultClassifier());
-  const picked = await classifier.classify(query);
+  const picked = await classifier.classify(request.query);
   const sources = [...picked, ...(deps.alwaysSources ?? []).filter((source) => !picked.includes(source))];
   const dispatch = {
-    hive: dispatchHive,
-    bruno_entity: (q: string) => dispatchBrunoEntity(q, deps.brunoEntityAdapter),
+    hive: (q: RecallQuery) => dispatchHive(q.query),
+    bruno_entity: (q: RecallQuery) => dispatchBrunoEntity(q.query, deps.brunoEntityAdapter),
     rag: dispatchRag,
     ...deps.dispatchers,
   };
   const results: RecallResult[] = [];
-  for (const source of sources) results.push(await dispatch[source](query));
+  for (const source of sources) results.push(await dispatch[source](request));
   return results;
 }
 
@@ -225,10 +247,10 @@ export async function recall(query: string, deps: RecallDeps = {}): Promise<Reca
  * is a real shared-knowledge reader when one is wired into `dispatchers`; without
  * one its "not yet implemented" placeholder is never surfaced as memory.
  */
-export function createDirectRecallPolicy(deps: RecallDeps = {}): { recall(query: string): Promise<RecallResult[]> } {
+export function createDirectRecallPolicy(deps: RecallDeps = {}): { recall(input: string | RecallQuery): Promise<RecallResult[]> } {
   return {
-    recall: async (query) => {
-      const results = await recall(query, {
+    recall: async (input) => {
+      const results = await recall(input, {
         ...deps,
         alwaysSources: [...(deps.alwaysSources ?? []), "bruno_entity"],
       });

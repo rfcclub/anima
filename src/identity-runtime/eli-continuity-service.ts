@@ -8,7 +8,7 @@ import { defaultContinuityDbPath } from "../memory/continuity-adapter";
 import { createAgentMemoryStore } from "../memory/store-registry";
 import { RuntimeEventStore } from "./contract/runtime-events.ts";
 import { createAnimaProjectionCompiler } from "./anima-projection-compiler";
-import { defaultSharedKnowledgeComposition } from "../shared-knowledge/composition";
+import { sharedKnowledgeCatalogForRemoteRecipient, sharedKnowledgeReaderForRemoteRecipient } from "../shared-knowledge/composition";
 import { compileCoreIdentity, readCoreIdentityProjection, type CoreIdentityPaths } from "./core-identity-compiler";
 import { startCoreIdentityWatcher } from "./core-identity-watcher";
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
@@ -50,8 +50,9 @@ export async function createEliContinuityService(
     agent,
     cartridgeRegistry: new CartridgeRegistry({ projectRoot: options.projectRoot ?? resolve(options.roomsDir, "..") }),
     cartridgeLoader: new CartridgeLoader(),
-    // Every agent is told that the colony's shared knowledge is queryable, and how fresh each part is.
-    sharedKnowledgeCatalog: () => defaultSharedKnowledgeComposition().catalog(),
+    // Every local agent is told that the colony's shared knowledge is queryable. A joining
+    // runtime on another host receives the catalog only with the owner's explicit opt-in.
+    sharedKnowledgeCatalog: () => sharedKnowledgeCatalogForRemoteRecipient(),
   });
 
   startCoreIdentityWatcher(coreIdentityPaths(), { compile: compileCoreIdentity });
@@ -73,9 +74,11 @@ export async function createEliContinuityService(
     },
     remember: idempotentRemember(rawStore),
     recall: async ({ query }, scopes) => rawStore.recall(query, { scopes: [...scopes] }),
+    // Passages travel to the joining runtime (a remote host by default), so they
+    // are withheld unless the owner explicitly opted in to sharing them.
     directRecall: combineDirectRecall(
       storeDirectRecall(rawStore, "eli_memory"),
-      (query) => defaultSharedKnowledgeComposition().reader({ query }),
+      sharedKnowledgeReaderForRemoteRecipient(),
     ),
   });
 }

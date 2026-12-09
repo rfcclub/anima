@@ -290,7 +290,7 @@ export async function runLoopMode(
         : buildSystemPrompt(agent, {
           mode: (options.permissionMode as never) ?? agent.config.session.defaultMode,
           loop: true,
-          sharedKnowledgeCatalog: sharedKnowledgeCatalogText(),
+          sharedKnowledgeCatalog: sharedKnowledgeCatalogText(provider),
         });
       if (options.host) stepId = options.host.beginStep({ seq: i, kind: "provider", sessionId });
       const result = await provider.query({
