@@ -374,6 +374,33 @@ test("reasoning effort: the request value wins over the model extraParams defaul
   expect((await bodyFor(def)).reasoning_effort).toBe("low");
 });
 
+test("reasoning effort: an unlisted request value also clears a configured reasoning_effort default", async () => {
+  const body = await bodyFor(reasoningDef({ extraParams: { reasoning_effort: "low" } }), "none");
+  expect("reasoning_effort" in body).toBe(false);
+});
+
+test("reasoning effort: the rejected-value warning is once per turn, and a later turn warns again", async () => {
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+  globalThis.fetch = (async () => jsonResponse()) as typeof fetch;
+  try {
+    const provider = new OpenAIv1ChatProvider(reasoningDef());
+    const query = (signal: AbortSignal) => provider.query({
+      agent: "lena", mode: "plan", model: "deepseek-v4-flash", reasoningEffort: "none", signal,
+      messages: [{ role: "user", content: "hi" }],
+    });
+    const firstTurn = new AbortController().signal;
+    await query(firstTurn);
+    await query(firstTurn);
+    expect(warnings.filter((line) => line.includes("reasoning_effort"))).toHaveLength(1);
+    await query(new AbortController().signal);
+    expect(warnings.filter((line) => line.includes("reasoning_effort"))).toHaveLength(2);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
 function providerDef(overrides: Partial<ProviderDef> = {}): ProviderDef {
   return {
     id: "exampleprov",

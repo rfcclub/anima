@@ -25,8 +25,8 @@ export class OpenAIv1ChatProvider implements Provider {
   readonly name: string;
   readonly sharedSafe: boolean;
 
-  /** model + value pairs already warned about, so a scheduled caller does not flood the log. */
-  private readonly warnedEfforts = new Set<string>();
+  /** Rejected reasoning efforts already warned about, per turn (the turn's abort signal is shared by all of its queries). */
+  private readonly warnedEfforts = new WeakMap<AbortSignal, Set<string>>();
 
   constructor(private readonly config: ProviderDef) {
     this.name = config.id;
@@ -131,7 +131,9 @@ export class OpenAIv1ChatProvider implements Provider {
       if (model.reasoningEfforts?.includes(requestedEffort)) {
         body.reasoning_effort = requestedEffort;
       } else {
-        this.warnUnlistedEffort(model.id, requestedEffort);
+        // An explicit request the model cannot take must not fall back to a configured value of the same field.
+        delete body.reasoning_effort;
+        this.warnUnlistedEffort(model.id, requestedEffort, req.signal);
       }
     }
     // Streaming needs stream_options.include_usage or the final chunk never
@@ -142,10 +144,14 @@ export class OpenAIv1ChatProvider implements Provider {
     return body;
   }
 
-  private warnUnlistedEffort(modelId: string, value: string): void {
-    const key = `${modelId}\u0000${value}`;
-    if (this.warnedEfforts.has(key)) return;
-    this.warnedEfforts.add(key);
+  private warnUnlistedEffort(modelId: string, value: string, turn?: AbortSignal): void {
+    if (turn) {
+      const seen = this.warnedEfforts.get(turn) ?? new Set<string>();
+      const key = `${modelId}\u0000${value}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      this.warnedEfforts.set(turn, seen);
+    }
     console.warn(`[providers] ${this.config.id}/${modelId}: reasoning_effort "${value}" is not listed in reasoningEfforts; sending the model default`);
   }
 
