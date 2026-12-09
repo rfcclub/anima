@@ -1,4 +1,5 @@
 import { SessionStore, type SessionRecord, type TurnRecord } from "../memory/session-store";
+import { trackBackgroundWrite } from "./background-writes";
 import { detectReboot } from "./boot-id";
 
 export interface CompactionConfig {
@@ -28,6 +29,8 @@ export class SessionManager {
   private readonly maxTokens: number;
   private readonly onEnd?: (sessionId: string, agent: string) => Promise<void>;
   private activeSessions = new Map<string, string>();
+  /** End-handler writes started by this manager but not yet settled. */
+  private readonly pendingEnds = new Set<Promise<void>>();
 
   constructor(options: SessionManagerOptions) {
     this.store = options.store;
@@ -78,22 +81,14 @@ export class SessionManager {
     const existingId = this.activeSessions.get(key);
     if (existingId) {
       // Fire onEnd hook before ending the session
-      if (this.onEnd) {
-        this.onEnd(existingId, agent).catch((err) =>
-          console.error("[session-manager] onEnd hook failed:", err),
-        );
-      }
+      this.startEndHandler(existingId, agent);
       this.store.endSession(existingId);
       this.activeSessions.delete(key);
     } else {
       // Close whatever's latest in DB
       const latest = this.store.getLatestSession(agent, channel);
       if (latest && !latest.ended) {
-        if (this.onEnd) {
-          this.onEnd(latest.id, agent).catch((err) =>
-            console.error("[session-manager] onEnd hook failed:", err),
-          );
-        }
+        this.startEndHandler(latest.id, agent);
         this.store.endSession(latest.id);
       }
     }
@@ -131,14 +126,52 @@ export class SessionManager {
     const sessionId = this.activeSessions.get(key) ?? (latest && !latest.ended ? latest.id : undefined);
     if (sessionId) {
       // Fire onEnd hook before ending the session
-      if (this.onEnd) {
-        this.onEnd(sessionId, agent).catch((err) =>
-          console.error("[session-manager] onEnd hook failed:", err),
-        );
-      }
+      this.startEndHandler(sessionId, agent);
       this.store.endSession(sessionId);
       this.activeSessions.delete(key);
     }
+  }
+
+  /**
+   * Start the session-end write and track it. Ending the session must not wait
+   * on a model call, but the write must not be lost to a restart either:
+   * `drain()` awaits every handler this manager started.
+   */
+  private startEndHandler(sessionId: string, agent: string): void {
+    if (!this.onEnd) return;
+    // Registered process-wide as well: most call sites build a manager per
+    // request, so only the process tracker outlives the handler.
+    const pending: Promise<void> = trackBackgroundWrite(
+      this.onEnd(sessionId, agent)
+        .catch((err) => {
+          console.error("[session-manager] onEnd hook failed:", err);
+        })
+        .finally(() => this.pendingEnds.delete(pending)),
+    );
+    this.pendingEnds.add(pending);
+  }
+
+  /**
+   * Await every session-end write this manager started. Call before process
+   * exit.
+   *
+   * Bounded: an `onEnd` handler that stalls (a hung provider call) must not
+   * hang shutdown or the send-agents-home cron forever. Settles with `false`
+   * when the deadline passed with writes still pending, so the caller can log
+   * an unsettled persistence distinctly from a clean drain.
+   */
+  async drain(timeoutMs = 10_000): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.pendingEnds.size > 0) {
+      const settled = await Promise.race([
+        // allSettled, not all: a tracked write whose own error boundary failed
+        // must not make drain() throw instead of reporting an unsettled drain.
+        Promise.allSettled([...this.pendingEnds]).then(() => true),
+        Bun.sleep(Math.max(0, deadline - Date.now())).then(() => false),
+      ]);
+      if (!settled) return false;
+    }
+    return true;
   }
 
   resetSession(sessionId: string): void {

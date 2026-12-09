@@ -6,6 +6,8 @@ export interface CloseOpenSessionsOptions {
   agents: string[];
   channel: string;
   onEnd?: (sessionId: string, agent: string) => Promise<void>;
+  /** Give up waiting for the end handlers after this long (default 10s). */
+  drainTimeoutMs?: number;
 }
 
 export interface CloseOpenSessionsResult {
@@ -13,6 +15,14 @@ export interface CloseOpenSessionsResult {
   /** True when no onEnd was given: sessions end without a summary or beam. */
   endHandlerMissing: boolean;
   failed: Array<{ agent: string; error: string }>;
+  /**
+   * Settles when every end handler started here has finished, or with `false`
+   * once the drain deadline passed with writes still in flight. `closeSession`
+   * returns as soon as the session is marked ended, so a caller that is about
+   * to exit must await this or the summary and the beam write are lost — and
+   * must report `false` as unsettled persistence, not as success.
+   */
+  drained: Promise<boolean>;
 }
 
 /** Ends each agent's latest open session on `channel`. One agent failing does not stop the rest. */
@@ -28,7 +38,13 @@ export function closeOpenSessions(options: CloseOpenSessionsOptions): CloseOpenS
       }
     : undefined;
   const manager = new SessionManager({ store, onEnd: serialEnd });
-  const result: CloseOpenSessionsResult = { closed: [], failed: [], endHandlerMissing: !onEnd };
+  const result: CloseOpenSessionsResult = {
+    closed: [],
+    failed: [],
+    endHandlerMissing: !onEnd,
+    // Assigned after the loop: only then is every handler scheduled.
+    drained: Promise.resolve(true),
+  };
   for (const agent of agents) {
     try {
       const session = store.getLatestSession(agent, channel);
@@ -39,6 +55,7 @@ export function closeOpenSessions(options: CloseOpenSessionsOptions): CloseOpenS
       result.failed.push({ agent, error: err instanceof Error ? err.message : String(err) });
     }
   }
+  result.drained = manager.drain(options.drainTimeoutMs);
   return result;
 }
 
