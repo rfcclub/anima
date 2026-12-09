@@ -55,7 +55,10 @@ function activatingProvider(requests: ProviderRequest[], name = "recall-history"
   return {
     name: "fake",
     async query(request: ProviderRequest): Promise<ProviderResponse> {
-      requests.push(structuredClone(request));
+      // Keep the request for assertions but drop the guard function: auto mode hands
+      // one in, and it is not structured-cloneable.
+      const { canUseTool: _guard, ...rest } = request;
+      requests.push(structuredClone(rest) as ProviderRequest);
       if (request.messages.some((message) => message.role === "tool")) {
         return { message: { role: "assistant", content: "recalled" } };
       }
@@ -150,7 +153,10 @@ describe("catalog to provider call to returned body", () => {
 });
 
 describe("the real session wiring offers activation for a served line", () => {
-  async function runSession(storeResult: boolean): Promise<{ requests: ProviderRequest[]; system: string }> {
+  async function runSession(
+    storeResult: boolean,
+    overrides: { mode?: "plan" | "auto"; allowedTools?: string[]; autoModeOptIn?: boolean } = {},
+  ): Promise<{ requests: ProviderRequest[]; system: string }> {
     const { registry } = await setup(storeResult);
     const { AgentSession } = await import("../../src/agents/session");
     const { JsonlStore } = await import("../../src/memory/jsonl-store");
@@ -167,8 +173,12 @@ describe("the real session wiring offers activation for a served line", () => {
       config: {
         identity: { name: "tester", label: "Tester" },
         provider: { type: "fake", model: "model-a" },
-        policy: { allowedRoots: [roomDir], readOnlyRoots: [], allowedTools: [] },
-        session: { defaultMode: "plan", autoModeOptIn: false, compactThreshold: 0 },
+        policy: { allowedRoots: [roomDir], readOnlyRoots: [], allowedTools: overrides.allowedTools ?? [] },
+        session: {
+          defaultMode: overrides.mode ?? "plan",
+          autoModeOptIn: overrides.autoModeOptIn ?? false,
+          compactThreshold: 0,
+        },
         boot: { gene: "SOUL.md", soul: "SOUL.md", sessionContext: [] },
         cartridges: { universal: ["engineering"] },
         mcp: { servers: [] },
@@ -182,7 +192,12 @@ describe("the real session wiring offers activation for a served line", () => {
       cartridgeLoader: new (await import("../../src/cartridge/loader")).CartridgeLoader(),
       log: () => {},
     });
-    await session.run({ agent, message: "what did we decide about the retry budget", mode: "plan", sessionId: "activation-turn" });
+    await session.run({
+      agent,
+      message: "what did we decide about the retry budget",
+      mode: overrides.mode ?? "plan",
+      sessionId: "activation-turn",
+    });
     return { requests, system: String(requests[0]!.system) };
   }
 
@@ -197,6 +212,23 @@ describe("the real session wiring offers activation for a served line", () => {
     expect(tools).toContain(ACTIVATE_TOOL);
     const toolTurn = requests.find((request) => request.messages.some((message) => message.role === "tool"));
     expect(String(toolTurn!.messages.at(-1)!.content)).toContain(BODY);
+  });
+
+  test("in auto mode the activation tool is not blocked as undeclared", async () => {
+    // The session creates its auto guard after cartridge expansion served the catalog
+    // line, so the guard must allow activate_skill: otherwise the served skill can
+    // never be loaded in auto mode.
+    const { requests, system } = await runSession(true, { mode: "auto", allowedTools: [], autoModeOptIn: true });
+    // The line was served, so the auto guard has to let its tool through.
+    expect(system).toContain(`recall-history: ${DESCRIPTION}`);
+
+    // The provider called the activation tool and got the body back as a tool result
+    // instead of a "tool blocked" error from the auto guard.
+    const toolTurn = requests.find((request) => request.messages.some((message) => message.role === "tool"));
+    expect(toolTurn).toBeDefined();
+    const result = String(toolTurn!.messages.at(-1)!.content);
+    expect(result).toContain(BODY);
+    expect(result).not.toContain("blocked");
   });
 
   test("without a passing eval the body stays in the prompt and no activation tool is offered", async () => {

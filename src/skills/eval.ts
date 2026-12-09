@@ -255,7 +255,14 @@ async function runOnce(
       signal: deadline.signal,
     };
 
-    const answer = options.provider.query(request);
+    // A provider that throws synchronously (an unreachable endpoint, a bad config)
+    // must not take the whole eval down: the run is unfinished, never a measurement.
+    let answer: ReturnType<Provider["query"]>;
+    try {
+      answer = options.provider.query(request);
+    } catch {
+      return timedOut(undefined);
+    }
     if (isAsyncGenerator<ProviderChunk>(answer)) {
       // A streamed run reports its model on a usage chunk, so every chunk is inspected
       // for one: a provider that falls back to another model must not slip past the
@@ -297,12 +304,16 @@ async function runOnce(
 
     // The non-streamed path: race the answer against the deadline, so a provider that
     // never resolves is stopped instead of hanging the eval.
-    const response = await Promise.race([answer as Promise<ProviderResponse>, deadline.expired]);
-    if (response === DEADLINE) {
-      // A late rejection must not become an unhandled rejection once the race is over.
-      (answer as Promise<ProviderResponse>).catch(() => {});
-      return timedOut(undefined);
-    }
+    const pending = answer as Promise<ProviderResponse>;
+    // A late rejection must not become an unhandled rejection once the race is over.
+    pending.catch(() => {});
+    const response = await Promise.race([
+      // A rejection (the provider errored) is an unfinished run, exactly like a
+      // deadline: catching it here keeps one failed call from aborting the eval.
+      pending.then((value) => value, () => DEADLINE),
+      deadline.expired,
+    ]);
+    if (response === DEADLINE) return timedOut(undefined);
     // Only the first call is classified, exactly like the streamed path.
     return {
       outcome: classify(response.tool_calls?.[0], subject),
@@ -375,8 +386,9 @@ export async function runSkillActivationEval(options: SkillEvalOptions): Promise
   const positives = results.filter((result) => result.should_trigger);
   const negatives = results.filter((result) => !result.should_trigger);
   const description = subject.descriptionOverride ?? subject.description;
-  const directCalls = results.reduce((sum, result) => sum + result.direct_tool, 0);
-  const activations = results.reduce((sum, result) => sum + result.activated, 0);
+  // Only a should-trigger query is evidence of redundancy: a direct call on a near
+  // miss is a false positive, not the skill being bypassed where it was needed.
+  const directCalls = positives.reduce((sum, result) => sum + result.direct_tool, 0);
   const timedOutRuns = results.reduce((sum, result) => sum + result.timed_out, 0);
   const truncated = spent >= budget && results.some((result) => result.runs < runsPerQuery);
   const completeEvidence = positives.length > 0 && negatives.length > 0;
@@ -406,6 +418,8 @@ export async function runSkillActivationEval(options: SkillEvalOptions): Promise
     // another model is not evidence that the switch is safe.
     passed: completeEvidence && !truncated && !modelMismatch && timedOutRuns === 0
       && results.every((result) => result.pass),
-    redundant: Boolean(subject.tool) && directCalls > activations,
+    // A wrapper skill is redundant as soon as its tool is called directly: the agent
+    // reached the tool without the skill, so the skill only adds a step to ignore.
+    redundant: Boolean(subject.tool) && directCalls > 0,
   };
 }

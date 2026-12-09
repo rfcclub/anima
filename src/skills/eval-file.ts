@@ -7,7 +7,7 @@
  * Nothing here writes memory, inboxes or the work queue. The only file written is
  * the skill's own `eval.json` / `<skill>.eval.json` result.
  */
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { readFile } from "node:fs/promises";
 import yaml from "js-yaml";
 import type { Provider } from "../providers/interface";
@@ -24,6 +24,17 @@ export interface SkillFileSubject extends SkillEvalSubject {
   path: string;
 }
 
+/**
+ * The name a skill file goes by: its frontmatter `name` when present, else the
+ * directory for a `skills/<name>/SKILL.md` skill, else the file's stem. Falling back
+ * to the literal `SKILL` would measure an activation of a name no turn can call.
+ */
+export function skillNameFromPath(skillPath: string): string {
+  return basename(skillPath) === "SKILL.md"
+    ? basename(dirname(skillPath))
+    : basename(skillPath, ".md");
+}
+
 /** Read `skills/<name>.md` (or `skills/<name>/SKILL.md`) as an eval subject. */
 export async function readSkillSubject(
   skillPath: string,
@@ -33,9 +44,7 @@ export async function readSkillSubject(
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
   if (!match) throw new Error(`${skillPath}: no YAML frontmatter`);
   const frontmatter = (yaml.load(match[1]) ?? {}) as Record<string, unknown>;
-  const name = typeof frontmatter.name === "string"
-    ? frontmatter.name
-    : basename(basename(skillPath, ".md"), ".md");
+  const name = typeof frontmatter.name === "string" ? frontmatter.name : skillNameFromPath(skillPath);
   const description = typeof frontmatter.description === "string" ? frontmatter.description : "";
   if (!description) throw new Error(`${skillPath}: no description in frontmatter`);
   // The tool a wrapper skill exists to call is declared explicitly (`--tool`), never

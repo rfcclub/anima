@@ -266,6 +266,68 @@ describe("skill activation eval runner", () => {
     expect(requests[0]!.tools?.map((tool) => tool.name)).toContain("recall_search");
   });
 
+  test("a wrapper skill is redundant as soon as its tool is called directly, even at equal counts", async () => {
+    // One run loads the skill, one calls the wrapper's tool directly: the tool is
+    // reached without the skill half the time, so the skill is already a redundant step.
+    let call = 0;
+    const provider: Provider = {
+      name: "fake",
+      async query(): Promise<ProviderResponse> {
+        call++;
+        return call === 1
+          ? toolCall(ACTIVATE_TOOL)
+          : toolCall("recall_search");
+      },
+    };
+
+    const report = await runSkillActivationEval({
+      skill: { ...SKILL, tool: "recall_search" },
+      evalSet: [
+        { query: "what did we decide", should_trigger: true },
+        { query: "write a function that reverses a string", should_trigger: true },
+      ],
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 1,
+    });
+
+    expect(report.queries.reduce((sum, query) => sum + query.activated, 0)).toBe(1);
+    expect(report.queries.reduce((sum, query) => sum + query.direct_tool, 0)).toBe(1);
+    expect(report.redundant).toBe(true);
+  });
+
+  test("a provider that rejects a run leaves it unfinished instead of crashing the eval", async () => {
+    // A provider that throws — synchronously or as a rejection — must not take the
+    // whole eval down: the run is reported as unfinished and can never pass.
+    let call = 0;
+    const provider: Provider = {
+      name: "broken",
+      query(request: ProviderRequest): Promise<ProviderResponse> {
+        call++;
+        if (call === 1) throw new Error("sync boom");
+        return Promise.reject(new Error(`boom for ${String(request.model)}`));
+      },
+    };
+
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [
+        { query: "what did we decide", should_trigger: true },
+        { query: "write a function that reverses a string", should_trigger: false },
+      ],
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 2,
+    });
+
+    expect(call).toBe(4);
+    expect(report.queries.every((query) => query.activated === 0 && query.pass === false)).toBe(true);
+    expect(report.timed_out_runs).toBe(4);
+    expect(report.passed).toBe(false);
+  });
+
   test("an unrelated tool call counts as neither", async () => {
     const provider: Provider = {
       name: "fake",

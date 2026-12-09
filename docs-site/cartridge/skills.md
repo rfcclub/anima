@@ -32,7 +32,8 @@ tool call. Each run is recorded as one of:
 Per query the report gives `activated`, `direct_tool`, `other`, `activation_rate` and `pass`. A positive
 query (`should_trigger: true`) passes at or above the threshold (0.5); a negative query passes only when
 it never activates. The report also carries the positives/negatives summary, a `passed` verdict, and
-`redundant` — true when a wrapper skill's tool is called directly more often than the skill is activated.
+`redundant` — true when a wrapper skill's tool is called directly (on a should-trigger query) at all: the
+agent reached the tool without loading the skill, so the skill only adds a step.
 The result is JSON, tied to the description text (`description_hash`) and the model.
 
 ```ts

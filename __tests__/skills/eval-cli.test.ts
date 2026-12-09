@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { resolveSkillPath, runSkillsCli } from "../../src/skills/cli";
+import { readSkillSubject } from "../../src/skills/eval-file";
 import { evalResultKey, skillEvalPath } from "../../src/skills/eval-store";
 import { ACTIVATE_TOOL } from "../../src/skills/eval";
 import type { Provider } from "../../src/providers/interface";
@@ -179,6 +180,30 @@ describe("anima skills eval", () => {
 
     expect(code).toBe(1);
     expect(errors.join("")).toContain("nope");
+  });
+});
+
+describe("a directory skill is named after its directory", () => {
+  test("without a frontmatter name, skills/<name>/SKILL.md is measured as <name>", async () => {
+    const root = await mkdtemp(join(tmpdir(), "skill-subject-"));
+    await mkdir(join(root, "skills", "recall-history"), { recursive: true });
+    const skillPath = join(root, "skills", "recall-history", "SKILL.md");
+    await writeFile(skillPath, `---\ntype: skill\ndescription: ${DESCRIPTION}\n---\n\nRECALL BODY\n`);
+
+    const subject = await readSkillSubject(skillPath);
+
+    // A well-formed directory skill relies on its directory name; falling back to
+    // "SKILL" would make the eval measure an activation of a different name.
+    expect(subject.name).toBe("recall-history");
+  });
+
+  test("a frontmatter name still wins", async () => {
+    const root = await mkdtemp(join(tmpdir(), "skill-subject-"));
+    await mkdir(join(root, "skills", "recall-history"), { recursive: true });
+    const skillPath = join(root, "skills", "recall-history", "SKILL.md");
+    await writeFile(skillPath, `---\ntype: skill\nname: memory-recall\ndescription: ${DESCRIPTION}\n---\n\nRECALL BODY\n`);
+
+    expect((await readSkillSubject(skillPath)).name).toBe("memory-recall");
   });
 });
 

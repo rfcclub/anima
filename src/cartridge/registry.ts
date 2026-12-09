@@ -1,4 +1,4 @@
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -39,8 +39,15 @@ export interface ExpandOptions {
 
 interface ResolvedSkill {
   path: string;
+  /** The skill's own name: frontmatter `name`, else the file or directory name. */
+  name: string;
   description: string;
   body: string;
+}
+
+/** The name a skill file goes by when its frontmatter does not declare one. */
+function skillNameFromPath(path: string): string {
+  return basename(path) === "SKILL.md" ? basename(dirname(path)) : basename(path, ".md");
 }
 
 export interface CartridgeEntry {
@@ -220,8 +227,10 @@ export class CartridgeRegistry {
       console.warn(declineMessage(skillName, decision.reason ?? "no passing stored eval"));
       return found.body;
     }
-    options.catalog.add({ name: skillName, description: found.description, body: found.body });
-    return `- ${skillName}: ${found.description}`;
+    // The catalog line and the activation it answers carry the skill's own name, not
+    // the declaration key: a directory skill may declare no frontmatter name.
+    options.catalog.add({ name: found.name, description: found.description, body: found.body });
+    return `- ${found.name}: ${found.description}`;
   }
 
   /**
@@ -241,6 +250,9 @@ export class CartridgeRegistry {
           const frontmatter = (yaml.load(match[1]) ?? {}) as Record<string, unknown>;
           return {
             path,
+            name: typeof frontmatter.name === "string" && frontmatter.name !== ""
+              ? frontmatter.name
+              : skillNameFromPath(path),
             description: typeof frontmatter.description === "string" ? frontmatter.description : "",
             body: match[2].trim(),
           };
