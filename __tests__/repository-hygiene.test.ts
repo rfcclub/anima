@@ -36,3 +36,21 @@ test("RH-5: deleted generated artifacts use bounded binary diffs while source st
     "graphify-out/graph.json: diff: unset", "_archive/example.ts: diff: unset", "state/example.json: diff: unset", "scripts/sync-skills.ts: diff: unspecified"
   ]);
 });
+test("RH-6: CLAUDE.md documents local graph regeneration and ignored graph output", () => {
+  const guide = readFileSync(resolve(root, "CLAUDE.md"), "utf8");
+  expect(guide).toMatch(/graphify extract/);
+  expect(guide).toMatch(/graphify update/);
+  expect(guide).toMatch(/graphify-out\//);
+});
+test("RH-7: only Bun remains the package manager of record", () => {
+  const paths = tracked();
+  expect(paths.filter(p => /(?:^|\/)pnpm-workspace\.ya?ml$/.test(p))).toEqual([]);
+  const manifests = paths.filter(p => /(?:^|\/)package\.json$/.test(p));
+  const foreign = manifests.flatMap(p => {
+    const scripts: Record<string, string> = JSON.parse(readFileSync(resolve(root, p), "utf8")).scripts ?? {};
+    return Object.entries(scripts)
+      .filter(([, command]) => /(?:^|&&|;\s*)(?:npm|pnpm|yarn)\s/.test(command))
+      .map(([name]) => `${p}:${name}`);
+  });
+  expect(foreign).toEqual([]);
+});
