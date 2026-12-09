@@ -276,6 +276,7 @@ function statusFor(error: unknown): number {
   if (error instanceof RuntimeDrainingError) return 503;
   if (!(error instanceof Error)) return 409;
   if (error.message.endsWith(" is invalid")) return 400;
+  if (error.message.endsWith(" calendar day")) return 400;
   if (error.message === "sessionToken is required") return 401;
   if (error.message === "identity tenant is not registered") return 404;
   if (error.message === "mesh enrollment is not configured") return 404;
