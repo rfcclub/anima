@@ -22,17 +22,28 @@ Set `continuity.identityRuntime: true` for a surface to use the server projectio
 
 A non-model installation (for example the GitHub poller) can be registered as a `service` tenant instead of a compiled model agent. A service tenant is never compiled: it receives an honestly static, empty projection (`kernelVersion` and `substrateViewVersion` are `service-static`), no read or write scopes, and no recall or remember path. Any call that would compile, remember or recall through a service tenant throws.
 
-Admission is operator configuration, and a name alone proves nothing. `IDENTITY_RUNTIME_SERVICE_TENANTS` holds a JSON array of explicit admissions:
+Admission is operator configuration, and a name alone proves nothing. Request metadata is never proof of identity: a service join also needs an **authenticated service principal** that the listener establishes from a credential. Two settings describe that boundary.
+
+`IDENTITY_RUNTIME_SERVICE_TENANTS` holds a JSON array of explicit admissions:
 
 ```json
-[{"agentId":"github-poller","clientId":"poller","installation":{"harness":"poller","cwd":"/srv/anima/github-poller","machine":"poller-host"}}]
+[{"agentId":"github-poller","principalId":"poller-principal","clientId":"poller","installation":{"harness":"poller","cwd":"/srv/anima/github-poller","machine":"poller-host"}}]
+```
+
+`IDENTITY_RUNTIME_SERVICE_PRINCIPALS` holds the credentials those principals authenticate with. Tokens stay in process configuration and are never logged or returned:
+
+```json
+[{"principalId":"poller-principal","token":"..."}]
 ```
 
 - Absent or blank means no service is registered, so deploying the code admits nothing by itself.
-- A bare name, a non-array value, or an entry missing `clientId` or any installation field fails startup instead of silently admitting nothing.
+- A bare name, a non-array value, a duplicate principal, or an entry missing `principalId`, `clientId` or any installation field fails startup instead of silently admitting nothing.
 - A service `agentId` may not reuse a roster agent name; that is a refusal, never an override that turns a compiled agent into a service.
+- A service tenant whose `principalId` has no configured token fails startup, so a service can never be registered without a boundary that authenticates it.
 
-A join is admitted only when its `clientId` and its installation `harness`, `cwd` and `machine` all match the configured admission exactly. Any other client, a different installation, or a join that states no installation is refused before a lease, session or Mesh enrollment exists. A service therefore holds only its own authenticated Mesh session; it gains no model-agent memory or identity, and it can only ever enroll as its own stable installation ID.
+The boundary authenticates a bearer credential and reports the matching service principal to the runtime; the request body cannot supply or override it. A service join is therefore admitted only when it arrives with the authenticated principal configured for that tenant **and** its `clientId` and installation `harness`, `cwd` and `machine` match exactly. A request with no credential, a credential belonging to another principal, another client, a different installation, or no stated installation is refused before a lease, session or Mesh enrollment exists. The tuple is an additional constraint, never the proof.
+
+A service principal is scoped to service tenants only: presenting it on an agent tenant is refused, so a service credential can never borrow a model identity. A service therefore holds only its own authenticated Mesh session; it gains no model-agent memory or identity, and it can only ever enroll as its own stable installation ID. The default listener still relies on private-network placement for agent traffic; it does not authenticate agent callers, so it reports them as unauthenticated and a service join through it is refused.
 
 ## Observability and recovery
 

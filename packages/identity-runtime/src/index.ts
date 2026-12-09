@@ -61,10 +61,17 @@ export {
 } from "./service-continuity.ts";
 export {
   startTenantIdentityRuntimeHttp,
+  tenantIdentityRuntimeFetch,
 } from "./tenant-http.ts";
 export {
   privateTenantRuntimeSecurity,
   uuidBearerTenantSecurity,
+  servicePrincipalTenantSecurity,
+  parseServicePrincipals,
+  unauthenticatedTenantCaller,
+  type ServicePrincipal,
+  type ServicePrincipalTenantSecurityOptions,
+  type TenantCaller,
   type TenantRuntimeSecurity,
 } from "./tenant-security.ts";
 export {

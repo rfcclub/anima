@@ -8,6 +8,7 @@ import { loadMeshEnrollmentConfig } from "./mesh-enrollment.ts";
 import { installRuntimeShutdown } from "./lifecycle.ts";
 import { readRosterAgentIds, resolveColonyPath } from "./roster.ts";
 import { startTenantIdentityRuntimeHttp } from "./tenant-http.ts";
+import { parseServicePrincipals, servicePrincipalTenantSecurity } from "./tenant-security.ts";
 import { TenantIdentityRuntime } from "./tenant-runtime.ts";
 
 // Bruno's recall classifier (Jev via TypeSafe) needs this key; a service manager
@@ -35,6 +36,14 @@ console.log(`identity-runtime roster: ${rosterAgentIds.length} agents from ${col
 const serviceTenants = parseServiceTenants(Bun.env.IDENTITY_RUNTIME_SERVICE_TENANTS);
 console.log(`identity-runtime service tenants: ${serviceTenants.length ? serviceTenants.map((service) => service.agentId).join(", ") : "none"}`);
 
+/**
+ * Service principals and their credentials, separate from the tenants they may join. A service
+ * tenant is only reachable from the principal configured for it; a service with no principal here
+ * cannot join at all. Tokens stay in memory and are never logged.
+ */
+const servicePrincipals = parseServicePrincipals(Bun.env.IDENTITY_RUNTIME_SERVICE_PRINCIPALS);
+console.log(`identity-runtime service principals: ${servicePrincipals.size ? [...servicePrincipals.keys()].join(", ") : "none"}`);
+
 const mesh = new MeshBus(Bun.env.IDENTITY_RUNTIME_MESH_DB);
 // Colony Mesh admission is off unless IDENTITY_RUNTIME_MESH_URL, _KEY_FILE and _KID are all set.
 const meshEnrollment = loadMeshEnrollmentConfig(Bun.env) ?? undefined;
@@ -56,6 +65,11 @@ const server = startTenantIdentityRuntimeHttp(
   runtime,
   Bun.env.IDENTITY_RUNTIME_HOST ?? "0.0.0.0",
   Number(Bun.env.IDENTITY_RUNTIME_PORT ?? "13541"),
+  // With no configured principal this boundary authenticates nobody, which is correct: a service
+  // join is then refused instead of being admitted on request-supplied metadata alone.
+  servicePrincipalTenantSecurity(servicePrincipals, {
+    requiredPrincipals: serviceTenants.map((service) => ({ principalId: service.principalId })),
+  }),
 );
 installRuntimeShutdown({ runtime, server, closeResources: () => mesh.close() });
 console.log("identity-runtime listening on http://" + server.hostname + ":" + server.port);

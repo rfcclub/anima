@@ -15,6 +15,9 @@ afterEach(() => {
 });
 
 const installation = { harness: "poller", cwd: "/srv/anima/github-poller", machine: "poller-host" };
+const principalId = "poller-principal";
+/** What the boundary reports after it authenticated the poller's own credential. */
+const caller = { authenticated: true as const, kind: "service" as const, principalId };
 
 function sessionKinds(dbPath: string): string[] {
   const db = new Database(dbPath);
@@ -28,7 +31,7 @@ function sessionKinds(dbPath: string): string[] {
 
 function serviceRuntime(
   dbPath: string,
-  admission: { clientId: string; installation: typeof installation } = { clientId: "poller", installation },
+  admission: { principalId: string; clientId: string; installation: typeof installation } = { principalId, clientId: "poller", installation },
   extra: { enroll?: (agentId: string, hint: unknown) => Promise<unknown>; mesh?: { registerRecipient: (r: unknown) => void } } = {},
 ) {
   return new TenantIdentityRuntime({
@@ -55,7 +58,7 @@ describe("service tenant admission binding", () => {
     const runtime = serviceRuntime(dbPath);
 
     await expect(runtime.join("github-poller", {
-      clientId: "claude-cli", surfaceId: "poller", message: "join", mesh: installation,
+      clientId: "claude-cli", surfaceId: "poller", message: "join", mesh: installation, caller,
     })).rejects.toThrow("service tenant admission is invalid");
     expect(sessionKinds(dbPath)).toEqual([]);
   });
@@ -69,7 +72,7 @@ describe("service tenant admission binding", () => {
     });
 
     await expect(runtime.join("github-poller", {
-      clientId: "poller", surfaceId: "poller", message: "join",
+      clientId: "poller", surfaceId: "poller", message: "join", caller,
     })).rejects.toThrow("service tenant admission is invalid");
     expect(enrolls).toEqual([]);
     expect(sessionKinds(dbPath)).toEqual([]);
@@ -86,7 +89,7 @@ describe("service tenant admission binding", () => {
       { ...installation, machine: "other-host" },
     ]) {
       await expect(runtime.join("github-poller", {
-        clientId: "poller", surfaceId: "poller", message: "join", mesh: forged,
+        clientId: "poller", surfaceId: "poller", message: "join", mesh: forged, caller,
       })).rejects.toThrow("service tenant admission is invalid");
     }
     expect(sessionKinds(dbPath)).toEqual([]);
@@ -115,7 +118,7 @@ describe("service tenant admission binding", () => {
     });
 
     const joined = await runtime.join("github-poller", {
-      clientId: "poller", surfaceId: "poller", message: "join", mesh: installation,
+      clientId: "poller", surfaceId: "poller", message: "join", mesh: installation, caller,
     });
 
     expect(joined.writeScopes).toEqual([]);
@@ -140,7 +143,7 @@ describe("service tenant definition", () => {
     expect(() => createDefaultTenantDefinitions({
       animaOrigin: "http://127.0.0.1:1",
       agentIds: ["bruno", "github-poller"],
-      serviceTenants: [{ agentId: "github-poller", clientId: "poller", installation }],
+      serviceTenants: [{ agentId: "github-poller", principalId, clientId: "poller", installation }],
       fetcher: async () => new Response("{}"),
     })).toThrow("service tenant may not reuse an agent tenant");
   });
@@ -149,13 +152,13 @@ describe("service tenant definition", () => {
     const definitions = createDefaultTenantDefinitions({
       animaOrigin: "http://127.0.0.1:1",
       agentIds: ["bruno", "eli"],
-      serviceTenants: [{ agentId: "github-poller", clientId: "poller", installation }],
+      serviceTenants: [{ agentId: "github-poller", principalId, clientId: "poller", installation }],
       fetcher: async () => new Response("{}"),
     });
 
     expect(definitions.get("github-poller")).toMatchObject({
       kind: "service",
-      serviceAdmission: { clientId: "poller", installation },
+      serviceAdmission: { principalId, clientId: "poller", installation },
     });
   });
 });
@@ -174,7 +177,7 @@ describe("service admission from operator configuration", () => {
 
   test("an explicit admission is parsed with its client and installation", () => {
     expect(parseServiceTenants(JSON.stringify([
-      { agentId: "github-poller", clientId: "poller", installation, platform: "linux" },
-    ]))).toEqual([{ agentId: "github-poller", clientId: "poller", installation, platform: "linux" }]);
+      { agentId: "github-poller", principalId, clientId: "poller", installation, platform: "linux" },
+    ]))).toEqual([{ agentId: "github-poller", principalId, clientId: "poller", installation, platform: "linux" }]);
   });
 });

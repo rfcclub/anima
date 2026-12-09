@@ -20,6 +20,8 @@ import { StaticServiceContinuity } from "./service-continuity.ts";
  */
 export interface ServiceTenantDefinition {
   agentId: string;
+  /** The authenticated service principal the listener must establish for this tenant. */
+  principalId: string;
   clientId: string;
   installation: ServiceTenantAdmission["installation"];
   platform?: string;
@@ -91,13 +93,21 @@ export function createDefaultTenantDefinitions(
       throw new Error("service tenant may not reuse an agent tenant: " + service.agentId);
     }
     // A bare name admits nothing: the client and installation are the service's whole proof.
-    assertServiceAdmission({ clientId: service.clientId, installation: service.installation });
+    assertServiceAdmission({
+      principalId: service.principalId,
+      clientId: service.clientId,
+      installation: service.installation,
+    });
     tenants.set(service.agentId, {
       kind: "service",
       continuity: new StaticServiceContinuity(service.agentId),
       mesh: options.mesh,
       platform: service.platform,
-      serviceAdmission: { clientId: service.clientId, installation: service.installation },
+      serviceAdmission: {
+        principalId: service.principalId,
+        clientId: service.clientId,
+        installation: service.installation,
+      },
     });
   }
   return tenants;
@@ -121,13 +131,15 @@ export function parseServiceTenants(value: string | undefined): ServiceTenantDef
   return parsed.map((entry) => {
     const record = entry as Partial<ServiceTenantDefinition> | null;
     const installation = record?.installation;
-    if (typeof record?.agentId !== "string" || typeof record.clientId !== "string"
+    if (typeof record?.agentId !== "string" || typeof record.principalId !== "string"
+      || typeof record.clientId !== "string"
       || typeof installation?.harness !== "string" || typeof installation.cwd !== "string"
       || typeof installation.machine !== "string") {
-      throw new Error("IDENTITY_RUNTIME_SERVICE_TENANTS entries need agentId, clientId and installation");
+      throw new Error("IDENTITY_RUNTIME_SERVICE_TENANTS entries need agentId, principalId, clientId and installation");
     }
     return {
       agentId: record.agentId,
+      principalId: record.principalId,
       clientId: record.clientId,
       installation: { harness: installation.harness, cwd: installation.cwd, machine: installation.machine },
       ...(typeof record.platform === "string" ? { platform: record.platform } : {}),

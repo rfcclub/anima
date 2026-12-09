@@ -18,6 +18,7 @@ import {
 import { RuntimeEventStore } from "../../../src/identity-runtime/contract/runtime-events.ts";
 import { assertMeshInstallationHint, type MeshEnrollmentPort, type MeshEnrollmentResult, type MeshInstallationHint, type MeshSendInput } from "./mesh-enrollment.ts";
 import { StaticServiceContinuity, staticJoinResult } from "./service-continuity.ts";
+import type { TenantCaller } from "./tenant-security.ts";
 import { tenantInstanceId } from "./tenant-instance-id.ts";
 import { TenantMutationOutbox } from "./tenant-mutation-outbox.ts";
 
@@ -30,7 +31,7 @@ function resolveTenantKind(tenant: TenantRuntimeTenant): TenantKind {
 
 export function assertServiceAdmission(admission: ServiceTenantAdmission | undefined): asserts admission is ServiceTenantAdmission {
   if (!admission) throw new Error("service tenant requires an explicit admission");
-  if (!admission.clientId) throw new Error("service tenant admission is invalid");
+  if (!admission.principalId || !admission.clientId) throw new Error("service tenant admission is invalid");
   assertMeshInstallationHint(admission.installation);
 }
 
@@ -40,9 +41,16 @@ export function assertServiceAdmission(admission: ServiceTenantAdmission | undef
  */
 function assertServiceJoin(
   admission: ServiceTenantAdmission | undefined,
-  input: Pick<TenantJoinInput, "clientId" | "mesh">,
+  input: Pick<TenantJoinInput, "clientId" | "mesh" | "caller">,
 ): void {
   assertServiceAdmission(admission);
+  const caller = input.caller;
+  // The tuple below is request-supplied metadata: it is an additional constraint, never proof of
+  // identity. Only the listener's authenticated principal can establish "this is the poller", so a
+  // join with no service caller is refused even when every field happens to match.
+  if (!caller?.authenticated || caller.kind !== "service" || caller.principalId !== admission.principalId) {
+    throw new Error("service admission is not authenticated");
+  }
   const mesh = input.mesh;
   if (!mesh || input.clientId !== admission.clientId) {
     throw new Error("service tenant admission is invalid");
@@ -82,6 +90,12 @@ export type TenantKind = "agent" | "service";
  * exactly; anything else is a forged service claim and is refused before a lease exists.
  */
 export interface ServiceTenantAdmission {
+  /**
+   * The authenticated service principal this tenant may be joined by. It is established by the
+   * listener's credential check, never by the request body, so a request-supplied tuple alone can
+   * never admit a service.
+   */
+  principalId: string;
   clientId: string;
   installation: Pick<MeshInstallationHint, "harness" | "cwd" | "machine">;
 }
@@ -136,6 +150,11 @@ export interface TenantJoinInput {
   hostContext?: string[];
   /** Installation metadata for the final best-effort Mesh enrollment. */
   mesh?: MeshInstallationHint;
+  /**
+   * The authenticated caller, set only by the HTTP boundary from its credential check. A service
+   * tenant requires an authenticated service caller; omitting it means "unauthenticated".
+   */
+  caller?: TenantCaller;
 }
 
 export interface TenantJoinResponse {
@@ -283,6 +302,12 @@ export class TenantIdentityRuntime {
       throw new Error("identity runtime mutation recovery required");
     }
     if (input.mesh) assertMeshInstallationHint(input.mesh);
+    // A service principal is one service and nothing else: it may never be spent on an agent
+    // tenant, so a service credential can never borrow a model identity.
+    if (input.caller?.authenticated && input.caller.kind === "service"
+      && resolveTenantKind(tenant) !== "service") {
+      throw new Error("service principal may not join an agent tenant");
+    }
     // A service tenant has no compiled identity to fall back on: its explicit admission is the
     // whole proof. Check it after the generic installation validation so a malformed hint is
     // reported as malformed, and before any lease, session or Mesh enrollment exists.
