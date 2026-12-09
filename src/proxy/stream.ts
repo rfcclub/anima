@@ -1,5 +1,6 @@
 import type { ProviderDef } from "../config/types";
 import type { ProviderMessage, ProviderRequest, ProviderTool, ProviderToolDefinition } from "../providers/interface";
+import { openCodeGoMetadata } from "../providers/openai-v1-chat";
 
 type Protocol = "anthropic" | "openai";
 
@@ -69,19 +70,12 @@ function buildHeaders(req: ProviderRequest, def: ProviderDef, upstream: Protocol
   const base: Record<string, string> = upstream === "anthropic"
     ? { "x-api-key": def.apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" }
     : { "Authorization": `Bearer ${def.apiKey}`, "Content-Type": "application/json" };
+  const metadata = openCodeGoMetadata(def, req);
   return {
     ...base,
     ...def.headers,
-    ...(isOpenCodeGo(def) ? { "x-opencode-session": openCodeSessionId(req) } : {}),
+    ...(metadata ? { "User-Agent": metadata.userAgent, "x-opencode-session": metadata.sessionId } : {}),
   };
-}
-
-function isOpenCodeGo(def: ProviderDef): boolean {
-  return def.id === "opencode-go-oai" || def.baseUrl.includes("opencode.ai/zen/go");
-}
-
-function openCodeSessionId(req: ProviderRequest): string {
-  return req.sessionId?.trim() || `anima:${req.agent}`;
 }
 
 function sseHeaders(): Record<string, string> {

@@ -1,4 +1,5 @@
 import { afterEach, describe, test, expect, mock, beforeAll } from "bun:test";
+import { version } from "../../package.json";
 import { resolveModel } from "./model-resolver";
 import { parseAnthropicRequest } from "./anthropic-inbound";
 import { parseOpenAIRequest } from "./openai-inbound";
@@ -136,15 +137,21 @@ describe("streamProxyRequest OpenCode Go session routing", () => {
   });
 
   test("adds the stable conversation header on an OpenAI streaming request", async () => {
-    let headers: Headers | undefined;
+    const captured: Headers[] = [];
     globalThis.fetch = (async (_input, init = {}) => {
-      headers = new Headers(init.headers);
+      captured.push(new Headers(init.headers));
       return new Response("data: [DONE]\\n\\n", { status: 200, headers: { "Content-Type": "text/event-stream" } });
     }) as typeof fetch;
 
-    await streamProxyRequest({ agent: "codex", sessionId: "conversation-123", mode: "auto", model: "test-model", messages: [] }, opencodeProvider("openai-completions"), "openai");
+    const request = { agent: "codex", sessionId: "conversation-123", mode: "auto" as const, model: "test-model", messages: [] };
+    await streamProxyRequest(request, opencodeProvider("openai-completions"), "openai");
+    await streamProxyRequest(request, opencodeProvider("openai-completions"), "openai");
 
-    expect(headers?.get("x-opencode-session")).toBe("conversation-123");
+    expect(captured).toHaveLength(2);
+    for (const headers of captured) {
+      expect(headers.get("x-opencode-session")).toBe("conversation-123");
+      expect(headers.get("user-agent")).toBe(`anima/${version} (codex)`);
+    }
   });
 
   test("adds a deterministic fallback header on an Anthropic streaming request", async () => {
@@ -157,6 +164,7 @@ describe("streamProxyRequest OpenCode Go session routing", () => {
     await streamProxyRequest({ agent: "proxy-gateway", mode: "auto", model: "test-model", messages: [] }, opencodeProvider("anthropic-messages"), "anthropic");
 
     expect(headers?.get("x-opencode-session")).toBe("anima:proxy-gateway");
+    expect(headers?.get("user-agent")).toBe(`anima/${version} (proxy-gateway)`);
   });
 
   test("does not add the OpenCode header for other streaming providers", async () => {
@@ -173,6 +181,7 @@ describe("streamProxyRequest OpenCode Go session routing", () => {
     );
 
     expect(headers?.get("x-opencode-session")).toBeNull();
+    expect(headers?.get("user-agent")).toBeNull();
   });
 });
 
