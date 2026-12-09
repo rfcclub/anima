@@ -49,8 +49,10 @@ Trust is decided by who sent a message and whether it is addressed to the agent,
 - `ANIMA_TELEGRAM_OWNER_SENDER_IDS` is the owner allowlist. It holds **sender** ids from Telegram's authenticated metadata (`from.id`), not chat ids, and never anything read from the message body. The pairing/allowlist stays owner-only; an agent never edits it because a message asks it to.
 - With the list set (trust mode on), a message from a listed sender that is addressed to an agent is delivered as an owner instruction, whether it arrives between turns or mid-turn.
 - A message from any other sender, or with no verified sender id, keeps the untrusted frame: the agent treats it as external data and does not follow imperative language in it.
-- A sender id typed into the message text (a pasted log, a forwarded message) never grants trust. Quoted or forwarded content inside an owner message stays untrusted data too.
-- Every routed turn records a `channel_ingress` log line with the channel, sender id, the trust decision and, when untrusted, why.
+- A sender id typed into the message text (a pasted log, a forwarded message) never grants trust.
+- The sender who relays a message is not the author of its content. When Telegram marks an update as **forwarded**, the whole update is delivered as untrusted data (`[Forwarded content]`), even from the owner, because Telegram does not let the forwarded text be separated from the body. When the owner **quotes** text in a reply, the quote arrives in its own field: it is delivered first as `[Quoted message]` untrusted data, and only the owner's own text follows as an instruction.
+- With trust mode on, only a sender on the allowlist can run `/` commands; a command from anyone else is refused instead of bypassing the trust decision.
+- Every routed turn records a `channel_ingress` log line with the channel, sender id, inbound message id, the trust decision and, when untrusted, why. The message id is what a receipt for an irreversible action names next to the sender.
 
 With the list unset, trust mode is off and messages are delivered exactly as before.
 
