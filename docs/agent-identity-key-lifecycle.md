@@ -28,6 +28,16 @@ pending ──▶ active ──▶ retired ──▶ revoked
 ```
 
 - `revoked` is terminal; a revoked key can never be reactivated.
+- Every write is **guarded, not assumed**: a mutation re-reads its preconditions
+  and then writes with conditional statements (insert-if-absent, update-only-if-
+  still-eligible) inside one `IMMEDIATE` transaction. If a competing process
+  committed first, the guarded write affects zero rows and the attempt is refused
+  with a clean reason (`identity-exists`, `duplicate-key`,
+  `key-belongs-to-another-agent`, `concurrent-rotation`, `already-revoked`)
+  instead of raising a raw SQLite constraint error. A refusal raised after the
+  transaction has begun writing rolls the whole transaction back, so a losing
+  attempt leaves no partial identity, no duplicate successor or recovery key, no
+  phantom audit event and no wedged pending operation.
 - A rotated-out key stays `active` through the overlap window and is then
   `retired` by an explicit `retireDueKeys(agentId, now)` call. Its `supersededBy`
   field names the successor; `notAfter` is the effective end of its authority,

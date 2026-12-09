@@ -73,6 +73,13 @@ export interface AgentIdentityStoreOptions {
   /** How old a grant may be and still authorize a mutation. Defaults to five minutes. */
   grantMaxAgeMs?: number;
   now?: () => number;
+  /**
+   * Test-only seam. `interleave` runs inside a mutation's write transaction after
+   * its pre-checks and before its state writes, letting a test write the rows a
+   * competing process would already have committed. It is fixed at construction,
+   * so no operation payload can reach it; production code never sets it.
+   */
+  testHooks?: { interleave?: (db: Database) => void };
 }
 
 export type IdentityFailureReason =
@@ -203,6 +210,19 @@ export type ExportedIdentityMetadata = {
 class FaultInjected extends Error {}
 /** Thrown inside a transaction when the attempt no longer owns its operation row. */
 class Fenced extends Error {}
+/**
+ * Thrown to refuse a mutation *after* it has begun writing, so the half-applied
+ * transaction rolls back instead of committing a refusal's partial writes.
+ */
+class Rejected extends Error {
+  constructor(readonly reason: IdentityFailureReason) {
+    super(reason);
+  }
+}
+
+function reject(reason: IdentityFailureReason): never {
+  throw new Rejected(reason);
+}
 
 const PUBLIC_KEY_BYTES = 32;
 const DEFAULT_GRANT_MAX_AGE_MS = 5 * 60_000;
@@ -228,6 +248,7 @@ export class AgentIdentityStore {
   private readonly verify: MutationVerifier;
   private readonly now: () => number;
   private readonly grantMaxAgeMs: number;
+  private readonly testHooks?: { interleave?: (db: Database) => void };
   /** Set when the database could not be opened or read: every answer fails closed. */
   private unavailable = false;
 
@@ -237,6 +258,7 @@ export class AgentIdentityStore {
     this.verify = options.verifyAuthorization;
     this.now = options.now ?? Date.now;
     this.grantMaxAgeMs = options.grantMaxAgeMs ?? DEFAULT_GRANT_MAX_AGE_MS;
+    this.testHooks = options.testHooks;
     this.db = new Database(options.dbPath, { create: true });
     try {
       this.db.exec("PRAGMA busy_timeout = 5000");
@@ -414,14 +436,25 @@ export class AgentIdentityStore {
       if (existingKey) return fail(existingKey.agent_id === input.agentId ? "duplicate-key" : "key-belongs-to-another-agent");
       if (this.rawIdentityRow(input.agentId)) return fail("identity-exists");
       fence.assertOwned();
+      this.interleave();
 
-      this.db.run("INSERT INTO agent_identities (agent_id, created_at, revision) VALUES (?, ?, 1)", [input.agentId, at]);
+      // Both writes are guarded and refuse instead of throwing: two enrollments
+      // racing on the same agent or key can never raise a raw SQLite constraint
+      // error, and a refusal rolls back everything written by this attempt.
+      const created = this.db.run(
+        "INSERT INTO agent_identities (agent_id, created_at, revision) VALUES (?, ?, 1) ON CONFLICT (agent_id) DO NOTHING",
+        [input.agentId, at],
+      );
+      if (changes(created) === 0) reject("identity-exists");
       this.appendAudit({ agentId: input.agentId, kind: "identity_created", keyId: null, at, detail: {} });
-      this.insertKey({
+      if (!this.insertKey({
         keyId: input.keyId, agentId: input.agentId, version: 1, purpose: input.purpose, algorithm: KEY_ALGORITHMS[0],
         publicKey: input.publicKey, trustAnchorId: this.anchorId(input.authorization!), state: "active",
         notBefore: input.notBefore, notAfter: input.notAfter ?? null, supersededBy: null, createdAt: at, activatedAt: at,
-      });
+      })) {
+        const taken = this.keyRow(input.keyId);
+        reject(taken && taken.agent_id !== input.agentId ? "key-belongs-to-another-agent" : "duplicate-key");
+      }
       this.appendAudit({ agentId: input.agentId, kind: "key_enrolled", keyId: input.keyId, at, detail: { purpose: input.purpose, version: 1 } });
       return ok(input.agentId, input.keyId, 1, "active");
     });
@@ -448,11 +481,16 @@ export class AgentIdentityStore {
       // enrolled key with a finite validity window can still rotate ahead of expiry.
       if (identity.keys.some((key) => key.state === "active" && key.supersededBy !== null)) return fail("concurrent-rotation");
       fence.assertOwned();
+      this.interleave();
 
       const nextVersion = Math.max(...identity.keys.map((key) => key.version)) + 1;
       const anchorId = this.anchorId(input.authorization!);
       const purpose = this.previousPurpose(identity);
       const overlapEnd = input.notBefore + input.overlapMs;
+      // Every predecessor claim is conditional. If none applies, a concurrent
+      // rotation already linked this identity's keys to its own successor and this
+      // attempt must refuse rather than insert a second active successor.
+      let superseded = 0;
       for (const key of identity.keys) {
         if (key.state !== "active" || key.supersededBy !== null) continue;
         // Cap the overlap at the predecessor's own expiry: rotation never extends
@@ -463,16 +501,21 @@ export class AgentIdentityStore {
           [notAfter, input.keyId, key.keyId],
         );
         if (changes(applied) === 0) continue;
+        superseded += 1;
         this.appendAudit({
           agentId: input.agentId, kind: "key_rotated", keyId: key.keyId, at,
           detail: { successor: input.keyId, reason: input.reason, notAfter },
         });
       }
-      this.insertKey({
+      if (superseded === 0) reject("concurrent-rotation");
+      if (!this.insertKey({
         keyId: input.keyId, agentId: input.agentId, version: nextVersion, purpose,
         algorithm: KEY_ALGORITHMS[0], publicKey: input.publicKey, trustAnchorId: anchorId, state: "active",
         notBefore: input.notBefore, notAfter: null, supersededBy: null, createdAt: at, activatedAt: at,
-      });
+      })) {
+        const taken = this.keyRow(input.keyId);
+        reject(taken ? (taken.agent_id === input.agentId ? "duplicate-key" : "key-belongs-to-another-agent") : "concurrent-rotation");
+      }
       this.appendAudit({
         agentId: input.agentId, kind: "key_enrolled", keyId: input.keyId, at,
         detail: { purpose, version: nextVersion, reason: input.reason },
@@ -496,7 +539,8 @@ export class AgentIdentityStore {
       if (!key) return fail(this.keyRow(input.keyId) ? "key-belongs-to-another-agent" : "unknown-key");
       if (!canTransitionKey(key.state, "revoked")) return fail("already-revoked");
       fence.assertOwned();
-      this.revokeKey(key.keyId, input.reason, at);
+      this.interleave();
+      if (!this.revokeKey(key.keyId, input.reason, at)) reject("already-revoked");
       this.bumpRevision(input.agentId);
       return ok(input.agentId, key.keyId, key.version, "revoked");
     });
@@ -543,14 +587,21 @@ export class AgentIdentityStore {
         return fail("unauthorized-recovery");
       }
       fence.assertOwned();
+      this.interleave();
 
-      this.revokeKey(compromised.keyId, "compromise", at);
+      // The revocation is the guard for the replacement: if the compromised key is
+      // no longer revocable, another process has already revoked it, so inserting
+      // a recovery key now would fork the lineage and duplicate the audit trail.
+      if (!this.revokeKey(compromised.keyId, "compromise", at)) reject("already-revoked");
       const nextVersion = Math.max(...identity.keys.map((key) => key.version)) + 1;
-      this.insertKey({
+      if (!this.insertKey({
         keyId: input.keyId, agentId: input.agentId, version: nextVersion, purpose: compromised.purpose,
         algorithm: KEY_ALGORITHMS[0], publicKey: input.publicKey, trustAnchorId: this.anchorId(input.authorization), state: "active",
         notBefore: input.notBefore ?? at, notAfter: null, supersededBy: null, createdAt: at, activatedAt: at,
-      });
+      })) {
+        const taken = this.keyRow(input.keyId);
+        reject(taken ? (taken.agent_id === input.agentId ? "duplicate-key" : "key-belongs-to-another-agent") : "already-revoked");
+      }
       this.appendAudit({
         agentId: input.agentId, kind: "key_enrolled", keyId: input.keyId, at,
         detail: { purpose: compromised.purpose, version: nextVersion, reason: "compromise" },
@@ -678,7 +729,11 @@ export class AgentIdentityStore {
       // The transaction rolled back; the pending row stays so recovery can see it.
       if (error instanceof FaultInjected) return fail("interrupted");
       if (error instanceof Fenced) return fail("fenced");
-      throw error;
+      // A refusal raised from inside the transaction is an ordinary refusal: fall
+      // through to the same cleanup an `ok: false` return takes, so the abandoned
+      // operation row does not make a legitimate retry look like a live attempt.
+      if (!(error instanceof Rejected)) throw error;
+      result = fail(error.reason);
     }
     if (!result.ok) {
       this.db.run(
@@ -849,6 +904,11 @@ export class AgentIdentityStore {
     return this.db.query("SELECT agent_id FROM agent_identity_keys WHERE key_id = ?").get(keyId) as { agent_id: string } | null;
   }
 
+  /** Test-only: let a competing writer commit rows between this attempt's checks and its guarded writes. */
+  private interleave(): void {
+    this.testHooks?.interleave?.(this.db);
+  }
+
   private previousPurpose(identity: AgentIdentityRecord): KeyPurpose {
     return identity.keys[Math.max(0, identity.keys.length - 1)]!.purpose;
   }
@@ -857,35 +917,38 @@ export class AgentIdentityStore {
     keyId: string; agentId: string; version: number; purpose: KeyPurpose; algorithm: string; publicKey: string;
     trustAnchorId: string; state: KeyState; notBefore: number; notAfter: number | null; supersededBy: string | null;
     createdAt: number; activatedAt: number | null;
-  }): void {
-    this.db.run(
+  }): boolean {
+    const applied = this.db.run(
       `INSERT INTO agent_identity_keys
         (key_id, agent_id, version, purpose, algorithm, public_key, trust_anchor_id, state, not_before, not_after,
          superseded_by, created_at, activated_at, retired_at, revoked_at, revocation_reason, compromised_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)
+       ON CONFLICT DO NOTHING`,
       [key.keyId, key.agentId, key.version, key.purpose, key.algorithm, key.publicKey, key.trustAnchorId,
         key.state, key.notBefore, key.notAfter, key.supersededBy, key.createdAt, key.activatedAt],
     );
+    return changes(applied) > 0;
   }
 
   /**
    * Applies a revocation only while the key can still transition to `revoked`, and
    * only once: a key already revoked appends no second audit event.
    */
-  private revokeKey(keyId: string, reason: RevocationReason, at: number): void {
+  private revokeKey(keyId: string, reason: RevocationReason, at: number): boolean {
     const row = this.db.query("SELECT agent_id, state FROM agent_identity_keys WHERE key_id = ?").get(keyId) as
       | { agent_id: string; state: KeyState }
       | null;
-    if (!row) return;
-    if (!canTransitionKey(row.state, "revoked")) return;
+    if (!row) return false;
+    if (!canTransitionKey(row.state, "revoked")) return false;
     const applied = this.db.run(
       `UPDATE agent_identity_keys
        SET state = 'revoked', revoked_at = ?, revocation_reason = ?, compromised_at = ?
        WHERE key_id = ? AND state = ?`,
       [at, reason, reason === "compromise" ? at : null, keyId, row.state],
     );
-    if (changes(applied) === 0) return;
+    if (changes(applied) === 0) return false;
     this.appendAudit({ agentId: row.agent_id, kind: "key_revoked", keyId, at, detail: { reason } });
+    return true;
   }
 
   private bumpRevision(agentId: string): void {

@@ -630,3 +630,120 @@ describe("review follow-ups: bound grants, fenced operations and evidence proven
     expect(s.audit("synthetic-el").map((e) => e.kind)).toEqual(before);
   });
 });
+
+/**
+ * Atomicity of the guarded writes under a race with another process.
+ *
+ * The store re-reads inside the same `IMMEDIATE` write transaction that performs
+ * the writes, so a competitor cannot commit between a pre-check and its write.
+ * These tests therefore *simulate* that ordering: `testHooks.interleave` writes
+ * the rows a competitor would already have committed at the moment this attempt
+ * reaches its guarded inserts. The competing rows join the attempt's transaction,
+ * so a refused attempt rolls them back too; what is asserted is the invariant
+ * that matters — the loser refuses, writes no duplicate successor or recovery
+ * key, appends no audit event, and leaves no wedged pending operation.
+ */
+describe("guarded writes under a competing writer", () => {
+  function rawKey(db: Database, keyId: string, agentId: string, version: number) {
+    db.run(
+      `INSERT INTO agent_identity_keys
+        (key_id, agent_id, version, purpose, algorithm, public_key, trust_anchor_id, state, not_before, created_at)
+       VALUES (?, ?, ?, 'continuity', 'Ed25519', 'synthetic-public-half', 'operator-root', 'active', 1_000, 1_000)`,
+      [keyId, agentId, version],
+    );
+  }
+
+  function racyStore(file: string, race: (db: Database) => void) {
+    root = mkdtempSync(join(tmpdir(), "agent-identity-race-"));
+    const state = { armed: false, fired: false };
+    const s = store(file, ["operator-root", "dr-root"], {
+      testHooks: {
+        interleave: (db) => {
+          if (!state.armed) return;
+          state.fired = true;
+          race(db);
+        },
+      },
+    });
+    return { s, arm: () => (state.armed = true), fired: () => state.fired };
+  }
+
+  test("[P1] a rotation that loses the race inserts no second active successor", () => {
+    const { s, arm, fired } = racyStore("rotate-race.db", (db) => {
+      // Another process already rotated k-1 to k-other.
+      db.run("UPDATE agent_identity_keys SET superseded_by = 'k-other', not_after = 1_000 WHERE key_id = 'k-1'");
+      rawKey(db, "k-other", "synthetic-el", 2);
+    });
+    s.enroll({ operationId: "op-enroll", agentId: "synthetic-el", keyId: "k-1", purpose: "continuity", publicKey: newKey().publicKey, notBefore: 1_000, authorization: grant() });
+    const auditBefore = s.audit("synthetic-el").map((e) => e.kind);
+    arm();
+    const lost = s.rotate({ operationId: "op-race", agentId: "synthetic-el", keyId: "k-2", publicKey: newKey().publicKey, notBefore: 1_000, overlapMs: 0, reason: "rotation", authorization: grant() });
+    expect(fired()).toBe(true);
+    expect(lost).toEqual({ ok: false, reason: "concurrent-rotation" });
+    // No second active successor was created by the loser.
+    const identity = s.identity("synthetic-el")!;
+    expect(identity.keys.map((k) => k.keyId)).toEqual(["k-1"]);
+    expect(identity.keys.filter((k) => k.state === "active" && k.supersededBy === null).map((k) => k.keyId)).toEqual(["k-1"]);
+    // No phantom rotation audit event, and the operation is not wedged pending.
+    expect(s.audit("synthetic-el").map((e) => e.kind)).toEqual(auditBefore);
+    expect(s.pendingOperations()).toEqual([]);
+  });
+
+  test("[P1] a recovery that loses the race inserts no duplicate recovery key and no phantom audit", () => {
+    const { s, arm, fired } = racyStore("recover-race.db", (db) => {
+      // Another process already revoked the compromised key and enrolled its own replacement.
+      db.run("UPDATE agent_identity_keys SET state = 'revoked', revoked_at = 1_000, revocation_reason = 'compromise', compromised_at = 1_000 WHERE key_id = 'k-1'");
+      rawKey(db, "k-other", "synthetic-el", 2);
+    });
+    s.enroll({ operationId: "op-enroll", agentId: "synthetic-el", keyId: "k-1", purpose: "continuity", publicKey: newKey().publicKey, notBefore: 500, authorization: grant() });
+    const auditBefore = s.audit("synthetic-el").map((e) => e.kind);
+    arm();
+    const lost = s.recoverCompromisedKey({ operationId: "op-recover-race", agentId: "synthetic-el", compromisedKeyId: "k-1", keyId: "k-2", publicKey: newKey().publicKey, reason: "compromise", authorization: { kind: "trust-anchor", ...grant("dr-root") } });
+    expect(fired()).toBe(true);
+    expect(lost).toEqual({ ok: false, reason: "already-revoked" });
+    // The losing recovery added neither its replacement key nor its audit events.
+    expect(s.identity("synthetic-el")!.keys.map((k) => k.keyId)).toEqual(["k-1"]);
+    expect(s.audit("synthetic-el").map((e) => e.kind)).toEqual(auditBefore);
+    expect(s.pendingOperations()).toEqual([]);
+  });
+
+  test("[P1] an enrollment that loses the race refuses cleanly instead of raising a constraint error", () => {
+    // The identity was created by another process by the time this attempt writes.
+    const identityRace = racyStore("enroll-identity-race.db", (db) => {
+      db.run("INSERT INTO agent_identities (agent_id, created_at, revision) VALUES ('synthetic-el', 1_000, 1)");
+    });
+    identityRace.arm();
+    expect(identityRace.s.enroll({ operationId: "op-enroll", agentId: "synthetic-el", keyId: "k-1", purpose: "continuity", publicKey: newKey().publicKey, notBefore: 1_000, authorization: grant() })).toEqual({ ok: false, reason: "identity-exists" });
+    expect(identityRace.s.audit("synthetic-el")).toEqual([]);
+    expect(identityRace.s.pendingOperations()).toEqual([]);
+
+    // The key id was claimed by another identity by the time this attempt writes.
+    const keyRace = racyStore("enroll-key-race.db", (db) => {
+      db.run("INSERT INTO agent_identities (agent_id, created_at, revision) VALUES ('synthetic-br', 1_000, 1)");
+      rawKey(db, "shared", "synthetic-br", 1);
+    });
+    keyRace.arm();
+    expect(keyRace.s.enroll({ operationId: "op-enroll", agentId: "synthetic-el", keyId: "shared", purpose: "continuity", publicKey: newKey().publicKey, notBefore: 1_000, authorization: grant() })).toEqual({ ok: false, reason: "key-belongs-to-another-agent" });
+    // The loser's identity row is not left behind without its key.
+    expect(keyRace.s.identity("synthetic-el")).toBeNull();
+    expect(keyRace.s.audit("synthetic-el")).toEqual([]);
+    expect(keyRace.s.pendingOperations()).toEqual([]);
+  });
+
+  test("[P1] concurrent enrollments of one key id commit one winner and refuse the rest cleanly", async () => {
+    const s = fresh();
+    const publicKey = newKey().publicKey;
+    const attempts = Array.from({ length: 6 }, (_, i) =>
+      Promise.resolve().then(() =>
+        s.enroll({ operationId: `op-${i}`, agentId: `synthetic-${i}`, keyId: "shared", purpose: "continuity", publicKey, notBefore: 1_000, authorization: grant() }),
+      ),
+    );
+    const results = await Promise.all(attempts);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results.filter((r) => !r.ok && r.reason === "key-belongs-to-another-agent")).toHaveLength(5);
+    const owners = Array.from({ length: 6 }, (_, i) => `synthetic-${i}`).filter((agentId) => s.identity(agentId) !== null);
+    expect(owners).toHaveLength(1);
+    expect(s.identity(owners[0]!)!.keys.map((k) => k.keyId)).toEqual(["shared"]);
+    expect(s.pendingOperations()).toEqual([]);
+  });
+});

@@ -14,6 +14,7 @@ The store SHALL keep the stable agent ID (`agentId`, `createdAt`) constant acros
 #### Scenario: AC-2 Rotation is atomic, idempotent and concurrency-safe
 - **WHEN** two rotations race, a rotation carries a stale `expectedRevision`, an operation ID is replayed with different content, or a rotation is interrupted after its state write
 - **THEN** exactly one rotation commits (the rest are `concurrent-rotation`), a stale view is `stale-revision`, a changed replay is `operation-replay-mismatch`, and an interrupted rotation leaves no half-written key with the pending operation visible to `pendingOperations()`/`recoverOperation()` and retryable
+- **AND** the committing attempt's writes are guarded: if a competing process committed first, a rotation whose predecessor updates all affect zero rows refuses `concurrent-rotation` without inserting a second active successor, a recovery whose revocation affects zero rows refuses `already-revoked` without inserting a duplicate recovery key or audit event, and an enrollment whose identity/key inserts conflict refuses `identity-exists`/`duplicate-key`/`key-belongs-to-another-agent` (never a raw SQLite constraint error), each rolling back everything it wrote
 
 #### Scenario: AC-3 Revocation and expiry
 - **WHEN** a key is revoked (terminal), or is outside its validity window, or a stale cached revision is presented
