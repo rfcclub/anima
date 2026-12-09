@@ -269,7 +269,7 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
       allowedRoots,
       readOnlyRoots: readStringArray(policy, "policy.readOnlyRoots") ?? [],
       allowedTools,
-      deniedPatterns: readStringArray(policy, "policy.deniedPatterns"),
+      deniedPatterns: readDeniedPatterns(policy, "policy.deniedPatterns"),
       enforce: readEnforceMode(policy, "policy.enforce"),
     },
     session: {
@@ -548,6 +548,21 @@ function readStringArray(parent: Record<string, unknown>, path: string): string[
     throw new ConfigValidationError(`invalid field: ${path}`);
   }
   return value;
+}
+
+/** Denied patterns are regular expressions matched against shell commands. Refuse a config whose pattern
+ *  does not compile: silently falling back to a substring match would weaken the rule without a word. */
+function readDeniedPatterns(parent: Record<string, unknown>, path: string): string[] | undefined {
+  const patterns = readStringArray(parent, path);
+  if (patterns === undefined) return undefined;
+  patterns.forEach((pattern, index) => {
+    try {
+      new RegExp(pattern);
+    } catch (err) {
+      throw new ConfigValidationError(`invalid field: ${path}.${index} (${err instanceof Error ? err.message : String(err)})`);
+    }
+  });
+  return patterns;
 }
 
 function requireProviderType(parent: Record<string, unknown>, path: string): ProviderType {

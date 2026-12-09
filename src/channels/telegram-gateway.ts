@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { MemoryAdapter } from "../memory/adapter";
 import type { SessionStore } from "../memory/session-store";
 import type { ThreadStore } from "../memory/thread-store";
@@ -133,10 +134,13 @@ export class TelegramGateway {
     }
   }
 
-  /** Validate the webhook secret token. */
+  /** Validate the webhook secret token. Constant time: both sides are hashed to a fixed length first, so
+   *  neither the bytes nor the length of the configured secret leak through timing. */
   validateSecret(req: Request): boolean {
     const header = req.headers.get("x-telegram-bot-api-secret-token");
-    return header === this.webhookSecret;
+    if (header === null) return false;
+    const digest = (value: string) => createHash("sha256").update(value, "utf8").digest();
+    return timingSafeEqual(digest(header), digest(this.webhookSecret));
   }
 
   /** Handle an incoming webhook request from Telegram. */
