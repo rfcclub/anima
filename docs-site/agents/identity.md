@@ -15,9 +15,7 @@ These are separate things. Changing one doesn't change the others.
 
 An agent can be `Identity: Bruno`, `Persona: warmth`, `Working role: architect`. It thinks like an architect, but it's still Bruno. Roles and personas are [cartridges](../cartridge/overview.md).
 
-::: warning
-The `cartridges:` block is currently dropped by `loadRoomConfig()`, so `defaultRole` has no effect yet. See [Agent Config](./config.md#cartridges).
-:::
+A `defaultRole` that names no installed cartridge is reported as a warning when the room loads. See [Agent Config](./config.md#cartridges).
 
 ## In the prompt
 

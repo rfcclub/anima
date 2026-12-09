@@ -10,13 +10,14 @@
  */
 
 import { mkdirSync } from "node:fs";
-import { LeaseLostError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
+import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
-import { issueDigest12, parseWorkRef } from "./approval";
+import { ASSIGNED_LABEL, issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, profileFor, profileNameFromLabels, type WorkCaps, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
-import type { SessionRecord, WorkRecord, WorkStore } from "./store";
-import type { StopInput } from "./stops";
+import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
+import type { HostCheckpointCommit } from "./publish-checkpoint";
+import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, type StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 
 /** A heartbeat request got no answer within its timeout. */
@@ -76,11 +77,22 @@ export interface WorkHandlerDeps {
    */
   heartbeatTimeoutMs?: number;
   /** Verifies, from GitHub, the pull request this work produced. The only way a work reaches review. */
-  collectEvidence: (workId: string, options: { revise: boolean; guard?: () => void | Promise<void> }) => Promise<Evidence>;
+  collectEvidence: (workId: string, options: { revise: boolean; guard?: () => void | Promise<void>; expectHead?: string }) => Promise<Evidence>;
   /** Read-only lookup; an unavailable lookup cannot establish that no PR exists. */
   findPublishedPr?: (repo: string, branch: string) => Promise<boolean>;
   /** Recheck the standing review before a revision spends a work session. */
   validateRevision?: (work: WorkRecord) => Promise<{ ok: true } | { ok: false; reason: string }>;
+  /**
+   * What the agent can show a person deciding its budget request (rfcclub/anima#776): the trusted handoff note of its
+   * last session, or the commit and pull request head that session stopped on. Absent: the work's own recorded head.
+   */
+  budgetEvidence?: (work: WorkRecord) => { done: string | null; left: string | null; head: string | null };
+  /**
+   * The HEAD of the work's tree as the session is about to start (rfcclub/anima#776 review): the baseline an automatic
+   * budget grant is proven against. Read-only. Absent: no baseline is recorded, and the automatic rule treats a later
+   * claim as unproven rather than inferring progress from a head that may predate the grant.
+   */
+  readStartHead?: (work: WorkRecord) => string | null;
   config?: WorkConfig;
   /** Agents that may carry works besides `config.author`; each work is pinned to the one that first claims it. */
   authors?: string[];
@@ -106,13 +118,39 @@ export interface WorkHandlerDeps {
     hostPushed?: boolean;
     /** The host commit on the remote when `hostPushed` is true. */
     hostSha?: string;
+    /**
+     * The commit the host pushed (rfcclub/anima#726): evidence is collected against it, so a pull request head GitHub
+     * has not updated yet is not mistaken for a push that did not happen.
+     */
+    pushedSha?: string;
   }>;
   /** Writes the session's stop record (rfcclub/anima#238 AC-8). Absent keeps the old behavior. */
   recordStop?: (input: StopInput) => unknown;
+  /**
+   * Commits what a start-work left uncommitted when it stops at a work limit, on the work's own branch
+   * (rfcclub/anima#682). It never pushes and never opens a pull request. Absent keeps the old behavior.
+   */
+  checkpointCommit?: HostCheckpointCommit;
+  /**
+   * Finishes or refuses an adoption whose record the host could not write (rfcclub/anima#682): `adopted` when the work
+   * branch already holds the checkpoint commit, `refused` otherwise. Absent leaves the pending record to startup
+   * reconciliation. The work is blocked with the refusal reason either way.
+   */
+  reconcileCheckpoint?: (workId: string) => "adopted" | "refused";
   /** External workers may continue only from a trusted checkpoint. */
   continuation?: (work: WorkRecord) => { ok: true } | { ok: false; reason: string };
   now?: () => number;
   log?: ConsumerLog;
+}
+
+/** What `runRound` hands back to `runOne` so the round can be counted after its publication outcome is known (#712). */
+interface RoundState {
+  /** The session this round reserved, set once it exists. */
+  sessionId?: string;
+  /** The generation that session fenced: only the writer that still owns it counts the round. */
+  generation?: number;
+  /** Set when the lease is lost (or may be), so a writer that no longer holds the work never counts it. */
+  leaseLost: boolean;
 }
 
 const failed: WorkOutcome = { kind: "report", report: { outcome: "failed" } };
@@ -123,6 +161,55 @@ const ISSUE_GONE = /could not resolve to an issue or pull request with the numbe
 const MAX_TRANSIENT_RELEASES = 240;
 const LOOKUP_RETRY_EVENT = "issue-lookup-retry";
 const LOOKUP_RECOVERED_EVENT = "issue-lookup-recovered";
+
+/**
+ * Whether a trusted stop left work that the host checkpoint should commit (rfcclub/anima#682): a dirty tree holding
+ * at least one change that is not generated or ignored. A tree whose status holds nothing else has nothing to
+ * checkpoint and keeps the existing continuation path.
+ */
+function dirtyBeyondGenerated(stop: StopRecord | null): boolean {
+  if (!stop?.trusted) return false;
+  return !cleanExceptExcluded(stop.status);
+}
+
+/** The checkpoint sha this session already recorded, when the host wrote the event itself inside the adoption. */
+function checkpointedBy(store: WorkStore, workId: string, sessionId: string): string | undefined {
+  const detail = store.listEvents(workId).filter((event) => event.kind === LIMIT_CHECKPOINT).at(-1)?.detail as
+    { sha?: unknown; sessionId?: unknown } | null;
+  return detail?.sessionId === sessionId && typeof detail.sha === "string" ? detail.sha : undefined;
+}
+
+/** Whether this session's `limit-checkpoint` event is already durable. */
+function hasCheckpoint(store: WorkStore, workId: string, sessionId: string): boolean {
+  return store.listEvents(workId).some((event) => event.kind === LIMIT_CHECKPOINT &&
+    (event.detail as { sessionId?: unknown } | null)?.sessionId === sessionId);
+}
+
+/**
+ * What the agent actually spent on the work, for an operator-facing string (rfcclub/anima#776). A work carries no
+ * per-work allowance any more, so the spent signal is its sessions and their execution time; both are named, because
+ * "a limit was reached" without them tells an operator nothing.
+ */
+function spentLimit(store: WorkStore, workId: string): string {
+  const latest = store.getWork(workId);
+  const sessions = latest?.sessionsUsed ?? 0;
+  const seconds = Math.round((latest?.execMsUsed ?? 0) / 1000);
+  return `agent budget spent after ${sessions} session${sessions === 1 ? "" : "s"} and ${seconds} s`;
+}
+
+/**
+ * The block reason for a lane checkpoint that could not be continued. The reason is worded as `LIMIT_BLOCK_REASON`
+ * expects, so the dispatcher and the reconciler keep re-arming the work once a trusted stop and the recovery tree
+ * checks allow it, and it names what was spent so the operator sees why the work stopped.
+ */
+function limitReason(store: WorkStore, workId: string): string {
+  return `${spentLimit(store, workId)}; limit checkpoint needs reconciliation`;
+}
+
+/** A caught error's text, for a block reason or a log line. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   const { store, executor } = deps;
@@ -141,7 +228,16 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   /** Consecutive temporary lookup failures recorded for this work since the last successful lookup. */
   const lookupRetries = (workId: string): number => store.countEventsSince(workId, LOOKUP_RETRY_EVENT, LOOKUP_RECOVERED_EVENT);
 
+  const hasRevisingPr = (worker: string): boolean => store.listWorks().some((record) =>
+    record.prNumber !== null && record.author === worker && (record.state === "revising" || record.state === "running"));
+
   const handler: WorkJobHandler = {
+    shouldDefer(worker, job) {
+      if (job.type !== "start-work" || !authors.has(worker)) return false;
+      const ref = parseWorkRef(job.workRef);
+      if (!ref || store.getWork(ref.workId)) return false;
+      return hasRevisingPr(worker);
+    },
     async run({ worker, claim, job, jobs }): Promise<WorkOutcome> {
       const ref = parseWorkRef(job.workRef);
       if (!ref) {
@@ -154,10 +250,11 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
 
       const existing = store.getWork(ref.workId);
-      // Another listed author owns this work: leave the job for it. Failing it would end a live work.
+      // Another listed author owns this work: report this worker's claim failed so Mesh never offers this
+      // job to this worker again while leaving the job queued for its pinned author (rfcclub/anima#716).
       if (existing && existing.author !== worker && authors.has(existing.author)) {
         log("info", "work job is pinned to another author", { agent: worker, workId: existing.workId, claimId: claim.id });
-        return { kind: "release" };
+        return { kind: "report", report: { outcome: "failed" }, retryClaim: true };
       }
       let work: WorkRecord;
       let preloadedIssue: Awaited<ReturnType<typeof deps.github.issue>> | null = null;
@@ -168,43 +265,41 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           log("info", "revision refused: work does not exist", { workId: ref.workId });
           return failed;
         }
+        // An author with an open PR waiting for or running a revision leaves newly approved work for idle authors,
+        // without failing the job so this author can still claim it once its own revision finishes (#712, #716).
+        if (hasRevisingPr(worker)) {
+          log("info", "new work deferred: author has a pull request waiting for changes", { agent: worker, claimId: claim.id });
+          return { kind: "release" };
+        }
         // The profile a work is pinned to comes from the approved issue's label (issue #740). The issue is read
         // before the row exists, so the pair is pinned at creation and an unknown label blocks instead of falling
         // back to the default. A lookup that fails here is not a verdict on the label: the claim goes back and the
         // read is retried, exactly like the approval lookup below, so a temporary GitHub failure can never pin the
         // default profile where the issue names another.
         let requested: string | null = null;
-        try {
+        if (config.profiles) try {
           preloadedIssue = await deps.github.issue(job.target.repo, job.target.number);
-          const labeled = profileNameFromLabels(preloadedIssue.labels);
-          // A host with no profiles configured cannot honour the label, and must not block the work over one:
-          // the single configured pair is already what the work would run, so an issue carrying profile:* behaves
-          // exactly as it did before profiles existed (issue #740).
-          if (!config.profiles && labeled !== null) {
-            log("info", "profile label ignored: no profiles configured", { workId: ref.workId, profile: labeled });
-          }
-          requested = config.profiles ? labeled : null;
-        } catch (error) {
-          const text = error instanceof Error ? error.message : String(error);
-          if (!config.profiles) {
-            // No profiles configured: the label cannot matter, so the existing lookup handling below decides.
-            requested = null;
-          } else {
-            // The label decides the pinned pair, so an unreadable label is never guessed: the work row is not created
-            // yet, and the claim goes back so the same job is retried until the read succeeds, exactly like the
-            // approval lookup below. A deletion is still final.
-            if (ISSUE_GONE.test(text)) {
-              // The row is inserted already blocked: a deletion is final, and a window where it reads as queued
-              // would let a projection or a concurrent claim act on an issue that does not exist.
-              const record = store.getWork(ref.workId) ?? store.createWork({
-                repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
-                blockedReason: "issue no longer exists",
-              }).work;
-              return block(record.workId, "issue no longer exists");
-            }
-            log("info", "profile label lookup failed; releasing the claim", { workId: ref.workId, error: text.slice(0, 200) });
+          if (preloadedIssue.labels?.includes(ASSIGNED_LABEL)) {
+            log("info", "work not started: the issue was assigned directly", { workId: ref.workId });
             return { kind: "release" };
           }
+          requested = profileNameFromLabels(preloadedIssue.labels);
+        } catch (error) {
+          const text = error instanceof Error ? error.message : String(error);
+          // The label decides the pinned pair, so an unreadable label is never guessed: the work row is not created
+          // yet, and the claim goes back so the same job is retried until the read succeeds, exactly like the
+          // approval lookup below. A deletion is still final.
+          if (ISSUE_GONE.test(text)) {
+            // The row is inserted already blocked: a deletion is final, and a window where it reads as queued
+            // would let a projection or a concurrent claim act on an issue that does not exist.
+            const record = store.getWork(ref.workId) ?? store.createWork({
+              repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
+              blockedReason: "issue no longer exists",
+            }).work;
+            return block(record.workId, "issue no longer exists");
+          }
+          log("info", "profile label lookup failed; releasing the claim", { workId: ref.workId, error: text.slice(0, 200) });
+          return { kind: "release" };
         }
         let created: ReturnType<WorkStore["createWork"]>;
         try {
@@ -281,6 +376,13 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         return failed;
       }
 
+      // An issue the owner gave directly to an agent is not started by the lane. This only guards the first session:
+      // a work that already ran keeps running, and removing the label lets the next claim start it.
+      if (work.sessionsUsed === 0 && issue.labels?.includes(ASSIGNED_LABEL)) {
+        log("info", "work not started: the issue was assigned directly", { workId: work.workId });
+        return { kind: "release" };
+      }
+
       const ready = await executor.ready();
       if (!ready.ok) return block(work.workId, ready.reason);
 
@@ -322,6 +424,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   };
 
   return {
+    shouldDefer: handler.shouldDefer,
     async run(input) {
       if (!authors.has(input.worker)) return handler.run(input);
       if (activeWorks >= maxConcurrentWorks) return { kind: "release" };
@@ -334,9 +437,36 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     },
   };
 
+  /** Runs one session and, once its publication outcome is known, counts the round it made for a revise (#712). */
   async function runOne(
     work: WorkRecord, claim: MeshClaim, job: MeshJob, jobs: JobsPort,
     blockWork: (workId: string, reason: string) => WorkOutcome,
+  ): Promise<WorkOutcome> {
+    // Filled in by runRound once a session is reserved, and settled to the generation that session fenced.
+    const round: RoundState = { leaseLost: false };
+    try {
+      return await runRound(work, claim, job, jobs, blockWork, round);
+    } finally {
+      // Never before the host publish and the evidence collection: the last allowed round can still publish a new
+      // head, and only the verified head tells whether the round moved the pull request. A writer whose generation
+      // went is not the one to count the round either.
+      if (job.type === "revise" && round.sessionId && round.generation !== undefined && !round.leaseLost &&
+          store.getWork(work.workId)?.generation === round.generation) {
+        try {
+          store.recordRoundProgress(round.sessionId);
+        } catch (error) {
+          log("error", "could not record the revise round progress", {
+            workId: work.workId, error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+  }
+
+  async function runRound(
+    work: WorkRecord, claim: MeshClaim, job: MeshJob, jobs: JobsPort,
+    blockWork: (workId: string, reason: string) => WorkOutcome,
+    round: RoundState,
   ): Promise<WorkOutcome> {
     const adapter = executor.adapterKind ?? "loop";
     if (adapter !== "loop") {
@@ -371,21 +501,18 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           reason: `${pinned.alternateAfter} consecutive provider_error sessions` };
       }
     }
-    // The caps the reservation checks belong to the plan the session will actually call. A work created before
-    // profiles existed has no profile of its own: it is counted against the profile resolved for it (the default),
-    // but against the provider pinned on the work, which may differ from the default profile's provider.
-    const sessionProvider = switchTo?.provider ?? work.provider;
-    const providerCap = config.providerCaps?.[sessionProvider]?.maxConcurrentSessions;
-    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter, executor.handoffGraceMs ?? 0,
-      // With no profiles configured there is nothing to count the session against: the stored session row keeps
-      // the null profile it has always had (issue #740 backward compatibility).
-      switchTo, target.maxConcurrentSessions, providerCap, { profile: config.profiles ? target.name : null, provider: sessionProvider });
+    // A refused reservation files the budget request with the evidence the agent collected, so the person (or the
+    // automatic rule) decides on what was actually done, never on an estimate (#776).
+    const evidence = deps.budgetEvidence?.(work);
+    const startHead = deps.readStartHead?.(work) ?? null;
+    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id, head: startHead, ...(evidence ? { evidence } : {}) },
+      adapter, executor.handoffGraceMs ?? 0, job.type === "revise" ? "revise" : "start-work",
+      { switchTo, profiles: config.profiles, providerCaps: config.providerCaps });
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
-      // A full profile or provider plan is not a failure: the work stays queued and the claim goes back, spending
-      // no session. The claim is released so the work is dispatched again once a slot frees.
-      if (reserved.reason === "profile" || reserved.reason === "provider") return { kind: "release" };
-      return failed;
+      // A spent agent budget leaves the work in its non-terminal state and files a request; the job is released so a
+      // later claim runs it once the budget is granted (rfcclub/anima#776). Every other refusal is final for this job.
+      return (reserved.reason === "budget" || reserved.reason === "profile" || reserved.reason === "provider") ? { kind: "release" } : failed;
     }
 
     // A recorded switch moved the work to its alternate in the same transaction: the session runs on the pair
@@ -427,10 +554,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         inflight = null;
         if (error instanceof LeaseLostError) {
           leaseLost = true;
+          round.leaseLost = true;
           controller.abort();
-        } else if (error instanceof HeartbeatUnanswered) {
+        } else if (error instanceof HeartbeatUnanswered || error instanceof MeshJobsTimeoutError) {
           // Whether the lease still holds is unknown: stop writing, as for a lost lease.
           leaseLost = true;
+          round.leaseLost = true;
           controller.abort();
           log("error", "work heartbeat unanswered; treating the lease as lost", { claimId: claim.id, timeoutMs: heartbeatTimeoutMs });
         } else {
@@ -445,13 +574,22 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         deadlineAborted = true;
         controller.abort();
       }
-    }, reserved.deadlineMs + Math.max(0, executor.handoffGraceMs ?? 0));
+      // The hard stop is the one the store admitted: a short balance shrinks the grace, and running past the stored
+      // bound would spend budget nobody held (#776 review).
+    }, reserved.deadlineMs + reserved.session.graceMs);
 
+    // The round is counted only after its publication outcome is known (runOne), and only by the writer that owns it.
+    round.sessionId = reserved.session.sessionId;
+    round.generation = reserved.session.generation;
+
+    // Held as a boolean: the `if (job.type === "revise")` branches below return, which would otherwise narrow
+    // `job.type` and make the later revise tests compare non-overlapping types.
+    const isRevise = job.type === "revise";
     let result: SessionResult;
     try {
       result = await executor.runSession({
         work, session: reserved.session, maxIterations: reserved.maxIterations, deadlineMs: reserved.deadlineMs,
-        signal: controller.signal, claim: { id: claim.id, jobId: job.id }, kind: job.type === "revise" ? "revise" : "start-work",
+        signal: controller.signal, claim: { id: claim.id, jobId: job.id }, kind: isRevise ? "revise" : "start-work",
       });
     } catch (error) {
       // The session ended in a way nobody can describe: charge it in full, keep the work, and stay blocked.
@@ -478,11 +616,18 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     }
     store.closeSession(reserved.session.sessionId, { iterations: result.iterations, execMs: result.execMs, stopCause: result.stopCause });
     const closedWork = store.getWork(work.workId);
-    const limitTerminal = job.type === "start-work" &&
-      (result.stopCause === "deadline" || result.stopCause === "max_reached") && Boolean(closedWork) &&
-      (closedWork!.execMsUsed >= closedWork!.caps.workWallMs || closedWork!.sessionsUsed >= closedWork!.caps.maxSessions);
+    // A revise on an open pull request has no limit that ends the work (#712): sessionWallMs bounds one session and
+    // consecutive rounds without a new head bound the work. Its session end is still terminal for the host publish,
+    // which commits the remaining changes onto the pull request branch, though.
+    const reviseLimit = job.type === "revise" && closedWork?.prNumber != null;
+    // Spending the grant is what makes a stop terminal for a start-work; a zero balance that only an open session of
+    // another work holds is contention, not exhaustion (rfcclub/anima#776 review).
+    const budgetSpent = Boolean(closedWork) && store.agentBudget(closedWork!.author).exhausted;
+    const limitTerminal = (result.stopCause === "deadline" || result.stopCause === "max_reached") && Boolean(closedWork) &&
+      (reviseLimit || (job.type === "start-work" && budgetSpent));
     // The host fallback publishes under the same lease as the session did, so the heartbeat runs until it is done.
-    const priorLimitDecline = store.listEvents(work.workId).some((event, index, events) =>
+    // A decline is remembered per work for a start-work's one terminal attempt; every revise round tries again (#712).
+    const priorLimitDecline = job.type === "start-work" && store.listEvents(work.workId).some((event, index, events) =>
       event.kind === "limit-terminal-declined" &&
       !events.slice(index + 1).some((later) => later.kind === "operator-recovery" || later.kind === "limit-continuation"));
     const fallbackRuns = (result.stopCause === "done" || result.stopCause === "max_reached" ||
@@ -527,33 +672,139 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       if (error instanceof StaleGenerationError) return failed;
       return null;
     };
-    const blockIfExhaustedWithoutPr = async (): Promise<WorkOutcome | null> => {
+    // When a session ends with the agent's budget spent and no pull request, the work is unfinished: its request is
+    // filed now and it waits in its non-terminal state instead of being blocked (rfcclub/anima#776).
+    const waitForBudgetWithoutPr = async (): Promise<WorkOutcome | null> => {
       const current = store.getWork(work.workId);
       if (!checkExhaustion || !deps.findPublishedPr || !current || current.state !== "checkpointed" ||
-          current.sessionsUsed < current.caps.maxSessions) return null;
+          !store.agentBudget(current.author).exhausted) return null;
       try {
         await settledGuard();
         const hasPr = await deps.findPublishedPr(current.repo, current.branch);
         await settledGuard();
         if (hasPr) return null;
         const latest = store.getWork(work.workId);
-        if (!latest || latest.state !== "checkpointed" || latest.sessionsUsed < latest.caps.maxSessions) return null;
-        return blockWork(work.workId, `sessions exhausted (${latest.sessionsUsed} of ${latest.caps.maxSessions} used)`);
+        if (!latest || latest.state !== "checkpointed" || !store.agentBudget(latest.author).exhausted) return null;
+        if (!store.requestSpentBudgetIfExhausted(work.workId, deps.budgetEvidence?.(latest))) return null;
+        store.appendEvent(work.workId, "budget-waiting", { agent: latest.author });
+        return { kind: "release" };
       } catch (error) {
         const outcome = fenced(error);
         if (outcome) return outcome;
-        log("error", "could not check pull request before blocking exhausted work", {
+        log("error", "could not check pull request before waiting for budget", {
           workId: work.workId, error: error instanceof Error ? error.message : String(error),
         });
         return null;
       }
     };
 
+    // #682: a start-work that reaches a work limit keeps whatever it left uncommitted. The host commits the tree on
+    // the work's own branch (it never pushes and opens no pull request) and the work is continued once per trusted
+    // limit stop (rfcclub/anima#776 no longer counts continuations per work); only when the store refuses does the
+    // old block path below own the work.
+    const dirtyLimitStop = job.type === "start-work" && result.cessation === "proven" &&
+      (result.stopCause === "deadline" || result.stopCause === "max_reached") &&
+      dirtyBeyondGenerated(store.getStop(reserved.session.sessionId));
+    const continueInput = {
+      workId: work.workId, root: work.root, generation: reserved.session.generation,
+      sessionId: reserved.session.sessionId, jobType: job.type === "revise" ? "revise" as const : "start-work" as const,
+      state: "checkpointed" as const,
+    };
+    // The granting write is asked first, before anything moves: a stop that would not be continued must not have its
+    // branch committed, because a moved tree with no continuation is a tree nothing later recognises.
+    if (deps.checkpointCommit && dirtyLimitStop && !store.canContinueAfterLimit(continueInput)) {
+      // Nothing may move the branch for a continuation the store would refuse: a moved tree with no continuation is a
+      // tree nothing later recognises. The work blocks with the limit reason, which the dispatcher may still continue.
+      log("info", "limit checkpoint preflight refused", { workId: work.workId });
+      clearInterval(heartbeat);
+      return blockWork(work.workId, limitReason(store, work.workId));
+    } else if (deps.checkpointCommit && dirtyLimitStop && (result.stopCause === "deadline" || result.stopCause === "max_reached")) {
+      const stop = store.getStop(reserved.session.sessionId);
+      if (!stop?.trusted || !/^[0-9a-f]{40}$/.test(stop.head)) {
+        clearInterval(heartbeat);
+        return blockWork(work.workId, "limit checkpoint refused: trusted stop head unavailable");
+      }
+      try {
+        await settledGuard();
+        // Durable intent before the branch moves: a host that dies inside the adoption leaves a record that
+        // `reconcileLimitCheckpoints` can finish or refuse at the next startup.
+        store.appendEvent(work.workId, LIMIT_CHECKPOINT_PENDING, {
+          sessionId: reserved.session.sessionId, expectedOldHead: stop.head, stopCause: result.stopCause,
+        });
+        // The host records completion only after moving the work branch and successfully resetting the index (#682).
+        let recordedSha: string | undefined;
+        const checkpoint = await deps.checkpointCommit({ work, stopCause: result.stopCause, expectedHead: stop.head, guard: settledGuard,
+          // Durable proof that the commit exists, before the branch moves: a crash inside the adoption is then
+          // reconcilable only when the checked-out work branch still names that exact checkpoint commit.
+          onCommitted: (sha) => store.appendEvent(work.workId, LIMIT_CHECKPOINT_COMMITTING, {
+            sha, sessionId: reserved.session.sessionId, stopCause: result.stopCause,
+          }),
+          onAdopted: (sha) => {
+            store.appendEvent(work.workId, LIMIT_CHECKPOINT, {
+              sha, sessionId: reserved.session.sessionId, stopCause: result.stopCause,
+            });
+            recordedSha = sha;
+          } });
+        await settle();
+        if (leaseLost) {
+          clearInterval(heartbeat);
+          return { kind: "lease-lost" };
+        }
+        // A host that does not report the adoption itself still gets its commit recorded, but a refusal that moved
+        // nothing is recorded as one: a reconciliation must not read the untouched branch as a lost adoption.
+        recordedSha ??= checkpointedBy(store, work.workId, reserved.session.sessionId);
+        if (!checkpoint.checked) {
+          if (checkpoint.adoptionUncertain) throw new Error("checkpoint adoption uncertain");
+          if (recordedSha === undefined) {
+            store.appendEvent(work.workId, LIMIT_CHECKPOINT_REFUSED, {
+              sessionId: reserved.session.sessionId, reason: checkpoint.reason, stopCause: result.stopCause,
+            });
+          }
+          return blockWork(work.workId, `limit checkpoint refused: ${checkpoint.reason}`);
+        }
+        const checkpointSha = recordedSha ?? checkpoint.sha;
+        if (!hasCheckpoint(store, work.workId, reserved.session.sessionId)) {
+          store.appendEvent(work.workId, LIMIT_CHECKPOINT, {
+            sha: checkpointSha, sessionId: reserved.session.sessionId, stopCause: result.stopCause,
+          });
+        }
+        await settledGuard();
+        if (store.continueAfterLimit(continueInput)) {
+          clearInterval(heartbeat);
+          return { kind: "release" };
+        }
+        // The checkpoint is on the branch and recorded; the limit reason keeps the work continuable by the dispatcher.
+        return blockWork(work.workId, limitReason(store, work.workId));
+      } catch (error) {
+        const outcome = fenced(error);
+        if (outcome) {
+          clearInterval(heartbeat);
+          return outcome;
+        }
+        log("error", "limit checkpoint commit failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
+        if (checkpointedBy(store, work.workId, reserved.session.sessionId) !== undefined) {
+          clearInterval(heartbeat);
+          return blockWork(work.workId, "limit checkpoint adoption unrecorded: completion recorded; continuation requires reconciliation");
+        }
+        // The tree may already hold the checkpoint commit: the ordinary publish fallback must not run on a partial
+        // adoption. Reconcile it now when the host can read the tree, else leave the promise for the next startup.
+        clearInterval(heartbeat);
+        let reconciled = false;
+        try {
+          reconciled = deps.reconcileCheckpoint?.(work.workId) === "adopted";
+        } catch (reconcileError) {
+          log("error", "limit checkpoint reconciliation failed", { workId: work.workId, error: errorText(reconcileError) });
+        }
+        if (reconciled) return { kind: "release" };
+        return blockWork(work.workId, `limit checkpoint adoption unrecorded: ${errorText(error)}`);
+      }
+    }
+
     if (fallbackRuns && deps.publishFallback) {
       try {
         const fallback = await deps.publishFallback({
           work,
-          kind: job.type === "revise" ? "revise" : "start-work",
+          kind: isRevise ? "revise" : "start-work",
           stopCause: result.stopCause,
           limitTerminal,
           guard,
@@ -562,7 +813,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         await settle();
         if (leaseLost) return { kind: "lease-lost" };
         if (fallback.published) {
-          const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
+          const evidence = await deps.collectEvidence(work.workId, {
+            revise: isRevise, guard: settledGuard, ...(fallback.pushedSha ? { expectHead: fallback.pushedSha } : {}),
+          });
           // The answer may have come after the lease or generation went: neither a block nor a report is ours then.
           await settledGuard();
           if (!evidence.ok) {
@@ -585,6 +838,14 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         if (fallback.reason) log("info", "work publish fallback skipped", { workId: work.workId, reason: fallback.reason });
         if (limitTerminal) {
           const reason = fallback.reason || "no reason given";
+          if (job.type === "revise") {
+            // A revise is never blocked for a session or time limit (#712): the job is released so the same author can
+            // run another round from the recorded head, and consecutive rounds without a new head bound the work
+            // (WorkStore.recordRoundProgress) instead of the session count.
+            await settledGuard();
+            store.appendEvent(work.workId, "limit-terminal-declined", { limit: "revise session limit reached", reason });
+            return { kind: "release" };
+          }
           let hasPublishedPr = reason === "pull request already exists" ? true : null;
           if (hasPublishedPr === null && deps.findPublishedPr) {
             try {
@@ -601,7 +862,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             }
           }
           if (hasPublishedPr === true) {
-            const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
+            const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });
             await settledGuard();
             if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
             store.setState(work.workId, "in-review");
@@ -610,10 +871,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             return { kind: "report", report: { outcome: "done", evidenceRef: evidence.url } };
           }
           if (hasPublishedPr === false) {
-            const latest = store.getWork(work.workId);
-            const limit = latest && latest.execMsUsed >= latest.caps.workWallMs
-              ? "execution time limit reached"
-              : `sessions exhausted (${latest?.sessionsUsed ?? 0} of ${latest?.caps.maxSessions ?? 0} used)`;
+            // A grant can arrive during the publish/PR checks. Release for an ordinary new session in that case.
+            if (!store.agentBudget(work.author).exhausted) return { kind: "release" };
+            const limit = spentLimit(store, work.workId);
             store.appendEvent(work.workId, "limit-terminal-declined", { limit, reason });
             if (fallback.hostPushed) {
               // SC-027: only now is the absence of a pull request confirmed (an unknown lookup or an existing PR never
@@ -630,19 +890,25 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             await settledGuard();
             const continued = store.continueAfterLimit({ workId: work.workId, root: work.root,
               generation: reserved.session.generation, sessionId: reserved.session.sessionId,
-              jobType: job.type === "revise" ? "revise" : "start-work", state: "checkpointed" });
+              jobType: isRevise ? "revise" : "start-work", state: "checkpointed" });
             if (continued) return { kind: "release" };
-            return blockWork(work.workId, `${limit}; publish fallback declined: ${reason}`);
+            // No continuation: the work is unfinished and its agent's budget is what is missing, so it waits. The
+            // request carries the evidence the agent collected, and spending budget never blocks the work (#776).
+            await settledGuard();
+            if (store.requestSpentBudgetIfExhausted(work.workId, deps.budgetEvidence?.(work))) {
+              store.appendEvent(work.workId, "budget-waiting", { agent: work.author, reason });
+            }
+            return { kind: "release" };
           }
         }
-        const exhausted = await blockIfExhaustedWithoutPr();
+        const exhausted = await waitForBudgetWithoutPr();
         if (exhausted) return exhausted;
       } catch (error) {
         log("error", "work publish fallback failed", { workId: work.workId, error: error instanceof Error ? error.message : String(error) });
         // A writer that no longer holds the work must not carry on to report or block it.
         const outcome = fenced(error);
         if (outcome) return outcome;
-        const exhausted = await blockIfExhaustedWithoutPr();
+        const exhausted = await waitForBudgetWithoutPr();
         if (exhausted) return exhausted;
       } finally {
         clearInterval(heartbeat);
@@ -656,7 +922,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
     } else if (checkExhaustion) {
       try {
-        const exhausted = await blockIfExhaustedWithoutPr();
+        const exhausted = await waitForBudgetWithoutPr();
         if (exhausted) return exhausted;
       } finally {
         clearInterval(heartbeat);
@@ -673,7 +939,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       case "done": {
         try {
           await settledGuard();
-          const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
+          const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });
           await settledGuard(); // the answer may have come after the lease or generation went
           if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
           store.setState(work.workId, "in-review");

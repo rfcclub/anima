@@ -19,10 +19,17 @@ import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
 import { LIMIT_BLOCK_REASON, WorkStore, type WorkRecord, type WorkState } from "../work/store";
 import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
+import { ghWorkGitHub } from "../work/gh-adapter";
+import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
+import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
+import { ASSIGNED_LABEL } from "../work/approval";
 
 const DAY_MS = 24 * 3_600_000;
-/** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
+/**
+ * A blocked work is continued only while fewer continued works than this hold a slot (see holdsSlot). Only works that
+ * already continued from a limit block count: new work keeps the lane busy all day, and counting it starved the backlog (#844).
+ */
 const BACKLOG_IN_FLIGHT_LIMIT = 2;
 /** An approved issue that also carries this label is parked by the owner: no new work, no continuation, no re-dispatch. */
 export const PARKED_LABEL = "orca:backlog";
@@ -36,6 +43,11 @@ export interface PipelineConfig {
   reviewRepos: string[];
   intervalMs: number;
   issueLabel: string;
+  /**
+   * Optional second gate: when set, an approved issue is dispatched only if it also carries this label, so approved
+   * issues meant for other agents are left alone. Unset leaves dispatch exactly as it was.
+   */
+  laneLabel?: string;
   /** Label that marks a draft intent awaiting review. */
   intentLabel: string;
   /** Only issues and PRs created at or after this instant (ms). Required so a missing field cannot drain a backlog. */
@@ -68,7 +80,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
     throw new Error("pipeline config must contain valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("pipeline config must be an object");
-  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
+  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "laneLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) throw new Error(`pipeline config: unknown field ${key}`);
 
   if (!Array.isArray(raw.repos) || raw.repos.length === 0) throw new Error("pipeline config: repos must be a non-empty array");
@@ -93,6 +105,11 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
 
   const issueLabel = raw.issueLabel === undefined ? "orca:approved" : raw.issueLabel;
   if (typeof issueLabel !== "string" || !LABEL.test(issueLabel)) throw new Error("pipeline config: invalid issueLabel");
+
+  if (raw.laneLabel !== undefined && (typeof raw.laneLabel !== "string" || !LABEL.test(raw.laneLabel))) {
+    throw new Error("pipeline config: invalid laneLabel");
+  }
+  const laneLabel = raw.laneLabel as string | undefined;
 
   const intentLabel = raw.intentLabel === undefined ? "orca:intent" : raw.intentLabel;
   if (typeof intentLabel !== "string" || !LABEL.test(intentLabel)) throw new Error("pipeline config: invalid intentLabel");
@@ -121,7 +138,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   }
 
   return {
-    repos, reviewRepos, intervalMs, issueLabel, intentLabel, notBefore,
+    repos, reviewRepos, intervalMs, issueLabel, ...(laneLabel === undefined ? {} : { laneLabel }), intentLabel, notBefore,
     maxPerPoll, maxIntentPerPoll, maxReviewPerPoll, maxStartRedispatch,
   };
 }
@@ -160,7 +177,7 @@ export function buildStartWorkJob(input: StartWorkJobInput): Record<string, unkn
     type: "start-work",
     target: { repo: input.repo, kind: "issue", number: input.issue },
     slots: 1,
-    eligible: [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
+    eligible: input.workId ? [input.authorMeshId] : [input.authorMeshId, ...(input.extraAuthorMeshIds ?? [])],
     priority: input.priority ?? -10,
     workRef: `${input.workId ?? `w${randomBytes(5).toString("hex")}`}.${input.digest}`,
     expiresAt: input.now + DAY_MS,
@@ -212,11 +229,20 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
 export interface IssueDispatchDeps {
   config: PipelineConfig;
   work: MeshJobsWorkConfig;
-  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit">>;
+  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "continueAfterLimit" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins">>;
   mesh: Pick<MeshJobsClient, "enqueue"> & Partial<Pick<MeshJobsClient, "getJob">>;
   gh: GhRunner;
+  /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice outside the lane. */
+  notify?: RereviewNotify;
   log: ConsumerLog;
   now?: () => number;
+  /** Refresh work states before deciding which author has a runnable revision. */
+  beforeIssueDispatch?: () => Promise<void>;
+  /**
+   * Per-repository backoff for the outside-lane re-review poll (rfcclub/anima#730): a failing `gh` call is retried
+   * with a growing delay instead of on every tick. The pipeline owns one map for its lifetime.
+   */
+  pollBackoff?: Map<string, { failures: number; retryAt: number }>;
 }
 
 /**
@@ -253,6 +279,15 @@ async function startJobIsDead(
 
 const REDISPATCH_EVENT = "start-job-redispatched";
 
+/** The mesh ID of the author a work is pinned to, or null if it cannot be resolved (rfcclub/anima#716). */
+function resolveAuthorMeshId(work: MeshJobsWorkConfig, agent: string): string | null {
+  const id = agent === work.author
+    ? work.authorMeshId
+    : work.extraAuthors?.find((author) => author.agent === agent)?.meshId;
+  const trimmed = id?.trim();
+  return trimmed ? trimmed : null;
+}
+
 /**
  * A work that was created for a start job but never ran (`queued`, no session) is orphaned when that job expires
  * unclaimed: the work stays queued and every later poll skips the issue. Returns true when the issue is handled here
@@ -270,9 +305,7 @@ async function recoverQueuedWork(
   }
   const attempts = listEvents.call(store, record.workId).filter((event) => event.kind === REDISPATCH_EVENT).length;
   const max = config.maxStartRedispatch ?? 2;
-  const authorMeshId = record.author === work.author
-    ? work.authorMeshId
-    : work.extraAuthors?.find((author) => author.agent === record.author)?.meshId;
+  const authorMeshId = resolveAuthorMeshId(work, record.author);
   if (!authorMeshId) {
     log("error", "start job recovery skipped: work author has no mesh ID", { repo, issue, workId: record.workId });
     return false;
@@ -307,8 +340,24 @@ async function recoverQueuedWork(
   }
 }
 
-/** Confirm a blocked issue is still approved, not parked, and has no merged closing PR. Any incomplete response fails closed. */
-async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, digest: string, label: string): Promise<boolean> {
+/** Whether the issue's current labels leave it to the lane: readable, and not given directly to an agent. */
+async function issueIsLaneEligible(gh: GhRunner, repo: string, issue: number): Promise<boolean> {
+  try {
+    const raw = await gh(["api", `repos/${repo}/issues/${issue}`, "--jq", "[.labels[].name]"]);
+    const names = JSON.parse(raw) as unknown;
+    return Array.isArray(names) && names.every((name) => typeof name === "string") && !names.includes(ASSIGNED_LABEL);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Confirm a blocked issue is still approved (and, when a lane label is configured, still in the lane), not parked,
+ * and has no merged closing PR. Any incomplete response fails closed.
+ */
+export async function issueStillNeedsWork(
+  gh: GhRunner, repo: string, issue: number, digest: string, label: string, laneLabel?: string,
+): Promise<boolean> {
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){state body labels(first:100){nodes{name} pageInfo{hasNextPage}} closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
   try {
@@ -322,7 +371,9 @@ async function issueStillNeedsWork(gh: GhRunner, repo: string, issue: number, di
     const prs = current?.closedByPullRequestsReferences;
     return !parsed.errors && current?.state === "OPEN" && typeof current.body === "string" && issueDigest(current.body) === digest &&
       Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false && labels.nodes.some((entry) => entry.name === label) &&
+      (laneLabel === undefined || labels.nodes.some((entry) => entry.name === laneLabel)) &&
       !labels.nodes.some((entry) => entry.name === PARKED_LABEL) &&
+      !labels.nodes.some((entry) => entry.name === ASSIGNED_LABEL) &&
       Array.isArray(prs?.nodes) && prs.pageInfo?.hasNextPage === false && prs.nodes.every((entry) => entry.merged === false);
   } catch {
     return false;
@@ -341,11 +392,36 @@ function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: n
   return now - last < DAY_MS;
 }
 
-/** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
+/** True once the work has been continued after an execution limit, so it belongs to the draining backlog. */
+function hasContinuedAfterLimit(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
+  return store.listEvents ? store.listEvents(record.workId).some((event) => event.kind === "limit-continuation") : false;
+}
+
+/**
+ * Configured authors that currently have no open PR waiting for or running a revision (rfcclub/anima#712, #716).
+ * Reserving a revision changes the work to running, so that author keeps priority while the session executes,
+ * while other idle authors in the pool remain eligible for newly approved issues.
+ */
+function freeAuthorsForNewWork(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): Array<{ agent: string; meshId: string }> {
+  const busy = new Set(
+    store.listWorks()
+      .filter((record) => record.prNumber !== null && (record.state === "revising" || record.state === "running"))
+      .map((record) => record.author),
+  );
+  const configured = [
+    { agent: work.author, meshId: work.authorMeshId },
+    ...(work.extraAuthors ?? []).map((extra) => ({ agent: extra.agent, meshId: extra.meshId })),
+  ];
+  return configured.filter((entry) => !busy.has(entry.agent));
+}
+
+/**
+ * Cheap, local checks first: only a limit block with a work root may cost remote calls. A work carries no allowance
+ * any more (rfcclub/anima#776): the store re-arms it once per trusted limit stop, and the next session is then
+ * decided by the agent's budget.
+ */
 function mayContinue(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
-  if (!LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") || !existsSync(record.root)) return false;
-  const used = store.listEvents ? store.listEvents(record.workId).filter((event) => event.kind === "limit-continuation").length : 0;
-  return used < record.caps.maxContinuations;
+  return LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") && existsSync(record.root);
 }
 
 /** Recover an existing checkpoint without guessing about the original job or racing a local supervisor. */
@@ -356,9 +432,7 @@ async function recoverCheckpointedWork(
   const { store, mesh, config, work, log } = deps;
   if (!store.listEvents || !store.appendEvent || !store.setState || !store.latestEndedSession || !mesh.getJob ||
       (record.state === "blocked" && !store.continueAfterLimit)) return false;
-  const authorMeshId = record.author === work.author
-    ? work.authorMeshId
-    : work.extraAuthors?.find((author) => author.agent === record.author)?.meshId;
+  const authorMeshId = resolveAuthorMeshId(work, record.author);
   if (!authorMeshId) {
     log("error", "checkpoint recovery skipped: work author has no mesh ID", { repo, issue, workId: record.workId });
     return false;
@@ -384,7 +458,7 @@ async function recoverCheckpointedWork(
       const current = await mesh.getJob(currentId);
       if (current.id !== currentId || !(await startJobIsDead(mesh, current, authorMeshId))) return false;
       // Every replacement enqueue rechecks the issue, including a retry after an allowance was already granted.
-      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel))) return false;
+      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.laneLabel))) return false;
       if (!unchanged(fresh())) return false;
       const competing = store.listWorks().some((candidate) => candidate.workId !== record.workId &&
         candidate.repo.toLowerCase() === repo.toLowerCase() && candidate.issue === issue && ACTIVE_STATES.has(candidate.state));
@@ -422,6 +496,8 @@ async function recoverCheckpointedWork(
 /** One poll. Returns the number of jobs the gateway accepted (a replay counts as zero for logging). */
 export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<number> {
   const { config, work, store, mesh, gh, log } = deps;
+  // Do not guess whether a blocked revision is runnable. An error aborts this poll and is reported by the caller.
+  await deps.beforeIssueDispatch?.();
   const now = deps.now ?? Date.now;
   const startedAt = now();
   let dispatched = 0;
@@ -432,6 +508,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     try {
       raw = await gh([
         "issue", "list", "--repo", repo, "--state", "open", "--label", config.issueLabel,
+        ...(config.laneLabel === undefined ? [] : ["--label", config.laneLabel]),
         "--json", "number,body,labels,createdAt", "--limit", "100",
       ]);
     } catch (error) {
@@ -444,7 +521,9 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       issues = (JSON.parse(raw) as GitHubIssue[]).filter((issue) =>
         Number.isInteger(issue?.number) && issue.number > 0
         && (issue.labels ?? []).some((label) => label?.name === config.issueLabel)
+        && (config.laneLabel === undefined || (issue.labels ?? []).some((label) => label?.name === config.laneLabel))
         && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
+        && !(issue.labels ?? []).some((label) => label?.name === ASSIGNED_LABEL)
         && (config.notBefore === undefined
           || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore)));
     } catch {
@@ -454,8 +533,22 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     for (const issue of issues) polled.push({ repo, issue });
   }
 
-  // One order across every repository, so the shared per-poll cap goes to a labelled item first wherever it sits.
-  for (const { repo, issue } of labelledFirst(polled, (entry) => entry.issue.labels)) {
+  // Give already-started backlog work a turn before fresh issues consume the shared poll cap (#844).
+  // This snapshot only sets the order; recovery still re-reads the work, issue and old claim under the same gates.
+  const approvalKey = (repo: string, number: number, digest: string) => `${repo.toLowerCase()}#${number}@${digest.toLowerCase()}`;
+  const latestByApproval = new Map<string, WorkRecord>(store.listWorks().map((record) =>
+    [approvalKey(record.repo, record.issue, record.approvedDigest), record]));
+  const recovering: typeof polled = [];
+  const other: typeof polled = [];
+  for (const entry of labelledFirst(polled, ({ issue }) => issue.labels)) {
+    const latest = latestByApproval.get(approvalKey(entry.repo, entry.issue.number, issueDigest(entry.issue.body)));
+    const continuation = latest?.prNumber === null && latest.sessionsUsed > 0 && (
+      (latest.state === "blocked" && LIMIT_BLOCK_REASON.test(latest.blockedReason ?? "")) ||
+      (latest.state === "checkpointed" && hasContinuedAfterLimit(store, latest))
+    );
+    (continuation ? recovering : other).push(entry);
+  }
+  for (const { repo, issue } of [...recovering, ...other]) {
     if (dispatched >= config.maxPerPoll) break;
     const high = hasHighPriority(issue.labels);
     const priority = high ? HIGH_PRIORITY : undefined;
@@ -485,7 +578,8 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     if (latest?.state === "blocked" && latest.sessionsUsed > 0 && latest.prNumber === null && mayContinue(store, latest)) {
       // Drain the blocked backlog slowly: a start job expires a day after it is queued, so flooding the queue
       // behind one author would only expire the jobs and block the works again.
-      const inFlight = store.listWorks().filter((record) => holdsSlot(store, record, now())).length;
+      const inFlight = store.listWorks().filter((record) =>
+        holdsSlot(store, record, now()) && hasContinuedAfterLimit(store, record)).length;
       if (inFlight >= BACKLOG_IN_FLIGHT_LIMIT) {
         log("info", "blocked work continuation deferred: other works are in flight", { repo, issue: issue.number, inFlight });
         continue;
@@ -497,6 +591,21 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     // issue changes the digest and is the only way to ask for a new attempt.
     if (records.some((record) => record.approvedDigest === digest)) {
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
+      continue;
+    }
+    // The list above is a snapshot; the owner may have given the issue to an agent since it was read. Read the labels
+    // again right before the first enqueue and fail closed when they cannot be read.
+    if (!(await issueIsLaneEligible(deps.gh, repo, issue.number))) {
+      log("info", "issue dispatch skipped: assigned directly or labels unreadable", { repo, issue: issue.number });
+      continue;
+    }
+    // Open pull requests come first per author (rfcclub/anima#712, #716): defer only when every configured
+    // author is revising/running a PR. Keep all configured authors eligible on a new-issue job because Mesh
+    // idempotency preserves the original row's eligible list across polls; busy authors release new-work claims
+    // in the consumer until their own revision settles.
+    const eligibleAuthors = freeAuthorsForNewWork(store, work);
+    if (eligibleAuthors.length === 0) {
+      log("info", "issue dispatch deferred: the author has a pull request waiting for changes", { repo, issue: issue.number });
       continue;
     }
     try {
@@ -538,6 +647,9 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
   const startedAt = now();
   const reviewerMeshIds = work.reviewers.map((reviewer) => reviewer.meshId);
   let dispatched = 0;
+  let eligible = 0;
+  const logged = new Set<string>();
+  const polledRepos: string[] = [];
 
   const polled: Array<{ repo: string; issue: GitHubIssue }> = [];
   for (const repo of config.repos) {
@@ -566,6 +678,8 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
       log("error", "intent dispatch poll returned invalid JSON", { repo });
       continue;
     }
+    polledRepos.push(repo);
+    eligible += issues.length;
     for (const issue of issues) polled.push({ repo, issue });
   }
 
@@ -585,21 +699,172 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
         ...(hasHighPriority(issue.labels) ? { priority: HIGH_PRIORITY } : {}),
       }));
       if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt)) dispatched += 1;
-      log("info", "intent review dispatched", { repo, issue: issue.number, jobId: job.id, revision });
+      // This is the same timestamp heuristic used for the cap, not proof of creation: a rapid restart or clock
+      // skew may classify a replay as fresh. An authoritative distinction requires a gateway response field.
+      if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt) && !logged.has(job.id)) {
+        logged.add(job.id);
+        log("info", "intent review dispatch observed (approximate)", {
+          repo, issue: issue.number, jobId: job.id, revision, createdAt: job.createdAt, freshness: "approximate",
+        });
+      }
     } catch (error) {
       log("error", "intent review enqueue failed", { repo, issue: issue.number, error: errorText(error) });
     }
   }
+  // One heartbeat per poll so an operator can see that the poll ran and which intents are waiting for review.
+  log("info", "intent review poll", { repos: polledRepos, eligible, dispatched, freshness: "approximate" });
   return dispatched;
 }
 
 interface GitHubPullRequest {
   number: number;
   headRefOid?: string;
+  headRefName?: string;
   isDraft?: boolean;
   createdAt?: string;
   author?: { login?: string };
   labels?: Array<{ name?: string }>;
+}
+
+/** The fields of GitHub's REST pull object the open-pull list is read for. */
+interface GitHubRestPull {
+  number?: unknown;
+  draft?: unknown;
+  created_at?: unknown;
+  user?: { login?: unknown } | null;
+  head?: { sha?: unknown; ref?: unknown } | null;
+}
+
+/** `gh api --paginate --jq '.[]'` prints no lines, one JSON object, or one JSON object per line. */
+function parsePullList(text: string): unknown[] {
+  const lines = text.split("\n").filter((line) => line.trim());
+  if (lines.length === 0) return [];
+  try {
+    const items = lines.map((line) => JSON.parse(line));
+    return items.length === 1 && Array.isArray(items[0]) ? items[0] as unknown[] : items;
+  } catch {
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  }
+}
+
+/**
+ * One REST pull object as the list row the poll reasons about, or null when it is not a pull request at all. Fields
+ * are carried through as they are, so a row without a head SHA or with an unusable number is dropped by the caller's
+ * filter rather than guessed at.
+ */
+function toListRow(raw: unknown): GitHubPullRequest | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const pull = raw as GitHubRestPull;
+  return {
+    number: Number(pull.number),
+    ...(typeof pull.head?.sha === "string" ? { headRefOid: pull.head.sha } : {}),
+    ...(typeof pull.head?.ref === "string" ? { headRefName: pull.head.ref } : {}),
+    isDraft: pull.draft === true,
+    ...(typeof pull.created_at === "string" ? { createdAt: pull.created_at } : {}),
+    ...(typeof pull.user?.login === "string" ? { author: { login: pull.user.login } } : {}),
+  };
+}
+
+/**
+ * A work-lane branch, `work/<issue>-w<workId>` (src/work/store.ts). A pull request on one belongs to the work
+ * reconciler, which watches its head and its review job; the outside-lane poll must never notify it as well.
+ */
+const LANE_BRANCH = /^work\/[0-9]+-w[0-9a-f]{6,16}$/;
+
+/** The shortest backoff after a failed re-review poll; longer poll intervals start at half the interval. */
+const REREVIEW_POLL_BACKOFF_BASE_MS = 60_000;
+
+/**
+ * One poll for open pull requests outside the work loop whose head moved on: a reviewer with a standing review
+ * (approval or change request) on an earlier head is told once that the new head needs one (rfcclub/anima#730).
+ * Duck-typed PRs, drafts, closed pull requests and lane pull requests produce nothing. The notice is recorded in
+ * the store before it is sent, so a restart never notifies twice. Returns the number of reviewers told.
+ */
+export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> {
+  const { config, work, gh, log, notify } = deps;
+  if (!notify || work.reviewers.length === 0 || !deps.store.rereviewNoticeSent
+    || !deps.store.recordRereviewNotice || !deps.store.rereviewNoticePending
+    || !deps.store.markRereviewNoticeSent) return 0;
+  const workPrs = new Set(deps.store.listWorks()
+    .filter((record) => record.prNumber !== null)
+    .map((record) => `${record.repo.toLowerCase()}#${record.prNumber}`));
+  const github = ghWorkGitHub(gh);
+  let told = 0;
+
+  const now = deps.now ?? Date.now;
+  for (const repo of config.reviewRepos) {
+    // A repository whose poll failed is not asked again until its backoff passed, so a broken or slow `gh` is not
+    // re-read on every tick (rfcclub/anima#730). A success clears the entry.
+    const backoff = deps.pollBackoff?.get(repo);
+    if (backoff && now() < backoff.retryAt) continue;
+    let raw: string;
+    try {
+      // Every open pull request, not the first page of them: a truncated list would silently leave standing
+      // reviewers on the pull requests beyond it waiting (rfcclub/anima#730). `--paginate` with `--jq '.[]'` prints
+      // one REST pull object per line.
+      raw = await gh([
+        "api", `repos/${repo}/pulls?state=open&per_page=100`, "--paginate", "--jq", ".[]",
+      ]);
+    } catch (error) {
+      // The first retry waits half a poll interval, each further failure doubles it, and the delay never exceeds one
+      // interval, so a broken repository is retried at most once per tick and never on every tick.
+      const base = Math.max(REREVIEW_POLL_BACKOFF_BASE_MS, Math.round(config.intervalMs / 2));
+      deps.pollBackoff?.set(repo, {
+        failures: (backoff?.failures ?? 0) + 1,
+        retryAt: now() + Math.min(config.intervalMs, base * 2 ** (backoff?.failures ?? 0)),
+      });
+      log("error", "re-review poll failed", { repo, error: errorText(error) });
+      continue;
+    }
+    deps.pollBackoff?.delete(repo);
+
+    let prs: GitHubPullRequest[];
+    try {
+      prs = parsePullList(raw).map(toListRow).filter((pr): pr is GitHubPullRequest => pr !== null).filter((pr) =>
+        pr.number > 0
+        && pr.isDraft !== true
+        && typeof pr.headRefOid === "string" && /^[0-9a-f]{40}$/i.test(pr.headRefOid)
+        // A lane pull request belongs to the work reconciler even when the store has no row for it.
+        && !(typeof pr.headRefName === "string" && LANE_BRANCH.test(pr.headRefName))
+        && (config.notBefore === undefined
+          || (typeof pr.createdAt === "string" && Date.parse(pr.createdAt) >= config.notBefore))
+        && !workPrs.has(`${repo.toLowerCase()}#${pr.number}`));
+    } catch {
+      log("error", "re-review poll returned invalid JSON", { repo });
+      continue;
+    }
+
+    for (const pr of prs) {
+      const authorActor = (pr.author?.login ?? "").trim();
+      if (!authorActor) continue;
+      try {
+        told += (await notifyStandingReviewers({
+          store: deps.store as Pick<WorkStore, "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent">,
+          github, reviewers: work.reviewers, notify, log,
+          pr: {
+            repo, number: pr.number, url: `https://github.com/${repo}/pull/${pr.number}`,
+            head: pr.headRefOid!, authorActor,
+            // The poll lists open pull requests only, but the notice path is told the state it saw, so a draft
+            // written between the list and the reviews read is still refused (rfcclub/anima#730). The list is
+            // stale by now in the general case, so the notice path re-reads the pull request below.
+            state: "open", merged: false, draft: pr.isDraft === true,
+          },
+          // The list was read a moment ago; a pull request that closed, merged or became a draft since then must
+          // never be notified, so the notice path asks GitHub again before it tells anybody (rfcclub/anima#730).
+          // The fresh head is handed over too: a push that landed since the list must be what the notice names and
+          // what its once-per-head key carries, never the head the list saw (rfcclub/anima#730).
+          refresh: async () => {
+            const fresh = await github.pullRequest(repo, pr.number);
+            return { state: fresh.state, merged: fresh.merged, draft: fresh.draft === true, head: fresh.headSha };
+          },
+        })).length;
+      } catch (error) {
+        log("error", "re-review notice failed", { repo, pr: pr.number, error: errorText(error) });
+      }
+    }
+  }
+  return told;
 }
 
 /**
@@ -683,6 +948,7 @@ export interface StartPipelineOptions {
   gh?: GhRunner;
   store?: WorkStore;
   now?: () => number;
+  beforeIssueDispatch?: () => Promise<void>;
 }
 
 /** Starts the poller when its config exists. Never throws; returns null when it is off. */
@@ -698,14 +964,42 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
     const store = options.store ?? WorkStore.open();
     const mesh = new MeshJobsClient(gatewayUrl, () => presence.inbox(work.enqueuer)?.capability ?? null);
     const gh = options.gh ?? spawnGh();
+    // The same port the reconciler uses: a reviewer's mesh ID is the target and the text is the message. Without a
+    // presence that can send, pull requests outside the lane get no re-review notice (rfcclub/anima#730).
+    const notify = meshRereviewNotify({
+      presence,
+      reviewers: work.reviewers,
+      ...(work.ownerMeshId ? { ownerMeshId: work.ownerMeshId } : {}),
+      from: work.enqueuer,
+    });
     let running = false;
+    // One backoff map for the pipeline's lifetime: a failing outside-lane poll backs off per repository instead of
+    // being re-read on every tick (rfcclub/anima#730).
+    const pollBackoff = new Map<string, { failures: number; retryAt: number }>();
+    // A re-review poll is a read of every open pull request plus its reviews, so it runs beside the lane dispatch
+    // instead of inside it: a slow or failing `gh` call never delays a start-work or review job. It is never allowed
+    // to overlap itself, which keeps one tick from stacking another poll on top of a slow one.
+    let polling = false;
+    const pollRereviews = async (deps: Omit<IssueDispatchDeps, "pollBackoff">): Promise<void> => {
+      if (polling) return;
+      polling = true;
+      try {
+        await notifyRereviews({ ...deps, pollBackoff });
+      } catch (error) {
+        log("error", "re-review poll failed", { error: errorText(error) });
+      } finally {
+        polling = false;
+      }
+    };
 
     const tick = async (): Promise<void> => {
       if (running) return;
       running = true;
       try {
-        const deps = { config, work, store, mesh, gh, log, now: options.now };
+        const deps = { config, work, store, mesh, gh, log, now: options.now, beforeIssueDispatch: options.beforeIssueDispatch, ...(notify ? { notify } : {}) };
         await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps)]);
+        // Started, not awaited: the lane dispatch above is what a tick owes; the notice poll keeps its own cadence.
+        void pollRereviews(deps);
       } catch (error) {
         log("error", "issue dispatch tick failed", { error: errorText(error) });
       } finally {
@@ -727,7 +1021,7 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** A replayed enqueue returns the existing job with its original createdAt; only a fresh job spends the cap. */
+/** Approximate freshness for the cap; a replay within the window or clock skew can count as fresh. */
 export function freshJob(job: { createdAt?: number }, startedAt: number): boolean {
   return typeof job.createdAt === "number" && job.createdAt >= startedAt - 5_000;
 }

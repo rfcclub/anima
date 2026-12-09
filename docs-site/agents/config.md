@@ -84,7 +84,6 @@ Only `allowedTools` is enforced today. See [Tool Policy](../tools/policy.md).
 | `defaultMode` | `plan` \| `edit` \| `auto` | (required) | Permission mode when none is given |
 | `autoModeOptIn` | boolean | `false` | Must be `true` before `auto` is allowed. Requires `policy.allowedTools` |
 | `compactThreshold` | number | `60000` | Token threshold for session compaction |
-| `idleTimeoutMs` | number | none | Session idle timeout |
 | `maxTokens` | number | none | Max output tokens |
 
 ## boot
@@ -130,6 +129,7 @@ boot:
 | `fallback` | boolean | For `custom` |
 | `crossSessionBootstrap` | boolean | Load bootstrap memories at boot and enable the per-agent memory store |
 | `recallScope` | `full`, `pin`, `none` | Per-turn recall scope |
+| `dedicatedStore` | `{ agent, dbPath }` | Route this agent's episodic memory to a dedicated backend database instead of `~/.anima/agents/<agent>/memory.db`. `agent` is the row owner, `dbPath` the database file (`~/` expands). No dual-write, no fallback. See [Memory](../substrate/memory.md) |
 
 ## mcp
 
@@ -195,6 +195,6 @@ cartridges:
 
 `AgentSession` reads these keys to build the [ExecutionPlan](../api/execution-plan.md).
 
-::: warning Known issue: the cartridges block doesn't reach the session
-`loadRoomConfig()` builds a new object with only the keys listed above and **drops `cartridges`**. `AgentSession` reads `config.cartridges`, so it always gets an empty object. In practice, `universal`, `defaults`, `defaultRole`, `selfSelect`, `budgetTokens` and `taskPatterns` in `config.yaml` have no effect right now, and every turn uses the single-slot activation path with no agent preferences. This needs a code fix.
-:::
+`loadRoomConfig()` validates the block and keeps it: a wrong value type is a configuration error that names the field (`cartridges.universal`, `cartridges.budgetTokens`, ...). A room without the block behaves exactly as before.
+
+A value that names no cartridge is reported as a warning when the room loads, with the agent, the field and the name. Use `anima cartridge preview <agent> --message "<text>" --mode <mode>` to read both compositions (block ignored and honored) before deploying.

@@ -8,11 +8,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkStore } from "../../src/work/store";
-import { HIGH_PRIORITY } from "../../src/work/priority";
+import { HIGH_PINNED_REVISE_PRIORITY, HIGH_PRIORITY, PINNED_REVISE_PRIORITY } from "../../src/work/priority";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
+import { dispatchApprovedIssues, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
+import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
-import { isActorMismatchBlock, NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX, verifyPullRequest } from "../../src/work/evidence";
+import { fallbackHeadNotVisible, fallbackPushedHead, isActorMismatchBlock, isFallbackHeadBlock, NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX, verifyPullRequest } from "../../src/work/evidence";
 
 const HEAD1 = "a".repeat(40);
 const HEAD2 = "b".repeat(40);
@@ -63,7 +65,9 @@ class FakeGitHub implements WorkGitHub {
   async pullRequest() { return this.current; }
   async reviews() { return this.reviewList; }
   async checks() { return this.checksList; }
-  async unresolvedThreads() { return this.threads; }
+  /** Runs inside `unresolvedThreads`, after the head pin was read: a reviewer may answer on the same SHA here. */
+  onThreads: (() => void) | null = null;
+  async unresolvedThreads() { this.onThreads?.(); return this.threads; }
   async merge(repo: string, number: number, head: string) {
     this.mergeAttempts += 1;
     if (this.mergeError) throw this.mergeError;
@@ -85,12 +89,22 @@ class FakeMesh implements MeshEnqueuer {
   }
   async confirm(jobId: string) { if (this.confirmFails) throw new Error("gateway down"); this.confirmed.push(jobId); }
   jobs(type: string) { return [...this.byKey.values()].filter((j) => j.input.type === type); }
+  /** Job lifecycle as the gateway reports it; a job the test does not mark is finished (its author reported). */
+  jobStates = new Map<string, "queued" | "reported" | "completed" | "expired">();
+  async getJob(jobId: string) {
+    const entry = [...this.byKey.values()].find((j) => j.id === jobId);
+    return { id: jobId, state: this.jobStates.get(jobId) ?? "reported", claims: [], ...(entry?.input ?? {}) } as any;
+  }
 }
 
-function make(cfg: ReconcilerConfig = config) {
+function make(cfg: ReconcilerConfig = config, sleeps: number[] = []) {
   const github = new FakeGitHub();
   const mesh = new FakeMesh();
-  const make = () => new Reconciler({ store, github, mesh, config: cfg, now: () => clock });
+  const make = () => new Reconciler({
+    store, github, mesh, config: cfg, now: () => clock,
+    // Bounded re-reads wait, but never for real time: every wait is recorded so a test can bound it.
+    sleep: async (ms) => { sleeps.push(ms); },
+  });
   return { github, mesh, reconciler: make(), restart: make };
 }
 
@@ -192,7 +206,9 @@ describe("orca:high-priority on a work's pull request", () => {
     github.current = pr({ labels: [HIGH] });
     github.reviewList = [review()];
     await reconciler.tick();
-    expect(mesh.jobs("revise")[0]!.input.priority).toBe(HIGH_PRIORITY);
+    expect(mesh.jobs("revise")[0]!.input.priority).toBe(HIGH_PINNED_REVISE_PRIORITY);
+    expect(HIGH_PINNED_REVISE_PRIORITY).toBeGreaterThan(PINNED_REVISE_PRIORITY);
+    expect(PINNED_REVISE_PRIORITY).toBeGreaterThan(HIGH_PRIORITY);
   });
 
   test("a label that cannot be read does not stop the job", async () => {
@@ -550,6 +566,164 @@ describe("revise cycle", () => {
     expect(store.getWork(workId)!.state).toBe("revising");
   });
 
+  async function priorityFixture() {
+    const { github, mesh, reconciler } = await inReview();
+    github.reviewList = [review()];
+    await reconciler.tick();
+    const revision = mesh.jobs("revise")[0]!;
+    expect(store.getWork(workId)!.state).toBe("revising");
+    return { github, mesh, reconciler, revision };
+  }
+
+  function revisionResponse(mesh: FakeMesh, jobId: string, changes: Record<string, unknown> = {}) {
+    const getJob = mesh.getJob.bind(mesh);
+    mesh.getJob = async (id) => {
+      const job = await getJob(id);
+      return id !== jobId ? job : {
+        ...job, state: "queued",
+        claims: [{ id: "claim-1", jobId: id, worker: "finn@anima", state: "failed", leaseExpiresAt: 0, evidenceRef: null }],
+        ...changes,
+      };
+    };
+  }
+
+  async function pollNextIssue(reconciler: Reconciler) {
+    const sent: unknown[] = [];
+    const result = await dispatchApprovedIssues({
+      config: {
+        repos: ["rfcclub/anima"], reviewRepos: ["rfcclub/anima"], intervalMs: 300_000,
+        issueLabel: "orca:approved", intentLabel: "orca:intent", notBefore: 0,
+        maxPerPoll: 3, maxIntentPerPoll: 2, maxReviewPerPoll: 3,
+      } satisfies PipelineConfig,
+      work: {
+        author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima",
+        enqueuer: "finn", base: "master", reviewers: [], releaseBackoffMs: 30_000,
+        reconcileIntervalMs: 60_000, perToolCallMs: 120_000, cloneUrl: "/tmp/{repo}",
+      } as MeshJobsWorkConfig,
+      store, beforeIssueDispatch: () => reconciler.tick(),
+      mesh: { enqueue: async (job) => { sent.push(job); return { id: "next", state: "queued", createdAt: clock } as never; } },
+      gh: async (args) => {
+        // The guard re-reads the issue labels right before the first enqueue.
+        if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:approved"]);
+        return JSON.stringify([{ number: 8, body: "approved", labels: [{ name: "orca:approved" }], createdAt: "2026-01-01T00:00:00Z" }]);
+      },
+      log: () => {}, now: () => clock,
+    });
+    return { result, sent };
+  }
+
+  test("withdrawn change request releases an unclaimable revision for a new issue", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id);
+    expect((await mesh.getJob(revision.id)).claims[0]!.state).toBe("failed");
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(1);
+    expect(store.getWork(workId)!.state).toBe("in-review");
+  });
+
+  test("a standing request with an unclaimable revision blocks that work instead of all new issues", async () => {
+    const { mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id);
+    expect((await pollNextIssue(reconciler)).result).toBe(1);
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(store.getWork(workId)!.blockedReason).toContain("revision");
+  });
+
+  test.each(["runnable", "active", "unreadable", "wrong head", "missing binding", "pending send"] as const)(
+    "withdrawn request retains priority when revision evidence is %s", async (scenario) => {
+      const { github, mesh, reconciler, revision } = await priorityFixture();
+      github.reviewList = [];
+      if (scenario === "runnable") revisionResponse(mesh, revision.id, { claims: [] });
+      if (scenario === "active") revisionResponse(mesh, revision.id, {
+        claims: [
+          { id: "one", jobId: revision.id, worker: "finn@anima", state: "failed" },
+          { id: "two", jobId: revision.id, worker: "someone@anima", state: "active" },
+        ],
+      });
+      if (scenario === "unreadable") {
+        const getJob = mesh.getJob.bind(mesh);
+        mesh.getJob = async (id) => { if (id === revision.id) throw new Error("gateway unavailable"); return getJob(id); };
+      }
+      if (scenario === "wrong head") revisionResponse(mesh, revision.id, { target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD2 } });
+      if (scenario === "missing binding" || scenario === "pending send") {
+        store.enqueueOutbox({ key: "unbound-revision", workId, purpose: "revise", payload: { repo: "rfcclub/anima", number: 12, head: HEAD1 } });
+        if (scenario === "missing binding") store.completeOutbox("unbound-revision");
+        revisionResponse(mesh, revision.id);
+      }
+      expect((await pollNextIssue(reconciler)).result).toBe(0);
+      expect(store.getWork(workId)!.state).toBe("revising");
+    },
+  );
+
+  test("an unproven session stop keeps withdrawn revision priority", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    const reserved = store.reserveSession(workId, { jobId: revision.id, claimId: "claim-1" }, undefined, 0, "revise");
+    if (!reserved.ok) throw new Error("fixture could not reserve the revision");
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
+    store.setState(workId, "revising");
+    revisionResponse(mesh, revision.id);
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("revising");
+  });
+
+  test("a live revision for an older head keeps priority even when the latest revision is unclaimable", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id);
+    const previous = await mesh.enqueue({
+      idempotencyKey: "previous-revision", type: "revise", slots: 1, eligible: ["finn@anima"],
+      target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD2 },
+      workRef: `${workId}.d1d1d1d1d1d1`,
+    });
+    store.enqueueOutbox({ key: "previous-revision", workId, purpose: "revise", payload: { repo: "rfcclub/anima", number: 12, head: HEAD2 } });
+    store.completeOutbox("previous-revision");
+    store.appendEvent(workId, "revise-dispatched", { jobId: previous.id, number: 12, head: HEAD2 });
+    const getJob = mesh.getJob.bind(mesh);
+    mesh.getJob = async (id) => id === previous.id ? {
+      ...await getJob(id), state: "queued",
+      claims: [{ id: "prior-active", jobId: id, worker: "finn@anima", state: "active" }],
+    } : getJob(id);
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("revising");
+  });
+
+  test("a new change request during the job lookup retains revision priority", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id);
+    const getJob = mesh.getJob.bind(mesh);
+    mesh.getJob = async (id) => {
+      if (id === revision.id) github.reviewList = [review()];
+      return getJob(id);
+    };
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("revising");
+  });
+
+  test("a completed revision with a reported claim no longer reserves withdrawn-review priority", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id, {
+      state: "completed", claims: [{ id: "done", jobId: revision.id, worker: "finn@anima", state: "reported" }],
+    });
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(1);
+    expect(store.getWork(workId)!.state).toBe("in-review");
+  });
+
+  test("a concurrent work change cannot be overwritten by the stale revision observation", async () => {
+    const { github, mesh, reconciler, revision } = await priorityFixture();
+    revisionResponse(mesh, revision.id);
+    const getJob = mesh.getJob.bind(mesh);
+    mesh.getJob = async (id) => {
+      if (id === revision.id) store.setState(workId, "running");
+      return getJob(id);
+    };
+    github.reviewList = [];
+    expect((await pollNextIssue(reconciler)).result).toBe(0);
+    expect(store.getWork(workId)!.state).toBe("running");
+  });
+
   test("a review of a head that is no longer current changes nothing", async () => {
     const { github, mesh, reconciler } = await inReview();
     github.reviewList = [review({ commitId: "c".repeat(40) })];
@@ -749,5 +923,736 @@ describe("auto merge", () => {
     await reconciler.tick();
     expect(github.mergeAttempts).toBe(2);
     expect(github.mergeCalls.length).toBe(1);
+  });
+});
+
+describe("a fallback push is verified against the commit it pushed (rfcclub/anima#726)", () => {
+  const PUSHED = "c".repeat(40);
+  const ASKED = "d".repeat(40);
+
+  /** A work in review on HEAD1 with a revise asked for: a revise session committed ASKED and did not push it. */
+  async function revising(sleeps: number[] = []) {
+    const ctx = make(config, sleeps);
+    ctx.github.prByBranch = pr();
+    await ctx.reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    ctx.github.reviewList = [review()];
+    await ctx.reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("revising");
+    store.setState(workId, "running");
+    return ctx;
+  }
+
+  test("a head GitHub has not updated yet is read again until it carries the pushed commit", async () => {
+    const sleeps: number[] = [];
+    const { github, mesh, reconciler } = await revising(sleeps);
+    const heads = [pr(), pr(), pr({ headSha: PUSHED })];
+    let reads = 0;
+    github.findPullRequest = async () => heads[Math.min(reads++, heads.length - 1)]!;
+
+    const r = await reconciler.collectEvidence(workId, { revise: true, expectHead: PUSHED });
+    expect(r.ok).toBe(true);
+    const w = store.getWork(workId)!;
+    expect(w.prHead).toBe(PUSHED);
+    // The review is queued in the durable outbox for the pushed head; a tick hands it to Mesh.
+    expect(store.listOutbox(workId).map((entry) => entry.key)).toContain(`review:${workId}:12@${PUSHED}`);
+    await reconciler.tick();
+    expect(mesh.jobs("review").map((j) => j.input.target.headSha)).toContain(PUSHED);
+  });
+
+  test("every read within the bound showing the old head blocks with a reason naming both commits", async () => {
+    const sleeps: number[] = [];
+    const { github, mesh, reconciler } = make(config, sleeps);
+    github.prByBranch = pr({ headSha: ASKED });
+    const r = await reconciler.collectEvidence(workId, { revise: true, expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.reason).toContain(PUSHED);
+      expect(r.reason).toContain(ASKED);
+    }
+    expect(sleeps.length).toBe(4);
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a start-work fallback whose pull request the first lookup misses is found within the bound", async () => {
+    const { github, mesh, reconciler } = make();
+    let reads = 0;
+    github.findPullRequest = async () => (reads++ === 0 ? null : pr({ headSha: PUSHED }));
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(true);
+    expect(store.getWork(workId)!.prHead).toBe(PUSHED);
+    expect(store.listOutbox(workId).map((entry) => entry.key)).toEqual([`review:${workId}:12@${PUSHED}`]);
+    await reconciler.tick();
+    expect(mesh.jobs("review").length).toBe(1);
+  });
+
+  test("a head that is neither the recorded head nor the pushed commit is not accepted", async () => {
+    const { github, reconciler } = make();
+    github.prByBranch = pr({ headSha: ASKED });
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toContain(ASKED);
+  });
+
+  test("a guard that throws during the re-reads records nothing and queues nothing", async () => {
+    const { github, mesh, reconciler } = make();
+    let reads = 0;
+    github.findPullRequest = async () => { reads++; return reads === 1 ? pr() : pr({ headSha: PUSHED }); };
+    let calls = 0;
+    const guard = () => { if (++calls > 1) throw new Error("lease lost"); };
+    await expect(reconciler.collectEvidence(workId, { expectHead: PUSHED, guard })).rejects.toThrow("lease lost");
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a work blocked for an invisible fallback head recovers on its own once the head is the pushed commit", async () => {
+    const { github, mesh, reconciler } = make();
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url: "https://github.com/rfcclub/anima/pull/12" });
+    store.setState(workId, "blocked", `${PUBLISH_FALLBACK_NO_PR_PREFIX}${fallbackHeadNotVisible(PUSHED, HEAD1)}`);
+    github.prByBranch = pr({ headSha: PUSHED });
+    await reconciler.tick();
+    const w = store.getWork(workId)!;
+    expect([w.state, w.prHead]).toEqual(["in-review", PUSHED]);
+    expect(mesh.jobs("review").length).toBe(1);
+    expect(store.listEvents(workId).some((e) => e.kind === "fallback-head-recovered")).toBe(true);
+  });
+
+  test("the fallback head block is told apart from an author mismatch block", () => {
+    const reason = `${PUBLISH_FALLBACK_NO_PR_PREFIX}${fallbackHeadNotVisible(PUSHED, HEAD1)}`;
+    expect(isFallbackHeadBlock(reason)).toBe(true);
+    expect(isFallbackHeadBlock(`${NO_VERIFIED_PR_PREFIX}${fallbackHeadNotVisible(PUSHED, HEAD1)}`)).toBe(true);
+    expect(isFallbackHeadBlock("publish fallback head not visible: pushed c, GitHub head a")).toBe(false);
+    expect(isFallbackHeadBlock(`${NO_VERIFIED_PR_PREFIX}no pull request from branch work/7-w1`)).toBe(false);
+    expect(isFallbackHeadBlock(null)).toBe(false);
+    // An author-mismatch block is never a fallback head block, and the other way round (rfcclub/anima#714, #726).
+    expect(isFallbackHeadBlock(`${NO_VERIFIED_PR_PREFIX}pull request author is x, expected y`)).toBe(false);
+    expect(isActorMismatchBlock(reason)).toBe(false);
+  });
+
+  test("a lookup that returns nothing mid-retry is read again, never dereferenced", async () => {
+    const { github, reconciler } = make();
+    let reads = 0;
+    github.findPullRequest = async () => (reads++ === 1 ? null : pr({ headSha: PUSHED }));
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(true);
+    expect(store.getWork(workId)!.prHead).toBe(PUSHED);
+  });
+
+  test("a start-work fallback whose pull request never appears blocks with its pushed commit and recovers on its own", async () => {
+    const { github, mesh, reconciler } = make();
+    github.findPullRequest = async () => null;
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      const reason = `${PUBLISH_FALLBACK_NO_PR_PREFIX}${r.reason}`;
+      // The block keeps the pushed commit, so a later tick can recognise it and recover the work.
+      expect(isFallbackHeadBlock(reason)).toBe(true);
+      expect(fallbackPushedHead(reason)).toBe(PUSHED);
+      store.setState(workId, "blocked", reason);
+    }
+    expect(mesh.jobs("review").length).toBe(0);
+    github.findPullRequest = async () => pr({ headSha: PUSHED });
+    await reconciler.tick();
+    const w = store.getWork(workId)!;
+    expect([w.state, w.prHead]).toEqual(["in-review", PUSHED]);
+    expect(mesh.jobs("review").length).toBe(1);
+    expect(store.listEvents(workId).some((e) => e.kind === "fallback-head-recovered")).toBe(true);
+  });
+
+  test("a lookup that takes longer than the whole bound stops the re-reads", async () => {
+    const sleeps: number[] = [];
+    const { github, reconciler } = make(config, sleeps);
+    github.findPullRequest = async () => { clock += 9_000; return pr({ headSha: ASKED }); };
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.reason).toContain(PUSHED);
+      expect(r.reason).toContain(ASKED);
+    }
+    // The 60 s GitHub read timeout is inside the bound only if the deadline, not just the sleeps, stops the loop.
+    expect(sleeps.length).toBe(0);
+    expect(store.getWork(workId)!.prHead).toBeNull();
+  });
+
+  test("a slow read that returns the pushed head after the bound is not accepted as evidence", async () => {
+    const { github, mesh, reconciler } = make();
+    // The read itself outlives the whole bound: even though it would return the pushed commit, it cannot be evidence.
+    github.findPullRequest = async () => { clock += 9_000; return pr({ headSha: PUSHED }); };
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(store.listOutbox(workId)).toEqual([]);
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a hung lookup is abandoned at the bound instead of outliving it", async () => {
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    // A GitHub that never answers: without a deadline around the read itself this test would never finish.
+    github.findPullRequest = () => new Promise<PullRequestInfo>(() => {});
+    const reconciler = new Reconciler({
+      store, github, mesh, config, now: () => clock, headDeadlineMs: 25,
+      sleep: async () => {},
+    });
+    const started = Date.now();
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.reason).toContain(PUSHED);
+      expect(isFallbackHeadBlock(`${PUBLISH_FALLBACK_NO_PR_PREFIX}${r.reason}`)).toBe(true);
+    }
+    // A read the bound abandoned is never evidence: nothing recorded, nothing queued.
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(store.listOutbox(workId)).toEqual([]);
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a lookup that fails once is retried inside the bound, and a later success is evidence", async () => {
+    const { github, mesh, reconciler } = make();
+    let reads = 0;
+    github.findPullRequest = async () => {
+      reads += 1;
+      if (reads === 1) throw new Error("gh: HTTP 502");
+      return pr({ headSha: PUSHED });
+    };
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(true);
+    expect(store.getWork(workId)!.prHead).toBe(PUSHED);
+    await reconciler.tick();
+    expect(mesh.jobs("review").length).toBe(1);
+  });
+
+  test("lookups that keep failing are not evidence of a push and the block names the pushed commit", async () => {
+    const { github, mesh, reconciler } = make();
+    github.findPullRequest = async () => { throw new Error("gh: timeout"); };
+    const r = await reconciler.collectEvidence(workId, { expectHead: PUSHED });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.reason).toContain(PUSHED);
+      expect(isFallbackHeadBlock(`${PUBLISH_FALLBACK_NO_PR_PREFIX}${r.reason}`)).toBe(true);
+    }
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(store.listOutbox(workId)).toEqual([]);
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a guard that throws after a failed lookup still records nothing", async () => {
+    const { github, mesh, reconciler } = make();
+    github.findPullRequest = async () => { throw new Error("gh: timeout"); };
+    let calls = 0;
+    const guard = () => { if (++calls > 1) throw new Error("lease lost"); };
+    await expect(reconciler.collectEvidence(workId, { expectHead: PUSHED, guard })).rejects.toThrow("lease lost");
+    expect(store.getWork(workId)!.prHead).toBeNull();
+    expect(store.listOutbox(workId)).toEqual([]);
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+
+  test("a failing lookup without a fallback push is an error, not a block", async () => {
+    const { github, reconciler } = make();
+    github.findPullRequest = async () => { throw new Error("gh: timeout"); };
+    await expect(reconciler.collectEvidence(workId)).rejects.toThrow("gh: timeout");
+  });
+
+  test("a work blocked this way stays blocked while the head is not the pushed commit", async () => {
+    const { github, mesh, reconciler } = make();
+    const reason = `${PUBLISH_FALLBACK_NO_PR_PREFIX}${fallbackHeadNotVisible(PUSHED, HEAD1)}`;
+    store.setState(workId, "blocked", reason);
+    github.prByBranch = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(store.getWork(workId)!.blockedReason).toBe(reason);
+    expect(mesh.jobs("review").length).toBe(0);
+  });
+});
+
+describe("stale change requests (issue 731)", () => {
+  const TWO_HOURS = 7_200_000;
+  const kinds = (kind: string) => store.listEvents(workId).filter((e) => e.kind === kind);
+  const delivered = (reviewer: string, head = HEAD1) =>
+    kinds("contact-delivered").filter((e) => (e.detail as any).login === reviewer && (e.detail as any).head === head);
+  const ownerTold = (reviewer: string, head = HEAD1) =>
+    kinds("owner-notified").filter((e) => (e.detail as any).login === reviewer && (e.detail as any).head === head);
+
+  function rig(
+    over: Partial<ReconcilerConfig> = {},
+    contacts: Array<{ meshId: string; content: string }> = [],
+    opts: { sender?: (input: { meshId: string; content: string; messageId: string }) => Promise<void>; ownerMeshId?: string | null | (() => string | null) } = {},
+  ) {
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const send = opts.sender ?? (async (input: { meshId: string; content: string }) => { contacts.push({ meshId: input.meshId, content: input.content }); });
+    const build = () => new Reconciler({
+      store, github, mesh, config: { ...config, ...over }, now: () => clock,
+      ...(opts.sender === undefined && opts.ownerMeshId === null ? {} : { contact: async (input) => send(input) }),
+      ...(opts.ownerMeshId === null ? {} : { ownerMeshId: opts.ownerMeshId ?? "loop@anima" }),
+    });
+    return { github, mesh, reconciler: build(), restart: build, contacts };
+  }
+
+  /** In review with the head's review job already run and the reviewer contact confirmed delivered at `clock`. */
+  async function inReview(
+    over: Partial<ReconcilerConfig> = {},
+    contacts: Array<{ meshId: string; content: string }> = [],
+    opts: { sender?: (input: { meshId: string; content: string; messageId: string }) => Promise<void>; ownerMeshId?: string | null | (() => string | null) } = {},
+  ) {
+    const ctx = rig(over, contacts, opts);
+    ctx.github.prByBranch = pr();
+    await ctx.reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    // A standing change request is already there, so this tick asks the reviewer directly and confirms the delivery.
+    ctx.github.reviewList = [standingCleo()];
+    await ctx.reconciler.tick();
+    return ctx;
+  }
+  function approved(github: FakeGitHub) {
+    github.reviewList = [review({ id: 2, state: "APPROVED", authorLogin: "pia-gotako[bot]" })];
+    github.checksList = [{ name: "ci", state: "SUCCESS" }];
+  }
+  const piaApproval = () => review({ id: 2, state: "APPROVED", authorLogin: "pia-gotako[bot]" });
+  /** Posted long before any contact the harness records, so the reviewer stays silent on the head. */
+  const standingCleo = () => review({ id: 1, state: "CHANGES_REQUESTED", authorLogin: "cleo-gotako[bot]", submittedAt: "1970-01-01T00:00:00Z" });
+
+  test("past the deadline the merge still waits while the revise job for this head is outstanding", async () => {
+    const { reconciler, github, mesh } = await inReview();
+    const revise = mesh.jobs("revise");
+    expect(revise.length).toBe(1);
+    mesh.jobStates.set(revise[0]!.id, "queued");
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls.length).toBe(0);
+    // Once the author's revise job is finished, the same head merges.
+    mesh.jobStates.set(revise[0]!.id, "reported");
+    clock += 60_000;
+    await reconciler.tick();
+    expect(github.mergeCalls.length).toBe(1);
+  });
+
+  test("a standing change request is put to its reviewer once per head, and only a confirmed delivery starts the clock", async () => {
+    const { reconciler, contacts, github } = await inReview();
+    expect(delivered("cleo-gotako[bot]").length).toBe(1);
+    expect(contacts.map((c) => c.meshId)).toEqual(["cleo@anima"]);
+    expect(contacts[0]!.content).toContain("12");
+    expect(contacts[0]!.content.toLowerCase()).not.toContain("token");
+    // A contact alone never waives: the approval gate still applies.
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls.length).toBe(1);
+  });
+
+  test("after the deadline an unanswered change request no longer blocks; the merge still needs an approval", async () => {
+    const { github, reconciler } = await inReview();
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += TWO_HOURS - 1;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+
+    clock += 1;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([{ repo: "rfcclub/anima", number: 12, head: HEAD1 }]);
+    expect(kinds("merge-requested").length).toBe(1);
+    expect((kinds("merge-requested")[0]!.detail as any).ignoredChangeRequests).toEqual(["cleo-gotako[bot]"]);
+  });
+
+  test("before the deadline the same change request still starts a revise and blocks the merge", async () => {
+    const { github, mesh, reconciler } = await inReview();
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+    expect(mesh.jobs("revise").length).toBe(1);
+  });
+
+  test("without a confirmed delivery the change request keeps blocking however old it is", async () => {
+    // A contact that always fails: the entry is retried and nothing is ever recorded as delivered.
+    const { github, mesh, reconciler } = await inReview({}, [], { sender: async () => { throw new Error("mesh down"); } });
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += 10 * TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+    expect(delivered("cleo-gotako[bot]")).toEqual([]);
+    expect(kinds("owner-notified")).toEqual([]);
+    expect(mesh.jobs("revise").length).toBe(1);
+    expect(store.listOutbox(workId).some((e) => e.purpose === "contact" && e.status === "pending")).toBe(true);
+  });
+
+  test("no contact sender at all: nothing is waived and the change request keeps blocking", async () => {
+    const { github, mesh, reconciler } = await inReview({}, [], { sender: async () => { throw new Error("unused"); }, ownerMeshId: null });
+    const noSender = new Reconciler({ store, github, mesh, config, now: () => clock, ownerMeshId: "loop@anima" });
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += 10 * TWO_HOURS;
+    await noSender.tick();
+    expect(github.mergeCalls).toEqual([]);
+    expect(kinds("contact-delivered")).toEqual([]);
+    expect(kinds("owner-notified")).toEqual([]);
+    expect(mesh.jobs("revise").length).toBe(1);
+  });
+
+  test("after the sender recovers, the contact is delivered and the deadline runs from that delivery", async () => {
+    let down = true;
+    const { github, reconciler, restart } = await inReview({}, [], {
+      sender: async () => { if (down) throw new Error("mesh down"); },
+    });
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += 10 * TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+    down = false;
+    clock += 61_000; // past the outbox retry backoff
+    await restart().tick(); // retries the pending contact; the delivery is recorded at this clock
+    expect(delivered("cleo-gotako[bot]").length).toBe(1);
+    expect(github.mergeCalls).toEqual([]); // the clock has just started
+    clock += TWO_HOURS;
+    await restart().tick();
+    expect(github.mergeCalls.length).toBe(1);
+  });
+
+  test("a newer review by the silent reviewer on the head decides by its own state", async () => {
+    const { github, reconciler } = await inReview();
+    approved(github);
+    // a change request submitted after the contact blocks again
+    github.reviewList = [
+      review({ id: 1, state: "CHANGES_REQUESTED", authorLogin: "cleo-gotako[bot]", submittedAt: "1970-01-01T00:00:00Z" }),
+      review({ id: 3, state: "CHANGES_REQUESTED", authorLogin: "cleo-gotako[bot]", submittedAt: new Date(clock + 1_000).toISOString() }),
+      piaApproval(),
+    ];
+    clock += TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+  });
+
+  test("an approval by the reviewer who was asked again is just an approval", async () => {
+    const { github, reconciler } = await inReview();
+    github.reviewList = [
+      review({ id: 3, state: "APPROVED", authorLogin: "cleo-gotako[bot]", submittedAt: new Date(clock + 1_000).toISOString() }),
+      piaApproval(),
+    ];
+    github.checksList = [{ name: "ci", state: "SUCCESS" }];
+    clock += TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls.length).toBe(1);
+  });
+
+  test("a new head restarts the clock for every reviewer", async () => {
+    const { github, mesh, reconciler } = await inReview();
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += TWO_HOURS - 1;
+    await reconciler.tick();
+    // the author pushes a new head
+    github.current = pr({ headSha: HEAD2 });
+    await reconciler.tick();
+    expect(store.getWork(workId)!.prHead).toBe(HEAD2);
+    // a fresh change request on the new head is before its own deadline, and nobody has been contacted about it yet
+    github.reviewList = [review({ id: 4, commitId: HEAD2, state: "CHANGES_REQUESTED", submittedAt: "1970-01-01T00:00:00Z" }), review({ id: 5, commitId: HEAD2, state: "APPROVED", authorLogin: "pia-gotako[bot]" })];
+    clock += TWO_HOURS - 10;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+    expect(mesh.jobs("revise").some((j) => j.input.target.headSha === HEAD2)).toBe(true);
+    // the new head has its own, later delivery: the old head's does not count for it, so the clock restarted
+    expect(delivered("cleo-gotako[bot]", HEAD2).length).toBe(1);
+    expect((delivered("cleo-gotako[bot]", HEAD2)[0]!.detail as any).at).toBe(clock);
+    expect((delivered("cleo-gotako[bot]", HEAD1)[0]!.detail as any).at).toBeLessThan(clock);
+    clock += TWO_HOURS - 1;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+    clock += 1;
+    await reconciler.tick();
+    expect(github.mergeCalls.length).toBe(1);
+  });
+
+  test("a restart repeats no mesh contact and no owner notice", async () => {
+    const contacts: Array<{ meshId: string; content: string }> = [];
+    const { github, restart } = await inReview({}, contacts);
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += TWO_HOURS;
+    await restart().tick();
+    const ownerContacts = contacts.filter((c) => c.meshId === "loop@anima");
+    expect(ownerContacts.length).toBe(1);
+    expect(ownerContacts[0]!.content).toContain("cleo-gotako[bot]");
+    expect(ownerContacts[0]!.content).toContain("12");
+    expect(ownerContacts[0]!.content).not.toContain("token");
+    expect(delivered("cleo-gotako[bot]").length).toBe(1);
+    expect(ownerTold("cleo-gotako[bot]").length).toBe(1);
+    await restart().tick();
+    await restart().tick();
+    expect(delivered("cleo-gotako[bot]").length).toBe(1);
+    expect(ownerTold("cleo-gotako[bot]").length).toBe(1);
+    expect(contacts.filter((c) => c.meshId === "cleo@anima").length).toBe(1);
+  });
+
+  /**
+   * A crash between the mesh send returning (the receipt is durable) and the outbox entry being marked done: the entry
+   * is left pending, so the next tick sees it again. The send and its receipt must never happen twice.
+   */
+  async function crashAfterReceipts(
+    over: Partial<ReconcilerConfig>, bodies: Array<(key: string) => boolean>,
+  ) {
+    const contacts: Array<{ meshId: string; content: string }> = [];
+    const ctx = rig(over, contacts);
+    ctx.github.prByBranch = pr();
+    await ctx.reconciler.collectEvidence(workId);
+    store.setState(workId, "in-review");
+    ctx.github.reviewList = [standingCleo()];
+    const complete = store.completeOutbox.bind(store);
+    store.completeOutbox = (key: string) => {
+      if (bodies.some((matches) => matches(key))) throw new Error("crash after the receipt was written");
+      complete(key);
+    };
+    try {
+      await ctx.reconciler.tick();
+    } finally {
+      store.completeOutbox = complete;
+    }
+    return { ...ctx, contacts };
+  }
+
+  test("a contact whose completion was lost is not sent a second time after a restart", async () => {
+    const { contacts, restart } = await crashAfterReceipts({}, [(key) => key.startsWith("contact:")]);
+    expect(delivered("cleo-gotako[bot]").length).toBe(1);
+    expect(contacts.filter((c) => c.meshId === "cleo@anima").length).toBe(1);
+    expect(store.listOutbox(workId).some((e) => e.purpose === "contact" && e.status === "pending")).toBe(true);
+    clock += 61_000; // past the outbox retry backoff
+    await restart().tick();
+    expect(contacts.filter((c) => c.meshId === "cleo@anima").length).toBe(1);
+    expect(delivered("cleo-gotako[bot]").length).toBe(1);
+    // the retried entry is finished, so no tick keeps executing it
+    expect(store.listOutbox(workId).some((e) => e.purpose === "contact" && e.status === "pending")).toBe(false);
+  });
+
+  test("an owner notice whose completion was lost is not sent a second time after a restart", async () => {
+    const { contacts, github, restart } = await crashAfterReceipts(
+      { staleChangeRequestMs: 1 },
+      [(key) => key.startsWith("owner-notice:")],
+    );
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += 2; // past the one-millisecond deadline, so the owner is told
+    await restart().tick();
+    expect(ownerTold("cleo-gotako[bot]").length).toBe(1);
+    const ownerContacts = contacts.filter((c) => c.meshId === "loop@anima").length;
+    expect(ownerContacts).toBe(1);
+    clock += 61_000;
+    await restart().tick();
+    await restart().tick();
+    expect(contacts.filter((c) => c.meshId === "loop@anima").length).toBe(ownerContacts);
+    expect(ownerTold("cleo-gotako[bot]").length).toBe(1);
+  });
+
+  test("no owner inbox: the owner notice cannot be delivered, so nothing is waived", async () => {
+    const { github, reconciler } = await inReview({}, [], { ownerMeshId: null });
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += 10 * TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+    expect(kinds("owner-notified")).toEqual([]);
+  });
+
+  test("an owner inbox registered after startup is used once it exists (rfcclub/anima#734 review)", async () => {
+    let inbox: string | null = null;
+    const contacts: Array<{ meshId: string; content: string }> = [];
+    const { github, reconciler } = await inReview({}, contacts, { ownerMeshId: () => inbox });
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += 10 * TWO_HOURS;
+    await reconciler.tick();
+    // Not registered yet: nobody is told and nothing is waived.
+    expect(kinds("owner-notified")).toEqual([]);
+    expect(github.mergeCalls).toEqual([]);
+    // The presence registers the loop's inbox; the same runtime now reaches the owner without a restart.
+    inbox = "loop@anima";
+    clock += 10 * TWO_HOURS;
+    await reconciler.tick();
+    expect(contacts.some((c) => c.meshId === "loop@anima")).toBe(true);
+    expect(kinds("owner-notified").length).toBeGreaterThan(0);
+  });
+
+  test("the merge is refused when there is no independent approval, whatever the age of the change request", async () => {
+    const { github, reconciler } = await inReview();
+    github.checksList = [{ name: "ci", state: "SUCCESS" }];
+    github.reviewList = [standingCleo()];
+    clock += 10 * TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+  });
+
+  test("several reviewers with one silent: the silent one stops blocking and the other approval merges", async () => {
+    const { github, reconciler, contacts } = await inReview({ reviewers: [...config.reviewers, { agent: "rui", meshId: "rui@anima", login: "rui-gotako[bot]" }] });
+    github.checksList = [{ name: "ci", state: "SUCCESS" }];
+    github.reviewList = [standingCleo(), review({ id: 2, state: "COMMENTED", authorLogin: "pia-gotako[bot]" })];
+    clock += TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+    github.reviewList = [standingCleo(), piaApproval()];
+    await reconciler.tick();
+    expect(github.mergeCalls.length).toBe(1);
+    // only the silent reviewer who asked for changes was contacted; the others were not
+    expect(contacts.filter((c) => c.meshId !== "loop@anima").map((c) => c.meshId)).toEqual(["cleo@anima"]);
+  });
+
+  test("the merge is pinned to the head, so the ruleset's required checks cannot be bypassed", async () => {
+    const { github, reconciler } = await inReview();
+    github.checksList = [{ name: "ci", state: "SUCCESS" }];
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([{ repo: "rfcclub/anima", number: 12, head: HEAD1 }]);
+  });
+
+  test("a change request renewed on the same head while the checks were read stops the merge", async () => {
+    const { github, reconciler } = await inReview();
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += TWO_HOURS;
+    // The reviewer answers on the very same SHA after the head pin was read but before the merge call.
+    github.onThreads = () => {
+      github.reviewList = [
+        review({ id: 1, state: "CHANGES_REQUESTED", authorLogin: "cleo-gotako[bot]", submittedAt: "1970-01-01T00:00:00Z" }),
+        review({ id: 3, state: "CHANGES_REQUESTED", authorLogin: "cleo-gotako[bot]", submittedAt: new Date(clock + 1_000).toISOString() }),
+        piaApproval(),
+      ];
+    };
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+  });
+
+  test("a reviewer who replaces the standing change request with an approval during the pass does not block", async () => {
+    const { github, reconciler } = await inReview();
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += TWO_HOURS;
+    // The reviewer answers with an approval on the same head after the ignored change request was decided but before
+    // the merge re-reads the reviews: the fresh read has no standing change request left, so nothing blocks.
+    github.onThreads = () => {
+      github.reviewList = [
+        review({ id: 3, state: "APPROVED", authorLogin: "cleo-gotako[bot]", submittedAt: new Date(clock + 1_000).toISOString() }),
+        piaApproval(),
+      ];
+    };
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([{ repo: "rfcclub/anima", number: 12, head: HEAD1 }]);
+  });
+
+  test("an approval withdrawn on the same head while the checks were read stops the merge", async () => {
+    const { github, reconciler } = await inReview();
+    approved(github);
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += TWO_HOURS;
+    github.onThreads = () => { github.reviewList = [standingCleo()]; };
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([]);
+  });
+
+  test("GitHub returning the reviews out of order does not resurrect a superseded change request", async () => {
+    const { github, reconciler } = await inReview();
+    github.checksList = [{ name: "ci", state: "SUCCESS" }];
+    // The reviewer's newer approval comes back first and the older change request last: the newest review decides.
+    github.reviewList = [
+      review({ id: 3, state: "APPROVED", authorLogin: "review-bot", submittedAt: new Date(clock + 1_000).toISOString() }),
+      piaApproval(),
+      review({ id: 1, state: "CHANGES_REQUESTED", authorLogin: "review-bot", submittedAt: "1970-01-01T00:00:00Z" }),
+    ];
+    clock += TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([{ repo: "rfcclub/anima", number: 12, head: HEAD1 }]);
+  });
+
+  test("a change request left on an older head never blocks the current one, however old the reviews are read", async () => {
+    const { github, reconciler } = await inReview();
+    approved(github);
+    github.reviewList = [review({ id: 1, state: "CHANGES_REQUESTED", authorLogin: "review-bot", commitId: HEAD2 }), piaApproval()];
+    clock += 10 * TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([{ repo: "rfcclub/anima", number: 12, head: HEAD1 }]);
+  });
+
+  test("a pending revise for an older head never blocks the merge on the current head", async () => {
+    const { github, reconciler } = await inReview();
+    // An operation the lane never got to dispatch, left over from the previous head: it must not hold this head back.
+    store.enqueueOutbox({
+      key: `revise:${workId}@${HEAD2}`, workId, purpose: "revise",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD2, reviews: [1] },
+    });
+    approved(github);
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([{ repo: "rfcclub/anima", number: 12, head: HEAD1 }]);
+  });
+
+  test("a reviewer already ignored on the head is not asked again on every tick", async () => {
+    const { github, reconciler } = await inReview();
+    const asked: string[] = [];
+    const enqueue = store.enqueueOutbox.bind(store);
+    store.enqueueOutbox = (entry) => {
+      if (entry.purpose === "contact") asked.push(entry.key);
+      return enqueue(entry);
+    };
+    // A draft keeps the pull request open after the waiver, so later passes re-read the same head.
+    github.current = pr({ draft: true });
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += TWO_HOURS;
+    await reconciler.tick();
+    expect(asked.length).toBe(1);
+    github.reviewList = [standingCleo(), piaApproval()];
+    await reconciler.tick();
+    await reconciler.tick();
+    expect(asked.length).toBe(1);
+  });
+
+  test("a review of a head that only shares a prefix is history: it neither approves nor is waived here", async () => {
+    // Same length and the same leading characters as HEAD1, but another commit: matching it to this head would let a
+    // standing change request on an unrelated commit be ignored — and its approval counted — after the deadline.
+    const near = `${"a".repeat(39)}b`;
+    const { github, reconciler, contacts } = await inReview();
+    // The setup asked cleo about HEAD1, where her change request stood; nothing here may add to that.
+    const askedBefore = contacts.length;
+    github.checksList = [{ name: "ci", state: "SUCCESS" }];
+    github.reviewList = [
+      review({ id: 1, state: "CHANGES_REQUESTED", authorLogin: "cleo-gotako[bot]", commitId: near, submittedAt: "1970-01-01T00:00:00Z" }),
+      review({ id: 2, state: "APPROVED", authorLogin: "pia-gotako[bot]", commitId: near }),
+    ];
+    clock += 10 * TWO_HOURS;
+    await reconciler.tick();
+    // No independent approval of this head, the near-miss change request is not this head's business, and nobody is
+    // contacted about a head no review of theirs is on.
+    expect(github.mergeCalls).toEqual([]);
+    expect(kinds("merge-requested")).toEqual([]);
+    expect(kinds("owner-notified")).toEqual([]);
+    expect(contacts.length).toBe(askedBefore);
+  });
+
+  test("the waiver is per exact head: an unanswered request on the previous head is not read as this one", async () => {
+    const { github, reconciler } = await inReview();
+    approved(github);
+    // cleo's change request is on HEAD2, which is not this head: it is history, not a request to waive.
+    github.reviewList = [
+      review({ id: 1, state: "CHANGES_REQUESTED", authorLogin: "cleo-gotako[bot]", commitId: HEAD2, submittedAt: "1970-01-01T00:00:00Z" }),
+      piaApproval(),
+    ];
+    clock += 10 * TWO_HOURS;
+    await reconciler.tick();
+    expect(github.mergeCalls).toEqual([{ repo: "rfcclub/anima", number: 12, head: HEAD1 }]);
+    // the merge did not rely on an ignored change request: nothing of this head was waived
+    expect((kinds("merge-requested")[0]!.detail as any).ignoredChangeRequests).toBeUndefined();
+  });
+
+  test("a merged pull request accepted with an ignored change request is not flagged for reconciliation", async () => {
+    const { github, reconciler } = await inReview();
+    github.reviewList = [standingCleo(), piaApproval()];
+    clock += TWO_HOURS;
+    await reconciler.tick();
+    github.current = pr({ state: "closed", merged: true });
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("accepted");
   });
 });

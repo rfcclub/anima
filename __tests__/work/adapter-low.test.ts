@@ -383,7 +383,9 @@ describe("low adapter (cartridge-worker-dispatch S7)", () => {
         publish: async (_work: unknown, request: { action: string }) => { writes.push(request.action); return JSON.stringify({ status: "ok" }); },
       };
       const request = { work: input.work, kind: "start-work", stopCause: "done" } as never;
-      expect(await publishCommittedWork(deps as never, request)).toEqual({ published: true });
+      // The fallback reports the commit it pushed, the work branch head, so evidence is collected against it (#726).
+      expect(await publishCommittedWork(deps as never, request))
+        .toEqual({ published: true, pushedSha: git(tree, ["rev-parse", "HEAD"]) });
       expect(writes).toEqual(["push", "open_pr"]);
       writes.length = 0;
       expect(await publishCommittedWork({ ...deps, excludeGenerated: false } as never, request))

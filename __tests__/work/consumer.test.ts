@@ -11,12 +11,14 @@ import { MeshJobConsumer, type JobsPort, type GitHubReader } from "../../src/mes
 import { LeaseLostError, type MeshClaim, type MeshJob, type MeshJobReport } from "../../src/mesh-jobs/client";
 import { WorkStore } from "../../src/work/store";
 import { createWorkHandler, type SessionExecutor, type SessionResult } from "../../src/work/consumer";
+import { PUBLISH_FALLBACK_NO_PR_PREFIX } from "../../src/work/evidence";
 import { issueDigest12 } from "../../src/work/approval";
 import { loadWorkConfig } from "../../src/work/config";
 import { captureLimitHandoff, shouldContinueAfterLimit } from "../../src/work/production";
 import { publishCommittedWork } from "../../src/work/publish-fallback";
 import { createSessionExecutor } from "../../src/work/executor";
-import { createStopRecorder } from "../../src/work/stops";
+import { createStopRecorder, reconcileLimitCheckpoints } from "../../src/work/stops";
+import { runHostCheckpoint, type HostCheckpointCommit } from "../../src/work/publish-checkpoint";
 import { readTreeGit } from "../../src/work/workspace";
 
 const BODY = "Intent body v1";
@@ -90,11 +92,12 @@ class FakeJobs implements JobsPort {
 const github: GitHubReader = {
   async pullRequest() { return { headSha: "a".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }; },
   async diff() { throw new Error("not used"); },
-  async issue(_repo, n) { return { title: "t", body: n === 7 || n === 8 ? currentBody : `PR #${n} body` }; },
+  async issue(_repo, n) { return { title: "t", body: n === 7 || n === 8 ? currentBody : `PR #${n} body`, labels: currentLabels }; },
   async reviews() { return []; },
 };
 let currentBody = BODY;
-beforeEach(() => { currentBody = BODY; });
+let currentLabels: string[] = [];
+beforeEach(() => { currentBody = BODY; currentLabels = []; });
 
 class FakeExecutor implements SessionExecutor {
   inputs: Array<{ workId: string; sessionNo: number; maxIterations: number; deadlineMs: number; provider: string; model: string }> = [];
@@ -118,17 +121,23 @@ class FakeExecutor implements SessionExecutor {
   }
 }
 
-function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (workId: string) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string }> } = {}) {
+function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidenceOptions?: Array<{ revise: boolean; expectHead?: string }>; evidence?: (workId: string, options?: { revise: boolean; expectHead?: string }) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; recordStop?: (input: import("../../src/work/stops").StopInput) => unknown; checkpointCommit?: HostCheckpointCommit; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string; pushedSha?: string }> } = {}) {
   const jobs = over.jobs ?? new FakeJobs();
   const executor = over.executor ?? new FakeExecutor();
   const logs: string[] = [];
   const handler = createWorkHandler({
     store, executor, github, heartbeatMs: 10, now: () => clock,
     ...(over.authors ? { authors: over.authors } : {}),
-    collectEvidence: over.evidence ?? (async () => ({ ok: false, reason: "no pull request" })),
+    collectEvidence: (workId, options) => {
+      // What the handler asked the evidence check to look for (rfcclub/anima#726).
+      over.evidenceOptions?.push({ revise: options.revise, ...(options.expectHead ? { expectHead: options.expectHead } : {}) });
+      return (over.evidence ?? (async () => ({ ok: false, reason: "no pull request" })))(workId, options);
+    },
     findPublishedPr: over.findPublishedPr ?? (async () => false),
       heartbeatTimeoutMs: 30,
     ...(over.publishFallback ? { publishFallback: over.publishFallback as never } : {}),
+    ...(over.recordStop ? { recordStop: over.recordStop as never } : {}),
+    ...(over.checkpointCommit ? { checkpointCommit: over.checkpointCommit as never } : {}),
     log: (_level, message) => { logs.push(message); },
   });
   const consumer = new MeshJobConsumer({
@@ -138,6 +147,23 @@ function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidence?: (wor
   });
   return { jobs, executor, consumer, logs };
 }
+
+/**
+ * A grant that one session uses up (rfcclub/anima#776): the default fake session reports 60 s, so the session that
+ * runs against this budget ends with the agent's budget spent. The work itself carries no allowance.
+ */
+function oneSessionGrant(): void {
+  agentGrant(60_000);
+}
+
+/** A deployment whose agents start with exactly `ms` of session execution time (rfcclub/anima#776). */
+function agentGrant(ms: number): void {
+  store.close();
+  store = WorkStore.open(":memory:", { rootBase: root, budget: { defaultGrantMs: ms, ceilingMs: ms } });
+}
+
+/** What an operator sees when the budget ran out: sessions and their execution time (rfcclub/anima#776). */
+const SPENT_LIMIT = /^agent budget spent after \d+ sessions? and \d+ s$/;
 
 test("work-pool-lane-limit: four lanes run six queued works without duplicate writers", async () => {
   const agents = ["finn", "writer-a", "writer-b", "writer-c", "writer-d", "writer-e"];
@@ -178,6 +204,24 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
   expect(jobs.reports).toEqual([]);
   expect(new Set(started.map(({ author }) => author)).size).toBe(4);
   expect(new Set(started.map(({ issue }) => issue)).size).toBe(4);
+});
+
+describe("an issue given directly to an agent", () => {
+  test("is released before its first session, and starts once the assigned label is removed", async () => {
+    currentLabels = ["orca:approved", "orca:assigned"];
+    const { jobs, executor, consumer, logs } = build();
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toEqual([]);
+    expect(jobs.released).toEqual(["claim-1"]);
+    expect(store.listWorks()[0]?.sessionsUsed ?? 0).toBe(0);
+    expect(logs).toContain("work not started: the issue was assigned directly");
+
+    currentLabels = ["orca:approved"];
+    clock += 60_000;
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(1);
+  });
 });
 
 describe("a bounded session and release", () => {
@@ -363,7 +407,7 @@ describe("who may run it", () => {
     expect(store.listWorks().length).toBe(0);
   });
 
-  test("a work pinned to one author is handed back, not failed, when another listed author claims it", async () => {
+  test("a work pinned to one author fails the non-pinned author's claim so it stops re-claiming without touching the work (#716)", async () => {
     const first = build({ agent: "finn", authors: ["jade"] });
     first.jobs.queued.push(workJob());
     await first.consumer.tick();
@@ -374,8 +418,8 @@ describe("who may run it", () => {
     second.jobs.queued.push(workJob());
     await second.consumer.tick();
     expect(second.executor.inputs.length).toBe(0);
-    expect(second.jobs.reports).toEqual([]);
-    expect(second.jobs.released.length).toBe(1);
+    expect(second.jobs.reports.map((r) => r.report.outcome)).toEqual(["failed"]);
+    expect(second.jobs.released).toEqual([]);
     expect(store.listWorks().map((w) => w.author)).toEqual(["finn"]);
     expect(first.executor.inputs.length).toBe(before);
   });
@@ -567,7 +611,9 @@ describe("lease loss", () => {
 });
 
 describe("caps and approval", () => {
-  test("the final session blocks and a fourth session is refused", async () => {
+  test("the agent's budget, not a session count, ends the run and the work waits for a grant", async () => {
+    // Three sessions of 60 s are all the grant holds, and a work carries no allowance (#776).
+    agentGrant(180_000);
     const { jobs, executor, consumer } = build();
     for (let i = 0; i < 4; i++) {
       jobs.queued.push(workJob());
@@ -575,9 +621,12 @@ describe("caps and approval", () => {
       clock += 60_000;
     }
     expect(executor.inputs.length).toBe(3);
-    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
-    expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("sessions");
-    expect(jobs.reports.map((r) => r.report.outcome)).toEqual(["failed", "failed"]);
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("checkpointed");
+    expect(work.blockedReason).toBeNull();
+    expect(store.listBudgetRequests("finn")).toHaveLength(1);
+    expect(store.agentBudget("finn").remainingMs).toBe(0);
+    expect(jobs.reports).toEqual([]);
   });
 
   test("if the issue changed after it was enqueued the work is blocked and nothing runs", async () => {
@@ -636,19 +685,35 @@ describe("done", () => {
 });
 
 describe("final session exhaustion", () => {
+  /**
+   * An agent grant that exactly `maxSessions` fake sessions use up (rfcclub/anima#776): the work carries no allowance,
+   * so what bounds it is the budget of the agent that carries it, and `maxSessions` says when that runs out.
+   */
   function limited(maxSessions: number) {
+    agentGrant(60_000 * maxSessions);
     store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
-      config: loadWorkConfig({ author: "finn", caps: { maxSessions } }) });
+      config: loadWorkConfig({ author: "finn" }) });
   }
 
-  test("final max_reached without a PR blocks without another reservation", async () => {
+  test("a spent budget without a PR files one request and leaves the work waiting, never blocked", async () => {
     limited(1);
-    const { jobs, consumer } = build({ publishFallback: async () => ({ published: false }) });
+    // The exact sequence of #776: the budget is spent, no pull request exists, and the fallback publish declines.
+    const { jobs, consumer } = build({
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }),
+      findPublishedPr: async () => false,
+    });
     jobs.queued.push(workJob());
     await consumer.tick();
-    expect(store.getWork("wabc1234ef0")?.state).toBe("blocked");
-    expect(store.getWork("wabc1234ef0")?.blockedReason).toContain("sessions exhausted");
-    expect(jobs.released).toEqual([]);
+    // The work is still in its non-terminal state, with a request filed: it is not released into "nothing happened".
+    expect(store.getWork("wabc1234ef0")?.state).toBe("checkpointed");
+    expect(store.getWork("wabc1234ef0")?.blockedReason).toBeNull();
+    const requests = store.listBudgetRequests("finn");
+    expect(requests.map((r) => r.status)).toEqual(["pending"]);
+    expect(requests[0]!.workId).toBe("wabc1234ef0");
+    expect(store.listEvents("wabc1234ef0").filter((event) => event.kind === "budget-waiting")).toHaveLength(1);
+    expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-terminal-declined")).toBe(true);
+    expect(jobs.released).toEqual(["claim-1"]);
+    expect(jobs.reports).toEqual([]);
   });
 
   test("final max_reached can publish and enter review", async () => {
@@ -676,6 +741,40 @@ describe("final session exhaustion", () => {
     ]);
   });
 
+  test("a fallback push is verified against the commit the host pushed, not against what GitHub reports (rfcclub/anima#726)", async () => {
+    limited(1);
+    const PUSHED = "c".repeat(40);
+    const seen: Array<{ revise: boolean; expectHead?: string }> = [];
+    const { jobs, consumer } = build({
+      publishFallback: async () => ({ published: true, pushedSha: PUSHED }),
+      evidenceOptions: seen,
+      evidence: async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" }),
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(seen).toEqual([{ revise: false, expectHead: PUSHED }]);
+    expect(store.getWork("wabc1234ef0")?.state).toBe("in-review");
+    expect(jobs.reports[0]?.report.outcome).toBe("done");
+  });
+
+  test("a fallback push whose commit never becomes the head blocks with a reason naming both commits", async () => {
+    limited(1);
+    const PUSHED = "c".repeat(40);
+    const { jobs, consumer } = build({
+      publishFallback: async () => ({ published: true, pushedSha: PUSHED }),
+      evidence: async () => ({ ok: false, reason: `publish fallback head not visible: pushed ${PUSHED}, GitHub head ${"a".repeat(40)}` }),
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain(PUBLISH_FALLBACK_NO_PR_PREFIX);
+    expect(work.blockedReason).toContain(PUSHED);
+    expect(work.blockedReason).toContain("a".repeat(40));
+  });
+
   test("SC-028 failing to record the host event does not stop the evidence flow", async () => {
     limited(1);
     const original = store.appendEvent.bind(store);
@@ -694,7 +793,7 @@ describe("final session exhaustion", () => {
     expect(jobs.reports[0]?.report.outcome).toBe("done");
   });
 
-  test("SC-027 a pushed branch without a pull request is recorded with its commit and blocks with the visible reason", async () => {
+  test("SC-027 a pushed branch without a pull request is recorded with its commit; the work waits, not blocks", async () => {
     limited(1);
     const { jobs, consumer } = build({
       publishFallback: async () => ({ published: false, reason: "pr-create-failed (branch pushed)", hostPushed: true, hostSha: "d".repeat(40) }),
@@ -702,10 +801,12 @@ describe("final session exhaustion", () => {
     jobs.queued.push(workJob());
     await consumer.tick();
 
-    expect(store.getWork("wabc1234ef0")?.state).toBe("blocked");
-    expect(store.getWork("wabc1234ef0")?.blockedReason).toContain("publish fallback declined: pr-create-failed (branch pushed)");
+    // Spending the agent's budget never blocks the work (#776): the host push is still recorded, the work waits.
+    expect(store.getWork("wabc1234ef0")?.state).toBe("checkpointed");
+    expect(store.getWork("wabc1234ef0")?.blockedReason).toBeNull();
     expect(store.listEvents("wabc1234ef0").filter((event) => event.kind === "host-push-without-pr").map((event) => event.detail))
       .toEqual([{ branch: store.getWork("wabc1234ef0")!.branch, commit: "d".repeat(40), reason: "pr-create-failed (branch pushed)" }]);
+    expect(store.listBudgetRequests("finn").map((r) => r.status)).toEqual(["pending"]);
   });
 
   test("the pushed-without-PR event is not written when the pull request turns out to exist (the response was lost)", async () => {
@@ -769,7 +870,7 @@ describe("final session exhaustion", () => {
     expect(jobs.released).toEqual(["claim-1"]);
   });
 
-  test("a failed fallback still checks for a PR before blocking exhausted work", async () => {
+  test("a failed fallback still files the request and leaves the work waiting", async () => {
     limited(1);
     const { jobs, consumer } = build({
       publishFallback: async () => { throw new Error("publish unavailable"); },
@@ -777,15 +878,19 @@ describe("final session exhaustion", () => {
     });
     jobs.queued.push(workJob());
     await consumer.tick();
-    expect(store.getWork("wabc1234ef0")?.blockedReason).toContain("sessions exhausted");
+    expect(store.getWork("wabc1234ef0")?.state).toBe("checkpointed");
+    expect(store.getWork("wabc1234ef0")?.blockedReason).toBeNull();
+    expect(store.listBudgetRequests("finn")).toHaveLength(1);
   });
 
-  test("the final session is checked even without a publish fallback", async () => {
+  test("the final session waits without a publish fallback too, and one request is filed", async () => {
     limited(1);
     const { jobs, consumer } = build({ findPublishedPr: async () => false });
     jobs.queued.push(workJob());
     await consumer.tick();
-    expect(store.getWork("wabc1234ef0")?.blockedReason).toContain("sessions exhausted");
+    expect(store.getWork("wabc1234ef0")?.state).toBe("checkpointed");
+    expect(store.listBudgetRequests("finn")).toHaveLength(1);
+    expect(jobs.released).toEqual(["claim-1"]);
   });
 
   test("a lease lost while looking up the PR cannot block exhausted work", async () => {
@@ -840,9 +945,10 @@ describe("final session exhaustion", () => {
 });
 
 describe("host publish fallback", () => {
-  test("SC-001 deadline at the work wall-time cap runs the fallback as limit-terminal", async () => {
+  test("SC-001 deadline with the agent's budget spent runs the fallback as limit-terminal", async () => {
+    agentGrant(500);
     const created = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
-      config: loadWorkConfig({ caps: { workWallMs: 500, sessionWallMs: 500 } }) }).work;
+      config: loadWorkConfig({ caps: { sessionWallMs: 500 } }) }).work;
     expect(created.execMsUsed).toBe(0);
     const executor = new FakeExecutor();
     executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
@@ -872,9 +978,10 @@ describe("host publish fallback", () => {
     expect(jobs.released).toEqual(["claim-1"]);
   });
 
-  test("SC-003 deadline at the session-count cap runs the fallback as limit-terminal", async () => {
+  test("SC-003 deadline with the agent's budget spent runs the fallback as limit-terminal", async () => {
+    agentGrant(100);
     store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
-      config: loadWorkConfig({ caps: { maxSessions: 1 } }) });
+      config: loadWorkConfig({}) });
     const executor = new FakeExecutor();
     executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 100, cessation: "proven" });
     const fallbackInputs: Array<{ limitTerminal?: boolean }> = [];
@@ -908,10 +1015,9 @@ describe("host publish fallback", () => {
     expect(fallbackCalls).toBe(0);
   });
 
-  test.each([
-    { maxSessions: 3, expectedPushes: 0, expectedOutcome: { kind: "release" } },
-    { maxSessions: 1, expectedPushes: 1, expectedOutcome: { kind: "report", report: { outcome: "done", evidenceRef: "https://github.com/example/repo/pull/12" } } },
-  ])("a covered Low revision respects its session allowance ($maxSessions)", async ({ maxSessions, expectedPushes, expectedOutcome }) => {
+  test.each([{ maxSessions: 3 }, { maxSessions: 1 }])(
+    "a revise at its session limit publishes onto the pull request and is not blocked (#712, maxSessions $maxSessions)",
+    async ({ maxSessions }) => {
     const config = loadWorkConfig({ externalAdapter: "low", caps: { maxSessions, workWallMs: 60_000, sessionWallMs: 60_000 } });
     const { work } = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
     const head = "a".repeat(40);
@@ -946,26 +1052,102 @@ describe("host publish fallback", () => {
     jobs.queued.push(job);
     const claim = (await jobs.claim())!;
     const outcome = await handler.run({ worker: config.author, claim, job, jobs });
-    expect(pushes).toBe(expectedPushes);
-    expect(outcome).toEqual(expectedOutcome);
-    expect(store.getWork(work.workId)?.state).toBe(expectedPushes ? "in-review" : "checkpointed");
+    // The session count no longer ends a work with an open pull request: the limit commit goes onto the PR branch.
+    expect(pushes).toBe(1);
+    expect(outcome).toEqual({ kind: "report", report: { outcome: "done", evidenceRef: "https://github.com/example/repo/pull/12" } });
+    expect(store.getWork(work.workId)?.state).toBe("in-review");
+    expect(store.getWork(work.workId)?.blockedReason).toBeNull();
   });
 
-  test("SC-005 a revise session ending in deadline does not run the fallback", async () => {
+  test("SC-005 a revise session ending in deadline is limit-terminal and runs the fallback", async () => {
     const created = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
       config: loadWorkConfig({ caps: { workWallMs: 500, sessionWallMs: 500 } }) }).work;
     store.setState(created.workId, "revising");
     store.recordPullRequest(created.workId, { number: 12, head: "a".repeat(40), url: "https://github.com/rfcclub/anima/pull/12" });
     const executor = new FakeExecutor();
     executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
-    let fallbackCalls = 0;
-    const { jobs, consumer } = build({ executor, publishFallback: async () => {
-      fallbackCalls++;
-      return { published: false };
+    const inputs: Array<{ limitTerminal?: boolean }> = [];
+    const { jobs, consumer } = build({ executor, publishFallback: async (input) => {
+      inputs.push(input);
+      return { published: false, reason: "working tree is not clean" };
     } });
     jobs.queued.push(workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: "a".repeat(40) } }));
     await consumer.tick();
-    expect(fallbackCalls).toBe(0);
+    // Its uncommitted work must reach the host publish (#682 checks apply), and the decline must not block for a limit.
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]?.limitTerminal).toBe(true);
+    expect(store.getWork(created.workId)?.state).toBe("checkpointed");
+    expect(store.getWork(created.workId)?.blockedReason).toBeNull();
+    expect(jobs.released).toEqual(["claim-1"]);
+  });
+
+  async function expectDirtyReviseToReachPublish(stopCause: "deadline" | "max_reached") {
+    const head = "a".repeat(40);
+    const pushedHead = "c".repeat(40);
+    const url = "https://github.com/rfcclub/anima/pull/12";
+    const config = loadWorkConfig({ caps: { maxSessions: 3, workWallMs: 60_000, sessionWallMs: 500 } });
+    const { work } = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    store.recordPullRequest(work.workId, { number: 12, head, url });
+    store.setState(work.workId, "revising");
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause, iterations: 1, execMs: 500, cessation: "proven" });
+    const recordStop = createStopRecorder({ store, read: (_tree, args) =>
+      args[0] === "rev-parse" ? head : " M src/example.ts\n" });
+    let checkpoints = 0;
+    let publishes = 0;
+    const evidenceOptions: Array<{ revise: boolean; expectHead?: string }> = [];
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => { checkpoints++; return { checked: true as const, sha: "b".repeat(40), files: [] }; },
+      publishFallback: async () => { publishes++; return { published: true, pushedSha: pushedHead }; },
+      evidenceOptions,
+      evidence: async () => ({ ok: true, url }),
+    });
+    jobs.queued.push(workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } }));
+    await consumer.tick();
+
+    expect(checkpoints).toBe(0);
+    expect(publishes).toBe(1);
+    expect(evidenceOptions).toEqual([{ revise: true, expectHead: pushedHead }]);
+    expect(jobs.reports.map(({ report }) => report.outcome)).toEqual(["done"]);
+    expect(store.getWork(work.workId)?.state).toBe("in-review");
+    expect(store.getWork(work.workId)?.blockedReason).toBeNull();
+  }
+
+  test("SC-1 a dirty revise at its deadline reaches the host publish with checkpointing configured", async () => {
+    await expectDirtyReviseToReachPublish("deadline");
+  });
+
+  test("SC-2 a dirty revise at its iteration limit reaches the host publish with checkpointing configured", async () => {
+    await expectDirtyReviseToReachPublish("max_reached");
+  });
+
+  test("a revise round whose fallback publishes a new head is not counted as a stalled round", async () => {
+    // The evidence collection inside the fallback records the new head before the round is counted, so the round
+    // compares the reserved head with the verified one and never writes `revise-round-stalled` (rfcclub/anima#712).
+    const HEAD = "a".repeat(40);
+    const NEXT = "b".repeat(40);
+    const url = "https://github.com/rfcclub/anima/pull/12";
+    const created = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
+      config: loadWorkConfig({ caps: { maxStalledRounds: 1 } }) }).work;
+    store.recordPullRequest(created.workId, { number: 12, head: HEAD, url });
+    store.setState(created.workId, "revising");
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "max_reached", iterations: 1, execMs: 600_000, cessation: "proven" });
+    let pushes = 0;
+    const { jobs, consumer } = build({
+      executor,
+      publishFallback: async () => { pushes++; return { published: true }; },
+      evidence: async (workId) => {
+        store.recordPullRequest(workId, { number: 12, head: NEXT, url });
+        return { ok: true, url };
+      },
+    });
+    jobs.queued.push(workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD } }));
+    await consumer.tick();
+    expect(pushes).toBe(1);
+    expect(store.getWork(created.workId)?.prHead).toBe(NEXT);
+    expect(store.listEvents(created.workId).filter((event) => event.kind === "revise-round-stalled")).toEqual([]);
+    expect(store.getWork(created.workId)?.state).not.toBe("blocked");
   });
 
   test("SC-026 max_reached sets limitTerminal only when a cap is exhausted", async () => {
@@ -978,8 +1160,10 @@ describe("host publish fallback", () => {
     await consumer.tick();
 
     const finalWorkId = "w0000000001";
+    // The agent's grant is one default fake session: the second work's session spends it, so its stop is limit-terminal.
+    agentGrant(60_000);
     store.createWork({ repo: "rfcclub/anima", issue: 8, approvedDigest: DIGEST, workId: finalWorkId,
-      config: loadWorkConfig({ caps: { maxSessions: 1 } }) });
+      config: loadWorkConfig({}) });
     const finalJobs = new FakeJobs();
     const finalExecutor = new FakeExecutor();
     const finalHandler = createWorkHandler({
@@ -993,39 +1177,47 @@ describe("host publish fallback", () => {
     });
     finalJobs.queued.push(workJob({ workRef: `${finalWorkId}.${DIGEST}` }));
     await finalConsumer.tick();
-    expect(store.getWork(finalWorkId)).toMatchObject({ sessionsUsed: 1, caps: { maxSessions: 1 } });
+    expect(store.getWork(finalWorkId)).toMatchObject({ sessionsUsed: 1 });
+    expect(store.agentBudget("finn").remainingMs).toBe(0);
     expect(inputs).toHaveLength(2);
     expect(inputs[0]?.limitTerminal).toBeFalsy();
     expect(inputs[1]?.limitTerminal).toBe(true);
   });
 
-  test("SC-021 a limit-terminal fallback decline blocks with its reason and records the event", async () => {
+  test("SC-021 a limit-terminal fallback decline is recorded with what was spent and the work waits", async () => {
+    agentGrant(500);
     store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
-      config: loadWorkConfig({ caps: { workWallMs: 500, sessionWallMs: 500 } }) });
+      config: loadWorkConfig({ caps: { sessionWallMs: 500 } }) });
     const executor = new FakeExecutor();
     executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
     const { jobs, consumer } = build({ executor, publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
     jobs.queued.push(workJob());
     await consumer.tick();
-    expect(store.getWork("wabc1234ef0")).toMatchObject({
-      state: "blocked", blockedReason: "execution time limit reached; publish fallback declined: working tree is not clean",
-    });
-    expect(store.listEvents("wabc1234ef0").filter((event) => event.kind === "limit-terminal-declined").map((event) => event.detail))
-      .toEqual([{ limit: "execution time limit reached", reason: "working tree is not clean" }]);
+    // Spending the agent's budget never blocks the work (#776): it waits in its non-terminal state.
+    expect(store.getWork("wabc1234ef0")?.state).toBe("checkpointed");
+    expect(store.getWork("wabc1234ef0")?.blockedReason).toBeNull();
+    // The operator still sees how much the agent spent, not a generic sentence.
+    const declined = store.listEvents("wabc1234ef0").filter((event) => event.kind === "limit-terminal-declined");
+    expect(declined).toHaveLength(1);
+    expect((declined[0]!.detail as { limit: string }).limit).toMatch(SPENT_LIMIT);
+    expect(declined[0]!.detail).toMatchObject({ reason: "working tree is not clean" });
+    expect(store.listBudgetRequests("finn").map((r) => r.status)).toEqual(["pending"]);
   });
 
   test("SC-024 a decline is work-scoped across generation 1 and 2 and operator recovery resets it", async () => {
+    // The grant covers the helper's 100 ms session and one 60 s fake session exactly, so the tick's session is the
+    // one that spends it (rfcclub/anima#776: the agent's budget, not a per-work session count). One session is
+    // bounded by its deadline, so the wall is at least the 60 s the fake session really runs; the helper stops its
+    // first session early and is charged only what it used.
     const createCheckpointedAfterFirstReservation = (workId: string, repo: string) => {
+      agentGrant(60_100);
       store.createWork({ repo, issue: 7, approvedDigest: DIGEST, workId,
-        config: loadWorkConfig({ caps: { maxSessions: 2, workWallMs: 100, sessionWallMs: 100 } }) });
+        config: loadWorkConfig({ caps: { sessionWallMs: 60_100 } }) });
       const first = store.reserveSession(workId, { jobId: "job-0", claimId: "claim-0" });
       expect(first.ok).toBe(true);
       if (!first.ok) throw new Error(first.reason);
       store.closeSession(first.session.sessionId, { iterations: 1, execMs: 100, stopCause: "deadline" });
-      store.appendEvent(workId, "limit-terminal-declined", { limit: "execution time limit reached", reason: "no reason given" });
-      (store as unknown as { db: { run: (sql: string, params: unknown[]) => void } }).db.run(
-        "UPDATE works SET exec_ms_used = 0, caps_json = json_set(caps_json, '$.workWallMs', 200) WHERE work_id = ?", [workId],
-      );
+      store.appendEvent(workId, "limit-terminal-declined", { limit: "agent budget spent after 1 session and 100 s", reason: "no reason given" });
     };
 
     createCheckpointedAfterFirstReservation("wabc1234ef0", "rfcclub/anima");
@@ -1054,8 +1246,9 @@ describe("host publish fallback", () => {
   });
 
   test("SC-035 a PR lookup prevents blocking on a decline and sends the work to evidence", async () => {
+    agentGrant(100);
     store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
-      config: loadWorkConfig({ caps: { maxSessions: 1 } }) });
+      config: loadWorkConfig({}) });
     const executor = new FakeExecutor();
     executor.results.push({ stopCause: "max_reached", iterations: 1, execMs: 100, cessation: "proven" });
     let lookups = 0;
@@ -1072,8 +1265,9 @@ describe("host publish fallback", () => {
   });
 
   test("SC-036 a failed PR lookup does not block or record a decline", async () => {
+    agentGrant(100);
     store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
-      config: loadWorkConfig({ caps: { maxSessions: 1 } }) });
+      config: loadWorkConfig({}) });
     const executor = new FakeExecutor();
     executor.results.push({ stopCause: "max_reached", iterations: 1, execMs: 100, cessation: "proven" });
     let lookups = 0;
@@ -1086,22 +1280,27 @@ describe("host publish fallback", () => {
     expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-terminal-declined")).toBe(false);
   });
 
-  test("SC-037 no published PR blocks and records the limit-terminal decline", async () => {
+  test("SC-037 no published PR records the limit-terminal decline and the work waits", async () => {
+    agentGrant(100);
     store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
-      config: loadWorkConfig({ caps: { maxSessions: 1 } }) });
+      config: loadWorkConfig({}) });
     const executor = new FakeExecutor();
     executor.results.push({ stopCause: "max_reached", iterations: 1, execMs: 100, cessation: "proven" });
     const { jobs, consumer } = build({ executor, findPublishedPr: async () => false,
       publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
     jobs.queued.push(workJob());
     await consumer.tick();
-    expect(store.getWork("wabc1234ef0")?.blockedReason).toContain("publish fallback declined: working tree is not clean");
+    // Spending budget never blocks the work (#776): the decline is recorded and the work waits for its request.
+    expect(store.getWork("wabc1234ef0")?.state).toBe("checkpointed");
+    expect(store.getWork("wabc1234ef0")?.blockedReason).toBeNull();
     expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-terminal-declined")).toBe(true);
+    expect(store.listBudgetRequests("finn").map((r) => r.status)).toEqual(["pending"]);
   });
 
   test("SC-025 an existing-PR decline is collected as evidence without blocking", async () => {
+    agentGrant(100);
     store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
-      config: loadWorkConfig({ caps: { maxSessions: 1 } }) });
+      config: loadWorkConfig({}) });
     const executor = new FakeExecutor();
     executor.results.push({ stopCause: "max_reached", iterations: 1, execMs: 100, cessation: "proven" });
     let evidenceCalls = 0;
@@ -1509,7 +1708,10 @@ describe("host-observed deadline recovery", () => {
     expect(session.stopCause).toBe("deadline");
     expect(stop).toMatchObject({ stopCause: "deadline", cessation: "proven", trusted: true });
     store.setState(work.workId, "blocked", "operator review");
-    const recovered = store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {}, plan: () => ({ ok: true, removed: [] }), apply: () => ({ ok: true, removedGenerated: [] }) });
+    // The caller supplies where a quarantine would go; this checkpoint has nothing to quarantine, so it is unused.
+    const recovered = store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {},
+      quarantine: () => join(work.root, "quarantine", "unused"),
+      plan: () => ({ ok: true, removed: [], quarantine: [] }), apply: () => ({ ok: true, removedGenerated: [], quarantined: [] }) });
     expect(recovered.state).toBe("checkpointed");
   });
 
@@ -1517,7 +1719,9 @@ describe("host-observed deadline recovery", () => {
     const { work, session, stop } = await runDeadline({ cessation: "unproven" });
     expect(session.stopCause).toBe("interrupted");
     expect(stop.trusted).toBe(false);
-    expect(() => store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {}, plan: () => ({ ok: true, removed: [] }), apply: () => ({ ok: true, removedGenerated: [] }) })).toThrow();
+    expect(() => store.recoverBlockedWork({ workId: work.workId, root: work.root, base: "a".repeat(40), caps: {},
+      quarantine: () => join(work.root, "quarantine", "unused"),
+      plan: () => ({ ok: true, removed: [], quarantine: [] }), apply: () => ({ ok: true, removedGenerated: [], quarantined: [] }) })).toThrow();
   });
 
   test("heartbeat lease loss settling after deadline does not yield a trusted deadline", async () => {
@@ -1552,8 +1756,11 @@ describe("host-observed deadline recovery", () => {
 });
 
 describe("Slice 1 terminal limit continuation", () => {
-  test("Slice 1 a trusted proven terminal start-work releases with a fresh allowance", async () => {
-    const config = loadWorkConfig({ caps: { maxSessions: 1, sessionWallMs: 500, workWallMs: 500 } });
+  test("Slice 1 a trusted proven limit stop re-arms the work without adding any allowance", async () => {
+    // One 500 ms session spends the whole grant (rfcclub/anima#776): the work carries no allowance, so the stop is
+    // continued once and the agent's budget is what decides the next session.
+    agentGrant(500);
+    const config = loadWorkConfig({ caps: { sessionWallMs: 500 } });
     const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config }).work;
     const executor = new FakeExecutor();
     executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
@@ -1566,14 +1773,17 @@ describe("Slice 1 terminal limit continuation", () => {
       collectEvidence: async () => ({ ok: false, reason: "unused" }), findPublishedPr: async () => false,
       publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
     expect(await handler.run({ worker: config.author, claim, job, jobs })).toEqual({ kind: "release" });
-    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed", caps: { maxSessions: 2, workWallMs: 1000 } });
+    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed", caps: { sessionWallMs: 500 } });
     expect(store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation")).toHaveLength(1);
   });
 });
 
 describe("Slice 1 continuation bounds", () => {
-  test("Slice 1 repeated terminal stops get exactly two fresh allowances, then block", async () => {
-    const config = loadWorkConfig({ caps: { maxSessions: 1, sessionWallMs: 500, workWallMs: 500 } });
+  test("Slice 1 each trusted limit stop re-arms once and no work is ever blocked by its own spending", async () => {
+    // A grant that three 500 ms sessions use up: spending it never blocks the work, and only the last stop is terminal
+    // for the host publish, because that is when the agent has nothing left (rfcclub/anima#776).
+    agentGrant(1_500);
+    const config = loadWorkConfig({ caps: { sessionWallMs: 500 } });
     const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config }).work;
     const executor = new FakeExecutor();
     for (let i = 0; i < 3; i++) executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
@@ -1590,14 +1800,22 @@ describe("Slice 1 continuation bounds", () => {
       const claim = (await jobs.claim())!;
       outcomes.push(await handler.run({ worker: config.author, claim, job, jobs }));
     }
-    expect(outcomes.map((result) => result.kind)).toEqual(["release", "release", "report"]);
-    expect(fallbackCalls).toBe(3);
-    expect(store.getWork(work.workId)).toMatchObject({ state: "blocked", caps: { maxSessions: 3, workWallMs: 1500 } });
-    expect(store.listEvents(work.workId).filter((event) => event.kind === "limit-continuation")).toHaveLength(2);
+    expect(outcomes.map((result) => result.kind)).toEqual(["release", "release", "release"]);
+    // Only the stop that left the agent without budget runs the publish fallback; the work never blocks for it.
+    expect(fallbackCalls).toBe(1);
+    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed", blockedReason: null, caps: { sessionWallMs: 500 } });
+    // The re-armed work is claimed again and the store refuses the reservation: the request is filed then, the
+    // work waits in its non-terminal state, and nothing is blocked by the spending itself.
+    jobs.queued.push(job);
+    const nextClaim = (await jobs.claim())!;
+    expect(await handler.run({ worker: config.author, claim: nextClaim, job, jobs })).toEqual({ kind: "release" });
+    expect(store.listBudgetRequests("finn").map((r) => r.status)).toEqual(["pending"]);
+    expect(store.getWork(work.workId)).toMatchObject({ state: "checkpointed", blockedReason: null });
   });
 
   test("Slice 1 lease loss during the PR check writes no continuation or block", async () => {
-    const config = loadWorkConfig({ caps: { maxSessions: 1, sessionWallMs: 500, workWallMs: 500 } });
+    agentGrant(500);
+    const config = loadWorkConfig({ caps: { sessionWallMs: 500 } });
     const work = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config }).work;
     const executor = new FakeExecutor();
     executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
@@ -1614,5 +1832,324 @@ describe("Slice 1 continuation bounds", () => {
     expect(await handler.run({ worker: config.author, claim, job, jobs })).toEqual({ kind: "lease-lost" });
     expect(store.getWork(work.workId)?.state).toBe("checkpointed");
     expect(store.listEvents(work.workId).some((event) => event.kind === "limit-continuation" || event.kind === "limit-terminal-declined")).toBe(false);
+  });
+});
+
+describe("limit checkpoint and continuation (#682)", () => {
+  const HEAD = "a".repeat(40);
+  const CHECKPOINT = "b".repeat(40);
+
+  /**
+   * A start-work whose stop record is trusted and whose tree is dirty, with an agent grant exactly one 500 ms session
+   * spends (rfcclub/anima#776): the work itself carries no allowance.
+   */
+  function dirtyLimit(over: { proven?: boolean; status?: string } = {}) {
+    const config = loadWorkConfig({ caps: { sessionWallMs: 500 } });
+    agentGrant(500);
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500,
+      cessation: over.proven === false ? "unproven" : "proven" });
+    const recordStop = createStopRecorder({ store, read: (_tree, args) =>
+      args[0] === "rev-parse" ? HEAD : over.status ?? " M src/a.ts\n" });
+    return { executor, recordStop };
+  }
+
+  test("an unauthorized worker cannot checkpoint or continue another author's work", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    const before = store.getWork("wabc1234ef0");
+    const events = store.listEvents("wabc1234ef0");
+    let checkpoints = 0;
+    const { jobs, consumer } = build({ agent: "cleo", executor, recordStop,
+      checkpointCommit: async () => {
+        checkpoints++;
+        return { checked: true as const, sha: CHECKPOINT, files: [] };
+      },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(executor.inputs).toEqual([]);
+    expect(checkpoints).toBe(0);
+    expect(store.getWork("wabc1234ef0")).toEqual(before);
+    expect(store.listEvents("wabc1234ef0")).toEqual(events);
+    expect(store.listSessions("wabc1234ef0")).toEqual([]);
+    expect(jobs.reports.map((entry) => entry.report.outcome)).toEqual(["failed"]);
+  });
+
+  test("a dirty trusted limit stop is committed on the work branch and continued", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    const calls: Array<{ workId: string; stopCause: string }> = [];
+    const checkpointCommit = async (input: { work: { workId: string }; stopCause: string }) => {
+      calls.push({ workId: input.work.workId, stopCause: input.stopCause });
+      return { checked: true as const, sha: CHECKPOINT, files: [{ path: "src/a.ts", added: 1, deleted: 0, binary: false }] };
+    };
+    const { jobs, consumer } = build({ executor, recordStop, checkpointCommit,
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(calls).toEqual([{ workId: "wabc1234ef0", stopCause: "deadline" }]);
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("checkpointed");
+    // The work carries no session-count or time allowance (rfcclub/anima#776): only the agent's budget bounds it.
+    expect(work.caps).toEqual({ maxStalledRounds: 3, maxIterationsPerSession: 5, sessionWallMs: 500 });
+    const events = store.listEvents("wabc1234ef0");
+    expect(events.filter((event) => event.kind === "limit-checkpoint").map((event) => event.detail)).toEqual([
+      { sha: CHECKPOINT, sessionId: store.listSessions("wabc1234ef0")[0]!.sessionId, stopCause: "deadline" },
+    ]);
+    expect(events.filter((event) => event.kind === "limit-continuation")).toHaveLength(1);
+    expect(jobs.released).toEqual(["claim-1"]);
+    expect(jobs.reports).toEqual([]);
+  });
+
+  test("a refused checkpoint blocks the work with the check's reason and grants no continuation", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => ({ checked: false as const, reason: "secret-found", pushed: false as const }),
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(store.getWork("wabc1234ef0")).toMatchObject({ state: "blocked" });
+    expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("secret-found");
+    expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-continuation")).toBe(false);
+  });
+
+  test("a stop whose only change is ignored is never checkpointed", async () => {
+    const { executor, recordStop } = dirtyLimit({ status: "!! node_modules/pkg/package.json\n" });
+    let calls = 0;
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => { calls++; return { checked: true as const, sha: CHECKPOINT, files: [] }; },
+      publishFallback: async () => ({ published: false, reason: "no commit ahead of base" }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(calls).toBe(0);
+    // Nothing is lost, so the ordinary limit path owns the work: it continues as before the checkpoint existed.
+    expect(store.getWork("wabc1234ef0")!.state).toBe("checkpointed");
+    expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-checkpoint")).toBe(false);
+  });
+
+  test("an unproven limit stop is never checkpointed", async () => {
+    const { executor, recordStop } = dirtyLimit({ proven: false });
+    let calls = 0;
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => { calls++; return { checked: true as const, sha: CHECKPOINT, files: [] }; },
+      publishFallback: async () => ({ published: false }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(calls).toBe(0);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+  });
+
+  test("a work whose agent has no budget left is not checkpointed again and waits, not blocks", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    let calls = 0;
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => { calls++; return { checked: true as const, sha: CHECKPOINT, files: [] }; },
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    const first = store.getWork("wabc1234ef0")!;
+    expect(calls).toBe(1);
+    expect(first.state).toBe("checkpointed");
+
+    // The grant is spent: the next claim reserves no session, so nothing is checkpointed and the work keeps waiting.
+    clock += 60_000;
+    jobs.queued.push(workJob({ id: "job-2" }));
+    await consumer.tick();
+    expect(calls).toBe(1);
+    expect(store.getWork("wabc1234ef0")).toMatchObject({ state: "checkpointed", blockedReason: null });
+    expect(store.listBudgetRequests("finn").map((r) => r.status)).toEqual(["pending"]);
+  });
+});
+
+describe("limit checkpoint adoption is durable (#682 revision)", () => {
+  const HEAD = "a".repeat(40);
+  const CHECKPOINT = "b".repeat(40);
+
+  function dirtyLimit() {
+    const config = loadWorkConfig({ caps: { maxSessions: 1, workWallMs: 500, sessionWallMs: 500 } });
+    store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "deadline", iterations: 1, execMs: 500, cessation: "proven" });
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => (args[0] === "rev-parse" ? HEAD : " M src/a.ts\n") });
+    return { executor, recordStop };
+  }
+
+  test("a preflight refusal runs no checkpoint and no publish fallback", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    let checkpoints = 0;
+    let fallbacks = 0;
+    // The granting write would refuse: the checkpoint must not move the tree for it.
+    (store as unknown as { canContinueAfterLimit: () => boolean }).canContinueAfterLimit = () => false;
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => { checkpoints++; return { checked: true as const, sha: CHECKPOINT, files: [] }; },
+      publishFallback: async () => { fallbacks++; return { published: false, reason: "working tree is not clean" }; } });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(checkpoints).toBe(0);
+    expect(fallbacks).toBe(0);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+  });
+
+  test("an adoption that cannot be recorded does not fall through to the publish fallback", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    let fallbacks = 0;
+    const appendEvent = store.appendEvent.bind(store);
+    // The commit is adopted, then recording it fails: the work must not be handled as an ordinary limit stop.
+    (store as unknown as { appendEvent: (workId: string, kind: string, detail?: unknown) => void }).appendEvent =
+      (workId: string, kind: string, detail?: unknown) => {
+        if (kind === "limit-checkpoint") throw new Error("disk full");
+        appendEvent(workId, kind, detail);
+      };
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => ({ checked: true as const, sha: CHECKPOINT, files: [] }),
+      publishFallback: async () => { fallbacks++; return { published: false, reason: "working tree is not clean" }; } });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    expect(fallbacks).toBe(0);
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("unrecorded");
+    // The pending record the next startup reconciles is durable.
+    const events = store.listEvents("wabc1234ef0").map((event) => event.kind);
+    expect(events.filter((kind) => kind === "limit-checkpoint-pending")).toHaveLength(1);
+    expect(events).not.toContain("limit-checkpoint");
+  });
+
+  test("a refused checkpoint closes the pending record, so a restart does not continue it", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async () => ({ checked: false as const, reason: "secret-found", pushed: false as const }),
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }) });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+
+    const work = store.getWork("wabc1234ef0")!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("secret-found");
+    // The refusal is durable: the startup reconciliation reads the pending record as closed and writes nothing.
+    expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-checkpoint-refused")).toBe(true);
+    expect(reconcileLimitCheckpoints(store, (_tree, args) => (args[0] === "rev-parse" ? `${HEAD}\n` : " M src/a.ts\n")))
+      .toEqual({ adopted: [], refused: [] });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+    expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("secret-found");
+    expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-checkpoint")).toBe(false);
+    expect(store.listEvents("wabc1234ef0").some((event) => event.kind === "limit-continuation")).toBe(false);
+  });
+
+  test.each(["after-move", "cas-failed"])("#722 an uncertain adoption %s keeps pending until branch proof", async (outcome) => {
+    const { executor, recordStop } = dirtyLimit();
+    let branch = HEAD;
+    let fallbackCalls = 0;
+    const append = store.appendEvent.bind(store);
+    let failAudit = outcome === "after-move";
+    (store as unknown as { appendEvent: (workId: string, kind: string, detail?: unknown) => void }).appendEvent =
+      (workId, kind, detail) => {
+        if (kind === "limit-checkpoint" && failAudit) { failAudit = false; throw new Error("audit failed after move"); }
+        append(workId, kind, detail);
+      };
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async (input) => runHostCheckpoint({
+        guard: input.guard, fetchBase: () => {},
+        judge: () => ({ ok: true, treeHash: "tree", files: [] }),
+        commit: () => CHECKPOINT, onCommitted: input.onCommitted, onAdopted: input.onAdopted,
+        adopt: (sha, record) => {
+          if (outcome === "cas-failed") throw new Error("update-ref CAS failed");
+          branch = sha;
+          record(sha);
+        },
+      }),
+      publishFallback: async () => { fallbackCalls++; return { published: false }; },
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    const before = store.listEvents("wabc1234ef0");
+    expect(branch).toBe(outcome === "after-move" ? CHECKPOINT : HEAD);
+    expect(before.some((event) => event.kind === "limit-checkpoint-committing")).toBe(true);
+    expect(before.some((event) => event.kind === "limit-checkpoint-refused")).toBe(false);
+    expect(before.some((event) => event.kind === "limit-checkpoint")).toBe(false);
+    expect(fallbackCalls).toBe(0);
+    const read = (_tree: string, args: string[]) => {
+      if (args[0] === "symbolic-ref") return `refs/heads/${store.getWork("wabc1234ef0")!.branch}\n`;
+      if (args[0] === "rev-parse") return `${branch}\n`;
+      if (args[0] === "merge-base") throw new Error("not an ancestor");
+      return "";
+    };
+    const result = reconcileLimitCheckpoints(store, read);
+    expect(result).toEqual(outcome === "after-move"
+      ? { adopted: ["wabc1234ef0"], refused: [] }
+      : { adopted: [], refused: ["wabc1234ef0"] });
+    const after = store.listEvents("wabc1234ef0");
+    expect(after.some((event) => event.kind === "limit-checkpoint")).toBe(outcome === "after-move");
+    expect(after.some((event) => event.kind === "limit-continuation")).toBe(outcome === "after-move");
+  });
+
+  test("#722 recorded adoption followed by reset failure remains blocked during reconciliation", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    let branch = HEAD;
+    const { jobs, consumer } = build({ executor, recordStop,
+      checkpointCommit: async (input) => runHostCheckpoint({
+        guard: input.guard, fetchBase: () => {},
+        judge: () => ({ ok: true, treeHash: "tree", files: [] }),
+        commit: () => CHECKPOINT, onCommitted: input.onCommitted, onAdopted: input.onAdopted,
+        adopt: (sha) => { branch = sha; throw new Error("reset failed"); },
+      }),
+    });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(branch).toBe(CHECKPOINT);
+    const before = store.listEvents("wabc1234ef0");
+    expect(before.some((event) => event.kind === "limit-checkpoint")).toBe(false);
+    expect(before.some((event) => event.kind === "limit-checkpoint-refused")).toBe(false);
+    expect(before.some((event) => event.kind === "limit-continuation")).toBe(false);
+    const read = (_tree: string, args: string[]) => args[0] === "symbolic-ref"
+      ? `refs/heads/${store.getWork("wabc1234ef0")!.branch}\n` : args[0] === "status" ? " M src/a.ts\n" : `${branch}\n`;
+    expect(reconcileLimitCheckpoints(store, read)).toEqual({ adopted: [], refused: ["wabc1234ef0"] });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+    expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("index or worktree not verified");
+    expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("manual intervention required");
+  });
+
+  test.each(["before-grant", "after-grant"])('#722 a transient continuation error %s is reconciled once', async (phase) => {
+    const { executor, recordStop } = dirtyLimit();
+    const original = store.continueAfterLimit.bind(store);
+    store.continueAfterLimit = (input) => {
+      if (phase === "after-grant") original(input);
+      throw new Error("transient continuation error");
+    };
+    const { jobs, consumer } = build({ executor, recordStop, checkpointCommit: async (input) => {
+      input.onCommitted?.(CHECKPOINT);
+      input.onAdopted?.(CHECKPOINT);
+      return { checked: true as const, sha: CHECKPOINT, files: [] };
+    } });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+    expect(store.getWork("wabc1234ef0")!.blockedReason).toContain("continuation requires reconciliation");
+    store.continueAfterLimit = original;
+    const read = (_tree: string, args: string[]) => args[0] === "symbolic-ref"
+      ? `refs/heads/${store.getWork("wabc1234ef0")!.branch}\n` : args[0] === "status" ? "" : `${CHECKPOINT}\n`;
+    expect(reconcileLimitCheckpoints(store, read)).toEqual({ adopted: ["wabc1234ef0"], refused: [] });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("checkpointed");
+    expect(store.listEvents("wabc1234ef0").filter((event) => event.kind === "limit-continuation")).toHaveLength(1);
+    expect(reconcileLimitCheckpoints(store, read)).toEqual({ adopted: [], refused: [] });
+  });
+
+  test("#722 passes the trusted stop head to the checkpoint host", async () => {
+    const { executor, recordStop } = dirtyLimit();
+    let receivedHead: string | undefined;
+    const { jobs, consumer } = build({ executor, recordStop, checkpointCommit: async (input) => {
+      receivedHead = (input as typeof input & { expectedHead?: string }).expectedHead;
+      return { checked: false as const, reason: "error", pushed: false as const };
+    } });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(receivedHead).toBe(HEAD);
   });
 });

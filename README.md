@@ -108,7 +108,7 @@ For a temporary local Mesh override in a disposable development checkout, run `b
 
 Each agent lives in a room directory containing a `config.yaml`. Key sections:
 
-Path and shell-pattern checks default to `policy.enforce: warn`: a violating tool call is logged and still runs. `block` refuses the call; `off` skips these checks. The separate guard for GitHub App secret paths stays active even with `off`. Shell pattern matching is not a sandbox. See [Tool Policy](docs-site/tools/policy.md) for the exact rules and limits.
+If a room omits `policy.enforce`, its path and shell-pattern checks default to `warn`: a violating tool call is logged and still runs. At startup, the server logs a `tool_policy_default_warn` warning listing the rooms that inherit this default. `block` refuses the call; `off` skips these checks. The separate guard for GitHub App secret paths stays active even with `off`. Shell pattern matching is not a sandbox. See [Tool Policy](docs-site/tools/policy.md) for the exact rules and limits.
 
 ```yaml
 identity:
@@ -141,7 +141,6 @@ session:
   defaultMode: auto        # plan | edit | auto
   autoModeOptIn: true      # enables autonomous tool use
   compactThreshold: 60000  # token count before compaction triggers
-  idleTimeoutMs: 300000    # session idle timeout (ms)
   maxTokens: 4096          # max output tokens
 
 boot:
@@ -292,6 +291,8 @@ review output and `_archive/` copies are ignored. Regenerate local code graphs w
 Only the optional graph report remains tracked. Package installation uses Bun lockfiles.
 
 The identity-client recall hook has [bounded per-session recall deduplication](docs/recall-session-dedup.md), including its privacy limits and decision budget.
+
+A session can write its wrap-up to Hindsight as [one structured document](docs/hindsight-wrapup.md) instead of leaving the record to transcript extraction. That is the manual writer only: transcript retention is unchanged, and the 20-session comparison that decides whether it is still needed (#674) is still to gather.
 
 ### Native identity watcher integration tests
 

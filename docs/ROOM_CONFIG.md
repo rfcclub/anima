@@ -42,7 +42,6 @@ session:
   defaultMode: plan
   autoModeOptIn: false
   compactThreshold: 60000
-  idleTimeoutMs: 300000
   maxTokens: 16000
 
 boot:
@@ -152,7 +151,7 @@ policy:
     - grep
     - glob
     - edit
-  deniedPatterns:         # optional — blocked command patterns
+  deniedPatterns:         # optional — blocked command regexes
     - rm -rf
     - git push --force
 ```
@@ -162,7 +161,7 @@ policy:
 - **`allowedRoots`** *(required, string[])* — File system roots the agent is permitted to access. All other paths are denied.
 - **`readOnlyRoots`** *(optional, string[])* — Subset of allowedRoots that are read-only. Writes to these paths are denied even in edit mode.
 - **`allowedTools`** *(optional, string[])* — Required when `autoModeOptIn: true`. Whitelist of permitted tools in auto mode. Valid tools: `read`, `write`, `edit`, `grep`, `glob`, `bash`, `web_search`, `web_fetch`, etc.
-- **`deniedPatterns`** *(optional, string[])* — Shell command patterns to block. Applied as substring match.
+- **`deniedPatterns`** *(optional, string[])* — Shell command patterns to block. Each entry is a regular expression matched against the whole command line; a pattern that does not compile is a config error and the room refuses to load.
 
 ### Mode Behavior
 
@@ -181,15 +180,30 @@ session:
   defaultMode: plan           # required — "plan" | "edit" | "auto"
   autoModeOptIn: false        # default: false — must be true for auto mode
   compactThreshold: 60000     # default: 60000 — tokens before compaction
-  idleTimeoutMs: 300000       # optional — auto-sleep after idle (ms)
   maxTokens: 16000            # optional — max response tokens
+  resetAfterDream: true       # default: true — reset idle sessions after the nightly consolidation
+  resetIdleMs: 1800000        # default: 1800000 — idle threshold for that reset (ms)
 ```
 
 - **`defaultMode`** — The initial permission mode for new sessions.  
 - **`autoModeOptIn`** — Must be explicitly set to `true` to enable auto mode. If `true`, `policy.allowedTools` is required.  
 - **`compactThreshold`** — When the session's estimated token count exceeds this, the compactor summarizes old turns into a baseline.  
-- **`idleTimeoutMs`** — If set, the agent auto-sleeps after this many milliseconds of inactivity.  
-- **`maxTokens`** — Cap on response tokens from the provider.
+- **`maxTokens`** — Cap on response tokens from the provider.  
+- **`resetAfterDream`** — Whether the nightly consolidation ends this agent's idle `talk` and `ui` sessions. Shared ambient conversations are not reset by this feature. Default `true`.
+- **`resetIdleMs`** — Idle threshold for that reset. Sessions with recent activity or an open foreground turn are left alone. Default 30 minutes.
+
+### Session reset after consolidation
+
+After the nightly dream, each agent's open conversational sessions that have been idle for
+`resetIdleMs` are ended through the same path as `newSession`, so the session-end summary still
+reaches memory. Before a session ends the agent gets one turn with its own tools to write
+`HANDOFF.md` in its room; that file becomes boot context of the next session, which then starts
+from the handoff plus the consolidated memory instead of the old conversation. The previous
+handoffs are kept as dated copies in `staging/handoffs/` (the last seven). A session is ended
+even when the handoff turn fails or writes nothing. A foreground turn holds a marker until its
+provider has stopped and its session writes are complete. An open marker always prevents the
+idle reset, even if its process crashed; an old marker is logged for investigation and is not
+cleared automatically. Town and CLI session databases are both checked when they differ.
 
 ---
 

@@ -23,7 +23,7 @@ The `work` block of `mesh-jobs.json` gains a `profiles` map and a `defaultProfil
         "provider": "<provider-name>",
         "model": "<model-name>",
         "maxConcurrentSessions": 1,
-        "caps": { "maxSessions": 6, "sessionWallMs": 1200000, "workWallMs": 3600000 },
+        "caps": { "maxIterationsPerSession": 6, "sessionWallMs": 1200000 },
         "alternate": "steady",
         "alternateAfter": 2
       }
@@ -33,13 +33,15 @@ The `work` block of `mesh-jobs.json` gains a `profiles` map and a `defaultProfil
 ```
 
 - A profile names a provider and model, and may carry `maxConcurrentSessions`, its own `caps` (any subset
-  of the work caps), one `alternate` profile and `alternateAfter` (consecutive `provider_error` sessions
+  of the current session caps; retired per-work allowances are ignored), one `alternate` profile and `alternateAfter` (consecutive `provider_error` sessions
   before the switch, default 2). A profile that sets only some caps keeps the host's `work.caps` for the
   rest; it never falls back to the built-in defaults.
 - A profile never carries a key, token, base URL or account. Those stay in the secret store, referenced by
   the provider name only; a profile with such a field is refused as an unknown field.
 - The alternate must name a configured profile, and `defaultProfile` must exist. Both are checked when the
   configuration is loaded, so a typo never reaches a running work.
+
+Agent execution budget remains separate from provider/profile capacity: switching profiles never resets the agent grant.
 
 With no `profiles` map, the existing single `provider`/`model` pair is the default profile and every work
 behaves as before; `works.profile` stays null, and the host's `work.fallback` pair still answers a turn the

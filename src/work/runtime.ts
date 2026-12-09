@@ -10,9 +10,11 @@ import type { ConsumerLog } from "../mesh-jobs/consumer";
 import { createWorkHandler, type SessionExecutor, type StopCause } from "./consumer";
 import { loadWorkConfig } from "./config";
 import { authorActorFor, authorActorsByAgent, readReviews, type WorkGitHub } from "./evidence";
+import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
+import type { RereviewNotify } from "./rereview";
 import type { StopRecord, WorkRecord, WorkStore } from "./store";
-import { checkContinuation, createStopRecorder, recordInterruptedStops, type TreeRead } from "./stops";
+import { checkContinuation, createStopRecorder, readWorkHead, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "./stops";
 
 export interface WorkRuntimeDeps {
   store: WorkStore;
@@ -27,6 +29,27 @@ export interface WorkRuntimeDeps {
    */
   treeRead?: TreeRead;
   onTrustedStop?: (work: WorkRecord, stop: StopRecord) => void;
+  /** Host checkpoint commit of a dirty limit stop (rfcclub/anima#682); absent keeps the old behavior. */
+  checkpointCommit?: HostCheckpointCommit;
+  /**
+   * What an agent can show when its budget is spent and a session is refused (rfcclub/anima#776): the trusted handoff
+   * note of its last session, what is left in it, and the head it stopped on. Absent: the work's recorded PR head.
+   */
+  budgetEvidence?: (work: WorkRecord) => { done: string | null; left: string | null; head: string | null };
+  /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice is sent. */
+  notify?: RereviewNotify;
+  budgetNotice?: { target: string; notify: RereviewNotify };
+  /**
+   * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
+   * to look again, and once more to tell the owner. Absent: nothing can be delivered, so no change request is ever
+   * waived (issue 731).
+   */
+  contact?: (input: { meshId: string; content: string; messageId: string }) => Promise<void>;
+  /**
+   * The mesh ID that receives the owner's notices (issue 731): the work loop's own inbox, which the operator reads.
+   * Absent: no owner notice can be delivered, so no change request is ever waived. A function is read at each notice.
+   */
+  ownerMeshId?: string | (() => string | null | undefined);
   /** Host-side publish safety net; absent keeps the old behavior. */
   publishFallback?: (input: {
     work: WorkRecord;
@@ -34,7 +57,15 @@ export interface WorkRuntimeDeps {
     stopCause: StopCause;
     guard?: () => void;
     settledGuard?: () => Promise<void>;
-  }) => Promise<{ published: boolean; reason?: string }>;
+  }) => Promise<{ published: boolean; reason?: string; pushedSha?: string }>;
+  /**
+   * The agents the process records as working right now (a claim being run, a session open). It is the reconciler's
+   * readiness signal (rfcclub/anima#736): a busy reviewer is skipped, and a busy change-request holder keeps a
+   * reserved slot. Absent — or throwing — means nobody is busy, which is the behaviour before this existed.
+   */
+  busyAgents?: () => Iterable<string> | Promise<Iterable<string>>;
+  /** Source of the random pick among free reviewers; a fixed one makes the assignment reproducible. */
+  random?: () => number;
   log: ConsumerLog;
   now?: () => number;
 }
@@ -51,6 +82,11 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
   if (deps.treeRead) {
     const interrupted = recordInterruptedStops(deps.store);
     if (interrupted.length > 0) deps.log("info", "interrupted sessions recorded after a restart", { sessions: interrupted.length });
+    // A host that died between the checkpoint commit and its record left a moved tree: finish or refuse it now.
+    const reconciled = reconcileLimitCheckpoints(deps.store, deps.treeRead);
+    if (reconciled.adopted.length + reconciled.refused.length > 0) {
+      deps.log("info", "limit checkpoint adoption reconciled after a restart", reconciled);
+    }
   }
 
   const reconciler = new Reconciler({
@@ -62,18 +98,28 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       ...(config.repoBases ? { repoBases: config.repoBases } : {}),
       authorActorByAgent: authorActorsByAgent(config),
       authorMeshIds: [config.authorMeshId, ...(config.extraAuthors ?? []).map((extra) => extra.meshId)],
-      ...((config.extraAuthors ?? []).length > 0 ? {
-        authorMeshIdByAgent: {
-          [config.author]: config.authorMeshId,
-          ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
-        },
-      } : {}),
+      authorMeshIdByAgent: {
+        [config.author]: config.authorMeshId,
+        ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
+      },
       reviewers: config.reviewers,
       externalReviewers: config.externalReviewers,
+      ...(config.ownerMeshId ? { ownerMeshId: config.ownerMeshId } : {}),
+      ...(config.rereviewFirstDeadlineMs !== undefined ? { rereviewFirstDeadlineMs: config.rereviewFirstDeadlineMs } : {}),
+      ...(config.rereviewSecondDeadlineMs !== undefined ? { rereviewSecondDeadlineMs: config.rereviewSecondDeadlineMs } : {}),
+      staleChangeRequestMs: config.staleChangeRequestMs,
       retryBackoffMs: config.releaseBackoffMs * 2,
     },
+    ...(deps.treeRead ? { read: deps.treeRead } : {}),
+    ...(deps.notify ? { notify: deps.notify } : {}),
+    ...(deps.budgetNotice ? { budgetNotice: deps.budgetNotice } : {}),
+    ...(deps.busyAgents ? { busyReviewers: busyReviewerMeshIds(config, deps.busyAgents) } : {}),
+    ...(deps.random ? { random: deps.random } : {}),
     now: deps.now,
     log: deps.log,
+    // Both belong to the one `ReconcilerDeps` object: a second constructor argument is silently dropped.
+    ...(deps.contact ? { contact: deps.contact } : {}),
+    ...(deps.ownerMeshId ? { ownerMeshId: deps.ownerMeshId } : {}),
   });
 
   const recordStop = deps.treeRead ? createStopRecorder({ store: deps.store, read: deps.treeRead }) : undefined;
@@ -85,13 +131,24 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     collectEvidence: (workId, options) => reconciler.collectEvidence(workId, options),
     findPublishedPr: async (repo, branch) => (await deps.workGithub.findPullRequest(repo, branch)) !== null,
     validateRevision: validateRevisionFeedback(deps.workGithub, config, deps.store),
+    ...(deps.budgetEvidence ? { budgetEvidence: deps.budgetEvidence } : {}),
     ...(deps.publishFallback ? { publishFallback: deps.publishFallback } : {}),
+    ...(deps.checkpointCommit ? { checkpointCommit: deps.checkpointCommit } : {}),
+    ...(deps.treeRead ? {
+      reconcileCheckpoint: (workId: string) => {
+        const result = reconcileLimitCheckpoints(deps.store, deps.treeRead!, workId);
+        return result.adopted.includes(workId) ? "adopted" as const : "refused" as const;
+      },
+    } : {}),
     ...(recordStop ? { recordStop: (input) => {
       const stop = recordStop(input);
       if (stop.trusted) deps.onTrustedStop?.(input.work, stop);
       return stop;
     } } : {}),
     ...(deps.treeRead ? { continuation: (work: WorkRecord) => checkContinuation(deps.store, work, deps.treeRead!) } : {}),
+    // The tree's own HEAD as the session starts is the baseline an automatic budget grant is proven against; without a
+    // readable tree no baseline is claimed, and a later request is treated as unproven (#776 review).
+    ...(deps.treeRead ? { readStartHead: (work: WorkRecord) => readWorkHead(deps.treeRead!, work) } : {}),
     authors: (config.extraAuthors ?? []).map((extra) => extra.agent),
     maxConcurrentWorks: config.maxConcurrentWorks,
     config: loadWorkConfig({
@@ -99,14 +156,42 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       externalAdapter: config.externalAdapter,
       ...(config.provider && config.model ? { provider: config.provider, model: config.model } : {}),
       ...(config.caps !== undefined ? { caps: config.caps } : {}),
+      ...(config.budget !== undefined ? { budget: config.budget } : {}),
+      ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
       ...(config.profiles ? { profiles: config.profiles } : {}),
       ...(config.providerCaps ? { providerCaps: config.providerCaps } : {}),
     }),
+    ...(deps.treeRead ? { read: deps.treeRead } : {}),
     now: deps.now,
     log: deps.log,
   });
 
   return { handler, reconciler };
+}
+
+/**
+ * Turn the agents the process records as working into the reviewers' Mesh IDs (rfcclub/anima#736). The consumer
+ * names agents, the reconciler compares Mesh IDs, so the mapping goes through the configured reviewer set. A provider
+ * that throws, or an agent that is not a reviewer, contributes nothing: absence means nobody is busy.
+ */
+export function busyReviewerMeshIds(
+  config: Pick<MeshJobsWorkConfig, "reviewers">,
+  busyAgents: () => Iterable<string> | Promise<Iterable<string>>,
+): () => Promise<string[]> {
+  return async () => {
+    let busy: Iterable<string>;
+    try {
+      busy = await busyAgents();
+    } catch {
+      return [];
+    }
+    const names = new Set<string>();
+    for (const agent of busy) names.add(agent.toLowerCase());
+    // A provider may already report Mesh IDs; both forms are accepted so the mapping never depends on which one it is.
+    return config.reviewers
+      .filter((reviewer) => names.has(reviewer.agent.toLowerCase()) || names.has(reviewer.meshId.toLowerCase()))
+      .map((reviewer) => reviewer.meshId);
+  };
 }
 
 function authorizedExtraReviewers(

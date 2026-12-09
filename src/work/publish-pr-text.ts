@@ -6,9 +6,7 @@ export interface HostPrTextInput {
   issueTitle: string;
   stopCause: "deadline" | "max_reached";
   execMsUsed: number;
-  workWallMs: number;
   sessionsUsed: number;
-  maxSessions: number;
   testCommand: string[];
   testOutput: string;
   fileCount: number;
@@ -67,7 +65,7 @@ export function hostPrBody(input: HostPrTextInput): string {
     issue <= 0 ||
     typeof workId !== "string" ||
     !WORK_ID.test(workId) ||
-    ![input.execMsUsed, input.workWallMs, input.sessionsUsed, input.maxSessions, input.fileCount, input.addedLines, input.deletedLines, input.generatedCount].every(isCount) ||
+    ![input.execMsUsed, input.sessionsUsed, input.fileCount, input.addedLines, input.deletedLines, input.generatedCount].every(isCount) ||
     !Array.isArray(testCommand) ||
     testCommand.length === 0 ||
     !testCommand.every((part) => typeof part === "string" && COMMAND_PART.test(part))
@@ -79,7 +77,7 @@ export function hostPrBody(input: HostPrTextInput): string {
     `Closes #${issue}`,
     `<!-- host-published work=${workId} -->`,
     "Published by the host, not by the author agent: the work reached a limit before it opened a pull request. This is unfinished work for review, not for merge.",
-    `Stop cause: ${stopCause}. Time: ${Math.round(input.execMsUsed / 1000)} s of ${Math.round(input.workWallMs / 1000)} s. Sessions: ${input.sessionsUsed} of ${input.maxSessions}.`,
+    `Stop cause: ${stopCause}. Time: ${Math.round(input.execMsUsed / 1000)} s across ${input.sessionsUsed} session${input.sessionsUsed === 1 ? "" : "s"}.`,
     `Change: ${input.fileCount} files (+${input.addedLines} / -${input.deletedLines} lines); ${input.generatedCount} generated files left out.`,
     `Tests: \`${shownCommand(testCommand)}\` exited 0.`,
   ];

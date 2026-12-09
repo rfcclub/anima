@@ -46,7 +46,7 @@ export function WorkPage() {
               </div>
               {d.blockedLine && <p className="mt-1 text-sm">{d.blockedLine}</p>}
               {d.profileLine && <p className="mt-1 text-sm">{d.profileLine}</p>}
-              <p className="mt-1 text-sm">{d.capsLine}</p>
+              <p className="mt-1 text-sm">{d.usageLine}</p>
               <p className="mt-1 text-sm">{d.progressLine}</p>
             </li>
           );

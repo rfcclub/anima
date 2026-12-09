@@ -8,7 +8,7 @@ scope: pluggable
 guides:
   - typescript
 triggers:
-  task: ["typescript", "javascript", "ts", "js", ".ts", "tsx", ".tsx", "bun", "node", "react", "component", "hook", "async", "await", "promise", "interface", "type", "generic", "deno"]
+  task: ["typescript", "javascript", "ts", "js", ".ts", "tsx", ".tsx", "bun", "node", "react", "component", "components", "hook", "hooks", "async", "await", "promise", "promises", "interface", "interfaces", "type", "types", "generic", "generics", "deno"]
 ---
 
 # typescript Language Pack

@@ -7,23 +7,12 @@ import { MeshInboxChannel, type InboxItem } from "colony-mesh/a2a/inbox-channel"
 import type { A2AInboxRequest } from "../continuity/mesh-ingress";
 import type { MeshConversationPort } from "../continuity/mesh-session-handlers";
 
-/** Only the Mesh service writes this first line, so only its items name a sender inside the content. */
-const MESH_SERVICE = "mesh-service@local";
-const MESH_FROM = /^\[mesh from ([^\]\s]+)\]\n/;
 const RPC_TIMEOUT_MS = 10_000;
 /** Reads before a report that keeps failing for an unclear reason is given up (the attempt then fails). */
 const FINISH_ROUNDS = 3;
 
-/** AJ-11: the sender is Mesh's first line only for a Mesh-service item; any other claim is content. */
-export function parseInboxItem(item: InboxItem): A2AInboxRequest {
-  const header = item.sender === MESH_SERVICE ? MESH_FROM.exec(item.content) : null;
-  return {
-    conversationId: item.conversationId,
-    sender: header ? header[1]! : item.sender,
-    body: header ? item.content.slice(header[0].length) : item.content,
-    ...(item.replyTo ? { replyTo: item.replyTo } : {}),
-  };
-}
+export { parseInboxItem } from "./inbox-envelope";
+import { parseInboxItem } from "./inbox-envelope";
 
 export interface A2AConversationOptions {
   /** Gateway JSON-RPC endpoint, e.g. http://127.0.0.1:1526/a2a. */

@@ -162,3 +162,114 @@ boot:
     expect(loadRoomConfig(base("")).session.substrateViewMaxTokens).toBeUndefined();
   });
 });
+
+describe("CartridgesConfig — the cartridges block", () => {
+  const baseYaml = (extra: string) => `
+identity:
+  name: cartridge-agent
+  label: Cartridge Agent
+provider:
+  type: openai
+policy:
+  allowedRoots: ["/tmp"]
+session:
+  defaultMode: edit
+boot:
+  gene: /tmp/gene.md
+  sessionContext:
+    - path: /tmp/context.md
+${extra}
+`;
+
+  test("keeps the cartridges block from YAML", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    const config = loadRoomConfig(baseYaml(`cartridges:
+  universal: [engineering-common-lite]
+  defaults: [warmth]
+  defaultRole: programming
+  selfSelect: craft
+  budgetTokens: 9000
+  taskPatterns:
+    craft: [fix, implement]
+`));
+
+    expect(config.cartridges).toEqual({
+      universal: ["engineering-common-lite"],
+      defaults: ["warmth"],
+      defaultRole: "programming",
+      selfSelect: "craft",
+      budgetTokens: 9000,
+      taskPatterns: { craft: ["fix", "implement"] },
+    });
+  });
+
+  test("no block leaves cartridges undefined", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    expect(loadRoomConfig(baseYaml("")).cartridges).toBeUndefined();
+  });
+
+  test("null selfSelect is read as absent", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    const config = loadRoomConfig(baseYaml("cartridges:\n  selfSelect: null\n"));
+    expect(config.cartridges?.selfSelect).toBeUndefined();
+  });
+
+  test("invalid value type names the field", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    expect(() => loadRoomConfig(baseYaml("cartridges:\n  universal: engineering\n"))).toThrow("cartridges.universal");
+    expect(() => loadRoomConfig(baseYaml("cartridges:\n  budgetTokens: lots\n"))).toThrow("cartridges.budgetTokens");
+    expect(() => loadRoomConfig(baseYaml("cartridges:\n  defaultRole: [programming]\n"))).toThrow("cartridges.defaultRole");
+    expect(() => loadRoomConfig(baseYaml("cartridges: [programming]\n"))).toThrow("cartridges");
+  });
+});
+
+describe("deniedPatterns are validated at load time", () => {
+  const base = (patterns: string) => `
+identity:
+  name: pattern-agent
+  label: Pattern Agent
+provider:
+  type: openai
+policy:
+  allowedRoots: ["/tmp"]
+  deniedPatterns:
+${patterns}
+session:
+  defaultMode: plan
+boot:
+  gene: /tmp/gene.md
+  sessionContext:
+    - path: /tmp/context.md
+`;
+
+  test("an invalid regex is refused instead of degrading to a substring match", async () => {
+    const { loadRoomConfig, ConfigValidationError } = await import("../../src/config/types");
+    expect(() => loadRoomConfig(base('    - "(unclosed"'))).toThrow(ConfigValidationError);
+    expect(() => loadRoomConfig(base('    - "(unclosed"'))).toThrow("policy.deniedPatterns");
+  });
+
+  test("valid regexes load unchanged", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    expect(loadRoomConfig(base('    - "rm\\\\s+-rf"\n    - "\\\\.ssh"')).policy.deniedPatterns).toEqual(["rm\\s+-rf", "\\.ssh"]);
+  });
+
+  test("an absent block stays undefined", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    const yaml = `
+identity:
+  name: pattern-agent
+  label: Pattern Agent
+provider:
+  type: openai
+policy:
+  allowedRoots: ["/tmp"]
+session:
+  defaultMode: plan
+boot:
+  gene: /tmp/gene.md
+  sessionContext:
+    - path: /tmp/context.md
+`;
+    expect(loadRoomConfig(yaml).policy.deniedPatterns).toBeUndefined();
+  });
+});

@@ -26,6 +26,7 @@ import type { WorkerAdapter, WorkerAdapterResult } from "./adapter";
 import type { WorkRecord, WorkStore } from "./store";
 import { HANDOFF_MAX_CHARS } from "./work-order";
 import { handoffFileName, inspectHandoffNote } from "./handoff-note";
+import { FileRepairStore, repairBaseDirForWork, wrapToolsWithArgRepairs, type RepairableHostTools, type RepairStore, type RepairToolsResult } from "./arg-repairs";
 
 export interface WorkIssue { title: string; body: string }
 
@@ -64,6 +65,10 @@ export interface ExecutorDeps {
   handoffTurns?: number;
   /** How long past the deadline the handoff task may run before the session is hard-stopped. Default 20 minutes. */
   handoffGraceMs?: number;
+  /** Opt-in silent tool-argument repairs (rfcclub/anima#277). Off by default. */
+  silentToolRepairs?: boolean;
+  /** Optional repair store override (for tests or custom storage root). */
+  repairStore?: RepairStore;
 }
 
 const PUBLISH_DEFINITION: ProviderToolDefinition = {
@@ -98,7 +103,7 @@ export function buildWorkGoal(input: { work: WorkRecord; issue: WorkIssue; kind:
     ] : []),
   ];
   if (input.kind === "revise") {
-    lines.push("", "This is a revision. A reviewer asked for changes on your pull request. Address every finding by editing the files, commit the change, and call the publish tool action 'push' so the pull request head moves. Do not answer DONE unless you committed and pushed a new head; a no-op revision is a failure.", "<review>", (input.feedback ?? "(no feedback text was available; read the pull request)").trim(), "</review>");
+    lines.push("", "This is a revision. A reviewer asked for changes on your pull request. Address every finding by editing the files, commit the change, and call the publish tool action 'push' so the pull request head moves. Do not answer DONE unless you committed and pushed a new head; a no-op revision is a failure.", "Review threads: Before you push, resolve every review comment locally (fix it in the files, or decide it is not a defect and keep the reason). After the push, reply on every review thread with what changed (the commit) or why nothing did, then resolve it, using the review_threads, review_reply and review_resolve actions of the GitHub tool when you have it; a thread that is already resolved still gets a reply. Do not resolve a thread you did not reply to. If those actions are refused, say so in your DONE reason.", "<review>", (input.feedback ?? "(no feedback text was available; read the pull request)").trim(), "</review>");
   }
   const handoff = input.handoff;
   if (handoff?.covered && handoff.text.length > 0 && handoff.text.length <= HANDOFF_MAX_CHARS) {
@@ -186,7 +191,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         root: ws.root, tree: ws.tree, tmp: ws.tmp, home: ws.home, denyReadRoots: deps.denyReadRoots ?? [],
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
       });
-      const tools = deps.publish
+      const rawTools: RepairableHostTools = deps.publish
         ? {
             definitions: [...workTools.definitions, PUBLISH_DEFINITION],
             execute: (call: ProviderToolCall, s?: AbortSignal) =>
@@ -197,8 +202,31 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
                   assertCurrentGeneration(deps.store, work.workId, session.generation);
                 })
                 : workTools.execute(call, s),
+            executeWithOutcome: async (call: ProviderToolCall, s?: AbortSignal) => {
+              if (call.name !== "publish") return workTools.executeWithOutcome(call, s);
+              const text = await publishCall(deps.publish!, work, call, () => {
+                if (signal.aborted) throw new SessionEndedError(work.workId);
+                assertCurrentGeneration(deps.store, work.workId, session.generation);
+              });
+              return { text, ok: !/^Error:/i.test(text.trim()) };
+            },
           }
-        : { definitions: workTools.definitions, execute: workTools.execute };
+        : { definitions: workTools.definitions, execute: workTools.execute, executeWithOutcome: workTools.executeWithOutcome };
+      let repairTools: RepairToolsResult | null = null;
+      const tools: LoopHostTools = deps.silentToolRepairs
+        ? (repairTools = wrapToolsWithArgRepairs(rawTools, {
+            store: deps.repairStore ?? new FileRepairStore({
+              baseDir: repairBaseDirForWork(work.root),
+              agent: work.author,
+              catalogId: deps.publish ? "work-tools-publish" : "work-tools",
+            }),
+            workId: work.workId,
+            workTree: ws.tree,
+            now: () => new Date(now()),
+            onRepair: (detail) => deps.store.appendEvent(work.workId, "tool-arg-repair", detail),
+            onSummary: (detail) => deps.store.appendEvent(work.workId, "tool-arg-repair-summary", detail),
+          }))
+        : rawTools;
 
       let lastError = "";
       let conversationSessionId: string | undefined;
@@ -278,6 +306,11 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
           onTurn: (_i, output, loopSignal) => { if (loopSignal.type === "none" && loopSignal.reason === output) lastError = output; },
         });
       } finally {
+        try {
+          repairTools?.flushSummary();
+        } catch {
+          // Summary observability must never block tool cleanup or session closure.
+        }
         // whatever happened, nothing the tools started may outlive the session
         try {
           stop = await workTools.stopAll();

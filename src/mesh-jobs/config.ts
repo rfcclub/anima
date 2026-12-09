@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { loadWorkConfig, type WorkCaps, type WorkProfiles, type WorkProviderCaps } from "../work/config";
+import { loadWorkConfig, type BudgetConfig, type WorkCaps, type WorkProfiles, type WorkProviderCaps } from "../work/config";
 
 /** One ANIMA agent. It works as its mesh ID, with the credential of its current enrollment (rfcclub/anima#103). */
 export interface MeshJobsWorker {
@@ -32,6 +32,8 @@ export interface MeshJobsWorkConfig {
    * as a draft pull request by the host (rfcclub/anima#305). Off unless the operator sets it.
    */
   hostPublish: boolean;
+  /** Opt-in silent tool-argument repairs per work profile (rfcclub/anima#277). Off by default. */
+  silentToolRepairs?: boolean;
   /** Optional limits for new works; omitted limits use the work defaults. */
   caps?: Partial<WorkCaps>;
   /**
@@ -42,6 +44,8 @@ export interface MeshJobsWorkConfig {
   defaultProfile?: string;
   /** Per-provider session capacity, shared by every profile that names the provider (issue #740). */
   providerCaps?: Record<string, WorkProviderCaps>;
+  /** The budget granted to each agent (rfcclub/anima#776); omitted values use the work defaults. */
+  budget?: Partial<BudgetConfig>;
   /** The GitHub login the author's pull requests and reviews carry. */
   authorActor: string;
   authorMeshId: string;
@@ -68,6 +72,24 @@ export interface MeshJobsWorkConfig {
    * request on the current head starts a revise. They never count as approvals for the merge. Operator config only.
    */
   externalReviewers: string[];
+  /**
+   * The mesh ID told once when a lane review job stays unclaimed past both re-review deadlines (rfcclub/anima#730).
+   * Absent: the reconciler logs one error instead and nobody is told.
+   */
+  ownerMeshId?: string;
+  /** Dedicated, independently controlled Mesh installations authorized for manual budget decisions. */
+  budgetOwnerMeshId?: string;
+  budgetOrchestratorMeshId?: string;
+  /** How long a lane review job may sit unclaimed before one other reviewer is offered it. Defaults to 15 minutes. */
+  rereviewFirstDeadlineMs?: number;
+  /** How long the offer may sit unclaimed before the owner is told once. Defaults to 45 minutes. */
+  rereviewSecondDeadlineMs?: number;
+  /**
+   * How long a notified reviewer may stay silent about the current head without its standing change request blocking
+   * the merge (rfcclub/anima#731). Counted from the notification about that head, per reviewer and per head. Default
+   * two hours.
+   */
+  staleChangeRequestMs: number;
   releaseBackoffMs: number;
   reconcileIntervalMs: number;
   perToolCallMs: number;
@@ -160,7 +182,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "profiles", "defaultProfile", "providerCaps", "externalAdapter", "hostPublish", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "budget", "profiles", "defaultProfile", "providerCaps", "externalAdapter", "hostPublish", "silentToolRepairs", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -303,6 +325,16 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
       fail("providerCaps");
     }
   }
+  let budget: Partial<BudgetConfig> | undefined;
+  if (raw.budget !== undefined) {
+    if (typeof raw.budget !== "object" || raw.budget === null || Array.isArray(raw.budget)) fail("budget");
+    budget = raw.budget as Partial<BudgetConfig>;
+    try {
+      loadWorkConfig({ budget });
+    } catch {
+      fail("budget");
+    }
+  }
   const authorActor = text("authorActor");
   const authorMeshId = meshId("authorMeshId");
   const enqueuer = name("enqueuer");
@@ -352,9 +384,28 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const localPath = cloneUrl.startsWith("/") && !cloneUrl.split("/").includes("..") && !/["\\\n\r\0]/.test(cloneUrl);
   if (!(cloneUrl.startsWith("https://") || localPath) || !cloneUrl.includes("{repo}")) fail("cloneUrl");
 
+  const decisionPrincipal = (field: "budgetOwnerMeshId" | "budgetOrchestratorMeshId") => {
+    if (raw[field] === undefined) return undefined;
+    const value = meshId(field);
+    if (!/^[a-z0-9][a-z0-9_-]*-[a-z0-9_-]+@[a-z0-9_-]+$/.test(value) ||
+        [authorMeshId, ...extraAuthors.map((entry) => entry.meshId), ...reviewers.map((entry) => entry.meshId)].includes(value)) fail(field);
+    return value;
+  };
+  const budgetOwnerMeshId = decisionPrincipal("budgetOwnerMeshId");
+  const budgetOrchestratorMeshId = decisionPrincipal("budgetOrchestratorMeshId");
+  if (budgetOwnerMeshId && budgetOwnerMeshId === budgetOrchestratorMeshId) fail("budgetOrchestratorMeshId");
+
+  const silentToolRepairs = raw.silentToolRepairs === undefined ? false : raw.silentToolRepairs;
+  if (typeof silentToolRepairs !== "boolean") fail("silentToolRepairs");
+  const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(profiles ? { profiles, defaultProfile: profiles.defaultProfile } : {}), ...(providerCaps ? { providerCaps } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean,
-    authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl,
+    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), ...(profiles ? { profiles, defaultProfile: profiles.defaultProfile } : {}), ...(providerCaps ? { providerCaps } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}),
+    authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl, staleChangeRequestMs,
+    ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
+    ...(budgetOwnerMeshId ? { budgetOwnerMeshId } : {}),
+    ...(budgetOrchestratorMeshId ? { budgetOrchestratorMeshId } : {}),
+    rereviewFirstDeadlineMs: ms("rereviewFirstDeadlineMs", 15 * 60_000, 60_000),
+    rereviewSecondDeadlineMs: ms("rereviewSecondDeadlineMs", 45 * 60_000, 120_000),
     releaseBackoffMs: ms("releaseBackoffMs", 30_000, 5_000),
     reconcileIntervalMs: ms("reconcileIntervalMs", 60_000, 10_000),
     perToolCallMs: ms("perToolCallMs", 120_000, 1_000, 600_000),

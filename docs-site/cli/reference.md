@@ -39,6 +39,7 @@ A value that starts with `-` is not taken as a flag value.
 | [`beam`](#beam) | Write a beam into an agent's dream staging |
 | [`cartridge`](#cartridge) | List, validate or expand cartridges |
 | [`/cartridge`](#cartridge-slash) | Show one cartridge, or list them |
+| [`work`](#work) | Recover a blocked work, or list and decide agent budgets |
 | [`seed`](#seed) | Seed a room from a substrate directory |
 | [`rotate-abel-token`](#rotate-abel-token) | Generate a new 2B bearer token |
 | [`restart`](#restart) | Stop the dev server and restart the production service |
@@ -164,6 +165,7 @@ Appends one beam entry to the agent's `staging/beams/` without loading the full 
 anima cartridge list
 anima cartridge validate
 anima cartridge expand <name>
+anima cartridge preview <agent> [--message <text>] [--mode <plan|edit|auto>]
 ```
 
 Implemented in `src/cartridge/cli.ts`. It scans the colony (`~/agora`), global (`~/.anima`) and project (current directory) tiers.
@@ -171,6 +173,7 @@ Implemented in `src/cartridge/cli.ts`. It scans the colony (`~/agora`), global (
 - `list` prints `<scope>/<category>/<name>` and the file path for each cartridge.
 - `validate` reports files with missing frontmatter, locked memory write scopes and over-budget cartridges, then prints a count per scope. It exits with `1` if anything failed.
 - `expand <name>` prints the cartridge with its guides, rules and persona inlined.
+- `preview <agent>` reads the room config through the same resolver as the runtime (`ANIMA_ROOMS_DIR`, else `~/.anima/rooms`) and lists the cartridge blocks, token estimate and memory write scopes twice: the composition the room's config selects today, and the same turn with every value in the block honored. Both sides follow the runtime's path decision, so a block that names no cartridge shows the legacy composition on both. It also lists every value in the block that names no cartridge. It is read-only: no session event, memory or file is written.
 
 ### /cartridge {#cartridge-slash}
 
@@ -181,6 +184,35 @@ anima /cartridge off
 ```
 
 The older single-cartridge viewer. `list` prints `[scope] category/name`. `<name>` prints the cartridge's metadata and content. `off` and `none` only print a message.
+
+### work {#work}
+
+```bash
+anima work recover <workId> --base "<full SHA>" [--caps key=value ...] [--quarantine <path> ...]
+anima work budget list [--agent <agent>]
+```
+
+`recover` re-arms one blocked work after the recovery tree checks; `--caps` rebuilds the bounds a work still holds
+(`sessionWallMs`, `maxIterationsPerSession`, `maxStalledRounds`). A per-work session count or total time is no longer a
+cap (anima#776): budget is granted to an agent, so `--caps maxSessions=...` is accepted for an older config and dropped.
+
+`budget list` prints remaining spendable time, held time, open requests and works waiting for a grant.
+Temporary holds do not by themselves put a work on the waiting-for-budget list.
+
+Manual decisions do not write through the local CLI. In the work block of the Mesh jobs config, set
+`budgetOwnerMeshId` and/or `budgetOrchestratorMeshId` to the exact enrolled Mesh installations authorized to decide.
+Use distinct installations outside this ANIMA host's agent sidecars; keep the owner's enrollment under the
+operator's control. An unset role grants nobody permission. From one of those installations, send a **new**
+Mesh message to the work enqueuer's inbox (not a forwarded reply):
+
+```text
+/work-budget grant <requestId> [milliseconds]
+/work-budget refuse <requestId> [reason]
+```
+
+The gateway-stamped sender is recorded as the decision maker. An orchestrator cannot exceed its configured
+allowance; only the configured owner can grant beyond it. Neither identity can decide its own request.
+A refusal leaves the work waiting rather than blocking it permanently. Re-delivery cannot apply a second grant.
 
 ### seed
 

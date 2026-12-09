@@ -6,28 +6,32 @@
  */
 
 import { test, expect, describe, afterEach } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { loadWorkConfig, profileFor, profileNameFromLabels, type WorkProfiles } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
 import { issueDigest12 } from "../../src/work/approval";
 import { createWorkHandler } from "../../src/work/consumer";
 import { legacyFallback } from "../../src/work/provider-fallback";
 
-const stores: WorkStore[] = [];
-function open(): WorkStore {
-  const s = WorkStore.open(":memory:");
-  stores.push(s);
+const stores: Array<{ store: WorkStore; root: string }> = [];
+function open(budget?: { defaultGrantMs: number; ceilingMs: number }): WorkStore {
+  const root = mkdtempSync(join(tmpdir(), "provider-profiles-"));
+  const s = WorkStore.open(":memory:", { rootBase: root, budget });
+  stores.push({ store: s, root });
   return s;
 }
 afterEach(() => {
-  while (stores.length) stores.pop()!.close();
+  for (const { store, root } of stores.splice(0)) { store.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
 const PROFILES: WorkProfiles = {
   defaultProfile: "steady",
   profiles: {
-    steady: { provider: "alpha", model: "alpha-1", caps: { maxSessions: 3, maxContinuations: 2, maxIterationsPerSession: 5, sessionWallMs: 60_000, workWallMs: 180_000 } },
+    steady: { provider: "alpha", model: "alpha-1", caps: { maxStalledRounds: 3, maxIterationsPerSession: 5, sessionWallMs: 60_000 } },
     quick: { provider: "beta", model: "beta-2", maxConcurrentSessions: 1, alternate: "steady", alternateAfter: 2,
-      caps: { maxSessions: 5, maxContinuations: 2, maxIterationsPerSession: 7, sessionWallMs: 30_000, workWallMs: 90_000 } },
+      caps: { maxStalledRounds: 5, maxIterationsPerSession: 7, sessionWallMs: 30_000 } },
   },
 };
 
@@ -46,7 +50,7 @@ describe("profile configuration", () => {
   test("a profile names its own provider, model and caps", () => {
     const wanted = profileFor(configWithProfiles(), "quick");
     expect(wanted).toMatchObject({ name: "quick", provider: "beta", model: "beta-2", maxConcurrentSessions: 1 });
-    expect(wanted.caps.maxSessions).toBe(5);
+    expect(wanted.caps.maxStalledRounds).toBe(5);
     expect(wanted.caps.sessionWallMs).toBe(30_000);
   });
 
@@ -87,7 +91,7 @@ describe("assignment at creation", () => {
     expect(w.profile).toBe("quick");
     expect(w.provider).toBe("beta");
     expect(w.model).toBe("beta-2");
-    expect(w.caps.maxSessions).toBe(5);
+    expect(w.caps.maxStalledRounds).toBe(5);
     expect(s.listEvents(w.workId).filter((e) => e.kind === "profile-pinned")[0]!.detail).toMatchObject({ profile: "quick", source: "issue-label" });
   });
 
@@ -159,26 +163,28 @@ describe("per-profile concurrency and the alternate switch", () => {
     const b = base(s, { issue: 11, profile: "quick" }).work;
     const c = base(s, { issue: 12, profile: "steady" }).work;
     expect(s.openSessionsOnProfile("quick")).toBe(0);
-    expect(s.reserveSession(a.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, undefined, 1).ok).toBe(true);
+    expect(s.reserveSession(a.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", { profiles: PROFILES }).ok).toBe(true);
     expect(s.openSessionsOnProfile("quick")).toBe(1);
     // a second work on the same profile is queued, not failed, and spends no session
-    const refused = s.reserveSession(b.workId, { jobId: "j2", claimId: "c2" }, undefined, 0, undefined, 1);
+    const refused = s.reserveSession(b.workId, { jobId: "j2", claimId: "c2" }, undefined, 0, "start-work", { profiles: PROFILES });
     expect(refused).toEqual({ ok: false, reason: "profile" });
     expect(s.getWork(b.workId)!.sessionsUsed).toBe(0);
     expect(s.getWork(b.workId)!.state).toBe("queued");
     // another profile is unaffected
-    expect(s.reserveSession(c.workId, { jobId: "j3", claimId: "c3" }, undefined, 0, undefined, 1).ok).toBe(true);
+    expect(s.reserveSession(c.workId, { jobId: "j3", claimId: "c3" }, undefined, 0, "start-work", { profiles: PROFILES }).ok).toBe(true);
   });
 
   test("the alternate switch is recorded with the reservation and the session runs on the alternate", () => {
     const s = open();
     const w = base(s, { issue: 20, profile: "quick" }).work;
-    const r = s.reserveSession(w.workId, { jobId: "j1", claimId: "c1" }, undefined, 0,
-      { profile: "steady", provider: "alpha", model: "alpha-1", reason: "2 consecutive provider_error sessions" });
+    const r = s.reserveSession(w.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", {
+      switchTo: { profile: "steady", provider: "alpha", model: "alpha-1", caps: profileFor(configWithProfiles(), "steady").caps,
+        reason: "2 consecutive provider_error sessions" },
+    });
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.session.profile).toBe("steady");
-    expect(r.session.model ?? "").toBe("");
+    expect(r.session.provider).toBe("alpha");
     const after = s.getWork(w.workId)!;
     expect(after.profile).toBe("steady");
     expect(after.provider).toBe("alpha");
@@ -276,9 +282,9 @@ describe("the handler runs the pinned profile", () => {
   test("three works on a profile capped at one run one at a time and the rest stay queued without a session", async () => {
     const s = open();
     const ids = [41, 42, 43].map((issue) => base(s, { issue, profile: "quick" }).work.workId);
-    expect(s.reserveSession(ids[0]!, { jobId: "j1", claimId: "c1" }, undefined, 0, undefined, 1).ok).toBe(true);
+    expect(s.reserveSession(ids[0]!, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", { profiles: PROFILES }).ok).toBe(true);
     for (const workId of ids.slice(1)) {
-      expect(s.reserveSession(workId, { jobId: "j2", claimId: "c2" }, undefined, 0, undefined, 1)).toEqual({ ok: false, reason: "profile" });
+      expect(s.reserveSession(workId, { jobId: "j2", claimId: "c2" }, undefined, 0, "start-work", { profiles: PROFILES })).toEqual({ ok: false, reason: "profile" });
       expect(s.getWork(workId)!.sessionsUsed).toBe(0);
       expect(s.getWork(workId)!.state).toBe("queued");
     }
@@ -315,13 +321,13 @@ describe("the handler runs the pinned profile", () => {
 describe("review follow-ups (issue #740)", () => {
   test("a profile that sets only some caps keeps the host's caps for the rest", () => {
     const config = loadWorkConfig({
-      caps: { sessionWallMs: 120_000, workWallMs: 600_000 },
-      profiles: { defaultProfile: "steady", profiles: { steady: { provider: "alpha", model: "alpha-1", caps: { maxSessions: 6 } } } },
+      caps: { sessionWallMs: 120_000, maxIterationsPerSession: 11 },
+      profiles: { defaultProfile: "steady", profiles: { steady: { provider: "alpha", model: "alpha-1", caps: { maxStalledRounds: 6 } } } },
     });
     const wanted = profileFor(config);
-    expect(wanted.caps.maxSessions).toBe(6);
+    expect(wanted.caps.maxStalledRounds).toBe(6);
     expect(wanted.caps.sessionWallMs).toBe(120_000);
-    expect(wanted.caps.workWallMs).toBe(600_000);
+    expect(wanted.caps.maxIterationsPerSession).toBe(11);
     expect(wanted.caps.maxIterationsPerSession).toBe(config.caps.maxIterationsPerSession);
   });
 
@@ -344,14 +350,14 @@ describe("review follow-ups (issue #740)", () => {
     const a = mk(50, "steady");
     const b = mk(51, "twin");
     const c = mk(52, "other");
-    expect(s.reserveSession(a.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, undefined, undefined, 1).ok).toBe(true);
+    expect(s.reserveSession(a.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", { providerCaps: config.providerCaps }).ok).toBe(true);
     // the same provider plan, under another profile, waits without spending a session
-    expect(s.reserveSession(b.workId, { jobId: "j2", claimId: "c2" }, undefined, 0, undefined, undefined, 1))
+    expect(s.reserveSession(b.workId, { jobId: "j2", claimId: "c2" }, undefined, 0, "start-work", { providerCaps: config.providerCaps }))
       .toEqual({ ok: false, reason: "provider" });
     expect(s.getWork(b.workId)!.sessionsUsed).toBe(0);
     expect(s.getWork(b.workId)!.state).toBe("queued");
     // an independent provider makes progress
-    expect(s.reserveSession(c.workId, { jobId: "j3", claimId: "c3" }, undefined, 0, undefined, undefined, 1).ok).toBe(true);
+    expect(s.reserveSession(c.workId, { jobId: "j3", claimId: "c3" }, undefined, 0, "start-work", { providerCaps: config.providerCaps }).ok).toBe(true);
   });
 
   test("a second claim cannot switch a work that already switched", () => {
@@ -366,12 +372,12 @@ describe("review follow-ups (issue #740)", () => {
     const alt = { profile: "steady", provider: "alpha", model: "alpha-1", reason: "2 consecutive provider_error sessions",
       caps: s.getWork(w.workId)!.caps };
     // First claim switches and runs.
-    const first = s.reserveSession(w.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, alt);
+    const first = s.reserveSession(w.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", { switchTo: alt });
     expect(first.ok).toBe(true);
     s.closeSession(first.session!.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
     // A stale second claim computed the same switch from a read taken before the first one: it must not add a
     // second profile-switch event, and it must not move the work back.
-    const second = s.reserveSession(w.workId, { jobId: "j2", claimId: "c2" }, undefined, 0, alt);
+    const second = s.reserveSession(w.workId, { jobId: "j2", claimId: "c2" }, undefined, 0, "start-work", { switchTo: alt });
     expect(second.ok).toBe(true);
     expect(s.listEvents(w.workId).filter((e) => e.kind === "profile-switch")).toHaveLength(1);
     expect(s.getWork(w.workId)!.profile).toBe("steady");
@@ -388,9 +394,11 @@ describe("review follow-ups (issue #740)", () => {
     });
     const busy = s.createWork({ repo: "example/repo", issue: 60, approvedDigest: "d".repeat(12), config }).work;
     const w = s.createWork({ repo: "example/repo", issue: 61, approvedDigest: "e".repeat(12), config, profile: "quick" }).work;
-    expect(s.reserveSession(busy.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, undefined, undefined, 1).ok).toBe(true);
-    const refused = s.reserveSession(w.workId, { jobId: "j2", claimId: "c2" }, undefined, 0,
-      { profile: "steady", provider: "alpha", model: "alpha-1", reason: "2 consecutive provider_error sessions" }, undefined, 1);
+    expect(s.reserveSession(busy.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", { providerCaps: config.providerCaps }).ok).toBe(true);
+    const refused = s.reserveSession(w.workId, { jobId: "j2", claimId: "c2" }, undefined, 0, "start-work", {
+      switchTo: { profile: "steady", provider: "alpha", model: "alpha-1", caps: profileFor(config, "steady").caps,
+        reason: "2 consecutive provider_error sessions" }, providerCaps: config.providerCaps,
+    });
     expect(refused).toEqual({ ok: false, reason: "provider" });
     // nothing moved: the switch is recorded with the reservation, so a refused reservation never switches
     expect(s.getWork(w.workId)!.profile).toBe("quick");
@@ -410,19 +418,20 @@ describe("review follow-ups (issue #740)", () => {
   test("a switch to an alternate updates the work's caps_json to the new profile's caps (issue #740)", () => {
     const s = open();
     const w = base(s, { issue: 20, profile: "quick" }).work;
-    // quick has maxSessions=5, workWallMs=90_000; steady has maxSessions=3, workWallMs=180_000
-    expect(w.caps.maxSessions).toBe(5);
-    expect(w.caps.workWallMs).toBe(90_000);
+    // quick has maxStalledRounds=5 and a 30 s session; steady has maxStalledRounds=3 and a 60 s session
+    expect(w.caps.maxStalledRounds).toBe(5);
+    expect(w.caps.sessionWallMs).toBe(30_000);
     // the consumer switches with the alternate's resolved caps; the store keeps them in the same transaction
     const steadyCaps = profileFor(configWithProfiles(), "steady").caps;
-    const r = s.reserveSession(w.workId, { jobId: "j1", claimId: "c1" }, undefined, 0,
-      { profile: "steady", provider: "alpha", model: "alpha-1", caps: steadyCaps, reason: "2 consecutive provider_error sessions" });
+    const r = s.reserveSession(w.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", {
+      switchTo: { profile: "steady", provider: "alpha", model: "alpha-1", caps: steadyCaps, reason: "2 consecutive provider_error sessions" },
+    });
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     const after = s.getWork(w.workId)!;
     expect(after.profile).toBe("steady");
-    expect(after.caps.maxSessions).toBe(3);
-    expect(after.caps.workWallMs).toBe(180_000);
+    expect(after.caps.maxStalledRounds).toBe(3);
+    expect(after.caps.sessionWallMs).toBe(60_000);
     expect(r.maxIterations).toBe(steadyCaps.maxIterationsPerSession);
   });
 
@@ -441,7 +450,7 @@ describe("review follow-ups (issue #740)", () => {
     const legacyId = "w0000000001";
     s.createWork({ repo: "example/repo", issue: 70, approvedDigest: digest, config: loadWorkConfig({ provider: "beta", model: "beta-2" }), workId: legacyId });
     const other = s.createWork({ repo: "example/repo", issue: 71, approvedDigest: digest, config, profile: "quick", workId: "w0000000002" }).work;
-    expect(s.reserveSession(other.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, undefined, undefined, 1).ok).toBe(true);
+    expect(s.reserveSession(other.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", { providerCaps: config.providerCaps }).ok).toBe(true);
     const started: string[] = [];
     let released = 0;
     const handler = createWorkHandler({
@@ -479,7 +488,7 @@ describe("review follow-ups (issue #740)", () => {
     const legacyId = "w0000000003";
     s.createWork({ repo: "example/repo", issue: 72, approvedDigest: digest, config: loadWorkConfig({ provider: "alpha", model: "alpha-1" }), workId: legacyId });
     const busy = s.createWork({ repo: "example/repo", issue: 73, approvedDigest: digest, config, workId: "w0000000004" }).work;
-    expect(s.reserveSession(busy.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, undefined, 1).ok).toBe(true);
+    expect(s.reserveSession(busy.workId, { jobId: "j1", claimId: "c1" }, undefined, 0, "start-work", { profiles: config.profiles }).ok).toBe(true);
     const started: string[] = [];
     const handler = createWorkHandler({
       store: s,
@@ -584,4 +593,37 @@ describe("review follow-ups (issue #740)", () => {
     expect(work.state).not.toBe("blocked");
     expect(started).toHaveLength(1);
   });
+});
+
+
+test("a provider switch takes a slot and the same agent budget in one reservation", () => {
+  const store = open({ defaultGrantMs: 1000, ceilingMs: 1000 });
+  const config = loadWorkConfig({
+    profiles: PROFILES,
+    providerCaps: { alpha: { maxConcurrentSessions: 1 } },
+  });
+  const admission = { profiles: config.profiles, providerCaps: config.providerCaps };
+  const mk = (issue: number, author: string, profile: string) => store.createWork({
+    repo: "example/repo", issue, approvedDigest: "a".repeat(12), config: { ...config, author }, profile,
+  }).work;
+  const work = mk(100, "author", "quick");
+  const other = mk(101, "other", "steady");
+  const reserve = (id: string, name: string, options: Parameters<WorkStore["reserveSession"]>[5] = admission) =>
+    store.reserveSession(id, { jobId: name, claimId: name }, undefined, 50, "start-work", options);
+  const first = reserve(work.workId, "first");
+  const busy = reserve(other.workId, "busy");
+  if (!first.ok || !busy.ok) throw new Error("fixture could not reserve sessions");
+  store.closeSession(first.session.sessionId, { iterations: 1, execMs: 700, stopCause: "provider_error" });
+  const alternate = profileFor(config, "steady");
+  const switched = { ...admission, switchTo: { profile: alternate.name, provider: alternate.provider,
+    model: alternate.model, caps: alternate.caps, reason: "fixture provider error" } };
+  expect(reserve(work.workId, "wait", switched)).toEqual({ ok: false, reason: "provider" });
+  expect(store.getWork(work.workId)).toMatchObject({ profile: "quick", sessionsUsed: 1 });
+  expect(store.agentBudget("author")).toMatchObject({ grantedMs: 1000, spentMs: 700, heldMs: 0, remainingMs: 300 });
+  expect(store.listBudgetRequests("author")).toEqual([]);
+  store.closeSession(busy.session.sessionId, { iterations: 1, execMs: 1, stopCause: "done" });
+  expect(reserve(work.workId, "resumed", switched)).toMatchObject({ ok: true, deadlineMs: 300,
+    session: { profile: "steady", provider: "alpha", graceMs: 0, heldMs: 300 } });
+  expect(store.agentBudget("author")).toMatchObject({ grantedMs: 1000, spentMs: 700, heldMs: 300, remainingMs: 0, exhausted: false });
+  expect(store.listEvents(work.workId).filter(e => e.kind === "profile-switch")).toHaveLength(1);
 });

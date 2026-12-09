@@ -204,7 +204,6 @@ Agents not assigned to a company serve as reserve capacity.
    session:
      defaultMode: plan
      autoModeOptIn: false
-     idleTimeoutMs: 300000
    ```
 
 5. **Register in colony.json**: Add an entry under `agents[]` and optionally assign to a company's `members[]`.
