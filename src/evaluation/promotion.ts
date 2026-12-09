@@ -1,0 +1,486 @@
+/**
+ * Offline harness evolution (rfcclub/anima#775): staged promotion of a validated module candidate.
+ *
+ * A candidate never deploys itself. It is *submitted* with an independent evaluation receipt bound to the
+ * candidate version and to the promotion policy; only then may an operator move it through
+ * `candidate → shadow (dry run) → rollout (approved limited rollout) → active`, or roll an active/rollout module back
+ * to the known-good version. Every transition is recorded as an audit row, refusals included, and the module apply
+ * itself is a separate, idempotent effect delivery so a crash between the decision and the effect delivers once.
+ *
+ * Like the work lane's quarantine/recovery (#738), the decision and the effect live in one SQLite store: a
+ * transition is a transaction, and an effect that has not been delivered yet survives a restart as a pending
+ * outbox row. Only the confirmed outcome is ever acted on, so a stale or absent receipt refuses promotion and a
+ * restart cannot repeat a delivered effect.
+ *
+ * Nothing here touches the trust root, tool permissions or a live provider: profile routing only selects among
+ * configured, approved provider/model profiles, and admissions are monotonic against a shared account ledger.
+ */
+
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { dirname } from "node:path";
+import { mkdirSync } from "node:fs";
+
+export type PromotionStage = "candidate" | "shadow" | "rollout" | "active" | "rolled-back";
+
+/** The stages that may route a work: a limited rollout or an active module. */
+const ROUTABLE: ReadonlySet<PromotionStage> = new Set(["rollout", "active"]);
+
+export interface PromotionPolicy {
+  /** Identifies the policy the receipt was issued under; a receipt for another policy is refused. */
+  policyDigest: string;
+  /** How long a receipt stays usable; re-checked at every later transition, not only at submit. */
+  receiptMaxAgeMs: number;
+}
+
+/** One record of what offline evaluation observed for one candidate version. */
+export interface CandidateReceipt {
+  receiptId: string;
+  moduleId: string;
+  version: string;
+  policyDigest: string;
+  passed: boolean;
+  issuedAt: number;
+  /** SHA-256 over the fields above; a digest that does not cover them is refused. */
+  digest: string;
+}
+
+/** A configured provider/model profile the ledger may route a work to. */
+export interface PromotionProfile {
+  name: string;
+  provider: string;
+  model: string;
+  /** Only an approved profile may host a work. */
+  approved: boolean;
+}
+
+export interface PromotionApproval {
+  /** The operator who made the decision; an empty name is not an approval. */
+  approvedBy: string;
+  approvedAt: number;
+}
+
+export interface PromotionInput {
+  moduleId: string;
+  version: string;
+}
+
+export interface PromotionState {
+  moduleId: string;
+  version: string;
+  stage: PromotionStage;
+  /** The version a pinned work and the ledger consider live: the candidate once active, the known-good after rollback. */
+  activeVersion: string | null;
+  checkpointId: string | null;
+}
+
+/** One applied module effect, ready for the caller's apply port. */
+export interface ModuleEffect {
+  /** `<moduleId>:<version>:<stage>`; the same key is delivered at most once. */
+  key: string;
+  moduleId: string;
+  version: string;
+  stage: PromotionStage;
+}
+
+export interface PromotionAuditEntry {
+  kind: "submitted" | "advanced" | "rolled-back" | "pinned" | "routed" | "effect-delivered";
+  outcome: "accepted" | "refused";
+  moduleId: string | null;
+  version: string | null;
+  from: PromotionStage | null;
+  to: PromotionStage | null;
+  reason: string | null;
+  at: number;
+}
+
+export type PromotionFailure =
+  | "receipt-missing" | "receipt-unverified" | "receipt-binding" | "receipt-stale"
+  | "not-found" | "stage-order" | "approval-required" | "checkpoint-required"
+  | "not-routed" | "work-pinned" | "profile-unknown" | "profile-not-approved";
+
+export type SubmitResult = { ok: true; stage: PromotionStage } | { ok: false; reason: PromotionFailure };
+export type AdvanceResult = { ok: true; stage: PromotionStage } | { ok: false; reason: PromotionFailure };
+export type RollbackResult = { ok: true; stage: PromotionStage; activeVersion: string | null } | { ok: false; reason: PromotionFailure };
+export type PinResult = { ok: true; version: string } | { ok: false; reason: PromotionFailure };
+export type RouteResult = { ok: true; profile: PromotionProfile } | { ok: false; reason: PromotionFailure };
+
+export interface PromotionLedgerOptions {
+  dbPath: string;
+  policy: PromotionPolicy;
+  /** The version to restore on rollback; it is never the candidate being rolled back. */
+  knownGood: { version: string };
+  profiles: readonly PromotionProfile[];
+  /** The module apply port; called only by `deliverEffects`, never by a decision. */
+  apply: (effect: ModuleEffect) => void;
+  now?: () => number;
+}
+
+/** SHA-256 over the receipt's own fields. Exported so a producer and the ledger agree on one encoding. */
+export function receiptDigest(receipt: Omit<CandidateReceipt, "digest">): string {
+  const canonical = JSON.stringify([
+    receipt.receiptId,
+    receipt.moduleId,
+    receipt.version,
+    receipt.policyDigest,
+    receipt.passed,
+    receipt.issuedAt,
+  ]);
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+function defined<T>(value: T | null | undefined): value is T {
+  return value !== null && value !== undefined;
+}
+
+export class PromotionLedger {
+  private readonly db: Database;
+  private readonly policy: PromotionPolicy;
+  private readonly knownGoodVersion: string;
+  private readonly profiles: Map<string, PromotionProfile>;
+  private readonly apply: (effect: ModuleEffect) => void;
+  private readonly now: () => number;
+
+  constructor(options: PromotionLedgerOptions) {
+    if (options.dbPath !== ":memory:") mkdirSync(dirname(options.dbPath), { recursive: true });
+    this.db = new Database(options.dbPath, { create: true });
+    this.db.exec("PRAGMA journal_mode = WAL");
+    this.db.exec("PRAGMA busy_timeout = 3000");
+    this.policy = options.policy;
+    this.knownGoodVersion = options.knownGood.version;
+    this.profiles = new Map(options.profiles.map((profile) => [profile.name, profile]));
+    this.apply = options.apply;
+    this.now = options.now ?? Date.now;
+    this.migrate();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS promotions (
+        module_id TEXT PRIMARY KEY,
+        version TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        policy_digest TEXT NOT NULL,
+        receipt_json TEXT NOT NULL,
+        active_version TEXT,
+        checkpoint_id TEXT,
+        updated_at INTEGER NOT NULL
+      )
+    `);
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS promotion_audit (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        module_id TEXT,
+        version TEXT,
+        from_stage TEXT,
+        to_stage TEXT,
+        reason TEXT
+      )
+    `);
+    // A decision and its effect are separate writes: an effect not yet delivered is a pending row after a restart.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS promotion_effects (
+        key TEXT PRIMARY KEY,
+        module_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        done_at INTEGER
+      )
+    `);
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS work_pins (
+        work_id TEXT PRIMARY KEY,
+        module_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        pinned_at INTEGER NOT NULL
+      )
+    `);
+    // Admissions against a shared account are monotonic: a rollback never refunds what a work already spent.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS admissions (
+        account TEXT NOT NULL,
+        work_id TEXT NOT NULL,
+        units INTEGER NOT NULL,
+        PRIMARY KEY (account, work_id)
+      )
+    `);
+  }
+
+  private transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn)();
+  }
+
+  private record(entry: Omit<PromotionAuditEntry, "at">): void {
+    this.db.run(
+      `INSERT INTO promotion_audit (at, kind, outcome, module_id, version, from_stage, to_stage, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [this.now(), entry.kind, entry.outcome, entry.moduleId, entry.version, entry.from, entry.to, entry.reason],
+    );
+  }
+
+  private row(moduleId: string): {
+    version: string; stage: PromotionStage; receipt: CandidateReceipt; activeVersion: string | null; checkpointId: string | null;
+  } | null {
+    const row = this.db.query("SELECT * FROM promotions WHERE module_id = ?").get(moduleId) as Record<string, unknown> | null;
+    if (!row) return null;
+    return {
+      version: row.version as string,
+      stage: row.stage as PromotionStage,
+      receipt: JSON.parse(row.receipt_json as string) as CandidateReceipt,
+      activeVersion: (row.active_version as string | null) ?? null,
+      checkpointId: (row.checkpoint_id as string | null) ?? null,
+    };
+  }
+
+  /** Why a receipt cannot back a promotion right now, or null when it can. */
+  private receiptProblem(candidate: PromotionInput, receipt: CandidateReceipt | null): PromotionFailure | null {
+    if (!receipt) return "receipt-missing";
+    if (receipt.digest !== receiptDigest(receipt)) return "receipt-unverified";
+    if (receipt.moduleId !== candidate.moduleId || receipt.version !== candidate.version ||
+        receipt.policyDigest !== this.policy.policyDigest || receipt.passed !== true) {
+      return "receipt-binding";
+    }
+    if (this.now() - receipt.issuedAt > this.policy.receiptMaxAgeMs) return "receipt-stale";
+    return null;
+  }
+
+  /** Submit a validated candidate with its receipt. No stage beyond `candidate` is reachable here. */
+  submit(candidate: PromotionInput, receipt: CandidateReceipt | null): SubmitResult {
+    return this.transaction((): SubmitResult => {
+      const problem = this.receiptProblem(candidate, receipt);
+      if (problem) {
+        this.record({
+          kind: "submitted", outcome: "refused", moduleId: candidate.moduleId, version: candidate.version,
+          from: null, to: null, reason: problem,
+        });
+        return { ok: false, reason: problem };
+      }
+      const existing = this.row(candidate.moduleId);
+      if (existing && existing.stage !== "candidate") {
+        this.record({
+          kind: "submitted", outcome: "refused", moduleId: candidate.moduleId, version: candidate.version,
+          from: existing.stage, to: null, reason: "stage-order",
+        });
+        return { ok: false, reason: "stage-order" };
+      }
+      this.db.run(
+        `INSERT INTO promotions (module_id, version, stage, policy_digest, receipt_json, active_version, checkpoint_id, updated_at)
+         VALUES (?, ?, 'candidate', ?, ?, NULL, NULL, ?)
+         ON CONFLICT(module_id) DO UPDATE SET
+           version = excluded.version, stage = 'candidate', policy_digest = excluded.policy_digest,
+           receipt_json = excluded.receipt_json, updated_at = excluded.updated_at`,
+        [candidate.moduleId, candidate.version, this.policy.policyDigest, JSON.stringify(receipt), this.now()],
+      );
+      this.record({
+        kind: "submitted", outcome: "accepted", moduleId: candidate.moduleId, version: candidate.version,
+        from: null, to: "candidate", reason: null,
+      });
+      return { ok: true, stage: "candidate" };
+    });
+  }
+
+  private approvalMissing(approval: PromotionApproval | null): boolean {
+    return !approval || typeof approval.approvedBy !== "string" || approval.approvedBy.trim() === "";
+  }
+
+  /** Move a candidate forward one explicit stage. `rollout` and `active` require an operator approval. */
+  advance(moduleId: string, to: "shadow" | "rollout" | "active", approval: PromotionApproval | null): AdvanceResult {
+    return this.transaction((): AdvanceResult => {
+      const current = this.row(moduleId);
+      const refuse = (reason: PromotionFailure, from: PromotionStage | null, version: string | null): AdvanceResult => {
+        this.record({ kind: "advanced", outcome: "refused", moduleId, version, from, to, reason });
+        return { ok: false, reason };
+      };
+      if (!current) return refuse("not-found", null, null);
+
+      const expected: Record<typeof to, PromotionStage> = { shadow: "candidate", rollout: "shadow", active: "rollout" };
+      if (current.stage !== expected[to]) return refuse("stage-order", current.stage, current.version);
+      // The receipt is re-judged here, not trusted from submit time: a stale receipt refuses a later stage too.
+      const problem = this.receiptProblem({ moduleId, version: current.version }, current.receipt);
+      if (problem) return refuse(problem, current.stage, current.version);
+      if (to !== "shadow" && this.approvalMissing(approval)) return refuse("approval-required", current.stage, current.version);
+
+      const activeVersion = to === "active" ? current.version : current.activeVersion;
+      this.db.run(
+        "UPDATE promotions SET stage = ?, active_version = ?, updated_at = ? WHERE module_id = ?",
+        [to, activeVersion, this.now(), moduleId],
+      );
+      if (to === "active") this.enqueueEffect(moduleId, current.version, "active");
+      this.record({
+        kind: "advanced", outcome: "accepted", moduleId, version: current.version,
+        from: current.stage, to, reason: null,
+      });
+      return { ok: true, stage: to };
+    });
+  }
+
+  /** Restore the known-good version. Keeps the checkpoint and every admission; only the module version changes. */
+  rollback(
+    moduleId: string, approval: PromotionApproval | null, input: { checkpointId?: string | null },
+  ): RollbackResult {
+    return this.transaction((): RollbackResult => {
+      const current = this.row(moduleId);
+      const refuse = (reason: PromotionFailure, from: PromotionStage | null, version: string | null): RollbackResult => {
+        this.record({ kind: "rolled-back", outcome: "refused", moduleId, version, from, to: "rolled-back", reason });
+        return { ok: false, reason };
+      };
+      if (!current) return refuse("not-found", null, null);
+      if (!ROUTABLE.has(current.stage)) return refuse("stage-order", current.stage, current.version);
+      if (this.approvalMissing(approval)) return refuse("approval-required", current.stage, current.version);
+      const checkpointId = input.checkpointId;
+      if (typeof checkpointId !== "string" || checkpointId.trim() === "") {
+        return refuse("checkpoint-required", current.stage, current.version);
+      }
+      this.db.run(
+        "UPDATE promotions SET stage = 'rolled-back', active_version = ?, checkpoint_id = ?, updated_at = ? WHERE module_id = ?",
+        [this.knownGoodVersion, checkpointId, this.now(), moduleId],
+      );
+      this.enqueueEffect(moduleId, this.knownGoodVersion, "rolled-back");
+      this.record({
+        kind: "rolled-back", outcome: "accepted", moduleId, version: current.version,
+        from: current.stage, to: "rolled-back", reason: null,
+      });
+      return { ok: true, stage: "rolled-back", activeVersion: this.knownGoodVersion };
+    });
+  }
+
+  /** Pin a work to one module version. A work already pinned keeps the version it started on. */
+  pin(workId: string, moduleId: string): PinResult {
+    return this.transaction((): PinResult => {
+      const existing = this.db.query("SELECT * FROM work_pins WHERE work_id = ?").get(workId) as Record<string, unknown> | null;
+      if (existing) {
+        if (existing.module_id === moduleId) return { ok: true, version: existing.version as string };
+        this.record({
+          kind: "pinned", outcome: "refused", moduleId, version: null,
+          from: null, to: null, reason: "work-pinned",
+        });
+        return { ok: false, reason: "work-pinned" };
+      }
+      const current = this.row(moduleId);
+      if (!current || !ROUTABLE.has(current.stage)) {
+        this.record({
+          kind: "pinned", outcome: "refused", moduleId, version: current?.version ?? null,
+          from: current?.stage ?? null, to: null, reason: "not-routed",
+        });
+        return { ok: false, reason: "not-routed" };
+      }
+      this.db.run(
+        "INSERT INTO work_pins (work_id, module_id, version, pinned_at) VALUES (?, ?, ?, ?)",
+        [workId, moduleId, current.version, this.now()],
+      );
+      this.record({
+        kind: "pinned", outcome: "accepted", moduleId, version: current.version,
+        from: null, to: null, reason: null,
+      });
+      return { ok: true, version: current.version };
+    });
+  }
+
+  /** The module version a work is pinned to, or null before its first pin. */
+  pinnedVersion(workId: string): string | null {
+    const row = this.db.query("SELECT version FROM work_pins WHERE work_id = ?").get(workId) as { version: string } | null;
+    return row?.version ?? null;
+  }
+
+  /** Route only to a configured profile the policy marked approved. */
+  route(profileName: string): RouteResult {
+    return this.transaction((): RouteResult => {
+      const profile = this.profiles.get(profileName);
+      const refuse = (reason: PromotionFailure): RouteResult => {
+        this.record({ kind: "routed", outcome: "refused", moduleId: null, version: null, from: null, to: null, reason });
+        return { ok: false, reason };
+      };
+      if (!profile) return refuse("profile-unknown");
+      if (!profile.approved) return refuse("profile-not-approved");
+      return { ok: true, profile };
+    });
+  }
+
+  /** Count a work's admission against the shared account. Monotonic: a rollback never refunds it. */
+  admit(account: string, workId: string, units: number): void {
+    this.db.run(
+      `INSERT INTO admissions (account, work_id, units) VALUES (?, ?, ?)
+       ON CONFLICT(account, work_id) DO UPDATE SET units = MAX(admissions.units, excluded.units)`,
+      [account, workId, units],
+    );
+  }
+
+  /** What a work has been admitted for on this account, or null when it was never admitted. */
+  admitted(account: string, workId: string): number | null {
+    const row = this.db.query("SELECT units FROM admissions WHERE account = ? AND work_id = ?").get(account, workId) as { units: number } | null;
+    return row?.units ?? null;
+  }
+
+  private enqueueEffect(moduleId: string, version: string, stage: PromotionStage): void {
+    const key = `${moduleId}:${version}:${stage}`;
+    this.db.run(
+      `INSERT INTO promotion_effects (key, module_id, version, stage, status, created_at)
+       VALUES (?, ?, ?, ?, 'pending', ?)
+       ON CONFLICT(key) DO NOTHING`,
+      [key, moduleId, version, stage, this.now()],
+    );
+  }
+
+  /**
+   * Deliver pending module effects in decision order. An effect is marked done only after `apply` returned, so a
+   * crash before that delivers it again on the next call; an effect already done is never delivered twice.
+   */
+  deliverEffects(): { delivered: string[] } {
+    const pending = this.db
+      .query("SELECT * FROM promotion_effects WHERE status = 'pending' ORDER BY created_at, key")
+      .all() as Array<Record<string, unknown>>;
+    const delivered: string[] = [];
+    for (const row of pending) {
+      const effect: ModuleEffect = {
+        key: row.key as string,
+        moduleId: row.module_id as string,
+        version: row.version as string,
+        stage: row.stage as PromotionStage,
+      };
+      this.apply(effect);
+      this.db.run("UPDATE promotion_effects SET status = 'done', done_at = ? WHERE key = ?", [this.now(), effect.key]);
+      this.record({
+        kind: "effect-delivered", outcome: "accepted", moduleId: effect.moduleId, version: effect.version,
+        from: null, to: effect.stage, reason: null,
+      });
+      delivered.push(effect.key);
+    }
+    return { delivered };
+  }
+
+  promotion(moduleId: string): PromotionState | null {
+    const row = this.row(moduleId);
+    if (!row) return null;
+    return {
+      moduleId,
+      version: row.version,
+      stage: row.stage,
+      activeVersion: row.activeVersion,
+      checkpointId: row.checkpointId,
+    };
+  }
+
+  /** Every recorded decision, oldest first. Refusals are kept so a refused promotion is auditable too. */
+  audit(): PromotionAuditEntry[] {
+    const rows = this.db.query("SELECT * FROM promotion_audit ORDER BY seq").all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      kind: row.kind as PromotionAuditEntry["kind"],
+      outcome: row.outcome as PromotionAuditEntry["outcome"],
+      moduleId: defined(row.module_id as string | null) ? (row.module_id as string) : null,
+      version: defined(row.version as string | null) ? (row.version as string) : null,
+      from: defined(row.from_stage as string | null) ? (row.from_stage as PromotionStage) : null,
+      to: defined(row.to_stage as string | null) ? (row.to_stage as PromotionStage) : null,
+      reason: defined(row.reason as string | null) ? (row.reason as string) : null,
+      at: row.at as number,
+    }));
+  }
+}
