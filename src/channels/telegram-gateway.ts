@@ -3,6 +3,7 @@ import type { MemoryAdapter } from "../memory/adapter";
 import type { SessionStore } from "../memory/session-store";
 import type { ThreadStore } from "../memory/thread-store";
 import { TelegramSessionStore, type TelegramSessionOptions } from "./telegram-session";
+import { parseOwnerSenderIds } from "./ingress-trust";
 
 const TELEGRAM_API = "https://api.telegram.org";
 
@@ -25,6 +26,12 @@ export interface TelegramGatewayOptions {
   defaultAgent?: string;
   /** If non-empty, only process messages from these chat IDs. */
   allowedChatIds?: string[];
+  /**
+   * Owner allowlist of authenticated sender ids (trust mode). Defaults to
+   * ANIMA_TELEGRAM_OWNER_SENDER_IDS. Empty disables trust mode: every sender
+   * keeps the untrusted frame.
+   */
+  ownerSenderIds?: string[];
 }
 
 export type InlineKeyboard = Array<Array<{ text: string; callback_data: string }>>;
@@ -83,6 +90,7 @@ export class TelegramGateway {
       log: this.log,
       onEnd: options.onEnd,
       defaultAgent: options.defaultAgent ?? Bun.env.ANIMA_DEFAULT_AGENT ?? "bruno",
+      ownerSenderIds: options.ownerSenderIds ?? parseOwnerSenderIds(Bun.env.ANIMA_TELEGRAM_OWNER_SENDER_IDS),
     };
     this.sessionStore = new TelegramSessionStore(this.log);
   }
@@ -451,6 +459,7 @@ export function createGatewayFromEnv(opts: {
     webhookUrl,
     polling,
     allowedChatIds,
+    ownerSenderIds: parseOwnerSenderIds(Bun.env.ANIMA_TELEGRAM_OWNER_SENDER_IDS),
     ...opts,
   });
 }
@@ -489,6 +498,7 @@ export function createMultiAgentGatewaysFromEnv(opts: {
         polling,
         defaultAgent: agentName,
         allowedChatIds,
+        ownerSenderIds: parseOwnerSenderIds(Bun.env.ANIMA_TELEGRAM_OWNER_SENDER_IDS),
         ...opts,
       }),
     );

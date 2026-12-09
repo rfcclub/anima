@@ -10,6 +10,7 @@ import { TrustSystem, TRUST_DOMAINS, type TrustDomain } from "../evaluation/trus
 import { EscalationSystem } from "../evaluation/escalation";
 import { ProviderRegistry } from "../providers/registry";
 import type { InlineKeyboard } from "./telegram-gateway";
+import { classifyIngress, type IngressTrustDecision } from "./ingress-trust";
 import { join } from "node:path";
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
@@ -33,6 +34,12 @@ export interface TelegramSessionOptions {
   onEnd?: (sessionId: string, agent: string) => Promise<void>;
   /** Default agent to route to when no participants are in session. */
   defaultAgent?: string;
+  /**
+   * Owner-configured allowlist of authenticated sender ids (trust mode). When set,
+   * a message from one of these senders that is addressed to an agent is delivered
+   * as an owner instruction; every other message keeps the untrusted frame.
+   */
+  ownerSenderIds?: string[];
 }
 
 export class TelegramMeetingSession {
@@ -46,6 +53,7 @@ export class TelegramMeetingSession {
   private readonly lifecycle: SessionLifecycle;
   private readonly onEnd?: (chatId: string) => void;
   private readonly log: LogFn;
+  private readonly ownerSenderIds: string[];
   private showThinkTags = false;
   private modelOverride: string | null = null;
   private providerTypeOverride: string | null = null;
@@ -64,6 +72,7 @@ export class TelegramMeetingSession {
     });
     this.onEnd = undefined; // set by TelegramSessionStore
     this.log = options.log ?? (() => {});
+    this.ownerSenderIds = options.ownerSenderIds ?? [];
     this.defaultAgent = options.defaultAgent;
     this.channel = options.channel ?? new TelegramChannel({
       reply: async () => {},
@@ -140,6 +149,7 @@ export class TelegramMeetingSession {
           text,
           this.participants,
           userId,
+          this.decideIngress(userId),
         );
         const observedAll = new Set([...mentioned.agentNames, ...this.participants]);
         return { reply: this.applyThinkFilter(result.text || null), observed: [...observedAll] };
@@ -169,6 +179,7 @@ export class TelegramMeetingSession {
           `@${first} ${text}`,
           this.participants,
           userId,
+          this.decideIngress(userId),
         );
         return { reply: this.applyThinkFilter(result.text || null), observed: [...this.participants] };
       } catch (err) {
@@ -192,7 +203,7 @@ export class TelegramMeetingSession {
       await this.lifecycle.onOpen(name, this.chatId, text);
       this.log("info", "agent joined session (default)", { type: "telegram_agent_join", chatId: this.chatId, agent: name });
       try {
-        const result = await this.channel.handleInbound(this.chatId, `@${name} ${text}`, this.participants, userId);
+        const result = await this.channel.handleInbound(this.chatId, `@${name} ${text}`, this.participants, userId, this.decideIngress(userId));
         return { reply: this.applyThinkFilter(result.text || null), observed: [name] };
       } catch (err) {
         const errMsg = err instanceof Error ? `${err.message}\n${err.stack}` : String(err);
@@ -202,6 +213,31 @@ export class TelegramMeetingSession {
       }
     }
     return { reply: null, observed: [] };
+  }
+
+  /**
+   * Trust mode is an owner-configured setting: with no owner allowlist the channel
+   * keeps its previous behaviour and no message is relabelled. With trust mode on,
+   * trust is decided by the authenticated sender id and by the addressee, never by
+   * arrival timing, and every routed turn records its decision so a receipt exists.
+   */
+  private decideIngress(userId: string | undefined): IngressTrustDecision | undefined {
+    if (this.ownerSenderIds.length === 0) return undefined;
+    const decision = classifyIngress({
+      channel: "telegram",
+      senderId: userId,
+      ownerSenderIds: this.ownerSenderIds,
+      addressedTo: true,
+    });
+    this.log("info", "channel ingress classified", {
+      type: "channel_ingress",
+      channel: "telegram",
+      chatId: this.chatId,
+      senderId: userId ?? "(none)",
+      trust: decision.trust,
+      ...(decision.trust === "untrusted" ? { reason: decision.reason } : {}),
+    });
+    return decision;
   }
 
   /** End the session now. */

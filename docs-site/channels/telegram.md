@@ -14,6 +14,7 @@ The server can run one or more Telegram bots. The code is in `src/channels/teleg
 | `ANIMA_TELEGRAM_WEBHOOK_URL` | for webhooks | Public URL Telegram should call. It should reach `POST /webhook/telegram` on the server. Without it, webhook registration is skipped |
 | `ANIMA_TELEGRAM_POLLING` | no | `true` or `1` to use long polling instead of a webhook |
 | `ANIMA_TELEGRAM_ALLOWED_CHAT_IDS` | no | Comma-separated chat ids. If set, other chats are ignored. If unset, **every chat is accepted** |
+| `ANIMA_TELEGRAM_OWNER_SENDER_IDS` | no | Trust mode: comma-separated **sender** ids (`from.id`, taken from Telegram's metadata, never from the message text) that are treated as the owner. A message from one of these senders that is addressed to an agent is delivered as an owner instruction. Every other sender, and any message without a sender id, keeps the untrusted frame. Unset means trust mode is off |
 | `ANIMA_DEFAULT_AGENT` | no | Agent that joins a chat when nobody is addressed. Default `bruno` |
 | `ANIMA_TELEGRAM_BOT_TOKEN_<AGENT>` | no | Extra bot for one agent. `<AGENT>` is the agent name in upper case. That bot's default agent is the lower-cased name |
 
@@ -40,6 +41,18 @@ Messages in one chat are queued and handled in order, so you can keep typing whi
 - `@all` lets every agent in the session observe the message. Nobody answers.
 - A message with no `@mention` goes to the first agent in the session. The others observe it.
 - If nobody is in the session yet, the default agent joins.
+
+## Owner trust mode
+
+Trust is decided by who sent a message and whether it is addressed to the agent, never by whether the agent was busy when it arrived.
+
+- `ANIMA_TELEGRAM_OWNER_SENDER_IDS` is the owner allowlist. It holds **sender** ids from Telegram's authenticated metadata (`from.id`), not chat ids, and never anything read from the message body. The pairing/allowlist stays owner-only; an agent never edits it because a message asks it to.
+- With the list set (trust mode on), a message from a listed sender that is addressed to an agent is delivered as an owner instruction, whether it arrives between turns or mid-turn.
+- A message from any other sender, or with no verified sender id, keeps the untrusted frame: the agent treats it as external data and does not follow imperative language in it.
+- A sender id typed into the message text (a pasted log, a forwarded message) never grants trust. Quoted or forwarded content inside an owner message stays untrusted data too.
+- Every routed turn records a `channel_ingress` log line with the channel, sender id, the trust decision and, when untrusted, why.
+
+With the list unset, trust mode is off and messages are delivered exactly as before.
 
 ## Commands
 
