@@ -183,7 +183,10 @@ describe("read-only query", () => {
     queryKnowledge({ index: indexPath(), query: "escalation" });
     const after = createHash("sha256").update(readFileSync(indexPath())).digest("hex");
     expect(after).toBe(before);
-    expect(readdirSync(join(indexPath(), "..")).filter((entry) => entry.endsWith("-wal") || entry.endsWith("-shm"))).toEqual([]);
+    // Scoped to this index: no WAL/SHM sidecars were created for it.
+    const indexName = indexPath().split("/").pop()!;
+    expect(readdirSync(join(indexPath(), ".."))
+      .filter((entry) => entry.startsWith(indexName) && entry !== indexName)).toEqual([]);
   });
 
   test("querying a missing index returns nothing instead of creating one", () => {
