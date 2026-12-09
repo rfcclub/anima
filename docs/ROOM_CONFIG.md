@@ -203,8 +203,15 @@ stages and mesh talks all fed, so the context never ended. Now the next talk clo
 is older than `talkRotateAgeMs` or has more turns than `talkRotateTurns` and opens a fresh one. The
 session-end handler runs first, so the cross-session summary is still written before the
 replacement starts; the rotation is logged with the old and new session ids and the reason
-(`age` or `turns`). A session with an open foreground turn is never rotated under it, and `castle`,
-Telegram and work sessions are not affected.
+(`age` or `turns`). The limits are strict: a session exactly at the limit is still reused, and only
+an older session or one with more turns is rotated. A session with an open foreground turn is never
+rotated under it, and `castle`, Telegram and work sessions are not affected.
+
+Rotation takes a claim on the session before the summary runs, so two concurrent talk calls cannot
+summarize the same conversation: the second waits for the replacement and uses it. While a session
+is claimed no new turn can join it (a foreground turn opens a fresh session instead), and the
+summary write is keyed on the session id, so a rotation that is retried after a crash reuses the
+summary it already wrote instead of paying for a second one.
 
 ### Session reset after consolidation
 

@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { rmSync } from "node:fs";
 import { SessionStore } from "../../src/memory/session-store";
+import { buildSessionEndHandler } from "../../src/session/cross-session-memory";
 import {
   DEFAULT_TALK_ROTATE_AGE_MS,
   DEFAULT_TALK_ROTATE_TURNS,
@@ -122,6 +124,41 @@ describe("rotateTalkSession", () => {
     store.close();
   });
 
+  test("a session exactly at the age limit is not rotated (strictly older only)", async () => {
+    const store = makeStore();
+    const session = store.createSession("finn", "talk");
+    store.appendTurn(session.id, "user", "hello");
+    let ended = 0;
+    const result = await rotateTalkSession({
+      store,
+      agent: "finn",
+      maxAgeMs: 60_000,
+      now: () => Date.parse(session.started) + 60_000,
+      onEnd: async () => { ended++; },
+    });
+    expect(result.rotated).toBe(false);
+    expect(result.session?.id).toBe(session.id);
+    expect(ended).toBe(0);
+    store.close();
+  });
+
+  test("a session exactly at the turn limit is not rotated (strictly more turns only)", async () => {
+    const store = makeStore();
+    const session = store.createSession("finn", "talk");
+    for (let i = 0; i < 4; i++) store.appendTurn(session.id, i % 2 === 0 ? "user" : "assistant", `turn ${i}`);
+    let ended = 0;
+    const result = await rotateTalkSession({
+      store,
+      agent: "finn",
+      maxTurns: 4,
+      onEnd: async () => { ended++; },
+    });
+    expect(result.rotated).toBe(false);
+    expect(result.session?.id).toBe(session.id);
+    expect(ended).toBe(0);
+    store.close();
+  });
+
   test("creates the first talk session when none exists", async () => {
     const store = makeStore();
     const result = await rotateTalkSession({ store, agent: "bruno" });
@@ -165,6 +202,208 @@ describe("rotateTalkSession", () => {
     expect(result.rotated).toBe(false);
     expect(result.session?.id).toBe(session.id);
     expect(store.getSession(session.id)?.ended).toBeNull();
+    store.close();
+  });
+
+  test("two concurrent callers summarize the session once and share the replacement", async () => {
+    const dbPath = join(tmpdir(), `test-rotate-talk-race-${Date.now()}-${Math.random()}.db`);
+    // Two handles on one database is two talk processes seeing the same over-limit session.
+    const first = new SessionStore(dbPath);
+    const second = new SessionStore(dbPath);
+    const old = first.createSession("finn", "talk");
+    first.appendTurn(old.id, "user", "old context");
+
+    let summaries = 0;
+    let releaseSummary: () => void = () => {};
+    const summaryStarted = new Promise<void>((resolve) => {
+      releaseSummary = resolve;
+    });
+    const onEnd = async () => {
+      summaries++;
+      releaseSummary();
+      // Hold the summary open so the other caller reaches the claim while it is held.
+      await new Promise((r) => setTimeout(r, 200));
+    };
+    const options = { now: AFTER_ONE_DAY, onEnd, log: () => {} };
+    const a = rotateTalkSession({ ...options, store: first, agent: "finn" });
+    await summaryStarted;
+    const b = rotateTalkSession({ ...options, store: second, agent: "finn" });
+    const [resultA, resultB] = await Promise.all([a, b]);
+
+    expect(summaries).toBe(1);
+    expect([resultA.rotated, resultB.rotated].filter(Boolean)).toHaveLength(1);
+    const winner = resultA.rotated ? resultA : resultB;
+    const loser = resultA.rotated ? resultB : resultA;
+    expect(first.getSession(winner.session!.id)?.ended).toBeNull();
+    expect(loser.session?.id).toBe(winner.session!.id);
+    expect(first.getSession(old.id)?.ended).toBeTruthy();
+    first.close();
+    second.close();
+    rmSync(dbPath, { force: true });
+  });
+
+  test("a late turn keeps the session open and the summary is not written twice", async () => {
+    const store = makeStore();
+    const session = store.createSession("finn", "talk");
+    store.appendTurn(session.id, "user", "old context");
+    let summaries = 0;
+    const result = await rotateTalkSession({
+      store,
+      agent: "finn",
+      now: AFTER_ONE_DAY,
+      onEnd: async () => {
+        summaries++;
+        // The admitted turn lands while the summary is being written.
+        store.appendTurn(session.id, "user", "late question");
+      },
+    });
+    expect(result.rotated).toBe(false);
+    expect(result.session?.id).toBe(session.id);
+    expect(store.getSession(session.id)?.ended).toBeNull();
+    // The claim was given back: the next call can rotate the same session again, summary once.
+    expect(store.sessionRotationClaim(session.id)).toBeNull();
+    expect(summaries).toBe(1);
+    store.close();
+  });
+
+  test("two concurrent talk calls write one summary and share one replacement", async () => {
+    const dbPath = join(tmpdir(), `test-rotate-talk-two-${Date.now()}-${Math.random()}.db`);
+    const storeA = new SessionStore(dbPath);
+    const storeB = new SessionStore(dbPath);
+    const session = storeA.createSession("finn", "talk");
+    storeA.appendTurn(session.id, "user", "old context");
+
+    let summaries = 0;
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => { openGate = resolve; });
+    const first = rotateTalkSession({
+      store: storeA,
+      agent: "finn",
+      now: AFTER_ONE_DAY,
+      onEnd: async () => { summaries++; await gate; },
+      log: () => {},
+    });
+    // The first caller claims before it summarizes; the second must see that claim.
+    while (storeB.sessionRotationClaim(session.id) === null) await new Promise((r) => setTimeout(r, 1));
+    const second = rotateTalkSession({
+      store: storeB,
+      agent: "finn",
+      now: AFTER_ONE_DAY,
+      onEnd: async () => { summaries++; },
+      log: () => {},
+    });
+    openGate();
+    const [a, b] = await Promise.all([first, second]);
+
+    expect(summaries).toBe(1);
+    expect(a.rotated).toBe(true);
+    expect(storeA.getSession(session.id)?.ended).toBeTruthy();
+    expect(b.session?.id).toBe(a.session!.id);
+    expect(storeA.getOpenSessions("finn").map((s) => s.id)).toEqual([a.session!.id]);
+    storeA.close();
+    storeB.close();
+    rmSync(dbPath, { force: true });
+  });
+
+  test("a claimed session is never handed to a new foreground turn", async () => {
+    const store = makeStore();
+    const session = store.createSession("finn", "talk");
+    store.appendTurn(session.id, "user", "old context");
+    const activity = store.sessionActivity(session.id);
+    expect(store.claimSessionRotation(session.id, activity.lastTurnId, activity.foregroundVersion, "test-token", new Date(0).toISOString())).toBe(true);
+
+    // A rotation is summarizing the old session: the turn belongs to a fresh one.
+    const admitted = store.beginForegroundTurn("finn", "talk");
+    expect(admitted.session.id).not.toBe(session.id);
+    expect(store.getSession(session.id)?.ended).toBeNull();
+    store.finishForegroundTurn(admitted.token);
+    store.close();
+  });
+
+  test("a late turn during the summary leaves the session open and a retry reuses the summary", async () => {
+    const store = makeStore();
+    const session = store.createSession("finn", "talk");
+    store.appendTurn(session.id, "user", "old context");
+    store.appendTurn(session.id, "assistant", "old reply");
+
+    const written: Array<{ tags?: string[] }> = [];
+    const memoryStore = {
+      remember: async (entry: { tags?: string[] }) => {
+        written.push(entry);
+        return { id: String(written.length), createdAt: new Date().toISOString(), ...entry } as any;
+      },
+      recall: async () => [],
+      bootstrap: async () => [],
+      findByTag: async (tag: string) =>
+        written.find((entry) => entry.tags?.includes(tag))
+          ? ({ id: "1", createdAt: new Date().toISOString(), content: "", scope: "observation", tags: [tag], confidence: 0.8, source: "test" } as any)
+          : undefined,
+    };
+    let providerCalls = 0;
+    const provider = {
+      name: "fake",
+      query: async () => {
+        providerCalls++;
+        return { message: { role: "assistant" as const, content: "summary of the old talk" } };
+      },
+    } as any;
+    const onEnd = buildSessionEndHandler(memoryStore as any, provider, store, undefined);
+
+    const first = await rotateTalkSession({
+      store,
+      agent: "finn",
+      now: AFTER_ONE_DAY,
+      onEnd: async (sessionId, agent) => {
+        await onEnd(sessionId, agent);
+        // A turn admitted while the summary is being written must keep the session open.
+        store.appendTurn(sessionId, "user", "late question");
+      },
+      log: () => {},
+    });
+    expect(first.rotated).toBe(false);
+    expect(store.getSession(session.id)?.ended).toBeNull();
+    expect(written).toHaveLength(1);
+    expect(providerCalls).toBe(1);
+
+    // The next talk rotates it; the summary already written is reused instead of paid for twice.
+    const second = await rotateTalkSession({ store, agent: "finn", now: AFTER_ONE_DAY, onEnd, log: () => {} });
+    expect(second.rotated).toBe(true);
+    expect(store.getSession(session.id)?.ended).toBeTruthy();
+    expect(written).toHaveLength(1);
+    expect(providerCalls).toBe(1);
+    store.close();
+  });
+
+  test("a turn admitted before the claim is taken prevents any summary", async () => {
+    const store = makeStore();
+    const session = store.createSession("finn", "talk");
+    store.appendTurn(session.id, "user", "old context");
+
+    // A turn lands between this caller's snapshot and its claim. The claim is fenced on the snapshot,
+    // so it fails and the handler must not run: no premature summary for a conversation still going.
+    const racing = Object.create(store) as SessionStore;
+    let appended = false;
+    (racing as any).countTurns = (sessionId: string) => {
+      if (!appended) {
+        appended = true;
+        store.appendTurn(sessionId, "user", "racing turn");
+      }
+      return store.countTurns(sessionId);
+    };
+    let summaries = 0;
+    const result = await rotateTalkSession({
+      store: racing,
+      agent: "finn",
+      now: AFTER_ONE_DAY,
+      onEnd: async () => { summaries++; },
+      log: () => {},
+    });
+    expect(appended).toBe(true);
+    expect(summaries).toBe(0);
+    expect(result.rotated).toBe(false);
+    expect(result.session?.id).toBe(session.id);
+    expect(store.getSession(session.id)?.ended).toBeNull();
+    expect(store.sessionRotationClaim(session.id)).toBeNull();
     store.close();
   });
 

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { SessionRecord, SessionStore } from "../memory/session-store";
 
 /**
@@ -14,14 +15,29 @@ export const DEFAULT_TALK_ROTATE_TURNS = 200;
 
 export type TalkRotationReason = "age" | "turns";
 
+/**
+ * How long a caller waits for another process's in-flight rotation before giving up and reusing
+ * whatever session is open. The summarizer's provider call is the long part; this only needs to
+ * cover a rotation that is already under way.
+ */
+export const DEFAULT_ROTATION_WAIT_MS = 30_000;
+
+/** A claim older than this is presumed dead (the rotating process crashed mid-summary). */
+export const DEFAULT_ROTATION_CLAIM_STALE_MS = 10 * 60 * 1000;
+
 export interface RotateTalkSessionOptions {
   store: SessionStore;
   agent: string;
   maxAgeMs?: number;
   maxTurns?: number;
-  /** The same end handler `newSession` fires; runs before the replacement session opens. */
+  /** The same end handler `newSession` fires; runs once, while the rotation is claimed. */
   onEnd?: (sessionId: string, agent: string) => Promise<void>;
   now?: () => number;
+  /** How long to wait for another caller's rotation of the same session. Default 30s. */
+  waitForPendingRotationMs?: number;
+  /** A claim held longer than this is taken over. Default 10 minutes. */
+  claimStaleMs?: number;
+  sleep?: (ms: number) => Promise<void>;
   log?: (level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
 
@@ -33,58 +49,138 @@ export interface TalkRotationResult {
   previousSessionId?: string;
 }
 
+/** One bounded observation of the agent's open talk session. */
+interface TalkSessionSnapshot {
+  session: SessionRecord;
+  lastTurnId: number;
+  foregroundVersion: number;
+}
+
+function openTalkSession(store: SessionStore, agent: string): TalkSessionSnapshot | undefined {
+  const latest = store.getLatestSession(agent, "talk");
+  if (!latest || latest.ended) return undefined;
+  const activity = store.sessionActivity(latest.id);
+  return { session: latest, lastTurnId: activity.lastTurnId, foregroundVersion: activity.foregroundVersion };
+}
+
+function createTalkSession(store: SessionStore, agent: string): SessionRecord {
+  const session = store.createSession(agent, "talk");
+  store.ensureMainBranch(session.id);
+  return session;
+}
+
 /**
- * Open the agent's talk session, rotating it first when it outlived its limits. The end handler
- * runs exactly once and completes before the replacement session exists, so the cross-session
- * summary still covers the conversation it closes. A session with an open foreground turn (another
- * talk is mid-provider-call) is never rotated under it.
+ * Open the agent's talk session, rotating it first when it outlived its limits.
+ *
+ * The rotation is *claimed* before the end handler runs, so two talk processes that both see the
+ * same over-limit session cannot both summarize it: the loser waits for the winner's replacement
+ * and uses that. The claim is fenced on the same turn/foreground snapshot as the end, so a turn
+ * admitted between the snapshot and the claim keeps the session open and no summary is written.
+ * The end handler completes before the replacement session exists, so the cross-session summary
+ * still covers the conversation it closes.
  */
 export async function rotateTalkSession(options: RotateTalkSessionOptions): Promise<TalkRotationResult> {
   const { store, agent, onEnd, log } = options;
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_TALK_ROTATE_AGE_MS;
   const maxTurns = options.maxTurns ?? DEFAULT_TALK_ROTATE_TURNS;
   const now = options.now ?? (() => Date.now());
+  const waitMs = options.waitForPendingRotationMs ?? DEFAULT_ROTATION_WAIT_MS;
+  const claimStaleMs = options.claimStaleMs ?? DEFAULT_ROTATION_CLAIM_STALE_MS;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
-  const latest = store.getLatestSession(agent, "talk");
-  const open = latest && !latest.ended ? latest : undefined;
-  if (!open) {
-    const session = store.createSession(agent, "talk");
-    store.ensureMainBranch(session.id);
-    return { session, rotated: false };
+  const found = openTalkSession(store, agent);
+  if (!found) return { session: createTalkSession(store, agent), rotated: false };
+  const { session: open, lastTurnId, foregroundVersion } = found;
+
+  if (store.sessionActivity(open.id).foregroundCount > 0) {
+    // Another talk is mid-provider-call on this session; never rotate it out from under that turn.
+    return { session: open, rotated: false };
   }
-
-  const activity = store.sessionActivity(open.id);
-  if (activity.foregroundCount > 0) return { session: open, rotated: false };
 
   const age = now() - Date.parse(open.started);
   const turns = store.countTurns(open.id);
-  const reason: TalkRotationReason | undefined = maxAgeMs > 0 && age >= maxAgeMs
+  // Rotation happens only when the session is strictly older / holds strictly more turns than the
+  // limit, so a session exactly at the boundary is still reused (#631).
+  const reason: TalkRotationReason | undefined = maxAgeMs > 0 && age > maxAgeMs
     ? "age"
-    : maxTurns > 0 && turns >= maxTurns
+    : maxTurns > 0 && turns > maxTurns
       ? "turns"
       : undefined;
   if (!reason) return { session: open, rotated: false };
 
-  if (onEnd) {
-    try {
-      await onEnd(open.id, agent);
-    } catch (err) {
-      // The summary failed, but the bounded context is still what the next call wants.
-      log?.("error", "talk session end handler failed; rotating anyway", {
-        agent, sessionId: open.id, error: err instanceof Error ? err.message : String(err),
+  const token = randomUUID();
+  // Claim freshness is wall-clock liveness, not the session's age clock, so it uses Date.now().
+  const staleBefore = new Date(Date.now() - claimStaleMs).toISOString();
+  if (!store.claimSessionRotation(open.id, lastTurnId, foregroundVersion, token, staleBefore)) {
+    const waited = await waitForRotation(store, agent, open.id, waitMs, sleep);
+    if (waited) {
+      log?.("info", "talk session rotated by another caller", {
+        agent, reason, previousSessionId: open.id, sessionId: waited.id,
       });
+      return { session: waited, rotated: false, reason, previousSessionId: open.id };
     }
-  }
-  if (!store.endSessionIfUnchanged(open.id, activity.lastTurnId, activity.foregroundVersion)) {
-    // A turn arrived while the end handler ran: keep the session instead of cutting that turn off.
     log?.("warn", "talk session changed during rotation; reusing it", { agent, sessionId: open.id, reason });
     return { session: store.getSession(open.id) ?? open, rotated: false };
   }
 
-  const session = store.createSession(agent, "talk");
-  store.ensureMainBranch(session.id);
+  try {
+    // The claim holds, and a claimed session can no longer be extended: `beginForegroundTurn`
+    // opens a fresh session for any turn admitted now (see session-store). So the turn set the
+    // handler summarizes is the one the claim was fenced on, and it cannot grow while it runs.
+    if (onEnd) {
+      try {
+        await onEnd(open.id, agent);
+      } catch (err) {
+        // The summary failed, but the bounded context is still what the next call wants.
+        log?.("error", "talk session end handler failed; rotating anyway", {
+          agent, sessionId: open.id, error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (!store.endClaimedSession(open.id, token, lastTurnId, foregroundVersion)) {
+      // Nothing should be able to extend a claimed session; if that changed anyway, keep the
+      // conversation open rather than cut a turn off. The summary is keyed by session id, so a
+      // later rotation resumes from it instead of summarizing the same conversation twice (#631).
+      store.releaseSessionRotation(open.id, token);
+      log?.("warn", "talk session changed during rotation; reusing it", { agent, sessionId: open.id, reason });
+      return { session: store.getSession(open.id) ?? open, rotated: false };
+    }
+  } catch (err) {
+    store.releaseSessionRotation(open.id, token);
+    throw err;
+  }
+
+  const session = createTalkSession(store, agent);
   log?.("info", "talk session rotated", {
     agent, reason, previousSessionId: open.id, sessionId: session.id, turns, ageMs: age,
   });
   return { session, rotated: true, reason, previousSessionId: open.id };
+}
+
+/**
+ * Another caller claimed the rotation. Wait for its replacement session (or for the session to be
+ * given back and this caller to take over) instead of summarizing the same conversation twice.
+ */
+async function waitForRotation(
+  store: SessionStore,
+  agent: string,
+  sessionId: string,
+  waitMs: number,
+  sleep: (ms: number) => Promise<void>,
+): Promise<SessionRecord | null> {
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    await sleep(25);
+    const current = store.getSession(sessionId);
+    if (!current) return null;
+    if (current.ended) {
+      // The winner ends the old session just before it creates the replacement, so an ended session
+      // with no successor yet is "still rotating", not "nothing to reuse".
+      const latest = store.getLatestSession(agent, "talk");
+      if (latest && !latest.ended && latest.id !== sessionId) return latest;
+      continue;
+    }
+    if (store.sessionRotationClaim(sessionId) === null) return null;
+  }
+  return null;
 }

@@ -150,6 +150,20 @@ export class SessionStore {
     `);
     this.db.run("CREATE INDEX IF NOT EXISTS idx_foreground_session ON session_foreground_turns(session_id)");
 
+    // A talk session is rotated by exactly one process (#631). The claim is taken *before* the
+    // session-end summary runs, so a second talk that sees the same over-limit session cannot
+    // summarize it again; it waits for the replacement instead.
+    try {
+      this.db.run("ALTER TABLE sessions ADD COLUMN rotation_claim TEXT");
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("duplicate column name")) throw error;
+    }
+    try {
+      this.db.run("ALTER TABLE sessions ADD COLUMN rotation_claim_at TEXT");
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("duplicate column name")) throw error;
+    }
+
     // One durable summary per castle session (rfcclub/anima#127): the earlier conversation that compaction
     // folded away. `version` lets a compaction publish only if no other one published since its snapshot.
     this.db.run(`
@@ -373,7 +387,11 @@ export class SessionStore {
   beginForegroundTurn(agent: string, channel: string): { session: SessionRecord; token: string } {
     return this.transaction(() => {
       let session = this.getLatestSession(agent, channel);
-      if (!session || session.ended) session = this.createSession(agent, channel);
+      // #631: a rotation is summarizing this session right now, so the new turn belongs to a fresh
+      // session — it must not extend the conversation the summary is closing.
+      if (!session || session.ended || this.sessionRotationClaim(session.id) !== null) {
+        session = this.createSession(agent, channel);
+      }
       const token = randomUUID();
       this.db.run("UPDATE sessions SET foreground_version = foreground_version + 1 WHERE id = ? AND ended IS NULL", [session.id]);
       this.db.run("INSERT INTO session_foreground_turns (token, session_id, started_at) VALUES (?, ?, ?)", [token, session.id, new Date().toISOString()]);
@@ -614,6 +632,57 @@ export class SessionStore {
         AND foreground_version = ?
         AND NOT EXISTS (SELECT 1 FROM session_foreground_turns WHERE session_id = sessions.id)
     `, [new Date().toISOString(), id, lastTurnId, foregroundVersion]);
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Claim a session for rotation (#631) before its end summary runs, so exactly one caller
+   * summarizes it. The fences mirror `endSessionIfUnchanged`: a session that gained a turn or a
+   * foreground marker since the snapshot is never claimed. A claim older than `staleBefore` is
+   * taken over, so a rotator that died mid-summary cannot stall rotation forever.
+   */
+  claimSessionRotation(
+    id: string,
+    lastTurnId: number,
+    foregroundVersion: number,
+    token: string,
+    staleBefore: string,
+  ): boolean {
+    const now = new Date().toISOString();
+    const result = this.db.run(`
+      UPDATE sessions SET rotation_claim = ?, rotation_claim_at = ?
+      WHERE id = ? AND ended IS NULL
+        AND (rotation_claim IS NULL OR rotation_claim_at IS NULL OR rotation_claim_at <= ?)
+        AND (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = sessions.id) = ?
+        AND foreground_version = ?
+        AND NOT EXISTS (SELECT 1 FROM session_foreground_turns WHERE session_id = sessions.id)
+    `, [token, now, id, staleBefore, lastTurnId, foregroundVersion]);
+    return Number(result.changes) === 1;
+  }
+
+  /** The claim currently held on a session, if any (#631). */
+  sessionRotationClaim(id: string): string | null {
+    const row = this.db.query("SELECT rotation_claim FROM sessions WHERE id = ?").get(id) as { rotation_claim: string | null } | undefined;
+    return row?.rotation_claim ?? null;
+  }
+
+  /** Give a claim back without ending the session (the rotation did not happen after all). */
+  releaseSessionRotation(id: string, token: string): void {
+    this.db.run(
+      "UPDATE sessions SET rotation_claim = NULL, rotation_claim_at = NULL WHERE id = ? AND rotation_claim = ?",
+      [id, token],
+    );
+  }
+
+  /** End a claimed session, provided the claim is still ours and nothing was admitted since. */
+  endClaimedSession(id: string, token: string, lastTurnId: number, foregroundVersion: number): boolean {
+    const result = this.db.run(`
+      UPDATE sessions SET ended = ?, rotation_claim = NULL, rotation_claim_at = NULL
+      WHERE id = ? AND ended IS NULL AND rotation_claim = ?
+        AND (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = sessions.id) = ?
+        AND foreground_version = ?
+        AND NOT EXISTS (SELECT 1 FROM session_foreground_turns WHERE session_id = sessions.id)
+    `, [new Date().toISOString(), id, token, lastTurnId, foregroundVersion]);
     return Number(result.changes) === 1;
   }
 

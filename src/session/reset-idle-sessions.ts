@@ -78,6 +78,12 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
       for (const session of sessions) {
         try {
           const activity = currentStore.sessionActivity(session.id);
+          // A rotation is summarizing this session right now (#631): leave it to the rotator so the
+          // conversation gets exactly one end summary.
+          if (currentStore.sessionRotationClaim(session.id) !== null) {
+            result.skipped.push({ agent, sessionId: session.id });
+            continue;
+          }
           if (activity.foregroundCount > 0) {
             const oldest = activity.oldestForegroundStartedAt;
             if (oldest && now() - Date.parse(oldest) >= idleMs) {
