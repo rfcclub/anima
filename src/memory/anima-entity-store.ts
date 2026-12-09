@@ -480,11 +480,21 @@ export class AnimaEntityStore {
       // later retention sweep still sees the row as unclassified rather than as a fact.
       newMeta = readable ? JSON.stringify(readable) : stored.metadata;
     }
+    // The markers the row carries *after* this write: the columns the update keeps and the
+    // metadata blob it is about to store. A row that is ordinary now but is being marked
+    // private/heartwood by this very update is held too, and an existing hold is never
+    // cleared by rewriting the blob.
+    const heldAfterWrite = isHeldScope({
+      scope: stored.scope,
+      type: stored.type,
+      metadata: newMeta,
+    });
+
     this.stmt(
       "UPDATE neurons SET content = ?, metadata = ?, updated_at = ?, confidence = COALESCE(?, confidence) WHERE id = ?",
     ).run(newContent, newMeta, now, confidence ?? null, id);
 
-    if (content && this.embeddingsAvailable && !heldBeforeWrite) {
+    if (content && this.embeddingsAvailable && !heldBeforeWrite && !heldAfterWrite) {
       this.storeEmbedding(id, content).catch((err) => {
         console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
       });

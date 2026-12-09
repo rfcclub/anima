@@ -604,4 +604,34 @@ describe("effective scope resolution", () => {
     const row = db().query("SELECT metadata FROM neurons WHERE id = ?").get(id) as { metadata: string };
     expect(row.metadata).toBe("not json");
   });
+
+  test("update() decides the hold on the merged markers, so a public row cannot be made private and embedded", async () => {
+    const raw = entities as unknown as {
+      embeddingsAvailable: boolean;
+      generateEmbedding: (t: string) => Promise<number[]>;
+    };
+    const embedded: string[] = [];
+    raw.embeddingsAvailable = true;
+    raw.generateEmbedding = async (text: string) => { embedded.push(text); return [0.1, 0.2, 0.3]; };
+
+    const byScope = legacy({ type: "fact", scope: "fact", metadata: "{}", updatedAt: NOW });
+    entities.updateNeuron(byScope, "secret", { scope: "private" });
+    const byType = legacy({ type: "fact", scope: "fact", metadata: "{}", updatedAt: NOW });
+    entities.updateNeuron(byType, undefined, { _scope: "heartwood" });
+    await entities.flushEmbeddings();
+
+    expect(embedded).toEqual([]);
+    expect(entities.getEmbedding(byScope)).toBeNull();
+    expect(entities.getEmbedding(byType)).toBeNull();
+
+    // The lock is stored, so later reads classify the row as locked too.
+    expect(effectiveScope(db().query("SELECT scope, type, metadata FROM neurons WHERE id = ?").get(byScope) as never)).toBe("private");
+    expect(effectiveScope(db().query("SELECT scope, type, metadata FROM neurons WHERE id = ?").get(byType) as never)).toBe("heartwood");
+
+    // An ordinary update still embeds: the merged hold is not a blanket stop.
+    const plain = legacy({ type: "fact", scope: "fact", metadata: "{}", updatedAt: NOW });
+    entities.updateNeuron(plain, "planet fact", { abstraction: "summarized" });
+    await entities.flushEmbeddings();
+    expect(embedded).toEqual(["planet fact"]);
+  });
 });
