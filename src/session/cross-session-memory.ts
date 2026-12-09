@@ -89,12 +89,15 @@ export async function writeSessionSummary(
 ): Promise<void> {
   if (turns.length === 0) return;
 
-  // One durable summary per session (#631). Rotation claims the session before it summarizes, and a
-  // claimed session can no longer be extended (a new foreground turn opens a fresh session), so
-  // exactly one summary is written. The key is stable across attempts: if a rotator dies between the
-  // write and the end, the next attempt resumes from this key instead of paying for the same summary
-  // and duplicating the memory entry. Stores without findByTag cannot dedupe.
-  const idempotencyKey = sessionSummaryKey(sessionId);
+  // At most one durable summary per (session, covered turns) (#631). Rotation claims the session
+  // before it summarizes, and a claimed session can no longer be extended, so a retried rotation of
+  // the same turn set resumes from this key instead of paying for the same summary twice. The key
+  // covers the last turn id, not just the session: a turn that lands after a summary was written —
+  // for instance one admitted while an over-limit session was being summarized, which aborts the
+  // rotation and leaves the session open — changes the key, so the next rotation summarizes the
+  // extended conversation instead of skipping it and losing the late turn from memory. Stores
+  // without findByTag cannot dedupe.
+  const idempotencyKey = sessionSummaryKey(sessionId, turns[turns.length - 1]!.id);
   if (await memoryStore.findByTag?.(idempotencyKey)) {
     console.log(`[cross-session-memory] summary already written for session ${sessionId}`);
     return;
@@ -134,9 +137,12 @@ export async function writeSessionSummary(
   console.log(`[cross-session-memory] summary written for session ${sessionId} (${summary.turnCount} turns)`);
 }
 
-/** The stable idempotency key of a session's cross-session summary (#631). */
-export function sessionSummaryKey(sessionId: string): string {
-  return `session-summary-key:${sessionId}`;
+/**
+ * The idempotency key of a cross-session summary covering a session's turns through `lastTurnId`
+ * (#631). Retries of the same turn set reuse it; a turn that lands later yields a new key.
+ */
+export function sessionSummaryKey(sessionId: string, lastTurnId: number): string {
+  return `session-summary-key:${sessionId}:${lastTurnId}`;
 }
 
 /**

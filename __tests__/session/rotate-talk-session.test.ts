@@ -320,11 +320,68 @@ describe("rotateTalkSession", () => {
     store.close();
   });
 
-  test("a late turn during the summary leaves the session open and a retry reuses the summary", async () => {
+  test("a late turn during the summary is kept for cross-session memory", async () => {
     const store = makeStore();
     const session = store.createSession("finn", "talk");
     store.appendTurn(session.id, "user", "old context");
     store.appendTurn(session.id, "assistant", "old reply");
+
+    const written: Array<{ content?: string; tags?: string[] }> = [];
+    const memoryStore = {
+      remember: async (entry: { tags?: string[] }) => {
+        written.push(entry);
+        return { id: String(written.length), createdAt: new Date().toISOString(), ...entry } as any;
+      },
+      recall: async () => [],
+      bootstrap: async () => [],
+      findByTag: async (tag: string) =>
+        written.find((entry) => entry.tags?.includes(tag))
+          ? ({ id: "1", createdAt: new Date().toISOString(), content: "", scope: "observation", tags: [tag], confidence: 0.8, source: "test" } as any)
+          : undefined,
+    };
+    const summarized: string[] = [];
+    const provider = {
+      name: "fake",
+      query: async (req: { messages: Array<{ content: string }> }) => {
+        const prompt = req.messages[0]!.content;
+        summarized.push(prompt);
+        return { message: { role: "assistant" as const, content: `summary of ${prompt.length} chars` } };
+      },
+    } as any;
+    const onEnd = buildSessionEndHandler(memoryStore as any, provider, store, undefined);
+
+    const first = await rotateTalkSession({
+      store,
+      agent: "finn",
+      now: AFTER_ONE_DAY,
+      onEnd: async (sessionId, agent) => {
+        await onEnd(sessionId, agent);
+        // A turn admitted while the summary is written must keep the session open.
+        store.appendTurn(sessionId, "user", "late question");
+      },
+      log: () => {},
+    });
+    expect(first.rotated).toBe(false);
+    expect(store.getSession(session.id)?.ended).toBeNull();
+    expect(written).toHaveLength(1);
+    expect(summarized).toHaveLength(1);
+
+    // The next talk rotates it and must summarize the *extended* conversation: the late turn is
+    // never dropped from cross-session memory, so a fresh summary is written for the new turn set.
+    const second = await rotateTalkSession({ store, agent: "finn", now: AFTER_ONE_DAY, onEnd, log: () => {} });
+    expect(second.rotated).toBe(true);
+    expect(store.getSession(session.id)?.ended).toBeTruthy();
+    expect(written).toHaveLength(2);
+    expect(written[1]!.tags).not.toEqual(written[0]!.tags);
+    expect(summarized).toHaveLength(2);
+    expect(summarized[1]).toContain("late question");
+    store.close();
+  });
+
+  test("a retried rotation of the same turns reuses the summary already paid for", async () => {
+    const store = makeStore();
+    const session = store.createSession("finn", "talk");
+    store.appendTurn(session.id, "user", "old context");
 
     const written: Array<{ tags?: string[] }> = [];
     const memoryStore = {
@@ -344,30 +401,23 @@ describe("rotateTalkSession", () => {
       name: "fake",
       query: async () => {
         providerCalls++;
-        return { message: { role: "assistant" as const, content: "summary of the old talk" } };
+        return { message: { role: "assistant" as const, content: "summary" } };
       },
     } as any;
     const onEnd = buildSessionEndHandler(memoryStore as any, provider, store, undefined);
 
-    const first = await rotateTalkSession({
+    // A rotator that died between writing the summary and ending the session: the end did not
+    // happen, so the turn set is unchanged and the next attempt must not pay for it again.
+    await onEnd(session.id, "finn");
+    expect(written).toHaveLength(1);
+    const result = await rotateTalkSession({
       store,
       agent: "finn",
       now: AFTER_ONE_DAY,
-      onEnd: async (sessionId, agent) => {
-        await onEnd(sessionId, agent);
-        // A turn admitted while the summary is being written must keep the session open.
-        store.appendTurn(sessionId, "user", "late question");
-      },
+      onEnd,
       log: () => {},
     });
-    expect(first.rotated).toBe(false);
-    expect(store.getSession(session.id)?.ended).toBeNull();
-    expect(written).toHaveLength(1);
-    expect(providerCalls).toBe(1);
-
-    // The next talk rotates it; the summary already written is reused instead of paid for twice.
-    const second = await rotateTalkSession({ store, agent: "finn", now: AFTER_ONE_DAY, onEnd, log: () => {} });
-    expect(second.rotated).toBe(true);
+    expect(result.rotated).toBe(true);
     expect(store.getSession(session.id)?.ended).toBeTruthy();
     expect(written).toHaveLength(1);
     expect(providerCalls).toBe(1);
