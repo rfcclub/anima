@@ -8,9 +8,9 @@ import { MapHotspotLayer } from "../../src/ui/features/castle/components/MapHots
 import { RegionLabels } from "../../src/ui/features/castle/components/RegionLabels";
 import { WestWingChambers } from "../../src/ui/features/castle/components/WestWingChambers";
 import { EastWingChambers } from "../../src/ui/features/castle/components/EastWingChambers";
-import { tokenColorClass } from "../../src/ui/features/castle/lib/map-hotspot";
+import { TOKEN_AGENT_IDS, tokenColors } from "../../src/ui/features/castle/lib/map-hotspot";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const tailwindCss = readFileSync(join(import.meta.dir, "../../src/ui/styles/tailwind.css"), "utf8");
 
@@ -208,15 +208,16 @@ describe("a portrait token falls back to the agent's own colour", () => {
       items={WEST_WING_CHAMBERS.map((c) => ({ sprite: c, ownerId: c.id, placeIds: [`chamber_${c.id}`], onClick: () => {} }))}
     />,
   );
+
   test("maps an agent to its @theme background token, and anyone else to the muted one", () => {
-    expect(tokenColorClass("bruno")).toBe("bg-bruno");
-    expect(tokenColorClass("kai")).toBe("bg-kai");
-    expect(tokenColorClass("jade")).toBe("bg-castle-muted");
+    expect(tokenColors("bruno").background).toBe("bg-bruno");
+    expect(tokenColors("kai").background).toBe("bg-kai");
+    expect(tokenColors("jade").background).toBe("bg-castle-muted");
   });
 
   test("every chamber owner has a colour token in tailwind.css", () => {
     for (const c of [...WEST_WING_CHAMBERS, ...EAST_WING_CHAMBERS]) {
-      expect(tokenColorClass(c.id)).toBe(`bg-${c.id}`);
+      expect(tokenColors(c.id).background).toBe(`bg-${c.id}`);
       expect(tailwindCss).toContain(`--color-${c.id}:`);
     }
   });
@@ -226,4 +227,102 @@ describe("a portrait token falls back to the agent's own colour", () => {
       expect(html).toMatch(new RegExp(`data-token="${agentId}"[^>]*bg-${agentId}`));
     }
   });
+
+  test("the fallback initial is set in the ink foreground on every agent colour", () => {
+    for (const id of TOKEN_AGENT_IDS) {
+      const { foreground } = tokenColors(id);
+      expect(foreground).toBe("text-castle-ink");
+      const background = themeColor(id);
+      expect(contrast(background, themeColor("castle-ink"))).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(contrast(themeColor("castle-muted"), themeColor("castle-ink"))).toBeGreaterThanOrEqual(4.5);
+  });
 });
+
+/** The hex an `--color-<name>` @theme token declares. */
+function themeColor(name: string): string {
+  const match = tailwindCss.match(new RegExp(`--color-${name}:\\s*(#[0-9a-fA-F]{6})`));
+  if (!match) throw new Error(`no --color-${name} token in tailwind.css`);
+  return match[1]!;
+}
+
+/** WCAG 2.1 contrast ratio between two `#rrggbb` colours. */
+function contrast(a: string, b: string): number {
+  const luminance = (hex: string): number => {
+    const [r, g, bl] = [1, 3, 5].map((i) => {
+      const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * bl!;
+  };
+  const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (light! + 0.05) / (dark! + 0.05);
+}
+
+describe("the fallback utilities are in the shipped stylesheet", () => {
+  // Tailwind v4 only emits a utility whose name appears literally in a scanned
+  // source: `bg-${id}` leaves most agents with no rule at runtime, so compiling
+  // the classes the component actually renders is the only honest check.
+  const maps = [
+    renderToStaticMarkup(<RegionLabels />),
+    renderToStaticMarkup(<WestWingChambers />),
+    renderToStaticMarkup(<EastWingChambers />),
+    ...TOKEN_AGENT_IDS.map((agentId) =>
+      renderToStaticMarkup(
+        <MapHotspotLayer
+          attr="data-room"
+          presence={{ hall: [agentId] }}
+          items={[{ sprite: hall, placeIds: ["hall"] }]}
+        />,
+      ),
+    ),
+  ];
+  const classNames = [
+    ...new Set(
+      maps
+        .flatMap((m) => [...m.matchAll(/class="([^"]*)"/g)].flatMap((c) => c[1]!.split(/\s+/)))
+        .filter((c) => c.length > 0),
+    ),
+  ];
+
+  test("the component's own class attribute names every agent's token utility", () => {
+    for (const id of TOKEN_AGENT_IDS) {
+      expect(classNames).toContain(`bg-${id}`);
+    }
+    expect(classNames).toContain("text-castle-ink");
+  });
+
+  test("every agent utility is a literal in the source the scanner reads", () => {
+    // A `bg-${id}` template would render the same class attribute yet never be
+    // found by Tailwind's scanner, so the rule would be missing at runtime.
+    const source = readFileSync(join(import.meta.dir, "../../src/ui/features/castle/lib/map-hotspot.ts"), "utf8");
+    expect(source).not.toContain("bg-${");
+    for (const id of [...TOKEN_AGENT_IDS, "castle-muted", "castle-ink"]) {
+      expect(source).toContain(`"bg-${id}"`.replace("bg-castle-ink", "text-castle-ink"));
+    }
+  });
+
+  test("compiling those classes emits a background rule for every agent", async () => {
+    const css = await compileClasses(classNames);
+    for (const id of TOKEN_AGENT_IDS) {
+      expect(css).toMatch(new RegExp(`\\.bg-${id}\\s*\\{[^}]*background-color:\\s*var\\(--color-${id}\\)`));
+    }
+    expect(css).toMatch(/\.text-castle-ink\s*\{[^}]*color:\s*var\(--color-castle-ink\)/);
+  });
+});
+
+/** Compile src/ui/styles/tailwind.css with the real Tailwind compiler and
+ *  return only the CSS for `candidates` — what the browser would receive. */
+async function compileClasses(candidates: string[]): Promise<string> {
+  const { compile } = await import("tailwindcss");
+  const twRoot = dirname(dirname(Bun.resolveSync("tailwindcss", import.meta.dir)));
+  const compiler = await compile(tailwindCss, {
+    base: join(import.meta.dir, "../.."),
+    loadStylesheet: async (id: string) => {
+      if (id !== "tailwindcss") throw new Error(`unexpected stylesheet: ${id}`);
+      const path = join(twRoot, "index.css");
+      return { base: twRoot, content: readFileSync(path, "utf8"), path };
+    },
+  });
+  return compiler.build(candidates);
+}

@@ -31,6 +31,10 @@
   --color-castle-parchment: #f0e6d2;
   --color-castle-muted: #8a7a5f;
   --color-castle-dim: #5a4f3a;
+  /* Dark ink for text set on a light token (a portrait fallback initial):
+     #100c09 clears 4.5:1 on the palest agent colour (Kai's #fde68a) and on
+     the muted parchment, where the parchment foreground all but vanishes. */
+  --color-castle-ink: #100c09;
   --color-castle-lantern: #f3c97a;
 }
 
