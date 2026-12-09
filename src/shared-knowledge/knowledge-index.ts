@@ -372,29 +372,26 @@ export function refreshKnowledgeIndex(input: { root: string; index: string }): K
  * write the index, and it never touches the shared directory at all.
  */
 export function queryKnowledge(input: KnowledgeQueryInput): KnowledgePassage[] {
-  const clauses: string[] = [];
-  const parameters: Array<string | number> = [];
-  if (input.since !== undefined) {
-    // Reject, never silently drop: dropping the predicate would return exactly
-    // the older documents the caller excluded. Validated before the index is
-    // even opened, so a bad day is an error on a missing index too.
-    if (!isCalendarDay(input.since)) {
-      throw new RangeError("since must be a YYYY-MM-DD calendar day");
-    }
+  // Reject an unreal day, never silently drop it: dropping the predicate would
+  // return exactly the older documents the caller excluded. Validated before the
+  // index is opened, so a bad day is an error even on a missing index.
+  if (input.since !== undefined && !isCalendarDay(input.since)) {
+    throw new RangeError("since must be a YYYY-MM-DD calendar day");
   }
+  const since = input.since;
   if (!existsSync(input.index)) return [];
   const match = matchExpression(input.query);
   if (!match) return [];
   const topK = Math.max(1, Math.min(input.topK ?? 5, 50));
-  clauses.push("knowledge_fts MATCH ?");
-  parameters.push(match);
+  const clauses = ["knowledge_fts MATCH ?"];
+  const parameters: Array<string | number> = [match];
   if (input.kind) {
     clauses.push("source = ?");
     parameters.push(input.kind);
   }
-  if (input.since !== undefined) {
+  if (since !== undefined) {
     clauses.push("doc_date >= ?");
-    parameters.push(input.since);
+    parameters.push(since);
   }
   parameters.push(topK);
   const db = new Database(input.index, { readonly: true });
