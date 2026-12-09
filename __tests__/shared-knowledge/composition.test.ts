@@ -13,6 +13,11 @@ import type { LoadedAgent } from "../../src/agents/loader";
 import type { RoomConfig } from "../../src/config/types";
 import { NullMemoryAdapter } from "../../src/memory/null-adapter";
 import {
+  createDirectRecallPolicy,
+  type QueryClassifier,
+  type RecallSource,
+} from "../../packages/identity-runtime/src/bruno-recall-policy";
+import {
   isLoopbackBaseUrl,
   sharedKnowledgeMayReachProvider,
   sharedKnowledgeMayReachRemoteRecipient,
@@ -163,6 +168,33 @@ describe("the prompt boundary of a remote recipient", () => {
     expect(prompt.full).not.toContain("Shared Knowledge");
     expect(prompt.full).not.toContain("notes");
     expect(prompt.full).not.toContain("lantern");
+    rmSync(shared.index, { force: true });
+  });
+});
+
+class RagOnly implements QueryClassifier {
+  async classify(): Promise<RecallSource[]> { return ["rag"]; }
+}
+
+describe("the real recall path over the read-only reader", () => {
+  test("a recall question through the dispatcher writes nothing and never walks the shared directory", async () => {
+    const shared = sharedTree();
+    const knowledge = createSharedKnowledge({ root: shared.root, index: shared.index });
+    knowledge.refresh();
+    const policy = createDirectRecallPolicy({
+      classifier: new RagOnly(),
+      dispatchers: { rag: knowledge.dispatcher },
+    });
+    rmSync(shared.root, { recursive: true, force: true });
+
+    const before = createHash("sha256").update(readFileSync(shared.index)).digest("hex");
+    const results = await policy.recall("lantern protocol", { kind: "notes", since: "2026-01-01" });
+    const after = createHash("sha256").update(readFileSync(shared.index)).digest("hex");
+
+    const rag = results.find((result) => result.source === "rag");
+    expect(rag?.content).toContain("notes/decision.md");
+    expect(rag?.content).toContain("[notes 2026-02-01 eli]");
+    expect(after).toBe(before);
     rmSync(shared.index, { force: true });
   });
 });
