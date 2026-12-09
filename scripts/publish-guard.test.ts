@@ -83,6 +83,37 @@ describe("publish guard", () => {
     expect(rules(dir, { history: true })).toContain("home-path");
   });
 
+  test("since scans only the commits that are not on the given ref", () => {
+    const dir = repo({ "a.md": "see /Us" + "ers/jane/x\n" }, "jane@example.com");
+    const old = git(dir, "rev-parse", "HEAD").trim();
+    writeFileSync(join(dir, "a.md"), "clean\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "-m", "clean");
+    const full = runGuard({ repo: dir, publicMode: true, history: true, secretFiles: [] }).map((f) => f.rule);
+    expect(full).toContain("home-path");
+    expect(full).toContain("email");
+    const since = runGuard({ repo: dir, publicMode: true, history: true, since: old, secretFiles: [] }).map((f) => f.rule);
+    expect(since).not.toContain("home-path");
+    expect(since).not.toContain("email");
+  });
+
+  test("since still fails on a leak in a commit that is not on the given ref", () => {
+    const dir = repo({ "a.md": "clean\n" });
+    const base = git(dir, "rev-parse", "HEAD").trim();
+    writeFileSync(join(dir, "b.md"), "see /Us" + "ers/jane/x\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=jane@example.com", "commit", "-q", "-m", "leak");
+    const found = runGuard({ repo: dir, publicMode: true, history: true, since: base, secretFiles: [] }).map((f) => f.rule);
+    expect(found).toContain("home-path");
+    expect(found).toContain("email");
+  });
+
+  test("since with nothing new finds nothing, and an unknown ref is an error", () => {
+    const dir = repo({ "a.md": "see /Us" + "ers/jane/x\n" });
+    expect(runGuard({ repo: dir, publicMode: true, history: true, since: "HEAD", secretFiles: [] })).toEqual([]);
+    expect(() => runGuard({ repo: dir, publicMode: true, history: true, since: "no-such-ref", secretFiles: [] })).toThrow(GuardError);
+  });
+
   test("public mode rejects non-English text and warns on colony information", () => {
     const dir = repo({ "a.md": "Em ch\u01b0a r\u00f5 \u00fd anh\n", "b.md": "reviewed by Zorblax\n" });
     const found = runGuard({ repo: dir, publicMode: true, history: false, secretFiles: [] });
