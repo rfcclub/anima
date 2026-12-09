@@ -10,6 +10,7 @@ import type { ConsumerLog } from "../mesh-jobs/consumer";
 import { createWorkHandler, type SessionExecutor, type StopCause } from "./consumer";
 import { loadWorkConfig } from "./config";
 import { authorActorFor, authorActorsByAgent, readReviews, type WorkGitHub } from "./evidence";
+import type { IssueClaimPort } from "./issue-claims";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
 import type { RereviewNotify } from "./rereview";
@@ -66,6 +67,8 @@ export interface WorkRuntimeDeps {
   busyAgents?: () => Iterable<string> | Promise<Iterable<string>>;
   /** Source of the random pick among free reviewers; a fixed one makes the assignment reproducible. */
   random?: () => number;
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label writes. */
+  issueClaims?: IssueClaimPort;
   log: ConsumerLog;
   now?: () => number;
 }
@@ -120,6 +123,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     // Both belong to the one `ReconcilerDeps` object: a second constructor argument is silently dropped.
     ...(deps.contact ? { contact: deps.contact } : {}),
     ...(deps.ownerMeshId ? { ownerMeshId: deps.ownerMeshId } : {}),
+    ...(deps.issueClaims ? { issueClaims: deps.issueClaims } : {}),
   });
 
   const recordStop = deps.treeRead ? createStopRecorder({ store: deps.store, read: deps.treeRead }) : undefined;
@@ -160,6 +164,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
     }),
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
+    ...(deps.issueClaims ? { issueClaims: deps.issueClaims } : {}),
     now: deps.now,
     log: deps.log,
   });

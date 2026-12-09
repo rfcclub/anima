@@ -12,10 +12,11 @@
 import { mkdirSync } from "node:fs";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
-import { ASSIGNED_LABEL, issueDigest12, parseWorkRef } from "./approval";
+import { ASSIGNED_LABEL, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
-import { REVISE_STALLED_REASON, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
+import type { IssueClaimPort } from "./issue-claims";
+import { LIMIT_BLOCK_REASON, REVISE_STALLED_REASON, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, type StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
@@ -139,6 +140,8 @@ export interface WorkHandlerDeps {
   reconcileCheckpoint?: (workId: string) => "adopted" | "refused";
   /** External workers may continue only from a trusted checkpoint. */
   continuation?: (work: WorkRecord) => { ok: true } | { ok: false; reason: string };
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label writes. */
+  issueClaims?: IssueClaimPort;
   now?: () => number;
   log?: ConsumerLog;
 }
@@ -219,10 +222,26 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   const maxConcurrentWorks = deps.maxConcurrentWorks ?? authors.size;
   let activeWorks = 0;
 
-  const block = (workId: string, reason: string): WorkOutcome => {
-    store.setState(workId, "blocked", reason);
-    log("info", "work blocked", { workId, reason });
-    return failed;
+  const makeRunBlock = (pendingReleases: Promise<void>[]) => {
+    const scheduleClaimRelease = (workId: string): void => {
+      if (!deps.issueClaims) return;
+      const record = store.getWork(workId);
+      if (!record) return;
+      pendingReleases.push(
+        deps.issueClaims.releaseIssueClaim({ repo: record.repo, issue: record.issue, author: record.author })
+          .catch((error) => {
+            log("error", "could not release issue claim after permanent block", { workId, error: errorText(error) });
+          }),
+      );
+    };
+    const block = (workId: string, reason: string): WorkOutcome => {
+      store.setState(workId, "blocked", reason);
+      log("info", "work blocked", { workId, reason });
+      const permanentBlock = !LIMIT_BLOCK_REASON.test(reason) && reason !== REVISE_STALLED_REASON;
+      if (permanentBlock) scheduleClaimRelease(workId);
+      return failed;
+    };
+    return { block, scheduleClaimRelease };
   };
 
   /** Consecutive temporary lookup failures recorded for this work since the last successful lookup. */
@@ -239,6 +258,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       return hasRevisingPr(worker);
     },
     async run({ worker, claim, job, jobs }): Promise<WorkOutcome> {
+      const pendingReleases: Promise<void>[] = [];
+      const { block, scheduleClaimRelease } = makeRunBlock(pendingReleases);
+      try {
       const ref = parseWorkRef(job.workRef);
       if (!ref) {
         log("error", "work job has no readable work reference", { claimId: claim.id });
@@ -359,6 +381,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       if (lookupRetries(work.workId) > 0) store.appendEvent(work.workId, LOOKUP_RECOVERED_EVENT, { jobId: job.id });
       if (store.observeApproval(work.workId, issueDigest12(issue.body)) === "blocked") {
         const blocked = store.getWork(work.workId);
+        scheduleClaimRelease(work.workId);
         log("info", "work refused", { workId: work.workId, state: "blocked", reason: blocked?.blockedReason ?? null });
         return failed;
       }
@@ -367,6 +390,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       // a work that already ran keeps running, and removing the label lets the next claim start it.
       if (work.sessionsUsed === 0 && issue.labels?.includes(ASSIGNED_LABEL)) {
         log("info", "work not started: the issue was assigned directly", { workId: work.workId });
+        return { kind: "release" };
+      }
+      if (work.sessionsUsed === 0 && hasForeignClaimLabel(issue.labels, work.author)) {
+        log("info", "work not started: the issue is claimed by another agent", {
+          workId: work.workId, author: work.author, labels: findClaimedLabels(issue.labels),
+        });
         return { kind: "release" };
       }
 
@@ -403,9 +432,31 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           }
           work = checked;
         }
+        const ownClaimLabel = claimLabelFor(work.author);
+        const hasOwnClaim = (issue.labels ?? []).some((label) => label.toLowerCase() === ownClaimLabel.toLowerCase());
+        if (job.type === "start-work" && !hasOwnClaim && deps.issueClaims) {
+          try {
+            const claimed = await deps.issueClaims.claimIssue({
+              repo: work.repo, issue: work.issue, author: work.author, branch: work.branch, now: deps.now?.(),
+            });
+            if (!claimed.claimed && claimed.foreignClaim) {
+              log("info", "work not started: the issue was claimed by another agent", {
+                workId: work.workId, author: work.author, foreignClaim: claimed.foreignClaim,
+              });
+              return { kind: "release" };
+            }
+          } catch (error) {
+            log("error", "could not apply issue claim label", {
+              workId: work.workId, author: work.author, error: errorText(error),
+            });
+          }
+        }
         return await runOne(work, claim, job, jobs, block);
       } finally {
         lock.release();
+      }
+      } finally {
+        if (pendingReleases.length > 0) await Promise.allSettled(pendingReleases);
       }
     },
   };
