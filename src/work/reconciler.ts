@@ -446,14 +446,22 @@ export class Reconciler {
     const rows = outbox.filter((entry) => entry.purpose === "revise");
     const events = store.listEvents(work.workId);
     const dispatched = events.filter((event) => event.kind === "revise-dispatched");
-    if (rows.length === 0 || rows.length !== dispatched.length || rows.some((row) => row.status !== "done")) return;
+    // A retired operation is one the loop closed without sending, because the head it named moved on
+    // (rfcclub/anima#646). It has no Mesh job to prove, and requiring one would keep the author's priority held for
+    // ever; anything else that is not `done` may still be in flight, so its evidence is ambiguous and settles nothing.
+    const retired = rows.filter((row) => row.status === "superseded");
+    const sent = rows.filter((row) => row.status === "done");
+    if (rows.length !== sent.length + retired.length) return;
 
-    // Every durable send needs one recorded job for the same PR and head; ambiguous history is not a proof.
+    // Every durable send needs one recorded job for the same PR and head; ambiguous history is not a proof. Only sent
+    // rows are matched, so a job whose row was retired after the enqueue crossed the boundary is still caught here: its
+    // dispatched event would have no sent row of that head left to claim it.
     const counts = new Map<string, number>();
     for (const row of rows) {
       const payload = row.payload as { repo?: unknown; number?: unknown; head?: unknown } | null;
       if (typeof payload?.repo !== "string" || payload.repo.toLowerCase() !== work.repo.toLowerCase() ||
           payload.number !== pr.number || typeof payload.head !== "string" || !payload.head) return;
+      if (row.status !== "done") continue;
       const head = payload.head.toLowerCase();
       counts.set(head, (counts.get(head) ?? 0) + 1);
     }

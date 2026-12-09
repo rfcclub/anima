@@ -1818,10 +1818,18 @@ export class WorkStore {
     this.db.run("UPDATE works SET start_job_id = COALESCE(start_job_id, ?), updated_at = ? WHERE work_id = ?", [jobId, this.stamp(), workId]);
   }
 
-  /** Returns false when an operation with this key already exists (done, pending or superseded). */
+  /**
+   * Returns false when an operation with this key already exists and is done or pending. A `superseded` row is the one
+   * exception: it was retired because the head it named moved on, and when that same head comes back the operation is
+   * due again, so the row is re-armed for exactly the operation being enqueued (rfcclub/anima#646). Only that key is
+   * revived, in the same statement, so a concurrent reader never sees a retired row as both closed and pending.
+   */
   enqueueOutbox(entry: { key: string; workId: string; purpose: OutboxEntry["purpose"]; payload: unknown }): boolean {
     const r = this.db.run(
-      "INSERT OR IGNORE INTO work_outbox (key, work_id, purpose, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+      `INSERT INTO work_outbox (key, work_id, purpose, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)
+       ON CONFLICT(key) DO UPDATE SET status = 'pending', payload_json = excluded.payload_json,
+         attempts = 0, retry_at = 0, last_error = NULL, done_at = NULL
+       WHERE work_outbox.status = 'superseded'`,
       [entry.key, entry.workId, entry.purpose, JSON.stringify(redact(entry.payload)), this.stamp()],
     );
     return r.changes > 0;

@@ -12,6 +12,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { loadWorkConfig } from "../../src/work/config";
+import type { MeshJobDetails } from "../../src/mesh-jobs/client";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
 import { WorkStore } from "../../src/work/store";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
@@ -70,12 +71,19 @@ class FakeGitHub implements WorkGitHub {
 
 class FakeMesh implements MeshEnqueuer {
   byKey = new Map<string, { id: string; input: Record<string, any> }>();
+  /** Job details Mesh would answer for a dispatched job, for the settlement proofs. */
+  details = new Map<string, MeshJobDetails>();
   async enqueue(input: Record<string, any>) {
     let job = this.byKey.get(input.idempotencyKey);
     if (!job) { job = { id: `job-${this.byKey.size + 1}`, input }; this.byKey.set(input.idempotencyKey, job); }
     return { id: job.id };
   }
   async confirm() {}
+  async getJob(jobId: string) {
+    const job = this.details.get(jobId);
+    if (!job) throw new Error(`job not found: ${jobId}`);
+    return job;
+  }
   jobs(type: string) { return [...this.byKey.values()].filter((job) => job.input.type === type); }
 }
 
@@ -168,6 +176,70 @@ describe("a moved pull request head is reviewed without a person", () => {
     expect(store.getWork(workId)).toMatchObject({ state: "blocked", blockedReason: "approval changed", prHead: HEAD1 });
     expect(mesh.jobs("review")).toEqual([]);
     expect(store.listEvents(workId).some((event) => event.kind === "head-jobs-retired")).toBe(false);
+  });
+
+  test("a head that returns after being superseded is reviewed again exactly once", async () => {
+    // The review job for the first head was never sent: its row is still pending when the head moves on.
+    store.recordPullRequest(workId, { number: 12, head: HEAD1, url });
+    store.enqueueOutbox({
+      key: `review:${workId}:12@${HEAD1}`, workId, purpose: "review",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD1 },
+    });
+    store.setState(workId, "in-review");
+    const { github, mesh, reconciler } = make();
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review()];
+    await reconciler.tick();
+    expect(store.listOutbox(workId).find((entry) => entry.key === `review:${workId}:12@${HEAD1}`)?.status)
+      .toBe("superseded");
+
+    // The author amends back onto the first head: it is due again, and only one row and one job may name it.
+    github.current = pr({ headSha: HEAD1 });
+    github.reviewList = [];
+    await reconciler.tick();
+    await reconciler.tick();
+
+    const restored = store.listOutbox(workId).filter((entry) =>
+      entry.purpose === "review" && (entry.payload as { head?: string }).head === HEAD1);
+    expect(restored.map((entry) => [entry.key, entry.status]))
+      .toEqual([[`review:${workId}:12@${HEAD1}`, "done"]]);
+    expect(mesh.jobs("review").filter((job) => job.input.target.headSha === HEAD1)).toHaveLength(1);
+    expect(store.getWork(workId)).toMatchObject({ state: "in-review", prHead: HEAD1 });
+  });
+
+  test("a retired operation does not keep a later revision from settling", async () => {
+    // An older head's revision was retired unsent when the head moved on; the current head's revision was dispatched
+    // and is conclusively dead. The retired row has no job to prove and must not hold the author's priority forever.
+    store.recordPullRequest(workId, { number: 12, head: HEAD2, url });
+    store.enqueueOutbox({
+      key: `revise:${workId}@${HEAD1}`, workId, purpose: "revise",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD1 },
+    });
+    store.supersedeOutbox(`revise:${workId}@${HEAD1}`);
+    store.enqueueOutbox({
+      key: `revise:${workId}@${HEAD2}`, workId, purpose: "revise",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD2 },
+    });
+    store.completeOutbox(`revise:${workId}@${HEAD2}`);
+    store.appendEvent(workId, "revise-dispatched", { jobId: "job-dead", head: HEAD2, number: 12 });
+    store.setState(workId, "revising");
+
+    const { github, mesh, reconciler } = make();
+    github.current = pr({ headSha: HEAD2 });
+    github.reviewList = [review({ commitId: HEAD2 })];
+    mesh.details.set("job-dead", {
+      id: "job-dead", enqueuer: "queue@anima", type: "revise", state: "expired", slots: 1,
+      target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD2 },
+      eligible: ["finn@anima"], excluded: [], workRef: `${workId}.d1d1d1d1d1d1`,
+      createdAt: clock - 60_000, expiresAt: clock - 1,
+      claims: [{ id: "c1", jobId: "job-dead", worker: "finn@anima", state: "failed", leaseExpiresAt: clock - 1, evidenceRef: null }],
+    });
+
+    await reconciler.tick();
+
+    expect(store.getWork(workId)).toMatchObject({
+      state: "blocked", blockedReason: "revision job cannot run; recovery required",
+    });
   });
 
   test("a head that cannot be read enqueues nothing and records the reason", async () => {
