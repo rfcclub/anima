@@ -26,7 +26,10 @@ import { acquireWorkLock } from "../work/supervisor";
 import { ASSIGNED_LABEL } from "../work/approval";
 
 const DAY_MS = 24 * 3_600_000;
-/** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
+/**
+ * A blocked work is continued only while fewer continued works than this hold a slot (see holdsSlot). Only works that
+ * already continued from a limit block count: new work keeps the lane busy all day, and counting it starved the backlog (#844).
+ */
 const BACKLOG_IN_FLIGHT_LIMIT = 2;
 /** An approved issue that also carries this label is parked by the owner: no new work, no continuation, no re-dispatch. */
 export const PARKED_LABEL = "orca:backlog";
@@ -389,6 +392,11 @@ function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: n
   return now - last < DAY_MS;
 }
 
+/** True once the work has been continued after an execution limit, so it belongs to the draining backlog. */
+function hasContinuedAfterLimit(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
+  return store.listEvents ? store.listEvents(record.workId).some((event) => event.kind === "limit-continuation") : false;
+}
+
 /**
  * Configured authors that currently have no open PR waiting for or running a revision (rfcclub/anima#712, #716).
  * Reserving a revision changes the work to running, so that author keeps priority while the session executes,
@@ -407,11 +415,13 @@ function freeAuthorsForNewWork(store: IssueDispatchDeps["store"], work: MeshJobs
   return configured.filter((entry) => !busy.has(entry.agent));
 }
 
-/** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
+/**
+ * Cheap, local checks first: only a limit block with a work root may cost remote calls. A work carries no allowance
+ * any more (rfcclub/anima#776): the store re-arms it once per trusted limit stop, and the next session is then
+ * decided by the agent's budget.
+ */
 function mayContinue(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
-  if (!LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") || !existsSync(record.root)) return false;
-  const used = store.listEvents ? store.listEvents(record.workId).filter((event) => event.kind === "limit-continuation").length : 0;
-  return used < record.caps.maxContinuations;
+  return LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") && existsSync(record.root);
 }
 
 /** Recover an existing checkpoint without guessing about the original job or racing a local supervisor. */
@@ -523,8 +533,22 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     for (const issue of issues) polled.push({ repo, issue });
   }
 
-  // One order across every repository, so the shared per-poll cap goes to a labelled item first wherever it sits.
-  for (const { repo, issue } of labelledFirst(polled, (entry) => entry.issue.labels)) {
+  // Give already-started backlog work a turn before fresh issues consume the shared poll cap (#844).
+  // This snapshot only sets the order; recovery still re-reads the work, issue and old claim under the same gates.
+  const approvalKey = (repo: string, number: number, digest: string) => `${repo.toLowerCase()}#${number}@${digest.toLowerCase()}`;
+  const latestByApproval = new Map<string, WorkRecord>(store.listWorks().map((record) =>
+    [approvalKey(record.repo, record.issue, record.approvedDigest), record]));
+  const recovering: typeof polled = [];
+  const other: typeof polled = [];
+  for (const entry of labelledFirst(polled, ({ issue }) => issue.labels)) {
+    const latest = latestByApproval.get(approvalKey(entry.repo, entry.issue.number, issueDigest(entry.issue.body)));
+    const continuation = latest?.prNumber === null && latest.sessionsUsed > 0 && (
+      (latest.state === "blocked" && LIMIT_BLOCK_REASON.test(latest.blockedReason ?? "")) ||
+      (latest.state === "checkpointed" && hasContinuedAfterLimit(store, latest))
+    );
+    (continuation ? recovering : other).push(entry);
+  }
+  for (const { repo, issue } of [...recovering, ...other]) {
     if (dispatched >= config.maxPerPoll) break;
     const high = hasHighPriority(issue.labels);
     const priority = high ? HIGH_PRIORITY : undefined;
@@ -554,7 +578,8 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     if (latest?.state === "blocked" && latest.sessionsUsed > 0 && latest.prNumber === null && mayContinue(store, latest)) {
       // Drain the blocked backlog slowly: a start job expires a day after it is queued, so flooding the queue
       // behind one author would only expire the jobs and block the works again.
-      const inFlight = store.listWorks().filter((record) => holdsSlot(store, record, now())).length;
+      const inFlight = store.listWorks().filter((record) =>
+        holdsSlot(store, record, now()) && hasContinuedAfterLimit(store, record)).length;
       if (inFlight >= BACKLOG_IN_FLIGHT_LIMIT) {
         log("info", "blocked work continuation deferred: other works are in flight", { repo, issue: issue.number, inFlight });
         continue;

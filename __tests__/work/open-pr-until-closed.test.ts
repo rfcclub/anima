@@ -1,6 +1,7 @@
 /**
- * A work with an open pull request stays alive until that pull request is merged or closed (issue #712): the
- * session count and the running wall no longer end it; consecutive revise rounds without a new head do.
+ * A work with an open pull request stays alive until that pull request is merged or closed (issue #712), and no
+ * per-work session count or running wall ends a work at all (issue #776): only consecutive revise rounds without a
+ * new head stop it.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -24,7 +25,7 @@ afterEach(() => store.close());
 function newWork(workId: string, caps: Parameters<typeof loadWorkConfig>[0]["caps"] = {}): string {
   store.createWork({
     repo: "rfcclub/anima", issue: 7, approvedDigest: "d".repeat(12), workId,
-    config: loadWorkConfig({ caps: { maxSessions: 2, workWallMs: 1_800_000, sessionWallMs: SESSION_WALL, ...caps } }),
+    config: loadWorkConfig({ caps: { maxStalledRounds: 3, sessionWallMs: SESSION_WALL, ...caps } }),
   });
   return workId;
 }
@@ -56,18 +57,19 @@ describe("a work with an open pull request is not ended by the session count", (
     expect(store.getWork(workId)!.state).not.toBe("blocked");
   });
 
-  test("2. a start-work with no recorded pull request is still refused at maxSessions", () => {
-    const workId = newWork("w712a000002", { maxSessions: 1 });
+  test("2. a start-work with no recorded pull request is not refused for a session count (#776)", () => {
+    const workId = newWork("w712a000002");
     spend(workId, 1, "start-work");
+    // A work carries no session-count allowance any more: the agent's budget decides, and it has one.
     const next = store.reserveSession(workId, { jobId: "job-2", claimId: "claim-2" }, undefined, 0, "start-work");
-    expect(next).toMatchObject({ ok: false, reason: "sessions" });
-    expect(store.getWork(workId)!.blockedReason).toContain("sessions exhausted");
+    expect(next.ok).toBe(true);
+    expect(store.getWork(workId)!.state).toBe("running");
   });
 });
 
 describe("progress bounds a work with an open pull request", () => {
   test("3. three consecutive revise rounds without a new head block the work with a no-progress reason", () => {
-    const workId = newWork("w712a000003", { maxSessions: 2, maxStalledRounds: 3 });
+    const workId = newWork("w712a000003", { maxStalledRounds: 3 });
     spend(workId, 1, "start-work");
     publish(workId);
     for (let i = 2; i <= 4; i++) {
@@ -83,7 +85,7 @@ describe("progress bounds a work with an open pull request", () => {
   });
 
   test("4. a new pull request head resets the count of rounds without progress", () => {
-    const workId = newWork("w712a000004", { maxSessions: 2, maxStalledRounds: 2 });
+    const workId = newWork("w712a000004", { maxStalledRounds: 2 });
     spend(workId, 1, "start-work");
     publish(workId);
     spend(workId, 2, "revise");
@@ -99,7 +101,7 @@ describe("progress bounds a work with an open pull request", () => {
   });
 
   test("6. a new head published by the last allowed round is progress, not a stalled round", () => {
-    const workId = newWork("w712a000006", { maxSessions: 2, maxStalledRounds: 2 });
+    const workId = newWork("w712a000006", { maxStalledRounds: 2 });
     spend(workId, 1, "start-work");
     publish(workId);
     spend(workId, 2, "revise");
@@ -118,7 +120,7 @@ describe("progress bounds a work with an open pull request", () => {
   });
 
   test("7. a duplicate observation of the same round counts once", () => {
-    const workId = newWork("w712a000007", { maxSessions: 2, maxStalledRounds: 1 });
+    const workId = newWork("w712a000007", { maxStalledRounds: 1 });
     spend(workId, 1, "start-work");
     publish(workId);
     const reserved = store.reserveSession(workId, { jobId: "job-2", claimId: "claim-2" }, undefined, 0, "revise");
@@ -134,7 +136,7 @@ describe("progress bounds a work with an open pull request", () => {
   });
 
   test("5. a work with an open pull request is no longer refused for the running wall", () => {
-    const workId = newWork("w712a000005", { maxSessions: 2, workWallMs: SESSION_WALL });
+    const workId = newWork("w712a000005");
     const first = store.reserveSession(workId, { jobId: "job-1", claimId: "claim-1" }, undefined, 0, "start-work");
     if (!first.ok) throw new Error("reserve refused");
     store.closeSession(first.session.sessionId, { iterations: 1, execMs: SESSION_WALL, stopCause: "deadline" });

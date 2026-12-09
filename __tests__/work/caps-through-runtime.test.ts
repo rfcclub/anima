@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadMeshJobsConfig } from "../../src/mesh-jobs/config";
 import { issueDigest12 } from "../../src/work/approval";
-import { DEFAULT_CAPS, loadWorkConfig, parseStoredCaps } from "../../src/work/config";
+import { DEFAULT_BUDGET, DEFAULT_CAPS, loadWorkConfig, parseStoredCaps } from "../../src/work/config";
 import { buildWorkRuntime } from "../../src/work/runtime";
 import { WorkStore } from "../../src/work/store";
 
@@ -17,7 +17,7 @@ let dbPath: string;
 let store: WorkStore;
 let iterations: number[];
 let deadlines: number[];
-const EXPECTED_DEFAULTS = { maxSessions: 3, maxContinuations: 2, maxStalledRounds: 3, maxIterationsPerSession: 5, sessionWallMs: 600_000, workWallMs: 1_800_000 };
+const EXPECTED_DEFAULTS = { maxStalledRounds: 3, maxIterationsPerSession: 5, sessionWallMs: 600_000 };
 
 beforeEach(() => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), "caps-runtime-")));
@@ -76,21 +76,21 @@ function storedCaps() {
 }
 
 describe("work caps (WC)", () => {
-  test("runtime forwards caps to a new work even with a pre-parsed config", async () => {
-    await expect(start({ maxSessions: 9, maxIterationsPerSession: 40 }, true)).resolves.toEqual({ kind: "release" });
-    expect(storedCaps()).toEqual({ ...DEFAULT_CAPS, maxSessions: 9, maxIterationsPerSession: 40 });
+  test("runtime forwards the session bounds to a new work even with a pre-parsed config", async () => {
+    await expect(start({ maxIterationsPerSession: 40 }, true)).resolves.toEqual({ kind: "release" });
+    expect(storedCaps()).toEqual({ maxStalledRounds: 3, maxIterationsPerSession: 40, sessionWallMs: 600_000 });
     expect(iterations).toEqual([40]);
   });
 
   test("partial caps reach the work record and session", async () => {
-    await expect(start({ maxSessions: 9, maxIterationsPerSession: 40 })).resolves.toEqual({ kind: "release" });
-    expect(storedCaps()).toEqual({ ...EXPECTED_DEFAULTS, maxSessions: 9, maxIterationsPerSession: 40 });
+    await expect(start({ maxIterationsPerSession: 40 })).resolves.toEqual({ kind: "release" });
+    expect(storedCaps()).toEqual({ ...EXPECTED_DEFAULTS, maxIterationsPerSession: 40 });
     expect(iterations).toEqual([40]);
     expect(deadlines).toEqual([600_000]);
   });
 
   test("all caps reach the work record and session", async () => {
-    const caps = { maxSessions: 9, maxContinuations: 3, maxStalledRounds: 4, maxIterationsPerSession: 40, sessionWallMs: 120_000, workWallMs: 240_000 };
+    const caps = { maxStalledRounds: 4, maxIterationsPerSession: 40, sessionWallMs: 120_000 };
     await expect(start(caps)).resolves.toEqual({ kind: "release" });
     expect(storedCaps()).toEqual(caps);
     expect(iterations).toEqual([40]);
@@ -101,16 +101,23 @@ describe("work caps (WC)", () => {
     await expect(start()).resolves.toEqual({ kind: "release" });
     expect(DEFAULT_CAPS).toEqual(EXPECTED_DEFAULTS);
     expect(storedCaps()).toEqual(EXPECTED_DEFAULTS);
-    await expect(start({ maxSessions: 9, maxIterationsPerSession: 40 })).resolves.toEqual({ kind: "release" });
+    await expect(start({ maxIterationsPerSession: 40 })).resolves.toEqual({ kind: "release" });
     expect(storedCaps()).toEqual(EXPECTED_DEFAULTS);
     expect(iterations).toEqual([5, 5]);
   });
 
+  test("a pre-#776 per-work allowance is accepted and never stored", async () => {
+    expect(DEFAULT_BUDGET.defaultGrantMs).toBe(5 * 60 * 60_000);
+    await expect(start({ maxSessions: 9, workWallMs: 240_000 })).resolves.toEqual({ kind: "release" });
+    expect(storedCaps()).toEqual(EXPECTED_DEFAULTS);
+    expect(store.agentBudget("finn").grantedMs).toBe(DEFAULT_BUDGET.defaultGrantMs);
+  });
+
   test("invalid caps are refused without exposing their values", () => {
     const secret = "CAPS-SECRET";
-    for (const value of [null, [], secret, 7, { extra: secret }, { maxSessions: 0 },
-      { maxIterationsPerSession: -1 }, { maxSessions: 1.5 }, { sessionWallMs: 0 }, { workWallMs: 0 }, { sessionWallMs: secret },
-      { sessionWallMs: 1_800_001 }, { workWallMs: 999 }]) {
+    for (const value of [null, [], secret, 7, { extra: secret },
+      { maxIterationsPerSession: -1 }, { maxIterationsPerSession: 1.5 }, { sessionWallMs: 0 }, { sessionWallMs: secret },
+      { sessionWallMs: 2_147_483_648 }]) {
       try { config(value); throw new Error("expected refusal"); }
       catch (error) {
         expect((error as Error).message).toBe("mesh jobs config: invalid work.caps");
@@ -121,18 +128,47 @@ describe("work caps (WC)", () => {
 
   test("session wall timer accepts the boundary and rejects overflow", () => {
     const max = 2_147_483_647;
-    expect(loadWorkConfig({ caps: { sessionWallMs: max, workWallMs: max + 1 } }).caps.sessionWallMs).toBe(max);
-    expect(() => loadWorkConfig({ caps: { sessionWallMs: max + 1, workWallMs: max + 1 } })).toThrow(RangeError);
+    expect(loadWorkConfig({ caps: { sessionWallMs: max } }).caps.sessionWallMs).toBe(max);
+    expect(() => loadWorkConfig({ caps: { sessionWallMs: max + 1 } })).toThrow(RangeError);
   });
 
   test("mesh config rejects session wall timer overflow as work.caps", () => {
     const max = 2_147_483_647;
-    expect(config({ sessionWallMs: max, workWallMs: max + 1 }).caps).toEqual({ sessionWallMs: max, workWallMs: max + 1 });
-    expect(() => config({ sessionWallMs: max + 1, workWallMs: max + 1 })).toThrow("mesh jobs config: invalid work.caps");
+    expect(config({ sessionWallMs: max }).caps).toEqual({ sessionWallMs: max });
+    expect(() => config({ sessionWallMs: max + 1 })).toThrow("mesh jobs config: invalid work.caps");
+  });
+
+  test("the runtime records the tree's HEAD as the session's starting baseline", async () => {
+    // The tree's own HEAD at reservation is the only honest baseline for a work without a pull request; the runtime
+    // reads it through `treeRead` and the store records it as `startHead` (#776 review).
+    const startHead = "a".repeat(40);
+    const workConfig = config();
+    const deps = {
+      store,
+      executor: {
+        ready: () => ({ ok: true as const }),
+        runSession: async () => ({ stopCause: "max_reached" as const, iterations: 1, execMs: 1, cessation: "proven" as const }),
+      },
+      github: { issue: async () => ({ title: "test", body: BODY }) },
+      workGithub: { findPullRequest: async () => null, reviews: async () => [] },
+      enqueuer: { enqueue: async () => ({ id: "j" }), confirm: async () => {} },
+      heartbeatMs: 1000,
+      treeRead: (_tree: string, args: string[]) => (args[0] === "rev-parse" ? `${startHead}\n` : ""),
+      log: () => {},
+    };
+    const { handler } = buildWorkRuntime(workConfig, deps as never);
+    await handler.run({
+      worker: "finn",
+      claim: { id: "claim-1", jobId: "job-1" } as never,
+      job: { id: "job-1", type: "start-work", target: { repo: "rfcclub/anima", kind: "issue", number: 255 }, workRef: `${WORK_ID}.${issueDigest12(BODY)}` } as never,
+      jobs: { heartbeat: async () => ({}) } as never,
+    });
+    const reserved = store.listEvents(WORK_ID).find((e) => e.kind === "session-reserved");
+    expect((reserved?.detail as { startHead?: string } | undefined)?.startHead).toBe(startHead);
   });
 
   test("stored work caps reject an overflowing session timer", () => {
-    const caps = { ...EXPECTED_DEFAULTS, sessionWallMs: 2_147_483_648, workWallMs: 2_147_483_648 };
+    const caps = { ...EXPECTED_DEFAULTS, sessionWallMs: 2_147_483_648 };
     expect(() => parseStoredCaps(JSON.stringify(caps))).toThrow(RangeError);
   });
 });

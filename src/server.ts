@@ -1223,8 +1223,26 @@ if (import.meta.main) {
         }
         const { loadMeshJobsConfig, defaultMeshJobsConfigPath: meshJobsConfigPath } = await import("./mesh-jobs/config");
         let jobWorkers = new Set<string>();
+        let budgetDecision: ReturnType<typeof import("./work/budget-mesh").createMeshBudgetDecision> | undefined;
         try {
-          jobWorkers = new Set(loadMeshJobsConfig(meshJobsConfigPath())?.workers.map((worker) => worker.agent) ?? []);
+          const jobs = loadMeshJobsConfig(meshJobsConfigPath());
+          jobWorkers = new Set(jobs?.workers.map((worker) => worker.agent) ?? []);
+          const work = jobs?.work;
+          if (work && (work.budgetOwnerMeshId || work.budgetOrchestratorMeshId)) {
+            const { budgetDecisionPolicy, createMeshBudgetDecision } = await import("./work/budget-mesh");
+            const { WorkStore } = await import("./work/store");
+            const policy = budgetDecisionPolicy({
+              owner: work.budgetOwnerMeshId, orchestrator: work.budgetOrchestratorMeshId,
+              isHosted: (sender) => agentNames.some((agent) => meshPresence.meshId(agent)?.toLowerCase() === sender),
+              isAuthor: (sender, author) => meshPresence.meshId(author)?.toLowerCase() === sender ||
+                (author === work.author ? work.authorMeshId : work.extraAuthors?.find((entry) => entry.agent === author)?.meshId) === sender,
+            });
+            budgetDecision = createMeshBudgetDecision({
+              inbox: work.enqueuer,
+              isAllowedSender: (sender) => sender === work.budgetOwnerMeshId || sender === work.budgetOrchestratorMeshId,
+              openStore: () => WorkStore.open(undefined, { budget: work.budget, budgetDecisionPolicy: policy }),
+            });
+          }
         } catch {
           // The consumer logs a bad config itself and stays off; notices then run as chat.
         }
@@ -1247,6 +1265,7 @@ if (import.meta.main) {
             log,
             // A job notice to an agent the job consumer works as is left to the consumer's claim turn.
             jobWorker: (agentName) => jobWorkers.has(agentName),
+            ...(budgetDecision ? { budgetDecision } : {}),
           }),
         });
         void mainServer.then(() => { inboxes.start(); return meshPresence.start(); }).catch((error) => log("error", "mesh presence failed to start — non-fatal", {

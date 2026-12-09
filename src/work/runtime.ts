@@ -14,7 +14,7 @@ import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
 import type { RereviewNotify } from "./rereview";
 import type { StopRecord, WorkRecord, WorkStore } from "./store";
-import { checkContinuation, createStopRecorder, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "./stops";
+import { checkContinuation, createStopRecorder, readWorkHead, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "./stops";
 
 export interface WorkRuntimeDeps {
   store: WorkStore;
@@ -31,8 +31,14 @@ export interface WorkRuntimeDeps {
   onTrustedStop?: (work: WorkRecord, stop: StopRecord) => void;
   /** Host checkpoint commit of a dirty limit stop (rfcclub/anima#682); absent keeps the old behavior. */
   checkpointCommit?: HostCheckpointCommit;
+  /**
+   * What an agent can show when its budget is spent and a session is refused (rfcclub/anima#776): the trusted handoff
+   * note of its last session, what is left in it, and the head it stopped on. Absent: the work's recorded PR head.
+   */
+  budgetEvidence?: (work: WorkRecord) => { done: string | null; left: string | null; head: string | null };
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice is sent. */
   notify?: RereviewNotify;
+  budgetNotice?: { target: string; notify: RereviewNotify };
   /**
    * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
    * to look again, and once more to tell the owner. Absent: nothing can be delivered, so no change request is ever
@@ -106,6 +112,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     },
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
     ...(deps.notify ? { notify: deps.notify } : {}),
+    ...(deps.budgetNotice ? { budgetNotice: deps.budgetNotice } : {}),
     ...(deps.busyAgents ? { busyReviewers: busyReviewerMeshIds(config, deps.busyAgents) } : {}),
     ...(deps.random ? { random: deps.random } : {}),
     now: deps.now,
@@ -124,6 +131,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     collectEvidence: (workId, options) => reconciler.collectEvidence(workId, options),
     findPublishedPr: async (repo, branch) => (await deps.workGithub.findPullRequest(repo, branch)) !== null,
     validateRevision: validateRevisionFeedback(deps.workGithub, config, deps.store),
+    ...(deps.budgetEvidence ? { budgetEvidence: deps.budgetEvidence } : {}),
     ...(deps.publishFallback ? { publishFallback: deps.publishFallback } : {}),
     ...(deps.checkpointCommit ? { checkpointCommit: deps.checkpointCommit } : {}),
     ...(deps.treeRead ? {
@@ -138,6 +146,9 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       return stop;
     } } : {}),
     ...(deps.treeRead ? { continuation: (work: WorkRecord) => checkContinuation(deps.store, work, deps.treeRead!) } : {}),
+    // The tree's own HEAD as the session starts is the baseline an automatic budget grant is proven against; without a
+    // readable tree no baseline is claimed, and a later request is treated as unproven (#776 review).
+    ...(deps.treeRead ? { readStartHead: (work: WorkRecord) => readWorkHead(deps.treeRead!, work) } : {}),
     authors: (config.extraAuthors ?? []).map((extra) => extra.agent),
     maxConcurrentWorks: config.maxConcurrentWorks,
     config: loadWorkConfig({
@@ -145,6 +156,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       externalAdapter: config.externalAdapter,
       ...(config.provider && config.model ? { provider: config.provider, model: config.model } : {}),
       ...(config.caps !== undefined ? { caps: config.caps } : {}),
+      ...(config.budget !== undefined ? { budget: config.budget } : {}),
       ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
     }),
     ...(deps.treeRead ? { read: deps.treeRead } : {}),

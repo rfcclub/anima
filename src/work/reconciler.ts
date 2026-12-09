@@ -17,7 +17,7 @@ import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
 import { checkRecoveryCheckpoint } from "./recover";
-import { LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type OutboxEntry, type WorkRecord, type WorkStore } from "./store";
+import { LEGACY_ALLOWANCE_BLOCK_REASON, LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type OutboxEntry, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 
@@ -95,6 +95,7 @@ export interface ReconcilerDeps {
   mesh: MeshEnqueuer;
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notices are sent. */
   notify?: RereviewNotify;
+  budgetNotice?: { target: string; notify: RereviewNotify };
   config: ReconcilerConfig;
   /** Read-only git on a work tree, for the checkpoint check before a blocked work is re-armed. Absent fails closed. */
   read?: TreeRead;
@@ -253,6 +254,63 @@ export class Reconciler {
     }
     await this.runOutbox();
     await this.escalateUnclaimedReviews();
+    // The automatic rule, then a notice for whatever needs a person, in the same pass: a request that shows progress
+    // is granted here and its works are runnable on the next dispatch without an operator command (rfcclub/anima#776).
+    this.evaluateBudgetRequests();
+    await this.notifyBudgetRequests();
+  }
+
+  /**
+   * The production lane's evaluation of filed budget requests (rfcclub/anima#776): every pending request the rule has
+   * not looked at is decided exactly once. The provenance is already on the request — the agent's evidence with the
+   * head it stopped on, which is what progress is read from — and a grant extends the agent's ledger, so the works
+   * that were refused only for its budget reserve a session on the next claim with no further command.
+   */
+  private evaluateBudgetRequests(): void {
+    const { store } = this.deps;
+    for (const request of store.pendingBudgetRequests()) {
+      try {
+        const decided = store.autoDecideBudgetRequest(request.requestId);
+        this.log("info", "budget request decided", { requestId: request.requestId, agent: request.agent,
+          status: decided.status, needsPerson: decided.needsPerson });
+      } catch (error) {
+        // A request that cannot be decided is left pending and listed; the works keep waiting, never blocked.
+        this.log("error", "budget request evaluation failed; left pending", { requestId: request.requestId, error: errorText(error) });
+      }
+    }
+  }
+
+  /**
+   * Tells the owner once about each budget request the automatic rule declined (rfcclub/anima#776). The works keep
+   * waiting in their non-terminal state whatever happens here: a failed send leaves the request unnotified, so the
+   * next tick tries again with the same message ID, and an owner nobody can reach never blocks the work.
+   */
+  private async notifyBudgetRequests(): Promise<void> {
+    const { store, budgetNotice } = this.deps;
+    const notify = budgetNotice?.notify ?? this.deps.notify;
+    const owner = this.deps.ownerMeshId;
+    const ownerMeshId = budgetNotice?.target ?? (typeof owner === "function" ? owner() : owner);
+    if (!notify || !ownerMeshId) return;
+    for (const request of store.budgetRequestsNeedingPerson()) {
+      try {
+        await notify({
+          target: ownerMeshId,
+          text: [
+            `${request.agent} asked for ${Math.round(request.requestedMs / 60_000)} more minutes of budget on`,
+            `${request.workId}: done ${request.evidence.done ?? "unstated"}; left ${request.evidence.left ?? "unstated"};`,
+            `head ${request.evidence.head ?? "unstated"};`,
+            // An estimate is context for the decision, never the amount asked for and never a limit (#776).
+            `estimate ${request.evidence.estimateMs ? `${Math.round(request.evidence.estimateMs / 60_000)} minutes` : "unstated"}.`,
+            `The works of ${request.agent} keep waiting until a person decides.`,
+            ...(budgetNotice ? [`Send a new Mesh message to the work-loop inbox: /work-budget grant ${request.requestId} or /work-budget refuse ${request.requestId}.`] : []),
+          ].join(" "),
+          messageId: `budget-request:${request.requestId}`,
+        });
+        store.markBudgetRequestNotified(request.requestId);
+      } catch (error) {
+        this.log("error", "budget request notice failed; will retry", { requestId: request.requestId, error: errorText(error) });
+      }
+    }
   }
 
   private async observe(work: WorkRecord): Promise<void> {
@@ -320,6 +378,15 @@ export class Reconciler {
       if (inserted) {
         store.setState(work.workId, "revising");
         store.appendEvent(work.workId, "changes-requested", { head: pr.headSha, reviews: live.map((r) => r.id) });
+      } else if (work.state === "in-review") {
+        // The revise row for this head already exists (an earlier round left it dispatched, or a lifted allowance
+        // block came back watched). A revision is due, so the work must be reservable again: `in-review` alone is not
+        // a state a session may be reserved in, and a job already queued for this head would wait for ever
+        // (rfcclub/anima#776 review).
+        store.setState(work.workId, "revising");
+        store.appendEvent(work.workId, "changes-requested", {
+          head: pr.headSha, reviews: live.map((r) => r.id), outboxKey: key,
+        });
       } else if (work.state === "revising") {
         await this.settleUnrunnableRevision(work, pr, "blocked");
       }
@@ -720,9 +787,11 @@ export class Reconciler {
    * its current head, is eligible again (rfcclub/anima#712): it gets the same one revise round per head an in-review
    * work gets, so the review is answered instead of new work starting.
    *
-   * The gates an operator recovery passes hold here unchanged: only a proven, trusted, uninterrupted limit stop
-   * with a clean tree record re-arms, and the tree must still equal that checkpoint under the work lock. A stop
-   * nobody proved, or a tree that moved since, leaves the work blocked for a person to look at.
+   * The gates an operator recovery passes hold here unchanged: only a proven, trusted, uninterrupted stop with a
+   * clean tree record re-arms, and the tree must still equal that checkpoint under the work lock. A stop nobody
+   * proved, or a tree that moved since, leaves the work blocked for a person to look at. A block only an older
+   * deployment's per-work allowance wrote accepts a normal `done` stop too: that allowance was charged when a session
+   * was *reserved*, so the session it ended had already pushed its pull request.
    */
   private async rearmBlocked(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
     const { store, github, config, read } = this.deps;
@@ -733,8 +802,14 @@ export class Reconciler {
     const reviews = await github.reviews(work.repo, pr.number);
     const reviewerLogins = [...config.reviewers.map((r) => r.login), ...(config.externalReviewers ?? [])];
     const standing = readReviews(reviews, { head: pr.headSha, authorActor, reviewerLogins }).standingChanges;
-    if (standing.length === 0) return;
-    if (!read || !this.limitCheckpoint(work)) return;
+    if (!read || !this.recoverableCheckpoint(work)) return;
+    // An allowance block on a work whose pull request is still open is not final, with or without a change request
+    // (rfcclub/anima#776): once its tree passes the recovery checks it is watched again, so the merge or a later
+    // review can finish it. Nothing is dispatched here, and a tree that fails the checks stays blocked and listed.
+    if (standing.length === 0) {
+      await this.liftLimitBlock(work, pr);
+      return;
+    }
     // The tree check reads Git; the lock keeps a supervisor from starting on the same work meanwhile. Absent lock or
     // read: nothing is proven, so nothing is re-armed.
     let lock: ReturnType<typeof acquireWorkLock>;
@@ -779,7 +854,7 @@ export class Reconciler {
       }
       const latestReviews = await github.reviews(current.repo, pr.number);
       const latestStanding = readReviews(latestReviews, { head: pr.headSha, authorActor, reviewerLogins }).standingChanges;
-      if (latestStanding.length === 0 || !this.limitCheckpoint(current) || !checkRecoveryCheckpoint({ store, read }, current, null).ok) {
+      if (latestStanding.length === 0 || !this.recoverableCheckpoint(current) || !checkRecoveryCheckpoint({ store, read }, current, null).ok) {
         throw new Error("review or checkpoint changed during re-arm");
       }
       const reviewsNow = latestStanding.map((review) => review.id);
@@ -796,6 +871,44 @@ export class Reconciler {
         blockedReason: current.blockedReason, eventSeq, outboxSnapshot, reviews: reviewsNow, operation });
     } catch (error) {
       this.log("error", "blocked work re-arm deferred", { workId: work.workId, error: errorText(error) });
+    } finally {
+      lock.release();
+    }
+  }
+
+  /**
+   * Lifts a block that only a spent per-work allowance wrote (rfcclub/anima#776), for a work whose pull request is
+   * still open and that no standing change request asks anything of. The same tree check an operator recovery and a
+   * re-arm use must pass; a tree that moved since the checkpoint leaves the work blocked with the reason recorded.
+   */
+  private async liftLimitBlock(work: WorkRecord, pr: PullRequestInfo): Promise<void> {
+    const { store, read } = this.deps;
+    if (!read) return;
+    let lock: ReturnType<typeof acquireWorkLock>;
+    try {
+      lock = acquireWorkLock(work.root);
+    } catch (error) {
+      this.log("error", "limit block lift could not take the work lock", { workId: work.workId, error: errorText(error) });
+      return;
+    }
+    if (!lock) return;
+    try {
+      const current = store.getWork(work.workId);
+      if (!current || current.state !== "blocked" || current.generation !== work.generation ||
+          current.blockedReason !== work.blockedReason || current.prHead?.toLowerCase() !== pr.headSha.toLowerCase()) return;
+      const checkpoint = checkRecoveryCheckpoint({ store, read }, current, null);
+      if (!checkpoint.ok) {
+        this.log("info", "limit block not lifted: its tree fails the recovery checks", {
+          workId: work.workId, reason: checkpoint.reason,
+        });
+        store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
+        return;
+      }
+      const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
+      store.rearmOpenPullRequest({ workId: current.workId, generation: current.generation,
+        blockedReason: current.blockedReason, eventSeq });
+    } catch (error) {
+      this.log("error", "limit block lift deferred", { workId: work.workId, error: errorText(error) });
     } finally {
       lock.release();
     }
@@ -876,9 +989,37 @@ export class Reconciler {
     const { store } = this.deps;
     const session = store.latestEndedSession(work.workId);
     const stop = session && store.getStop(session.sessionId);
-    return Boolean(session && stop && stop.trusted && stop.cessation === "proven" && !stop.interrupted &&
-      stop.status.trim() === "" && stop.stopCause === session.stopCause &&
+    return Boolean(session && stop && this.provenStop(session, stop) &&
       (session.stopCause === "deadline" || session.stopCause === "max_reached"));
+  }
+
+  /**
+   * The same proof without the limit-stop part. A work blocked by the per-work allowance an older deployment carried
+   * reached that block when a session was *reserved*, so its last session may have ended normally (`done`) with its
+   * pull request already pushed (rfcclub/anima#776). Only a trusted, proven, uninterrupted stop with an empty status
+   * still qualifies: an unproven or untrusted session stop never re-arms a work.
+   */
+  private provenCheckpoint(work: WorkRecord): boolean {
+    const { store } = this.deps;
+    const session = store.latestEndedSession(work.workId);
+    const stop = session && store.getStop(session.sessionId);
+    return Boolean(session && stop && this.provenStop(session, stop));
+  }
+
+  /** What both checkpoint proofs share: a stop that is trusted, proven, uninterrupted and says the tree is clean. */
+  private provenStop(session: SessionRecord, stop: StopRecord): boolean {
+    return stop.trusted && stop.cessation === "proven" && !stop.interrupted &&
+      stop.status.trim() === "" && stop.stopCause === session.stopCause;
+  }
+
+  /**
+   * Whether this work's block may be recovered behind the tree checks at all. A lane limit needs the limit stop it
+   * was written for; a block only an older per-work allowance wrote accepts any proven stop, because it ended a work
+   * whose last session had already finished what it was doing. Every other block is not recoverable here.
+   */
+  private recoverableCheckpoint(work: WorkRecord): boolean {
+    if (this.limitCheckpoint(work)) return true;
+    return LEGACY_ALLOWANCE_BLOCK_REASON.test(work.blockedReason ?? "") && this.provenCheckpoint(work);
   }
 
   private queueReview(work: WorkRecord, number: number, head: string): void {

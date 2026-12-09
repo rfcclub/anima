@@ -45,7 +45,7 @@ export function WorkPage() {
                 {d.prLink && <a href={d.prLink.url} className="text-sm underline" target="_blank" rel="noreferrer">{d.prLink.label}</a>}
               </div>
               {d.blockedLine && <p className="mt-1 text-sm">{d.blockedLine}</p>}
-              <p className="mt-1 text-sm">{d.capsLine}</p>
+              <p className="mt-1 text-sm">{d.usageLine}</p>
               <p className="mt-1 text-sm">{d.progressLine}</p>
             </li>
           );

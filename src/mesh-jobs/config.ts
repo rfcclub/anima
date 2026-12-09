@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { loadWorkConfig, type WorkCaps } from "../work/config";
+import { loadWorkConfig, type BudgetConfig, type WorkCaps } from "../work/config";
 
 /** One ANIMA agent. It works as its mesh ID, with the credential of its current enrollment (rfcclub/anima#103). */
 export interface MeshJobsWorker {
@@ -36,6 +36,8 @@ export interface MeshJobsWorkConfig {
   silentToolRepairs?: boolean;
   /** Optional limits for new works; omitted limits use the work defaults. */
   caps?: Partial<WorkCaps>;
+  /** The budget granted to each agent (rfcclub/anima#776); omitted values use the work defaults. */
+  budget?: Partial<BudgetConfig>;
   /** The GitHub login the author's pull requests and reviews carry. */
   authorActor: string;
   authorMeshId: string;
@@ -79,6 +81,9 @@ export interface MeshJobsWorkConfig {
    * Absent: the reconciler logs one error instead and nobody is told.
    */
   ownerMeshId?: string;
+  /** Dedicated, independently controlled Mesh installations authorized for manual budget decisions. */
+  budgetOwnerMeshId?: string;
+  budgetOrchestratorMeshId?: string;
   /** How long a lane review job may sit unclaimed before one other reviewer is offered it. Defaults to 15 minutes. */
   rereviewFirstDeadlineMs?: number;
   /** How long the offer may sit unclaimed before the owner is told once. Defaults to 45 minutes. */
@@ -181,7 +186,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "silentToolRepairs", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs", "maxOpenReviewsPerReviewer", "maxReviewersPerPr", "outsidePoolReviewers"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "budget", "externalAdapter", "hostPublish", "silentToolRepairs", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs", "maxOpenReviewsPerReviewer", "maxReviewersPerPr", "outsidePoolReviewers"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -302,6 +307,16 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
       fail("caps");
     }
   }
+  let budget: Partial<BudgetConfig> | undefined;
+  if (raw.budget !== undefined) {
+    if (typeof raw.budget !== "object" || raw.budget === null || Array.isArray(raw.budget)) fail("budget");
+    budget = raw.budget as Partial<BudgetConfig>;
+    try {
+      loadWorkConfig({ budget });
+    } catch {
+      fail("budget");
+    }
+  }
   const authorActor = text("authorActor");
   const authorMeshId = meshId("authorMeshId");
   const enqueuer = name("enqueuer");
@@ -371,16 +386,29 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const localPath = cloneUrl.startsWith("/") && !cloneUrl.split("/").includes("..") && !/["\\\n\r\0]/.test(cloneUrl);
   if (!(cloneUrl.startsWith("https://") || localPath) || !cloneUrl.includes("{repo}")) fail("cloneUrl");
 
+  const decisionPrincipal = (field: "budgetOwnerMeshId" | "budgetOrchestratorMeshId") => {
+    if (raw[field] === undefined) return undefined;
+    const value = meshId(field);
+    if (!/^[a-z0-9][a-z0-9_-]*-[a-z0-9_-]+@[a-z0-9_-]+$/.test(value) ||
+        [authorMeshId, ...extraAuthors.map((entry) => entry.meshId), ...reviewers.map((entry) => entry.meshId)].includes(value)) fail(field);
+    return value;
+  };
+  const budgetOwnerMeshId = decisionPrincipal("budgetOwnerMeshId");
+  const budgetOrchestratorMeshId = decisionPrincipal("budgetOrchestratorMeshId");
+  if (budgetOwnerMeshId && budgetOwnerMeshId === budgetOrchestratorMeshId) fail("budgetOrchestratorMeshId");
+
   const silentToolRepairs = raw.silentToolRepairs === undefined ? false : raw.silentToolRepairs;
   if (typeof silentToolRepairs !== "boolean") fail("silentToolRepairs");
   const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}),
+    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}),
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl, staleChangeRequestMs,
     ...(maxOpenReviewsPerReviewer !== undefined ? { maxOpenReviewsPerReviewer } : {}),
     ...(maxReviewersPerPr !== undefined ? { maxReviewersPerPr } : {}),
     ...(outsidePoolReviewers.length > 0 ? { outsidePoolReviewers } : {}),
     ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
+    ...(budgetOwnerMeshId ? { budgetOwnerMeshId } : {}),
+    ...(budgetOrchestratorMeshId ? { budgetOrchestratorMeshId } : {}),
     rereviewFirstDeadlineMs: ms("rereviewFirstDeadlineMs", 15 * 60_000, 60_000),
     rereviewSecondDeadlineMs: ms("rereviewSecondDeadlineMs", 45 * 60_000, 120_000),
     releaseBackoffMs: ms("releaseBackoffMs", 30_000, 5_000),
