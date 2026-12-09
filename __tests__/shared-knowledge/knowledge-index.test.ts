@@ -256,11 +256,42 @@ describe("an empty source is visible, not silent", () => {
   });
 });
 
+describe("a source that disappears stops being advertised", () => {
+  test("a removed source directory leaves the catalog on the next refresh", () => {
+    mkdirSync(join(root, "hive-digests"), { recursive: true });
+    write("hive-digests/notes.md", "Digest about the lantern protocol.");
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const now = new Date("2026-02-15T00:00:00.000Z");
+    expect(knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 30 }).map((entry) => entry.source))
+      .toEqual(["familia", "hive", "hive-digests", "notes"]);
+
+    // The whole source directory is gone: the catalog must not keep telling
+    // agents to query a `kind` that no longer exists.
+    rmSync(join(root, "hive-digests"), { recursive: true, force: true });
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    expect(knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 30 }).map((entry) => entry.source))
+      .toEqual(["familia", "hive", "notes"]);
+    expect(queryKnowledge({ index: indexPath(), query: "lantern protocol", kind: "hive-digests" })).toEqual([]);
+  });
+
+  test("an entirely absent shared directory keeps the last catalog instead of emptying it", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const now = new Date("2026-02-15T00:00:00.000Z");
+    const before = knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 30 });
+    expect(before.map((entry) => entry.source)).toEqual(["familia", "hive", "notes"]);
+
+    // An unmounted tree is not evidence that every source was deleted.
+    rmSync(root, { recursive: true, force: true });
+    expect(refreshKnowledgeIndex({ root, index: indexPath() })).toEqual({ indexed: 0, updated: 0, removed: 0, unchanged: 0 });
+    expect(knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 30 })).toEqual(before);
+  });
+});
+
 describe("local-only defaults", () => {
   test("the index lives under ANIMA_HOME, never inside the shared tree or a repository", () => {
-    expect(defaultKnowledgeIndexPath({ ANIMA_HOME: "/home/agent/.anima" }))
-      .toBe("/home/agent/.anima/shared-knowledge/index.db");
-    expect(defaultKnowledgeIndexPath({ ANIMA_HOME: "/home/agent/.anima", ANIMA_KNOWLEDGE_INDEX: "/var/index.db" }))
+    expect(defaultKnowledgeIndexPath({ ANIMA_HOME: "/home/user/.anima" }))
+      .toBe("/home/user/.anima/shared-knowledge/index.db");
+    expect(defaultKnowledgeIndexPath({ ANIMA_HOME: "/home/user/.anima", ANIMA_KNOWLEDGE_INDEX: "/var/index.db" }))
       .toBe("/var/index.db");
   });
 

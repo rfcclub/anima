@@ -293,7 +293,16 @@ export function refreshKnowledgeIndex(input: { root: string; index: string }): K
       "ON CONFLICT(source) DO UPDATE SET last_seen_ms = excluded.last_seen_ms",
     );
     const walked = walkDocuments(input.root);
+    const seenSources = new Set(walked.sources);
     for (const source of walked.sources) recordSource.run(source, Date.now());
+    // A source directory that is gone is forgotten: the catalog must not keep
+    // telling agents to query a `kind` that no longer exists. A host whose shared
+    // directory is absent returns before this point, so an unmounted tree keeps
+    // the last catalog instead of emptying it.
+    const forgetSource = db.prepare("DELETE FROM knowledge_sources WHERE source = ?");
+    for (const source of db.prepare("SELECT source FROM knowledge_sources").all() as Array<{ source: string }>) {
+      if (!seenSources.has(source.source)) forgetSource.run(source.source);
+    }
 
     const present = new Set<string>();
     db.transaction(() => {

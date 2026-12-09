@@ -66,7 +66,7 @@ state databases and backups are deliberately not indexed.
 - notes: 84 documents, newest 2026-02-11
 ```
 
-A source whose newest document is older than `staleAfterDays` (default 30) is flagged stale, so an empty or stale source is visible instead of silent. Directories that hold only machine output appear with `0 documents`.
+A source whose newest document is older than `staleAfterDays` (default 30) is flagged stale, so an empty or stale source is visible instead of silent. Directories that hold only machine output appear with `0 documents`. A source directory that disappears is forgotten on the next refresh, so the catalog never keeps advertising a `kind` that no longer exists; a host whose shared directory is entirely absent (an unmounted tree) keeps its last catalog rather than emptying it.
 
 The catalog is volatile, so it is appended after the prompt's cache boundary and never perturbs the static prefix hash.
 
