@@ -129,7 +129,7 @@ export async function rotateTalkSession(options: RotateTalkSessionOptions): Prom
     // handler summarizes is the one the claim was fenced on, and it cannot grow while it runs.
     if (onEnd) {
       try {
-        await onEnd(open.id, agent);
+        await withClaimRenewal(store, open.id, token, claimStaleMs, () => onEnd(open.id, agent));
       } catch (err) {
         // The summary failed, but the bounded context is still what the next call wants.
         log?.("error", "talk session end handler failed; rotating anyway", {
@@ -150,11 +150,38 @@ export async function rotateTalkSession(options: RotateTalkSessionOptions): Prom
     throw err;
   }
 
-  const session = createTalkSession(store, agent);
+  // A talk that gave up waiting may already have opened the successor; adopting it keeps its turn
+  // on the session later talks use instead of stranding it on a duplicate.
+  const session = store.openTalkSuccessor(agent, open.id);
   log?.("info", "talk session rotated", {
     agent, reason, previousSessionId: open.id, sessionId: session.id, turns, ageMs: age,
   });
   return { session, rotated: true, reason, previousSessionId: open.id };
+}
+
+/**
+ * Run the end handler while keeping the rotation claim fresh (#631). The handler can outlive the
+ * stale window (a slow summary provider); a live handler must not have its claim taken over,
+ * because the summary's check-then-write is not atomic and two handlers would both write. A dead
+ * rotator stops renewing and its claim still goes stale.
+ */
+async function withClaimRenewal(
+  store: SessionStore,
+  sessionId: string,
+  token: string,
+  claimStaleMs: number,
+  run: () => Promise<void>,
+): Promise<void> {
+  // Renew well inside the stale window so a hiccup does not hand the claim away mid-summary.
+  const interval = Math.max(10, Math.floor(claimStaleMs / 3));
+  const timer = setInterval(() => {
+    store.renewSessionRotation(sessionId, token);
+  }, interval);
+  try {
+    await run();
+  } finally {
+    clearInterval(timer);
+  }
 }
 
 /**
@@ -171,6 +198,10 @@ async function waitForRotation(
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
     await sleep(25);
+    // A successor can appear before the winner ends the old session (a talk that stopped waiting
+    // opened one): adopt it rather than waiting out the whole claim.
+    const successor = store.getLatestSession(agent, "talk");
+    if (successor && !successor.ended && successor.id !== sessionId) return successor;
     const current = store.getSession(sessionId);
     if (!current) return null;
     if (current.ended) {
