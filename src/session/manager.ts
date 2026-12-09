@@ -170,7 +170,9 @@ export class SessionManager {
     const deadline = Date.now() + timeoutMs;
     while (this.pendingEnds.size > 0) {
       const settled = await Promise.race([
-        Promise.all([...this.pendingEnds]).then(() => true),
+        // allSettled, not all: a tracked write whose own error boundary failed
+        // must not make drain() throw instead of reporting an unsettled drain.
+        Promise.allSettled([...this.pendingEnds]).then(() => true),
         Bun.sleep(Math.max(0, deadline - Date.now())).then(() => false),
       ]);
       if (!settled) return false;

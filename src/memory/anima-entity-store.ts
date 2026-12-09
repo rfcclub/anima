@@ -403,6 +403,10 @@ export class AnimaEntityStore {
    * outage) leaves the neuron unreachable by vector search; this is the
    * backfill that repairs those neurons. FTS recall is unaffected.
    *
+   * A failed row is logged and skipped rather than thrown: this pass is the
+   * repair job, so one transient provider failure must not abandon the neurons
+   * behind it. They keep their missing embedding and are retried next pass.
+   *
    * This runs unattended, long after the memory was written, so each row goes
    * through `embeddingEgressDecision` before its content leaves the process:
    * a locked scope (column or legacy metadata marker) or an explicit
@@ -457,8 +461,16 @@ export class AnimaEntityStore {
           | { content: string }
           | undefined;
         if (!content) continue;
+        // One failed row (rate limit, provider outage) must not abandon the
+        // rest of the pass: log it and move on. The neuron keeps no embedding,
+        // so the next pass picks it up again.
+        try {
+          await this.storeEmbedding(row.id, content.content);
+        } catch (err) {
+          console.error(`[anima-entity-store] embedding backfill failed for neuron ${row.id}:`, err);
+          continue;
+        }
         // storeEmbedding reports success by leaving a row in `embeddings`.
-        await this.storeEmbedding(row.id, content.content);
         if (this.getEmbedding(row.id) !== null) filled.push(row.id);
       }
     }
@@ -840,18 +852,19 @@ export class AnimaEntityStore {
   /*  Internal — Embedding storage                                       */
   /* ------------------------------------------------------------------ */
 
+  /**
+   * Embed `text` and store it. Throws on a provider or write failure so the
+   * caller decides: `scheduleEmbedding` logs and drops it (a later backfill
+   * repairs the neuron), `backfillEmbeddings` logs and continues the pass.
+   */
   private async storeEmbedding(neuronId: string, text: string): Promise<void> {
-    try {
-      const values = await this.generateEmbedding(text);
-      const f32 = new Float32Array(values);
-      const buf = Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
+    const values = await this.generateEmbedding(text);
+    const f32 = new Float32Array(values);
+    const buf = Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
 
-      this.stmt(
-        "INSERT OR REPLACE INTO embeddings (neuron_id, embedding, model) VALUES (?, ?, ?)",
-      ).run(neuronId, buf, EMBEDDING_MODEL);
-    } catch {
-      // Graceful fallback
-    }
+    this.stmt(
+      "INSERT OR REPLACE INTO embeddings (neuron_id, embedding, model) VALUES (?, ?, ?)",
+    ).run(neuronId, buf, EMBEDDING_MODEL);
   }
 
   /* ------------------------------------------------------------------ */

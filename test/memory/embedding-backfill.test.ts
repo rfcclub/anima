@@ -75,3 +75,35 @@ describe("embedding backfill", () => {
     expect(store.getEmbedding(id)).toBeNull();
   });
 });
+
+describe("backfill survives a provider failure on one neuron", () => {
+  test("a transient failure does not abort the pass and is reported", async () => {
+    const double = withEmbeddings(store);
+    double.embeddingsAvailable = false;
+
+    const firstId = store.addNeuron("fact", "a neuron the provider will refuse");
+    const secondId = store.addNeuron("fact", "a neuron the provider will accept");
+
+    const errors: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+    try {
+      double.embeddingsAvailable = true;
+      double.generateEmbedding = async (text: string) => {
+        if (text.includes("refuse")) throw new Error("rate limited");
+        return [0.7, 0.8, 0.9];
+      };
+
+      // One failed call must not abandon the rest of the pass: the second
+      // neuron would otherwise stay unreachable by vector search forever.
+      const filled = await store.backfillEmbeddings();
+
+      expect(filled).toEqual([secondId]);
+      expect(store.getEmbedding(firstId)).toBeNull();
+      expect(store.getEmbedding(secondId)).not.toBeNull();
+      expect(errors.some((line) => line.includes(firstId))).toBe(true);
+    } finally {
+      console.error = original;
+    }
+  });
+});

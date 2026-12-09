@@ -79,3 +79,26 @@ describe("closeOpenSessions exposes the pending end writes", () => {
     expect(done.sort()).toEqual(["bruno", "eli"]);
   });
 });
+
+describe("SessionManager.drain tolerates a misbehaving tracked promise", () => {
+  test("drain() returns instead of throwing when a tracked write rejects", async () => {
+    const store = makeStore();
+    const manager = new SessionManager({ store });
+    manager.openSession("bruno", "ui");
+
+    // A handler whose own error boundary is broken: `.catch()` hands back a
+    // rejected promise instead of a swallowed one. The drain must still
+    // settle (Promise.all would reject here and throw out of drain).
+    const broken = {
+      then: (onFulfilled: () => void) => Promise.resolve().then(onFulfilled),
+      catch: () => Promise.reject(new Error("handler error boundary failed")),
+    };
+    const misbehaving = new SessionManager({
+      store,
+      onEnd: (() => broken) as unknown as () => Promise<void>,
+    });
+    misbehaving.closeSession("bruno", "ui");
+
+    expect(await misbehaving.drain(1_000)).toBe(true);
+  });
+});
