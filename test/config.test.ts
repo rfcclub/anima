@@ -13,7 +13,6 @@ policy:
   readOnlyRoots: ["/home/user/work/anima/rooms/cleo/mount"]
 session:
   defaultMode: edit
-  idleTimeoutMs: 300000
   maxTokens: 4096
 boot:
   gene: SOUL.md
@@ -34,6 +33,20 @@ test("loadRoomConfig should parse valid YAML", () => {
   expect(config.boot.gene).toBe("SOUL.md");
   expect(config.boot.sessionContext).toEqual([{ path: "AGENTS.md" }]);
   expect(config.boot.additional).toContain("banter.md");
+});
+
+test("loadRoomConfig ignores the retired idle timeout without changing post-dream reset settings", () => {
+  const current = validConfig.replace(
+    "  maxTokens: 4096",
+    "  maxTokens: 4096\n  resetAfterDream: false\n  resetIdleMs: 900000",
+  );
+  const legacy = current.replace("  resetAfterDream:", "  idleTimeoutMs: 300000\n  resetAfterDream:");
+  const config = loadRoomConfig(current).session;
+
+  expect(loadRoomConfig(legacy).session).toEqual(config);
+  expect(config).not.toHaveProperty("idleTimeoutMs");
+  expect(config.resetAfterDream).toBe(false);
+  expect(config.resetIdleMs).toBe(900000);
 });
 
 test("loadRoomConfig should parse custom compact threshold", () => {
@@ -76,7 +89,6 @@ policy:
   readOnlyRoots: ["/home/user/work/anima/rooms/cleo/mount"]
 session:
   defaultMode: edit
-  idleTimeoutMs: 300000
   maxTokens: 4096
 boot:
   additional: ["banter.md"]
