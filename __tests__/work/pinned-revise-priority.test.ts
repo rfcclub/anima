@@ -153,6 +153,13 @@ describe("pinned revise priority above HIGH_PRIORITY backlog", () => {
     expect(first?.target.number).toBe(502);
     expect(first?.priority).toBeGreaterThan(HIGH_PRIORITY);
 
+    // The job the reconciler built itself outranks the job buildStartWorkJob builds (rfcclub/anima#654).
+    const built = queue.jobs.find((job) => job.type === "revise" && job.target.number === 501);
+    const startWorkPriority = Number(buildStartWorkJob({
+      repo: "rfcclub/anima", issue: 1, digest: issueDigest("x"), authorMeshId: "europa@anima", now: 0,
+    }).priority);
+    expect(built!.priority).toBeGreaterThan(startWorkPriority);
+
     // Claim 2: plain pinned revise (#501) STILL beats all 210 HIGH_PRIORITY start-work jobs.
     const second = queue.claim("europa@anima");
     expect(second?.type).toBe("revise");
