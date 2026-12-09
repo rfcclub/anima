@@ -4,7 +4,7 @@
   "concern": "verification",
   "module": {
     "path": "src/harness-evolution/candidates/pre-stop-verify.ts",
-    "digest": "sha256:b50e18d3006fdd91f63bd2723d4229a314aeb046b83f3c3c272729bf7a0a1c36"
+    "digest": "sha256:9a0089163d5bd87ea7431d8ddeba0fcca0ef278a2f91bc6d3fd0c23e8102ac09"
   },
   "baseline": {
     "version": "harness-baseline-1",

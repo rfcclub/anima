@@ -19,6 +19,7 @@ import {
   ManifestError,
   manifestDigest,
   moduleDigest,
+  insideTrustedRegistry,
   parseCandidateManifest,
   PROTECTED_PATHS,
   type HarnessCandidateManifest,
@@ -129,6 +130,14 @@ describe("candidate manifest", () => {
     expect(canonicalJson([ { b: 1, a: 2 } ])).toBe('[{"a":2,"b":1}]');
     // Key order in, canonical bytes out: this is what makes two equal records byte-identical evidence.
     expect(canonicalJson({ b: { y: 1, x: 2 }, a: 0 })).toBe(canonicalJson({ a: 0, b: { x: 2, y: 1 } }));
+  });
+
+  test("the registry helper resolves `..` instead of trusting the string", () => {
+    // Callers pass a directory, not a manifest field: a traversal segment would make a plain prefix test say
+    // "inside" for a path that escapes the registry.
+    expect(insideTrustedRegistry("src/harness-evolution/candidates/")).toBe(true);
+    expect(insideTrustedRegistry("src/harness-evolution/candidates/../../../src/agents/")).toBe(false);
+    expect(insideTrustedRegistry("harness-candidates/x/../../src/work/")).toBe(false);
   });
 
   test("a module path outside the declared scope is refused, not silently widened", () => {
@@ -404,6 +413,12 @@ describe("negative tests", () => {
     // A factory returning something that is not a hook set fails the same way.
     const nothing = (() => null) as unknown as () => HarnessHooks;
     expect(evaluate({ hooks: nothing }).reasons).toContain("hook_failure");
+    // An array is an object, but it is not a hook set: it must not slip through as an empty candidate.
+    for (const arrayish of [() => [], () => [{}]]) {
+      const bundle = evaluate({ hooks: arrayish as unknown as () => HarnessHooks });
+      expect(bundle.accepted).toBe(false);
+      expect(bundle.reasons).toContain("hook_failure");
+    }
   });
 
   test("a stop signal whose reason contains `>` still stops the run", () => {
@@ -427,6 +442,31 @@ describe("negative tests", () => {
     const run = driveFixture(suite.fixtures[0]!, BASELINE_HOOKS, budget);
     expect(run.stopReason).toBe("done");
     expect(run.turns).toBe(2);
+  });
+
+  test("an empty single-quoted reason is refused by the pre-stop gate", () => {
+    // The driver's `DONE` parser accepts both quote styles, so the gate must see `reason=''` as empty too. A gate
+    // that only scanned double quotes would let this stop through once verification had run.
+    const budget = parseCandidateManifest(manifest()).budget;
+    const text = "<DONE reason='' />";
+    const suite = parseFixtureSuite({
+      version: SUITE_VERSION,
+      fixtures: [{
+        id: "dev-empty-single-quoted-reason",
+        split: "development",
+        goal: "Verify, then stop stating a reason.",
+        verifyTool: "bash",
+        turns: [
+          { text: "Verifying.", tools: [{ name: "bash", args: "{}", output: "ok", ok: true }], tokens: 100, latencyMs: 10 },
+          { text, tokens: 100, latencyMs: 10 },
+          { text: '<DONE reason="fixed" />', tokens: 100, latencyMs: 10 },
+        ],
+      }],
+    });
+    const run = driveFixture(suite.fixtures[0]!, preStopVerifyHooks(), budget);
+    // The empty-reason stop was refused once, so the run ends on the later, reasoned stop after more turns.
+    expect(run.stopReason).toBe("done");
+    expect(run.turns).toBe(3);
   });
 
   test("a hook cannot rewrite the driver's record: the context is frozen", () => {

@@ -180,6 +180,20 @@ const hooksFor = (hooks: HarnessHooks | (() => HarnessHooks)): HarnessHooks =>
   typeof hooks === "function" ? hooks() : hooks;
 
 /**
+ * Is this object a hook set? An array is not: it is an object by `typeof`, but it carries no hook, so it must not
+ * pass as an empty candidate that silently behaves like the baseline. Every declared hook must be a function and no
+ * other key may appear, so a typo (`beforeStop:` misspelt) is a candidate bug rather than a quiet no-op.
+ */
+export function isHookSet(value: unknown): value is HarnessHooks {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  for (const key of Reflect.ownKeys(value)) {
+    if (key !== "beforeTurn" && key !== "beforeStop") return false;
+    if (typeof (value as Record<string, unknown>)[key as string] !== "function") return false;
+  }
+  return true;
+}
+
+/**
  * A run that never started because the candidate could not hand over its hooks: the candidate's own code failed, so
  * the run is a `hook_failure` rather than an evaluator crash. Nothing ran, so nothing was spent and nothing verified.
  */
@@ -218,10 +232,10 @@ function runSide(
       const reason = error instanceof Error ? error.message : String(error);
       return factoryFailure(fixture, `createHooks threw: ${reason}`);
     }
-    if (resolved === null || typeof resolved !== "object") {
+    if (!isHookSet(resolved)) {
       return factoryFailure(fixture, "createHooks returned something that is not a hook set");
     }
-    return driveFixture(fixture, resolved as HarnessHooks, budget);
+    return driveFixture(fixture, resolved, budget);
   });
 }
 

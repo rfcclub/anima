@@ -49,9 +49,30 @@ export const EVALUATOR_PATHS = [
  */
 export const TRUSTED_REGISTRY = ["harness-candidates/", "src/harness-evolution/candidates/"] as const;
 
+/**
+ * Collapse `.` and `..` segments of a repo-relative path. A caller passes a directory that may have come from the
+ * filesystem or from a link target, not only from a manifest field, so a prefix test on the raw string would call
+ * `src/harness-evolution/candidates/../../../src/agents/` "inside the registry". Resolution is purely textual (no
+ * filesystem access) and a path that climbs above the repository root is not inside anything.
+ */
+function resolveSegments(path: string): string | null {
+  const segments: string[] = [];
+  for (const segment of path.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (segments.length === 0) return null;
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+  return segments.join("/");
+}
+
 /** True when the candidate directory itself lies in the reviewed registry. */
 export function insideTrustedRegistry(dir: string): boolean {
-  const normalised = dir.replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+  const normalised = resolveSegments(dir.replace(/^(\.\/)+/, "").replace(/\/+$/, ""));
+  if (normalised === null) return false;
   return TRUSTED_REGISTRY.some((root) => inside(normalised, root.replace(/\/+$/, "")));
 }
 

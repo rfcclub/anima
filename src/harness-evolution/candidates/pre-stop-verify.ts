@@ -16,7 +16,11 @@
 
 import type { HarnessHooks, StopAdvice, TurnAdvice } from "../simulate";
 
-const EMPTY_REASON = /reason=\s*"\s*"/i;
+/**
+ * A stop that states no reason. The driver's `DONE` parser accepts both quote styles, so the gate must too: a gate
+ * that only scanned double quotes would let `<DONE reason='' />` through once verification had run.
+ */
+const EMPTY_REASON = /reason\s*=\s*(?:"\s*"|'\s*')/i;
 
 export function preStopVerifyHooks(): HarnessHooks {
   return {
