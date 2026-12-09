@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -377,5 +378,136 @@ describe("preview and isolation", () => {
 
     expect(report.turns).toBe(1);
     expect(report.failures).toEqual([{ kind: "sessions", store: "broken.db", error: "database is locked" }]);
+  });
+});
+
+describe("pre-migration databases", () => {
+  /**
+   * The schema as it shipped before this change: `turns` has `deleted` but no `deleted_at`,
+   * and the branch/shared tables exist. This is what an existing sessions.db looks like
+   * before the upgrade has run.
+   */
+  function createPreMigrationSessionsDb(path: string): void {
+    const db = new Database(path);
+    try {
+      db.exec(`
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, agent TEXT NOT NULL, channel TEXT NOT NULL, started TEXT NOT NULL, ended TEXT);
+        CREATE TABLE turns (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+          content TEXT NOT NULL,
+          ts TEXT NOT NULL,
+          deleted INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE branches (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          parent_branch_id INTEGER REFERENCES branches(id),
+          fork_from_turn_id INTEGER REFERENCES turns(id),
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(session_id, name)
+        );
+        CREATE TABLE shared_conversations (
+          session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+          kind TEXT NOT NULL,
+          place_id TEXT NOT NULL,
+          meeting_id TEXT UNIQUE,
+          visibility TEXT NOT NULL,
+          reader_ids TEXT NOT NULL,
+          closed_at TEXT,
+          vacancy_version INTEGER NOT NULL DEFAULT 0,
+          UNIQUE(session_id, place_id)
+        );
+        CREATE TABLE shared_utterances (
+          turn_id INTEGER PRIMARY KEY REFERENCES turns(id),
+          conversation_id TEXT NOT NULL REFERENCES shared_conversations(session_id),
+          utterance_key TEXT NOT NULL UNIQUE,
+          request_id TEXT NOT NULL,
+          speaker_id TEXT NOT NULL,
+          source TEXT NOT NULL,
+          source_id TEXT,
+          meeting_id TEXT,
+          public_payload TEXT
+        );
+      `);
+      db.run("INSERT INTO sessions VALUES ('s1', 'jade', 'ui', '2020-01-01T00:00:00Z', NULL)");
+      db.run("INSERT INTO turns (session_id, role, content, ts, deleted) VALUES ('s1', 'user', 'gone', '2020-01-01T00:00:00Z', 1)");
+    } finally {
+      db.close();
+    }
+  }
+
+  function columnsOf(path: string, table: string): string[] {
+    const db = new Database(path, { readonly: true });
+    try {
+      return (db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name);
+    } finally {
+      db.close();
+    }
+  }
+
+  test("the read-only preview reports zero candidates instead of failing on a missing deleted_at", () => {
+    const path = join(dir, "legacy-sessions.db");
+    createPreMigrationSessionsDb(path);
+    sessions.close();
+
+    const readOnly = SessionStore.openReadOnly(path);
+    try {
+      // Legacy tombstones have no recorded deletion time: held, not purged.
+      expect(readOnly.countDeletedTurns(daysAgo(NOW, 30))).toBe(0);
+      const preview = previewMemoryRetention({ sessionStores: [readOnly], memoryStores: [], now: NOW });
+      expect(preview).toEqual({ turns: 0, neurons: 0, embeddings: 0, failures: [] });
+    } finally {
+      readOnly.close();
+    }
+    // The preview did not migrate the database it inspected.
+    expect(columnsOf(path, "turns")).not.toContain("deleted_at");
+  });
+
+  test("apply on the same database migrates first, then agrees with the preview: nothing to purge", () => {
+    const path = join(dir, "legacy-apply.db");
+    createPreMigrationSessionsDb(path);
+
+    const writable = new SessionStore(path);
+    try {
+      // The upgrade records a migration-time tombstone, so a legacy row waits out its grace period
+      // instead of expiring on the first sweep after the upgrade.
+      expect(writable.countDeletedTurns(daysAgo(NOW, 30))).toBe(0);
+      expect(writable.purgeDeletedTurns(daysAgo(NOW, 30))).toBe(0);
+    } finally {
+      writable.close();
+    }
+    expect(columnsOf(path, "turns")).toContain("deleted_at");
+  });
+
+  test("a database older still, without the tombstone or reference tables, previews without failing", () => {
+    // Predates soft delete entirely: no `deleted`, no `deleted_at`, no branches/shared tables.
+    const path = join(dir, "ancient-sessions.db");
+    const db = new Database(path);
+    try {
+      db.exec(`
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, agent TEXT NOT NULL, channel TEXT NOT NULL, started TEXT NOT NULL, ended TEXT);
+        CREATE TABLE turns (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          role TEXT NOT NULL,
+          content TEXT NOT NULL,
+          ts TEXT NOT NULL
+        );
+      `);
+      db.run("INSERT INTO turns (session_id, role, content, ts) VALUES ('s1', 'user', 'gone', '2020-01-01T00:00:00Z')");
+    } finally {
+      db.close();
+    }
+
+    const readOnly = SessionStore.openReadOnly(path);
+    try {
+      expect(readOnly.countDeletedTurns(daysAgo(NOW, 30))).toBe(0);
+    } finally {
+      readOnly.close();
+    }
+    expect(columnsOf(path, "turns")).not.toContain("deleted_at");
   });
 });

@@ -825,6 +825,11 @@ export class SessionStore {
     this.db.run("DELETE FROM turns WHERE session_id = ?", [sessionId]);
   }
 
+  /** Whether `turns` has `name`; a read-only preview must not migrate the table to find out. */
+  private hasTurnColumn(name: string): boolean {
+    return (this.db.query("PRAGMA table_info(turns)").all() as Array<{ name: string }>).some((column) => column.name === name);
+  }
+
   /**
    * Soft-deleted turns whose tombstone is older than `cutoffIso` and that nothing still
    * references. The one predicate behind both the preview and the purge, so a dry run cannot
@@ -849,6 +854,12 @@ export class SessionStore {
 
   /** How many turns `purgeDeletedTurns` would hard-delete, without deleting them. */
   countDeletedTurns(cutoffIso: string): number {
+    // A read-only preview skips the migration, so a database written before these columns
+    // existed still has no such column. Its tombstones carry no deletion time (`deleted_at`),
+    // which the purge predicate already reads as "not yet purgeable", and without `deleted`
+    // there are no tombstones at all: report zero rather than fail, and leave the upgrade to
+    // the apply path, which migrates before querying.
+    if (!this.hasTurnColumn("deleted") || !this.hasTurnColumn("deleted_at")) return 0;
     const row = this.db
       .query(`SELECT COUNT(*) AS c FROM (${this.purgeableTurnIds(cutoffIso)})`)
       .get(cutoffIso) as { c: number };
