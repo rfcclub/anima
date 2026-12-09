@@ -20,6 +20,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
   closeSync,
+  constants,
   existsSync,
   fstatSync,
   mkdirSync,
@@ -27,6 +28,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  statSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, sep } from "node:path";
@@ -233,13 +235,39 @@ export function isWithinKnowledgeRoot(realRoot: string, realFile: string): boole
 }
 
 /**
+ * The path the kernel itself gives an open descriptor, or null when the platform
+ * has no descriptor filesystem. Unlike resolving a path again, this names the
+ * object that was actually opened, so a component swapped after it was checked
+ * cannot disguise where the bytes came from.
+ */
+function openedFilePath(fd: number): string | null {
+  for (const descriptorPath of [`/dev/fd/${fd}`, `/proc/self/fd/${fd}`]) {
+    try {
+      return realpathSync(descriptorPath);
+    } catch {
+      // Try the next descriptor filesystem.
+    }
+  }
+  return null;
+}
+
+/**
  * Read a document, or return null when it is not a regular file inside the root.
  *
  * The walk only descends real directories and only records real files, but a
  * path component can still be swapped for a symlink between the walk and the
- * read. Resolving both the root and the file and requiring the real file to stay
- * under the real root keeps indexing out of credential directories and private
- * files outside the shared tree.
+ * read. Opening the path again would follow that swap, so containment is decided
+ * by the opened descriptor's own identity, never by a path resolved earlier:
+ *
+ * - `O_NOFOLLOW` refuses a link swapped in for the final component.
+ * - The descriptor is then named by the kernel (`/dev/fd`, `/proc/self/fd`), and
+ *   that object must live inside the resolved root. A swapped parent component
+ *   shows up here as an outside file and is rejected before anything is read.
+ *
+ * On a platform without a descriptor filesystem the check falls back to
+ * resolving the path after the open and requiring both containment and the same
+ * identity as the descriptor. That platform (Windows) only creates symlinks with
+ * elevated privileges, so the fallback keeps indexing working there.
  */
 function readDocumentWithinRoot(
   root: string,
@@ -248,11 +276,21 @@ function readDocumentWithinRoot(
   let fd: number | null = null;
   try {
     const realRoot = realpathSync(root);
-    const realFile = realpathSync(join(root, relativePath));
-    if (!isWithinKnowledgeRoot(realRoot, realFile)) return null;
-    fd = openSync(realFile, "r");
+    fd = openSync(
+      join(root, relativePath),
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    );
     const stat = fstatSync(fd);
     if (!stat.isFile()) return null;
+    const opened = openedFilePath(fd);
+    if (opened !== null) {
+      if (!isWithinKnowledgeRoot(realRoot, opened)) return null;
+    } else {
+      const realFile = realpathSync(join(root, relativePath));
+      if (!isWithinKnowledgeRoot(realRoot, realFile)) return null;
+      const resolved = statSync(realFile);
+      if (resolved.dev !== stat.dev || resolved.ino !== stat.ino) return null;
+    }
     return { content: readFileSync(fd, "utf8"), mtimeMs: Math.floor(stat.mtimeMs) };
   } catch {
     return null;

@@ -277,6 +277,48 @@ describe("symlinks never reach content outside the shared directory", () => {
   });
 });
 
+describe("a directory swapped for a symlink between the check and the read is never indexed", () => {
+  test("the opened file's own identity decides, not the path that was resolved earlier", async () => {
+    // A writer replaces the already-checked `notes` directory with a link to the
+    // outside tree after realpath resolved a document inside it. Re-opening that
+    // resolved path follows the swapped component, so only verifying the opened
+    // descriptor's identity before reading can keep the index inside the root.
+    const outside = mkdtempSync(join(tmpdir(), "shared-knowledge-race-outside-"));
+    const raceRoot = mkdtempSync(join(tmpdir(), "shared-knowledge-race-"));
+    const raceIndex = `${raceRoot}.db`;
+    try {
+      // The outside file deliberately shares the name of the inside document, so
+      // only the opened file's identity (not its path) can tell them apart.
+      writeFileSync(join(outside, "kept.md"), "credential material from outside the tree");
+      mkdirSync(join(raceRoot, "notes"), { recursive: true });
+      writeFileSync(join(raceRoot, "notes", "kept.md"), "A note about the compost schedule.");
+      mkdirSync(join(raceRoot, "digests"), { recursive: true });
+      writeFileSync(join(raceRoot, "digests", "week.md"), "The compost schedule for the week.");
+      const proc = Bun.spawn(
+        [process.execPath, join(import.meta.dir, "fixtures", "knowledge-symlink-race.ts"), raceRoot, outside, raceIndex],
+        { env: { PATH: process.env.PATH ?? "", HOME: raceRoot, NODE_ENV: "test" }, stdout: "pipe", stderr: "pipe" },
+      );
+      const deadline = setTimeout(() => proc.kill(), 10_000);
+      let exit: number, stdout: string, stderr: string;
+      try {
+        [exit, stdout, stderr] = await Promise.all([
+          proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+        ]);
+      } finally {
+        clearTimeout(deadline);
+      }
+      expect({ exit, stderr }).toEqual({ exit: 0, stderr: "" });
+      // The swap happened (the race was actually exercised) and the outside file
+      // was never indexed, while the rest of the tree still was.
+      expect(JSON.parse(stdout)).toEqual({ swapped: true, leaked: [], inside: ["digests/week.md"] });
+    } finally {
+      rmSync(raceRoot, { recursive: true, force: true });
+      rmSync(`${raceRoot}.db`, { force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("containment check handles a filesystem-root shared directory", () => {
   test("a root of / still accepts documents beneath it and rejects the root itself", () => {
     // "/" already ends in the separator: appending another one would make every
