@@ -2,10 +2,12 @@ import { resolve, join, isAbsolute, sep } from "node:path";
 import { realpathSync, readFileSync, statSync } from "node:fs";
 import { glob } from "glob";
 import { load as parseYaml, CORE_SCHEMA } from "js-yaml";
+import type { AgentMemoryEntry, AgentMemoryStore, MemoryScope } from "../memory/contract";
 import { parseSoul } from "./soul-parser";
 import type { SoulPart } from "./soul-parser";
 import {
   type EvidenceMetadata,
+  type MemoryRecordProvenance,
   type ResolvedFile,
   type ResolvedScope,
   type RetrievalRequest,
@@ -33,7 +35,7 @@ export interface ScopeConfigV1 {
   sources: SourceConfigV1[];
 }
 
-export interface SourceConfigV1 {
+export interface PathsSourceConfigV1 {
   type: "paths" | "soul";
   paths: string[];
   trust: TrustLevel;
@@ -41,10 +43,52 @@ export interface SourceConfigV1 {
   evidence_required?: boolean;
 }
 
+/**
+ * A non-file source: recent records from the agent's own memory store. It has
+ * no path because the records are written at runtime (dream sweeps, tool calls,
+ * cross-agent threads), not to files under `root`.
+ */
+export interface MemorySourceConfigV1 {
+  type: "memory";
+  /** Record kinds (memory scopes) to include; every kind when omitted. */
+  kinds?: MemoryScope[];
+  /** Recency window in days; unbounded when omitted. */
+  max_age_days?: number;
+  /** Hard record cap. Defaults to 12. */
+  limit?: number;
+  /** Character budget for the rendered block. Defaults to 4000. */
+  max_chars?: number;
+  trust: TrustLevel;
+  weight: number;
+  evidence_required?: boolean;
+}
+
+export type SourceConfigV1 = PathsSourceConfigV1 | MemorySourceConfigV1;
+
 export interface MappedFilesystemAdapterOptions {
   mapPath: string;
   rootOverride?: string;
+  /** The agent's memory store; `type: memory` sources read it. */
+  memoryStore?: AgentMemoryStore;
 }
+
+/** Defaults for a memory source that leaves its bounds implicit. */
+const DEFAULT_MEMORY_LIMIT = 12;
+const DEFAULT_MEMORY_MAX_CHARS = 4_000;
+/** Over-fetch factor: kind/age/evidence filters can drop most of a page. */
+const MEMORY_FETCH_FACTOR = 10;
+const MEMORY_FETCH_MIN = 50;
+const MEMORY_FETCH_MAX = 500;
+const MEMORY_SOURCE_FIELDS = new Set([
+  "type",
+  "kinds",
+  "max_age_days",
+  "limit",
+  "max_chars",
+  "trust",
+  "weight",
+  "evidence_required",
+]);
 
 export class MappedFilesystemAdapter implements SubstrateAdapter {
   agentId: string;
@@ -55,12 +99,14 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
   private realRoot: string;
   /** Synthetic content for soul-type sources keyed by synthetic absolutePath. */
   private soulContent = new Map<string, string>();
+  private memoryStore: AgentMemoryStore | undefined;
 
   constructor(mapContent: string, opts?: MappedFilesystemAdapterOptions) {
     const parsed = JSON.parse(mapContent) as SubstrateMapV1;
     this.map = parsed;
     this.agentId = parsed.agent_id;
     this.substrateType = parsed.substrate_type;
+    this.memoryStore = opts?.memoryStore;
     this.root = resolve(opts?.rootOverride ?? resolveHome(parsed.root));
     this.realRoot = this.resolveRoot();
   }
@@ -103,6 +149,10 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
     const sources = cfg.sources ?? []; // a scope shaped without `sources` (e.g. Lena's nocturne) contributes nothing
     for (let i = 0; i < sources.length; i++) {
       const source = this.normalizeSource(sources[i]);
+      if (source.type === "memory") {
+        // Non-file sources are read asynchronously in retrieve(); they contribute no files.
+        continue;
+      }
       if (source.type === "soul") {
         files.push(...this.resolveSoulSource(scope, i, source));
         continue;
@@ -139,7 +189,11 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
     };
   }
 
-  private resolveSoulSource(scope: string, sourceIndex: number, source: SubstrateSource): ResolvedFile[] {
+  private resolveSoulSource(
+    scope: string,
+    sourceIndex: number,
+    source: Extract<SubstrateSource, { paths: string[] }>,
+  ): ResolvedFile[] {
     const files: ResolvedFile[] = [];
     for (const p of source.paths) {
       if (!isAllowedPath(p)) {
@@ -201,23 +255,9 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
       }
 
       const resolved = this.resolve(scope);
-      if (resolved.files.length === 0) {
-        const id = `empty:${scope}`;
-        const existing = byPath.get(id);
-        if (!existing || statusOrder.empty > statusOrder[existing.status]) {
-          byPath.set(id, {
-            id,
-            absolutePath: "",
-            relativePath: "",
-            content: "",
-            scopesMatched: [scope],
-            sourceIds: [],
-            requestedBy: [],
-            trust: "low",
-            weight: 0,
-            status: "empty",
-          });
-        }
+      const memorySources = this.memorySourceConfigs(scope);
+      if (resolved.files.length === 0 && memorySources.length === 0) {
+        this.setEmptyScope(byPath, statusOrder, scope);
         continue;
       }
 
@@ -272,6 +312,16 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
           });
         }
       }
+      let memoryRendered = false;
+      for (let i = 0; i < memorySources.length; i++) {
+        const result = await this.retrieveMemorySource(scope, memorySources[i], i);
+        if (!result) continue;
+        byPath.set(result.id, result);
+        memoryRendered = true;
+      }
+      if (resolved.files.length === 0 && !memoryRendered) {
+        this.setEmptyScope(byPath, statusOrder, scope);
+      }
     }
 
     const results = Array.from(byPath.values());
@@ -281,6 +331,101 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
       );
     }
     return results;
+  }
+
+  /** Every `type: memory` source declared by a scope, with its source index. */
+  private memorySourceConfigs(scope: string): Array<{ index: number; config: MemorySourceConfigV1 }> {
+    const sources = (this.map.scopes[scope]?.sources ?? []) as SourceConfigV1[];
+    const out: Array<{ index: number; config: MemorySourceConfigV1 }> = [];
+    for (let i = 0; i < sources.length; i++) {
+      const source = sources[i];
+      if (source.type === "memory") out.push({ index: i, config: source });
+    }
+    return out;
+  }
+
+  /**
+   * Render one `type: memory` source. Fail-soft by design: a missing, locked or
+   * empty store yields null (the scope contributes no content for it) and a
+   * warning, never a throw that would block compilation.
+   */
+  private async retrieveMemorySource(
+    scope: string,
+    source: { index: number; config: MemorySourceConfigV1 },
+  ): Promise<RetrievalResult | null> {
+    const { config } = source;
+    if (!this.memoryStore) {
+      console.warn(`[substrate] scope ${scope} declares a memory source but the agent has no memory store`);
+      return null;
+    }
+
+    let entries: AgentMemoryEntry[];
+    try {
+      entries = await this.readRecentMemory(config);
+    } catch (err) {
+      console.warn(`[substrate] memory source for ${scope} is unavailable: ${err}`);
+      return null;
+    }
+    if (entries.length === 0) {
+      console.warn(`[substrate] memory source for ${scope} resolved no records`);
+      return null;
+    }
+
+    const rendered = renderMemoryRecords(entries, config);
+    if (rendered.content.length === 0) {
+      console.warn(`[substrate] memory source for ${scope} resolved no records within its bounds`);
+      return null;
+    }
+    return {
+      id: `memory://${scope}:${source.index}`,
+      absolutePath: `memory://${scope}:${source.index}`,
+      relativePath: `memory/${scope}.md`,
+      content: rendered.content,
+      scopesMatched: [scope],
+      sourceIds: [`${scope}:${source.index}`],
+      requestedBy: [],
+      trust: config.trust,
+      weight: config.weight,
+      // The rendered lines name their records, so the block carries real
+      // provenance even though it has no frontmatter or sidecar file.
+      evidence: { provenance: `memory://${scope}:${source.index}` },
+      memoryProvenance: rendered.provenance,
+      status: "ok",
+    };
+  }
+
+  /** Recent records through the store interface, filtered and capped. */
+  private async readRecentMemory(config: MemorySourceConfigV1): Promise<AgentMemoryEntry[]> {
+    const limit = config.limit ?? DEFAULT_MEMORY_LIMIT;
+    // Over-fetch: kind, age and evidence filters may drop most of a page.
+    const fetch = Math.min(
+      MEMORY_FETCH_MAX,
+      Math.max(MEMORY_FETCH_MIN, limit * MEMORY_FETCH_FACTOR),
+    );
+    const entries = await this.memoryStore!.bootstrap({ maxEntries: fetch });
+    return selectMemoryRecords(entries, config, limit);
+  }
+
+  private setEmptyScope(
+    byPath: Map<string, RetrievalResult>,
+    statusOrder: Record<string, number>,
+    scope: string,
+  ): void {
+    const id = `empty:${scope}`;
+    const existing = byPath.get(id);
+    if (existing && !(statusOrder.empty > statusOrder[existing.status])) return;
+    byPath.set(id, {
+      id,
+      absolutePath: "",
+      relativePath: "",
+      content: "",
+      scopesMatched: [scope],
+      sourceIds: [],
+      requestedBy: [],
+      trust: "low",
+      weight: 0,
+      status: "empty",
+    });
   }
 
   validateMap(): ValidationResult {
@@ -374,30 +519,21 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
       }
 
       for (let i = 0; i < cfg.sources.length; i++) {
-        const source = cfg.sources[i];
+        const source = cfg.sources[i] as unknown as Record<string, unknown>;
         const prefix = `scopes.${name}.sources[${i}]`;
+        const type = source.type;
 
-        if (source.type !== "paths" && source.type !== "soul") {
+        if (type !== "paths" && type !== "soul" && type !== "memory") {
           diagnostics.push({
             path: `${prefix}.type`,
             code: "unsupported_source_type",
             severity: "warning",
-            message: `Source type ${source.type} is reserved but not supported in v1`,
+            message: `Source type ${String(type)} is reserved but not supported in v1`,
           });
           continue;
         }
 
-        if (!source.paths || source.paths.length === 0) {
-          diagnostics.push({
-            path: `${prefix}.paths`,
-            code: "empty_paths",
-            severity: "error",
-            message: `paths source must have at least one path`,
-          });
-          valid = false;
-        }
-
-        if (!["low", "medium", "high"].includes(source.trust)) {
+        if (!["low", "medium", "high"].includes(source.trust as string)) {
           diagnostics.push({
             path: `${prefix}.trust`,
             code: "invalid_trust",
@@ -417,6 +553,71 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
           valid = false;
         }
 
+        if (type === "memory") {
+          for (const field of Object.keys(source)) {
+            if (!MEMORY_SOURCE_FIELDS.has(field)) {
+              diagnostics.push({
+                path: `${prefix}.${field}`,
+                code: "unknown_source_field",
+                severity: "error",
+                message: `Unknown field "${field}" on a memory source`,
+              });
+              valid = false;
+            }
+          }
+          const limit = source.limit;
+          if (limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1)) {
+            diagnostics.push({
+              path: `${prefix}.limit`,
+              code: "invalid_limit",
+              severity: "error",
+              message: `limit must be a positive integer`,
+            });
+            valid = false;
+          }
+          const maxChars = source.max_chars;
+          if (maxChars !== undefined && (typeof maxChars !== "number" || !Number.isInteger(maxChars) || maxChars < 1)) {
+            diagnostics.push({
+              path: `${prefix}.max_chars`,
+              code: "invalid_max_chars",
+              severity: "error",
+              message: `max_chars must be a positive integer`,
+            });
+            valid = false;
+          }
+          const maxAge = source.max_age_days;
+          if (maxAge !== undefined && (typeof maxAge !== "number" || !(maxAge > 0))) {
+            diagnostics.push({
+              path: `${prefix}.max_age_days`,
+              code: "invalid_max_age_days",
+              severity: "error",
+              message: `max_age_days must be a positive number`,
+            });
+            valid = false;
+          }
+          if (source.kinds !== undefined && !Array.isArray(source.kinds)) {
+            diagnostics.push({
+              path: `${prefix}.kinds`,
+              code: "invalid_kinds",
+              severity: "error",
+              message: `kinds must be a list of memory scopes`,
+            });
+            valid = false;
+          }
+          continue;
+        }
+
+        const paths = source.paths;
+        if (!Array.isArray(paths) || paths.length === 0) {
+          diagnostics.push({
+            path: `${prefix}.paths`,
+            code: "empty_paths",
+            severity: "error",
+            message: `paths source must have at least one path`,
+          });
+          valid = false;
+        }
+
         if (source.evidence_required) {
           diagnostics.push({
             path: `${prefix}.evidence_required`,
@@ -432,6 +633,18 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
   }
 
   private normalizeSource(source: SourceConfigV1): SubstrateSource {
+    if (source.type === "memory") {
+      return {
+        type: "memory",
+        kinds: source.kinds,
+        maxAgeDays: source.max_age_days,
+        limit: source.limit ?? DEFAULT_MEMORY_LIMIT,
+        maxChars: source.max_chars ?? DEFAULT_MEMORY_MAX_CHARS,
+        trust: source.trust,
+        weight: source.weight,
+        evidenceRequired: source.evidence_required ?? false,
+      };
+    }
     return {
       type: source.type,
       paths: source.paths,
@@ -440,6 +653,77 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
       evidenceRequired: source.evidence_required ?? false,
     };
   }
+}
+
+/** Newest-first comparator: date descending, id descending to break ties deterministically. */
+function byRecencyDesc(a: AgentMemoryEntry, b: AgentMemoryEntry): number {
+  const byDate = b.createdAt.localeCompare(a.createdAt);
+  return byDate !== 0 ? byDate : b.id.localeCompare(a.id);
+}
+
+/**
+ * Filter a page of entries down to the records a memory source is allowed to
+ * render: requested kinds, recency window, evidence requirement, then the hard
+ * record cap. Input order is not trusted; the result is newest first.
+ */
+function selectMemoryRecords(
+  entries: AgentMemoryEntry[],
+  config: MemorySourceConfigV1,
+  limit: number,
+): AgentMemoryEntry[] {
+  const kinds = config.kinds;
+  const cutoff =
+    config.max_age_days === undefined
+      ? undefined
+      : Date.now() - config.max_age_days * 24 * 60 * 60 * 1000;
+  return entries
+    .filter((entry) => (kinds && kinds.length > 0 ? kinds.includes(entry.scope) : true))
+    .filter((entry) => {
+      if (cutoff === undefined) return true;
+      const at = Date.parse(entry.createdAt);
+      return Number.isNaN(at) ? false : at >= cutoff;
+    })
+    .filter((entry) => (config.evidence_required ? hasSourceReference(entry) : true))
+    .sort(byRecencyDesc)
+    .slice(0, limit);
+}
+
+/** A record carries evidence when it names where it came from. */
+function hasSourceReference(entry: AgentMemoryEntry): boolean {
+  return typeof entry.source === "string" && entry.source.trim().length > 0;
+}
+
+/**
+ * Render selected records as one bounded markdown block. Each line keeps the
+ * record's id, kind and date so the compiled view can show provenance. The
+ * character budget is a hard cap: a line that does not fit is truncated rather
+ * than dropped silently mid-record, and no line is added after it.
+ */
+function renderMemoryRecords(
+  entries: AgentMemoryEntry[],
+  config: MemorySourceConfigV1,
+): { content: string; provenance: MemoryRecordProvenance[] } {
+  const maxChars = config.max_chars ?? DEFAULT_MEMORY_MAX_CHARS;
+  const lines: string[] = [];
+  const provenance: MemoryRecordProvenance[] = [];
+  let used = 0;
+  for (const entry of entries) {
+    const line = `- [${entry.scope}] ${entry.content.trim()} (id: ${entry.id}, ${entry.createdAt})`;
+    const separator = lines.length === 0 ? 0 : 1;
+    if (used + separator + line.length <= maxChars) {
+      lines.push(line);
+      used += separator + line.length;
+    } else {
+      const room = maxChars - used - separator;
+      if (room > 0) {
+        lines.push(line.slice(0, room));
+        used += separator + room;
+      }
+      break;
+    }
+    provenance.push({ id: entry.id, kind: entry.scope, date: entry.createdAt });
+  }
+  return { content: lines.join("\n"), provenance };
 }
 
 const GLOB_CHARS = /[*?{}[\]]/;

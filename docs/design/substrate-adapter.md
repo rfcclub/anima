@@ -142,9 +142,40 @@ scopes:
         evidence_required: true
 ```
 
-### Source Type
+### Source Types
 
-v1 supports only `type: paths`. Additional source types such as `sqlite`, `graph`, `mcp`, and `harness_jsonl` are reserved for future versions but are not supported in v1.
+- `type: paths` — files or directories under `root` (see Path Resolution).
+- `type: soul` — a SOUL.md whose `##` sections are split into scoped parts.
+- `type: memory` — recent records from the agent's own memory store. It has no
+  file path because most post-setup learning (facts, decisions, episodes,
+  reflections from dream sweeps) is written to the store, not to files. See
+  [Memory sources](#memory-sources). Additional source types such as `sqlite`,
+  `graph`, `mcp`, and `harness_jsonl` are reserved for future versions but are
+  not supported.
+
+### Memory sources
+
+```yaml
+sources:
+  - type: memory
+    kinds: [decision, fact, episode]   # record kinds to include (all when omitted)
+    max_age_days: 30                   # recency window (unbounded when omitted)
+    limit: 12                          # hard record cap (default 12)
+    max_chars: 4000                    # character budget for the block (default 4000)
+    trust: medium
+    weight: 0.6
+    evidence_required: false           # keep only records that name a source
+```
+
+The adapter reads the agent's own `AgentMemoryStore` at retrieval time — no new
+storage, no network in the default path. Records are filtered by `kinds` and
+`max_age_days`, ordered newest first (record id breaks ties, so a fixed store
+renders identically), then capped by `limit` and `max_chars`. Each rendered line
+carries its record id, kind and date so the view can show provenance; the
+result also exposes `memoryProvenance`.
+
+An external per-project knowledge store can later be added as a second adapter
+behind the same `type: memory` interface; that is out of scope here.
 
 ### Evidence
 
@@ -160,13 +191,26 @@ export interface ScopeDefinition {
   sources: SubstrateSource[];
 }
 
-export interface SubstrateSource {
-  type: "paths"; // v1 only
+export interface PathsSubstrateSource {
+  type: "paths" | "soul";
   paths: string[];
   trust: "low" | "medium" | "high";
   weight: number; // 0.0–1.0
   evidenceRequired: boolean;
 }
+
+export interface MemorySubstrateSource {
+  type: "memory";
+  kinds?: MemoryScope[];
+  maxAgeDays?: number;
+  limit: number;
+  maxChars: number;
+  trust: "low" | "medium" | "high";
+  weight: number;
+  evidenceRequired: boolean;
+}
+
+export type SubstrateSource = PathsSubstrateSource | MemorySubstrateSource;
 
 export interface ResolvedScope {
   name: string;

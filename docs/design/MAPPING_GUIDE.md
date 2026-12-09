@@ -75,6 +75,31 @@ scopes:                             # one entry per scope you support
         evidence_required: true | false  # must content have provenance metadata?
 ```
 
+### Non-file sources (`type: memory`)
+
+Most of what an agent learns after setup is written to its memory store, not to files under `root`. To let the compiled view reflect that, a scope may declare a memory source instead of (or beside) file sources:
+
+```yaml
+  recent_learning:
+    description: What the agent learned recently.
+    required: false
+    sources:
+      - type: memory
+        kinds: [decision, fact, episode]   # record kinds to include; all kinds when omitted
+        max_age_days: 30                   # recency window; unbounded when omitted
+        limit: 12                          # hard cap on records (default 12)
+        max_chars: 4000                    # character budget for the block (default 4000)
+        trust: medium
+        weight: 0.6
+        evidence_required: false           # true = only records carrying a source reference
+```
+
+- Records are read from the agent's own memory store through its existing store interface at retrieval time; there is no new storage and no network call.
+- Output is bounded: at most `limit` records, newest first (ties broken by record id so a fixed store renders identically), inside the `max_chars` budget.
+- Each line keeps its provenance — record kind, content, record id and date — so the view shows where a line came from.
+- Fail-soft: if the store is missing, locked or empty the scope resolves to no content and logs a warning; compilation still proceeds.
+- `max_age_days`, `limit` and `max_chars` must be positive; unknown fields on a memory source fail `validateMap()`.
+
 ### Path Resolution
 
 - **Directories** (ending with `/`) — globbed recursively for all `.md`, `.txt`, `.yaml`, `.json` files
