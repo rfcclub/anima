@@ -63,11 +63,14 @@ export interface ToolPolicy {
   readOnlyRoots?: string[];
   allowedTools?: string[];
   deniedPatterns?: string[];
-  /** Rollout flag for path/pattern enforcement. Default `warn`: log violations, change nothing. */
+  /** Rollout flag for path/pattern enforcement. Default `warn` (#751): log violations, change nothing. */
   enforce?: PolicyEnforceMode;
 }
 
 export type PolicyEnforceMode = "off" | "warn" | "block";
+
+/** The mode a room gets when its `policy` block declares no `enforce` (#751). */
+export const DEFAULT_POLICY_ENFORCE: PolicyEnforceMode = "warn";
 
 export interface SessionConfig {
   defaultMode: PermissionMode;
@@ -522,7 +525,7 @@ function requireStringArray(parent: Record<string, unknown>, path: string): stri
 
 function readEnforceMode(parent: Record<string, unknown>, path: string): PolicyEnforceMode {
   const value = readAtPath(parent, path);
-  if (value === undefined) return "warn";
+  if (value === undefined) return DEFAULT_POLICY_ENFORCE;
   if (value !== "off" && value !== "warn" && value !== "block") {
     throw new ConfigValidationError(`invalid field: ${path}`);
   }

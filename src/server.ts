@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { handleProxyRequest } from "./proxy/index";
 import { loadRoomConfig } from "./config/types";
+import { warnRoomsInheritingEnforceDefault } from "./config/enforce-default";
 import yaml from "js-yaml";
 import { createGatewayFromEnv, createMultiAgentGatewaysFromEnv, type TelegramGateway } from "./channels/telegram-gateway";
 import { MaturationLedger } from "./continuity/maturation";
@@ -882,6 +883,13 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
   // This is deliberately read once at the composition root: every autonomous
   // Castle path receives the same mode and cannot retain a legacy bypass.
   const activationMode = processActivationMode();
+
+  // #751: `policy.enforce` defaults to `warn`, so a room that declares no mode logs a violation and still
+  // runs the tool. Name every room inheriting that default once at startup instead of leaving it implicit.
+  await warnRoomsInheritingEnforceDefault({
+    roomsDir: roomsDir(),
+    log: (record) => log("info", "rooms inherit the policy.enforce default", { ...record }),
+  });
 
   // Initialize Agora + ANIMA dispatcher (always on in production)
   const effectiveClient = agoraClient ?? createDefaultAgoraClient();

@@ -3,7 +3,7 @@
 Every room's `config.yaml` has a `policy:` block. This page describes what the runtime does with each field **today**.
 
 ::: tip Enforcement rolls out in modes
-`allowedTools` is enforced by the auto guard. `allowedRoots`, `readOnlyRoots` and `deniedPatterns` are checked by `PolicyEnforcer` (`src/tools/policy-enforcer.ts`) before a tool runs, controlled by `policy.enforce`: `warn` (default) logs a `policy_violation` JSON line and still runs the tool, `block` refuses the call, `off` skips these root and pattern checks. The separate guard for GitHub App secret paths stays active even with `off`. See also [Security Status](../guide/security.md).
+`allowedTools` is enforced by the auto guard. `allowedRoots`, `readOnlyRoots` and `deniedPatterns` are checked by `PolicyEnforcer` (`src/tools/policy-enforcer.ts`) before a tool runs, controlled by `policy.enforce`: `warn` logs a `policy_violation` JSON line and still runs the tool, `block` refuses the call, `off` skips these root and pattern checks. **A room that omits `enforce` inherits `warn`**, so declare the mode explicitly; the server logs one `policy_enforce_default` line at startup naming every room that inherits it. The separate guard for GitHub App secret paths stays active even with `off`. See also [Security Status](../guide/security.md).
 :::
 
 ## Fields
@@ -20,7 +20,7 @@ policy:
     - write
     - bash
   deniedPatterns: []     # optional: list of regexes matched against bash commands
-  enforce: warn          # optional: off | warn | block (default warn)
+  enforce: warn          # optional: off | warn | block; omitting it inherits warn
 ```
 
 The type is `ToolPolicy` in `src/config/types.ts`:
@@ -40,7 +40,7 @@ interface ToolPolicy {
 | `allowedRoots` | Required, must be a string array | Listed in the prompt. Path tools (`read`, `grep`, `glob`, `write`, `edit`, `task`) must resolve (symlinks followed) inside it or `readOnlyRoots`; writes must be inside it. `bash` must run with a working directory inside it |
 | `readOnlyRoots` | Optional string array, defaults to `[]` | Listed in the prompt. Readable, but `write`/`edit` under it are violations |
 | `allowedTools` | Optional string array. Loading fails with `allowedTools required when autoModeOptIn is true` if it's missing and auto mode is opted in | Decides which tool definitions the model is offered. In `auto` mode, also blocks calls to tools that aren't listed (see below) |
-| `enforce` | Optional `off`, `warn` or `block`; anything else fails loading | `warn` (default): tool runs, one `policy_violation` line per violation. `block`: returns `Error: policy violation (<rule>)` and skips the tool. Roll out `warn` first, read the log, fix roots, then switch rooms to `block` |
+| `enforce` | Optional `off`, `warn` or `block`; anything else fails loading | `warn`: tool runs, one `policy_violation` line per violation. `block`: returns `Error: policy violation (<rule>)` and skips the tool. A room that omits the field inherits `warn`; the server logs a `policy_enforce_default` line at startup naming those rooms. Roll out `warn` first, read the log, fix roots, then switch rooms to `block` |
 | `deniedPatterns` | Optional string array | Listed in the prompt. A `bash` command matching any regex is a violation (an invalid regex falls back to substring match). **Pattern matching is not a sandbox**: a shell can reach the same file in ways no pattern foresees. Treat it as a tripwire |
 
 ## What `allowedTools` does
@@ -72,5 +72,6 @@ The permission mode (`plan`, `edit`, `auto`) doesn't add or remove tools. See [P
 
 - Give each agent the smallest `allowedTools` list it needs.
 - Leave out `bash`, `write` and `edit` unless the agent really needs them. In default `warn` mode, violations are logged and the tool still runs; shell pattern checks are not a sandbox even in `block` mode.
+- Declare `policy.enforce` in every room. A room that omits it inherits `warn`, and the startup line names it.
 - Keep `allowedRoots` accurate. With `policy.enforce: block`, path tools enforce those roots (and readable `readOnlyRoots`); writes under `readOnlyRoots` are refused.
 - Run ANIMA as a user that can only reach what your agents should reach.
