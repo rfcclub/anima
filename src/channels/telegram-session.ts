@@ -172,7 +172,8 @@ export class TelegramMeetingSession {
           text,
           this.participants,
           userId,
-          this.decideIngress(userId, envelope),
+          // An explicit @mention names the agent that acts, so the message is addressed.
+          this.decideIngress(userId, true, envelope),
         );
         const observedAll = new Set([...mentioned.agentNames, ...this.participants]);
         return { reply: this.applyThinkFilter(result.text || null), observed: [...observedAll] };
@@ -192,6 +193,9 @@ export class TelegramMeetingSession {
     // No @mention — first participant responds, others observe
     if (this.participants.size > 0) {
       const first = [...this.participants][0];
+      // With one agent in the session the message can only be for it; with several, routing to
+      // the first participant is a fallback, not an addressee, so the message is not addressed.
+      const addressedToThisAgent = this.participants.size === 1;
       const others = [...this.participants].slice(1);
       for (const name of others) {
         this.channel.observe(name, this.chatId, text);
@@ -202,7 +206,7 @@ export class TelegramMeetingSession {
           `@${first} ${text}`,
           this.participants,
           userId,
-          this.decideIngress(userId, envelope),
+          this.decideIngress(userId, addressedToThisAgent, envelope),
         );
         return { reply: this.applyThinkFilter(result.text || null), observed: [...this.participants] };
       } catch (err) {
@@ -226,7 +230,8 @@ export class TelegramMeetingSession {
       await this.lifecycle.onOpen(name, this.chatId, text);
       this.log("info", "agent joined session (default)", { type: "telegram_agent_join", chatId: this.chatId, agent: name });
       try {
-        const result = await this.channel.handleInbound(this.chatId, `@${name} ${text}`, this.participants, userId, this.decideIngress(userId, envelope));
+        // The default agent is the only agent in the session, so the message is addressed to it.
+        const result = await this.channel.handleInbound(this.chatId, `@${name} ${text}`, this.participants, userId, this.decideIngress(userId, true, envelope));
         return { reply: this.applyThinkFilter(result.text || null), observed: [name] };
       } catch (err) {
         const errMsg = err instanceof Error ? `${err.message}\n${err.stack}` : String(err);
@@ -246,6 +251,7 @@ export class TelegramMeetingSession {
    */
   private decideIngress(
     userId: string | undefined,
+    addressedTo: boolean,
     envelope: IngressEnvelope = {},
   ): IngressTrustDecision | undefined {
     if (this.ownerSenderIds.length === 0) return undefined;
@@ -253,7 +259,7 @@ export class TelegramMeetingSession {
       channel: "telegram",
       senderId: userId,
       ownerSenderIds: this.ownerSenderIds,
-      addressedTo: true,
+      addressedTo,
       origin: envelope.origin,
     });
     this.log("info", "channel ingress classified", {
@@ -263,6 +269,7 @@ export class TelegramMeetingSession {
       // The receipt for an irreversible action needs the specific message, not only the sender.
       messageId: envelope.messageId ?? "(none)",
       senderId: userId ?? "(none)",
+      addressedTo,
       trust: decision.trust,
       ...(decision.trust === "untrusted" ? { reason: decision.reason } : {}),
       ...(decision.trust === "untrusted" && decision.reason === "forwarded-content"
@@ -278,6 +285,9 @@ export class TelegramMeetingSession {
    */
   private commandRefusal(userId: string | undefined, envelope: IngressEnvelope): string | undefined {
     if (this.ownerSenderIds.length === 0) return undefined;
+    // A command is typed at the session, not at a named agent, so it counts as addressed to
+    // this session: addressing decides which agent acts on a message, and a command's
+    // addressee is the chat it was typed in.
     const decision = classifyIngress({
       channel: "telegram",
       senderId: userId,
