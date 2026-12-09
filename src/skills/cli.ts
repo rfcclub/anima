@@ -13,6 +13,8 @@ import { join, resolve } from "node:path";
 import type { Provider } from "../providers/interface";
 import type { ProviderConfig } from "../config/types";
 import { evalResultLine, runSkillEvalFile, skillPathCandidates } from "./eval-file";
+import { isSafeSkillName } from "../cartridge/registry";
+import { canonicalize, isPathInside } from "../tools/policy-enforcer";
 
 export interface SkillsCliOptions {
   /** Cartridge/skills project root; defaults to the runtime's `resolve(roomsDir, "..")`. */
@@ -90,14 +92,33 @@ function parseEvalArgs(args: string[]): { parsed?: EvalArgs; error?: string } {
   return { parsed };
 }
 
-/** Resolve a skill name to its file, searching the same roots the registry reads. */
+/** Whether `target` (canonicalized) lives under one of the roots' `skills/` directories. */
+function insideAnySkillsRoot(roots: string[], target: string): boolean {
+  const canonical = canonicalize(target);
+  return roots.some((root) => isPathInside(join(canonicalize(root), "skills"), canonical));
+}
+
+/**
+ * Resolve a skill name to its file, searching the same roots the registry reads.
+ *
+ * The name is untrusted input: a bare name is refused when it could step out of the
+ * skills directory (#685 review), and an explicit path is accepted only when it stays
+ * inside one of the roots' `skills/` directories — otherwise the command would read,
+ * and write an eval result next to, any file on disk.
+ */
 export function resolveSkillPath(nameOrPath: string, roots: string[]): string | null {
   if (nameOrPath.endsWith(".md") || nameOrPath.endsWith("SKILL.md")) {
-    return existsSync(nameOrPath) ? resolve(nameOrPath) : null;
+    if (!existsSync(nameOrPath)) return null;
+    const path = resolve(nameOrPath);
+    return insideAnySkillsRoot(roots, path) ? path : null;
   }
+  if (!isSafeSkillName(nameOrPath)) return null;
   for (const root of roots) {
     for (const candidate of skillPathCandidates(root, nameOrPath)) {
-      if (existsSync(candidate)) return candidate;
+      if (!existsSync(candidate)) continue;
+      // Defense in depth: a candidate built from a vetted name still has to land
+      // inside the root it was built from.
+      if (insideAnySkillsRoot([root], candidate)) return candidate;
     }
   }
   return null;

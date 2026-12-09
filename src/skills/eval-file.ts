@@ -123,8 +123,12 @@ export function evalResultLine(report: SkillEvalReport, skillPath: string): stri
   const mismatch = report.model_mismatch
     ? ` — answered by ${report.observed_models.join(", ")} instead of ${report.model}`
     : "";
+  // A run the deadline or a cancellation ended is named: an interrupted run is not a no.
+  const interrupted = report.timed_out_runs > 0
+    ? ` — ${report.timed_out_runs} run(s) interrupted before the model finished`
+    : "";
   return [
-    `${report.skill} on ${report.model}: ${status}${redundant}${incomplete}${mismatch}`,
+    `${report.skill} on ${report.model}: ${status}${redundant}${incomplete}${mismatch}${interrupted}`,
     `positives ${positives_passing}/${positives_total}, negatives ${negatives_passing}/${negatives_total}`,
     `result: ${skillEvalPath(skillPath)}`,
   ].join(" — ");

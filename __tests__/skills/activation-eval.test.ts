@@ -126,6 +126,96 @@ describe("skill activation eval runner", () => {
     expect(report.queries[0]!.activated).toBe(2);
   });
 
+  test("a streamed run that never emits a tool call is stopped at the run deadline", async () => {
+    // A provider that streams without ever finishing would hang the eval; the run
+    // deadline ends it and the measurement is reported as unfinished, never as a pass.
+    const provider: Provider = {
+      name: "hanging",
+      query() {
+        return (async function* () {
+          yield { type: "text" as const, content: "thinking" };
+          await new Promise(() => {});
+        })();
+      },
+    };
+
+    const started = Date.now();
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [
+        { query: "what did we decide", should_trigger: true },
+        { query: "write a function that reverses a string", should_trigger: false },
+      ],
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 1,
+      runTimeoutMs: 20,
+    });
+
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(report.timed_out_runs).toBe(2);
+    expect(report.queries.every((query) => query.timed_out === 1 && query.pass === false)).toBe(true);
+    expect(report.passed).toBe(false);
+  });
+
+  test("a non-streamed run that never answers is stopped at the run deadline", async () => {
+    const provider: Provider = {
+      name: "hanging",
+      query() {
+        return new Promise<ProviderResponse>(() => {});
+      },
+    };
+
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [{ query: "what did we decide", should_trigger: true }],
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 1,
+      runTimeoutMs: 20,
+    });
+
+    expect(report.timed_out_runs).toBe(1);
+    expect(report.passed).toBe(false);
+  });
+
+  test("an aborted eval stops a stream mid-run and leaves it incomplete", async () => {
+    const controller = new AbortController();
+    let yielded = 0;
+    const provider: Provider = {
+      name: "endless",
+      query() {
+        return (async function* () {
+          for (;;) {
+            yielded++;
+            // Abort from inside the stream: the runner must notice and stop reading.
+            if (yielded === 2) controller.abort();
+            yield { type: "text" as const, content: "chunk" };
+          }
+        })();
+      },
+    };
+
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [
+        { query: "what did we decide", should_trigger: true },
+        { query: "write a function that reverses a string", should_trigger: false },
+      ],
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 2,
+      signal: controller.signal,
+    });
+
+    expect(yielded).toBeLessThan(10);
+    expect(report.queries.every((query) => query.runs === 0 || query.pass === false)).toBe(true);
+    expect(report.passed).toBe(false);
+  });
+
   test("a run budget caps the model calls and reports the runs it made", async () => {
     const requests: ProviderRequest[] = [];
     const report = await runSkillActivationEval({

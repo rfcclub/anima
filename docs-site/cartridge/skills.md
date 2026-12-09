@@ -51,6 +51,11 @@ A run budget bounds cost: the eval stops at `maxRuns` model calls, and a query t
 runs is reported `pass: false` with `truncated: true` on the report — an incomplete measurement never
 justifies a switch to on-demand.
 
+A single run is also bounded in wall-clock time (`runTimeoutMs`, 120 s by default) and by the caller's
+signal: a provider that streams without ever making a tool call, or never answers, does not hang the
+eval. A run the deadline ended is counted under `timed_out` for its query and `timed_out_runs` on the
+report, never as an activation, and it makes `passed` false.
+
 ## Running it from the CLI
 
 ```
@@ -61,6 +66,12 @@ The command resolves the room the same way the runtime does (`ANIMA_ROOMS_DIR`, 
 reads the room's `provider.model`, and uses the room's own provider. It stores the result next to the
 skill (`skills/<name>.eval.json`, or `skills/<name>/eval.json` for a directory skill) unless `--dry-run`
 is passed. The eval set is JSON: `[{ "query": "...", "should_trigger": true }, ...]`.
+
+`<skill>` is either a bare name resolved under a root's `skills/` directory, or a path to a
+`*.md` file. Both are untrusted input: a name that could step out of `skills/` (a separator, a `..`
+segment, an absolute path) is refused, and a path is accepted only when it resolves inside one of the
+roots' `skills/` directories — so the command cannot read, and cannot store an eval result next to, a
+file elsewhere on disk.
 
 `--description <text>` measures a draft description (an override) rather than the stored one. Because a
 result is tied to the exact description it measured, an override is only accepted with `--dry-run` and is

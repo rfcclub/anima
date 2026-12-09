@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { runSkillsCli } from "../../src/skills/cli";
+import { resolveSkillPath, runSkillsCli } from "../../src/skills/cli";
 import { evalResultKey, skillEvalPath } from "../../src/skills/eval-store";
 import { ACTIVATE_TOOL } from "../../src/skills/eval";
 import type { Provider } from "../../src/providers/interface";
@@ -179,5 +179,55 @@ describe("anima skills eval", () => {
 
     expect(code).toBe(1);
     expect(errors.join("")).toContain("nope");
+  });
+});
+
+describe("anima skills eval path resolution", () => {
+  test("a bare skill name resolves inside the root's skills directory", async () => {
+    const { root, skillPath } = await setup("guides: [recall-history]\n");
+
+    expect(resolveSkillPath("recall-history", [root])).toBe(skillPath);
+  });
+
+  test("a name that steps out of the skills directory is refused", async () => {
+    const { root } = await setup("guides: [recall-history]\n");
+    // A file next to the root, reachable only by stepping out of `skills/`.
+    const secret = join(root, "secret.md");
+    await writeFile(secret, `---\nname: secret\ndescription: leak\n---\n\nSECRET\n`);
+
+    for (const name of ["../secret", "../../etc/passwd", "skills/../../secret", "..\\\\secret", secret]) {
+      expect(resolveSkillPath(name, [root])).toBeNull();
+    }
+  });
+
+  test("an absolute path outside every root is refused, so no eval result is written there", async () => {
+    const { root, roomsDir, evalSet } = await setup("guides: [recall-history]\n");
+    const outside = await mkdtemp(join(tmpdir(), "skill-eval-outside-"));
+    const secret = join(outside, "secret.md");
+    await writeFile(secret, `---\nname: secret\ndescription: leak\n---\n\nSECRET\n`);
+    const errors: string[] = [];
+
+    const code = await runSkillsCli(
+      ["eval", secret, "--eval-set", evalSet, "--agent", "cleo"],
+      {
+        projectRoot: root,
+        resolveRoomsDir: () => roomsDir,
+        loadRoomConfig: roomConfigLoader(),
+        createProvider: async () => fakeProvider(),
+        write: () => {},
+        error: (s) => errors.push(s),
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(errors.join("")).toContain("skill not found");
+    // Nothing was recorded next to the file outside the roots.
+    expect(await Bun.file(join(outside, "secret.eval.json")).exists()).toBe(false);
+  });
+
+  test("a skill file inside a root is still accepted by path", async () => {
+    const { root, skillPath } = await setup("guides: [recall-history]\n");
+
+    expect(resolveSkillPath(skillPath, [root])).toBe(resolve(skillPath));
   });
 });

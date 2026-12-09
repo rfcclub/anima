@@ -60,6 +60,12 @@ export interface SkillEvalOptions {
   maxRuns?: number;
   threshold?: number;
   signal?: AbortSignal;
+  /**
+   * Wall-clock limit for a single run. A provider that streams without ever making a
+   * tool call, or that never answers, would otherwise hang the whole eval (#685
+   * review); an interrupted run is reported, never counted as a pass.
+   */
+  runTimeoutMs?: number;
 }
 
 export type SkillEvalOutcome = "activated" | "direct_tool" | "other";
@@ -71,6 +77,8 @@ export interface SkillEvalQueryResult {
   activated: number;
   direct_tool: number;
   other: number;
+  /** Runs the deadline (or a cancellation) ended before the model finished. */
+  timed_out: number;
   /** (activated + direct_tool) / runs — a direct tool call is a success for a wrapper skill. */
   activation_rate: number;
   pass: boolean;
@@ -104,6 +112,8 @@ export interface SkillEvalReport {
   observed_models: string[];
   /** A run was answered by a model other than the pinned one: no receipt. */
   model_mismatch: boolean;
+  /** Runs a deadline or a cancellation ended before the model finished. */
+  timed_out_runs: number;
   queries: SkillEvalQueryResult[];
   summary: SkillEvalSummary;
   passed: boolean;
@@ -178,52 +188,144 @@ function classify(call: ProviderToolCall | undefined, subject: SkillEvalSubject)
   return "other";
 }
 
+/** The deadline a single run gets when the caller names none. */
+export const DEFAULT_RUN_TIMEOUT_MS = 120_000;
+
 interface RunOutcome {
   outcome: SkillEvalOutcome;
   /** The model the provider says answered, when it says so. */
   observedModel?: string;
+  /** The deadline or a cancellation ended the run before the model finished. */
+  timedOut?: boolean;
 }
 
-/** One run: one provider call, stopped at its first complete tool call. */
+/**
+ * A run's bound: a wall-clock timer plus the caller's signal. A provider that streams
+ * forever without a tool call, or never answers, must not hang the eval (#685 review);
+ * the same bound is handed to the provider so a cooperative one stops too.
+ */
+interface RunDeadline {
+  /** The signal handed to the provider. */
+  signal: AbortSignal;
+  /** Resolves as `DEADLINE` when the timer fires or the caller cancels. */
+  expired: Promise<Deadline>;
+  /** Stop the timer and the caller listener. Called when the run ends. */
+  clear(): void;
+}
+
+function runDeadline(caller: AbortSignal | undefined, timeoutMs: number): RunDeadline {
+  const controller = new AbortController();
+  let fire!: () => void;
+  const expired = new Promise<Deadline>((resolve) => { fire = () => resolve(DEADLINE); });
+  const onBound = () => {
+    controller.abort();
+    fire();
+  };
+  const timer = setTimeout(onBound, timeoutMs);
+  if (caller) {
+    if (caller.aborted) onBound();
+    else caller.addEventListener("abort", onBound, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    expired,
+    clear() {
+      clearTimeout(timer);
+      caller?.removeEventListener("abort", onBound);
+    },
+  };
+}
+
+/** One run: one provider call, stopped at its first complete tool call or the deadline. */
 async function runOnce(
   options: SkillEvalOptions,
   subject: SkillEvalSubject,
   query: SkillEvalQuery,
+  timeoutMs: number,
 ): Promise<RunOutcome> {
-  const request: ProviderRequest = {
-    agent: options.agent,
-    mode: "plan",
-    model: options.model,
-    system: buildEvalSystem(subject),
-    messages: [{ role: "user", content: query.query }],
-    tools: evalTools(subject),
-    signal: options.signal,
-  };
-  const answer = options.provider.query(request);
-  if (isAsyncGenerator<ProviderChunk>(answer)) {
-    // A streamed run reports its model on a usage chunk, so every chunk is inspected
-    // for one: a provider that falls back to another model must not slip past the
-    // mismatch check just because it streams.
-    let observedModel: string | undefined;
-    for await (const chunk of answer) {
-      if (chunk.usage?.model) observedModel = chunk.usage.model;
-      if (chunk.type === "tool_call" || chunk.type === "tool_use") {
-        // Return from inside the loop: the generator is closed and nothing after the
-        // first complete tool call is read.
-        return {
-          outcome: classify(chunk.tool_call ?? chunk.tool_use, subject),
-          ...(observedModel ? { observedModel } : {}),
-        };
+  const deadline = runDeadline(options.signal, timeoutMs);
+  try {
+    const request: ProviderRequest = {
+      agent: options.agent,
+      mode: "plan",
+      model: options.model,
+      system: buildEvalSystem(subject),
+      messages: [{ role: "user", content: query.query }],
+      tools: evalTools(subject),
+      signal: deadline.signal,
+    };
+
+    const answer = options.provider.query(request);
+    if (isAsyncGenerator<ProviderChunk>(answer)) {
+      // A streamed run reports its model on a usage chunk, so every chunk is inspected
+      // for one: a provider that falls back to another model must not slip past the
+      // mismatch check just because it streams.
+      let observedModel: string | undefined;
+      const iterator = answer[Symbol.asyncIterator]();
+      try {
+        for (;;) {
+          // Every read is bounded by the deadline: a provider that stalls between
+          // chunks (or never yields one) is stopped instead of hanging the eval, and
+          // the run is reported as unfinished rather than measured.
+          const next = await Promise.race([iterator.next(), deadline.expired]);
+          if (next === DEADLINE) return timedOut(observedModel);
+          if (next.done) break;
+          const chunk = next.value;
+          if (chunk.usage?.model) observedModel = chunk.usage.model;
+          if (chunk.type === "tool_call" || chunk.type === "tool_use") {
+            // Nothing after the first complete tool call is read.
+            return {
+              outcome: classify(chunk.tool_call ?? chunk.tool_use, subject),
+              ...(observedModel ? { observedModel } : {}),
+            };
+          }
+        }
+      } catch (err) {
+        // A read that fails because the deadline fired or the caller cancelled is an
+        // unfinished run, not a measurement; anything else is a real provider error.
+        if (deadline.signal.aborted) return timedOut(observedModel);
+        throw err;
+      } finally {
+        // The stream is abandoned either way: close it so the provider can release it.
+        // Never awaited: a generator suspended on a read that never settles would
+        // otherwise block its own close and hang the eval again.
+        closeStream(iterator);
       }
+      if (deadline.signal.aborted) return timedOut(observedModel);
+      return { outcome: "other", ...(observedModel ? { observedModel } : {}) };
     }
-    return { outcome: "other", ...(observedModel ? { observedModel } : {}) };
+
+    // The non-streamed path: race the answer against the deadline, so a provider that
+    // never resolves is stopped instead of hanging the eval.
+    const response = await Promise.race([answer as Promise<ProviderResponse>, deadline.expired]);
+    if (response === DEADLINE) {
+      // A late rejection must not become an unhandled rejection once the race is over.
+      (answer as Promise<ProviderResponse>).catch(() => {});
+      return timedOut(undefined);
+    }
+    // Only the first call is classified, exactly like the streamed path.
+    return {
+      outcome: classify(response.tool_calls?.[0], subject),
+      observedModel: response.usage?.model,
+    };
+  } finally {
+    deadline.clear();
   }
-  const response = await (answer as Promise<ProviderResponse>);
-  // Only the first call is classified, exactly like the streamed path.
-  return {
-    outcome: classify(response.tool_calls?.[0], subject),
-    observedModel: response.usage?.model,
-  };
+}
+
+const DEADLINE = Symbol("deadline");
+type Deadline = typeof DEADLINE;
+
+/** An interrupted run: reported, never counted as an activation or a pass. */
+function timedOut(observedModel: string | undefined): RunOutcome {
+  return { outcome: "other", timedOut: true, ...(observedModel ? { observedModel } : {}) };
+}
+
+/** Close a streamed answer's iterator, ignoring a provider that fails while closing. */
+async function closeStream(iterator: AsyncIterator<ProviderChunk>): Promise<void> {
+  try {
+    await iterator.return?.();
+  } catch { /* the stream is being abandoned; its close error is not the measurement */ }
 }
 
 /**
@@ -233,6 +335,9 @@ async function runOnce(
 export async function runSkillActivationEval(options: SkillEvalOptions): Promise<SkillEvalReport> {
   const runsPerQuery = Math.max(1, options.runsPerQuery ?? 3);
   const threshold = options.threshold ?? ACTIVATION_THRESHOLD;
+  const timeoutMs = options.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
+  // A deadline that is not a positive, finite number would disable the bound entirely.
+  const runTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_RUN_TIMEOUT_MS;
   const budget = options.maxRuns ?? Number.POSITIVE_INFINITY;
   const subject = options.skill;
   const results: SkillEvalQueryResult[] = [];
@@ -240,13 +345,15 @@ export async function runSkillActivationEval(options: SkillEvalOptions): Promise
   let spent = 0;
 
   for (const query of options.evalSet) {
-    const counts = { activated: 0, direct_tool: 0, other: 0 };
+    const counts = { activated: 0, direct_tool: 0, other: 0, timed_out: 0 };
     let runs = 0;
     while (runs < runsPerQuery && spent < budget) {
       if (options.signal?.aborted) break;
-      const run = await runOnce(options, subject, query);
+      const run = await runOnce(options, subject, query, runTimeout);
       if (run.observedModel) observedModels.add(run.observedModel);
-      counts[run.outcome]++;
+      // An interrupted run is reported as such and costs its budget, so it can never
+      // count toward a pass.
+      counts[run.timedOut ? "timed_out" : run.outcome]++;
       runs++;
       spent++;
     }
@@ -257,8 +364,9 @@ export async function runSkillActivationEval(options: SkillEvalOptions): Promise
       runs,
       ...counts,
       activation_rate: rate,
-      // Incomplete evidence never passes: a truncated query cannot justify a switch.
-      pass: runs === runsPerQuery
+      // Incomplete evidence never passes: a truncated query, or one whose runs were
+      // ended at the deadline, cannot justify a switch.
+      pass: runs === runsPerQuery && counts.timed_out === 0
         ? (query.should_trigger ? rate >= threshold : counts.activated + counts.direct_tool === 0)
         : false,
     });
@@ -269,6 +377,7 @@ export async function runSkillActivationEval(options: SkillEvalOptions): Promise
   const description = subject.descriptionOverride ?? subject.description;
   const directCalls = results.reduce((sum, result) => sum + result.direct_tool, 0);
   const activations = results.reduce((sum, result) => sum + result.activated, 0);
+  const timedOutRuns = results.reduce((sum, result) => sum + result.timed_out, 0);
   const truncated = spent >= budget && results.some((result) => result.runs < runsPerQuery);
   const completeEvidence = positives.length > 0 && negatives.length > 0;
   const modelMismatch = [...observedModels].some((model) => model !== options.model);
@@ -285,6 +394,7 @@ export async function runSkillActivationEval(options: SkillEvalOptions): Promise
     complete_evidence: completeEvidence,
     observed_models: [...observedModels],
     model_mismatch: modelMismatch,
+    timed_out_runs: timedOutRuns,
     queries: results,
     summary: {
       positives_passing: positives.filter((result) => result.pass).length,
@@ -292,9 +402,10 @@ export async function runSkillActivationEval(options: SkillEvalOptions): Promise
       negatives_passing: negatives.filter((result) => result.pass).length,
       negatives_total: negatives.length,
     },
-    // A negative-only set, a truncated run or an answer from another model is not
-    // evidence that the switch is safe.
-    passed: completeEvidence && !truncated && !modelMismatch && results.every((result) => result.pass),
+    // A negative-only set, a truncated run, an interrupted run or an answer from
+    // another model is not evidence that the switch is safe.
+    passed: completeEvidence && !truncated && !modelMismatch && timedOutRuns === 0
+      && results.every((result) => result.pass),
     redundant: Boolean(subject.tool) && directCalls > activations,
   };
 }
