@@ -24,6 +24,7 @@ import { fireDailyIfDue, fireWeeklyIfDue } from "./continuity/wall-clock-schedul
 import { CrossingManager } from "./continuity/crossing";
 import { AnimaEntityStore } from "./memory/anima-entity-store";
 import { createAgentMemoryStore } from "./memory";
+import { retainBankFor } from "./memory/hindsight-retain";
 import type { AgentMemoryStore } from "./memory/contract";
 import { TrustSystem } from "./evaluation/trust-system";
 import { TRUST_DOMAINS, type TrustDomain } from "./evaluation/trust-system";
@@ -261,12 +262,17 @@ async function resolveAgentMemoryStore(roomDir: string): Promise<AgentMemoryStor
   return createAgentMemoryStore(config, roomDir);
 }
 
-/** The agent's own Hindsight bank (`memory.hindsightBank`) from her room config, read per agent (#664). */
+/**
+ * The bank this agent's room consented to retain reflections to, read per agent (#664): the exact
+ * `anima-<agent>` bank, and only when `memory.hindsightRetain: true` opts in. An agent name comes
+ * from the room directory, so it is derived here rather than trusted from the config.
+ */
 async function resolveAgentHindsightBank(roomDir: string): Promise<string | undefined> {
   const configPath = join(roomDir, "config.yaml");
   if (!existsSync(configPath)) return undefined;
   try {
-    return loadRoomConfig(readFileSync(configPath, "utf-8")).memory?.hindsightBank;
+    const agent = roomDir.replace(/\/+$/, "").split("/").pop() ?? "";
+    return retainBankFor(agent, loadRoomConfig(readFileSync(configPath, "utf-8")).memory);
   } catch {
     return undefined;
   }

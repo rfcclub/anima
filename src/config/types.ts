@@ -119,6 +119,8 @@ export interface MemoryConfig {
   recallScope?: "full" | "pin" | "none";
   /** Pilot: also recall from this Hindsight bank beside the normal adapter. Recall only, never blocks a turn. */
   hindsightBank?: string;
+  /** Also retain this agent's reflections and review verdicts to Hindsight. Default false. */
+  hindsightRetain?: boolean;
   /** Wait for the Hindsight leg before giving up on it. Default 6000. */
   hindsightTimeoutMs?: number;
   /** Rows the Hindsight leg may add on top of the normal topK rows. Default 2. */
@@ -303,6 +305,7 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
           crossSessionBootstrap: readOptionalBoolean(memory, "memory.crossSessionBootstrap"),
           recallScope: readRecallScope(memory, "memory.recallScope"),
           hindsightBank: readString(memory, "memory.hindsightBank"),
+          hindsightRetain: readOptionalBoolean(memory, "memory.hindsightRetain"),
           hindsightTimeoutMs: readNumber(memory, "memory.hindsightTimeoutMs"),
           hindsightTopK: readNumber(memory, "memory.hindsightTopK"),
           dedicatedStore: isRecord(readAtPath(memory, "memory.dedicatedStore"))

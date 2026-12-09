@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { MemoryConfig } from "../config/types";
 import type { HindsightLog } from "./hindsight-adapter";
 
 /**
@@ -14,12 +15,14 @@ import type { HindsightLog } from "./hindsight-adapter";
  * The bank layering is decided by the owner: one bank per agent (`anima-<agent>`) for that agent's
  * own learning, the existing colony bank for collective conclusions, and the repository bank for
  * harness sessions only. This writer therefore refuses a repository bank and any bank that is not
- * the calling agent's own: a reflection for agent A must never be retained into agent B's bank.
+ * exactly the calling agent's own: a reflection for agent A must never be retained into agent B's
+ * bank.
  *
- * The caller gates it on `memory.hindsightBank`; with the setting absent nothing here is called and
- * no network call is made. A Hindsight outage never fails the sweep or the review: this function
- * never throws. Log lines carry agent, bank, outcome, latency and reason only — never the content
- * or the token.
+ * Outbound retaining is its own consent, separate from the recall-only `memory.hindsightBank`
+ * setting: `memory.hindsightRetain: true` is what allows a write, and a room configured for recall
+ * alone keeps making no network call at all. A Hindsight outage never fails the sweep or the review:
+ * this function never throws. Log lines carry agent, bank, outcome, latency and reason only — never
+ * the content or the token.
  */
 
 /** The retrieval mode a conclusion is retained in: short and self-contained, not a transcript. */
@@ -39,11 +42,19 @@ const REPOSITORY_BANK_PREFIX = "coding-agent::";
 /**
  * The colony's shared bank for collective conclusions (meeting and proposal-review decisions). It is
  * the only shared bank an agent's conclusion may reach: the repository bank holds harness sessions,
- * and an agent's own bank is private to her.
+ * and an agent's own bank is private to her. The name is reserved: no agent owns it.
  */
 export const COLONY_BANK = "anima-colony";
 
 const AGENT_NAME = /^[a-z0-9][a-z0-9_-]*$/;
+
+/**
+ * The exact bank that belongs to `agent`. Ownership is by exact name, never by prefix: agent names
+ * may be hyphenated (`jade-x`), so a prefix rule would let `jade` write into `jade-x`'s bank.
+ */
+export function agentBank(agent: string): string {
+  return `anima-${agent}`;
+}
 
 interface HindsightConfig {
   apiUrl: string;
@@ -53,7 +64,7 @@ interface HindsightConfig {
 export interface RetainConclusionOptions {
   /** The agent whose learning this is. The bank must belong to her. */
   agent: string;
-  /** The bank to retain into, from that agent's `memory.hindsightBank`. */
+  /** The bank to retain into. For an agent's own learning it must be exactly `anima-<agent>`. */
   bank: string;
   /** The conclusion itself: a short statement, not a transcript. */
   content: string;
@@ -89,17 +100,44 @@ const FAILURE_STATUSES = new Set(["failed", "failure", "error", "cancelled", "ca
 /**
  * Why `bank` cannot hold this agent's conclusion, or undefined when it can.
  *
- * The repository bank is refused because it holds harness sessions with private matters, and ANIMA
- * agents never read it; another agent's bank is refused because her learning is her own. A pilot
- * suffix is allowed (`anima-cleo-pilot`), a different agent's name is not (`anima-hana`).
+ * Ownership is exact: the canonical `anima-<agent>` and nothing else. A hyphenated agent name makes
+ * prefix matching unsafe (`jade` would claim `anima-jade-x`), and a suffix that merely looks like a
+ * pilot is not an ownership proof, so neither is accepted. The repository bank is refused because it
+ * holds harness sessions with private matters, and ANIMA agents never read it; another agent's bank
+ * is refused because her learning is her own; the colony bank is reserved for collective conclusions
+ * and is never an agent's own bank.
  */
 export function agentBankProblem(agent: string, bank: string): string | undefined {
   if (!AGENT_NAME.test(agent)) return "invalid-agent";
   if (!bank) return "no-bank";
   if (bank.startsWith(REPOSITORY_BANK_PREFIX)) return "repository-bank";
-  const own = `anima-${agent}`;
-  if (bank === own || bank.startsWith(`${own}-`)) return undefined;
+  if (bank === COLONY_BANK) return "reserved-colony-bank";
+  if (bank === agentBank(agent)) return undefined;
   return "not-agent-bank";
+}
+
+/** Why `bank` cannot hold a collective conclusion: only the exact colony bank can. */
+export function colonyBankProblem(bank: string): string | undefined {
+  if (!bank) return "no-bank";
+  if (bank.startsWith(REPOSITORY_BANK_PREFIX)) return "repository-bank";
+  if (bank !== COLONY_BANK) return "not-colony-bank";
+  return undefined;
+}
+
+/**
+ * The outbound consent decision for one agent's room: where her own learning may be retained, or
+ * undefined when the room has not opted in.
+ *
+ * `memory.hindsightRetain: true` is the opt-in and `memory.hindsightBank` names the bank; a room
+ * that only sets `hindsightBank` (the older, recall-only pilot) retains nothing. The bank must be
+ * exactly her own `anima-<agent>`; a room configured with any other bank has no consent to retain,
+ * so a configuration mistake fails closed instead of writing into someone else's bank.
+ */
+export function retainBankFor(agent: string, memory: MemoryConfig | undefined): string | undefined {
+  if (memory?.hindsightRetain !== true) return undefined;
+  const bank = memory.hindsightBank;
+  if (!bank) return undefined;
+  return agentBankProblem(agent, bank) === undefined ? bank : undefined;
 }
 
 function readConfig(path: string): HindsightConfig | null {
@@ -132,8 +170,7 @@ export function boundConclusion(text: string, max: number = MAX_CONCLUSION_CHARS
 export async function retainConclusion(options: RetainConclusionOptions): Promise<RetainConclusionResult> {
   // The bank is checked before anything else: a misconfigured room must fail closed, never write
   // one agent's learning into another agent's bank or into the repository bank.
-  const bankProblem = agentBankProblem(options.agent, options.bank);
-  return sendConclusion(options, bankProblem);
+  return sendConclusion(options, agentBankProblem(options.agent, options.bank));
 }
 
 /**
@@ -176,6 +213,7 @@ async function sendConclusion(
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
+      timer = undefined; // it fired; there is nothing left to clear
       controller.abort();
       reject(new DOMException("retain deadline exceeded", "AbortError"));
     }, timeoutMs);
@@ -220,15 +258,22 @@ async function sendConclusion(
     if (res.status === 202 || operationId || QUEUED_STATUSES.has(status) || body?.async === true) {
       return done("queued", "not-confirmed");
     }
+    // `success: true` alone proves the request was answered, not that anything was stored: Hindsight
+    // 1.2.0's synchronous retain names a stored item with `items_count: 1`, and without that count the
+    // acknowledgement stays unconfirmed rather than being reported as stored.
     const stored = typeof body?.items_count === "number" ? body.items_count : Number.NaN;
-    if (Number.isFinite(stored)) return stored >= 1 ? done("ok") : done("error", "no-items");
-    if (body?.success === true) return done("ok");
-    return done("error", body ? "no-item-count" : "unreadable-body");
+    if (!Number.isFinite(stored)) return done("error", body ? "no-item-count" : "unreadable-body");
+    return stored >= 1 ? done("ok") : done("error", "no-items");
   } catch (error) {
     const aborted = controller.signal.aborted || (error instanceof Error && error.name === "AbortError");
     return done("error", aborted ? "timeout" : error instanceof Error ? error.name : "unknown");
   } finally {
-    if (timer) clearTimeout(timer);
+    // Every exit clears the deadline — success, HTTP failure, thrown request and timeout alike — so a
+    // completed retain leaves no timer behind to fire against an already-finished call.
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
   }
 }
 
@@ -236,15 +281,16 @@ export interface RetainVerdictOptions {
   /** The agent who reached the verdict. */
   agent: string;
   /**
-   * Her own bank (`memory.hindsightBank`). Her learning about her own review — what she saw and
+   * Her own bank, when her room opted in. Her learning about her own review — what she saw and
    * decided — belongs here; absent means no per-agent retain.
    */
   agentBank?: string;
   /**
-   * The colony bank for collective conclusions (a review of a proposal is a colony decision).
-   * Absent means no collective retain.
+   * True when this verdict is a collective conclusion the colony may share. The caller decides this
+   * from the review's kind and the repository's visibility; without it nothing reaches the colony
+   * bank, so a private review stays private.
    */
-  colonyBank?: string;
+  collective?: boolean;
   /** The verdict itself, e.g. `APPROVE`. Kept as one word so the conclusion stays short. */
   verdict: string;
   /** The short conclusion: the finding, not the review transcript. */
@@ -262,14 +308,15 @@ export interface RetainVerdictOptions {
 export interface RetainVerdictResult {
   /** The per-agent retain, when a bank was configured. */
   agent?: RetainConclusionResult;
-  /** The colony retain, when a bank was configured. */
+  /** The colony retain, when a collective verdict was shared. */
   colony?: RetainConclusionResult;
 }
 
 /**
- * Retain a review verdict: once to the agent's own bank and, for a collective verdict, once to the
- * colony bank. A repository bank is refused for both, since ANIMA agents never read harness
- * sessions. Never throws, like `retainConclusion`; a Hindsight failure cannot change the review.
+ * Retain a review verdict: once to the agent's own bank and, only for a verdict the caller marks
+ * collective, once to the colony bank. A repository bank is refused for both, since ANIMA agents
+ * never read harness sessions. Never throws, like `retainConclusion`; a Hindsight failure cannot
+ * change the review.
  */
 export async function retainVerdict(options: RetainVerdictOptions): Promise<RetainVerdictResult> {
   const content = `${options.subject}: ${options.verdict}\n\n${boundConclusion(options.conclusion)}`;
@@ -285,14 +332,9 @@ export async function retainVerdict(options: RetainVerdictOptions): Promise<Reta
   };
   const result: RetainVerdictResult = {};
   if (options.agentBank) result.agent = await retainConclusion({ ...shared, bank: options.agentBank });
-  if (options.colonyBank) {
-    // Only the colony bank is a shared destination; the repository bank is never one.
-    const problem = options.colonyBank === COLONY_BANK || options.colonyBank.startsWith(`${COLONY_BANK}-`)
-      ? undefined
-      : options.colonyBank.startsWith(REPOSITORY_BANK_PREFIX)
-        ? "repository-bank"
-        : "not-colony-bank";
-    result.colony = await sendConclusion({ ...shared, bank: options.colonyBank }, problem);
+  if (options.collective === true) {
+    // Only the exact colony bank is a shared destination; the repository bank is never one.
+    result.colony = await sendConclusion({ ...shared, bank: COLONY_BANK }, colonyBankProblem(COLONY_BANK));
   }
   return result;
 }

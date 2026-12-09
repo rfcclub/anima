@@ -33,8 +33,10 @@ export interface LucidDreamSweepOptions {
    *  directly via AgentMemoryStore.remember(). Omitting it keeps the sweep
    *  file-only, same as before this was added. */
   resolveMemoryStore?: (roomDir: string) => Promise<AgentMemoryStore | undefined>;
-  /** Optional — the agent's own Hindsight bank (`memory.hindsightBank`), read per agent. Absent or
-   *  undefined keeps the reflection out of Hindsight: no network call is made at all. */
+  /** Optional — the agent's own Hindsight bank, read per agent. It is only ever the bank the room
+   *  consented to outbound retaining to (`memory.hindsightRetain: true` with her exact
+   *  `anima-<agent>` bank). Absent or undefined keeps the reflection out of Hindsight: no network
+   *  call is made at all, so a recall-only room behaves exactly as before. */
   resolveHindsightBank?: (roomDir: string) => Promise<string | undefined>;
   /** Where the retain sends the conclusion and how it reports it; read per call, never logged. */
   hindsight?: {
@@ -100,8 +102,9 @@ export class LucidDreamSweep {
           const result = await lucidDream.run({ roomDir, roomsDir, agentName: agent, userPrompt: prompt, provider, memoryStore });
           reflected = true;
           // The agent's conclusion, not the transcript, goes into her own bank. Only a finished
-          // reflection is retained, and a retain failure can never change the reflection outcome.
-          await this.retainReflection(options, agent, result.response);
+          // reflection that actually stated a conclusion is retained, and a retain failure can
+          // never change the reflection outcome.
+          await this.retainReflection(options, agent, result.conclusion);
         } catch (err) {
           console.error(
             JSON.stringify({
@@ -170,11 +173,14 @@ export class LucidDreamSweep {
    * room that has not opted in behaves exactly as before. `retainConclusion` never throws and refuses
    * a bank that belongs to another agent or to a repository, so an outage or a misconfigured room
    * cannot fail the sweep and cannot move one agent's learning into someone else's bank.
+   *
+   * Only the reflection's own conclusion is eligible. A reflection that stated none fails closed
+   * here — the raw answer may echo private context, so it is never sent instead.
    */
   private async retainReflection(
     options: LucidDreamSweepOptions,
     agent: string,
-    response: string,
+    conclusion: string,
   ): Promise<RetainConclusionResult | undefined> {
     let bank: string | undefined;
     try {
@@ -192,10 +198,13 @@ export class LucidDreamSweep {
       return undefined;
     }
     if (!bank) return undefined;
+    // Fail closed on a reflection that stated no conclusion: an empty conclusion is not a
+    // conclusion, and the raw answer (which may echo private context) is never a substitute.
+    if (conclusion.trim() === "") return undefined;
     return (options.retainConclusionFn ?? retainConclusion)({
       agent,
       bank,
-      content: response,
+      content: conclusion,
       context: "lucid dream reflection",
       tags: ["lucid-dream"],
       ...options.hindsight,

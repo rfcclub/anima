@@ -253,7 +253,20 @@ function hindsightConfig(): string {
   return path;
 }
 
-test("with a bank configured for an agent, a completed reflection retains one conclusion to her own bank", async () => {
+/** A reflection that states its conclusion the way the prompt asks, beside private context it echoed. */
+const concludingProvider: Provider = {
+  name: "fake" as Provider["name"],
+  async query(_req: ProviderRequest): Promise<ProviderResponse> {
+    return {
+      message: {
+        role: "assistant",
+        content: "PRIVATE-CONTEXT-ECHO from the prompt\n\n## Conclusion\nI carry the migration forward.\n",
+      },
+    };
+  },
+};
+
+test("with a bank consented to for an agent, a completed reflection retains one conclusion to her own bank", async () => {
   const seen: Array<{ url: string; body: { mode: string; items: Array<{ content: string; context: string }> } }> = [];
   const fetchFn = (async (url: string, init: RequestInit) => {
     seen.push({ url, body: JSON.parse(String(init.body)) });
@@ -262,7 +275,7 @@ test("with a bank configured for an agent, a completed reflection retains one co
 
   await new LucidDreamSweep().run({
     roomsDir,
-    resolveProvider: async () => fakeProvider,
+    resolveProvider: async () => concludingProvider,
     prompt: "reflect",
     resolveHindsightBank: async (roomDir) => (roomDir.endsWith("/lena") ? "anima-lena" : undefined),
     hindsight: { configPath: hindsightConfig(), fetchFn },
@@ -272,8 +285,29 @@ test("with a bank configured for an agent, a completed reflection retains one co
   expect(seen[0]!.url).toBe("http://hs.test:8891/v1/default/banks/anima-lena/memories");
   expect(seen[0]!.body.mode).toBe("concise");
   expect(seen[0]!.body.items).toHaveLength(1);
-  expect(seen[0]!.body.items[0]!.content).toBe("reflection");
+  // Only the conclusion leaves the process; the echoed context never does.
+  expect(seen[0]!.body.items[0]!.content).toBe("I carry the migration forward.");
   expect(seen[0]!.body.items[0]!.context).toBe("lucid dream reflection");
+  expect(JSON.stringify(seen)).not.toContain("PRIVATE-CONTEXT-ECHO");
+});
+
+test("a reflection that states no conclusion retains nothing: the raw answer is never sent instead", async () => {
+  let calls = 0;
+  const fetchFn = (async () => {
+    calls++;
+    return new Response(JSON.stringify({ success: true, items_count: 1 }), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  await new LucidDreamSweep().run({
+    roomsDir,
+    resolveProvider: async () => fakeProvider, // answers "reflection", with no `## Conclusion`
+    prompt: "reflect",
+    resolveHindsightBank: async () => "anima-lena",
+    hindsight: { configPath: hindsightConfig(), fetchFn },
+  });
+
+  expect(calls).toBe(0);
+  expect((await readState()).completed).toBe(true);
 });
 
 test("without a configured bank no network call is made", async () => {
@@ -285,7 +319,7 @@ test("without a configured bank no network call is made", async () => {
 
   await new LucidDreamSweep().run({
     roomsDir,
-    resolveProvider: async () => fakeProvider,
+    resolveProvider: async () => concludingProvider,
     prompt: "reflect",
     resolveHindsightBank: async () => undefined,
     hindsight: { configPath: hindsightConfig(), fetchFn },
@@ -295,25 +329,19 @@ test("without a configured bank no network call is made", async () => {
   expect((await readState()).completed).toBe(true);
 });
 
-test("a Hindsight failure does not change the sweep outcome and is logged without the reflection text", async () => {
+test("a Hindsight failure does not change the sweep outcome and is logged without the conclusion", async () => {
   const logged: string[] = [];
-  const realError = console.error;
-  console.error = (line: unknown) => { logged.push(String(line)); };
-  try {
-    await new LucidDreamSweep().run({
-      roomsDir,
-      resolveProvider: async () => fakeProvider,
-      prompt: "reflect",
-      resolveHindsightBank: async () => "anima-lena",
-      hindsight: {
-        configPath: hindsightConfig(),
-        fetchFn: (async () => { throw new Error("hindsight down"); }) as unknown as typeof fetch,
-        log: (level, msg, fields) => console.error(JSON.stringify({ level, msg, ...fields })),
-      },
-    });
-  } finally {
-    console.error = realError;
-  }
+  await new LucidDreamSweep().run({
+    roomsDir,
+    resolveProvider: async () => concludingProvider,
+    prompt: "reflect",
+    resolveHindsightBank: async () => "anima-lena",
+    hindsight: {
+      configPath: hindsightConfig(),
+      fetchFn: (async () => { throw new Error("hindsight down"); }) as unknown as typeof fetch,
+      log: (_level, msg, fields) => logged.push(`${msg} ${JSON.stringify(fields)}`),
+    },
+  });
 
   const state = await readState();
   expect(state.completed).toBe(true);
@@ -321,7 +349,8 @@ test("a Hindsight failure does not change the sweep outcome and is logged withou
   const atHindsight = logged.filter((line) => line.includes("hindsight retain conclusion"));
   expect(atHindsight).toHaveLength(2);
   expect(atHindsight.every((line) => line.includes('"outcome":"error"'))).toBe(true);
-  expect(logged.join("\n")).not.toContain("reflection"); // never the content
+  expect(logged.join("\n")).not.toContain("migration forward"); // never the content
+  expect(logged.join("\n")).not.toContain("PRIVATE-CONTEXT-ECHO");
 });
 
 test("a reflection for agent A is never retained into agent B's bank or the repository bank", async () => {
@@ -334,7 +363,7 @@ test("a reflection for agent A is never retained into agent B's bank or the repo
   const logged: string[] = [];
   await new LucidDreamSweep().run({
     roomsDir,
-    resolveProvider: async () => fakeProvider,
+    resolveProvider: async () => concludingProvider,
     prompt: "reflect",
     // A misconfigured room: lena's bank is hana's, hana's bank is the repository bank.
     resolveHindsightBank: async (roomDir) => (roomDir.endsWith("/lena") ? "anima-hana" : "coding-agent::anima"),

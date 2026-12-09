@@ -732,8 +732,10 @@ describe("MeshJobConsumer: a completed review's verdict reaches Hindsight (#664)
     const { c } = consumerWithRetain(jobs, gh, t, async (input) => { seen.push(input); });
     await c.tick();
 
+    // An ordinary pull-request review is a `change`, never a collective proposal verdict.
     expect(seen).toEqual([{
-      agent: "jade", repo: "rfcclub/anima", pr: 80, verdict: "APPROVE",
+      agent: "jade", repo: "rfcclub/anima", number: 80, on: "pr", kind: "change",
+      verdict: "APPROVE", visibility: "unknown",
       conclusion: "The change is one concrete step and its open question is answered.",
     }]);
     expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);

@@ -54,6 +54,19 @@ export function ghReader(run: GhRunner): GitHubReader {
         })),
       };
     },
+    async repositoryVisibility(repo) {
+      // The audience of a verdict, so the colony bank only ever holds a public conclusion (#664). Anything
+      // other than an explicit "public" is not public: a read failure is `unknown`, never a grant.
+      try {
+        const raw = await run(["api", `repos/${repo}`, "--jq", ".visibility"]);
+        const visibility = raw.trim().toLowerCase();
+        return visibility === "public" || visibility === "private" || visibility === "internal"
+          ? visibility
+          : "unknown";
+      } catch {
+        return "unknown";
+      }
+    },
     async reviews(repo, n) {
       const out = await run([
         "api", `repos/${repo}/pulls/${n}/reviews`, "--paginate",
