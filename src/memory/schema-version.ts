@@ -51,16 +51,33 @@ export interface MigrationOptions {
 }
 
 /**
- * Run `migrate` and record `version`, both in one transaction. A throwing
+ * Run `migrate` and record `version`, both in one write transaction. A throwing
  * migration rolls back and leaves the previous version in place.
+ *
+ * The transaction is taken with `BEGIN IMMEDIATE`, so the write reservation is
+ * acquired *before* the version is read. Two processes starting at the same
+ * moment therefore cannot both read version 0, both run DDL, and have the
+ * second one stamp an older version over the newer schema: the loser either
+ * waits for the winner's commit and then sees its version, or times out with
+ * `SQLITE_BUSY` and migrates nothing.
  */
 export function applyMigrations(db: Database, options: MigrationOptions): void {
-  assertSchemaVersion(db, options.dbPath, options.version);
-  if (readSchemaVersion(db) === options.version) return;
+  // Read-only fast path for the common case: an already current database needs
+  // no write reservation. The authoritative check is repeated under the lock.
+  if (assertSchemaVersionOrZero(db, options) === options.version) return;
   db.transaction(() => {
+    assertSchemaVersion(db, options.dbPath, options.version);
+    if (readSchemaVersion(db) === options.version) return;
     options.migrate(db);
     writeSchemaVersion(db, options.version);
-  })();
+  }).immediate();
+}
+
+/** Version under the same "too new" guard, without requiring the write lock. */
+function assertSchemaVersionOrZero(db: Database, options: MigrationOptions): number {
+  const found = readSchemaVersion(db);
+  if (found > options.version) throw new DatabaseSchemaTooNewError(options.dbPath, found, options.version);
+  return found;
 }
 
 function hasColumn(db: Database, table: string, column: string): boolean {

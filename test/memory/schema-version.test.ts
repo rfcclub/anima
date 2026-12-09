@@ -157,3 +157,51 @@ describe("SessionStore schema version", () => {
     expect(() => new SessionStore(path)).toThrow(DatabaseSchemaTooNewError);
   });
 });
+
+describe("applyMigrations lock ordering", () => {
+  // Concurrent startup: two processes both see version 0 and both run the
+  // migration. The version read must happen after the write reservation, or
+  // the second one stamps an older version over the first one's newer schema.
+  test("takes the write reservation before reading the version", () => {
+    const path = join(dir, "concurrent.db");
+    const a = new Database(path);
+    a.exec("CREATE TABLE t (id TEXT)");
+    a.exec("BEGIN IMMEDIATE");
+    a.exec("PRAGMA user_version=5");
+
+    const b = new Database(path);
+    let ran = 0;
+    try {
+      // The writer above holds the lock: the second start must not run DDL
+      // against a version it read before the lock.
+      expect(() =>
+        applyMigrations(b, { dbPath: path, version: 2, migrate: () => { ran++; } }),
+      ).toThrow();
+      expect(ran).toBe(0);
+    } finally {
+      a.exec("COMMIT");
+      a.close();
+      b.close();
+    }
+
+    // Once the lock is free the second start re-reads the stamp: the version
+    // the first writer committed is newer than it supports.
+    const c = new Database(path);
+    expect(() =>
+      applyMigrations(c, { dbPath: path, version: 2, migrate: () => { ran++; } }),
+    ).toThrow(DatabaseSchemaTooNewError);
+    expect(ran).toBe(0);
+    c.close();
+  });
+
+  test("stamps the version the same transaction wrote", () => {
+    const path = join(dir, "same-tx.db");
+    const db = new Database(path);
+    applyMigrations(db, { dbPath: path, version: 3, migrate: () => {} });
+
+    const other = new Database(path);
+    expect(readSchemaVersion(other)).toBe(3);
+    other.close();
+    db.close();
+  });
+});

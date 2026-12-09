@@ -5,6 +5,7 @@ import { GoogleGenerativeAI, TaskType } from "@google/generative-ai";
 import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope } from "./contract";
 import { configureMemoryWal } from "./sqlite-wal";
 import { addColumnIfMissing, applyMigrations } from "./schema-version";
+import { embeddingEgressDecision } from "./embedding-egress";
 
 /** Current on-disk schema version for the neuron graph (see `schema-version.ts`). */
 const SCHEMA_VERSION = 1;
@@ -401,18 +402,36 @@ export class AnimaEntityStore {
    * that were filled. A write-time embedding failure (rate limit, provider
    * outage) leaves the neuron unreachable by vector search; this is the
    * backfill that repairs those neurons. FTS recall is unaffected.
+   *
+   * This runs unattended, long after the memory was written, so each row goes
+   * through `embeddingEgressDecision` before its content leaves the process:
+   * a locked scope (column or legacy metadata marker) or an explicit
+   * confidentiality flag keeps the neuron out of the selection entirely.
    */
   async backfillEmbeddings(limit = 100): Promise<string[]> {
     if (!this.embeddingsAvailable) return [];
     const rows = this.stmt(
-      `SELECT n.id AS id, n.content AS content FROM neurons n
+      `SELECT n.id AS id, n.content AS content, n.scope AS scope, n.type AS type, n.metadata AS metadata
+       FROM neurons n
        LEFT JOIN embeddings e ON e.neuron_id = n.id AND e.model = ?
        WHERE e.neuron_id IS NULL
-       ORDER BY n.created_at ASC
-       LIMIT ?`,
-    ).all(EMBEDDING_MODEL, limit) as Array<{ id: string; content: string }>;
+       ORDER BY n.created_at ASC`,
+    ).all(EMBEDDING_MODEL) as Array<{
+      id: string;
+      content: string;
+      scope: string | null;
+      type: string | null;
+      metadata: string | null;
+    }>;
     const filled: string[] = [];
     for (const row of rows) {
+      if (filled.length >= limit) break;
+      const decision = embeddingEgressDecision({
+        scope: row.scope,
+        type: row.type,
+        metadata: parseMeta(row.metadata ?? undefined),
+      });
+      if (!decision.eligible) continue;
       // storeEmbedding reports success by leaving a row in `embeddings`.
       await this.storeEmbedding(row.id, row.content);
       if (this.getEmbedding(row.id) !== null) filled.push(row.id);
