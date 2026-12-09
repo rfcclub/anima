@@ -38,13 +38,14 @@ export async function readSkillSubject(
     : basename(basename(skillPath, ".md"), ".md");
   const description = typeof frontmatter.description === "string" ? frontmatter.description : "";
   if (!description) throw new Error(`${skillPath}: no description in frontmatter`);
-  const tool = overrides.tool
-    ?? (Array.isArray(frontmatter["allowed-tools"]) ? (frontmatter["allowed-tools"] as string[])[0] : undefined);
+  // The tool a wrapper skill exists to call is declared explicitly (`--tool`), never
+  // guessed from the advisory `allowed-tools` list: a wrong guess would misreport the
+  // skill as redundant.
   return {
     path: skillPath,
     name,
     description,
-    ...(tool ? { tool } : {}),
+    ...(overrides.tool ? { tool: overrides.tool } : {}),
     ...(overrides.descriptionOverride ? { descriptionOverride: overrides.descriptionOverride } : {}),
   };
 }
