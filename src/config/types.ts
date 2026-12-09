@@ -219,7 +219,17 @@ export class ConfigValidationError extends Error {
 }
 
 export function loadRoomConfig(yamlText: string): RoomConfig {
+  return parseRoomConfig(yaml.load(yamlText));
+}
+
+/** Detect default inheritance in a valid room config before normalization hides it. */
+export function inheritsToolPolicyEnforce(yamlText: string): boolean {
   const parsed = yaml.load(yamlText);
+  parseRoomConfig(parsed);
+  return isRecord(parsed) && isRecord(parsed.policy) && parsed.policy.enforce === undefined;
+}
+
+function parseRoomConfig(parsed: unknown): RoomConfig {
   if (!isRecord(parsed)) {
     throw new ConfigValidationError("config must be a YAML object");
   }
