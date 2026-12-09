@@ -4,6 +4,7 @@ import {
 } from "./anima-continuity-client.ts";
 import { createDirectRecallPolicy } from "./bruno-recall-policy.ts";
 import { defaultSharedKnowledgeComposition } from "../../../src/shared-knowledge/composition.ts";
+import { sharedKnowledgeMayReachRemoteRecipient } from "../../../src/shared-knowledge/boundary.ts";
 import type {
   TenantMeshRegistrationPort,
   TenantRuntimeTenant,
@@ -63,9 +64,14 @@ export function createDefaultTenantDefinitions(
         continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, "bruno", fetcher),
         mesh: options.mesh,
         platform: options.brunoPlatform,
-        // The colony's shared knowledge is a real `rag` source when a local index exists.
         recallPolicy: createDirectRecallPolicy({
-          dispatchers: { rag: defaultSharedKnowledgeComposition().dispatcher },
+          // A direct-recall answer travels to the joining runtime, which is a
+          // remote recipient by default: the shared-knowledge passages are only
+          // wired in when the owner opted in with ANIMA_SHARED_KNOWLEDGE_SHARE=1.
+          // Without them the `rag` placeholder is still dropped, never surfaced.
+          dispatchers: sharedKnowledgeMayReachRemoteRecipient()
+            ? { rag: defaultSharedKnowledgeComposition().dispatcher }
+            : {},
         }),
       },
     ],

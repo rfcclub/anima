@@ -37,8 +37,17 @@ export interface TenantMeshRegistrationPort {
   }): void;
 }
 
+/** Optional shared-knowledge filters a direct recall question may carry. */
+export interface TenantDirectRecallFilters {
+  /** Restrict shared-knowledge results to one source kind (a top-level directory). */
+  kind?: string;
+  /** Keep shared-knowledge documents dated on or after this `YYYY-MM-DD` day. */
+  since?: string;
+}
+
 export interface TenantDirectRecallPolicy {
-  recall(query: string): Promise<unknown>;
+  /** The second argument only appears when the question carried a filter, so a plain recall is unchanged. */
+  recall(query: string, filters?: TenantDirectRecallFilters): Promise<unknown>;
 }
 
 /**
@@ -480,17 +489,19 @@ export class TenantIdentityRuntime {
       throw new Error("query is required");
     }
     if (tenant.recallPolicy) {
-      return tenant.recallPolicy.recall({
-        query: input.query,
+      const filters = {
         ...(input.kind ? { kind: input.kind } : {}),
         ...(input.since ? { since: input.since } : {}),
-      });
+      };
+      return tenant.recallPolicy.recall(input.query, Object.keys(filters).length > 0 ? filters : undefined);
     }
     if (tenant.continuity.directRecall) {
       return tenant.continuity.directRecall({
         grantId: session.grantId,
         stateHash: input.stateHash,
         query: input.query,
+        ...(input.kind ? { kind: input.kind } : {}),
+        ...(input.since ? { since: input.since } : {}),
       });
     }
     throw new Error("tenant direct recall is unavailable");

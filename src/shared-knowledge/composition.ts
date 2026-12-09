@@ -121,12 +121,14 @@ export function sharedKnowledgeCatalogForRemoteRecipient(
  * runtime. The default is none: a remote recipient receives neither passages nor
  * source metadata unless the owner opted in with `ANIMA_SHARED_KNOWLEDGE_SHARE=1`.
  */
-export function sharedKnowledgeReaderForRemoteRecipient(): (request: {
+export function sharedKnowledgeReaderForRemoteRecipient(
+  env: Record<string, string | undefined> = Bun.env,
+): (request: {
   query: string;
   kind?: string;
   since?: string;
 }) => KnowledgePassage[] {
-  if (!sharedKnowledgeMayReachRemoteRecipient()) return () => [];
+  if (!sharedKnowledgeMayReachRemoteRecipient(env)) return () => [];
   const composition = defaultSharedKnowledgeComposition();
   return (request) => composition.reader(request);
 }

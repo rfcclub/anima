@@ -12,7 +12,7 @@ Only a small curated lexicon used to be searchable. The large majority of the sh
 
 - **Incremental.** A file is (re)indexed only when its content hash changes — a touched file with the same bytes is not re-indexed, and an edited file is re-indexed even if its modification time did not move. A file that no longer exists is removed from results.
 - **Local only.** The index and its content never leave the machine and are never committed. It lives at `ANIMA_KNOWLEDGE_INDEX` (default `~/.anima/shared-knowledge/index.db`); the shared directory is `ANIMA_KNOWLEDGE_ROOT`, then `AGORA_ROOT`, then `~/agora`.
-- **Read-only by construction.** The query operation opens the index with SQLite's `readonly` flag and never touches the shared directory.
+- **Read-only by construction.** The query operation opens the index with SQLite's `readonly` flag and never touches the shared directory. Two things are deliberately separate: the *request-time reader* (an agent's question) only opens the finished index, and the *refresh job* (`runKnowledgeRefresh` / `startSharedKnowledgeRefreshJob`) walks the directory and updates the index on its own interval. The job is started once by the server composition root (`startServer`); its first tick is immediate, so a fresh install bootstraps `~/.anima/shared-knowledge/` on first start rather than on the first question.
 
 ## What is never indexed
 
@@ -47,6 +47,8 @@ The escalation guard decides tie breaks between the twin sentinels.
 
 This runs through the identity runtime's **existing recall path**: the `rag` source of `recall()` is dispatched by `createKnowledgeDispatcher`, and an agent asking its own memory (`combineDirectRecall`) also receives the shared-knowledge passages. A missing or broken index degrades to the agent's own memory — it never becomes an error the agent has to handle.
 
+The optional `kind` and `since` filters travel across the public recall boundary too: the tenant HTTP route (`/identity-runtime/continuity/direct-recall`), the tenant runtime, `AnimaContinuityService.directRecall` and the direct-recall policy all carry them to the reader unchanged. `kind` must be a non-empty string (at most 128 characters) and `since` a `YYYY-MM-DD` day; anything else is rejected before the reader runs.
+
 ## The catalog every agent receives
 
 The compiled projection carries a short generated catalog: what each source holds, how many documents, and how fresh it is.
@@ -67,6 +69,19 @@ state databases and backups are deliberately not indexed.
 A source whose newest document is older than `staleAfterDays` (default 30) is flagged stale, so an empty or stale source is visible instead of silent. Directories that hold only machine output appear with `0 documents`.
 
 The catalog is volatile, so it is appended after the prompt's cache boundary and never perturbs the static prefix hash.
+
+### Local only, by default
+
+A catalog of directory names, counts and dates is source metadata, and recalled passages are document content: both must stay on the machine. They are therefore gated at the recipient boundary (`src/shared-knowledge/boundary.ts`) and fail closed:
+
+| Recipient | Receives catalog / passages |
+|-----------|-----------------------------|
+| A provider whose base URL is loopback (`127.0.0.1`, `localhost`, `[::1]`, `file:`, or a local executable) | yes |
+| Any other provider, or one that does not declare itself local (`Provider.localOnly`) | no |
+| A remote continuity recipient (a joining runtime on another host) | no |
+| Any of the above, when the owner sets `ANIMA_SHARED_KNOWLEDGE_SHARE=1` | yes (explicit opt-in) |
+
+`Provider.localOnly` is set by the OpenAI-compatible provider from its base URL; Anthropic is always remote. A host that runs a local model sees the catalog and the passages; a host pointed at a remote API does not, unless the owner deliberately opts in.
 
 ## Non-goals
 

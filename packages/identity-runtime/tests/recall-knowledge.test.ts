@@ -90,3 +90,36 @@ describe("shared knowledge through the recall path", () => {
     }
   });
 });
+
+describe("the optional filters cross the public recall boundary", () => {
+  test("an agent's source kind and since date reach the shared-knowledge reader unchanged", async () => {
+    const { root, index } = fixture();
+    writeFileSync(join(root, "docs/old.md"), "---\nauthor: eli\ndate: 2025-01-01\n---\nThe lantern protocol, older decision.\n");
+    try {
+      runKnowledgeRefresh({ root, index });
+      const asked: Array<{ query: string; kind?: string; since?: string }> = [];
+      const policy = createDirectRecallPolicy({
+        classifier: new FixedClassifier(["rag"]),
+        dispatchers: {
+          rag: (request) => {
+            asked.push(request);
+            return createKnowledgeDispatcher(createKnowledgeReader({ index }))(request);
+          },
+        },
+      });
+
+      const filtered = await policy.recall("lantern protocol", { kind: "docs", since: "2026-01-01" });
+      expect(asked).toEqual([{ query: "lantern protocol", kind: "docs", since: "2026-01-01" }]);
+      expect(filtered.map((result) => result.source)).toEqual(["rag", "bruno_entity"]);
+      expect(filtered[0]!.content).toContain("docs/decision.md");
+      expect(filtered[0]!.content).not.toContain("docs/old.md");
+
+      const plain = await policy.recall("lantern protocol");
+      expect(asked[1]).toEqual({ query: "lantern protocol" });
+      expect(plain[0]!.content).toContain("docs/old.md");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(index, { force: true });
+    }
+  });
+});

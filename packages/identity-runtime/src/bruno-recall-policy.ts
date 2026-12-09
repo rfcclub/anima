@@ -247,10 +247,16 @@ export async function recall(input: string | RecallQuery, deps: RecallDeps = {})
  * is a real shared-knowledge reader when one is wired into `dispatchers`; without
  * one its "not yet implemented" placeholder is never surfaced as memory.
  */
-export function createDirectRecallPolicy(deps: RecallDeps = {}): { recall(input: string | RecallQuery): Promise<RecallResult[]> } {
+export function createDirectRecallPolicy(deps: RecallDeps = {}): {
+  /** `filters` is the tenant boundary's optional shared-knowledge narrowing; a bare string carries none. */
+  recall(input: string | RecallQuery, filters?: { kind?: string; since?: string }): Promise<RecallResult[]>;
+} {
   return {
-    recall: async (input) => {
-      const results = await recall(input, {
+    recall: async (input, filters) => {
+      const request = normalizeRecallQuery(
+        typeof input === "string" ? { query: input, ...filters } : { ...filters, ...normalizeRecallQuery(input) },
+      );
+      const results = await recall(request, {
         ...deps,
         alwaysSources: [...(deps.alwaysSources ?? []), "bruno_entity"],
       });
