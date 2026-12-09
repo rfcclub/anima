@@ -52,6 +52,16 @@ export function isLoopbackBaseUrl(baseUrl: string | undefined): boolean {
   if (!baseUrl) return false;
   const value = baseUrl.trim();
   if (!value) return false;
+  // A network-path reference (`//host/share`) starts with `/` but names a host, so
+  // it is a UNC share like `\\server\share`: local only when that host is loopback.
+  // Judging it as a filesystem path would fail open for a remote machine.
+  if (value.startsWith("//")) {
+    try {
+      return isLoopbackHostname(new URL(`http:${value}`).hostname);
+    } catch {
+      return false;
+    }
+  }
   // A local executable or unix socket is named by a filesystem path, never a host.
   // A Windows drive path (`C:\models\llama.exe`) is local too; a UNC share
   // (`\\server\share`) is a remote host and stays remote.
@@ -65,7 +75,9 @@ export function isLoopbackBaseUrl(baseUrl: string | undefined): boolean {
     // Scheme-less and not a local path or loopback name: unidentifiable, so remote.
     return false;
   }
-  if (url.protocol === "file:") return true;
+  // A `file:` URL names a path on this machine only when it carries no host (three
+  // slashes) or a loopback one; `file://server/share` is another machine's file.
+  if (url.protocol === "file:") return url.hostname === "" || isLoopbackHostname(url.hostname);
   if (url.protocol !== "http:" && url.protocol !== "https:") return false;
   return isLoopbackHostname(url.hostname);
 }

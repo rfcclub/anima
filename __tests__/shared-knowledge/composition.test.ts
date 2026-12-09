@@ -191,6 +191,26 @@ describe("local-only content contract", () => {
     expect(isLoopbackBaseUrl("127.0.0.1")).toBe(true);
     expect(isLoopbackBaseUrl("127.255.255.254:11434")).toBe(true);
   });
+
+  test("a network-path reference names a remote host, never a local path", () => {
+    // `//host/share` starts with `/`, but it is a UNC-style network path: the
+    // authority names another machine, so it must fail closed like `\\server\share`.
+    expect(isLoopbackBaseUrl("//evil.example/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("//server/share/model")).toBe(false);
+    expect(isLoopbackBaseUrl("////evil.example/v1")).toBe(false);
+    // A protocol-relative network path is resolved as a URL and judged by its host.
+    expect(isLoopbackBaseUrl("//localhost:11434/v1")).toBe(true);
+    expect(isLoopbackBaseUrl("//127.0.0.1:11434/v1")).toBe(true);
+  });
+
+  test("a file URL is local only for this machine's own host", () => {
+    // `file://host/path` names another machine's share; only an empty or loopback
+    // host denotes a path on this machine.
+    expect(isLoopbackBaseUrl("file://evil.example/share")).toBe(false);
+    expect(isLoopbackBaseUrl("file://localhost/opt/models/llama")).toBe(true);
+    expect(isLoopbackBaseUrl("file://127.0.0.1/opt/models/llama")).toBe(true);
+    expect(isLoopbackBaseUrl("file:///opt/models/llama")).toBe(true);
+  });
 });
 
 describe("the prompt boundary of a continuity recipient", () => {
