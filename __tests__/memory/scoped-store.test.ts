@@ -39,6 +39,33 @@ test("SC-041b locked scope stays locked even when declared by the cartridge", as
   expect(ok.scope).toBe("scar");
 });
 
+test("SC-047b reads pass through the bounded recent() port when the inner store has it", async () => {
+  const inner: AgentMemoryStore = {
+    async remember() { throw new Error("not used"); },
+    async recall() { return []; },
+    async bootstrap() { return []; },
+    async recent(options) {
+      return [{ id: "r1", content: "recent", scope: "decision", tags: [], confidence: 0.8, source: "test", createdAt: new Date().toISOString(), _limit: options.limit } as AgentMemoryEntry];
+    },
+    async forget() {},
+  };
+  const guarded = new ScopedMemoryStore(inner, { cartridge: "programming" });
+  expect(typeof guarded.recent).toBe("function");
+  const entries = await guarded.recent!({ limit: 3, scopes: ["decision"] });
+  expect(entries).toHaveLength(1);
+});
+
+test("SC-047c a wrapper over a store without recent() does not advertise one", () => {
+  const inner: AgentMemoryStore = {
+    async remember() { throw new Error("not used"); },
+    async recall() { return []; },
+    async bootstrap() { return []; },
+    async forget() {},
+  };
+  const guarded = new ScopedMemoryStore(inner, { cartridge: "programming" });
+  expect(guarded.recent).toBeUndefined();
+});
+
 test("SC-042 declared scope allowed with provenance", async () => {
   const { store, written } = fakeStore();
   const guarded = new ScopedMemoryStore(store, { cartridge: "programming", writeScopes: ["scar", "decision"] });

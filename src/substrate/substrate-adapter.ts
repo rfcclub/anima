@@ -22,10 +22,10 @@ export interface MemorySubstrateSource {
   kinds?: MemoryScope[];
   /** Recency window in days; unbounded when omitted. */
   maxAgeDays?: number;
-  /** Hard cap on rendered records. */
-  limit: number;
-  /** Character budget for the rendered block. */
-  maxChars: number;
+  /** Hard cap on rendered records; defaults to 12. */
+  limit?: number;
+  /** Character budget for the rendered block; defaults to 4000. */
+  maxChars?: number;
   trust: TrustLevel;
   weight: number; // 0.0–1.0
   /** Keep only records that carry a source reference. */
@@ -39,6 +39,8 @@ export interface MemoryRecordProvenance {
   id: string;
   kind: string;
   date: string;
+  /** The record's provenance reference, when it carries one. */
+  reference?: string;
 }
 
 export interface ScopeDefinition {

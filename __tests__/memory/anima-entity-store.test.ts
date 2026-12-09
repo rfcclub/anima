@@ -105,4 +105,37 @@ describe("AnimaEntityStore — AgentMemoryStore implementation", () => {
 
     store.close();
   });
+
+  test("recent() applies scope and window before the limit", async () => {
+    const { AnimaEntityStore } = await import("../../src/memory/anima-entity-store");
+    const store = new AnimaEntityStore(tmpDbPath());
+    await store.initialize();
+
+    // A large newer backlog of another kind must not hide the decision.
+    for (let i = 0; i < 30; i++) {
+      await store.remember({
+        content: `observation ${i}`,
+        scope: "observation",
+        tags: [],
+        confidence: 0.5,
+        source: "test",
+      });
+    }
+    const decision = await store.remember({
+      content: "the newest decision",
+      scope: "decision",
+      tags: [],
+      confidence: 0.8,
+      source: "test",
+    });
+
+    const results = await store.recent!({ scopes: ["decision"], limit: 5 });
+    expect(results.map((entry) => entry.id)).toEqual([decision.id]);
+
+    // `since` excludes records older than the recency window.
+    const future = new Date(Date.now() + 60_000).toISOString();
+    expect(await store.recent!({ scopes: ["decision"], since: future, limit: 5 })).toHaveLength(0);
+
+    store.close();
+  });
 });

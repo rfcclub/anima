@@ -164,15 +164,37 @@ sources:
     max_chars: 4000                    # character budget for the block (default 4000)
     trust: medium
     weight: 0.6
-    evidence_required: false           # keep only records that name a source
+    evidence_required: false           # keep only records with a resolvable reference
 ```
 
 The adapter reads the agent's own `AgentMemoryStore` at retrieval time — no new
 storage, no network in the default path. Records are filtered by `kinds` and
 `max_age_days`, ordered newest first (record id breaks ties, so a fixed store
 renders identically), then capped by `limit` and `max_chars`. Each rendered line
-carries its record id, kind and date so the view can show provenance; the
-result also exposes `memoryProvenance`.
+carries its record id, kind and date (and its reference when it has one) so the
+view can show provenance; the result also exposes `memoryProvenance`. A record
+whose citation cannot fit inside `max_chars` is dropped whole, so no rendered
+line ever appears without its provenance.
+
+Three boundaries make the block safe to place in a system prompt:
+
+- **Read policy.** The map can narrow but never widen what is readable.
+  `private`, `identity` and `heartwood` are locked scopes: naming them in
+  `kinds` is ignored with a warning, and they are never part of the default
+  readable set.
+- **Reference data.** The block opens with a header marking its text as
+  reference data, and its trust is capped at `medium`: retrieved text never
+  outranks curated substrate files.
+- **Real provenance.** A rendered citation is a reference the adapter could
+  resolve — a parent id, an explicit reference field, or a `<scheme>:<target>`
+  source. A bare origin label such as `dream-sweep` is not evidence, so it does
+  not satisfy `evidence_required`.
+
+Selection applies the filter *before* the limit through the store's optional
+bounded `recent()` port (`RecentFilterOptions`), so the newest matching record is
+not lost behind an arbitrary startup sample. A store that does not implement the
+port falls back to `bootstrap()` and the adapter warns that the read may be
+incomplete rather than reporting an exhaustive empty scope.
 
 An external per-project knowledge store can later be added as a second adapter
 behind the same `type: memory` interface; that is out of scope here.
@@ -201,12 +223,12 @@ export interface PathsSubstrateSource {
 
 export interface MemorySubstrateSource {
   type: "memory";
-  kinds?: MemoryScope[];
+  kinds?: MemoryScope[];   // narrowed to readable scopes at read time
   maxAgeDays?: number;
-  limit: number;
-  maxChars: number;
+  limit?: number;          // default 12
+  maxChars?: number;       // default 4000
   trust: "low" | "medium" | "high";
-  weight: number;
+  weight: number;          // 0.0–1.0
   evidenceRequired: boolean;
 }
 

@@ -96,9 +96,13 @@ Most of what an agent learns after setup is written to its memory store, not to 
 
 - Records are read from the agent's own memory store through its existing store interface at retrieval time; there is no new storage and no network call.
 - Output is bounded: at most `limit` records, newest first (ties broken by record id so a fixed store renders identically), inside the `max_chars` budget.
-- Each line keeps its provenance — record kind, content, record id and date — so the view shows where a line came from.
+- Each line keeps its provenance — record kind, content, record id and date, plus its reference when it has one — so the view shows where a line came from. The block starts with a header marking the text as reference data, not instructions.
+- The map can narrow but never widen the read policy. `private`, `identity` and `heartwood` are locked scopes: declaring them in `kinds` is ignored with a warning and they are never read into a prompt.
+- Retrieved text is reference data, so `trust: high` is capped at `medium`; nothing read from the store outranks curated substrate files.
+- Filtering happens before the limit, through the store's bounded `recent()` port. A store that does not implement it falls back to its startup sample and warns that the result may be incomplete.
+- `evidence_required: true` keeps only records that carry a real provenance reference (a parent id, a reference field in the metadata, or a `<scheme>:<target>` source). A bare origin label such as `dream-sweep` does not count.
 - Fail-soft: if the store is missing, locked or empty the scope resolves to no content and logs a warning; compilation still proceeds.
-- `max_age_days`, `limit` and `max_chars` must be positive; unknown fields on a memory source fail `validateMap()`.
+- `max_age_days`, `limit` and `max_chars` must be positive; `weight` must be within `0.0`–`1.0`; unknown fields and unknown `kinds` values fail `validateMap()`.
 
 ### Path Resolution
 

@@ -2,7 +2,7 @@ import { Database, type Statement, type SQLQueryBindings } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { GoogleGenerativeAI, TaskType } from "@google/generative-ai";
-import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope } from "./contract";
+import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope, RecentFilterOptions } from "./contract";
 import { configureMemoryWal } from "./sqlite-wal";
 
 /* ------------------------------------------------------------------ */
@@ -51,7 +51,7 @@ const RRF_K = 60;
  * Reciprocal Rank Fusion (RRF). Supports scope/tag/confidence filtering and
  * provides direct CRUD access to the underlying graph structure.
  */
-export class AnimaEntityStore {
+export class AnimaEntityStore implements AgentMemoryStore {
   private db!: Database;
   private stmtCache = new Map<string, Statement>();
   private embeddingClient: GoogleGenerativeAI | null = null;
@@ -347,6 +347,31 @@ export class AnimaEntityStore {
     }
 
     return results.slice(0, maxEntries);
+  }
+
+  /**
+   * Most recent records matching a filter, newest first, limited after the
+   * filter. `bootstrap()` samples the whole store, so a caller that needs the
+   * newest records of one kind cannot filter its result without losing records.
+   */
+  async recent(options: RecentFilterOptions): Promise<AgentMemoryEntry[]> {
+    const where: string[] = [];
+    const params: SQLQueryBindings[] = [];
+    if (options.scopes && options.scopes.length > 0) {
+      const placeholders = options.scopes.map(() => "?").join(", ");
+      where.push(`(scope IN (${placeholders}) OR type IN (${placeholders}))`);
+      params.push(...options.scopes, ...options.scopes);
+    }
+    if (options.since !== undefined) {
+      where.push("created_at >= ?");
+      params.push(options.since);
+    }
+    const sql = `SELECT * FROM neurons${
+      where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""
+    } ORDER BY created_at DESC, id DESC LIMIT ?`;
+    params.push(options.limit);
+    const rows = this.stmt(sql).all(...params) as Row[];
+    return rows.map((row) => this.toAgentMemoryEntry(row));
   }
 
   /** Remove an entry by id. No-op if id does not exist. */
