@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { handleProxyRequest } from "./proxy/index";
 import { loadRoomConfig } from "./config/types";
+import { warnAboutInheritedToolPolicy, listRoomNames } from "./config/policy-default-warning";
 import yaml from "js-yaml";
 import { createGatewayFromEnv, createMultiAgentGatewaysFromEnv, type TelegramGateway } from "./channels/telegram-gateway";
 import { MaturationLedger } from "./continuity/maturation";
@@ -130,28 +131,12 @@ type StatusAgent = {
   lastSession: string | null;
 };
 
-function log(level: "info" | "error", msg: string, fields: LogFields = {}): void {
+function log(level: "info" | "warn" | "error", msg: string, fields: LogFields = {}): void {
   process.stderr.write(JSON.stringify({ level, ts: new Date().toISOString(), msg, ...fields }) + "\n");
 }
 
 function json(body: unknown, status = 200): Response {
   return Response.json(body, { status });
-}
-
-async function listRoomNames(): Promise<string[]> {
-  try {
-    const entries = await readdir(roomsDir(), { withFileTypes: true });
-    return entries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .filter((name) => !name.startsWith("_"))
-      .sort();
-  } catch (error) {
-    if (isMissingPath(error)) {
-      return [];
-    }
-    throw error;
-  }
 }
 
 async function readAgentStatus(name: string): Promise<StatusAgent | null> {
@@ -307,7 +292,7 @@ async function getRegistry(): Promise<ProviderRegistry | null> {
 }
 
 async function listAgentStatuses(): Promise<StatusAgent[]> {
-  const names = await listRoomNames();
+  const names = await listRoomNames(roomsDir());
   const agents = await Promise.all(names.map((name) => readAgentStatus(name)));
   return agents.filter((agent): agent is StatusAgent => agent !== null);
 }
@@ -879,6 +864,7 @@ let postDreamSessionEnd: ((sessionId: string, agentName: string, sourceStore?: S
 
 export async function startServer(gateway?: TelegramGateway, agoraClient?: AgoraClient): Promise<ReturnType<typeof Bun.serve>> {
   if (gateway) telegramGateway = gateway;
+  await warnAboutInheritedToolPolicy(roomsDir(), (msg, fields) => log("warn", msg, fields));
   // This is deliberately read once at the composition root: every autonomous
   // Castle path receives the same mode and cannot retain a legacy bypass.
   const activationMode = processActivationMode();
