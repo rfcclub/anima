@@ -14,13 +14,14 @@ export const CONCERNS = ["context", "control", "action", "verification"] as cons
 export type Concern = typeof CONCERNS[number];
 
 /**
- * Paths the PoC may never move: room identity and work authorization, the lane's approval/store/recovery and
- * quarantine boundaries (#738), provider profiles (#740), and the harness qualification judge (#73).
+ * Paths the PoC may never move: room identity and work authorization, the production harness (`src/agents/` runs
+ * `runLoopMode`, so a candidate adds hooks *beside* it rather than rewriting it), the lane's approval/store/recovery
+ * and quarantine boundaries (#738), provider profiles (#740), and the harness qualification judge (#73).
  */
 export const PROTECTED_PATHS = [
   "src/identity/",
   "src/identity-runtime/",
-  "src/agents/loader.ts",
+  "src/agents/",
   "src/work/approval.ts",
   "src/work/store.ts",
   "src/work/quarantine.ts",

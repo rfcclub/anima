@@ -14,6 +14,11 @@
       byte digest) and derives the changed set from git *before* importing the candidate module; `fixture_budget` is
       enforced before dispatch; the bundle pins the canonical suite digest and the evaluator artifact digest;
       acceptance requires a predeclared `expectedBenefit` and paired non-regression by fixture id.
+- [x] Third review revision: `src/agents/` (the production harness owning `runLoopMode`) is now a protected path, so a
+      manifest whose module path or change scope names the production loop — including the single file
+      `src/agents/loop.ts`, which the earlier `loader.ts`-only rule let through — is refused by the manifest gate
+      before the trusted-registry check or the import. A runner test pins the no-op refusal reasons
+      (`repeated_side_effect`, `no_measurable_benefit`) at the entry point.
 - [x] Second review revision: the registry check resolves symlinks (`realpath`) before the digest read and the
       import, so a link inside the registry cannot load unreviewed code; caller-supplied revisions are pattern-checked
       and passed after `--end-of-options`, so a value like `--output=<file>` is never parsed as an argument; the

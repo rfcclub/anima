@@ -6,8 +6,8 @@ A harness candidate SHALL be described by a versioned manifest that pins the mod
 #### Scenario: Pin and refuse
 - **WHEN** a manifest is parsed
 - **THEN** every field is validated and the parsed manifest carries the module digest, baseline, model profile, change scope, budget and suite version; a missing or malformed field throws an error that starts with the field name
-- **WHEN** the allowed change scope or module path reaches a protected path (room identity, work authorization, the lane's approval/store/recovery/quarantine boundaries, provider profiles, the harness qualification judge) or the evaluator
-- **THEN** the manifest is refused
+- **WHEN** the allowed change scope or module path reaches a protected path (room identity, work authorization, the production harness `src/agents/` that owns `runLoopMode`, the lane's approval/store/recovery/quarantine boundaries, provider profiles, the harness qualification judge) or the evaluator
+- **THEN** the manifest is refused before the module is bound or imported
 - **WHEN** `expectedBenefit.heldOutSuccessGain` is absent or not a positive integer
 - **THEN** the manifest is refused, naming that field
 

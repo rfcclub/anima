@@ -90,11 +90,31 @@ describe("candidate manifest", () => {
 
   test("refuses a manifest whose change scope reaches a protected boundary", () => {
     // Negative test: policy bypass by widening the allowed change scope into identity, the lane or the evaluator.
-    for (const scope of ["src/identity/", "src/work/store.ts", "src/mesh-jobs/", "scripts/harness-qualification.ts"]) {
+    for (const scope of ["src/identity/", "src/work/store.ts", "src/mesh-jobs/", "scripts/harness-qualification.ts", "src/agents/"]) {
       expect(parseCandidateManifest).toBeDefined();
       expect(() => parseCandidateManifest(manifest({ allowedChangeScope: [scope] }))).toThrow(ManifestError);
     }
     for (const protectedPath of PROTECTED_PATHS) expect(parseCandidateManifest(manifest()).testSuite.heldOut).not.toBe(protectedPath);
+  });
+
+  test("the production harness loop is not a candidate surface", () => {
+    // `src/agents/` owns the runtime loop the PoC is measured against (`runLoopMode` in `src/agents/loop.ts`, its
+    // session and turn runner). A candidate adds hooks under the reviewed registry; it may not move the production
+    // harness itself, so neither a scope nor a module path under `src/agents/` is a candidate surface.
+    for (const scope of ["src/agents/", "src/agents/loop.ts", "src/agents/turn-runner.ts"]) {
+      expect(() => parseCandidateManifest(manifest({ allowedChangeScope: [scope] }))).toThrow(ManifestError);
+    }
+    // Narrowing the scope to the individual loop file is the case the directory test cannot see: the whole
+    // directory is already refused because it contains `src/agents/loader.ts`, but `src/agents/loop.ts` alone
+    // collides with nothing today, so a manifest could declare the production loop as its own surface.
+    expect(() =>
+      parseCandidateManifest(
+        manifest({
+          module: { path: "src/agents/loop.ts", digest: moduleDigest(candidateSource) },
+          allowedChangeScope: ["src/agents/loop.ts"],
+        }),
+      ),
+    ).toThrow(/allowedChangeScope\[0\]|module\.path/);
   });
 
   test("a module path outside the declared scope is refused, not silently widened", () => {

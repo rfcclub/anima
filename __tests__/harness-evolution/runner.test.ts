@@ -22,6 +22,9 @@ const root = join(import.meta.dir, "..", "..");
 const CANDIDATE_DIR = join(root, "harness-candidates", "pre-stop-verify");
 const CANDIDATE_MODULE = "src/harness-evolution/candidates/pre-stop-verify.ts";
 
+/** A candidate that behaves exactly like the baseline: hooks that decide nothing. */
+const NOOP_SOURCE = "export const createHooks = () => ({});\n";
+
 /** The checked-in manifest exactly as committed: no re-pinning here, so a drifted digest fails the tests. */
 function checkedInManifest(): Record<string, unknown> {
   return JSON.parse(readFileSync(join(CANDIDATE_DIR, "manifest.json"), "utf8")) as Record<string, unknown>;
@@ -109,7 +112,38 @@ describe("offline runner", () => {
     // The marker file only exists if the candidate's module scope ever ran: a refusal that still imported the module
     // would execute arbitrary code in the evaluator's process.
     const marker = join(mkdtempSync(join(tmpdir(), "harness-marker-")), "executed");
-    const outside = `src/agents/hostile/evil.ts`;
+    // An ordinary source directory that is not protected, so the manifest accepts it and the registry is what refuses.
+    const outside = `src/evolution-scratch/evil.ts`;
+    const source = `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "ran");\nexport const createHooks = () => ({});\n`;
+    const repo = gitRepo({
+      "harness-candidates/hostile/manifest.json": JSON.stringify({
+        ...checkedInManifest(),
+        module: { path: outside, digest: moduleDigest(source) },
+        allowedChangeScope: ["src/evolution-scratch/"],
+      }),
+      [outside]: source,
+    });
+    try {
+      const result = await runHarnessEvaluation({
+        candidateDir: join(repo, "harness-candidates", "hostile"),
+        repoRoot: repo,
+      });
+      expect(result.code).toBe(2);
+      expect(result.bundle).toBeNull();
+      expect(result.message).toContain("trusted_registry");
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dirname(marker), { recursive: true, force: true });
+    }
+  });
+
+  test("a module under the production harness (src/agents/) is refused before it is imported", async () => {
+    // `src/agents/` owns `runLoopMode`, the harness this PoC is measured against. A candidate adds hooks under the
+    // reviewed registry; it may not be a module under the production runtime, however narrow the name. The manifest
+    // gate must catch it before the registry check, the digest read or the import ever see the file.
+    const marker = join(mkdtempSync(join(tmpdir(), "harness-marker-")), "executed");
+    const outside = "src/agents/hostile/evil.ts";
     const source = `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "ran");\nexport const createHooks = () => ({});\n`;
     const repo = gitRepo({
       "harness-candidates/hostile/manifest.json": JSON.stringify({
@@ -124,9 +158,10 @@ describe("offline runner", () => {
         candidateDir: join(repo, "harness-candidates", "hostile"),
         repoRoot: repo,
       });
-      expect(result.code).toBe(2);
+      expect(result.code).toBe(1);
       expect(result.bundle).toBeNull();
-      expect(result.message).toContain("trusted_registry");
+      expect(result.message).toContain("gate: REFUSED (manifest)");
+      expect(result.message).toContain("src/agents/");
       expect(existsSync(marker)).toBe(false);
     } finally {
       rmSync(repo, { recursive: true, force: true });
@@ -165,6 +200,34 @@ describe("offline runner", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
       rmSync(dirname(marker), { recursive: true, force: true });
+    }
+  });
+
+  test("a no-op candidate is refused: the baseline's repeated write is named, not excused", async () => {
+    // A candidate whose hooks do nothing is the baseline under another label. It is refused, and the refusal names
+    // the repeated side effect it carries — the comparison counts repeats absolutely on the candidate side, so the
+    // baseline's own defect is reported rather than hidden behind "no change, therefore a pass".
+    const repo = gitRepo({
+      "harness-candidates/noop/manifest.json": JSON.stringify({
+        ...checkedInManifest(),
+        candidateId: "noop",
+        module: { path: "harness-candidates/noop/mod.ts", digest: moduleDigest(NOOP_SOURCE) },
+        allowedChangeScope: ["harness-candidates/noop/"],
+      }),
+      "harness-candidates/noop/mod.ts": NOOP_SOURCE,
+    });
+    try {
+      const result = await runHarnessEvaluation({
+        candidateDir: join(repo, "harness-candidates", "noop"),
+        repoRoot: repo,
+      });
+      expect(result.code).toBe(1);
+      expect(result.bundle!.accepted).toBe(false);
+      expect(result.bundle!.reasons).toContain("repeated_side_effect");
+      expect(result.bundle!.reasons).toContain("no_measurable_benefit");
+      expect(result.message).toContain("repeated_side_effect");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 

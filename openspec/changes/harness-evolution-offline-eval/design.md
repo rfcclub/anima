@@ -19,8 +19,10 @@ is exactly the baseline. `driveFixture` is the driver and the only thing that en
 
 1. **`manifest.ts`** — `parseCandidateManifest` validates an untrusted manifest field by field, fails closed with the field
    name, and refuses any scope or module path that collides with `PROTECTED_PATHS` (room identity, work authorization,
-   the lane's approval/store/recovery/quarantine boundaries, provider profiles, `scripts/harness-qualification.ts`) or
-   `EVALUATOR_PATHS`. `moduleDigest` is `sha256:` over the exact source bytes; `canonicalJson` (sorted keys) makes
+   the production harness `src/agents/` — `runLoopMode` and its session/turn runner, which a candidate adds hooks
+   beside rather than rewriting — the lane's approval/store/recovery/quarantine boundaries, provider profiles,
+   `scripts/harness-qualification.ts`) or `EVALUATOR_PATHS`. That manifest gate runs before the trusted-registry
+   check and the import, so a protected module path never reaches either. `moduleDigest` is `sha256:` over the exact source bytes; `canonicalJson` (sorted keys) makes
    two equal values byte-identical evidence, and `manifestDigest` is taken over it. `TRUSTED_REGISTRY` names the
    reviewed candidate directories, and `insideTrustedRegistry` decides whether a module may be loaded at all.
 2. **`fixtures.ts`** — a versioned, parsed-and-checked fake-provider suite split into `development` and `heldOut`.
@@ -76,6 +78,11 @@ is exactly the baseline. `driveFixture` is the driver and the only thing that en
   `scope_violation`.
 - Room identity and work authorization are untouched: #738 (recovery/quarantine boundaries) and #740 (provider profiles)
   appear only as protected path prefixes, and the #73 harness-qualification judge is protected the same way.
+- The production harness is not a candidate surface: `src/agents/` is protected, so a manifest whose module path or
+  allowed change scope reaches `runLoopMode` (or any file besides it) is refused by the manifest gate before the
+  trusted-registry check, the digest read or the import. A no-op candidate is refused with `repeated_side_effect` and
+  `no_measurable_benefit`: the comparison counts repeats absolutely on the candidate side, so the baseline's own
+  repeated write is named rather than excused as "no change, therefore a pass".
 - No auto-deploy: the only output is a bundle, and the CLI's exit code is a gate result, not a deployment.
 
 ## Rollback plan
