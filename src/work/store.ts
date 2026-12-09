@@ -18,6 +18,9 @@ import { hasLegacyAllowance, loadWorkConfig, parseStoredCaps, type BudgetConfig,
 import { isCleanStopStatus } from "./generated-excludes";
 import type { QuarantinedFile } from "./quarantine";
 import { rereviewNoticeKey } from "./rereview";
+import { verifiedMeshSender } from "../mesh-a2a/inbox-envelope";
+import type { A2AInboxRequest } from "../continuity/mesh-ingress";
+import { BudgetDecisionRejected, parseBudgetDecision, type BudgetDecisionPolicy } from "./budget-mesh";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -199,6 +202,7 @@ export interface StoreOptions {
    * its limits. Absent, an agent starts with the approved defaults.
    */
   budget?: Partial<BudgetConfig>;
+  budgetDecisionPolicy?: BudgetDecisionPolicy;
 }
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -362,12 +366,14 @@ export function noProgressReason(maxStalledRounds: number): string {
 export class WorkStore {
   private readonly now: () => number;
   private readonly rootBase: string;
+  private readonly budgetDecisionPolicy?: BudgetDecisionPolicy;
   /** The deployment's grant and automatic-rule bounds; never attached to a work (rfcclub/anima#776). */
   readonly budget: BudgetConfig;
 
   private constructor(private readonly db: Database, options: StoreOptions) {
     this.now = options.now ?? Date.now;
     this.rootBase = options.rootBase ?? process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
+    this.budgetDecisionPolicy = options.budgetDecisionPolicy;
     this.budget = loadWorkConfig({ budget: options.budget ?? {} }).budget;
     this.migrate();
   }
@@ -1038,6 +1044,14 @@ export class WorkStore {
     return this.fileBudgetRequest(this.mustGet(workId), evidence, estimateMs);
   }
 
+  /** Recheck the shared ledger at the point of filing; a grant may land while the consumer awaits the remote PR check. */
+  requestSpentBudgetIfExhausted(workId: string, evidence?: BudgetEvidence): BudgetRequest | null {
+    return this.db.transaction(() => {
+      const work = this.mustGet(workId);
+      return this.agentBudget(work.author).exhausted ? this.fileBudgetRequest(work, evidence) : null;
+    }).immediate();
+  }
+
   /**
    * Whether a refusal on the work's latest request still holds for a request showing `head` as its evidence: true
    * unless a session that started *and* ended after the refusal stopped on a HEAD other than the one it started from.
@@ -1153,13 +1167,36 @@ export class WorkStore {
     }).immediate();
   }
 
+  /** The only manual mutation entry point; identity and role never come from the command body. */
+  decideBudgetFromMesh(source: A2AInboxRequest): BudgetRequest {
+    const sender = verifiedMeshSender(source);
+    const policy = this.budgetDecisionPolicy;
+    if (!sender || !policy) throw new BudgetDecisionRejected("verified Mesh decision sender required");
+    const decision = parseBudgetDecision(source.body);
+    return this.db.transaction(() => {
+      const existing = this.getBudgetRequest(decision.requestId);
+      if (!existing) throw new BudgetDecisionRejected("budget request not found");
+      const role = policy(sender, existing.agent);
+      if (!role || sender.toLowerCase() === existing.agent.toLowerCase()) {
+        throw new BudgetDecisionRejected("sender is not permitted to decide this request");
+      }
+      // The inbox can redeliver after a lost acknowledgement. A terminal request can never add another grant.
+      const expected = decision.action === "grant" ? "granted" : "refused";
+      if (existing.status === expected && existing.grantedBy === sender) return existing;
+      if (existing.status !== "pending") throw new BudgetDecisionRejected(`budget request is ${existing.status}`);
+      return decision.action === "grant"
+        ? this.#grantBudgetRequest(decision.requestId, { grantedBy: sender, grantMs: decision.grantMs, role })
+        : this.#refuseBudgetRequest(decision.requestId, { refusedBy: sender, reason: decision.reason });
+    }).immediate();
+  }
+
   /**
    * Grants a request and extends the agent's budget by the granted amount. The granter is recorded; the requesting
    * agent never grants its own. An orchestrating agent may grant only as many requests as the deployment allows
    * (`orchestratorGrantMax`); anything beyond that goes to a person (`role: "owner"`). Returns the granted request,
    * or throws when it is no longer pending or the granter has no grant left.
    */
-  grantBudgetRequest(requestId: string, input: { grantedBy: string; grantMs?: number; role?: GrantRole }): BudgetRequest {
+  #grantBudgetRequest(requestId: string, input: { grantedBy: string; grantMs?: number; role?: GrantRole }): BudgetRequest {
     return this.db.transaction(() => {
       const request = this.getBudgetRequest(requestId);
       if (!request) throw new Error(`budget request ${requestId} not found`);
@@ -1172,7 +1209,7 @@ export class WorkStore {
       const role: GrantRole = input.role ?? "orchestrator";
       const decidedSeq = this.nextDecisionSeq();
       if (role === "orchestrator" && this.orchestratorGrantsBefore(request.agent, decidedSeq) >= this.budget.orchestratorGrantMax) {
-        throw new Error("budget grant refused: only the owner may grant beyond the orchestrating agent's allowance");
+        throw new BudgetDecisionRejected("budget grant refused: only the owner may grant beyond the orchestrating agent's allowance");
       }
       const grantMs = input.grantMs ?? request.requestedMs;
       // The amount is validated here, not only by the CLI parser: this is the public store boundary, so a negative
@@ -1195,7 +1232,7 @@ export class WorkStore {
   }
 
   /** Refuses a request without ending the work: its works keep waiting and stay listed with the reason. */
-  refuseBudgetRequest(requestId: string, input: { refusedBy: string; reason?: string }): BudgetRequest {
+  #refuseBudgetRequest(requestId: string, input: { refusedBy: string; reason?: string }): BudgetRequest {
     return this.db.transaction(() => {
       const request = this.getBudgetRequest(requestId);
       if (!request) throw new Error(`budget request ${requestId} not found`);
@@ -1231,7 +1268,7 @@ export class WorkStore {
         this.db.run("UPDATE budget_requests SET needs_person = 1 WHERE request_id = ?", [requestId]);
         return this.getBudgetRequest(requestId)!;
       }
-      return this.grantBudgetRequest(requestId, { grantedBy: "auto", role: "auto" });
+      return this.#grantBudgetRequest(requestId, { grantedBy: "auto", role: "auto" });
     })();
   }
 

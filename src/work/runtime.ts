@@ -38,6 +38,7 @@ export interface WorkRuntimeDeps {
   budgetEvidence?: (work: WorkRecord) => { done: string | null; left: string | null; head: string | null };
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice is sent. */
   notify?: RereviewNotify;
+  budgetNotice?: { target: string; notify: RereviewNotify };
   /**
    * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
    * to look again, and once more to tell the owner. Absent: nothing can be delivered, so no change request is ever
@@ -111,6 +112,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     },
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
     ...(deps.notify ? { notify: deps.notify } : {}),
+    ...(deps.budgetNotice ? { budgetNotice: deps.budgetNotice } : {}),
     ...(deps.busyAgents ? { busyReviewers: busyReviewerMeshIds(config, deps.busyAgents) } : {}),
     ...(deps.random ? { random: deps.random } : {}),
     now: deps.now,

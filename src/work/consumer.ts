@@ -602,7 +602,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         if (hasPr) return null;
         const latest = store.getWork(work.workId);
         if (!latest || latest.state !== "checkpointed" || !store.agentBudget(latest.author).exhausted) return null;
-        store.requestSpentBudget(work.workId, deps.budgetEvidence?.(latest));
+        if (!store.requestSpentBudgetIfExhausted(work.workId, deps.budgetEvidence?.(latest))) return null;
         store.appendEvent(work.workId, "budget-waiting", { agent: latest.author });
         return { kind: "release" };
       } catch (error) {
@@ -788,6 +788,8 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             return { kind: "report", report: { outcome: "done", evidenceRef: evidence.url } };
           }
           if (hasPublishedPr === false) {
+            // A grant can arrive during the publish/PR checks. Release for an ordinary new session in that case.
+            if (!store.agentBudget(work.author).exhausted) return { kind: "release" };
             const limit = spentLimit(store, work.workId);
             store.appendEvent(work.workId, "limit-terminal-declined", { limit, reason });
             if (fallback.hostPushed) {
@@ -810,8 +812,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             // No continuation: the work is unfinished and its agent's budget is what is missing, so it waits. The
             // request carries the evidence the agent collected, and spending budget never blocks the work (#776).
             await settledGuard();
-            store.requestSpentBudget(work.workId, deps.budgetEvidence?.(work));
-            store.appendEvent(work.workId, "budget-waiting", { agent: work.author, reason });
+            if (store.requestSpentBudgetIfExhausted(work.workId, deps.budgetEvidence?.(work))) {
+              store.appendEvent(work.workId, "budget-waiting", { agent: work.author, reason });
+            }
             return { kind: "release" };
           }
         }

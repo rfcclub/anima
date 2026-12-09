@@ -317,6 +317,10 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     from: config.enqueuer,
   });
 
+  const budgetNotify = config.budgetOwnerMeshId ? meshRereviewNotify({
+    presence: input.presence, reviewers: [], ownerMeshId: config.budgetOwnerMeshId, from: config.enqueuer,
+  }) : undefined;
+
   log("info", "work loop enabled", { author: config.author, base: config.base, ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
@@ -325,6 +329,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     ...(input.busyAgents ? { busyAgents: input.busyAgents } : {}),
     publishFallback, treeRead: gitInTree, checkpointCommit,
     ...(notify ? { notify } : {}),
+    ...(budgetNotify && config.budgetOwnerMeshId ? { budgetNotice: { target: config.budgetOwnerMeshId, notify: budgetNotify } } : {}),
     onTrustedStop: (work, stop) => captureLimitHandoff(store, work, stop),
     // The work loop's own inbox, which the operator reads; without it the owner is never told and nothing is waived.
     // Read at each notice, not once at startup: the presence may register the loop's inbox after the runtime is built

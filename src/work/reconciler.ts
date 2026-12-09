@@ -95,6 +95,7 @@ export interface ReconcilerDeps {
   mesh: MeshEnqueuer;
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notices are sent. */
   notify?: RereviewNotify;
+  budgetNotice?: { target: string; notify: RereviewNotify };
   config: ReconcilerConfig;
   /** Read-only git on a work tree, for the checkpoint check before a blocked work is re-armed. Absent fails closed. */
   read?: TreeRead;
@@ -285,9 +286,10 @@ export class Reconciler {
    * next tick tries again with the same message ID, and an owner nobody can reach never blocks the work.
    */
   private async notifyBudgetRequests(): Promise<void> {
-    const { store, config, notify } = this.deps;
+    const { store, budgetNotice } = this.deps;
+    const notify = budgetNotice?.notify ?? this.deps.notify;
     const owner = this.deps.ownerMeshId;
-    const ownerMeshId = typeof owner === "function" ? owner() : owner;
+    const ownerMeshId = budgetNotice?.target ?? (typeof owner === "function" ? owner() : owner);
     if (!notify || !ownerMeshId) return;
     for (const request of store.budgetRequestsNeedingPerson()) {
       try {
@@ -300,6 +302,7 @@ export class Reconciler {
             // An estimate is context for the decision, never the amount asked for and never a limit (#776).
             `estimate ${request.evidence.estimateMs ? `${Math.round(request.evidence.estimateMs / 60_000)} minutes` : "unstated"}.`,
             `The works of ${request.agent} keep waiting until a person decides.`,
+            ...(budgetNotice ? [`Send a new Mesh message to the work-loop inbox: /work-budget grant ${request.requestId} or /work-budget refuse ${request.requestId}.`] : []),
           ].join(" "),
           messageId: `budget-request:${request.requestId}`,
         });

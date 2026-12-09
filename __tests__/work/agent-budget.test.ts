@@ -10,6 +10,21 @@ import { join } from "node:path";
 import { loadWorkConfig, DEFAULT_BUDGET } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
 import { Reconciler } from "../../src/work/reconciler";
+import { parseInboxItem } from "../../src/mesh-a2a/inbox-envelope";
+
+const OWNER = "owner-cli-test@mesh";
+const ORCHESTRATOR = "orchestrator-cli-test@mesh";
+const decisionPolicy = { budgetDecisionPolicy: (sender: string) =>
+  sender === OWNER ? "owner" as const : sender === ORCHESTRATOR ? "orchestrator" as const : null };
+const source = (sender: string, body: string) => parseInboxItem({
+  conversationId: "fixture", sender: "mesh-service@local", content: `[mesh from ${sender}]\n${body}`,
+});
+function grant(target: WorkStore, requestId: string, sender = OWNER, grantMs?: number) {
+  return target.decideBudgetFromMesh(source(sender, `/work-budget grant ${requestId}${grantMs === undefined ? "" : ` ${grantMs}`}`));
+}
+function refuse(target: WorkStore, requestId: string, reason?: string) {
+  return target.decideBudgetFromMesh(source(OWNER, `/work-budget refuse ${requestId}${reason ? ` ${reason}` : ""}`));
+}
 
 const HEAD = "a".repeat(40);
 /** The tree HEAD a session starts from, as the lane records it: the baseline progress is proven against. */
@@ -19,7 +34,7 @@ const SESSION_WALL = 600_000;
 let store: WorkStore;
 
 beforeEach(() => {
-  store = WorkStore.open(":memory:", { rootBase: mkdtempSync(join(tmpdir(), "agent-budget-")) });
+  store = WorkStore.open(":memory:", { ...decisionPolicy, rootBase: mkdtempSync(join(tmpdir(), "agent-budget-")) });
 });
 afterEach(() => store.close());
 
@@ -106,6 +121,20 @@ describe("a spent agent budget", () => {
     expect(store.listBudgetRequests("finn")).toHaveLength(1);
   });
 
+  test("a grant on another work while stopping prevents a stale exhaustion request", () => {
+    const stopping = newWork("wbudgetstale1");
+    const other = newWork("wbudgetstale2");
+    spend(stopping, store.agentBudget("finn").grantedMs, 1);
+    expect(store.agentBudget("finn").exhausted).toBe(true);
+    const otherRequest = store.requestBudget({ workId: other, agent: "finn", requestedMs: SESSION_WALL,
+      evidence: { done: null, left: null, head: null } });
+    grant(store, otherRequest.requestId);
+
+    expect(store.requestSpentBudgetIfExhausted(stopping)).toBeNull();
+    expect(store.listBudgetRequests("finn").filter((request) => request.workId === stopping)).toEqual([]);
+    expect(store.reserveSession(stopping, { jobId: "next", claimId: "next" }).ok).toBe(true);
+  });
+
   test("another agent with budget keeps running", () => {
     const first = newWork("wbudget00004", "finn");
     spend(first, store.agentBudget("finn")!.grantedMs, 1);
@@ -120,8 +149,8 @@ describe("a spent agent budget", () => {
     const request = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
       evidence: { done: "commit abc", left: "tests", head: HEAD } });
     expect(request.status).toBe("pending");
-    const granted = store.grantBudgetRequest(request.requestId, { grantedBy: "owner" });
-    expect(granted).toMatchObject({ status: "granted", grantedBy: "owner" });
+    const granted = grant(store, request.requestId);
+    expect(granted).toMatchObject({ status: "granted", grantedBy: OWNER });
     const next = store.reserveSession(workId, { jobId: "job-2", claimId: "claim-2" });
     expect(next.ok).toBe(true);
   });
@@ -175,7 +204,7 @@ describe("who may grant, and how often", () => {
     spend(workId, store.agentBudget("finn")!.grantedMs, 1);
     const request = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
       evidence: { done: "x", left: "y", head: HEAD } })!;
-    expect(() => store.grantBudgetRequest(request.requestId, { grantedBy: "finn" })).toThrow(/cannot grant its own/i);
+    expect(() => grant(store, request.requestId, "finn")).toThrow(/not permitted/i);
     expect(store.getBudgetRequest(request.requestId)!.status).toBe("pending");
   });
 
@@ -188,13 +217,13 @@ describe("who may grant, and how often", () => {
         evidence: { done: "x", left: "y", head: null } })!;
     };
     for (let n = 1; n <= store.budget.orchestratorGrantMax; n++) {
-      expect(store.grantBudgetRequest(ask(n).requestId, { grantedBy: "orchestrator" }).status).toBe("granted");
+      expect(grant(store, ask(n).requestId, ORCHESTRATOR).status).toBe("granted");
     }
     const beyond = ask(9);
     // The orchestrating agent's allowance is spent: only a person may grant this one.
-    expect(() => store.grantBudgetRequest(beyond.requestId, { grantedBy: "orchestrator" })).toThrow(/owner|person/i);
+    expect(() => grant(store, beyond.requestId, ORCHESTRATOR)).toThrow(/owner|person/i);
     expect(store.getBudgetRequest(beyond.requestId)!.status).toBe("pending");
-    expect(store.grantBudgetRequest(beyond.requestId, { grantedBy: "owner", role: "owner" }).status).toBe("granted");
+    expect(grant(store, beyond.requestId).status).toBe("granted");
   });
 });
 
@@ -210,7 +239,7 @@ describe("a grant amount is validated at the store boundary (#776 review)", () =
     const requestId = ask();
     const before = store.agentBudget("finn");
     for (const grantMs of [-1, 0, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 2]) {
-      expect(() => store.grantBudgetRequest(requestId, { grantedBy: "owner", role: "owner", grantMs })).toThrow(RangeError);
+      expect(() => grant(store, requestId, OWNER, grantMs)).toThrow(/invalid command|invalid grant amount/);
     }
     // Nothing was mutated: the request is still pending and the agent holds exactly what it held before.
     expect(store.getBudgetRequest(requestId)!.status).toBe("pending");
@@ -219,14 +248,14 @@ describe("a grant amount is validated at the store boundary (#776 review)", () =
 
   test("a grant that would push the ledger past a safe integer is refused", () => {
     // An agent already holding the largest safe amount cannot be granted one more without corrupting the accounting.
-    const near = WorkStore.open(":memory:", { rootBase: mkdtempSync(join(tmpdir(), "agent-budget-overflow-")),
+    const near = WorkStore.open(":memory:", { ...decisionPolicy, rootBase: mkdtempSync(join(tmpdir(), "agent-budget-overflow-")),
       budget: { defaultGrantMs: Number.MAX_SAFE_INTEGER, ceilingMs: Number.MAX_SAFE_INTEGER } });
     try {
       near.createWork({ repo: "rfcclub/anima", issue: 980, approvedDigest: "d".repeat(12), workId: "wbudget00081",
         config: loadWorkConfig({ author: "finn", caps: { sessionWallMs: SESSION_WALL } }) });
       const requestId = near.requestBudget({ workId: "wbudget00081", agent: "finn", requestedMs: 1_000,
         evidence: { done: null, left: null, head: null } }).requestId;
-      expect(() => near.grantBudgetRequest(requestId, { grantedBy: "owner", role: "owner" })).toThrow(RangeError);
+      expect(() => grant(near, requestId)).toThrow(RangeError);
       expect(near.getBudgetRequest(requestId)!.status).toBe("pending");
       expect(near.agentBudget("finn").grantedMs).toBe(Number.MAX_SAFE_INTEGER);
     } finally {
@@ -307,7 +336,7 @@ describe("a decision made before the decision order existed (#776 review)", () =
     const dir = mkdtempSync(join(tmpdir(), "agent-budget-upgrade-"));
     const db = join(dir, "work.db");
     const budget = { defaultGrantMs: SESSION_WALL, ceilingMs: SESSION_WALL };
-    const before = WorkStore.open(db, { rootBase: join(dir, "roots"), budget });
+    const before = WorkStore.open(db, { ...decisionPolicy, rootBase: join(dir, "roots"), budget });
     before.createWork({ repo: "rfcclub/anima", issue: 990, approvedDigest: "d".repeat(12), workId: "wlegacy0003",
       config: loadWorkConfig({ author: "finn", caps: { sessionWallMs: SESSION_WALL } }) });
     // One bounded session runs from BASE and the host records it ending on HEAD: it spends the whole grant.
@@ -320,7 +349,7 @@ describe("a decision made before the decision order existed (#776 review)", () =
     // A person then grants more budget: that decision is what the agent's later progress is measured against.
     const granted = before.requestBudget({ workId: "wlegacy0003", agent: "finn", requestedMs: SESSION_WALL,
       evidence: { done: null, left: null, head: null } })!;
-    before.grantBudgetRequest(granted.requestId, { grantedBy: "owner", role: "owner" });
+    grant(before, granted.requestId);
     before.close();
     // The record an older build wrote: the grant is there, but the decision order is not.
     forgetDecisionOrder(db);
@@ -518,7 +547,7 @@ describe("the production lane files, decides and resumes (#776 review)", () => {
     spend(workId, store.agentBudget("finn").grantedMs, 1);
     expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2" })).toMatchObject({ ok: false, reason: "budget" });
     const [request] = store.pendingBudgetRequests();
-    store.refuseBudgetRequest(request!.requestId, { refusedBy: "owner", reason: "no" });
+    refuse(store, request!.requestId, "no");
     // A refusal is a decision, not another open request: it is distinguishable from one still waiting.
     expect(store.getBudgetRequest(request!.requestId)).toMatchObject({ status: "refused", needsPerson: false });
     expect(store.pendingBudgetRequests()).toEqual([]);
@@ -535,8 +564,8 @@ describe("the production lane files, decides and resumes (#776 review)", () => {
 });
 
 describe("the operator's decision path (#776 review)", () => {
-  test("list shows the agent's budget, open requests and waiting works; grant and refuse decide", async () => {
-    const { parseBudgetArgs, readBudgetReport, decideBudget } = await import("../../src/work/budget-cli");
+  test("list shows the agent's budget, open requests and waiting works; verified grant resumes work", async () => {
+    const { parseBudgetArgs, readBudgetReport } = await import("../../src/work/budget-cli");
     const workId = newWork("wbudget00027");
     spend(workId, store.agentBudget("finn").grantedMs, 1);
     store.reserveSession(workId, { jobId: "j2", claimId: "c2" });
@@ -545,18 +574,15 @@ describe("the operator's decision path (#776 review)", () => {
     expect(report.openRequests).toHaveLength(1);
     expect(report.waitingWorks.map((work) => work.workId)).toEqual([workId]);
 
-    // The requesting agent never grants its own budget, through this path either.
-    const grant = parseBudgetArgs(["budget", "grant", report.openRequests[0]!.requestId, "--by", "finn"]);
-    expect(() => decideBudget(store, grant)).toThrow(/cannot grant its own/i);
-
-    const owner = parseBudgetArgs(["budget", "grant", report.openRequests[0]!.requestId, "--by", "owner", "--owner"]);
-    expect(decideBudget(store, owner)).toMatchObject({ status: "granted", grantedBy: "owner" });
+    expect(parseBudgetArgs(["budget", "list", "--agent", "finn"])).toEqual({ action: "list", agent: "finn" });
+    expect(grant(store, report.openRequests[0]!.requestId)).toMatchObject({ status: "granted", grantedBy: OWNER });
     expect(store.reserveSession(workId, { jobId: "j3", claimId: "c3" }).ok).toBe(true);
   });
 
-  test("a request without --by is refused by the parser: a grant always records who made it", async () => {
+  test("the local CLI refuses budget writes regardless of claimed identity", async () => {
     const { parseBudgetArgs } = await import("../../src/work/budget-cli");
-    expect(() => parseBudgetArgs(["budget", "grant", "br1"])).toThrow(/--by/);
+    expect(() => parseBudgetArgs(["budget", "grant", "br1", "--owner", "--by", "owner"])).toThrow(/verified Mesh/);
+    expect(() => parseBudgetArgs(["budget", "refuse", "br1"])).toThrow(/verified Mesh/);
   });
 });
 
@@ -726,13 +752,13 @@ describe("a refusal is distinguishable from an active request (#776 review)", ()
     spend(workId, store.agentBudget("finn").grantedMs, 1);
     expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2" })).toMatchObject({ ok: false, reason: "budget" });
     const [request] = store.pendingBudgetRequests();
-    store.refuseBudgetRequest(request!.requestId, { refusedBy: "owner", reason: "no" });
+    refuse(store, request!.requestId, "no");
 
     // The decision is on the row: nothing lists it as an open request any more, and it cannot be decided twice.
     expect(store.getBudgetRequest(request!.requestId)).toMatchObject({ status: "refused", needsPerson: false });
     expect(store.pendingBudgetRequests()).toEqual([]);
     expect(store.budgetRequestsNeedingPerson()).toEqual([]);
-    expect(() => store.refuseBudgetRequest(request!.requestId, { refusedBy: "owner" })).toThrow(/is refused/);
+    expect(refuse(store, request!.requestId).status).toBe("refused");
 
     // The next claim does not mistake the refusal for a reservation still holding a decision: it files a new request.
     expect(store.reserveSession(workId, { jobId: "j3", claimId: "c3" })).toMatchObject({ ok: false, reason: "budget" });
@@ -753,7 +779,7 @@ describe("a refusal is distinguishable from an active request (#776 review)", ()
     spend(workId, store.agentBudget("finn").grantedMs, 1);
     expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2" })).toMatchObject({ ok: false, reason: "budget" });
     const [refused] = store.pendingBudgetRequests();
-    store.refuseBudgetRequest(refused!.requestId, { refusedBy: "owner", reason: "not yet" });
+    refuse(store, refused!.requestId, "not yet");
 
     // Nothing ran since the refusal, so the fresh request goes to a person: no automatic grant behind a refusal.
     expect(store.reserveSession(workId, { jobId: "j3", claimId: "c3" })).toMatchObject({ ok: false, reason: "budget" });
@@ -761,7 +787,7 @@ describe("a refusal is distinguishable from an active request (#776 review)", ()
     expect(store.autoDecideBudgetRequest(behind!.requestId)).toMatchObject({ status: "pending", needsPerson: true });
 
     // A person grants it; the agent runs a bounded session from `before` and stops on a new head.
-    store.grantBudgetRequest(behind!.requestId, { grantedBy: "owner", role: "owner" });
+    grant(store, behind!.requestId);
     // The post-refusal session ends on `after`, recorded by the host.
     spend(workId, store.agentBudget("finn").remainingMs, 2, before, "d".repeat(40));
 
@@ -788,7 +814,7 @@ describe("a request filed behind a refusal never rides on pre-refusal evidence (
     expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2",
       evidence: { done: "commit", left: "more", head: after } })).toMatchObject({ ok: false, reason: "budget" });
     const [refused] = store.pendingBudgetRequests();
-    store.refuseBudgetRequest(refused!.requestId, { refusedBy: "owner", reason: "not yet" });
+    refuse(store, refused!.requestId, "not yet");
 
     // The agent files again before any post-refusal session ran, showing the same pre-refusal head. No post-refusal
     // session ended, so nothing proves the agent moved on: the request goes to a person and is never auto-granted.
@@ -809,14 +835,14 @@ describe("a request filed behind a refusal never rides on pre-refusal evidence (
     expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2",
       evidence: { done: "commit", left: "more", head: after } })).toMatchObject({ ok: false, reason: "budget" });
     const [refused] = store.pendingBudgetRequests();
-    store.refuseBudgetRequest(refused!.requestId, { refusedBy: "owner", reason: "not yet" });
+    refuse(store, refused!.requestId, "not yet");
 
     // Budget comes back to the agent through another of its works, so a session of this work can start again; it is
     // still open, so nothing has ended since the refusal to prove the agent ran under the new decision.
     const other = newWork("wbudget00068");
     const elsewhere = store.requestBudget({ workId: other, agent: "finn", requestedMs: 60 * 60_000,
       evidence: { done: null, left: null, head: null } });
-    store.grantBudgetRequest(elsewhere.requestId, { grantedBy: "owner", role: "owner" });
+    grant(store, elsewhere.requestId);
     const opened = store.reserveSession(workId, { jobId: "j3", claimId: "c3", head: before });
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
@@ -839,14 +865,14 @@ describe("progress is the HEAD the host recorded, never a caller's hash (#776 re
     expect(store.reserveSession(workId, { jobId: "j2", claimId: "c2",
       evidence: { done: "commit", left: "more", head: "c".repeat(40) } })).toMatchObject({ ok: false, reason: "budget" });
     const [refused] = store.pendingBudgetRequests();
-    store.refuseBudgetRequest(refused!.requestId, { refusedBy: "owner", reason: "not yet" });
+    refuse(store, refused!.requestId, "not yet");
 
     // A person grants, and the agent does run again after the refusal, but commits nothing: the host records that
     // session ending on the very HEAD it started from.
     const other = newWork("wbudget00071");
     const elsewhere = store.requestBudget({ workId: other, agent: "finn", requestedMs: 60 * 60_000,
       evidence: { done: null, left: null, head: null } });
-    store.grantBudgetRequest(elsewhere.requestId, { grantedBy: "owner", role: "owner" });
+    grant(store, elsewhere.requestId);
     const opened = store.reserveSession(workId, { jobId: "j3", claimId: "c3", head: before });
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
@@ -957,7 +983,7 @@ describe("progress is bound to the agent's most recent grant, on whichever work 
       config: loadWorkConfig({ author: "finn", caps: { sessionWallMs: SESSION_WALL } }) });
     const ask = store.requestBudget({ workId, agent: "finn", requestedMs: 60 * 60_000,
       evidence: { done: null, left: null, head: null } });
-    store.grantBudgetRequest(ask.requestId, { grantedBy: "owner", role: "owner" });
+    grant(store, ask.requestId);
   }
 
   test("a session that ended before the agent's latest grant elsewhere proves nothing", () => {

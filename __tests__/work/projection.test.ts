@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { WorkStore } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
+import { readBudgetReport } from "../../src/work/budget-cli";
 import { readWorkProjection } from "../../src/work/projection";
 import { describeWork } from "../../src/ui/features/work/lib/describe";
 import { handleWork } from "../../src/ui/features/work/api/work";
@@ -169,6 +170,23 @@ describe("the status surface lists only works actually waiting on budget (#776 r
     expect(store.getWork(w.workId)!.state).toBe("queued");
     const item = readWorkProjection(path).works.find((x) => x.workId === w.workId)!;
     expect(item.budget).toMatchObject({ remainingMs: 5 * 3_600_000, openRequests: [], waitingWorks: [] });
+  });
+
+  test("a temporary hold does not label another work as waiting for a grant", () => {
+    const ledger = WorkStore.open(path, { rootBase: join(dir, "contention-roots"),
+      budget: { defaultGrantMs: 600_000, ceilingMs: 600_000 } });
+    try {
+      const config = loadWorkConfig({ author: "finn", caps: { sessionWallMs: 600_000 } });
+      const first = mk({ config });
+      const second = mk({ config });
+      expect(ledger.reserveSession(first.workId, { jobId: "j", claimId: "c" }).ok).toBe(true);
+      expect(ledger.agentBudget("finn")).toMatchObject({ remainingMs: 0, spentMs: 0, exhausted: false });
+      const dashboard = readWorkProjection(path).works.find(({ workId }) => workId === second.workId);
+      expect(dashboard?.budget?.waitingWorks).toEqual([]);
+      expect(readBudgetReport(ledger, "finn").waitingWorks).toEqual([]);
+    } finally {
+      ledger.close();
+    }
   });
 
   test("a work with an open request is listed as waiting, and so is every work of a spent agent", () => {

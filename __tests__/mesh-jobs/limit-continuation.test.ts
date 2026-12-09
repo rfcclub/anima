@@ -51,6 +51,22 @@ async function dispatch(mesh: ReturnType<typeof gateway>["mesh"], ghRunner = gh)
   return dispatchApprovedIssues({ config, work: workConfig, store, mesh, gh: ghRunner, log: () => {}, now: () => 1000 });
 }
 
+test("assigned issue with an open PR stays out of legacy allowance recovery dispatch", async () => {
+  const work = stopped(7, true);
+  store.recordPullRequest(work.workId, { number: 12, head: "a".repeat(40), url: "https://github.com/example/repo/pull/12" });
+  store.setState(work.workId, "blocked", "sessions exhausted (2 of 2 used)");
+  const { mesh, enqueued } = gateway("expired");
+  const labels = [{ name: "orca:approved" }, { name: "orca:assigned" }];
+  const readIssue = async (args: string[]) => args[0] === "issue"
+    ? JSON.stringify([{ number: 7, body, labels, createdAt: "2026-11-01T00:00:00Z" }])
+    : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body,
+        labels: { nodes: labels, pageInfo: { hasNextPage: false } },
+        closedByPullRequestsReferences: { nodes: [{ number: 12, state: "OPEN" }], pageInfo: { hasNextPage: false } } } } } });
+  expect(await dispatch(mesh, readIssue)).toBe(0);
+  expect(enqueued).toEqual([]);
+  expect(store.getWork(work.workId)).toMatchObject({ state: "blocked", prNumber: 12 });
+});
+
 describe("Slice 1 checkpointed work dispatch", () => {
   for (const blocked of [false, true]) {
     test(`a ${blocked ? "limit-blocked" : "checkpointed"} work is recovered for its pinned extra author`, async () => {

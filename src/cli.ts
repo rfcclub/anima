@@ -124,25 +124,20 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
         return;
       }
       if (rest[0] === "budget") {
-        const { decideBudget, parseBudgetArgs, readBudgetReport } = await import("./work/budget-cli");
+        const { parseBudgetArgs, readBudgetReport } = await import("./work/budget-cli");
         const input = parseBudgetArgs(rest);
         const store = WorkStore.open();
         try {
-          if (input.action === "list") {
-            const report = readBudgetReport(store, input.agent);
-            for (const budget of report.budgets) {
-              process.stdout.write(`budget ${budget.agent}: ${Math.round(budget.remainingMs / 60_000)}m left of ${Math.round(budget.grantedMs / 60_000)}m (${Math.round(budget.spentMs / 60_000)}m spent, ${Math.round(budget.heldMs / 60_000)}m held)\n`);
-            }
-            for (const request of report.openRequests) {
-              process.stdout.write(`request ${request.requestId} on ${request.workId} by ${request.agent}: ${Math.round(request.requestedMs / 60_000)}m${request.needsPerson ? " (needs a person)" : ""}; done ${request.evidence.done ?? "unstated"}; left ${request.evidence.left ?? "unstated"}; head ${request.evidence.head ?? "unstated"}\n`);
-            }
-            for (const waiting of report.waitingWorks) {
-              process.stdout.write(`waiting ${waiting.workId} (${waiting.agent}): ${waiting.reason}\n`);
-            }
-            return;
+          const report = readBudgetReport(store, input.agent);
+          for (const budget of report.budgets) {
+            process.stdout.write(`budget ${budget.agent}: ${Math.round(budget.remainingMs / 60_000)}m left of ${Math.round(budget.grantedMs / 60_000)}m (${Math.round(budget.spentMs / 60_000)}m spent, ${Math.round(budget.heldMs / 60_000)}m held)\n`);
           }
-          const decided = decideBudget(store, input);
-          process.stdout.write(`Budget request ${decided.requestId} ${decided.status}; the waiting works reserve a session on the next claim.\n`);
+          for (const request of report.openRequests) {
+            process.stdout.write(`request ${request.requestId} on ${request.workId} by ${request.agent}: ${Math.round(request.requestedMs / 60_000)}m${request.needsPerson ? " (needs a person)" : ""}; done ${request.evidence.done ?? "unstated"}; left ${request.evidence.left ?? "unstated"}; head ${request.evidence.head ?? "unstated"}\n`);
+          }
+          for (const waiting of report.waitingWorks) {
+            process.stdout.write(`waiting ${waiting.workId} (${waiting.agent}): ${waiting.reason}\n`);
+          }
         } finally {
           store.close();
         }
@@ -1114,7 +1109,7 @@ function usage(): never {
     '  anima status',
     '  anima work recover <workId> --base <full SHA> [--caps key=value ...] [--quarantine <path> ...]',
     '  anima work budget list [--agent <agent>]',
-    '  anima work budget <grant|refuse> <requestId> --by <granter> [--ms <n>] [--owner] [--reason <text>]',
+    '  Budget decisions use /work-budget in the authenticated Mesh work-loop inbox.',
     '  anima work retry-revise <workId> --job <failed-job-id> --head <full-sha> [--reviewer <login> ...]',
     '  anima seed <agent> <path>',
     '  anima restart [--dev-only]',
