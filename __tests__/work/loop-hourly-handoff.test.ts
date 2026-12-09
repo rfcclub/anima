@@ -7,13 +7,16 @@
  */
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionStore } from "../../src/memory/session-store";
 import type { Provider, ProviderRequest, ProviderResponse } from "../../src/providers/interface";
 import { SessionManager } from "../../src/session/manager";
 import { loadWorkConfig } from "../../src/work/config";
+import { handoffFileName } from "../../src/work/handoff-note";
+import { captureLimitHandoff, readLimitHandoff } from "../../src/work/production";
+import { createStopRecorder } from "../../src/work/stops";
 import { createSessionExecutor, type ExecutorDeps } from "../../src/work/executor";
 import type { Workspace } from "../../src/work/workspace";
 import { WorkStore, type WorkRecord } from "../../src/work/store";
@@ -136,4 +139,68 @@ test("no hourly reminder is offered before an hour of cumulative work has passed
   await run(setup(p));
   expect(textOf(p, 0)).not.toMatch(/hour of work/i);
   expect(textOf(p, 1)).not.toMatch(/hour of work/i);
+});
+
+/** One prior session of 3,590,000 ms: the next session needs only 10,000 ms more before the hour is spent. */
+function almostAnHour(): void {
+  store.recordPullRequest(work.workId, { number: 12, head: "a".repeat(40), url: "https://example.test/pull/12" });
+  const previous = store.reserveSession(work.workId, { jobId: "prior", claimId: "prior" }, "loop");
+  if (!previous.ok) throw new Error(previous.reason);
+  store.closeSession(previous.session.sessionId, { stopCause: "deadline", iterations: 1, execMs: 3_590_000 });
+  work = store.getWork(work.workId)!;
+}
+
+test("the hourly reminder survives a turn that is also told the session limit, with handoff turns disabled", async () => {
+  almostAnHour();
+  const p = provider(["working", "still working", '<DONE reason="stopped" />']);
+  // Each turn spends 500,000 ms: the first hint sees neither notice, the second crosses both the hour and the deadline.
+  await run(setup(p, { now: () => 1_000 + p.requests.length * 500_000 }));
+  const overlapped = textOf(p, 1);
+  expect(overlapped).toMatch(/nearly out of time/i);
+  // The hourly instruction is delivered on the same turn, not consumed unseen.
+  expect(overlapped).toMatch(/hour of work/i);
+  expect(overlapped).toContain(`AGENT_HANDOFF_${sessionId}.md`);
+  expect(overlapped).toMatch(/what is done/i);
+  expect(overlapped).toMatch(/what remains/i);
+  // Without handoff turns there are no separate turns to promise: the limit text says the session stops.
+  expect(overlapped).not.toMatch(/separate turns/i);
+  expect(overlapped).toMatch(/session stops/i);
+  // It is delivered once, not repeated on the next turn (the earlier turn is still in the conversation).
+  const later = JSON.stringify(p.requests[2]?.messages.at(-1) ?? "");
+  expect(later.match(/hour of work/gi) ?? []).toHaveLength(0);
+});
+
+test("with handoff turns the limit notice says the separate turns are coming", async () => {
+  const p = provider(["working", '<DONE reason="stopped" />']);
+  // No sandbox is needed: the handoff turns only answer text here, and the note is never written.
+  await run(setup(p, { handoffTurns: 10, now: () => 1_000 + p.requests.length * 10_000_000 }));
+  const limit = textOf(p, 1);
+  expect(limit).toMatch(/nearly out of time/i);
+  expect(limit).toMatch(/separate turns to write the handoff note/i);
+});
+
+test("a loop limit stop with a note makes the next session's task carry that note", async () => {
+  const noteText = "Done: parser. Next: run the tests. Blocked: none.";
+  const first = provider(['<DONE reason="stopped" />']);
+  const firstResult = await run(setup(first));
+  expect(firstResult.stopCause).toBe("done");
+  // The worker leaves its note in the work's scratch directory, as the hourly reminder asks it to.
+  const root = store.getWork(work.workId)!.root;
+  writeFileSync(join(root, "tmp", handoffFileName(sessionId)), noteText);
+  // The consumer records the stop as the loop adapter's; a trusted, proven limit stop captures the note.
+  store.closeSession(sessionId, { stopCause: "deadline", iterations: 1, execMs: 600_000 });
+  const session = store.listSessions(work.workId).find((s) => s.sessionId === sessionId)!;
+  const stop = createStopRecorder({ store, read: (_tree, argv) => (argv[0] === "rev-parse" ? "a".repeat(40) : "") })({
+    work: store.getWork(work.workId)!, session, adapter: "loop", stopCause: "deadline",
+    cessation: "proven", leaseHeld: true, generationCurrent: true,
+  });
+  captureLimitHandoff(store, work, stop);
+  expect(readLimitHandoff(store, work)?.text).toBe(noteText);
+  work = store.getWork(work.workId)!;
+  // The next session, on the loop adapter, starts from the note, as untrusted task data.
+  const next = provider(['<DONE reason="continued" />']);
+  await run(setup(next, { readHandoff: (current: WorkRecord) => readLimitHandoff(store, current) }));
+  const goal = textOf(next, 0);
+  expect(goal).toContain(noteText);
+  expect(goal).toMatch(/untrusted/i);
 });
