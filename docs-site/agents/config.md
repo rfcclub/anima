@@ -84,7 +84,6 @@ Only `allowedTools` is enforced today. See [Tool Policy](../tools/policy.md).
 | `defaultMode` | `plan` \| `edit` \| `auto` | (required) | Permission mode when none is given |
 | `autoModeOptIn` | boolean | `false` | Must be `true` before `auto` is allowed. Requires `policy.allowedTools` |
 | `compactThreshold` | number | `60000` | Token threshold for session compaction |
-| `idleTimeoutMs` | number | none | Session idle timeout |
 | `maxTokens` | number | none | Max output tokens |
 
 ## boot

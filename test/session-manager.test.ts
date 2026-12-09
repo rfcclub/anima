@@ -272,3 +272,12 @@ test("compact on main branch does not touch fork branches", async () => {
   const lightTurns = store.getTurnsForBranch(light.id);
   expect(lightTurns.map((t) => t.content)).toContain("light exclusive");
 });
+
+// ── no dead idle-timeout wiring (#752) ──────────────────────────────────────
+
+test("SessionManager stores no idle timer configuration it never reads", () => {
+  const keys = Object.keys(manager);
+
+  expect(keys).not.toContain("idleTimeoutMS");
+  expect(keys).not.toContain("onIdle");
+});

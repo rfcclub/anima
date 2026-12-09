@@ -141,7 +141,6 @@ session:
   defaultMode: auto        # plan | edit | auto
   autoModeOptIn: true      # enables autonomous tool use
   compactThreshold: 60000  # token count before compaction triggers
-  idleTimeoutMs: 300000    # session idle timeout (ms)
   maxTokens: 4096          # max output tokens
 
 boot:
