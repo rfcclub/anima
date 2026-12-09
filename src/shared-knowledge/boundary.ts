@@ -7,24 +7,51 @@
  * passages travel to the joining runtime). Both are gated here, and both fail
  * closed: an unknown recipient is treated as remote.
  *
- * The owner can opt in explicitly with `ANIMA_SHARED_KNOWLEDGE_SHARE=1` for a
- * deliberate cross-host setup; without it, only a loopback endpoint receives
- * indexed content or source metadata.
+ * The continuity boundary is local by default, because the joining runtime is
+ * the same machine's own agent process. The owner can withhold shared knowledge
+ * from it with `ANIMA_SHARED_KNOWLEDGE_SHARE=0` (a host whose joining runtimes
+ * live elsewhere), and may deliberately allow a provider too with `=1`.
  */
 
-const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1", "0.0.0.0"]);
+/** Loopback names. `0.0.0.0`/`[::]` are *not* here: they mean "all interfaces". */
+const LOOPBACK_HOSTNAMES = new Set(["localhost", "[::1]", "::1"]);
 
-/** True when a provider's base URL points at this machine (nothing leaves the host). */
+/**
+ * A scheme-less endpoint that positively names this machine, e.g.
+ * `127.0.0.1:11434` or `localhost:1234/v1`. Anything else without a scheme is a
+ * host name or an unknown destination and is treated as remote.
+ */
+const SCHEMELESS_LOOPBACK = /^(?:127(?:\.\d{1,3}){3}|localhost|\[::1\]|::1)(?::\d+)?(?:[/?#]|$)/i;
+
+function isLoopbackHostname(hostname: string): boolean {
+  if (LOOPBACK_HOSTNAMES.has(hostname.toLowerCase())) return true;
+  // All of 127.0.0.0/8 is loopback; `0.0.0.0` and `[::]` are every interface.
+  return /^127(?:\.\d{1,3}){3}$/.test(hostname);
+}
+
+/**
+ * True when a provider's base URL points at this machine (nothing leaves the host).
+ * Fail closed: only a positively identified local executable/socket path, a
+ * loopback URL, or a `file:` URL is local. A malformed value or a scheme-less
+ * remote host such as `api.openai.com/v1` is remote.
+ */
 export function isLoopbackBaseUrl(baseUrl: string | undefined): boolean {
   if (!baseUrl) return false;
+  const value = baseUrl.trim();
+  if (!value) return false;
+  // A local executable or unix socket is named by a filesystem path, never a host.
+  if (/^(?:\/|\.{1,2}\/|~\/)/.test(value)) return true;
+  if (SCHEMELESS_LOOPBACK.test(value)) return true;
+  let url: URL;
   try {
-    const url = new URL(baseUrl);
-    if (url.protocol === "file:") return true;
-    return LOOPBACK_HOSTNAMES.has(url.hostname);
+    url = new URL(value);
   } catch {
-    // Not a URL (a local executable or socket): treat it as local only when it names no remote host.
-    return !/^[a-z]+:\/\//i.test(baseUrl);
+    // Scheme-less and not a local path or loopback name: unidentifiable, so remote.
+    return false;
   }
+  if (url.protocol === "file:") return true;
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  return isLoopbackHostname(url.hostname);
 }
 
 /** True when the owner explicitly allowed shared knowledge to cross hosts. */
@@ -46,11 +73,14 @@ export function sharedKnowledgeMayReachProvider(
 }
 
 /**
- * May indexed content reach a remote continuity recipient (a joining runtime on
- * another host)? Only with the owner's explicit opt-in; the default is no.
+ * May indexed content and its source metadata reach a continuity recipient (the
+ * joining runtime of one of this machine's own agents)? Yes by default: that
+ * recipient is local, and the intent requires local access without any opt-in.
+ * An owner whose joining runtimes live on another host sets
+ * `ANIMA_SHARED_KNOWLEDGE_SHARE=0` to withhold it.
  */
-export function sharedKnowledgeMayReachRemoteRecipient(
+export function sharedKnowledgeMayReachContinuityRecipient(
   env: Record<string, string | undefined> = Bun.env,
 ): boolean {
-  return sharedKnowledgeShareOptIn(env);
+  return env.ANIMA_SHARED_KNOWLEDGE_SHARE !== "0";
 }

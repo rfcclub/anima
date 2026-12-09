@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -192,6 +192,57 @@ describe("read-only query", () => {
   test("querying a missing index returns nothing instead of creating one", () => {
     expect(queryKnowledge({ index: indexPath(), query: "escalation" })).toEqual([]);
     expect(readdirSync(join(indexPath(), ".."))).not.toContain(indexPath().split("/").pop());
+  });
+});
+
+describe("an invalid since filter is rejected, never dropped", () => {
+  test("a regex-shaped but unreal calendar day throws instead of returning older documents", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    // Without the predicate this would return the 2024/2026 documents the caller excluded.
+    expect(() => queryKnowledge({ index: indexPath(), query: "garden", since: "2026-13-01" })).toThrow(RangeError);
+    expect(() => queryKnowledge({ index: indexPath(), query: "garden", since: "2026-02-30" })).toThrow(RangeError);
+    expect(() => queryKnowledge({ index: indexPath(), query: "garden", since: "yesterday" })).toThrow(RangeError);
+    // A real day still filters.
+    expect(paths(queryKnowledge({ index: indexPath(), query: "garden", since: "2026-01-01" }))).toEqual(["notes/plain.md"]);
+  });
+
+  test("an invalid since is rejected before the index is even opened", () => {
+    expect(() => queryKnowledge({ index: indexPath(), query: "garden", since: "2026-13-01" })).toThrow(RangeError);
+  });
+});
+
+describe("a failed traversal never prunes the last known index", () => {
+  test("an existing but unreadable subdirectory keeps its documents and source", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const before = queryKnowledge({ index: indexPath(), query: "escalation guard", topK: 5 });
+    expect(paths(before)).toEqual(["notes/decisions.md"]);
+    const now = new Date("2026-02-15T00:00:00.000Z");
+    const catalogBefore = knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 30 });
+
+    const unreadable = join(root, "notes");
+    chmodSync(unreadable, 0o000);
+    try {
+      const result = refreshKnowledgeIndex({ root, index: indexPath() });
+      // A partial walk is not evidence of deletion: nothing is pruned.
+      expect(result.removed).toBe(0);
+    } finally {
+      chmodSync(unreadable, 0o755);
+    }
+    expect(paths(queryKnowledge({ index: indexPath(), query: "escalation guard", topK: 5 })))
+      .toEqual(["notes/decisions.md"]);
+    expect(knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 30 })).toEqual(catalogBefore);
+  });
+
+  test("an unreadable root keeps the last known index instead of emptying it", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    chmodSync(root, 0o000);
+    try {
+      expect(refreshKnowledgeIndex({ root, index: indexPath() })).toMatchObject({ removed: 0 });
+    } finally {
+      chmodSync(root, 0o755);
+    }
+    expect(paths(queryKnowledge({ index: indexPath(), query: "escalation guard", topK: 5 })))
+      .toEqual(["notes/decisions.md"]);
   });
 });
 

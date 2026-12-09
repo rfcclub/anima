@@ -1,5 +1,6 @@
 import type { AgentMemoryEntry } from "../../memory/contract.ts";
 import type { RuntimeProjection } from "./runtime-projection.ts";
+import { isCalendarDay } from "../../shared-knowledge/calendar.ts";
 import type { ProjectionGrant } from "./projection-grant.ts";
 import type { IdentityRuntimeRecallResponse } from "./scope-mapper.ts";
 
@@ -156,8 +157,8 @@ export function assertRemoteDirectRecallRequest(input: RemoteDirectRecallRequest
   if (input.kind !== undefined && (typeof input.kind !== "string" || !input.kind.trim())) {
     throw new Error("remote direct-recall kind must be a non-empty string");
   }
-  if (input.since !== undefined && (typeof input.since !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(input.since))) {
-    throw new Error("remote direct-recall since must be a YYYY-MM-DD date");
+  if (input.since !== undefined && !isCalendarDay(input.since)) {
+    throw new Error("remote direct-recall since must be a YYYY-MM-DD calendar day");
   }
   return input;
 }

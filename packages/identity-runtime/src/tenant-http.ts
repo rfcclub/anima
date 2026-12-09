@@ -1,5 +1,6 @@
 import type { AgentMemoryEntry, MemoryScope } from "../../../src/memory/contract.ts";
 import { RoomCommitRejectedError } from "../../../src/identity-runtime/contract/remote-continuity.ts";
+import { isCalendarDay } from "../../../src/shared-knowledge/calendar.ts";
 import {
   TenantIdentityRuntime,
   RuntimeDrainingError,
@@ -247,9 +248,7 @@ function optionalLimitField(body: Record<string, unknown>, name: string, maxLeng
 
 function optionalDayField(body: Record<string, unknown>, name: string): string {
   const value = body[name];
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    throw new Error(name + " must be a YYYY-MM-DD date");
-  }
+  if (!isCalendarDay(value)) throw new Error(name + " must be a YYYY-MM-DD calendar day");
   return value;
 }
 

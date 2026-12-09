@@ -11,6 +11,7 @@ Only a small curated lexicon used to be searchable. The large majority of the sh
 `src/shared-knowledge/knowledge-index.ts` builds a local SQLite FTS5 index over the **human-written documents** of the shared directory (`.md`, `.markdown`, `.txt`).
 
 - **Incremental.** A file is (re)indexed only when its content hash changes — a touched file with the same bytes is not re-indexed, and an edited file is re-indexed even if its modification time did not move. A file that no longer exists is removed from results.
+- **A failed traversal never prunes.** If the shared root or a subdirectory exists but cannot be listed, the walk is recorded as incomplete and the refresh makes no removals at all: an inaccessible directory is not evidence that its documents were deleted, so the last known index and catalog survive.
 - **Local only.** The index and its content never leave the machine and are never committed. It lives at `ANIMA_KNOWLEDGE_INDEX` (default `~/.anima/shared-knowledge/index.db`); the shared directory is `ANIMA_KNOWLEDGE_ROOT`, then `AGORA_ROOT`, then `~/agora`.
 - **Read-only by construction.** The query operation opens the index with SQLite's `readonly` flag and never touches the shared directory. Two things are deliberately separate: the *request-time reader* (an agent's question) only opens the finished index, and the *refresh job* (`runKnowledgeRefresh` / `startSharedKnowledgeRefreshJob`) walks the directory and updates the index on its own interval. The job is started once by the server composition root (`startServer`); its first tick is immediate, so a fresh install bootstraps `~/.anima/shared-knowledge/` on first start rather than on the first question.
 
@@ -47,7 +48,9 @@ The escalation guard decides tie breaks between the twin sentinels.
 
 This runs through the identity runtime's **existing recall path**: the `rag` source of `recall()` is dispatched by `createKnowledgeDispatcher`, and an agent asking its own memory (`combineDirectRecall`) also receives the shared-knowledge passages. A missing or broken index degrades to the agent's own memory — it never becomes an error the agent has to handle.
 
-The optional `kind` and `since` filters travel across the public recall boundary too: the tenant HTTP route (`/identity-runtime/continuity/direct-recall`), the tenant runtime, `AnimaContinuityService.directRecall` and the direct-recall policy all carry them to the reader unchanged. `kind` must be a non-empty string (at most 128 characters) and `since` a `YYYY-MM-DD` day; anything else is rejected before the reader runs.
+The optional `kind` and `since` filters travel across the public recall boundary too: the tenant HTTP route (`/identity-runtime/continuity/direct-recall`), the tenant runtime, `AnimaContinuityService.directRecall` and the direct-recall policy all carry them to the reader unchanged. `kind` must be a non-empty string (at most 128 characters) and `since` a real `YYYY-MM-DD` calendar day; anything else — including a well-shaped but unreal day such as `2026-13-01` — is rejected at every boundary (`src/shared-knowledge/calendar.ts`) and in the reader itself, never silently dropped, because dropping the predicate would return exactly the older documents the caller excluded.
+
+A `rag` result whose reader found no passage is not returned at all: direct recall filters an empty result instead of surfacing it as if it were memory.
 
 ## The catalog every agent receives
 
@@ -76,12 +79,15 @@ A catalog of directory names, counts and dates is source metadata, and recalled 
 
 | Recipient | Receives catalog / passages |
 |-----------|-----------------------------|
-| A provider whose base URL is loopback (`127.0.0.1`, `localhost`, `[::1]`, `file:`, or a local executable) | yes |
+| A provider whose base URL is loopback (`127.0.0.0/8`, `localhost`, `[::1]`, `file:`, or a local executable/socket path) | yes |
 | Any other provider, or one that does not declare itself local (`Provider.localOnly`) | no |
-| A remote continuity recipient (a joining runtime on another host) | no |
-| Any of the above, when the owner sets `ANIMA_SHARED_KNOWLEDGE_SHARE=1` | yes (explicit opt-in) |
+| A continuity recipient (the joining runtime of this machine's own agent) | yes (local by default) |
+| Any provider, when the owner sets `ANIMA_SHARED_KNOWLEDGE_SHARE=1` | yes (explicit opt-in) |
+| Any continuity recipient, when the owner sets `ANIMA_SHARED_KNOWLEDGE_SHARE=0` | no (explicit opt-out) |
 
 `Provider.localOnly` is set by the OpenAI-compatible provider from its base URL; Anthropic is always remote. A host that runs a local model sees the catalog and the passages; a host pointed at a remote API does not, unless the owner deliberately opts in.
+
+The provider check fails closed on an unidentifiable destination: a scheme-less value that does not positively name this machine (`api.openai.com/v1`, `example.com`, a malformed string) is remote, and `0.0.0.0`/`[::]` — which mean "all interfaces", not loopback — are remote too. Continuity recipients are local by default because the joining runtime is this machine's own agent process; the owner withholds shared knowledge from one with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
 
 ## Non-goals
 

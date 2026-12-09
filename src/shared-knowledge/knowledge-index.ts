@@ -21,6 +21,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, sep } from "node:path";
+import { isCalendarDay } from "./calendar.ts";
 
 /** A cited passage: where it came from, when and by whom, and the matched text. */
 export interface KnowledgePassage {
@@ -161,14 +162,28 @@ function openIndex(indexPath: string): Database {
   return db;
 }
 
-function walkDocuments(root: string): { documents: string[]; sources: string[] } {
+interface WalkResult {
+  documents: string[];
+  sources: string[];
+  /**
+   * False when some directory existed but could not be read. A partial walk is
+   * not evidence that its files are gone, so a refresh over it must not prune.
+   */
+  complete: boolean;
+}
+
+function walkDocuments(root: string): WalkResult {
   const found: string[] = [];
   const sources = new Set<string>();
+  let complete = true;
   const visit = (directory: string): void => {
     let entries;
     try {
       entries = readdirSync(directory, { withFileTypes: true });
     } catch {
+      // The directory exists (it was entered) but cannot be listed: the walk is
+      // incomplete, never an ordinary empty snapshot.
+      complete = false;
       return;
     }
     for (const entry of entries) {
@@ -189,7 +204,7 @@ function walkDocuments(root: string): { documents: string[]; sources: string[] }
     }
   };
   visit(root);
-  return { documents: found.sort(), sources: [...sources].sort() };
+  return { documents: found.sort(), sources: [...sources].sort(), complete };
 }
 
 function sourceOf(relativePath: string): string {
@@ -212,13 +227,9 @@ function bodyOf(content: string): string {
   return content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
 }
 
-function isDay(value: string | undefined): value is string {
-  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value));
-}
-
 function documentDate(fields: Record<string, string>, mtimeMs: number): string {
   const declared = fields.date ?? fields.created ?? fields.updated;
-  if (isDay(declared)) return declared;
+  if (isCalendarDay(declared)) return declared;
   return new Date(mtimeMs).toISOString().slice(0, 10);
 }
 
@@ -300,13 +311,20 @@ export function refreshKnowledgeIndex(input: { root: string; index: string }): K
     // directory is absent returns before this point, so an unmounted tree keeps
     // the last catalog instead of emptying it.
     const forgetSource = db.prepare("DELETE FROM knowledge_sources WHERE source = ?");
-    for (const source of db.prepare("SELECT source FROM knowledge_sources").all() as Array<{ source: string }>) {
-      if (!seenSources.has(source.source)) forgetSource.run(source.source);
+    if (walked.complete) {
+      for (const source of db.prepare("SELECT source FROM knowledge_sources").all() as Array<{ source: string }>) {
+        if (!seenSources.has(source.source)) forgetSource.run(source.source);
+      }
     }
 
     const present = new Set<string>();
+    // A directory that exists but cannot be listed is not evidence that its files
+    // were deleted: refreshing over a partial walk would erase the last known
+    // index. Skip the snapshot's removals entirely and keep what was indexed.
     db.transaction(() => {
       for (const relativePath of walked.documents) {
+        // Still on disk: an unreadable file must never be pruned as if removed.
+        present.add(relativePath);
         const absolute = join(input.root, relativePath);
         let content: string;
         let mtimeMs: number;
@@ -316,7 +334,6 @@ export function refreshKnowledgeIndex(input: { root: string; index: string }): K
         } catch {
           continue;
         }
-        present.add(relativePath);
         const contentHash = createHash("sha256").update(content).digest("hex");
         const previous = known.get(relativePath);
         if (previous === contentHash) {
@@ -336,6 +353,7 @@ export function refreshKnowledgeIndex(input: { root: string; index: string }): K
         if (previous === undefined) result.indexed += 1;
         else result.updated += 1;
       }
+      if (!walked.complete) return;
       for (const path of known.keys()) {
         if (present.has(path)) continue;
         deleteChunks.run(path);
@@ -354,17 +372,27 @@ export function refreshKnowledgeIndex(input: { root: string; index: string }): K
  * write the index, and it never touches the shared directory at all.
  */
 export function queryKnowledge(input: KnowledgeQueryInput): KnowledgePassage[] {
+  const clauses: string[] = [];
+  const parameters: Array<string | number> = [];
+  if (input.since !== undefined) {
+    // Reject, never silently drop: dropping the predicate would return exactly
+    // the older documents the caller excluded. Validated before the index is
+    // even opened, so a bad day is an error on a missing index too.
+    if (!isCalendarDay(input.since)) {
+      throw new RangeError("since must be a YYYY-MM-DD calendar day");
+    }
+  }
   if (!existsSync(input.index)) return [];
   const match = matchExpression(input.query);
   if (!match) return [];
   const topK = Math.max(1, Math.min(input.topK ?? 5, 50));
-  const clauses = ["knowledge_fts MATCH ?"];
-  const parameters: Array<string | number> = [match];
+  clauses.push("knowledge_fts MATCH ?");
+  parameters.push(match);
   if (input.kind) {
     clauses.push("source = ?");
     parameters.push(input.kind);
   }
-  if (input.since && isDay(input.since)) {
+  if (input.since !== undefined) {
     clauses.push("doc_date >= ?");
     parameters.push(input.since);
   }

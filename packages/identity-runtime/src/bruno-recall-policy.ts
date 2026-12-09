@@ -4,6 +4,7 @@ import { BrunoEntityAdapter } from "../../../src/memory/bruno-entity-adapter.ts"
 import type { ProviderMessage } from "../../../src/providers/interface.ts";
 import { ModeRouter } from "../../../src/providers/router.ts";
 import { decideQueryChoices } from "./jev-choice.ts";
+import { isCalendarDay } from "../../../src/shared-knowledge/calendar.ts";
 
 export type RecallSource = "hive" | "bruno_entity" | "rag";
 
@@ -25,11 +26,18 @@ export interface RecallQuery {
   since?: string;
 }
 
-/** Normalize the public recall boundary's string-or-object request. */
+/**
+ * Normalize the public recall boundary's string-or-object request. A `since` that
+ * is not a real calendar day is rejected here rather than dropped: silently
+ * dropping the predicate would answer with documents the caller excluded.
+ */
 export function normalizeRecallQuery(input: string | RecallQuery): RecallQuery {
   if (typeof input === "string") return { query: input };
   const kind = typeof input.kind === "string" && input.kind.trim() ? input.kind.trim() : undefined;
-  const since = typeof input.since === "string" && /^\d{4}-\d{2}-\d{2}$/.test(input.since) ? input.since : undefined;
+  if (input.since !== undefined && !isCalendarDay(input.since)) {
+    throw new RangeError("since must be a YYYY-MM-DD calendar day");
+  }
+  const since = input.since;
   return { query: input.query, ...(kind ? { kind } : {}), ...(since ? { since } : {}) };
 }
 
@@ -260,8 +268,11 @@ export function createDirectRecallPolicy(deps: RecallDeps = {}): {
         ...deps,
         alwaysSources: [...(deps.alwaysSources ?? []), "bruno_entity"],
       });
+      // The `rag` source is kept only when it is both wired and has something to
+      // say: a configured reader that finds no passage must not surface an empty
+      // result as if it were memory.
       const realRag = Boolean(deps.dispatchers?.rag);
-      return results.filter((result) => result.source !== "rag" || realRag);
+      return results.filter((result) => result.source !== "rag" || (realRag && result.content.trim() !== ""));
     },
   };
 }
