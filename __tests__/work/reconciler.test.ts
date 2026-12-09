@@ -11,6 +11,7 @@ import { WorkStore } from "../../src/work/store";
 import { HIGH_PINNED_REVISE_PRIORITY, HIGH_PRIORITY, PINNED_REVISE_PRIORITY } from "../../src/work/priority";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
+import type { IssueClaimPort } from "../../src/work/issue-claims";
 import { dispatchApprovedIssues, type PipelineConfig } from "../../src/mesh-jobs/pipeline";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
@@ -1654,5 +1655,47 @@ describe("stale change requests (issue 731)", () => {
     github.current = pr({ state: "closed", merged: true });
     await reconciler.tick();
     expect(store.getWork(workId)!.state).toBe("accepted");
+  });
+});
+
+describe("issue claim release on PR settlement (#833)", () => {
+  function makeWithClaims() {
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const released: Array<{ repo: string; issue: number; author: string }> = [];
+    const issueClaims: IssueClaimPort = {
+      async claimIssue(input) { return { claimed: true, label: `claimed:${input.author}` }; },
+      async releaseIssueClaim(input) { released.push({ repo: input.repo, issue: input.issue, author: input.author }); },
+      async releaseStaleClaimIfIdle() { return { released: false, reason: "not stale" }; },
+    };
+    const reconciler = new Reconciler({ store, github, mesh, config, now: () => clock, issueClaims });
+    return { github, mesh, reconciler, released };
+  }
+
+  test("releases only work.author claim when a PR merges", async () => {
+    const { github, reconciler, released } = makeWithClaims();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId, { revise: false });
+    store.setState(workId, "in-review");
+    github.reviewList = [review({ id: 2, state: "APPROVED", authorLogin: "cleo-gotako[bot]" })];
+    github.current = pr({ state: "closed", merged: true });
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("accepted");
+    expect(released).toEqual([{ repo: "rfcclub/anima", issue: 7, author: "finn" }]);
+  });
+
+  test("releases work.author claim once when a PR closes unmerged", async () => {
+    const { github, reconciler, released } = makeWithClaims();
+    github.prByBranch = pr();
+    await reconciler.collectEvidence(workId, { revise: false });
+    store.setState(workId, "in-review");
+    github.current = pr({ state: "closed", merged: false });
+    await reconciler.tick();
+    expect(store.getWork(workId)!.state).toBe("blocked");
+    expect(released).toEqual([{ repo: "rfcclub/anima", issue: 7, author: "finn" }]);
+
+    // A second tick observing the same already-blocked closed PR does not re-release.
+    await reconciler.tick();
+    expect(released).toHaveLength(1);
   });
 });

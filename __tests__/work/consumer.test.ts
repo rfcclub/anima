@@ -13,6 +13,7 @@ import { WorkStore } from "../../src/work/store";
 import { createWorkHandler, type SessionExecutor, type SessionResult } from "../../src/work/consumer";
 import { PUBLISH_FALLBACK_NO_PR_PREFIX } from "../../src/work/evidence";
 import { issueDigest12 } from "../../src/work/approval";
+import type { IssueClaimPort } from "../../src/work/issue-claims";
 import { loadWorkConfig } from "../../src/work/config";
 import { captureLimitHandoff, shouldContinueAfterLimit } from "../../src/work/production";
 import { publishCommittedWork } from "../../src/work/publish-fallback";
@@ -121,7 +122,7 @@ class FakeExecutor implements SessionExecutor {
   }
 }
 
-function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidenceOptions?: Array<{ revise: boolean; expectHead?: string }>; evidence?: (workId: string, options?: { revise: boolean; expectHead?: string }) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; recordStop?: (input: import("../../src/work/stops").StopInput) => unknown; checkpointCommit?: HostCheckpointCommit; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string; pushedSha?: string }> } = {}) {
+function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidenceOptions?: Array<{ revise: boolean; expectHead?: string }>; evidence?: (workId: string, options?: { revise: boolean; expectHead?: string }) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; recordStop?: (input: import("../../src/work/stops").StopInput) => unknown; checkpointCommit?: HostCheckpointCommit; issueClaims?: IssueClaimPort; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string; pushedSha?: string }> } = {}) {
   const jobs = over.jobs ?? new FakeJobs();
   const executor = over.executor ?? new FakeExecutor();
   const logs: string[] = [];
@@ -138,6 +139,7 @@ function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidenceOptions
     ...(over.publishFallback ? { publishFallback: over.publishFallback as never } : {}),
     ...(over.recordStop ? { recordStop: over.recordStop as never } : {}),
     ...(over.checkpointCommit ? { checkpointCommit: over.checkpointCommit as never } : {}),
+    ...(over.issueClaims ? { issueClaims: over.issueClaims } : {}),
     log: (_level, message) => { logs.push(message); },
   });
   const consumer = new MeshJobConsumer({
@@ -2160,5 +2162,106 @@ describe("limit checkpoint adoption is durable (#682 revision)", () => {
     jobs.queued.push(workJob());
     await consumer.tick();
     expect(receivedHead).toBe(HEAD);
+  });
+});
+
+describe("issue claim lifecycle (#833)", () => {
+  function fakeClaims(over: Partial<IssueClaimPort> = {}) {
+    const claimed: Array<{ repo: string; issue: number; author: string; branch: string }> = [];
+    const released: Array<{ repo: string; issue: number; author: string }> = [];
+    const port: IssueClaimPort = {
+      async claimIssue(input) {
+        claimed.push({ repo: input.repo, issue: input.issue, author: input.author, branch: input.branch });
+        return { claimed: true, label: `claimed:${input.author}` };
+      },
+      async releaseIssueClaim(input) {
+        released.push({ repo: input.repo, issue: input.issue, author: input.author });
+      },
+      async releaseStaleClaimIfIdle() {
+        return { released: false, reason: "not stale" };
+      },
+      ...over,
+    };
+    return { port, claimed, released };
+  }
+
+  test("claims claimed:<author> on start-work when not yet labeled", async () => {
+    const { port, claimed, released } = fakeClaims();
+    const { jobs, executor, consumer } = build({ issueClaims: port });
+    executor.results.push({ stopCause: "done", iterations: 1, execMs: 1_000, cessation: "proven" });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(claimed).toEqual([{ repo: "rfcclub/anima", issue: 7, author: "finn", branch: "work/7-wabc1234ef0" }]);
+    // Evidence fails with "no pull request" -> permanent block releases own claim.
+    expect(released).toEqual([{ repo: "rfcclub/anima", issue: 7, author: "finn" }]);
+  });
+
+  test("releases Mesh claim without starting when sessionsUsed === 0 and issue has a foreign claimed:* label", async () => {
+    currentLabels = ["orca:approved", "claimed:cleo"];
+    const { port, claimed } = fakeClaims();
+    const { jobs, executor, consumer } = build({ issueClaims: port });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(0);
+    expect(claimed).toHaveLength(0);
+    expect(jobs.released).toHaveLength(1);
+  });
+
+  test("releases Mesh claim when claimIssue observes a foreign claim race", async () => {
+    const { port } = fakeClaims({
+      async claimIssue() {
+        return { claimed: false, label: "claimed:finn", foreignClaim: "claimed:cleo" };
+      },
+    });
+    const { jobs, executor, consumer } = build({ issueClaims: port });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(0);
+    expect(jobs.released).toHaveLength(1);
+  });
+
+  test("own claimed:<author> does not block own work and skips redundant claimIssue", async () => {
+    currentLabels = ["orca:approved", "claimed:finn"];
+    const { port, claimed, released } = fakeClaims();
+    const { jobs, executor, consumer } = build({
+      issueClaims: port,
+      evidence: async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" }),
+    });
+    executor.results.push({ stopCause: "done", iterations: 1, execMs: 1_000, cessation: "proven" });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(1);
+    expect(claimed).toHaveLength(0);
+    expect(released).toHaveLength(0);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("in-review");
+  });
+
+  test("releases own claim on permanent block and preserves it on recoverable limit block", async () => {
+    const { port, released } = fakeClaims();
+    const { jobs, executor, consumer } = build({ issueClaims: port });
+    executor.results.push({ stopCause: "model_unavailable", iterations: 1, execMs: 1_000, cessation: "proven" });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+    expect(released).toEqual([{ repo: "rfcclub/anima", issue: 7, author: "finn" }]);
+
+    // Recoverable limit block (checkpoint preflight refused -> LIMIT_BLOCK_REASON) keeps own claim.
+    const { port: port2, released: released2 } = fakeClaims();
+    const originalCanContinue = store.canContinueAfterLimit.bind(store);
+    store.canContinueAfterLimit = () => false;
+    const { jobs: jobs2, executor: exec2, consumer: cons2 } = build({
+      issueClaims: port2,
+      recordStop: (input) => createStopRecorder({
+        store,
+        read: (_tree, args) => args[0] === "status" ? " M src/a.ts\n" : `${"a".repeat(40)}\n`,
+      })(input),
+      checkpointCommit: async () => ({ checked: true, sha: "b".repeat(40), files: [] }),
+    });
+    exec2.results.push({ stopCause: "max_reached", iterations: 5, execMs: 1_000, cessation: "proven" });
+    jobs2.queued.push(workJob({ id: "job-2", workRef: `wdef5678ab0.${DIGEST}`, target: { repo: "rfcclub/anima", kind: "issue", number: 8 } }));
+    await cons2.tick();
+    store.canContinueAfterLimit = originalCanContinue;
+    expect(store.getWork("wdef5678ab0")!.state).toBe("blocked");
+    expect(released2).toEqual([]);
   });
 });
