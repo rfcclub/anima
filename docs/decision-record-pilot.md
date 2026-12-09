@@ -27,7 +27,10 @@ wired in `TickEngine.tick`):
    - `actionRef` — the task id the decision triggered (the link to the action),
    - `decisionId` — the event id; `timestamp` — the event timestamp,
    - `evidence` — the claimable-set size and the task's claimed status.
-4. The action runs unchanged.
+4. Claim, the execution-state transition and the budget charge stay adjacent,
+   with the audit write after them: the record can be slow (or fail) without
+   changing which task is claimed next, even when two ticks overlap.
+5. The action runs unchanged.
 
 ## 2. Reuse investigation (closed)
 
@@ -61,6 +64,10 @@ After the action settles, `TickEngine` appends a `DECISION_OUTCOME` event carryi
 already wrote (`VERIFY_RESULT`, `HANDOFF_WRITTEN`, `BLOCKER_REPORTED`). No new
 outcome path is created; the link points at the existing one.
 
+Both audit payloads are validated at the store's write boundary, together with the
+existing event types: a decision or outcome row missing a field the report reads
+(or an outcome with no `outcomeEventIds`) is rejected where it is written.
+
 ## 4. Reading the record with existing tools
 
 The log is JSONL: `jq '.type'`, `grep DECISION_`, or the read-only report helper
@@ -71,15 +78,30 @@ bun scripts/decision-report.ts --path <events.jsonl> --project anima
 ```
 
 It prints one line per decision with `chosen/expected/actual/match` and the
-rationale, plus totals (decisions, withOutcome, matched, mismatched,
-bytesPerDecision). No bespoke viewer.
+rationale, plus totals (decisions, withOutcome, matched, mismatched, pending,
+invalid, recordFailures, duplicateOutcomes, bytesPerDecision).
+
+The report is a *reader*, so it must not throw on a log it did not write. A
+missing or malformed audit row is carried through the store's read boundary
+unvalidated and reported as an `issue` line (`invalid-record`, `invalid-outcome`,
+`unlinked-outcome`, `duplicate-outcome`) instead of aborting the window. An
+outcome only counts when its `project` and `actionRef` match the decision it
+claims; two outcome rows for one decision are reported as a conflict (the first
+is used) rather than silently taking the last.
 
 ## 5. Recording failure
 
 A failed `DECISION_RECORDED` (or `DECISION_OUTCOME`) write is caught and surfaced
 as a `DECISION_RECORD_FAILED` event (`decisionId`, `actionRef`, `error`). The
-decision, the action and its outcome are unchanged; if even the failure event
-cannot be written the tick continues (best-effort surface).
+decision, the action and its outcome are unchanged.
+
+Surfacing the failure through the same sink cannot help when the sink itself is
+unavailable, so the tick also tallies every audit failure outside the store:
+`TickReport.auditFailures` counts failed audit writes and `auditLost` counts
+those whose failure event could not be written either. Both are carried in the
+tick's existing `TICK_ACTION` event, and a lost write additionally emits one
+bounded `console.warn` line. A reader can therefore always tell that evidence
+was lost, even when nothing about the audit was persisted.
 
 ## 6. Pilot window: usefulness and overhead
 
@@ -87,7 +109,7 @@ Fixture run of a bounded window (three ticks over the same hub, one task whose
 verification fails) through `TickEngine.tick` and the shipped report:
 
 ```
-decisions=3 withOutcome=3 matched=2 mismatched=1 bytesPerDecision=1006
+decisions=3 withOutcome=3 matched=2 mismatched=1 pending=0 invalid=0 recordFailures=0 duplicateOutcomes=0 bytesPerDecision=1009
 tick-2  chosen=task-ok  expected=done actual=done    match=true
 tick-9  chosen=task-bad expected=done actual=blocked match=false
 tick-16 chosen=task-ok2 expected=done actual=done    match=true
@@ -104,15 +126,17 @@ so the observed benefit is **reviewability / auditability**, not a decision chan
 
 **Overhead (measured on this machine):**
 
-- Size: **~1.0 kB per decision** (1006–1009 B: `DECISION_RECORDED` ≈ 706 B +
-  `DECISION_OUTCOME` ≈ 303 B), against a `TICK_ACTION` event already written each
+- Size: **~1.0 kB per decision** (986–1009 B: `DECISION_RECORDED` ≈ 684 B +
+  `DECISION_OUTCOME` ≈ 302 B), against a `TICK_ACTION` event already written each
   tick. A pilot-scale log (say 10k decisions) would add ≈ 10 MB.
-- Time: appending the record + outcome costs a median **≈ 0.11 ms** (p90 ≈ 0.14 ms)
-  per decision, versus ≈ 0.07 ms for the `TICK_ACTION` write alone — tens of
-  microseconds per decision, negligible next to a dispatched task.
+- Time: appending the record + outcome costs a median **≈ 0.25 ms** (p90 ≈ 1.5 ms)
+  per decision, versus ≈ 0.10 ms (p90 ≈ 0.54 ms) for the `TICK_ACTION` write
+  alone — ≈ 0.15 ms of added latency per decision, negligible next to a dispatched
+  task (the fixture's three ticks ran 3–9 ms end to end).
 - Complexity: one small module (`decision-record.ts`, record/outcome/report
   helpers), one read-only hub method (`claimableTasks`), three event-type members,
-  and the wiring in `TickEngine.tick`. No schema, store or engine.
+  and the wiring in `TickEngine.tick`. The ordering rule that keeps the audit write
+off the claim/budget-charge path adds no code. No schema, store or engine.
 
 ## 7. Recommendation
 

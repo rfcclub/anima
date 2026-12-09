@@ -127,6 +127,9 @@ export function validateGardenEvent(event: GardenEvent): void {
   if (event.type.startsWith("ACTIVATION_")) {
     validateActivationPayload(event.type as Extract<GardenEventType, `ACTIVATION_${string}`>, event.payload);
   }
+  if (event.type === "DECISION_RECORDED" || event.type === "DECISION_OUTCOME" || event.type === "DECISION_RECORD_FAILED") {
+    validateDecisionPayload(event.type, event.payload);
+  }
   if (event.evidence) {
     for (const [index, item] of event.evidence.entries()) {
       requireString(item.kind, `evidence[${index}].kind`);
@@ -155,6 +158,44 @@ function validateActivationPayload(type: Extract<GardenEventType, `ACTIVATION_${
       throw new Error("activation payload.producedEventIds must be non-empty strings");
     }
   }
+}
+
+export type DecisionAuditEventType = "DECISION_RECORDED" | "DECISION_OUTCOME" | "DECISION_RECORD_FAILED";
+
+/** Shared by the store's write boundary and the report's read boundary: an
+ * audit row with a missing link must be rejected where it is written and
+ * reported (not thrown) where it is read. */
+export function validateDecisionPayload(type: DecisionAuditEventType, payload: unknown): void {
+  if (!payload || typeof payload !== "object") throw new Error(`${type} payload must be an object`);
+  const p = payload as Record<string, unknown>;
+  requireString(p.decisionId, `${type} payload.decisionId`);
+  if (type === "DECISION_RECORDED") {
+    requireString(p.decisionKind, `${type} payload.decisionKind`);
+    requireString(p.agentId, `${type} payload.agentId`);
+    requireString(p.chosen, `${type} payload.chosen`);
+    requireString(p.rationale, `${type} payload.rationale`);
+    requireString(p.expected, `${type} payload.expected`);
+    requireString(p.actionRef, `${type} payload.actionRef`);
+    if (!Array.isArray(p.alternatives) || p.alternatives.some((id) => typeof id !== "string" || !id.trim())) {
+      throw new Error(`${type} payload.alternatives must be an array of ids`);
+    }
+    return;
+  }
+  if (type === "DECISION_OUTCOME") {
+    requireString(p.actionRef, `${type} payload.actionRef`);
+    requireString(p.expected, `${type} payload.expected`);
+    requireString(p.actual, `${type} payload.actual`);
+    if (
+      !Array.isArray(p.outcomeEventIds) ||
+      p.outcomeEventIds.length === 0 ||
+      p.outcomeEventIds.some((id) => typeof id !== "string" || !id.trim())
+    ) {
+      throw new Error(`${type} payload.outcomeEventIds must be a non-empty array of event ids`);
+    }
+    return;
+  }
+  requireString(p.actionRef, `${type} payload.actionRef`);
+  requireString(p.error, `${type} payload.error`);
 }
 
 function validateAttentionPayload(payload: unknown): void {

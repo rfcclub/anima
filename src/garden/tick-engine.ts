@@ -22,6 +22,16 @@ export interface TickReport {
   tasksCompleted: number;
   blockers: string[];
   budgetRemaining: number;
+  /** Decision-audit writes that failed during this tick (the actions still ran). */
+  auditFailures: number;
+  /** Of `auditFailures`, those whose failure event could not be written either. */
+  auditLost: number;
+}
+
+/** Per-tick tally of audit writes, kept outside the (possibly failing) store. */
+interface AuditTally {
+  failures: number;
+  lost: number;
 }
 
 export interface TickEngineOptions {
@@ -89,7 +99,10 @@ export class TickEngine {
       tasksCompleted: 0,
       blockers: [],
       budgetRemaining: this.budget.remaining,
+      auditFailures: 0,
+      auditLost: 0,
     };
+    const audit: AuditTally = { failures: 0, lost: 0 };
     const costPerTask = this.options.costPerTask ?? 0;
 
     for (const agent of this.hub.listAgents()) {
@@ -100,10 +113,14 @@ export class TickEngine {
       const task = this.hub.claimTask(agent.agentId);
       if (!task) continue;
 
-      const decision = await this.recordDecision(agent.agentId, agent.instanceId, task, options);
+      // Claim, execution transition and budget charge stay adjacent: no await
+      // between them, so an overlapping tick cannot claim against a budget that
+      // has not been charged yet.
       task.status = "executing";
       report.tasksDispatched += 1;
       this.usedToday += costPerTask;
+
+      const decision = await this.recordDecision(audit, agent.agentId, agent.instanceId, task, options);
 
       const result = await this.dispatch(agent.agentId, agent.instanceId, task);
       if (result.status === "DONE") {
@@ -117,9 +134,17 @@ export class TickEngine {
           blocker: result.blocker,
         });
       }
-      await this.recordOutcome(agent.agentId, agent.instanceId, task, decision, result);
+      await this.recordOutcome(audit, agent.agentId, agent.instanceId, task, decision, result);
     }
 
+    report.auditFailures = audit.failures;
+    report.auditLost = audit.lost;
+    if (audit.lost > 0) {
+      // The audit sink itself is unavailable, so the loss is reported outside it.
+      console.warn(
+        `[garden] decision audit write lost for ${audit.lost} record(s); the tick's actions were unaffected`,
+      );
+    }
     report.budgetRemaining = this.budget.remaining;
     await this.emitTickAction(report);
     return report;
@@ -143,6 +168,7 @@ export class TickEngine {
   /** Records the dispatch choice before the action runs. A recording failure is
    * surfaced as an event and never changes the decision or the action's outcome. */
   private async recordDecision(
+    audit: AuditTally,
     agentId: string,
     instanceId: string,
     task: WorkTask,
@@ -190,7 +216,8 @@ export class TickEngine {
       }));
       return payload;
     } catch (error) {
-      await this.surface(this.store, createDecisionRecordFailure({
+      audit.failures += 1;
+      const surfaced = await this.surface(createDecisionRecordFailure({
         id: nextId(),
         timestamp: now(),
         agentId,
@@ -200,12 +227,14 @@ export class TickEngine {
         actionRef: task.id,
         error: error instanceof Error ? error.message : String(error),
       }));
+      if (!surfaced) audit.lost += 1;
       return null;
     }
   }
 
   /** Links the outcome recorded by the existing event path back to the decision. */
   private async recordOutcome(
+    audit: AuditTally,
     agentId: string,
     instanceId: string,
     task: WorkTask,
@@ -233,7 +262,8 @@ export class TickEngine {
         outcomeEventIds,
       }));
     } catch (error) {
-      await this.surface(this.store, createDecisionRecordFailure({
+      audit.failures += 1;
+      const surfaced = await this.surface(createDecisionRecordFailure({
         id: nextId(),
         timestamp: now(),
         agentId,
@@ -243,15 +273,20 @@ export class TickEngine {
         actionRef: decision.actionRef,
         error: error instanceof Error ? error.message : String(error),
       }));
+      if (!surfaced) audit.lost += 1;
     }
   }
 
-  /** Best-effort failure event: a second failure must not break the tick. */
-  private async surface(store: JsonlGardenEventStore, event: GardenEvent): Promise<void> {
+  /** Best-effort failure event: a second failure must not break the tick.
+   * Returns false when the event could not be written, so the caller can
+   * report the loss outside the failed sink. */
+  private async surface(event: GardenEvent): Promise<boolean> {
     try {
-      await store.append(event);
+      await this.store.append(event);
+      return true;
     } catch {
       // The record could not be written at all; the decision and action still stand.
+      return false;
     }
   }
 

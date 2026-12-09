@@ -55,8 +55,25 @@ export class JsonlGardenEventStore {
       .split("\n")
       .map((line) => line.trim())
       .filter(Boolean)
-      .map((line) => createGardenEvent(JSON.parse(line) as GardenEvent));
+      .map((line) => parseEvent(line));
   }
+}
+
+/** A malformed decision-audit row must not throw here and hide the rest of the
+ * pilot window; it is carried through unvalidated so `buildDecisionReport` can
+ * report it as an issue. Every other event type keeps the strict boundary. */
+function parseEvent(line: string): GardenEvent {
+  const parsed = JSON.parse(line) as GardenEvent;
+  try {
+    return createGardenEvent(parsed);
+  } catch (error) {
+    if (isDecisionAuditType(parsed?.type)) return parsed;
+    throw error;
+  }
+}
+
+function isDecisionAuditType(type: unknown): type is string {
+  return typeof type === "string" && type.startsWith("DECISION_");
 }
 
 function isMissingFile(error: unknown): boolean {

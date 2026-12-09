@@ -1,4 +1,4 @@
-import { createGardenEvent, type GardenEvent } from "./events";
+import { createGardenEvent, validateDecisionPayload, type GardenEvent } from "./events";
 
 /**
  * Pilot (#744): record the orient/decide step at one existing decision point.
@@ -166,38 +166,109 @@ export interface DecisionReportRow {
   rationale: string;
   expected: string;
   actionRef: string;
+  project: string;
   actual: string | null;
   matchesExpectation: boolean | null;
   outcomeEventIds: string[];
+  /** True when more than one outcome row claims this decision. */
+  duplicateOutcome: boolean;
+}
+
+/** A row in the log that could not be used as audit evidence, with the reason. */
+export interface DecisionReportIssue {
+  kind: "invalid-record" | "invalid-outcome" | "unlinked-outcome" | "duplicate-outcome";
+  decisionId: string;
+  detail: string;
 }
 
 export interface DecisionReport {
   rows: DecisionReportRow[];
+  issues: DecisionReportIssue[];
   totals: {
     decisions: number;
     withOutcome: number;
     matched: number;
     mismatched: number;
+    /** Decisions whose action has no usable outcome row yet. */
+    pending: number;
+    /** Audit rows rejected at the read boundary (incomplete or malformed). */
+    invalid: number;
+    /** `DECISION_RECORD_FAILED` rows: the audit write itself was lost. */
+    recordFailures: number;
+    duplicateOutcomes: number;
     /** Mean JSONL bytes a decision costs (record plus outcome link). */
     bytesPerDecision: number;
   };
 }
 
-/** Reads the pilot window off the existing event log and pairs decisions with outcomes. */
+/**
+ * Reads the pilot window off the existing event log and pairs decisions with
+ * outcomes. A malformed or incomplete audit row is reported as an issue rather
+ * than thrown, so one bad line cannot hide the rest of the window.
+ */
 export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
-  const records = events.filter((event) => event.type === "DECISION_RECORDED");
-  const outcomes = new Map<string, GardenEvent<DecisionOutcomePayload>>();
+  const issues: DecisionReportIssue[] = [];
+  const records: GardenEvent<DecisionRecordPayload>[] = [];
   for (const event of events) {
-    if (event.type !== "DECISION_OUTCOME") continue;
-    const payload = event.payload as DecisionOutcomePayload;
-    if (payload && typeof payload.decisionId === "string") {
-      outcomes.set(payload.decisionId, event as GardenEvent<DecisionOutcomePayload>);
+    if (event.type !== "DECISION_RECORDED") continue;
+    try {
+      validateDecisionPayload("DECISION_RECORDED", event.payload);
+      records.push(event as GardenEvent<DecisionRecordPayload>);
+    } catch (error) {
+      issues.push({
+        kind: "invalid-record",
+        decisionId: decisionIdOf(event),
+        detail: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
+  const recordByDecisionId = new Map(records.map((event) => [event.payload.decisionId, event]));
+  const outcomes = new Map<string, GardenEvent<DecisionOutcomePayload>[]>();
+  for (const event of events) {
+    if (event.type !== "DECISION_OUTCOME") continue;
+    try {
+      validateDecisionPayload("DECISION_OUTCOME", event.payload);
+    } catch (error) {
+      issues.push({
+        kind: "invalid-outcome",
+        decisionId: decisionIdOf(event),
+        detail: error instanceof Error ? error.message : String(error),
+      });
+      continue;
+    }
+    const payload = event.payload as DecisionOutcomePayload;
+    const record = recordByDecisionId.get(payload.decisionId);
+    if (!record) {
+      issues.push({
+        kind: "unlinked-outcome",
+        decisionId: payload.decisionId,
+        detail: `no DECISION_RECORDED row for ${payload.decisionId}`,
+      });
+      continue;
+    }
+    const linkProblem = checkOutcomeLink(event, payload, record);
+    if (linkProblem) {
+      issues.push({ kind: "unlinked-outcome", decisionId: payload.decisionId, detail: linkProblem });
+      continue;
+    }
+    const bucket = outcomes.get(payload.decisionId) ?? [];
+    bucket.push(event as GardenEvent<DecisionOutcomePayload>);
+    outcomes.set(payload.decisionId, bucket);
+  }
+
   const rows: DecisionReportRow[] = records.map((event) => {
-    const payload = event.payload as DecisionRecordPayload;
-    const outcome = outcomes.get(payload.decisionId);
+    const payload = event.payload;
+    const bucket = outcomes.get(payload.decisionId) ?? [];
+    const outcome = bucket[0];
+    const duplicateOutcome = bucket.length > 1;
+    if (duplicateOutcome) {
+      issues.push({
+        kind: "duplicate-outcome",
+        decisionId: payload.decisionId,
+        detail: `${bucket.length} DECISION_OUTCOME rows claim ${payload.decisionId}; using ${outcome.id}`,
+      });
+    }
     const actual = outcome ? outcome.payload.actual : null;
     return {
       decisionId: payload.decisionId,
@@ -208,9 +279,11 @@ export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
       rationale: payload.rationale,
       expected: payload.expected,
       actionRef: payload.actionRef,
+      project: event.project,
       actual,
       matchesExpectation: actual === null ? null : actual === payload.expected,
       outcomeEventIds: outcome ? [...outcome.payload.outcomeEventIds] : [],
+      duplicateOutcome,
     };
   });
 
@@ -223,17 +296,45 @@ export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
     (sum, event) => sum + new TextEncoder().encode(JSON.stringify(event) + "\n").length,
     0,
   );
+  const denominator = rows.length > 0 ? rows.length : accounted.length > 0 ? 1 : 0;
 
   return {
     rows,
+    issues,
     totals: {
       decisions: rows.length,
       withOutcome,
       matched,
       mismatched: withOutcome - matched,
-      bytesPerDecision: rows.length === 0 ? 0 : Math.round(bytes / rows.length),
+      pending: rows.length - withOutcome,
+      invalid: issues.filter((issue) => issue.kind === "invalid-record" || issue.kind === "invalid-outcome").length,
+      recordFailures: events.filter((event) => event.type === "DECISION_RECORD_FAILED").length,
+      duplicateOutcomes: rows.filter((row) => row.duplicateOutcome).length,
+      bytesPerDecision: denominator === 0 ? 0 : Math.round(bytes / denominator),
     },
   };
+}
+
+function decisionIdOf(event: GardenEvent): string {
+  const payload = event.payload as { decisionId?: unknown } | null;
+  if (payload && typeof payload === "object" && typeof payload.decisionId === "string") {
+    return payload.decisionId;
+  }
+  return event.id;
+}
+
+function checkOutcomeLink(
+  outcome: GardenEvent<DecisionOutcomePayload>,
+  payload: DecisionOutcomePayload,
+  record: GardenEvent<DecisionRecordPayload>,
+): string | null {
+  if (outcome.project !== record.project) {
+    return `outcome project ${outcome.project} does not match decision project ${record.project}`;
+  }
+  if (payload.actionRef !== record.payload.actionRef) {
+    return `outcome actionRef ${payload.actionRef} does not match decision actionRef ${record.payload.actionRef}`;
+  }
+  return null;
 }
 
 /** Renders the pilot report as plain text for an operator reading existing tools. */
@@ -241,14 +342,20 @@ export function renderDecisionReport(report: DecisionReport): string {
   const lines = [
     `decisions=${report.totals.decisions} withOutcome=${report.totals.withOutcome} ` +
       `matched=${report.totals.matched} mismatched=${report.totals.mismatched} ` +
+      `pending=${report.totals.pending} invalid=${report.totals.invalid} ` +
+      `recordFailures=${report.totals.recordFailures} duplicateOutcomes=${report.totals.duplicateOutcomes} ` +
       `bytesPerDecision=${report.totals.bytesPerDecision}`,
   ];
   for (const row of report.rows) {
     lines.push(
       `${row.decisionId} ${row.decisionKind} chosen=${row.chosen} expected=${row.expected} ` +
-        `actual=${row.actual ?? "pending"} match=${row.matchesExpectation === null ? "unknown" : String(row.matchesExpectation)}`,
+        `actual=${row.actual ?? "no-outcome-recorded"} match=${row.matchesExpectation === null ? "unknown" : String(row.matchesExpectation)}` +
+        `${row.duplicateOutcome ? " duplicate-outcome" : ""}`,
     );
     lines.push(`  rationale: ${row.rationale}`);
+  }
+  for (const issue of report.issues) {
+    lines.push(`issue ${issue.kind} ${issue.decisionId}: ${issue.detail}`);
   }
   return lines.join("\n");
 }
