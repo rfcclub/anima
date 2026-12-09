@@ -62,6 +62,10 @@ reads the room's `provider.model`, and uses the room's own provider. It stores t
 skill (`skills/<name>.eval.json`, or `skills/<name>/eval.json` for a directory skill) unless `--dry-run`
 is passed. The eval set is JSON: `[{ "query": "...", "should_trigger": true }, ...]`.
 
+`--description <text>` measures a draft description (an override) rather than the stored one. Because a
+result is tied to the exact description it measured, an override is only accepted with `--dry-run` and is
+never recorded — recording it would produce a result the gate can never match.
+
 Eval sets in the repository use invented queries only, never real chat text.
 
 ## The inline / on-demand field
