@@ -1,9 +1,10 @@
 import { test, expect, describe, beforeAll, afterAll } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   inheritsEnforceDefault,
+  reportEnforceDefaultOnce,
   warnRoomsInheritingEnforceDefault,
 } from "../../src/config/enforce-default";
 
@@ -87,5 +88,28 @@ describe("#751 startup names every room that inherits the default", () => {
       await warnRoomsInheritingEnforceDefault({ roomsDir: join(roomsDir, "absent"), log: (record) => lines.push(record) }),
     ).toEqual([]);
     expect(lines).toHaveLength(0);
+  });
+});
+
+describe("#751 one startup record per process (#831 review: no duplicate warning)", () => {
+  test("a room that inherits the default is named once even when startup runs twice", async () => {
+    const rooms = mkdtempSync(join(tmpdir(), "enforce-once-"));
+    try {
+      mkdirSync(join(rooms, "inherits"));
+      writeFileSync(join(rooms, "inherits", "config.yaml"), roomYaml(""));
+      const lines: unknown[] = [];
+      const log = (record: unknown) => lines.push(record);
+      expect(await reportEnforceDefaultOnce({ roomsDir: rooms, log })).toEqual(["inherits"]);
+      expect(await reportEnforceDefaultOnce({ roomsDir: rooms, log })).toEqual([]);
+      expect(lines).toEqual([{ event: "policy_enforce_default", mode: "warn", rooms: ["inherits"] }]);
+    } finally {
+      rmSync(rooms, { recursive: true, force: true });
+    }
+  });
+
+  test("startServer reaches the warning through that one guarded entry point", () => {
+    const source = readFileSync(join(import.meta.dir, "../../src/server.ts"), "utf8");
+    expect(source.match(/warnRoomsInheritingEnforceDefault\(/g) ?? []).toHaveLength(0);
+    expect(source.match(/reportEnforceDefaultOnce\(/g) ?? []).toHaveLength(1);
   });
 });

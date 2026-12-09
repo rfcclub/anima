@@ -72,3 +72,18 @@ export async function warnRoomsInheritingEnforceDefault(options: WarnInheritingO
   if (inheriting.length > 0) log({ event: "policy_enforce_default", mode: DEFAULT_POLICY_ENFORCE, rooms: inheriting });
   return inheriting;
 }
+
+/** Rooms directories already reported in this process, keyed so a second startup in one process stays silent. */
+const reportedRoomsDirs = new Set<string>();
+
+/**
+ * The one startup entry point (#831 review). A room that inherits the default must produce exactly one
+ * `policy_enforce_default` record per process, so this wraps the scan with a once-guard keyed by the rooms
+ * directory: a repeated `startServer`, or a second call site, cannot log the same condition twice.
+ */
+export async function reportEnforceDefaultOnce(options: WarnInheritingOptions): Promise<string[]> {
+  if (reportedRoomsDirs.has(options.roomsDir)) return [];
+  const inheriting = await warnRoomsInheritingEnforceDefault(options);
+  reportedRoomsDirs.add(options.roomsDir);
+  return inheriting;
+}

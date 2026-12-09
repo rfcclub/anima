@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { handleProxyRequest } from "./proxy/index";
 import { loadRoomConfig } from "./config/types";
-import { warnRoomsInheritingEnforceDefault } from "./config/enforce-default";
+import { reportEnforceDefaultOnce } from "./config/enforce-default";
 import yaml from "js-yaml";
 import { createGatewayFromEnv, createMultiAgentGatewaysFromEnv, type TelegramGateway } from "./channels/telegram-gateway";
 import { MaturationLedger } from "./continuity/maturation";
@@ -885,8 +885,9 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
   const activationMode = processActivationMode();
 
   // #751: `policy.enforce` defaults to `warn`, so a room that declares no mode logs a violation and still
-  // runs the tool. Name every room inheriting that default once at startup instead of leaving it implicit.
-  await warnRoomsInheritingEnforceDefault({
+  // runs the tool. Name every room inheriting that default once at startup instead of leaving it implicit;
+  // `reportEnforceDefaultOnce` is the single guarded entry point (one record per process, #831 review).
+  await reportEnforceDefaultOnce({
     roomsDir: roomsDir(),
     log: (record) => log("info", "rooms inherit the policy.enforce default", { ...record }),
   });
