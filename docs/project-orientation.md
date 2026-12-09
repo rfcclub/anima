@@ -1,0 +1,49 @@
+# Project orientation in the recall hook
+
+The per-turn `identity-client.ts hook` injects a short orientation head for a project when a session first turns to it. The agent does not have to know to ask, and it does not repeat while the session's seen-state holds.
+
+## What is injected
+
+`scripts/claude/orientation.ts` holds one head per project — anima, orca, colony-mesh and garden-hub. Each head answers: what the project is, where its repo and docs are, how it is driven (commands and entry points), how it relates to anima, and its present state and open work. Every head:
+
+- names its source (file and commit or date) and the recorded date, so a stale head is visible;
+- separates repository and approved-plan facts from live deployment or acceptance state — a source date alone cannot prove a thing is running now;
+- carries no personal data, credentials, host paths or private content: the file is committed and public.
+
+Where a head relies on a Hindsight memory, that is a past record: check it against the repo before relying on it, and the head says so.
+
+## When it is injected
+
+A prompt triggers a head when it names the project as a whole token, **or** when the working directory belongs to that project. A bare project name counts: "orca", "garden-hub" and "colony-mesh" are all shorter than the ordinary recall minimum (`MIN_QUERY_CHARS = 12`), and ordinary recall still skips them, but the orientation does not.
+
+The head for the working directory's project is also injected when the prompt names none of the four.
+
+## Output budget
+
+One invocation spends at most `ORIENTATION_BUDGET_CHARS` (1200 characters) on orientation, split evenly across the projects named. A project whose share would leave no room for a body (`ORIENTATION_MIN_ENTRY_CHARS`) is **deferred whole** — it is not cut to a stub, it is not marked delivered, and it stays eligible on a later turn.
+
+## Deduplication and retries
+
+Orientation uses the same seen-state contract as recall (`docs/recall-session-dedup.md`): 500 recent hashes, two-day expiry, fail-open on state errors, only emitted items marked seen. In addition:
+
+- the seen key covers the head's **content**, so a changed head is injected again;
+- a head excluded by the sensitive-terms guard, the relevance filter or the final budget is **not** marked delivered and remains eligible;
+- with no `session_id` the hook cannot de-duplicate, injects at most once per invocation, and writes no state.
+
+Set `IDENTITY_HOOK_ORIENTATION=0` to disable orientation injection. Nothing else about the hook changes: it stays fail-open and exits 0.
+
+## Keeping it current
+
+The heads are regenerated from the projects' own docs and approved plans; they are not one-off writing. `bun scripts/claude/orientation-freshness.ts` compares each head's recorded date against the last commit date of its source file (README) in a local checkout:
+
+- `stale` — the source changed after the recorded date; the command warns and `--check` exits 1;
+- `unverified` — no checkout was found, or the source has no readable date;
+- `current`.
+
+The check reads local files only and calls no network service. A stale report is the signal to read the repo and rewrite the head; the check never edits a head itself.
+
+## Limits
+
+- This covers Claude Code sessions through the `UserPromptSubmit` hook. It does not reach a native ANIMA agent's inference path; that is a separate change.
+- The Windows PowerShell hook does not use this mechanism.
+- When a head does not cover a question, the answer should be "not covered" or a Hindsight search, not a guess.

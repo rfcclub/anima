@@ -14,8 +14,8 @@ export interface DedupOptions {
   now?: () => number;
 }
 interface SeenState { version: 1; updatedAt: number; hashes: string[]; recent: Array<{ hash: string; text: string }> }
-interface Item { kind: "runtime" | "hindsight" | "local"; body: string; heading: string; original: string; hash: string; normalized: string }
-export interface RecallSources { runtime: RecallResult[]; hindsight: string[]; local: string[]; hindsightLabel?: string }
+interface Item { kind: "runtime" | "hindsight" | "local" | "orientation"; body: string; heading: string; original: string; hash: string; normalized: string }
+export interface RecallSources { runtime: RecallResult[]; hindsight: string[]; local: string[]; orientation?: string[]; hindsightLabel?: string }
 const TTL = 2 * 86400000;
 const HASH = /^[a-f0-9]{64}$/;
 const SESSION = /^[A-Za-z0-9_-]{1,128}$/;
@@ -53,10 +53,16 @@ function candidates(sources: RecallSources): Item[] {
   }
   for (const body of sources.hindsight) out.push(item("hindsight", body));
   for (const body of sources.local) out.push(item("local", body));
+  for (const body of sources.orientation ?? []) out.push(item("orientation", body));
   return out.filter((entry): entry is Item => !!entry);
 }
 function render(items: Item[], label?: string): { parts: string[]; emitted: Item[] } {
   const parts: string[] = [], emitted: Item[] = [];
+  const orientation = items.filter(i => i.kind === "orientation");
+  if (orientation.length) {
+    parts.push(`PROJECT ORIENTATION (first turn naming this project; check the source before relying on it):\n${orientation.map(i => i.body).join("\n\n")}`);
+    emitted.push(...orientation);
+  }
   let runtime = "";
   for (const entry of items.filter(i => i.kind === "runtime")) {
     const prefix = `${runtime ? "\n\n" : ""}## ${entry.heading}\n`;
@@ -120,7 +126,9 @@ export async function deduplicateRecall(sessionId: unknown, sources: RecallSourc
     state.recent = state.recent.filter(r => guard.ready && !guard.isSensitive(r.text));
     const known = new Set(state.hashes);
     const unseen = candidates(sources).filter(entry => { if (known.has(entry.hash)) return false; known.add(entry.hash); return true; });
-    const remote = unseen.filter(shortPublicItem);
+    // Orientation heads are unique per project and content-keyed; never let the
+    // semantic decision layer drop one as a paraphrase of an unrelated memory.
+    const remote = unseen.filter(entry => entry.kind !== "orientation" && shortPublicItem(entry));
     let duplicates: boolean[] = remote.map(() => false);
     const cap = Math.min(MAX_DECISION_ITEMS, options.maxDecisionCandidates ?? MAX_DECISION_ITEMS);
     const deadline = Math.min(2000, options.deadlineMs ?? 2000);
