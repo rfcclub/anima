@@ -1,0 +1,31 @@
+name: Dismiss stale change requests
+on:
+  pull_request:
+    types: [synchronize]
+permissions:
+  pull-requests: write
+concurrency:
+  group: dismiss-stale-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  dismiss:
+    # Same-repository branches only: a fork's token cannot write, and fork code is never run here.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dismiss change requests left on an older head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The script comes from the base branch, never from the pull request, so a branch cannot change what runs with write access.
+          if ! gh api "repos/$REPO/contents/.github/scripts/dismiss-stale-changes-requested.sh?ref=$BASE_SHA" \
+              -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/dismiss.sh"; then
+            echo "the script is not on the base branch yet; nothing to do"
+            exit 0
+          fi
+          bash "$RUNNER_TEMP/dismiss.sh"
