@@ -21,14 +21,23 @@ if [ -z "$stale" ]; then
   exit 0
 fi
 
+failed=0
 while read -r id login sha; do
   [ -n "$id" ] || continue
   if [ "${DRY_RUN:-}" = "1" ]; then
     echo "would dismiss review $id by $login (left on $sha)"
     continue
   fi
-  gh api -X PUT "repos/${REPO}/pulls/${PR}/reviews/${id}/dismissals" \
+  # One review failing must not skip the rest. A review someone already dismissed by hand answers 422: skip it, anything else fails the job at the end.
+  if err=$(gh api -X PUT "repos/${REPO}/pulls/${PR}/reviews/${id}/dismissals" \
     -f message="Dismissed automatically: new commits were pushed after this review (left on $sha, head is ${HEAD_SHA:0:9}). Review the new head again; approval of the last push is required to merge." \
-    --silent
-  echo "dismissed review $id by $login (left on $sha)"
+    --silent 2>&1); then
+    echo "dismissed review $id by $login (left on $sha)"
+  elif printf '%s' "$err" | grep -q 'HTTP 422'; then
+    echo "review $id by $login was already dismissed; skipping"
+  else
+    echo "could not dismiss review $id by $login: $err" >&2
+    failed=1
+  fi
 done <<< "$stale"
+exit "$failed"

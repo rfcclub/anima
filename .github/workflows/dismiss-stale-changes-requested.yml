@@ -1,6 +1,8 @@
 name: Dismiss stale change requests
+# pull_request_target: the workflow definition is read from the base branch, so a branch cannot change what runs with write access.
+# Nothing from the pull request is checked out or executed; the job only calls the GitHub API.
 on:
-  pull_request:
+  pull_request_target:
     types: [synchronize]
 permissions:
   pull-requests: write
@@ -22,7 +24,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          # The script comes from the base branch, never from the pull request, so a branch cannot change what runs with write access.
+          # The script also comes from the base branch, never from the pull request.
           if ! gh api "repos/$REPO/contents/.github/scripts/dismiss-stale-changes-requested.sh?ref=$BASE_SHA" \
               -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/dismiss.sh"; then
             echo "the script is not on the base branch yet; nothing to do"
