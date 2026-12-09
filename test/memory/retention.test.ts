@@ -15,6 +15,7 @@ import {
 import { SessionStore } from "../../src/memory/session-store";
 import {
   NO_EGRESS_SCOPES,
+  effectiveScope,
   isHeldScope,
   mayLeaveMachine,
 } from "../../src/memory/embedding-policy";
@@ -482,6 +483,29 @@ describe("pre-migration databases", () => {
     expect(columnsOf(path, "turns")).toContain("deleted_at");
   });
 
+  test("a legacy tombstone is backfilled at upgrade time and then purges on a later sweep", () => {
+    // The gap this closes: a tombstone written before `deleted_at` existed has no deletion
+    // time at all. Hard-deleting it on the first sweep would ignore the grace period; never
+    // purging it would keep the row forever. It is stamped once, at the migration that adds
+    // the column, and the ordinary cutoff takes it from there.
+    const path = join(dir, "legacy-converges.db");
+    createPreMigrationSessionsDb(path);
+
+    const writable = new SessionStore(path);
+    try {
+      // Nothing is due yet: the backfill is "deleted now", not "deleted long ago".
+      expect(writable.purgeDeletedTurns(daysAgo(NOW, 30))).toBe(0);
+      // Once the grace period has run from the backfilled stamp, the row goes.
+      expect(writable.purgeDeletedTurns(daysAgo(NOW, -1))).toBe(1);
+      expect(
+        (writable as unknown as { db: { query(sql: string): { get(): unknown } } }).db
+          .query("SELECT COUNT(*) AS c FROM turns").get(),
+      ).toEqual({ c: 0 });
+    } finally {
+      writable.close();
+    }
+  });
+
   test("a database older still, without the tombstone or reference tables, previews without failing", () => {
     // Predates soft delete entirely: no `deleted`, no `deleted_at`, no branches/shared tables.
     const path = join(dir, "ancient-sessions.db");
@@ -509,5 +533,75 @@ describe("pre-migration databases", () => {
       readOnly.close();
     }
     expect(columnsOf(path, "turns")).not.toContain("deleted_at");
+  });
+});
+
+describe("effective scope resolution", () => {
+  const db = () => (entities as unknown as { db: { run(sql: string, params: unknown[]): void; query(sql: string): { get(): unknown; all(): unknown[] } } }).db;
+
+  function legacy(input: { type: string; scope?: string | null; metadata: string; updatedAt?: number }): string {
+    const id = crypto.randomUUID();
+    const at = new Date(input.updatedAt ?? NOW).toISOString();
+    db().run(
+      "INSERT INTO neurons (id, type, content, metadata, scope, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+      [id, input.type, "legacy content", input.metadata, input.scope ?? null, at, at],
+    );
+    return id;
+  }
+
+  test("one resolver checks metadata.scope, then scope, then type, and any locked marker wins", () => {
+    expect(effectiveScope({ scope: null, type: "fact", metadata: JSON.stringify({ scope: "private" }) })).toBe("private");
+    expect(effectiveScope({ scope: "episode", type: "fact", metadata: "{}" })).toBe("episode");
+    expect(effectiveScope({ scope: null, type: "fact", metadata: "{}" })).toBe("fact");
+    // A locked marker anywhere wins, even when another field names an ordinary scope.
+    expect(effectiveScope({ scope: "fact", type: "fact", metadata: JSON.stringify({ _scope: "heartwood" }) })).toBe("heartwood");
+    // Unclassified, unreadable metadata is not silently called a fact.
+    expect(effectiveScope({ scope: null, type: "fact", metadata: "not json" })).toBe("unknown");
+    expect(effectiveScope({ scope: null, type: "fact", metadata: "not json" }, "fact")).toBe("fact");
+  });
+
+  test("a legacy private row reads back as private, not as the type it carries", async () => {
+    const id = legacy({ type: "fact", metadata: JSON.stringify({ scope: "private" }), updatedAt: NOW });
+    const recalled = await entities.recall("legacy content");
+    expect(recalled.map((e) => e.id)).toContain(id);
+    expect(recalled.find((e) => e.id === id)?.scope).toBe("private");
+
+    const byScope = entities.diagnose().by_scope;
+    expect(byScope.private).toBe(1);
+    expect(byScope.fact).toBeUndefined();
+  });
+
+  test("export and list filters resolve the same scope, so a locked row is not exported as a fact", () => {
+    const privateByMetadata = legacy({ type: "fact", metadata: JSON.stringify({ scope: "private" }), updatedAt: NOW });
+    const plainFact = legacy({ type: "fact", metadata: JSON.stringify({ scope: "fact" }), updatedAt: NOW - 1000 });
+
+    const facts = (entities.exportAll(["fact"]).neurons as Array<{ id: string }>).map((n) => n.id);
+    expect(facts).toContain(plainFact);
+    expect(facts).not.toContain(privateByMetadata);
+    expect((entities.exportAll(["private"]).neurons as Array<{ id: string }>).map((n) => n.id)).toEqual([privateByMetadata]);
+
+    expect((entities.listAll("private") as Array<{ id: string }>).map((n) => n.id)).toEqual([privateByMetadata]);
+    expect((entities.listAll("fact") as Array<{ id: string }>).map((n) => n.id)).toEqual([plainFact]);
+    expect((entities.listAll("fact", 1, 0) as unknown[]).length).toBe(1);
+  });
+
+  test("update() decides the hold on the stored row, before it normalizes unreadable metadata", async () => {
+    const raw = entities as unknown as {
+      embeddingsAvailable: boolean;
+      generateEmbedding: (t: string) => Promise<number[]>;
+    };
+    const embedded: string[] = [];
+    raw.embeddingsAvailable = true;
+    raw.generateEmbedding = async (text: string) => { embedded.push(text); return [0.1, 0.2, 0.3]; };
+
+    const id = legacy({ type: "fact", metadata: "not json", updatedAt: NOW });
+    entities.updateNeuron(id, "revised secret");
+    await entities.flushEmbeddings();
+
+    expect(embedded).toEqual([]);
+    expect(entities.getEmbedding(id)).toBeNull();
+    // The unreadable blob is preserved, so a later sweep still sees an unclassified row.
+    const row = db().query("SELECT metadata FROM neurons WHERE id = ?").get(id) as { metadata: string };
+    expect(row.metadata).toBe("not json");
   });
 });

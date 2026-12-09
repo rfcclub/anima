@@ -107,11 +107,16 @@ provider. That decision lives in one place (`src/memory/embedding-policy.ts`), a
 set that cartridges cannot write and retention never expires: content an agent cannot rebuild is
 also content that cannot be re-derived once disclosed. Every other scope may be embedded.
 
-A stored row is classified by every marker it carries, not one: the `scope` column, the legacy
-`type` column, and `metadata.scope`/`metadata._scope` (the form older exports use). One locked
-marker in any field wins, so a restored legacy record with `scope IS NULL` and
-`metadata.scope = "private"` is treated as locked. A row whose metadata cannot be parsed is held
-too: an unclassified row is neither disclosed nor deleted.
+A stored row is classified by one resolver, `effectiveScope` in
+`src/memory/embedding-policy.ts`, so every path — `recall`, `diagnose`, `exportAll`, `listAll` and
+the retention sweep — reads the same scope for the same row. It reads `metadata.scope`, then the
+`scope` column, then the legacy `type` column, and a locked marker wins wherever it sits, so a
+restored legacy record with `scope IS NULL` and `metadata.scope = "private"` is treated as locked
+and never exported or counted as the `fact` its `type` names. A row whose metadata cannot be
+parsed is unclassified: it is held (never disclosed, never expired) and reported as `unknown`
+rather than silently as its `type`. `updateNeuron` decides the hold from the row as stored, before
+it writes, and leaves an unreadable blob byte-for-byte, so an update cannot erase the hold and
+re-embed content that was never disclosed.
 
 Write-time is not enough on its own: `purgeDisallowedEmbeddings` removes embeddings already stored
 for a held scope, so a row embedded by an older build or by a caller that bypassed the check does

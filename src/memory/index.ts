@@ -24,6 +24,7 @@ export type {
 } from "./retention";
 export {
   NO_EGRESS_SCOPES,
+  effectiveScope,
   isHeldScope,
   mayLeaveMachine,
   storedScopeMarkers,

@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { GoogleGenerativeAI, TaskType } from "@google/generative-ai";
 import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope } from "./contract";
 import { configureMemoryWal } from "./sqlite-wal";
-import { isHeldScope } from "./embedding-policy";
+import { effectiveScope, isHeldScope } from "./embedding-policy";
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -460,19 +460,31 @@ export class AnimaEntityStore {
     metadata?: Record<string, unknown>,
     confidence?: number,
   ): void {
-    const existing = this.getNeuron(id);
-    if (!existing) return;
+    // The row as stored, raw `metadata` included. `getNeuron` parses that blob and turns an
+    // unreadable one into `{}`, which would erase the conservative hold an unclassified
+    // legacy row carries — so the hold is decided and the blob preserved from this read.
+    const stored = this.stmt("SELECT content, scope, type, metadata FROM neurons WHERE id = ?").get(id) as
+      | { content: string; scope: string | null; type: string; metadata: string }
+      | undefined;
+    if (!stored) return;
+    const heldBeforeWrite = isHeldScope(stored);
 
     const now = new Date().toISOString();
-    const newContent = content ?? existing.content;
-    const newMeta = metadata
-      ? JSON.stringify({ ...existing.metadata, ...metadata })
-      : JSON.stringify(existing.metadata);
+    const newContent = content ?? stored.content;
+    const readable = parseMetaOrNull(stored.metadata);
+    let newMeta: string;
+    if (metadata) {
+      newMeta = JSON.stringify({ ...(readable ?? {}), ...metadata });
+    } else {
+      // No new metadata: keep the stored blob byte-for-byte when it cannot be read, so a
+      // later retention sweep still sees the row as unclassified rather than as a fact.
+      newMeta = readable ? JSON.stringify(readable) : stored.metadata;
+    }
     this.stmt(
       "UPDATE neurons SET content = ?, metadata = ?, updated_at = ?, confidence = COALESCE(?, confidence) WHERE id = ?",
     ).run(newContent, newMeta, now, confidence ?? null, id);
 
-    if (content && this.embeddingsAvailable && !this.neuronHeld(id)) {
+    if (content && this.embeddingsAvailable && !heldBeforeWrite) {
       this.storeEmbedding(id, content).catch((err) => {
         console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
       });
@@ -667,11 +679,15 @@ export class AnimaEntityStore {
     db_size_bytes: number;
   } {
     const total_entries = (this.stmt("SELECT COUNT(*) as c FROM neurons").get() as { c: number }).c;
-    const rows = this.stmt("SELECT scope, type FROM neurons").all() as Array<{ scope: string | null; type: string }>;
+    const rows = this.stmt("SELECT scope, type, metadata FROM neurons").all() as Array<{
+      scope: string | null;
+      type: string;
+      metadata: string | null;
+    }>;
     const by_scope: Record<string, number> = {};
-    for (const r of rows) {
-      const s = r.scope || r.type || "unknown";
-      by_scope[s] = (by_scope[s] ?? 0) + 1;
+    for (const row of rows) {
+      const scope = effectiveScope(row);
+      by_scope[scope] = (by_scope[scope] ?? 0) + 1;
     }
     const low_confidence_count = (this.stmt("SELECT COUNT(*) as c FROM neurons WHERE confidence < 0.4").get() as { c: number }).c;
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -775,8 +791,10 @@ export class AnimaEntityStore {
   exportAll(scopes?: string[]): { neurons: unknown[]; synapses: unknown[] } {
     let neurons: unknown[];
     if (scopes && scopes.length > 0) {
-      const placeholders = scopes.map(() => "?").join(", ");
-      neurons = this.stmt(`SELECT * FROM neurons WHERE scope IN (${placeholders}) OR type IN (${placeholders})`).all(...scopes, ...scopes);
+      // Filter on the resolved scope, not one column: a legacy row can keep its
+      // privacy marker in `metadata.scope` while `type` says "fact".
+      neurons = (this.stmt("SELECT * FROM neurons").all() as Row[])
+        .filter((row) => scopes.includes(effectiveScope(row)));
     } else {
       neurons = this.stmt("SELECT * FROM neurons").all();
     }
@@ -785,10 +803,16 @@ export class AnimaEntityStore {
   }
 
   listAll(scope?: string, limit = 20, offset = 0): unknown[] {
+    const columns =
+      "id, type, content, metadata, access_count, created_at, updated_at, scope, tags, source, confidence, parent_ids, constraints";
+    // Same resolver as exportAll and recall, so the same row is classified the same way
+    // in every read path: `metadata.scope`, then `scope`, then `type`, a locked marker first.
     if (scope) {
-      return this.stmt("SELECT id, type, content, metadata, access_count, created_at, updated_at, scope, tags, source, confidence, parent_ids, constraints FROM neurons WHERE type = ? OR JSON_EXTRACT(metadata, '$.scope') = ? ORDER BY created_at DESC LIMIT ? OFFSET ?").all(scope, scope, limit, offset);
+      return (this.stmt(`SELECT ${columns} FROM neurons ORDER BY created_at DESC`).all() as Row[])
+        .filter((row) => effectiveScope(row) === scope)
+        .slice(offset, offset + limit);
     }
-    return this.stmt("SELECT id, type, content, metadata, access_count, created_at, updated_at, scope, tags, source, confidence, parent_ids, constraints FROM neurons ORDER BY created_at DESC LIMIT ? OFFSET ?").all(limit, offset);
+    return this.stmt(`SELECT ${columns} FROM neurons ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(limit, offset);
   }
 
   importAll(neurons: unknown[], synapses: unknown[], merge: boolean): { imported: number; skipped: number; errors: string[] } {
@@ -933,7 +957,7 @@ export class AnimaEntityStore {
     return {
       id: row.id as string,
       content: row.content as string,
-      scope: (row.scope || row.type || "fact") as MemoryScope,
+      scope: effectiveScope(row, "fact") as MemoryScope,
       tags,
       confidence: (row.confidence as number) ?? 0.5,
       source: (row.source || (meta._source as string) || "unknown") as string,
@@ -997,8 +1021,19 @@ function chunkIds(ids: readonly string[]): string[][] {
 }
 
 function parseMeta(raw: string | undefined): Record<string, unknown> {
-  if (!raw) return {};
-  try { return JSON.parse(raw); } catch { return {}; }
+  return parseMetaOrNull(raw) ?? {};
+}
+
+/** The parsed object, or null when the blob is absent or not a JSON object. */
+function parseMetaOrNull(raw: string | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
 }
 
 function cosineSimilarity(a: number[], b: number[]): number {

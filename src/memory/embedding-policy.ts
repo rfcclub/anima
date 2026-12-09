@@ -46,6 +46,8 @@ export interface StoredScopeMarkers {
 export interface ResolvedScopeMarkers {
   /** Every scope name the row declares, in column order. */
   markers: string[];
+  /** The names that came from `metadata.scope` / `metadata._scope`, in that order. */
+  metadataMarkers: string[];
   /** True when `metadata` is present but is not a JSON object, so the row is unclassified. */
   unreadable: boolean;
 }
@@ -58,27 +60,31 @@ export interface ResolvedScopeMarkers {
  */
 export function storedScopeMarkers(row: StoredScopeMarkers): ResolvedScopeMarkers {
   const markers: string[] = [];
+  const metadataMarkers: string[] = [];
   if (row.scope) markers.push(row.scope);
   if (row.type) markers.push(row.type);
-  if (row.metadata === null || row.metadata === undefined) return { markers, unreadable: false };
+  if (row.metadata === null || row.metadata === undefined) {
+    return { markers, metadataMarkers, unreadable: false };
+  }
 
   let metadata: unknown;
   try {
     metadata = JSON.parse(row.metadata);
   } catch {
-    return { markers, unreadable: true };
+    return { markers, metadataMarkers, unreadable: true };
   }
   if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) {
-    return { markers, unreadable: true };
+    return { markers, metadataMarkers, unreadable: true };
   }
 
   for (const key of ["scope", "_scope"] as const) {
     const declared = (metadata as Record<string, unknown>)[key];
     if (declared === undefined || declared === null) continue;
-    if (typeof declared !== "string") return { markers, unreadable: true };
+    if (typeof declared !== "string") return { markers, metadataMarkers, unreadable: true };
     markers.push(declared);
+    metadataMarkers.push(declared);
   }
-  return { markers, unreadable: false };
+  return { markers, metadataMarkers, unreadable: false };
 }
 
 /**
@@ -99,4 +105,23 @@ export function isHeldScope(
   return markers.some(
     (scope) => NO_EGRESS_SCOPES.includes(scope) || extraHeldScopes.includes(scope),
   );
+}
+
+/**
+ * The one effective scope of a stored row, for every read and export path.
+ *
+ * Resolution order is `metadata.scope` (then `metadata._scope`), the `scope`
+ * column, then `type` — the order `exportAll`/`listAll` and `diagnose` already
+ * used — and a locked marker wins wherever it sits, `type` included. A row whose
+ * metadata cannot be read is unclassified and returns `fallback` (by default
+ * `"unknown"`): it is never silently reported as its `type`.
+ */
+export function effectiveScope(row: StoredScopeMarkers, fallback = "unknown"): string {
+  const { markers, metadataMarkers, unreadable } = storedScopeMarkers(row);
+  if (unreadable) return fallback;
+
+  const locked = markers.find((marker) => NO_EGRESS_SCOPES.includes(marker));
+  if (locked) return locked;
+
+  return metadataMarkers[0] ?? row.scope ?? row.type ?? fallback;
 }
