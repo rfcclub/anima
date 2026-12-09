@@ -3,6 +3,7 @@ import {
   type AnimaContinuityFetcher,
 } from "./anima-continuity-client.ts";
 import { createDirectRecallPolicy } from "./bruno-recall-policy.ts";
+import { defaultSharedKnowledgeComposition } from "../../../src/shared-knowledge/composition.ts";
 import type {
   TenantMeshRegistrationPort,
   TenantRuntimeTenant,
@@ -62,7 +63,10 @@ export function createDefaultTenantDefinitions(
         continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, "bruno", fetcher),
         mesh: options.mesh,
         platform: options.brunoPlatform,
-        recallPolicy: createDirectRecallPolicy(),
+        // The colony's shared knowledge is a real `rag` source when a local index exists.
+        recallPolicy: createDirectRecallPolicy({
+          dispatchers: { rag: defaultSharedKnowledgeComposition().dispatcher },
+        }),
       },
     ],
     ...(options.agentIds ?? ["abel"])

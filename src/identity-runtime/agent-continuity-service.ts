@@ -7,6 +7,7 @@ import { defaultContinuityDbPath } from "../memory/continuity-adapter";
 import { createAgentMemoryStore } from "../memory/store-registry";
 import { RuntimeEventStore } from "./contract/runtime-events.ts";
 import { createAnimaProjectionCompiler } from "./anima-projection-compiler";
+import { defaultSharedKnowledgeComposition } from "../shared-knowledge/composition";
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
 import { storeDirectRecall } from "./direct-recall";
 import { idempotentRemember } from "./idempotent-remember";
@@ -42,6 +43,8 @@ export async function createAgentContinuityService(
     agent,
     cartridgeRegistry: new CartridgeRegistry({ projectRoot: options.projectRoot ?? resolve(options.roomsDir, "..") }),
     cartridgeLoader: new CartridgeLoader(),
+    // Every agent is told that the colony's shared knowledge is queryable, and how fresh each part is.
+    sharedKnowledgeCatalog: () => defaultSharedKnowledgeComposition().catalog(),
   });
 
   const stateHash = () => hash(`${agent.name}:${events.revision(agent.name)}`);

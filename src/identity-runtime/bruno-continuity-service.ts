@@ -6,7 +6,9 @@ import { createAgentMemoryStore } from "../memory/store-registry";
 import { RuntimeEventStore } from "./contract/runtime-events.ts";
 import { readBrunoCoreIdentityProjection, type BrunoCoreIdentityPaths } from "./bruno-core-identity-compiler";
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
+import type { RuntimeProjection } from "./contract/runtime-projection.ts";
 import { idempotentRemember } from "./idempotent-remember";
+import { defaultSharedKnowledgeComposition } from "../shared-knowledge/composition";
 import { ProjectionGrantStore } from "./projection-grant-store";
 
 function brunoCoreIdentityPaths(): BrunoCoreIdentityPaths {
@@ -61,7 +63,9 @@ export async function createBrunoContinuityService(
     readRoom: options.readRoom,
     commitRoom: options.commitRoom,
     grantStore,
-    compileProjection: () => readBrunoCoreIdentityProjection(options.coreIdentityPaths ?? brunoCoreIdentityPaths()),
+    compileProjection: async () => appendSharedKnowledgeCatalog(
+      await readBrunoCoreIdentityProjection(options.coreIdentityPaths ?? brunoCoreIdentityPaths()),
+    ),
     canonicalStateHash: stateHash,
     claimCurrentState: (candidate) => {
       const revision = events.revision(agent.name);
@@ -73,6 +77,18 @@ export async function createBrunoContinuityService(
     remember: idempotentRemember(rawStore),
     recall: async ({ query }, scopes) => rawStore.recall(query, { scopes: [...scopes] }),
   });
+}
+
+/**
+ * Bruno's projection is a static compiled artifact, so it cannot carry a
+ * generated section by itself. The shared-knowledge catalog is volatile, so it
+ * is appended after the artifact and never folded into its static hash.
+ */
+function appendSharedKnowledgeCatalog(projection: RuntimeProjection): RuntimeProjection {
+  let catalog = "";
+  try { catalog = defaultSharedKnowledgeComposition().catalog(); } catch { catalog = ""; }
+  if (!catalog.trim()) return projection;
+  return { ...projection, prompt: `${projection.prompt}\n\n${catalog}` };
 }
 
 function hash(value: string): string {

@@ -222,7 +222,8 @@ export async function recall(query: string, deps: RecallDeps = {}): Promise<Reca
  * identity-runtime's own direct-recall policy. Unlike `recall`, it always asks
  * bruno_entity: an HTTP-only host (Windows) has no local bruno-entity to fall back
  * to, and the classifier sends repo/engineering queries nowhere. The `rag` source
- * is not implemented, so its placeholder is never surfaced as memory.
+ * is a real shared-knowledge reader when one is wired into `dispatchers`; without
+ * one its "not yet implemented" placeholder is never surfaced as memory.
  */
 export function createDirectRecallPolicy(deps: RecallDeps = {}): { recall(query: string): Promise<RecallResult[]> } {
   return {
@@ -231,7 +232,8 @@ export function createDirectRecallPolicy(deps: RecallDeps = {}): { recall(query:
         ...deps,
         alwaysSources: [...(deps.alwaysSources ?? []), "bruno_entity"],
       });
-      return results.filter((result) => result.source !== "rag");
+      const realRag = Boolean(deps.dispatchers?.rag);
+      return results.filter((result) => result.source !== "rag" || realRag);
     },
   };
 }

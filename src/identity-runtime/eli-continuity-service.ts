@@ -8,6 +8,7 @@ import { defaultContinuityDbPath } from "../memory/continuity-adapter";
 import { createAgentMemoryStore } from "../memory/store-registry";
 import { RuntimeEventStore } from "./contract/runtime-events.ts";
 import { createAnimaProjectionCompiler } from "./anima-projection-compiler";
+import { defaultSharedKnowledgeComposition } from "../shared-knowledge/composition";
 import { compileCoreIdentity, readCoreIdentityProjection, type CoreIdentityPaths } from "./core-identity-compiler";
 import { startCoreIdentityWatcher } from "./core-identity-watcher";
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
@@ -49,6 +50,8 @@ export async function createEliContinuityService(
     agent,
     cartridgeRegistry: new CartridgeRegistry({ projectRoot: options.projectRoot ?? resolve(options.roomsDir, "..") }),
     cartridgeLoader: new CartridgeLoader(),
+    // Every agent is told that the colony's shared knowledge is queryable, and how fresh each part is.
+    sharedKnowledgeCatalog: () => defaultSharedKnowledgeComposition().catalog(),
   });
 
   startCoreIdentityWatcher(coreIdentityPaths(), { compile: compileCoreIdentity });

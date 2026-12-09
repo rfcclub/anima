@@ -1,0 +1,230 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  EXCLUDED_KNOWLEDGE_PATTERNS,
+  formatKnowledgeCatalog,
+  isExcludedKnowledgePath,
+  knowledgeCatalog,
+  queryKnowledge,
+  refreshKnowledgeIndex,
+  type KnowledgePassage,
+} from "../../src/shared-knowledge/knowledge-index";
+
+let root: string;
+
+function write(relativePath: string, content: string, options: { date?: string } = {}): string {
+  const path = join(root, relativePath);
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, content);
+  if (options.date) {
+    const stamp = new Date(`${options.date}T12:00:00.000Z`);
+    utimesSync(path, stamp, stamp);
+  }
+  return path;
+}
+
+function indexPath(): string {
+  return join(root, "..", `${root.split("/").pop()}-index.db`);
+}
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "shared-knowledge-"));
+  // Human-written documents.
+  write("notes/decisions.md", [
+    "---",
+    "author: eli",
+    "date: 2026-02-01",
+    "---",
+    "# Chamber decisions",
+    "",
+    "The escalation guard decides tie breaks between the twin sentinels.",
+  ].join("\n"), { date: "2026-02-01" });
+  write("notes/plain.md", "A plain note about the winter garden rotation and its compost schedule.", { date: "2026-01-15" });
+  write("familia/bruno/synthesis.md", "Old synthesis about prompt caching and repeated prefixes.", { date: "2024-01-05" });
+  // Machine output that must never be indexed.
+  write("hive/logs/audit.log", "escalation guard audit log line");
+  write("hive/logs/run.jsonl", '{"escalation":"guard","event":"run"}');
+  write("hive/receipt-42.json", '{"receipt":"escalation guard run"}');
+  write("hive/pulse/BRIDGE.md", "# Bridge — escalation guard cycle output");
+  write("hive/pulse/MIRROR.md", "# Mirror — escalation guard cycle output");
+  write("state/state.json", '{"escalation":"guard"}');
+  write("memory.db", "SQLite format 3\0escalation");
+  write("notes/decisions.md.bak", "backup copy of the escalation guard decisions");
+  write("backup/old.md", "archived escalation guard copy");
+  write("notes/.sentinel", "escalation guard sentinel");
+  write("notes/sentinel.keep", "escalation guard sentinel");
+});
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+  rmSync(indexPath(), { force: true });
+});
+
+function paths(passages: KnowledgePassage[]): string[] {
+  return passages.map((passage) => passage.path).sort();
+}
+
+describe("knowledge index exclusion list", () => {
+  test("indexes human documents and none of the excluded files", () => {
+    const result = refreshKnowledgeIndex({ root, index: indexPath() });
+    expect(result.indexed).toBe(3);
+    const all = queryKnowledge({ index: indexPath(), query: "escalation guard", topK: 50 });
+    expect(paths(all)).toEqual(["notes/decisions.md"]);
+    // A document that does hold the term is indexed; machine output that holds it is not.
+    const garden = queryKnowledge({ index: indexPath(), query: "compost rotation", topK: 50 });
+    expect(paths(garden)).toEqual(["notes/plain.md"]);
+  });
+
+  test("the exclusion list names every machine-output category", () => {
+    for (const sample of [
+      "hive/logs/audit.log",
+      "hive/logs/run.jsonl",
+      "hive/receipt-42.json",
+      "hive/pulse/BRIDGE.md",
+      "hive/pulse/MIRROR.md",
+      "hive/pulse/BROADCAST.md",
+      "hive/pulse/SUBSTRATE.md",
+      "state/state.json",
+      "memory.db",
+      "notes/decisions.md.bak",
+      "backup/old.md",
+      "notes/.sentinel",
+      "notes/sentinel.keep",
+      "notes/secrets.md",
+    ]) {
+      expect({ sample, excluded: isExcludedKnowledgePath(sample) }).toEqual({ sample, excluded: true });
+    }
+    for (const sample of ["notes/decisions.md", "familia/bruno/synthesis.md"]) {
+      expect({ sample, excluded: isExcludedKnowledgePath(sample) }).toEqual({ sample, excluded: false });
+    }
+    expect(EXCLUDED_KNOWLEDGE_PATTERNS.length).toBeGreaterThan(0);
+  });
+});
+
+describe("ranked, cited passages", () => {
+  test("a query returns ranked passages with source path, date and author", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const [hit, ...rest] = queryKnowledge({ index: indexPath(), query: "escalation guard tie breaks", topK: 5 });
+    expect(rest).toEqual([]);
+    expect(hit.path).toBe("notes/decisions.md");
+    expect(hit.source).toBe("notes");
+    expect(hit.author).toBe("eli");
+    expect(hit.date).toBe("2026-02-01");
+    expect(hit.snippet).toContain("escalation");
+  });
+
+  test("a document without frontmatter falls back to the file date and its owning agent", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const [hit] = queryKnowledge({ index: indexPath(), query: "prompt caching", topK: 5 });
+    expect(hit).toMatchObject({ path: "familia/bruno/synthesis.md", date: "2024-01-05", author: "bruno" });
+  });
+});
+
+describe("incremental refresh", () => {
+  test("an unchanged file is not re-indexed on the next run", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const second = refreshKnowledgeIndex({ root, index: indexPath() });
+    expect(second).toEqual({ indexed: 0, updated: 0, removed: 0, unchanged: 3 });
+  });
+
+  test("a touched but unchanged file stays unchanged (content hash, not mtime, decides)", () => {
+    const file = join(root, "notes/plain.md");
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const later = new Date("2026-03-01T12:00:00.000Z");
+    utimesSync(file, later, later);
+    expect(refreshKnowledgeIndex({ root, index: indexPath() })).toMatchObject({ indexed: 0, updated: 0, unchanged: 3 });
+    const [hit] = queryKnowledge({ index: indexPath(), query: "compost schedule", topK: 5 });
+    expect(hit.date).toBe("2026-01-15");
+  });
+
+  test("an edited file with an unchanged mtime is re-indexed", () => {
+    const file = join(root, "notes/plain.md");
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const stamp = new Date("2026-01-15T12:00:00.000Z");
+    writeFileSync(file, "Rewritten note about the bee hotel and its winter shelter.");
+    utimesSync(file, stamp, stamp);
+    expect(refreshKnowledgeIndex({ root, index: indexPath() })).toMatchObject({ indexed: 0, updated: 1, removed: 0 });
+    expect(paths(queryKnowledge({ index: indexPath(), query: "bee hotel", topK: 5 }))).toEqual(["notes/plain.md"]);
+    expect(queryKnowledge({ index: indexPath(), query: "compost", topK: 5 })).toEqual([]);
+  });
+
+  test("a document added after the last run is searchable after the next run", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    write("notes/added.md", "Fresh shared knowledge about the lantern protocol.", { date: "2026-02-10" });
+    expect(refreshKnowledgeIndex({ root, index: indexPath() })).toMatchObject({ indexed: 1, updated: 0, unchanged: 3 });
+    const [hit] = queryKnowledge({ index: indexPath(), query: "lantern protocol", topK: 5 });
+    expect(hit).toMatchObject({ path: "notes/added.md", date: "2026-02-10" });
+  });
+
+  test("a removed file disappears from results", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    unlinkSync(join(root, "notes/decisions.md"));
+    expect(refreshKnowledgeIndex({ root, index: indexPath() })).toMatchObject({ removed: 1, unchanged: 2 });
+    expect(queryKnowledge({ index: indexPath(), query: "escalation guard", topK: 5 })).toEqual([]);
+  });
+
+  test("a source and since filter narrow the results", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    expect(queryKnowledge({ index: indexPath(), query: "caching", kind: "familia", topK: 5 }).map((p) => p.source)).toEqual(["familia"]);
+    expect(queryKnowledge({ index: indexPath(), query: "garden", since: "2026-01-01", topK: 5 }).map((p) => p.path)).toEqual(["notes/plain.md"]);
+    expect(queryKnowledge({ index: indexPath(), query: "caching", since: "2026-01-01", topK: 5 })).toEqual([]);
+  });
+});
+
+describe("read-only query", () => {
+  test("querying writes nothing: no journal files, byte-identical index", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const before = createHash("sha256").update(readFileSync(indexPath())).digest("hex");
+    queryKnowledge({ index: indexPath(), query: "escalation" });
+    const after = createHash("sha256").update(readFileSync(indexPath())).digest("hex");
+    expect(after).toBe(before);
+    expect(readdirSync(join(indexPath(), "..")).filter((entry) => entry.endsWith("-wal") || entry.endsWith("-shm"))).toEqual([]);
+  });
+
+  test("querying a missing index returns nothing instead of creating one", () => {
+    expect(queryKnowledge({ index: indexPath(), query: "escalation" })).toEqual([]);
+    expect(readdirSync(join(indexPath(), ".."))).not.toContain(indexPath().split("/").pop());
+  });
+});
+
+describe("freshness catalog", () => {
+  test("lists each source with its newest document date and flags a stale source", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const now = new Date("2026-02-15T00:00:00.000Z");
+    expect(knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 30 })).toEqual([
+      { source: "familia", documents: 1, newest: "2024-01-05", stale: true },
+      { source: "notes", documents: 2, newest: "2026-02-01", stale: false },
+    ]);
+  });
+
+  test("staleness follows the configurable number of days", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const now = new Date("2026-03-01T00:00:00.000Z");
+    expect(knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 10 }))
+      .toEqual([
+        { source: "familia", documents: 1, newest: "2024-01-05", stale: true },
+        { source: "notes", documents: 2, newest: "2026-02-01", stale: true },
+      ]);
+  });
+
+  test("the rendered catalog says what exists, how to query it and how fresh it is", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const text = formatKnowledgeCatalog(
+      knowledgeCatalog({ index: indexPath(), now: new Date("2026-02-15T00:00:00.000Z"), staleAfterDays: 30 }),
+    );
+    expect(text).toContain("## Shared Knowledge");
+    expect(text).toContain("notes");
+    expect(text).toContain("2 documents");
+    expect(text).toContain("2026-02-01");
+    expect(text).toContain("stale");
+    expect(text).toContain("recall");
+  });
+
+  test("an empty index renders no catalog at all", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    expect(formatKnowledgeCatalog([])).toBe("");
+  });
+});

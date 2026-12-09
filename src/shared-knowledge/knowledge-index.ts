@@ -1,0 +1,425 @@
+/**
+ * Shared-knowledge retrieval (local RAG over the colony's shared directory).
+ *
+ * Agents on other hosts write digests, notes, syntheses and decisions into the
+ * colony's shared directory every day. Only a small curated lexicon was
+ * searchable; everything else was invisible to an agent. This module builds a
+ * local SQLite FTS5 index over the human-written documents of that directory,
+ * keeps it current incrementally (content hash + mtime), and answers one
+ * read-only question: ranked, cited passages.
+ *
+ * Machine output is never indexed: sidecar/audit logs, run receipts, cycle
+ * output files, state databases, backup copies and sentinel files are excluded
+ * by the explicit list below. Indexing also never enters credential
+ * directories, run state or private configuration.
+ *
+ * Local only: the index and its content never leave the machine.
+ */
+
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, relative, sep } from "node:path";
+
+/** A cited passage: where it came from, when and by whom, and the matched text. */
+export interface KnowledgePassage {
+  /** Path of the source document, relative to the indexed root. */
+  path: string;
+  /** The source the document belongs to (its top-level directory). */
+  source: string;
+  /** Document date: frontmatter `date:` when valid, else the file's modification date (UTC day). */
+  date: string;
+  /** Frontmatter `author:`, or the owning agent for `familia/<agent>/…`, else null. */
+  author: string | null;
+  /** The matched text, without FTS highlighting markup. */
+  snippet: string;
+}
+
+export interface KnowledgeSourceFreshness {
+  source: string;
+  documents: number;
+  /** Newest document date in the source, or null when the source holds no dated document. */
+  newest: string | null;
+  stale: boolean;
+}
+
+export interface KnowledgeRefreshResult {
+  indexed: number;
+  updated: number;
+  removed: number;
+  unchanged: number;
+}
+
+export interface KnowledgeQueryInput {
+  index: string;
+  query: string;
+  /** Restrict to one source (its top-level directory), e.g. `notes`. */
+  kind?: string;
+  /** Keep documents dated on or after this `YYYY-MM-DD` day. */
+  since?: string;
+  topK?: number;
+}
+
+/** Document extensions the index accepts; everything else is machine output by default. */
+const DOCUMENT_EXTENSIONS = [".md", ".markdown", ".txt"];
+
+/**
+ * The explicit exclusion list. Each pattern matches a path segment or suffix of
+ * a machine-written file (or of a credential/private directory) that must never
+ * be indexed. Add a category here instead of slicing it out of results later.
+ */
+export const EXCLUDED_KNOWLEDGE_PATTERNS: readonly RegExp[] = [
+  // Sidecar and audit logs.
+  /(?:^|[/\\])[^/\\]*\.log$/i,
+  /(?:^|[/\\])[^/\\]*\.jsonl$/i,
+  /(?:^|[/\\])logs?[/\\]/i,
+  // Run receipts and other run state.
+  /(?:^|[/\\])[^/\\]*receipt[^/\\]*$/i,
+  /(?:^|[/\\])state[/\\]/i,
+  /(?:^|[/\\])[^/\\]*\.state\.json$/i,
+  /(?:^|[/\\])state\.json$/i,
+  /(?:^|[/\\])[^/\\]*\.json$/i,
+  // Cycle output files written by the pulse-anima cycle.
+  /(?:^|[/\\])(?:BRIDGE|MIRROR|BROADCAST|SUBSTRATE)\.md$/,
+  /(?:^|[/\\])pulse-[^/\\]*[/\\]/i,
+  // State databases and their sidecars.
+  /(?:^|[/\\])[^/\\]*\.db(?:-wal|-shm)?$/i,
+  /(?:^|[/\\])[^/\\]*\.sqlite[^/\\]*$/i,
+  // Backup copies.
+  /(?:^|[/\\])[^/\\]*\.bak[^/\\]*$/i,
+  /(?:^|[/\\])[^/\\]*~$/,
+  /(?:^|[/\\])backups?[/\\]/i,
+  /(?:^|[/\\])_archive[/\\]/i,
+  // Sentinel files.
+  /(?:^|[/\\])\.sentinel[^/\\]*$/i,
+  /(?:^|[/\\])[^/\\]*\.sentinel$/i,
+  /(?:^|[/\\])[^/\\]*\.keep$/i,
+  // Credential directories, run state and private configuration: never read.
+  /(?:^|[/\\])(?:\.ssh|\.gnupg|\.anima|\.identityRuntime|node_modules|\.git)[/\\]/i,
+  /(?:^|[/\\])(?:secrets?|credentials?|private|keys?|tokens?)[/\\]/i,
+  /(?:^|[/\\])(?:secrets?|credentials?)[^/\\]*$/i,
+  /(?:^|[/\\])\.env[^/\\]*$/i,
+];
+
+/** True when a path (relative or absolute) must never be indexed. */
+export function isExcludedKnowledgePath(path: string): boolean {
+  const normalized = path.split(sep).join("/");
+  if (normalized.split("/").some((segment) => segment.startsWith("."))) return true;
+  return EXCLUDED_KNOWLEDGE_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+function isDocumentPath(path: string): boolean {
+  if (isExcludedKnowledgePath(path)) return false;
+  const lower = path.toLowerCase();
+  return DOCUMENT_EXTENSIONS.some((extension) => lower.endsWith(extension));
+}
+
+/** Default index location: local machine state, never inside the shared tree or a repository. */
+export function defaultKnowledgeIndexPath(env: Record<string, string | undefined> = Bun.env): string {
+  return env.ANIMA_KNOWLEDGE_INDEX
+    ?? join(env.ANIMA_HOME ?? join(homedir(), ".anima"), "shared-knowledge", "index.db");
+}
+
+/** Default shared directory: the colony's `~/agora/`, overridable for fixtures and hosts. */
+export function defaultKnowledgeRoot(env: Record<string, string | undefined> = Bun.env): string {
+  return env.ANIMA_KNOWLEDGE_ROOT ?? env.AGORA_ROOT ?? join(homedir(), "agora");
+}
+
+/** Number of days after which a source with no newer document is flagged stale. */
+export const DEFAULT_STALE_AFTER_DAYS = 30;
+
+function openIndex(indexPath: string): Database {
+  const db = new Database(indexPath);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS knowledge_files (
+      path         TEXT PRIMARY KEY,
+      source       TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      mtime_ms     INTEGER NOT NULL,
+      doc_date     TEXT NOT NULL,
+      author       TEXT
+    )
+  `);
+  db.exec(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
+      content,
+      path UNINDEXED,
+      source UNINDEXED,
+      doc_date UNINDEXED,
+      author UNINDEXED,
+      ordinal UNINDEXED,
+      tokenize = 'unicode61'
+    )
+  `);
+  return db;
+}
+
+function walkDocuments(root: string): string[] {
+  const found: string[] = [];
+  const visit = (directory: string): void => {
+    let entries;
+    try {
+      entries = readdirSync(directory, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const absolute = join(directory, entry.name);
+      const relativePath = relative(root, absolute).split(sep).join("/");
+      if (isExcludedKnowledgePath(relativePath)) continue;
+      if (entry.isDirectory()) {
+        visit(absolute);
+      } else if (entry.isFile() && isDocumentPath(relativePath)) {
+        found.push(relativePath);
+      }
+    }
+  };
+  visit(root);
+  return found.sort();
+}
+
+function sourceOf(relativePath: string): string {
+  const [first] = relativePath.split("/");
+  return relativePath.includes("/") && first ? first : "root";
+}
+
+function frontmatter(content: string): Record<string, string> {
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!match) return {};
+  const fields: Record<string, string> = {};
+  for (const line of match[1]!.split(/\r?\n/)) {
+    const pair = line.match(/^([A-Za-z_][\w-]*)\s*:\s*(.+?)\s*$/);
+    if (pair) fields[pair[1]!.toLowerCase()] = pair[2]!.replace(/^["']|["']$/g, "");
+  }
+  return fields;
+}
+
+function bodyOf(content: string): string {
+  return content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
+}
+
+function isDay(value: string | undefined): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value));
+}
+
+function documentDate(fields: Record<string, string>, mtimeMs: number): string {
+  const declared = fields.date ?? fields.created ?? fields.updated;
+  if (isDay(declared)) return declared;
+  return new Date(mtimeMs).toISOString().slice(0, 10);
+}
+
+function documentAuthor(fields: Record<string, string>, relativePath: string): string | null {
+  const declared = fields.author;
+  if (declared && declared.trim()) return declared.trim();
+  const familia = relativePath.match(/^familia\/([^/]+)\//);
+  return familia?.[1] ?? null;
+}
+
+const CHUNK_TARGET_CHARS = 1_000;
+
+/** Split a document into paragraph-aligned chunks so a hit cites a passage, not the whole file. */
+function chunkDocument(body: string): string[] {
+  const blocks = body.split(/\r?\n\s*\r?\n/).map((block) => block.trim()).filter(Boolean);
+  const chunks: string[] = [];
+  let current = "";
+  for (const block of blocks) {
+    if (current && current.length + block.length + 2 > CHUNK_TARGET_CHARS) {
+      chunks.push(current);
+      current = block;
+    } else {
+      current = current ? `${current}\n\n${block}` : block;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+/** FTS5 match expression: every distinctive term, OR-joined, each quoted so operators cannot leak in. */
+function matchExpression(query: string): string {
+  const terms = query
+    .split(/[^\p{L}\p{N}_]+/u)
+    .map((term) => term.trim())
+    .filter((term) => term.length > 1 || /[\p{L}\p{N}]/u.test(term));
+  return terms.map((term) => `"${term.replace(/"/g, '""')}"`).join(" OR ");
+}
+
+/**
+ * Bring the index up to date with the shared directory.
+ *
+ * Incremental: a file whose content hash is unchanged is not re-indexed (even if
+ * its modification time moved), an added or edited file is (re)indexed, and a
+ * file that no longer exists is removed from results.
+ */
+export function refreshKnowledgeIndex(input: { root: string; index: string }): KnowledgeRefreshResult {
+  const result: KnowledgeRefreshResult = { indexed: 0, updated: 0, removed: 0, unchanged: 0 };
+  if (!existsSync(input.root)) return result;
+  const db = openIndex(input.index);
+  try {
+    const known = new Map(
+      (db.prepare("SELECT path, content_hash FROM knowledge_files").all() as Array<{ path: string; content_hash: string }>)
+        .map((row) => [row.path, row.content_hash]),
+    );
+    const deleteChunks = db.prepare("DELETE FROM knowledge_fts WHERE path = ?");
+    const deleteFile = db.prepare("DELETE FROM knowledge_files WHERE path = ?");
+    const insertChunk = db.prepare(
+      "INSERT INTO knowledge_fts (content, path, source, doc_date, author, ordinal) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    const insertFile = db.prepare(
+      "INSERT INTO knowledge_files (path, source, content_hash, mtime_ms, doc_date, author) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+
+    const present = new Set<string>();
+    db.transaction(() => {
+      for (const relativePath of walkDocuments(input.root)) {
+        const absolute = join(input.root, relativePath);
+        let content: string;
+        let mtimeMs: number;
+        try {
+          content = readFileSync(absolute, "utf8");
+          mtimeMs = Math.floor(statSync(absolute).mtimeMs);
+        } catch {
+          continue;
+        }
+        present.add(relativePath);
+        const contentHash = createHash("sha256").update(content).digest("hex");
+        const previous = known.get(relativePath);
+        if (previous === contentHash) {
+          result.unchanged += 1;
+          continue;
+        }
+        const fields = frontmatter(content);
+        const source = sourceOf(relativePath);
+        const docDate = documentDate(fields, mtimeMs);
+        const author = documentAuthor(fields, relativePath);
+        deleteChunks.run(relativePath);
+        deleteFile.run(relativePath);
+        chunkDocument(bodyOf(content)).forEach((chunk, ordinal) => {
+          insertChunk.run(chunk, relativePath, source, docDate, author, ordinal);
+        });
+        insertFile.run(relativePath, source, contentHash, mtimeMs, docDate, author);
+        if (previous === undefined) result.indexed += 1;
+        else result.updated += 1;
+      }
+      for (const path of known.keys()) {
+        if (present.has(path)) continue;
+        deleteChunks.run(path);
+        deleteFile.run(path);
+        result.removed += 1;
+      }
+    })();
+    return result;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * The one read-only question an agent asks. Opens the index read-only: it cannot
+ * write the index, and it never touches the shared directory at all.
+ */
+export function queryKnowledge(input: KnowledgeQueryInput): KnowledgePassage[] {
+  if (!existsSync(input.index)) return [];
+  const match = matchExpression(input.query);
+  if (!match) return [];
+  const topK = Math.max(1, Math.min(input.topK ?? 5, 50));
+  const clauses = ["knowledge_fts MATCH ?"];
+  const parameters: Array<string | number> = [match];
+  if (input.kind) {
+    clauses.push("source = ?");
+    parameters.push(input.kind);
+  }
+  if (input.since && isDay(input.since)) {
+    clauses.push("doc_date >= ?");
+    parameters.push(input.since);
+  }
+  parameters.push(topK);
+  const db = new Database(input.index, { readonly: true });
+  try {
+    const rows = db.prepare(`
+      SELECT path, source, doc_date, author, snippet(knowledge_fts, 0, '', '', '…', 24) AS snippet
+      FROM knowledge_fts
+      WHERE ${clauses.join(" AND ")}
+      ORDER BY bm25(knowledge_fts)
+      LIMIT ?
+    `).all(...parameters) as Array<{ path: string; source: string; doc_date: string; author: string | null; snippet: string }>;
+    return rows.map((row) => ({
+      path: row.path,
+      source: row.source,
+      date: row.doc_date,
+      author: row.author,
+      snippet: row.snippet,
+    }));
+  } catch {
+    // A missing or unreadable index is an empty source, never an error an agent has to handle.
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+/** Per-source freshness, so an empty or stale source is visible instead of silent. */
+export function knowledgeCatalog(input: {
+  index: string;
+  now?: Date;
+  staleAfterDays?: number;
+}): KnowledgeSourceFreshness[] {
+  if (!existsSync(input.index)) return [];
+  const staleAfterDays = input.staleAfterDays ?? DEFAULT_STALE_AFTER_DAYS;
+  const now = input.now ?? new Date();
+  const db = new Database(input.index, { readonly: true });
+  try {
+    const rows = db.prepare(`
+      SELECT source, COUNT(*) AS documents, MAX(doc_date) AS newest
+      FROM knowledge_files
+      GROUP BY source
+      ORDER BY source
+    `).all() as Array<{ source: string; documents: number; newest: string | null }>;
+    const floor = new Date(now.getTime() - staleAfterDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    return rows.map((row) => ({
+      source: row.source,
+      documents: row.documents,
+      newest: row.newest,
+      stale: row.newest === null || row.newest < floor,
+    }));
+  } catch {
+    return [];
+  } finally {
+    db.close();
+  }
+}
+
+/** The short catalog every agent gets: what exists, how many, how fresh, and how to query it. */
+export function formatKnowledgeCatalog(sources: readonly KnowledgeSourceFreshness[]): string {
+  if (sources.length === 0) return "";
+  const lines = sources.map((entry) => {
+    const newest = entry.newest ?? "no dated document";
+    const flag = entry.stale ? " — stale, nothing recent when this catalog was built" : "";
+    return `- ${entry.source}: ${entry.documents} document${entry.documents === 1 ? "" : "s"}, newest ${newest}${flag}`;
+  });
+  return [
+    "## Shared Knowledge",
+    "",
+    "The colony's shared directory is indexed locally (full-text, read-only). Ask it one question and get",
+    "ranked passages, each cited with its source file, date and author: `recall` dispatches the `rag`",
+    "source for documentation and shared-knowledge queries. Machine logs, run receipts, cycle output,",
+    "state databases and backups are deliberately not indexed.",
+    "",
+    ...lines,
+  ].join("\n");
+}
+
+/** Freshness catalog text for the configured index; empty when nothing is indexed yet. */
+export function sharedKnowledgeCatalog(options: {
+  index?: string;
+  now?: Date;
+  staleAfterDays?: number;
+} = {}): string {
+  return formatKnowledgeCatalog(
+    knowledgeCatalog({
+      index: options.index ?? defaultKnowledgeIndexPath(),
+      now: options.now,
+      staleAfterDays: options.staleAfterDays,
+    }),
+  );
+}

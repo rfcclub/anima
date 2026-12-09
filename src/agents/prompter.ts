@@ -19,6 +19,12 @@ export interface SystemPromptOptions {
   activeCartridge?: CartridgeBlock;
   /** Pre-synthesized Current Identity Summary (SOUL + substrate + relationship). Overrides raw soulContent. */
   currentIdentitySummary?: string;
+  /**
+   * Short generated catalog of the colony's shared-knowledge sources (what exists,
+   * how many documents, how fresh, how to query it). Volatile, so it lives after
+   * the cache boundary and never perturbs the cacheable prefix.
+   */
+  sharedKnowledgeCatalog?: string;
 }
 
 export interface StructuredPrompt {
@@ -109,6 +115,10 @@ export function buildSystemPrompt(
   const bootstrap = formatBootstrapContent(loadedAgent.bootstrapContent ?? "");
   if (bootstrap) {
     dynamicSections.push(bootstrap);
+  }
+
+  if (options.sharedKnowledgeCatalog?.trim()) {
+    dynamicSections.push(options.sharedKnowledgeCatalog.trim());
   }
 
   const dynamicSuffix = dynamicSections.length > 0
@@ -241,6 +251,10 @@ export function buildSystemPromptFromPlan(
   const bootstrap = formatBootstrapContent(loadedAgent.bootstrapContent ?? "");
   if (bootstrap) {
     dynamicSections.push(bootstrap);
+  }
+
+  if (options.sharedKnowledgeCatalog?.trim()) {
+    dynamicSections.push(options.sharedKnowledgeCatalog.trim());
   }
 
   const dynamicSuffix = dynamicSections.length > 0
