@@ -18,7 +18,16 @@
 
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { isCalendarDay } from "./calendar.ts";
@@ -190,6 +199,11 @@ function walkDocuments(root: string): WalkResult {
       const absolute = join(directory, entry.name);
       const relativePath = relative(root, absolute).split(sep).join("/");
       if (isExcludedKnowledgePath(relativePath)) continue;
+      if (entry.isSymbolicLink()) {
+        // A link is never followed: it could resolve to a credential directory or
+        // a private file outside the shared tree. The file read re-checks too.
+        continue;
+      }
       if (entry.isDirectory()) {
         // A top-level directory is a source whether or not it holds a document:
         // an empty or machine-only source must be visible in the catalog, not silent.
@@ -205,6 +219,35 @@ function walkDocuments(root: string): WalkResult {
   };
   visit(root);
   return { documents: found.sort(), sources: [...sources].sort(), complete };
+}
+
+/**
+ * Read a document, or return null when it is not a regular file inside the root.
+ *
+ * The walk only descends real directories and only records real files, but a
+ * path component can still be swapped for a symlink between the walk and the
+ * read. Resolving both the root and the file and requiring the real file to stay
+ * under the real root keeps indexing out of credential directories and private
+ * files outside the shared tree.
+ */
+function readDocumentWithinRoot(
+  root: string,
+  relativePath: string,
+): { content: string; mtimeMs: number } | null {
+  let fd: number | null = null;
+  try {
+    const realRoot = realpathSync(root);
+    const realFile = realpathSync(join(root, relativePath));
+    if (realFile === realRoot || !realFile.startsWith(realRoot + sep)) return null;
+    fd = openSync(realFile, "r");
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return null;
+    return { content: readFileSync(fd, "utf8"), mtimeMs: Math.floor(stat.mtimeMs) };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
 }
 
 function sourceOf(relativePath: string): string {
@@ -325,15 +368,9 @@ export function refreshKnowledgeIndex(input: { root: string; index: string }): K
       for (const relativePath of walked.documents) {
         // Still on disk: an unreadable file must never be pruned as if removed.
         present.add(relativePath);
-        const absolute = join(input.root, relativePath);
-        let content: string;
-        let mtimeMs: number;
-        try {
-          content = readFileSync(absolute, "utf8");
-          mtimeMs = Math.floor(statSync(absolute).mtimeMs);
-        } catch {
-          continue;
-        }
+        const document = readDocumentWithinRoot(input.root, relativePath);
+        if (!document) continue;
+        const { content, mtimeMs } = document;
         const contentHash = createHash("sha256").update(content).digest("hex");
         const previous = known.get(relativePath);
         if (previous === contentHash) {
@@ -368,6 +405,22 @@ export function refreshKnowledgeIndex(input: { root: string; index: string }): K
 }
 
 /**
+ * Open an existing index strictly read-only, or return null.
+ *
+ * Construction itself can throw (a directory at the index path, an unopenable or
+ * corrupt file), so it is guarded here rather than at each call site: a broken
+ * index must degrade to an empty source, never to an error an agent has to
+ * handle. The caller owns the returned handle and closes it.
+ */
+function openReadonlyIndex(indexPath: string): Database | null {
+  try {
+    return new Database(indexPath, { readonly: true });
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The one read-only question an agent asks. Opens the index read-only: it cannot
  * write the index, and it never touches the shared directory at all.
  */
@@ -394,7 +447,9 @@ export function queryKnowledge(input: KnowledgeQueryInput): KnowledgePassage[] {
     parameters.push(since);
   }
   parameters.push(topK);
-  const db = new Database(input.index, { readonly: true });
+  const db = openReadonlyIndex(input.index);
+  // A missing or unreadable index is an empty source, never an error an agent has to handle.
+  if (!db) return [];
   try {
     const rows = db.prepare(`
       SELECT path, source, doc_date, author, snippet(knowledge_fts, 0, '', '', '…', 24) AS snippet
@@ -411,7 +466,6 @@ export function queryKnowledge(input: KnowledgeQueryInput): KnowledgePassage[] {
       snippet: row.snippet,
     }));
   } catch {
-    // A missing or unreadable index is an empty source, never an error an agent has to handle.
     return [];
   } finally {
     db.close();
@@ -427,7 +481,8 @@ export function knowledgeCatalog(input: {
   if (!existsSync(input.index)) return [];
   const staleAfterDays = input.staleAfterDays ?? DEFAULT_STALE_AFTER_DAYS;
   const now = input.now ?? new Date();
-  const db = new Database(input.index, { readonly: true });
+  const db = openReadonlyIndex(input.index);
+  if (!db) return [];
   try {
     const rows = db.prepare(`
       SELECT source, COUNT(*) AS documents, MAX(doc_date) AS newest

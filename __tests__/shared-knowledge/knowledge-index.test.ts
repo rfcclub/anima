@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -192,6 +192,64 @@ describe("read-only query", () => {
   test("querying a missing index returns nothing instead of creating one", () => {
     expect(queryKnowledge({ index: indexPath(), query: "escalation" })).toEqual([]);
     expect(readdirSync(join(indexPath(), ".."))).not.toContain(indexPath().split("/").pop());
+  });
+});
+
+describe("a broken index is an empty source, never an error an agent handles", () => {
+  function brokenIndexPath(): string {
+    return join(root, "..", `${root.split("/").pop()}-broken.db`);
+  }
+
+  test("an index path that cannot even be opened returns empty instead of throwing", () => {
+    // Construction throws for a directory, after existsSync said the path exists.
+    mkdirSync(brokenIndexPath(), { recursive: true });
+    try {
+      expect(queryKnowledge({ index: brokenIndexPath(), query: "escalation" })).toEqual([]);
+      expect(knowledgeCatalog({ index: brokenIndexPath() })).toEqual([]);
+    } finally {
+      rmSync(brokenIndexPath(), { recursive: true, force: true });
+    }
+  });
+
+  test("a corrupt index file returns empty instead of throwing", () => {
+    writeFileSync(brokenIndexPath(), "this is not a SQLite database, it is corruption");
+    try {
+      expect(queryKnowledge({ index: brokenIndexPath(), query: "escalation" })).toEqual([]);
+      expect(knowledgeCatalog({ index: brokenIndexPath() })).toEqual([]);
+    } finally {
+      rmSync(brokenIndexPath(), { force: true });
+    }
+  });
+});
+
+describe("symlinks never reach content outside the shared directory", () => {
+  let outside: string;
+
+  beforeEach(() => {
+    outside = mkdtempSync(join(tmpdir(), "shared-knowledge-outside-"));
+  });
+
+  afterEach(() => {
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  test("a symlinked document pointing outside the root is never indexed", () => {
+    writeFileSync(join(outside, "secret.md"), "credential material from outside the tree");
+    symlinkSync(join(outside, "secret.md"), join(root, "notes", "linked.md"));
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    expect(queryKnowledge({ index: indexPath(), query: "credential material", topK: 5 })).toEqual([]);
+    // The real documents are still indexed; only the link is skipped.
+    expect(paths(queryKnowledge({ index: indexPath(), query: "escalation guard", topK: 5 })))
+      .toEqual(["notes/decisions.md"]);
+  });
+
+  test("a symlinked directory is not walked", () => {
+    writeFileSync(join(outside, "digest.md"), "inside a linked directory outside the tree");
+    symlinkSync(outside, join(root, "linked-source"));
+    const result = refreshKnowledgeIndex({ root, index: indexPath() });
+    expect(result.indexed).toBe(3);
+    expect(queryKnowledge({ index: indexPath(), query: "linked directory", topK: 5 })).toEqual([]);
+    expect(knowledgeCatalog({ index: indexPath() }).map((entry) => entry.source)).not.toContain("linked-source");
   });
 });
 
