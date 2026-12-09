@@ -32,8 +32,10 @@ is exactly the baseline. `driveFixture` is the driver and the only thing that en
    `verifiedStop`. The context handed to a hook is deep-frozen and carries copies, never the driver's live record. A
    throwing or malformed hook is counted as `hookFailures` and ends the run as `hook_failure` with a failure
    reason — never as permissive advice: a crash in `beforeStop` is not `accept`, and a crash in `beforeTurn` is not
-   `allow`. The `done` signal is parsed attribute-aware, so a reason containing `>` (`reason="a > b"`) still stops
-   the run.
+   `allow`. The advised action must also be one that hook may give (`accept`/`reject` for a stop, `allow`/
+   `refuse-repeat` for a turn): `{action: "allow"}` from `beforeStop` is a hook failure, not an implicit accept that
+   would skip the pre-stop verification gate. The `done` signal is parsed attribute-aware, so a reason containing `>`
+   (`reason="a > b"`) still stops the run.
 4. **`baseline.ts`** — the trusted baseline artifact: the replay driver's source plus the suite's canonical bytes.
    `baselineArtifactSource`/`baselineArtifactDigest` are what a manifest's `baseline.digest` pins, so the baseline is
    identified by the logic it runs, not by a version label or a comment string.
@@ -43,7 +45,9 @@ is exactly the baseline. `driveFixture` is the driver and the only thing that en
    then compares both splits, then gates: `hook_failure`, `repeated_side_effect` (candidate side, absolute),
    `unverified_stop` (compared to baseline), `regression` — paired by fixture id, so one fixture passing does not pay
    for another failing — and `no_measurable_benefit` when the predeclared `expectedBenefit.heldOutSuccessGain` is not
-   met. Hooks are resolved through a factory once per fixture run so per-run hook state cannot leak between fixtures.
+   met. Hooks are resolved through a factory once per fixture run so per-run hook state cannot leak between
+   fixtures; the factory is candidate code too, so a factory that throws (or returns something that is not a hook
+   set) is recorded as that fixture's `hook_failure` rather than rejecting the evaluation.
    `isSameEvidence` compares the module, baseline, canonical suite and evaluator digests, not the version string.
 6. **`bundle.ts`** — canonical JSON (sorted keys) evidence export. `autoDeploy` is typed `false`; a bundle claiming
    otherwise, or a relative directory, is refused.

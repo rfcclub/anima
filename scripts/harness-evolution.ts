@@ -173,6 +173,20 @@ export async function runHarnessEvaluation(options: RunnerOptions): Promise<Runn
   }
 
   // 2. The exact artifact is bound before it is loaded: registry, existence, and byte-for-byte digest.
+  //
+  // The repository root is the caller's, so it may not exist or be inaccessible. Binding it first makes that a run
+  // that could not be performed (exit 2) rather than an exception thrown out of the evaluator — and it is what the
+  // symlink resolution below is measured against, so it must be resolved before any module path is trusted.
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(repoRoot);
+  } catch (error) {
+    return {
+      code: 2,
+      bundle: null,
+      message: `inconclusive: the repository root ${repoRoot} is not readable: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
   const absoluteModule = join(repoRoot, manifest.module.path);
   const moduleDir = manifest.module.path.split("/").slice(0, -1).join("/");
   if (!insideTrustedRegistry(`${moduleDir}/`)) {
@@ -192,7 +206,6 @@ export async function runHarnessEvaluation(options: RunnerOptions): Promise<Runn
   } catch (error) {
     return { code: 2, bundle: null, message: `module ${manifest.module.path} is not readable: ${error instanceof Error ? error.message : String(error)}` };
   }
-  const realRoot = realpathSync(repoRoot);
   const resolved = relative(realRoot, realModule);
   const resolvedDir = resolved.split("/").slice(0, -1).join("/");
   if (resolved.startsWith("..") || isAbsolute(resolved) || !insideTrustedRegistry(`${resolvedDir}/`)) {

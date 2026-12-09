@@ -8,7 +8,7 @@
   },
   "baseline": {
     "version": "harness-baseline-1",
-    "digest": "sha256:0cd443a30774b7963a7f58a46f8819d195a17353e7c42d3f7b73e254b5c2010f"
+    "digest": "sha256:9b7b516c25352ab9d8b9eaff67b17ced63299dedf90c7673c2e093a55f47f298"
   },
   "modelProfile": {
     "provider": "fake-provider",

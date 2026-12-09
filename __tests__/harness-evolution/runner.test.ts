@@ -337,6 +337,34 @@ describe("offline runner", () => {
     }
   });
 
+  test("an unreadable repository root is a run failure (exit 2), never an uncaught exception", async () => {
+    // `repoRoot` is the caller's: a directory that does not exist cannot be resolved, and that must be a RunnerResult
+    // with exit 2 — a run that could not be performed — rather than a rejected promise out of the evaluator.
+    const repo = candidateRepo();
+    try {
+      const missing = join(repo, "no-such-root");
+      const result = await runHarnessEvaluation({
+        candidateDir: join(repo, "harness-candidates", "pre-stop-verify"),
+        repoRoot: missing,
+      });
+      expect(result.code).toBe(2);
+      expect(result.bundle).toBeNull();
+      expect(result.message).toContain("inconclusive");
+      expect(result.message).toContain(missing);
+
+      // A file where a directory is expected is the same kind of unusable root.
+      const file = join(repo, "harness-candidates", "pre-stop-verify", "manifest.json");
+      const notADir = await runHarnessEvaluation({
+        candidateDir: join(repo, "harness-candidates", "pre-stop-verify"),
+        repoRoot: file,
+      });
+      expect(notADir.code).toBe(2);
+      expect(notADir.bundle).toBeNull();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   test("a missing or unreadable candidate is a run failure (exit 2), never read as clean", async () => {
     const missing = await runHarnessEvaluation({ candidateDir: join(root, "harness-candidates", "does-not-exist") });
     expect(missing.code).toBe(2);

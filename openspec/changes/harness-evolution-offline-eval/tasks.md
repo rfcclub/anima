@@ -14,6 +14,13 @@
       byte digest) and derives the changed set from git *before* importing the candidate module; `fixture_budget` is
       enforced before dispatch; the bundle pins the canonical suite digest and the evaluator artifact digest;
       acceptance requires a predeclared `expectedBenefit` and paired non-regression by fixture id.
+- [x] Fourth review revision: a hook must advise an action it may give — `{action: "allow"}` from `beforeStop` is a
+      `hook_failure`, never an implicit accept that skips the pre-stop verification gate (including after a prior
+      rejection); the candidate's `createHooks` factory is candidate code too, so a factory that throws or returns
+      something that is not a hook set is recorded as that fixture's `hook_failure` instead of rejecting the
+      evaluation; the runner resolves the caller-supplied repository root inside the same guard as the module, so an
+      unreadable root is exit 2 (`inconclusive`) rather than an uncaught exception; `canonicalJson`'s recursion is
+      pinned by a test that would catch comparing the outer parameter instead of the visited value.
 - [x] Third review revision: `src/agents/` (the production harness owning `runLoopMode`) is now a protected path, so a
       manifest whose module path or change scope names the production loop — including the single file
       `src/agents/loop.ts`, which the earlier `loader.ts`-only rule let through — is refused by the manifest gate

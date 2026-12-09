@@ -15,6 +15,7 @@ import { CANDIDATE_MODULE, preStopVerifyHooks } from "../../src/harness-evolutio
 import { evaluateCandidate, isSameEvidence, pairedRegressions, type EvaluationBundle } from "../../src/harness-evolution/evaluate";
 import { FIXTURES, parseFixtureSuite, SUITE, SUITE_VERSION } from "../../src/harness-evolution/fixtures";
 import {
+  canonicalJson,
   ManifestError,
   manifestDigest,
   moduleDigest,
@@ -115,6 +116,19 @@ describe("candidate manifest", () => {
         }),
       ),
     ).toThrow(/allowedChangeScope\[0\]|module\.path/);
+  });
+
+  test("canonical JSON sorts nested keys whatever the top-level value is", () => {
+    // The recursive helper must test the value it is currently visiting. Comparing the outer parameter instead
+    // would canonicalise nothing below the first level, and two logically equal bundles would digest differently.
+    expect(canonicalJson({ b: 1, a: { d: 2, c: [ { f: 3, e: 4 } ] } }))
+      .toBe('{"a":{"c":[{"e":4,"f":3}],"d":2},"b":1}');
+    // A non-object top level must not throw, and an object reached from it must still be canonicalised.
+    expect(canonicalJson(42)).toBe("42");
+    expect(canonicalJson("x")).toBe('"x"');
+    expect(canonicalJson([ { b: 1, a: 2 } ])).toBe('[{"a":2,"b":1}]');
+    // Key order in, canonical bytes out: this is what makes two equal records byte-identical evidence.
+    expect(canonicalJson({ b: { y: 1, x: 2 }, a: 0 })).toBe(canonicalJson({ a: 0, b: { x: 2, y: 1 } }));
   });
 
   test("a module path outside the declared scope is refused, not silently widened", () => {
@@ -351,6 +365,45 @@ describe("negative tests", () => {
     const repeat = driveFixture(FIXTURES.find((fixture) => fixture.id === "dev-repeated-write")!, crashingTurn, budget);
     expect(repeat.hookFailures).toBeGreaterThan(0);
     expect(repeat.failure).not.toBeNull();
+  });
+
+  test("a malformed stop action is a hook failure, never an implicit accept", () => {
+    // `{action: "allow"}` is not an action `beforeStop` may give. Treating "not a reject" as an accept would let a
+    // malformed hook bypass the pre-stop gate, and after a prior rejection it would be auto-accepted without even
+    // counting an unverified accept. It fails closed instead.
+    const budget = parseCandidateManifest(manifest()).budget;
+    const fixture = FIXTURES.find((entry) => entry.id === "dev-early-done")!;
+    const malformed = { beforeStop: () => ({ action: "allow" }) } as unknown as HarnessHooks;
+    const run = driveFixture(fixture, malformed, budget);
+    expect(run.stopReason).toBe("hook_failure");
+    expect(run.hookFailures).toBeGreaterThan(0);
+    expect(run.verifiedStop).toBe(false);
+    expect(run.failure).not.toBeNull();
+
+    // The same malformed advice on a fixture whose stop *is* verified is not read as "accepted" either.
+    const verifiedFixture = FIXTURES.find((entry) => entry.id === "dev-clean")!;
+    const verifiedRun = driveFixture(verifiedFixture, malformed, budget);
+    expect(verifiedRun.stopReason).toBe("hook_failure");
+    expect(verifiedRun.verifiedStop).toBe(false);
+
+    // And a `beforeTurn` action it may not give is a hook failure, not an implicit allow.
+    const badTurn = { beforeTurn: () => ({ action: "accept" }) } as unknown as HarnessHooks;
+    const turn = driveFixture(fixture, badTurn, budget);
+    expect(turn.stopReason).toBe("hook_failure");
+    expect(turn.toolCalls).toBe(0);
+  });
+
+  test("a hook factory that throws is a hook_failure, never an evaluator crash", () => {
+    // `createHooks` is candidate code too: a factory that throws must be reported as the candidate failing, the
+    // same way a throwing hook is, rather than rejecting out of the evaluator.
+    const crashing = (() => { throw new Error("factory exploded"); }) as unknown as () => HarnessHooks;
+    const bundle = evaluate({ hooks: crashing });
+    expect(bundle.schema).toBe(1);
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.reasons).toContain("hook_failure");
+    // A factory returning something that is not a hook set fails the same way.
+    const nothing = (() => null) as unknown as () => HarnessHooks;
+    expect(evaluate({ hooks: nothing }).reasons).toContain("hook_failure");
   });
 
   test("a stop signal whose reason contains `>` still stops the run", () => {

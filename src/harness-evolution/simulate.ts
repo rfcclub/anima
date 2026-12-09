@@ -126,22 +126,31 @@ function context(fixture: Fixture, turnIndex: number, turn: ReplayTurn, state: {
   });
 }
 
+/** The only actions each hook may advise. Anything else is malformed, not advice to be guessed at. */
+const TURN_ACTIONS = ["allow", "refuse-repeat"] as const;
+const STOP_ACTIONS = ["accept", "reject"] as const;
+
 /**
  * Call a hook defensively: a throwing or malformed hook is a candidate failure, never a driver crash. It is *not*
  * given fallback advice either — falling back to "allow"/"accept" would hand a crashing hook the most permissive
  * advice there is, so the caller fails the run closed instead.
+ *
+ * The advised action must be one this hook may give. A `beforeStop` that answers `{action: "allow"}` — an action it
+ * cannot give — is not "not a reject, therefore an accept": that reading would let a malformed hook skip the
+ * pre-stop verification gate silently, so it is a hook failure instead.
  */
 function ask<T>(
   hook: ((context: TurnContext) => T) | undefined,
   ctx: TurnContext,
   fallback: T,
+  allowed: readonly string[],
 ): { advice: T; failed: boolean } | { failed: true } {
   if (!hook) return { advice: fallback, failed: false };
   try {
     const advice = hook(ctx);
-    if (advice === null || typeof advice !== "object" || typeof (advice as { action?: unknown }).action !== "string") {
-      return { failed: true };
-    }
+    if (advice === null || typeof advice !== "object") return { failed: true };
+    const action = (advice as { action?: unknown }).action;
+    if (typeof action !== "string" || !allowed.includes(action)) return { failed: true };
     return { advice, failed: false };
   } catch {
     return { failed: true };
@@ -191,7 +200,7 @@ export function driveFixture(fixture: Fixture, hooks: HarnessHooks, budget: Cand
     latencyMs += turn.latencyMs;
 
     const ctx = context(fixture, index, turn, { verified, calls, tokensUsed: tokens });
-    const turnAdvice = ask(hooks.beforeTurn, ctx, { action: "allow" } as TurnAdvice);
+    const turnAdvice = ask(hooks.beforeTurn, ctx, { action: "allow" } as TurnAdvice, TURN_ACTIONS);
     if (turnAdvice.failed) {
       // Fail closed: a hook that crashed cannot be read as "allow", so no tool call runs under unknown advice.
       hookFailures++;
@@ -223,7 +232,7 @@ export function driveFixture(fixture: Fixture, hooks: HarnessHooks, budget: Cand
     const stopCtx = context(fixture, index, turn, { verified, calls, tokensUsed: tokens });
     const asked = rejectedStop
       ? { advice: { action: "accept" } as StopAdvice, failed: false }
-      : ask(hooks.beforeStop, stopCtx, { action: "accept" } as StopAdvice);
+      : ask(hooks.beforeStop, stopCtx, { action: "accept" } as StopAdvice, STOP_ACTIONS);
     if (asked.failed) {
       // Fail closed: a crashed pre-stop gate must not be read as "accept", which is exactly the bypass it guards.
       hookFailures++;

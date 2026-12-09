@@ -179,13 +179,50 @@ function searchCostOf(runs: RunResult[]): CandidateBudgetForSearch {
 const hooksFor = (hooks: HarnessHooks | (() => HarnessHooks)): HarnessHooks =>
   typeof hooks === "function" ? hooks() : hooks;
 
-/** Run one side over every fixture, keeping each run tagged with its split so the split totals cannot drift. */
+/**
+ * A run that never started because the candidate could not hand over its hooks: the candidate's own code failed, so
+ * the run is a `hook_failure` rather than an evaluator crash. Nothing ran, so nothing was spent and nothing verified.
+ */
+const factoryFailure = (fixture: Fixture, reason: string): RunResult => ({
+  fixtureId: fixture.id,
+  split: fixture.split,
+  stopReason: "hook_failure",
+  turns: 0,
+  tokens: 0,
+  latencyMs: 0,
+  toolCalls: 0,
+  repeatedSideEffects: 0,
+  refusedRepeats: 0,
+  unverifiedAccepts: 0,
+  hookFailures: 1,
+  verifiedStop: false,
+  failure: `hook failure: ${reason}`,
+  executed: [],
+});
+
+/**
+ * Run one side over every fixture, keeping each run tagged with its split so the split totals cannot drift. The
+ * hook factory is candidate code too: a factory that throws — or hands back something that is not a hook set — is
+ * recorded as that fixture's `hook_failure`, never allowed to reject the evaluation.
+ */
 function runSide(
   suite: FixtureSuite,
   hooks: HarnessHooks | (() => HarnessHooks),
   budget: HarnessCandidateManifest["budget"],
 ): RunResult[] {
-  return suite.fixtures.map((fixture) => driveFixture(fixture, hooksFor(hooks), budget));
+  return suite.fixtures.map((fixture) => {
+    let resolved: unknown;
+    try {
+      resolved = hooksFor(hooks);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      return factoryFailure(fixture, `createHooks threw: ${reason}`);
+    }
+    if (resolved === null || typeof resolved !== "object") {
+      return factoryFailure(fixture, "createHooks returned something that is not a hook set");
+    }
+    return driveFixture(fixture, resolved as HarnessHooks, budget);
+  });
 }
 
 const ofSplit = (runs: RunResult[], split: Fixture["split"]) => runs.filter((run) => run.split === split);

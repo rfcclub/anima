@@ -29,6 +29,10 @@ The evaluation SHALL drive a scripted fake-provider fixture through a narrow hoo
 - **WHEN** a hook throws or returns something that is not advice
 - **THEN** the run ends as `hook_failure` with a failure reason instead of crashing, and the failing hook is never
   read as permissive advice (`accept` for a stop, `allow` for a turn)
+- **WHEN** a hook advises an action it may not give (for example `beforeStop` answering `{action: "allow"}`)
+- **THEN** the run ends as `hook_failure` and no unverified stop is accepted
+- **WHEN** the candidate's hook factory throws or returns something that is not a hook set
+- **THEN** the fixture is recorded as a `hook_failure` and the evaluation is refused, not crashed
 
 ### Requirement: Independent gated comparison
 The evaluator SHALL compare baseline and candidate over development and held-out fixtures and report success, token and tool counts, latency, failure rates and search cost, and it SHALL accept a candidate only when it holds on held-out without a regression.
