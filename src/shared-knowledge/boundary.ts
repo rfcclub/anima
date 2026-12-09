@@ -40,7 +40,10 @@ export function isLoopbackBaseUrl(baseUrl: string | undefined): boolean {
   const value = baseUrl.trim();
   if (!value) return false;
   // A local executable or unix socket is named by a filesystem path, never a host.
+  // A Windows drive path (`C:\models\llama.exe`) is local too; a UNC share
+  // (`\\server\share`) is a remote host and stays remote.
   if (/^(?:\/|\.{1,2}\/|~\/)/.test(value)) return true;
+  if (/^[A-Za-z]:[\\/]/.test(value)) return true;
   if (SCHEMELESS_LOOPBACK.test(value)) return true;
   let url: URL;
   try {
