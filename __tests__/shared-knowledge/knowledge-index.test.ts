@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   EXCLUDED_KNOWLEDGE_PATTERNS,
+  defaultKnowledgeIndexPath,
+  defaultKnowledgeRoot,
   formatKnowledgeCatalog,
   isExcludedKnowledgePath,
   knowledgeCatalog,
@@ -248,5 +250,27 @@ describe("an empty source is visible, not silent", () => {
       { source: "hive-digests", documents: 0, newest: null, stale: true },
       { source: "notes", documents: 2, newest: "2026-02-01", stale: false },
     ]);
+  });
+});
+
+describe("local-only defaults", () => {
+  test("the index lives under ANIMA_HOME, never inside the shared tree or a repository", () => {
+    expect(defaultKnowledgeIndexPath({ ANIMA_HOME: "/home/agent/.anima" }))
+      .toBe("/home/agent/.anima/shared-knowledge/index.db");
+    expect(defaultKnowledgeIndexPath({ ANIMA_HOME: "/home/agent/.anima", ANIMA_KNOWLEDGE_INDEX: "/var/index.db" }))
+      .toBe("/var/index.db");
+  });
+
+  test("the shared root is overridable and defaults to the colony agora folder", () => {
+    expect(defaultKnowledgeRoot({ ANIMA_KNOWLEDGE_ROOT: "/shared" })).toBe("/shared");
+    expect(defaultKnowledgeRoot({ AGORA_ROOT: "/agora" })).toBe("/agora");
+    expect(defaultKnowledgeRoot({})).toEndWith("/agora");
+  });
+
+  test("the index file is gitignored by the repository's *.db rule", () => {
+    const ignored = Bun.spawnSync(["git", "check-ignore", "--no-index", "shared-knowledge/index.db"], {
+      cwd: join(import.meta.dir, "..", ".."),
+    });
+    expect(ignored.exitCode).toBe(0);
   });
 });
