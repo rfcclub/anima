@@ -63,6 +63,18 @@ export interface MeshJobsWorkConfig {
    */
   externalReviewers: string[];
   /**
+   * Cap on open pull requests one pool reviewer may hold at once (rfcclub/anima#823). A reviewer that already holds
+   * this many open reviews takes no new one until one of those pull requests closes or merges. Absent: no cap.
+   */
+  maxOpenReviewsPerReviewer?: number;
+  /** Cap on pool reviewers one pull request may carry at once (rfcclub/anima#823). Absent: no cap. */
+  maxReviewersPerPr?: number;
+  /**
+   * Agent names (or Mesh IDs) of reviewers outside the pool (rfcclub/anima#823): external reviewers and the reviewers
+   * run on other hosts. They are never counted against either cap and are never refused.
+   */
+  outsidePoolReviewers?: string[];
+  /**
    * The mesh ID told once when a lane review job stays unclaimed past both re-review deadlines (rfcclub/anima#730).
    * Absent: the reconciler logs one error instead and nobody is told.
    */
@@ -169,7 +181,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "silentToolRepairs", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "externalAdapter", "hostPublish", "silentToolRepairs", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs", "maxOpenReviewsPerReviewer", "maxReviewersPerPr", "outsidePoolReviewers"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -335,6 +347,26 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
     }
   }
 
+  // Review load caps (rfcclub/anima#823). Both default to off, so behavior is unchanged until configured.
+  const cap = (field: string): number | undefined => {
+    if (raw[field] === undefined) return undefined;
+    const v = raw[field];
+    if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) fail(field);
+    return v as number;
+  };
+  const maxOpenReviewsPerReviewer = cap("maxOpenReviewsPerReviewer");
+  const maxReviewersPerPr = cap("maxReviewersPerPr");
+  const outsidePoolReviewers: string[] = [];
+  if (raw.outsidePoolReviewers !== undefined) {
+    if (!Array.isArray(raw.outsidePoolReviewers) || raw.outsidePoolReviewers.length > 50) fail("outsidePoolReviewers");
+    for (const entry of raw.outsidePoolReviewers as unknown[]) {
+      if (typeof entry !== "string" || entry.trim() === "" || entry.trim() !== entry) fail("outsidePoolReviewers");
+      const key = (entry as string).toLowerCase();
+      if (outsidePoolReviewers.some((seen) => seen.toLowerCase() === key)) fail("outsidePoolReviewers");
+      outsidePoolReviewers.push(entry as string);
+    }
+  }
+
   const cloneUrl = raw.cloneUrl === undefined ? "https://github.com/{repo}.git" : text("cloneUrl");
   const localPath = cloneUrl.startsWith("/") && !cloneUrl.split("/").includes("..") && !/["\\\n\r\0]/.test(cloneUrl);
   if (!(cloneUrl.startsWith("https://") || localPath) || !cloneUrl.includes("{repo}")) fail("cloneUrl");
@@ -345,6 +377,9 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   return {
     author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}),
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl, staleChangeRequestMs,
+    ...(maxOpenReviewsPerReviewer !== undefined ? { maxOpenReviewsPerReviewer } : {}),
+    ...(maxReviewersPerPr !== undefined ? { maxReviewersPerPr } : {}),
+    ...(outsidePoolReviewers.length > 0 ? { outsidePoolReviewers } : {}),
     ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
     rereviewFirstDeadlineMs: ms("rereviewFirstDeadlineMs", 15 * 60_000, 60_000),
     rereviewSecondDeadlineMs: ms("rereviewSecondDeadlineMs", 45 * 60_000, 120_000),

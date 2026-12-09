@@ -261,6 +261,14 @@ function toOutbox(r: Row): OutboxEntry {
 
 const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "revising"]);
 
+/**
+ * How long a review-claim row may stay without being touched before it can no longer describe a live claim or an open
+ * pull request this service knows about (rfcclub/anima#823). Lane pull requests free their rows as soon as the
+ * reconciler observes them closed; this bound only keeps a pull request the work loop never watches from counting
+ * against a reviewer forever.
+ */
+const REVIEW_CLAIM_RETENTION_MS = 7 * 24 * 3_600_000;
+
 /** A block written when a work reached its time or session limit; only such a block may be continued. */
 export const LIMIT_BLOCK_REASON = /^(?:execution time limit reached|sessions exhausted \(\d+ of \d+ used\))(?:; publish fallback declined: .*)?$/;
 
@@ -447,6 +455,24 @@ export class WorkStore {
     if (!jobColumns.includes("no_alternate")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN no_alternate INTEGER NOT NULL DEFAULT 0");
     if (!jobColumns.includes("author_mesh_id")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_mesh_id TEXT");
     if (!jobColumns.includes("author_login")) this.db.run("ALTER TABLE rereview_jobs ADD COLUMN author_login TEXT");
+    // Review load (rfcclub/anima#823): one row per review one pool reviewer holds on a pull request, so the claim
+    // path can count a reviewer's open pull requests and the reviewers on one head from data the store already keeps,
+    // without a GitHub call. A row is written when the review job is claimed, kept after the review is posted (the
+    // reviewer holds that pull request until it closes or merges) and removed when the claim ends without a review.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS review_claims (
+        claim_id TEXT PRIMARY KEY,
+        reviewer_mesh_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        state TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT
+      )
+    `);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_review_claims_reviewer ON review_claims(reviewer_mesh_id)");
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_review_claims_pr ON review_claims(repo, number, head)");
     const sessionColumns = (this.db.query("PRAGMA table_info(work_sessions)").all() as Array<{ name: string }>).map((c) => c.name);
     if (!sessionColumns.includes("adapter")) this.db.run("ALTER TABLE work_sessions ADD COLUMN adapter TEXT");
     // Extra time past the deadline the executor may use for the handoff task; charged in full if the host crashes.
@@ -1388,4 +1414,70 @@ export class WorkStore {
       detail: JSON.parse(r.detail_json as string),
     }));
   }
+
+  // ---- review claims (rfcclub/anima#823) ------------------------------------
+  // One row per review one pool reviewer holds on a pull request, so the claim path can count load from data the
+  // service already has, never from a GitHub call. A claim row is written when the review job is claimed and kept
+  // after the review is posted (state `done`): the reviewer holds that review until its pull request closes or
+  // merges, which is what frees the slot. A row dropped without a review (a released claim) frees the slot at once.
+
+  /** Records a reviewer's claim on a pull request. Returns false when the same claim is already recorded. */
+  recordReviewClaim(input: { claimId: string; reviewerMeshId: string; repo: string; number: number; head: string }): boolean {
+    try {
+      const r = this.db.run(
+        "INSERT OR IGNORE INTO review_claims (claim_id, reviewer_mesh_id, repo, number, head, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?)",
+        [input.claimId, input.reviewerMeshId.toLowerCase(), input.repo.toLowerCase(), input.number, input.head.toLowerCase(), this.stamp(), this.stamp()],
+      );
+      this.pruneReviewClaims();
+      return r.changes > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The review was posted: the pull request stays counted as one the reviewer holds until it closes or merges. */
+  completeReviewClaim(claimId: string): void {
+    this.db.run("UPDATE review_claims SET state = 'done', updated_at = ? WHERE claim_id = ?", [this.stamp(), claimId]);
+  }
+
+  /** The claim ended without a review (released, lost, failed): it never counted and is removed. */
+  dropReviewClaim(claimId: string): void {
+    this.db.run("DELETE FROM review_claims WHERE claim_id = ?", [claimId]);
+  }
+
+  /** A pull request closed or merged: nobody holds a review on it any more, so every slot it held is freed. */
+  finishReviewClaims(input: { repo: string; number: number }): void {
+    this.db.run("DELETE FROM review_claims WHERE repo = ? AND number = ?", [input.repo.toLowerCase(), input.number]);
+  }
+
+  /** Open pull requests one reviewer holds a review or a live claim on right now. */
+  openReviewCountForReviewer(reviewerMeshId: string): number {
+    const row = this.db.query(
+      "SELECT COUNT(DISTINCT repo || '#' || number) AS n FROM review_claims WHERE reviewer_mesh_id = ?",
+    ).get(reviewerMeshId.toLowerCase()) as { n: number };
+    return row.n;
+  }
+
+  /** Reviewers already on one pull request head: a review written on it, or a live claim for it. */
+  reviewersOnHead(input: { repo: string; number: number; head: string }): number {
+    const row = this.db.query(
+      "SELECT COUNT(DISTINCT reviewer_mesh_id) AS n FROM review_claims WHERE repo = ? AND number = ? AND head = ?",
+    ).get(input.repo.toLowerCase(), input.number, input.head.toLowerCase()) as { n: number };
+    return row.n;
+  }
+
+  /** Mesh IDs a reviewer holds reviews on, for the "already at the limit" log line. */
+  reviewerHeldPullRequests(reviewerMeshId: string): string[] {
+    return (this.db.query(
+      "SELECT DISTINCT repo, number FROM review_claims WHERE reviewer_mesh_id = ? ORDER BY repo, number",
+    ).all(reviewerMeshId.toLowerCase()) as Array<{ repo: string; number: number }>)
+      .map((row) => `${row.repo}#${row.number}`);
+  }
+
+  /** Rows older than the retention window cannot describe a live claim or an open pull request any more. */
+  private pruneReviewClaims(): void {
+    this.db.run("DELETE FROM review_claims WHERE updated_at IS NOT NULL AND updated_at < ?",
+      [new Date(this.now() - REVIEW_CLAIM_RETENTION_MS).toISOString()]);
+  }
+
 }

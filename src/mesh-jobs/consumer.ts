@@ -3,6 +3,7 @@ import { intentRevision, type IntentTarget } from "../tools/review-budget";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
 import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
 import { parseReviewText, type ReviewEvent } from "./review-text";
+import type { ReviewLoadGuard } from "./review-limits";
 
 /** The `/jobs` calls one worker makes; `MeshJobsClient` implements it. */
 export interface JobsPort {
@@ -105,6 +106,12 @@ export interface MeshJobConsumerOptions {
    * tree and must review from the diff alone. The checkout is disposed by the consumer when the turn ends.
    */
   prepareReviewTree?(input: { repo: string; headSha: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
+  /**
+   * Caps review load (rfcclub/anima#823): a pool reviewer at its open-review cap, or a pull request that already
+   * carries its cap of pool reviewers, has the claim handed back and retried instead of running the review. Absent
+   * keeps the old behavior exactly.
+   */
+  reviewLoad?: ReviewLoadGuard;
   /** How long a worker leaves the queue alone after handing a claim back, so a released job is not re-claimed in a loop. Default 30 s. */
   releaseBackoffMs?: number;
   now?: () => number;
@@ -352,11 +359,33 @@ export class MeshJobConsumer {
       if (job.type === "start-work" || job.type === "revise") {
         return await this.runWorkClaim(worker, claim, job);
       }
+      if (job.type === "review" && this.options.reviewLoad) {
+        const refusal = this.options.reviewLoad.refusal(worker.agent, job);
+        if (refusal) {
+          // Fail closed: the claim is handed back, so the job stays on the queue and is offered again on the next poll.
+          this.log("info", "review claim refused: review load limit", {
+            agent: worker.agent, claimId: claim.id, repo: job.target.repo, pr: job.target.number,
+            head: job.target.headSha, limit: refusal.limit, reason: refusal.reason,
+          });
+          await this.handBack(worker, claim);
+          return false;
+        }
+        this.options.reviewLoad.record({ agent: worker.agent, claimId: claim.id, job });
+      }
       const outcome = job.type === "review-intent"
         ? await this.runIntentReview(worker, claim, job, claimedAt)
         : await this.runReview(worker, claim, job, claimedAt);
-      if (outcome === "lease-lost") return false;
+      if (outcome === "lease-lost") {
+        // The claim is gone: whatever slot it held is free again, and a review it may have posted is counted by the
+        // next claim's read of the store instead (rfcclub/anima#823).
+        if (job.type === "review") this.options.reviewLoad?.drop({ claimId: claim.id });
+        return false;
+      }
       report = outcome;
+      if (job.type === "review" && this.options.reviewLoad) {
+        if (report.outcome === "done") this.options.reviewLoad.complete({ claimId: claim.id });
+        else this.options.reviewLoad.drop({ claimId: claim.id });
+      }
     } catch (error) {
       if (error instanceof LeaseLostError) {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
@@ -364,6 +393,8 @@ export class MeshJobConsumer {
       }
       this.log("error", "mesh job failed", { agent: worker.agent, claimId: claim.id, error: errorText(error) });
       report = { outcome: "failed" };
+      // A review that threw posted nothing: its slot is free at once rather than waiting for the pull request to close.
+      if (job.type === "review") this.options.reviewLoad?.drop({ claimId: claim.id });
     }
     try {
       await worker.jobs.report(claim.id, report);
