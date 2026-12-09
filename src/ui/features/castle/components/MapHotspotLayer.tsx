@@ -1,7 +1,7 @@
 import { useState, type CSSProperties } from "react";
 import { portraitUrl } from "../../../lib/vn-assets";
 import { MAP_HEIGHT, MAP_WIDTH, pct } from "../lib/map-geometry";
-import { activeHotspotId, hotspotView, nameplatePosition, nextHotspotFocus, placeOfAgent, type HotspotFocus, type HotspotToken } from "../lib/map-hotspot";
+import { activeHotspotId, hotspotView, nameplatePosition, nextHotspotFocus, placeOfAgent, tokenColorClass, type HotspotFocus, type HotspotToken } from "../lib/map-hotspot";
 import type { MapSprite } from "../lib/map-sprites";
 import type { PresenceMap } from "../lib/use-presence";
 
@@ -139,12 +139,14 @@ function PresenceTokens({ rect, tokens, more, talking }: { rect: MapSprite["rect
 }
 
 /** A round portrait; the agent's initial when the portrait cannot load.
- *  Gold ring: the owner, or anyone in a common room. Parchment ring: a guest. */
+ *  The token's backing is the agent's own colour token, so a missing portrait
+ *  still reads as that agent. Gold ring: the owner, or anyone in a common
+ *  room. Parchment ring: a guest. */
 function Token({ token }: { token: HotspotToken }) {
   const [failed, setFailed] = useState(false);
   const ring = token.role === "guest" ? "border-castle-parchment" : "border-castle-lantern";
   return (
-    <span data-token={token.agentId} className={`-ml-2 flex size-10 items-center justify-center overflow-hidden rounded-full border-2 ${ring} bg-castle-panel font-serif text-base font-bold text-castle-parchment shadow-md`}>
+    <span data-token={token.agentId} className={`-ml-2 flex size-10 items-center justify-center overflow-hidden rounded-full border-2 ${ring} ${tokenColorClass(token.agentId)} font-serif text-base font-bold text-castle-parchment shadow-md`}>
       {failed ? (
         token.agentId.charAt(0).toUpperCase()
       ) : (

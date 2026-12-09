@@ -8,6 +8,11 @@ import { MapHotspotLayer } from "../../src/ui/features/castle/components/MapHots
 import { RegionLabels } from "../../src/ui/features/castle/components/RegionLabels";
 import { WestWingChambers } from "../../src/ui/features/castle/components/WestWingChambers";
 import { EastWingChambers } from "../../src/ui/features/castle/components/EastWingChambers";
+import { tokenColorClass } from "../../src/ui/features/castle/lib/map-hotspot";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const tailwindCss = readFileSync(join(import.meta.dir, "../../src/ui/styles/tailwind.css"), "utf8");
 
 const hall = COMMON_ROOM_SPRITES.find((s) => s.id === "hall")!;
 const bruno = WEST_WING_CHAMBERS.find((s) => s.id === "bruno")!;
@@ -192,4 +197,33 @@ describe("the three maps use the lantern hotspots", () => {
       expect(text).not.toMatch(EMOJI);
     });
   }
+});
+
+describe("a portrait token falls back to the agent's own colour", () => {
+  const html = renderToStaticMarkup(
+    <MapHotspotLayer
+      attr="data-chamber"
+      presence={{ chamber_bruno: ["bruno"], chamber_milo: ["milo", "sam"] }}
+      activities={{}}
+      items={WEST_WING_CHAMBERS.map((c) => ({ sprite: c, ownerId: c.id, placeIds: [`chamber_${c.id}`], onClick: () => {} }))}
+    />,
+  );
+  test("maps an agent to its @theme background token, and anyone else to the muted one", () => {
+    expect(tokenColorClass("bruno")).toBe("bg-bruno");
+    expect(tokenColorClass("kai")).toBe("bg-kai");
+    expect(tokenColorClass("jade")).toBe("bg-castle-muted");
+  });
+
+  test("every chamber owner has a colour token in tailwind.css", () => {
+    for (const c of [...WEST_WING_CHAMBERS, ...EAST_WING_CHAMBERS]) {
+      expect(tokenColorClass(c.id)).toBe(`bg-${c.id}`);
+      expect(tailwindCss).toContain(`--color-${c.id}:`);
+    }
+  });
+
+  test("a rendered token carries its agent's colour class, not the panel colour", () => {
+    for (const agentId of ["bruno", "milo", "sam"]) {
+      expect(html).toMatch(new RegExp(`data-token="${agentId}"[^>]*bg-${agentId}`));
+    }
+  });
 });

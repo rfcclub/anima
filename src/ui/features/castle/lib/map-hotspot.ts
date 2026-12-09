@@ -6,6 +6,21 @@ import type { PresenceMap } from "./use-presence";
 /** Tokens drawn beside a building before the rest collapse into "+N". */
 export const MAX_TOKENS = 3;
 
+/** Agents with a `--color-<id>` token in src/ui/styles/tailwind.css. A token
+ *  whose portrait fails to load shows its initial on this colour; an agent
+ *  with no token of its own falls back to the muted parchment. */
+const TOKEN_AGENTS = new Set([
+  "bruno", "eli", "cleo", "lena", "milo", "sam", "abel", "finn",
+  "gus", "hana", "nora", "pia", "rhea", "ivan", "dana", "kai",
+]);
+
+/** The Tailwind background class for an agent's portrait fallback: its own
+ *  `@theme` colour token, or the muted one when the agent has none. */
+export function tokenColorClass(agentId: string): string {
+  const id = agentId.toLowerCase();
+  return TOKEN_AGENTS.has(id) ? `bg-${id}` : "bg-castle-muted";
+}
+
 export interface HotspotToken {
   agentId: string;
   role: "owner" | "guest";
