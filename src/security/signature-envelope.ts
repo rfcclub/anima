@@ -98,7 +98,21 @@ export interface LegacyReadPolicy {
   id: string;
   /** Epoch ms; from this instant legacy artifacts are refused, with no fallback. */
   until: number;
-  read: (encoded: string) => boolean;
+  /**
+   * The trusted registry entry this adapter is bound to. The artifact is only
+   * accepted if that exact key is allowed, live and unrevoked, and `read` is
+   * handed that key's public material: a captured copy can never diverge from
+   * the key whose policy was checked.
+   */
+  kid: string;
+  /**
+   * Historical algorithm allowlist, one entry per legacy artifact kind. It is
+   * checked against both the compiled algorithms and `allowedAlgorithms`, and
+   * removing the `legacy` entry retires it with no fallback.
+   */
+  alg: SignatureAlgorithm;
+  /** Verifies the artifact with the policy-supplied public key. */
+  read: (encoded: string, trustedPublicKey: string) => boolean;
 }
 
 export interface SignaturePolicy {
@@ -107,8 +121,18 @@ export interface SignaturePolicy {
   purpose: string;
   issuer: string;
   now: number;
+  /**
+   * Freshness can only be established by {@link acceptEnvelope}, which claims
+   * the scoped nonce atomically *after* the signature verifies. A policy that
+   * requires freshness cannot be satisfied by inspection alone.
+   */
   requireFreshness?: boolean;
-  replayGuard?: (nonce: string) => boolean;
+  /**
+   * Atomic, fail-closed replay claim. Returns `true` only when this call
+   * claimed `scope` for the first time; `false` (or a throw) means it was
+   * already claimed. It runs only for a cryptographically verified envelope.
+   */
+  claimNonce?: (scope: string) => boolean;
   maxAgeMs?: number;
   clockSkewMs?: number;
   legacy?: LegacyReadPolicy;
@@ -227,8 +251,7 @@ function validatePolicy(policy: unknown): SignaturePolicy | null {
   if (typeof p.issuer !== 'string' || p.issuer === '') return null;
   if (typeof p.now !== 'number' || !Number.isSafeInteger(p.now)) return null;
   if (p.requireFreshness !== undefined && typeof p.requireFreshness !== 'boolean') return null;
-  if (p.requireFreshness === true && typeof p.replayGuard !== 'function') return null;
-  if (p.replayGuard !== undefined && typeof p.replayGuard !== 'function') return null;
+  if (p.claimNonce !== undefined && typeof p.claimNonce !== 'function') return null;
   if (p.maxAgeMs !== undefined && (typeof p.maxAgeMs !== 'number' || !Number.isSafeInteger(p.maxAgeMs) || p.maxAgeMs < 1)) return null;
   if (p.clockSkewMs !== undefined && (typeof p.clockSkewMs !== 'number' || !Number.isSafeInteger(p.clockSkewMs) || p.clockSkewMs < 0)) return null;
   if (p.maxEnvelopeBytes !== undefined && (typeof p.maxEnvelopeBytes !== 'number' || !Number.isSafeInteger(p.maxEnvelopeBytes) || p.maxEnvelopeBytes < 1)) return null;
@@ -237,6 +260,8 @@ function validatePolicy(policy: unknown): SignaturePolicy | null {
     if (!isPlainObject(l)) return null;
     if (typeof l.id !== 'string' || l.id === '') return null;
     if (typeof l.until !== 'number' || !Number.isSafeInteger(l.until)) return null;
+    if (typeof l.kid !== 'string' || l.kid === '') return null;
+    if (typeof l.alg !== 'string') return null;
     if (typeof l.read !== 'function') return null;
   }
   const kids = new Set<string>();
@@ -306,17 +331,33 @@ function envelopeShape(e: Record<string, unknown>): RefusalReason | null {
   return null;
 }
 
-export function inspectEnvelope(encoded: unknown, policy: unknown): EnvelopeInspection {
-  const p = validatePolicy(policy);
-  if (!p) return refused('policy_invalid');
+interface CheckedEnvelope {
+  p: SignaturePolicy;
+  encoded: string;
+  e: Record<string, unknown>;
+  trusted: TrustedSigningKey;
+  payloadCanonical: string;
+  keyMaterial: Buffer;
+}
 
-  if (typeof encoded !== 'string') return refused('format');
+/**
+ * Cryptographic inspection shared by both entry points. Returns either a
+ * refusal or the verified envelope material plus the parsed wire fields, so an
+ * acceptance wrapper can still read the claimed nonce.
+ */
+function checkEnvelope(encoded: unknown, policy: unknown, claimFreshness: boolean):
+  | { kind: 'refused'; refusal: RefusedInspection }
+  | { kind: 'checked'; checked: CheckedEnvelope } {
+  const p = validatePolicy(policy);
+  if (!p) return { kind: 'refused', refusal: refused('policy_invalid') };
+
+  if (typeof encoded !== 'string') return { kind: 'refused', refusal: refused('format') };
   const limit = p.maxEnvelopeBytes ?? LIMIT_DEFAULT;
-  if (encoded.length > limit || Buffer.byteLength(encoded, 'utf8') > limit) return refused('limit');
-  if (!/^[\x00-\x7f]*$/.test(encoded)) return refused('format');
+  if (encoded.length > limit || Buffer.byteLength(encoded, 'utf8') > limit) return { kind: 'refused', refusal: refused('limit') };
+  if (!/^[\x00-\x7f]*$/.test(encoded)) return { kind: 'refused', refusal: refused('format') };
 
   // A broken JSON document is not an envelope and is never a legacy candidate.
-  if (encoded === '') return refused('format');
+  if (encoded === '') return { kind: 'refused', refusal: refused('format') };
 
   let parsed: unknown;
   let parsedOk = false;
@@ -326,92 +367,149 @@ export function inspectEnvelope(encoded: unknown, policy: unknown): EnvelopeInsp
   // a legacy artifact when a legacy reader is explicitly configured; otherwise it
   // is a format refusal. Envelope-shaped objects never take this path.
   if (!parsedOk || !isPlainObject(parsed)) {
-    if (p.legacy === undefined) return refused('format');
-    return inspectLegacy(encoded, p);
+    if (p.legacy === undefined) return { kind: 'refused', refusal: refused('format') };
+    return { kind: 'refused', refusal: inspectLegacy(encoded, p) };
   }
-  if (JSON.stringify(parsed) !== encoded) return refused('format');
+  // The wire form must be exactly the canonical encoding, byte for byte. This is
+  // the same bounded encoder the writer used, so numeric-looking member names
+  // cannot be signed in one order and rejected in another.
+  if (canonicalizeJson(parsed) !== encoded) return { kind: 'refused', refusal: refused('format') };
 
   const e = parsed;
 
   // Version gate: unknown or missing versions fail closed, never fall back.
-  if (!('v' in e)) return refused('format');
-  if (e.v !== SCHEMA_VERSION) return refused('unsupported_version');
+  if (!('v' in e)) return { kind: 'refused', refusal: refused('format') };
+  if (e.v !== SCHEMA_VERSION) return { kind: 'refused', refusal: refused('unsupported_version') };
 
-  if (envelopeShape(e) !== null) return refused('format');
+  if (envelopeShape(e) !== null) return { kind: 'refused', refusal: refused('format') };
 
   if (typeof e.alg !== 'string' || !KNOWN_ALGORITHMS.includes(e.alg as SignatureAlgorithm)) {
-    return refused('unsupported_algorithm');
+    return { kind: 'refused', refusal: refused('unsupported_algorithm') };
   }
-  if (!p.allowedAlgorithms.includes(e.alg as SignatureAlgorithm)) return refused('unsupported_algorithm');
+  if (!p.allowedAlgorithms.includes(e.alg as SignatureAlgorithm)) {
+    return { kind: 'refused', refusal: refused('unsupported_algorithm') };
+  }
 
-  if (typeof e.kid !== 'string' || e.kid === '') return refused('unknown_key');
-  if (typeof e.purpose !== 'string' || e.purpose === '') return refused('format');
-  if (typeof e.iss !== 'string' || e.iss === '') return refused('format');
-  if (typeof e.nonce !== 'string' || e.nonce === '') return refused('format');
-  if (typeof e.iat !== 'number' || !Number.isSafeInteger(e.iat) || e.iat < 0) return refused('format');
-  if (typeof e.exp !== 'number' || !Number.isSafeInteger(e.exp) || e.exp < 0) return refused('format');
-  if (e.iat >= e.exp) return refused('format');
+  if (typeof e.kid !== 'string' || e.kid === '') return { kind: 'refused', refusal: refused('unknown_key') };
+  if (typeof e.purpose !== 'string' || e.purpose === '') return { kind: 'refused', refusal: refused('format') };
+  if (typeof e.iss !== 'string' || e.iss === '') return { kind: 'refused', refusal: refused('format') };
+  if (typeof e.nonce !== 'string' || e.nonce === '') return { kind: 'refused', refusal: refused('format') };
+  if (typeof e.iat !== 'number' || !Number.isSafeInteger(e.iat) || e.iat < 0) return { kind: 'refused', refusal: refused('format') };
+  if (typeof e.exp !== 'number' || !Number.isSafeInteger(e.exp) || e.exp < 0) return { kind: 'refused', refusal: refused('format') };
+  if (e.iat >= e.exp) return { kind: 'refused', refusal: refused('format') };
 
   const trusted = p.keys.find(k => k.kid === e.kid);
-  if (!trusted) return refused('unknown_key');
+  if (!trusted) return { kind: 'refused', refusal: refused('unknown_key') };
 
   // Trusted policy binding: envelope metadata is checked against policy, not trusted from it.
   // Policy decides purpose and issuer; the key must then agree with both.
-  if (p.purpose !== e.purpose) return refused('purpose_mismatch');
-  if (p.issuer !== e.iss) return refused('issuer_mismatch');
-  if (trusted.alg !== e.alg) return refused('key_alg_mismatch');
-  if (trusted.purpose !== e.purpose) return refused('key_purpose_mismatch');
-  if (trusted.issuer !== e.iss) return refused('key_issuer_mismatch');
+  if (p.purpose !== e.purpose) return { kind: 'refused', refusal: refused('purpose_mismatch') };
+  if (p.issuer !== e.iss) return { kind: 'refused', refusal: refused('issuer_mismatch') };
+  if (trusted.alg !== e.alg) return { kind: 'refused', refusal: refused('key_alg_mismatch') };
+  if (trusted.purpose !== e.purpose) return { kind: 'refused', refusal: refused('key_purpose_mismatch') };
+  if (trusted.issuer !== e.iss) return { kind: 'refused', refusal: refused('key_issuer_mismatch') };
 
   // Revocation is monotonic: a key marked revoked never verifies again.
-  if (trusted.revokedAt !== undefined) return refused('key_revoked');
+  if (trusted.revokedAt !== undefined) return { kind: 'refused', refusal: refused('key_revoked') };
 
   const skew = p.clockSkewMs ?? 0;
   const now = p.now;
-  if (now < trusted.notBefore - skew) return refused('key_not_yet_valid');
+  if (now < trusted.notBefore - skew) return { kind: 'refused', refusal: refused('key_not_yet_valid') };
   // The trusted window is half-open: a key stops verifying at notAfter.
-  if (now >= trusted.notAfter + skew) return refused('key_expired');
-  if (now < e.iat - skew) return refused('not_yet_valid');
-  if (now > e.exp + skew) return refused('expired');
+  if (now >= trusted.notAfter + skew) return { kind: 'refused', refusal: refused('key_expired') };
+  if (now < e.iat - skew) return { kind: 'refused', refusal: refused('not_yet_valid') };
+  if (now > e.exp + skew) return { kind: 'refused', refusal: refused('expired') };
 
-  if (p.maxAgeMs !== undefined && now - e.iat > p.maxAgeMs) return refused('stale');
-  if (p.requireFreshness === true) {
-    if (p.replayGuard!(e.nonce)) return refused('replayed');
+  if (p.maxAgeMs !== undefined && now - e.iat > p.maxAgeMs) return { kind: 'refused', refusal: refused('stale') };
+
+  // Freshness is never decided here: a read-only check cannot guarantee a single
+  // acceptance, and a consuming claim on unauthenticated bytes would burn nonces.
+  if (p.requireFreshness === true && !claimFreshness) {
+    return { kind: 'refused', refusal: refused('freshness_unsupported') };
   }
 
   const bytes = keyBytes(trusted.publicKey);
-  if (!bytes || smallOrder(bytes)) return refused('key_invalid');
+  if (!bytes || smallOrder(bytes)) return { kind: 'refused', refusal: refused('key_invalid') };
   const spki = makeSpki(trusted.alg, bytes);
-  if (!spki) return refused('key_alg_mismatch');
+  if (!spki) return { kind: 'refused', refusal: refused('key_alg_mismatch') };
 
   const signature = signatureBytes(e.sig);
-  if (!signature) return refused('signature_invalid');
+  if (!signature) return { kind: 'refused', refusal: refused('signature_invalid') };
 
   const unsigned: Record<string, unknown> = { ...e };
   delete unsigned['sig'];
   const canonical = canonicalizeJson(unsigned);
-  if (canonical === null) return refused('format');
+  if (canonical === null) return { kind: 'refused', refusal: refused('format') };
 
   try {
     const key = createPublicKey({ key: spki, type: 'spki', format: 'der' });
     if (!verify(null, Buffer.from(SIGNING_DOMAIN + canonical, 'utf8'), key, signature)) {
-      return refused('signature_invalid');
+      return { kind: 'refused', refusal: refused('signature_invalid') };
     }
   } catch {
-    return refused('crypto_failed');
+    return { kind: 'refused', refusal: refused('crypto_failed') };
   }
 
+  const payloadCanonical = canonicalizeJson(e.payload);
+  if (payloadCanonical === null) return { kind: 'refused', refusal: refused('format') };
+
+  return { kind: 'checked', checked: { p, encoded, e, trusted, payloadCanonical, keyMaterial: bytes } };
+}
+
+function verifiedEnvelope(c: CheckedEnvelope, replayed: boolean): VerifiedInspection {
+  const unproven = ['authorization', 'issuer', 'custody', 'revocation'];
+  if (!replayed) unproven.push('replay');
   return verified({
     schemaVersion: SCHEMA_VERSION,
-    alg: e.alg,
-    kid: e.kid,
-    purpose: e.purpose,
+    alg: c.trusted.alg,
+    kid: c.trusted.kid,
+    purpose: c.trusted.purpose,
     legacy: false,
-    unproven: ['authorization', 'issuer', 'custody', 'revocation', 'replay'],
-    envelopeSha256: sha256(encoded),
-    payloadSha256: sha256(SIGNING_DOMAIN + canonical),
-    publicKeySha256: sha256(bytes),
+    unproven,
+    envelopeSha256: sha256(c.encoded),
+    // The canonical payload alone, so a re-signed or migrated envelope can be
+    // checked against the payload it carries rather than against its metadata.
+    payloadSha256: sha256(c.payloadCanonical),
+    publicKeySha256: sha256(c.keyMaterial),
   });
+}
+
+/**
+ * Cryptographic inspection only. It reports whether the bytes carry a valid
+ * signature under trusted policy; it does not claim the nonce, so a policy that
+ * requires freshness refuses here with `freshness_unsupported` and the caller
+ * must use {@link acceptEnvelope}.
+ */
+export function inspectEnvelope(encoded: unknown, policy: unknown): EnvelopeInspection {
+  const result = checkEnvelope(encoded, policy, false);
+  if (result.kind === 'refused') return result.refusal;
+  return verifiedEnvelope(result.checked, false);
+}
+
+/** Scope claimed by acceptance, so a nonce is only ever reusable in its own context. */
+export function replayScope(policy: SignaturePolicy, kid: string, nonce: string): string {
+  return [policy.purpose, policy.issuer, kid, nonce].join('\n');
+}
+
+/**
+ * Acceptance: cryptographic inspection followed by an atomic, fail-closed claim
+ * of the scoped nonce. The claim runs only after the signature verifies, and a
+ * guard that throws, returns false or is missing refuses. There is no
+ * read-only freshness mode.
+ */
+export function acceptEnvelope(encoded: unknown, policy: unknown): EnvelopeInspection {
+  const result = checkEnvelope(encoded, policy, true);
+  if (result.kind === 'refused') return result.refusal;
+  const c = result.checked;
+  // Without a freshness requirement there is nothing to claim; acceptance is the
+  // verified inspection plus, when required, the atomic claim below.
+  if (c.p.requireFreshness !== true) return verifiedEnvelope(c, false);
+  const claim = c.p.claimNonce;
+  if (typeof claim !== 'function') return refused('policy_invalid');
+  let claimed = false;
+  try { claimed = claim(replayScope(c.p, c.trusted.kid, c.e.nonce as string)) === true; } catch { return refused('replayed'); }
+  if (!claimed) return refused('replayed');
+  return verifiedEnvelope(c, true);
 }
 
 /** Explicit legacy read path. Only reachable from policy, only inside its window. */
@@ -420,32 +518,47 @@ function inspectLegacy(encoded: string, p: SignaturePolicy): EnvelopeInspection 
   if (!legacy) return refused('legacy_disabled');
   if (p.now >= legacy.until) return refused('legacy_disabled');
 
+  // The adapter is bound to one named trusted registry entry. Its algorithm must
+  // still be an explicitly live historical algorithm, and the very key whose
+  // validity, revocation and bindings were checked is the key handed to the reader.
+  if (!KNOWN_ALGORITHMS.includes(legacy.alg)) return refused('unsupported_algorithm');
+  if (!p.allowedAlgorithms.includes(legacy.alg)) return refused('unsupported_algorithm');
+
+  const trusted = p.keys.find(k => k.kid === legacy.kid);
+  if (!trusted) return refused('unknown_key');
+  if (trusted.alg !== legacy.alg) return refused('key_alg_mismatch');
+  if (trusted.purpose !== p.purpose) return refused('key_purpose_mismatch');
+  if (trusted.issuer !== p.issuer) return refused('key_issuer_mismatch');
+
   // Revocation is monotonic and outranks the legacy window: a legacy artifact is
-  // never accepted on the strength of keys the trusted policy has withdrawn.
-  const usable = p.keys.filter(k => k.purpose === p.purpose && k.issuer === p.issuer);
-  if (usable.length === 0) return refused('legacy_invalid');
-  if (usable.every(k => k.revokedAt !== undefined)) return refused('key_revoked');
+  // never accepted on the strength of a key the trusted policy has withdrawn.
+  if (trusted.revokedAt !== undefined) return refused('key_revoked');
+
   const skew = p.clockSkewMs ?? 0;
-  const live = usable.filter(k => k.revokedAt === undefined
-    && p.now >= k.notBefore - skew && p.now < k.notAfter + skew);
-  if (live.length === 0) return refused('key_expired');
+  if (p.now < trusted.notBefore - skew) return refused('key_not_yet_valid');
+  if (p.now >= trusted.notAfter + skew) return refused('key_expired');
 
   // A legacy artifact cannot prove freshness, so a freshness requirement cannot be met.
   if (p.requireFreshness === true) return refused('freshness_unsupported');
 
+  const bytes = keyBytes(trusted.publicKey);
+  if (!bytes || smallOrder(bytes)) return refused('key_invalid');
+
   let ok = false;
-  try { ok = legacy.read(encoded) === true; } catch { return refused('legacy_invalid'); }
+  try { ok = legacy.read(encoded, trusted.publicKey) === true; } catch { return refused('legacy_invalid'); }
   if (!ok) return refused('legacy_invalid');
 
   return verified({
     schemaVersion: legacy.id,
-    alg: 'ed25519',
-    kid: 'legacy',
-    purpose: p.purpose,
+    alg: legacy.alg,
+    kid: trusted.kid,
+    purpose: trusted.purpose,
     legacy: true,
     unproven: ['authorization', 'issuer', 'custody', 'revocation', 'replay', 'freshness'],
     envelopeSha256: sha256(encoded),
+    // The legacy adapter's own signed bytes are not exposed as a payload digest:
+    // a receipt is a whole artifact, so its digest is the artifact digest.
     payloadSha256: sha256(encoded),
-    publicKeySha256: sha256(''),
+    publicKeySha256: sha256(bytes),
   });
 }

@@ -2,7 +2,8 @@ import { describe, test, expect } from 'bun:test';
 import { generateKeyPairSync, sign, createHash, type KeyObject } from 'node:crypto';
 import {
   SCHEMA_VERSION, SIGNING_DOMAIN, canonicalizeJson, signEnvelope,
-  inspectEnvelope, type EnvelopeInspection, type SignaturePolicy, type TrustedSigningKey,
+  inspectEnvelope, acceptEnvelope, replayScope,
+  type EnvelopeInspection, type SignaturePolicy, type TrustedSigningKey,
 } from '../../src/security/signature-envelope';
 
 const pair = generateKeyPairSync('ed25519');
@@ -70,6 +71,23 @@ describe('SE-1 deterministic canonicalization', () => {
   });
   test('null-prototype objects canonicalize like plain objects', () => {
     expect(canonicalizeJson(Object.assign(Object.create(null), { b: 1, a: 2 }))).toBe('{"a":2,"b":1}');
+    expect(canonicalizeJson(Object.assign(Object.create(null), { b: 1 }))).toBe('{"b":1}');
+    const numericKeys = Object.assign(Object.create(null), { b: 1, 10: 2, 2: 3 });
+    expect(canonicalizeJson(numericKeys)).toBe('{"10":2,"2":3,"b":1}');
+  });
+  test('integer-like member names are signed and read in the same order', () => {
+    const payload = { b: 1, 10: 2, 2: 3 };
+    const encoded = signed({ payload });
+    // Both sides use the bounded canonical encoder, so the wire bytes round-trip.
+    expect(encoded).toBe(canonicalizeJson(JSON.parse(encoded))!);
+    verified(inspect(encoded));
+    expect(JSON.parse(encoded).payload).toEqual(payload);
+  });
+  test('integer-like member names in the envelope fields are refused', () => {
+    // A member named "2" cannot be an envelope field, so the shape check refuses it
+    // after canonicalization rather than accepting whichever order JSON produced.
+    const envelope = JSON.parse(signed());
+    refused(inspect(canonicalizeJson({ ...envelope, 2: 'x' })!), 'format');
   });
 });
 
@@ -88,6 +106,17 @@ describe('SE-2 versioned envelope binds its metadata', () => {
     expect(v.publicKeySha256).toBe(digest(rawKey(pair.publicKey)));
     expect(v.unproven).toEqual(['authorization', 'issuer', 'custody', 'revocation', 'replay']);
     expect(v.unproven.length).toBeGreaterThan(0);
+  });
+  test('payloadSha256 identifies the canonical payload across re-signing', () => {
+    const first = inspect(signed({ nonce: 'nonce-1' }));
+    const second = inspect(signed({ nonce: 'nonce-2' }));
+    if (first.kind !== 'verified' || second.kind !== 'verified') throw Error('fixture');
+    expect(first.payloadSha256).toBe(second.payloadSha256);
+    expect(first.envelopeSha256).not.toBe(second.envelopeSha256);
+    expect(first.payloadSha256).toBe(digest(canonicalizeJson({ repoId: '123', issueId: '456', decision: 'approve-enhancement' })!));
+    const changed = inspect(signed({ payload: { repoId: '123' } }));
+    if (changed.kind !== 'verified') throw Error('fixture');
+    expect(changed.payloadSha256).not.toBe(first.payloadSha256);
   });
   test('the wire form is canonical JSON and the signing domain is separate from the payload', () => {
     const encoded = signed();
@@ -201,6 +230,20 @@ describe('SE-5 tampered metadata and payload', () => {
     const b = JSON.parse(signed({ nonce: 'nonce-2', payload: { a: 2 } }));
     refused(inspect(JSON.stringify({ ...b, payload: a.payload })), 'signature_invalid');
   });
+  test('payloadSha256 identifies the payload alone, across re-signing and metadata', () => {
+    const payload = { repoId: '123', issueId: '456', decision: 'approve-enhancement' };
+    const first = inspect(signed({ payload }));
+    const second = inspect(signed({ payload, nonce: 'nonce-9', issuedAt: NOW - 2000 }));
+    if (first.kind !== 'verified' || second.kind !== 'verified') throw Error('fixture');
+    // Same payload, different metadata and signature: the payload digest is stable.
+    expect(first.payloadSha256).toBe(second.payloadSha256);
+    expect(first.payloadSha256).toBe(digest(canonicalizeJson(payload)!));
+    expect(first.envelopeSha256).not.toBe(second.envelopeSha256);
+    // A different payload has a different digest.
+    const other = inspect(signed({ payload: { ...payload, decision: 'classify-bug' } }));
+    if (other.kind !== 'verified') throw Error('fixture');
+    expect(other.payloadSha256).not.toBe(first.payloadSha256);
+  });
 });
 
 describe('SE-6 version policy and malformed input', () => {
@@ -255,24 +298,54 @@ describe('SE-7 revocation, validity and freshness', () => {
     expect(() => inspect(signed(), policy({ clockSkewMs: -1 }))).not.toThrow();
     refused(inspect(signed(), policy({ clockSkewMs: -1 })), 'policy_invalid');
   });
-  test('freshness requires a replay guard and the guard refuses a replayed nonce', () => {
+  test('inspection alone cannot claim freshness', () => {
     const seen = new Set<string>();
     const guarded = (over: Partial<SignaturePolicy> = {}) => policy({
-      requireFreshness: true, replayGuard: (nonce: string) => seen.has(nonce), ...over,
+      requireFreshness: true, claimNonce: (scope: string) => !seen.has(scope) && Boolean(seen.add(scope)), ...over,
     });
-    verified(inspect(signed(), guarded()));
-    seen.add('nonce-1');
-    refused(inspect(signed(), guarded()), 'replayed');
-    refused(inspect(signed({ nonce: 'nonce-2' }), policy({ requireFreshness: true })), 'policy_invalid');
-    refused(inspect(signed({ nonce: 'nonce-2', expiresAt: NOW + 3_600_000 }), guarded({ maxAgeMs: 500 })), 'stale');
-    verified(inspect(signed({ nonce: 'nonce-4' }), guarded({ maxAgeMs: 5000 })));
-    refused(inspect(signed({ nonce: 'nonce-3' }), guarded({ maxAgeMs: 0 })), 'policy_invalid');
+    refused(inspect(signed(), guarded()), 'freshness_unsupported');
+    // A read-only inspection never consumes the nonce: acceptance still succeeds.
+    verified(acceptEnvelope(signed(), guarded()));
+  });
+  test('acceptance claims the scoped nonce atomically, after the signature verifies', () => {
+    const seen = new Set<string>();
+    const guarded = (over: Partial<SignaturePolicy> = {}) => policy({
+      requireFreshness: true, claimNonce: (scope: string) => !seen.has(scope) && Boolean(seen.add(scope)), ...over,
+    });
+    verified(acceptEnvelope(signed(), guarded()));
+    refused(acceptEnvelope(signed(), guarded()), 'replayed');
+    expect(seen).toEqual(new Set([replayScope(policy(), 'key-1', 'nonce-1')]));
+  });
+  test('acceptance never claims a nonce for unauthenticated bytes', () => {
+    const seen = new Set<string>();
+    const guarded = policy({ requireFreshness: true,
+      claimNonce: (scope: string) => !seen.has(scope) && Boolean(seen.add(scope)) });
+    refused(acceptEnvelope(signed({}, other.privateKey), guarded), 'signature_invalid');
+    const envelope = JSON.parse(signed());
+    refused(acceptEnvelope(JSON.stringify({ ...envelope, payload: { a: 2 } }), guarded), 'signature_invalid');
+    expect(seen.size).toBe(0);
+  });
+  test('a claim guard that throws, refuses or is missing fails closed', () => {
+    refused(acceptEnvelope(signed(), policy({ requireFreshness: true })), 'policy_invalid');
+    refused(acceptEnvelope(signed(), policy({ requireFreshness: true, claimNonce: () => false })), 'replayed');
+    refused(acceptEnvelope(signed(), policy({ requireFreshness: true, claimNonce: () => { throw new Error('x'); } })), 'replayed');
+    // Acceptance without a freshness requirement does not claim anything.
+    verified(acceptEnvelope(signed(), policy()));
+  });
+  test('age limits still apply to acceptance', () => {
+    const guarded = (over: Partial<SignaturePolicy> = {}) => policy({ requireFreshness: true,
+      claimNonce: () => true, ...over });
+    refused(acceptEnvelope(signed({ nonce: 'nonce-2', expiresAt: NOW + 3_600_000 }), guarded({ maxAgeMs: 500 })), 'stale');
+    verified(acceptEnvelope(signed({ nonce: 'nonce-4' }), guarded({ maxAgeMs: 5000 })));
+    refused(acceptEnvelope(signed({ nonce: 'nonce-3' }), guarded({ maxAgeMs: 0 })), 'policy_invalid');
   });
 });
 
 describe('SE-8 legacy read policy and migration window', () => {
   const legacy = (over: Record<string, unknown> = {}) => ({
-    id: 'issue-receipt/v1', until: NOW + 86_400_000, read: (encoded: string) => encoded === 'LEGACY-OK', ...over,
+    id: 'issue-receipt/v1', until: NOW + 86_400_000, kid: 'key-1', alg: 'ed25519',
+    read: (encoded: string, trustedPublicKey: string) => encoded === 'LEGACY-OK' && trustedPublicKey === publicKey,
+    ...over,
   });
   const legacyPolicy = (over: Partial<SignaturePolicy> & { legacy?: unknown } = {}) =>
     policy({ legacy: legacy() as never, ...over } as never);
@@ -297,7 +370,7 @@ describe('SE-8 legacy read policy and migration window', () => {
     refused(inspect('LEGACY-BAD', legacyPolicy()), 'legacy_invalid');
   });
   test('freshness cannot be established from a legacy artifact', () => {
-    refused(inspect('LEGACY-OK', legacyPolicy({ requireFreshness: true, replayGuard: () => false })), 'freshness_unsupported');
+    refused(inspect('LEGACY-OK', legacyPolicy({ requireFreshness: true, claimNonce: () => true })), 'freshness_unsupported');
   });
   test('no silent downgrade: a malformed envelope is never handed to the legacy reader', () => {
     let calls = 0;
@@ -311,6 +384,18 @@ describe('SE-8 legacy read policy and migration window', () => {
   test('policy cannot enable legacy without a bounded window', () => {
     refused(inspect('LEGACY-OK', policy({ legacy: legacy({ until: undefined }) as never })), 'policy_invalid');
     refused(inspect('LEGACY-OK', policy({ legacy: legacy({ id: '' }) as never })), 'policy_invalid');
+  });
+  test('a legacy adapter must name a trusted key and a compiled algorithm', () => {
+    for (const over of [{ kid: '' }, { kid: 'key-9' }, { alg: 'rsa' }, { alg: 'ed25519', kid: 'key-1', read: 'x' }]) {
+      const v = inspect('LEGACY-OK', policy({ legacy: legacy(over) as never }));
+      expect(v.kind).toBe('refused');
+    }
+  });
+  test('the reader is handed the policy key, not a captured copy', () => {
+    let handed: string | undefined;
+    const p = legacyPolicy({ legacy: legacy({ read: (_e: string, k: string) => { handed = k; return true; } }) });
+    verified(inspect('LEGACY-OK', p));
+    expect(handed).toBe(publicKey);
   });
 });
 

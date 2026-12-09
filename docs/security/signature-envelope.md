@@ -58,6 +58,12 @@ The wire form is canonical JSON with exactly these fields:
 Anything else returns `null` and is refused rather than normalized. A signer
 that cannot produce a canonical envelope returns `null` instead of throwing.
 
+The reader compares the wire bytes against the *same* bounded encoder the
+writer used, so a supported payload cannot be signed in one member order and
+refused in another. Integer-like member names (`"2"`, `"10"`) are the sharp
+case: JavaScript enumerates them numerically, so `JSON.stringify` would not
+reproduce the canonical order. Round-trip tests include such payloads (SE-1).
+
 Test vectors live in `__tests__/security/signature-envelope.test.ts` (SE-1).
 
 ## Trusted policy
@@ -72,14 +78,34 @@ refusal (`policy_invalid`), never a default.
 Checks run in this order: policy validity → size and ASCII bounds → canonical
 parse → schema version → algorithm (known **and** allowed) → shape → key
 lookup → policy binding (purpose, issuer) → key binding (alg, purpose, issuer)
-→ revocation → validity windows and clock skew → age → replay → key material
-(32 raw bytes, small-order rejected) → signature bytes → signature.
+→ revocation → validity windows and clock skew → age → key material (32 raw
+bytes, small-order rejected) → signature bytes → signature. Freshness is *not*
+decided by inspection: see below.
 
 Fail-closed cases covered by tests: algorithm confusion and unknown algorithms
 (SE-3), key substitution and duplicate key ids (SE-4), tampered metadata and
 payload (SE-5), unknown versions and malformed/oversized input (SE-6),
 revoked/expired/not-yet-valid keys, expired/future envelopes and replay
 (SE-7).
+
+## Inspection versus acceptance
+
+Two entry points share the same cryptographic checks:
+
+- `inspectEnvelope()` is a read-only inspection. It answers "do these bytes
+  carry a valid signature under trusted policy?" and never consumes state. A
+  policy that requires freshness refuses here with `freshness_unsupported`.
+- `acceptEnvelope()` is the acceptance API. After the signature verifies it
+  makes a single atomic, fail-closed claim of the scoped nonce through
+  `claimNonce(scope)`, where the scope is
+  `purpose \n issuer \n kid \n nonce` (see `replayScope`). A guard that
+  returns `false`, throws or is missing refuses with `replayed` /
+  `policy_invalid`. The claim runs **only** for a cryptographically verified
+  envelope, so unauthenticated bytes can never burn a nonce. There is no
+  read-only freshness mode, and a nonce is never reusable outside its scope.
+
+`acceptEnvelope()` still reports `authorization: 'unproven'`: accepting that a
+fresh, validly signed envelope arrived is not a grant of authority.
 
 ## Signature validity is not authorization
 
@@ -89,6 +115,11 @@ establish (`authorization`, `issuer`, `custody`, `revocation`, `replay`). A
 verified envelope exposes digests and identity metadata only; it never exposes
 the signed payload as a decision and never carries an `approved` flag.
 
+`payloadSha256` is the SHA-256 of the *canonical payload bytes* only, so the
+same payload can be recognised across re-signing and migration. Envelope
+metadata is covered by `envelopeSha256` (the whole wire document) and by the
+signature itself.
+
 This preserves the existing issue-signature semantics: a signature match shows
 that a key signed those bytes. It does not establish who controls the key, does
 not grant review or work authority, and does not permit an automatic merge.
@@ -97,17 +128,38 @@ Those remain separate, explicit decisions (see `docs/merge-standard.md`).
 ## Legacy read policy and migration window
 
 Artifacts created before the envelope keep verifying through an **explicit**
-`LegacyReadPolicy`: an id, a mandatory `until` epoch-ms bound, and a reader
-that must return `true`. It is only consulted when the document is not a JSON
-object (so a real envelope can never fall back), only while `now < until`, and
-only if the trusted policy still has a live, unrevoked key for its purpose and
-issuer. Legacy results are marked `legacy: true` and add `freshness` to the
-unproven list; freshness requirements cannot be satisfied from a legacy
-artifact at all (`freshness_unsupported`).
+`LegacyReadPolicy`: an id, a mandatory `until` epoch-ms bound, the `kid` of the
+trusted registry entry it is bound to, an explicit historical `alg` allowlist,
+and a reader that must return `true`. It is only consulted when the document is
+not a JSON object (so a real envelope can never fall back) and only while
+`now < until`.
+
+The adapter is bound to *one* registry entry, not to a captured copy of a key:
+
+- the named `kid` must exist in trusted policy — otherwise `unknown_key`;
+- its `alg` must equal the adapter's historical algorithm, and that algorithm
+  must still be compiled **and** still listed in `allowedAlgorithms` —
+  otherwise `unsupported_algorithm` / `key_alg_mismatch`. Removing either
+  retires the legacy path with no fallback;
+- its purpose and issuer must match trusted policy;
+- it must be unrevoked (`key_revoked`) and inside its validity window
+  (`key_not_yet_valid` / `key_expired`);
+- the reader is then handed *that entry's* public key
+  (`read(encoded, trustedPublicKey)`), so verification always uses the key whose
+  policy was checked. A sibling live key for the same purpose can never launder
+  a receipt signed by a revoked or different key.
+
+Legacy results report the bound `kid` and add `freshness` to the unproven list;
+freshness requirements cannot be satisfied from a legacy artifact at all
+(`freshness_unsupported`). Because a legacy artifact has no separate payload,
+its `payloadSha256` is the whole artifact digest — it is *not* comparable with
+an envelope's payload digest.
 
 `issueReceiptLegacyPolicy()` in `src/security/issue-receipt-legacy.ts` is the
-concrete wrapper for the existing `anima-issue-authority/v1` receipt. It reads,
-it never re-signs, and it never rewrites a stored receipt.
+concrete wrapper for the existing `anima-issue-authority/v1` receipt. It names
+the trusted `kid` instead of capturing key bytes, reads, never re-signs and
+never rewrites a stored receipt. Its `id` is validated at construction: an empty
+or non-string id throws immediately rather than deferring to `policy_invalid`.
 
 ## Rollback policy
 
@@ -119,8 +171,12 @@ it never re-signs, and it never rewrites a stored receipt.
   policy, and an unknown identifier is refused before any key material is
   touched. Removing an algorithm from the policy is sufficient to retire it.
 - Revocation is monotonic. `revokedAt` is honoured regardless of the current
-  time, so a key marked revoked never verifies again, and a legacy artifact can
-  never outlive the revocation of the keys it depended on.
+  time, so a key marked revoked never verifies again, and a legacy artifact is
+  bound to the exact key it verifies with, so it can never outlive that key's
+  revocation or be accepted because a different key is still live.
+- Retiring an algorithm from `allowedAlgorithms` (or from
+  `KNOWN_ALGORITHMS`) disables both new envelopes and legacy adapters that name
+  it. Nothing in an envelope, and nothing a model produces, can re-enable it.
 - Retiring a legacy artifact is done by letting its `until` pass and removing
   the `legacy` entry from policy. Both refusals (`legacy_disabled`,
   `legacy_invalid`) fail closed and are not retried with looser rules.

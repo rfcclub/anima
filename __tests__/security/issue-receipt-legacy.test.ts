@@ -32,7 +32,7 @@ function policy(over: Partial<SignaturePolicy> = {}): SignaturePolicy {
   return { allowedAlgorithms: ['ed25519'], keys: [{ kid: 'key-1', alg: 'ed25519', purpose: 'issue-authority',
       issuer: 'operator-1', publicKey, notBefore: NOW - 86_400_000, notAfter: NOW + 86_400_000 }],
     purpose: 'issue-authority', issuer: 'operator-1', now: NOW, requireFreshness: false,
-    legacy: issueReceiptLegacyPolicy({ until: NOW + 86_400_000, publicKey, subject: subject() }), ...over };
+    legacy: issueReceiptLegacyPolicy({ until: NOW + 86_400_000, kid: 'key-1', subject: subject() }), ...over };
 }
 
 describe('IL-1 compatibility fixture for existing artifacts', () => {
@@ -56,7 +56,7 @@ describe('IL-1 compatibility fixture for existing artifacts', () => {
     expect(inspectEnvelope(forged, policy()).kind).toBe('refused');
   });
   test('a receipt for a different subject is refused by the adapter', () => {
-    const mismatched = policy({ legacy: issueReceiptLegacyPolicy({ until: NOW + 1000, publicKey,
+    const mismatched = policy({ legacy: issueReceiptLegacyPolicy({ until: NOW + 1000, kid: 'key-1',
       subject: { ...subject(), number: 46 } }) });
     expect(inspectEnvelope(good, mismatched).kind).toBe('refused');
   });
@@ -74,7 +74,7 @@ describe('IL-2 migration window and no silent downgrade', () => {
     expect(v.kind).toBe('refused');
   });
   test('freshness cannot be claimed for a legacy receipt', () => {
-    const v = inspectEnvelope(good, policy({ requireFreshness: true, replayGuard: () => false }));
+    const v = inspectEnvelope(good, policy({ requireFreshness: true, claimNonce: () => true }));
     expect(v.kind).toBe('refused');
     expect((v as { reason: string }).reason).toBe('freshness_unsupported');
   });
@@ -90,8 +90,71 @@ describe('IL-2 migration window and no silent downgrade', () => {
     expect(inspectEnvelope(good, revoked).kind).toBe('refused');
   });
   test('an unbounded legacy window is rejected at construction, not silently dropped', () => {
-    expect(() => issueReceiptLegacyPolicy({ until: undefined as never, publicKey, subject: subject() })).toThrow();
-    expect(() => issueReceiptLegacyPolicy({ until: NOW, publicKey: '', subject: subject() })).toThrow();
-    expect(() => issueReceiptLegacyPolicy({ until: NOW, publicKey, subject: subject(), id: '' })).not.toThrow();
+    expect(() => issueReceiptLegacyPolicy({ until: undefined as never, kid: 'key-1', subject: subject() })).toThrow();
+    expect(() => issueReceiptLegacyPolicy({ until: NOW, kid: '', subject: subject() })).toThrow();
+    // An empty id is rejected at construction, not deferred to validatePolicy.
+    expect(() => issueReceiptLegacyPolicy({ until: NOW, kid: 'key-1', subject: subject(), id: '' })).toThrow();
+    expect(() => issueReceiptLegacyPolicy({ until: NOW, kid: 'key-1', subject: subject() })).not.toThrow();
+  });
+});
+
+describe('IL-3 the legacy reader is bound to the exact trusted registry entry', () => {
+  // Two trusted keys for the same purpose/issuer: only the one the adapter names
+  // may verify. A live sibling must never launder a receipt signed by the other.
+  const liveSibling = { kid: 'key-2', alg: 'ed25519' as const, purpose: 'issue-authority', issuer: 'operator-1',
+    publicKey: otherKey, notBefore: NOW - 86_400_000, notAfter: NOW + 86_400_000 };
+
+  test('a revoked key refuses even when a live key of the same purpose exists', () => {
+    const live = { kid: 'key-1', alg: 'ed25519' as const, purpose: 'issue-authority', issuer: 'operator-1',
+      publicKey, notBefore: NOW - 86_400_000, notAfter: NOW + 86_400_000 };
+    const p = policy({ keys: [liveSibling, { ...live, revokedAt: NOW }] });
+    const v = inspectEnvelope(good, p);
+    expect(v.kind).toBe('refused');
+    expect((v as { reason: string }).reason).toBe('key_revoked');
+  });
+
+  test('the reader verifies with the registry key, so key substitution refuses', () => {
+    // The policy entry claims key-1 but holds a different public key. The receipt
+    // was signed by the real key-1, so verification must fail rather than succeed
+    // against whatever material the adapter was handed at construction.
+    const swapped = policy({ keys: [{ kid: 'key-1', alg: 'ed25519', purpose: 'issue-authority', issuer: 'operator-1',
+      publicKey: otherKey, notBefore: NOW - 86_400_000, notAfter: NOW + 86_400_000 }] });
+    expect(inspectEnvelope(good, swapped).kind).toBe('refused');
+  });
+
+  test('a kid that is absent from the trusted registry refuses', () => {
+    const missing = policy({ legacy: issueReceiptLegacyPolicy({ until: NOW + 1000, kid: 'key-9', subject: subject() }) });
+    const v = inspectEnvelope(good, missing);
+    expect(v.kind).toBe('refused');
+    expect((v as { reason: string }).reason).toBe('unknown_key');
+  });
+
+  test('an expired or not-yet-valid bound key refuses', () => {
+    for (const [window, reason] of [
+      [{ notBefore: NOW + 1, notAfter: NOW + 86_400_000 }, 'key_not_yet_valid'],
+      [{ notBefore: NOW - 86_400_000, notAfter: NOW }, 'key_expired'],
+    ] as const) {
+      const p = policy({ keys: [{ kid: 'key-1', alg: 'ed25519', purpose: 'issue-authority', issuer: 'operator-1',
+        publicKey, ...window }] });
+      const v = inspectEnvelope(good, p);
+      expect(v.kind).toBe('refused');
+      expect((v as { reason: string }).reason).toBe(reason);
+    }
+  });
+
+  test('the historical algorithm is checked against the live allowlist', () => {
+    const removed = policy({ allowedAlgorithms: [] });
+    const v = inspectEnvelope(good, removed);
+    expect(v.kind).toBe('refused');
+    expect((v as { reason: string }).reason).toBe('unsupported_algorithm');
+  });
+
+  test('a legacy alg that does not match the bound key refuses', () => {
+    const mismatched = policy({ legacy: { ...(policy().legacy!), kid: 'key-1',
+      alg: 'ed25519', id: ISSUE_RECEIPT_LEGACY_ID },
+      keys: [{ kid: 'key-1', alg: 'rsa' as never, purpose: 'issue-authority', issuer: 'operator-1',
+        publicKey, notBefore: NOW - 86_400_000, notAfter: NOW + 86_400_000 }] });
+    const v = inspectEnvelope(good, mismatched);
+    expect(v.kind).toBe('refused');
   });
 });
