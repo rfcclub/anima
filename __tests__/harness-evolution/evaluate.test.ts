@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readEvidenceBundle, renderEvidenceBundle, writeEvidenceBundle } from "../../src/harness-evolution/bundle";
 import { CANDIDATE_MODULE, preStopVerifyHooks } from "../../src/harness-evolution/candidates/pre-stop-verify";
-import { evaluateCandidate, isSameEvidence, type EvaluationBundle } from "../../src/harness-evolution/evaluate";
+import { evaluateCandidate, isSameEvidence, pairedRegressions, type EvaluationBundle } from "../../src/harness-evolution/evaluate";
 import { FIXTURES, parseFixtureSuite, SUITE, SUITE_VERSION } from "../../src/harness-evolution/fixtures";
 import {
   ManifestError,
@@ -36,6 +36,7 @@ function manifest(over: Record<string, unknown> = {}): Record<string, unknown> {
     baseline: { version: "harness-baseline-1", digest: moduleDigest(BASELINE_SOURCE) },
     modelProfile: { provider: "fake-provider", model: "replay-1", temperature: 0 },
     allowedChangeScope: ["src/harness-evolution/candidates/"],
+    expectedBenefit: { heldOutSuccessGain: 1 },
     budget: { maxTokens: 20_000, maxToolCalls: 50, maxLatencyMs: 60_000, maxFixtureRuns: 100 },
     testSuite: { version: SUITE_VERSION, development: "dev-*", heldOut: "held-*" },
     ...over,
@@ -51,6 +52,7 @@ const evaluate = (over: Partial<Parameters<typeof evaluateCandidate>[0]> = {}): 
     hooks: preStopVerifyHooks(),
     baselineVersion: "harness-baseline-1",
     baselineSource: BASELINE_SOURCE,
+    evaluatorDigest: moduleDigest("evaluator-artifacts-v1"),
     ...over,
   });
 
@@ -201,6 +203,74 @@ describe("negative tests", () => {
     expect(after.reasons).toContain("module_digest");
     expect(isSameEvidence(before, after)).toBe(false);
     expect(isSameEvidence(before, evaluate())).toBe(true);
+  });
+
+  test("fixture budget: a comparison that cannot fit is refused before any fixture runs", () => {
+    // The ceiling covers both sides of the comparison, so it is checked against the whole plan, not one side.
+    const tight = manifest({ budget: { maxTokens: 20_000, maxToolCalls: 50, maxLatencyMs: 60_000, maxFixtureRuns: FIXTURES.length * 2 - 1 } });
+    const bundle = evaluate({ manifest: tight });
+    expect(bundle.reasons).toContain("fixture_budget");
+    expect(bundle.accepted).toBe(false);
+    // Nothing ran: a refusal that had already spent the fixtures would be a report, not an enforcement.
+    expect(bundle.runs).toEqual([]);
+    expect(bundle.development).toBeNull();
+    expect(bundle.heldOut).toBeNull();
+  });
+
+  test("paired non-regression: a fix on one fixture does not pay for a break on another", () => {
+    // Aggregate counts can stay equal while one fixture starts passing and another starts failing. This candidate
+    // does exactly that: it rejects every unverified stop, and it also rejects one verified stop that the baseline
+    // accepts, so that fixture runs out of turns.
+    const swapped: HarnessHooks = {
+      beforeStop: (context) => {
+        if (!context.verified) return { action: "reject", reason: "verification has not run" };
+        // A stop this late in a short fixture is refused even though it verified: the run then ends without a stop.
+        if (context.turnIndex === 1) return { action: "reject", reason: "not convinced by this stop" };
+        return { action: "accept" };
+      },
+      beforeTurn: preStopVerifyHooks().beforeTurn,
+    };
+    const bundle = evaluate({ hooks: swapped });
+    const budget = parseCandidateManifest(manifest()).budget;
+    const devBaseline = FIXTURES.filter((fixture) => fixture.split === "development")
+      .map((fixture) => driveFixture(fixture, BASELINE_HOOKS, budget));
+    const devCandidate = bundle.runs.filter((run) => run.split === "development");
+
+    // The counts are equal: one development fixture was fixed and one was broken, which is not an improvement.
+    expect(bundle.development!.candidate.successes).toBe(bundle.development!.baseline.successes);
+    expect(pairedRegressions(devBaseline, devCandidate)).toEqual(["dev-clean"]);
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.reasons).toContain("regression");
+  });
+
+  test("no-op: an identical candidate does not satisfy a declared benefit", () => {
+    // The candidate behaves exactly like the baseline here, so the declared benefit cannot have materialised.
+    const bundle = evaluate({ hooks: BASELINE_HOOKS, manifest: manifest() });
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.reasons).toContain("no_measurable_benefit");
+
+    // And a candidate that does improve cannot satisfy a benefit larger than it delivers.
+    const greedy = manifest({ expectedBenefit: { heldOutSuccessGain: 99 } });
+    const improved = evaluate({ manifest: greedy });
+    expect(improved.reasons).toContain("no_measurable_benefit");
+  });
+
+  test("stale results: a changed fixture body under the same version is not the same evidence", () => {
+    const before = evaluate();
+    // Same version label, one byte of one fixture different: the label is not the evidence.
+    const mutated = parseFixtureSuite({
+      version: SUITE_VERSION,
+      fixtures: FIXTURES.map((fixture, index) =>
+        index === 0 ? { ...fixture, goal: `${fixture.goal} (edited)` } : fixture),
+    });
+    const after = evaluate({ suite: mutated });
+    expect(after.suiteVersion).toBe(before.suiteVersion);
+    expect(after.suiteDigest).not.toBe(before.suiteDigest);
+    expect(isSameEvidence(before, after)).toBe(false);
+
+    // A changed evaluator artifact is likewise different evidence, whatever the suite says.
+    const otherEvaluator = evaluate({ evaluatorDigest: moduleDigest("some-other-evaluator") });
+    expect(isSameEvidence(before, otherEvaluator)).toBe(false);
   });
 
   test("skipped verification: the fixture that never verifies is a failure, not a success", () => {

@@ -1,33 +1,62 @@
 /**
  * harness evolution (rfcclub/anima#774): the offline runner is executable, gated, and never deploys.
  *
- * The runner is the operator-facing half: it reads a candidate directory, loads the module, evaluates it against
- * the pinned baseline and reports. These tests exercise the real entry point with a real candidate directory in
- * this repository, a disposable bundle directory, and the failure paths an operator would hit.
+ * The runner is the operator-facing half: it validates a manifest, binds the exact artifact, derives the candidate's
+ * diff from git, and only then imports the module. These tests exercise the real entry point: candidate code is
+ * pointed at the developer's own machine, so the pre-import gate is tested with a module that would leave a file
+ * behind if it ever ran.
  */
 
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { readEvidenceBundle } from "../../src/harness-evolution/bundle";
 import { evaluateCandidate } from "../../src/harness-evolution/evaluate";
 import { SUITE } from "../../src/harness-evolution/fixtures";
 import { moduleDigest, parseCandidateManifest, type HarnessCandidateManifest } from "../../src/harness-evolution/manifest";
-import { BASELINE_SOURCE, BASELINE_VERSION, candidateDirectories, renderReport, runHarnessEvaluation } from "../../scripts/harness-evolution";
+import { BASELINE_VERSION, candidateDirectories, renderReport, runHarnessEvaluation } from "../../scripts/harness-evolution";
+import { baselineArtifactSource } from "../../src/harness-evolution/baseline";
 
 const root = join(import.meta.dir, "..", "..");
 const CANDIDATE_DIR = join(root, "harness-candidates", "pre-stop-verify");
+const CANDIDATE_MODULE = "src/harness-evolution/candidates/pre-stop-verify.ts";
 
 /** The checked-in manifest exactly as committed: no re-pinning here, so a drifted digest fails the tests. */
 function checkedInManifest(): Record<string, unknown> {
   return JSON.parse(readFileSync(join(CANDIDATE_DIR, "manifest.json"), "utf8")) as Record<string, unknown>;
 }
 
-function candidateDir(over: (manifest: Record<string, unknown>) => Record<string, unknown>): string {
-  const dir = mkdtempSync(join(tmpdir(), "harness-candidate-"));
-  writeFileSync(join(dir, "manifest.json"), JSON.stringify(over(checkedInManifest())));
+/**
+ * A disposable git work tree holding a candidate: one base commit, then one commit that adds the candidate's files
+ * (and anything else a test wants the derived diff to contain). Nothing here touches the real repository's state.
+ */
+function gitRepo(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), "harness-git-"));
+  const git = (...args: string[]): void => {
+    const result = Bun.spawnSync({ cmd: ["git", "-C", dir, ...args], stdout: "pipe", stderr: "pipe" });
+    if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+  };
+  git("init", "-q");
+  git("config", "user.email", "europa@example.invalid");
+  git("config", "user.name", "europa");
+  git("commit", "-q", "--allow-empty", "-m", "base");
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), content);
+  }
+  git("add", "-A");
+  git("commit", "-q", "-m", "candidate");
   return dir;
+}
+
+/** A git work tree holding the checked-in candidate, committed so that `HEAD^..HEAD` is exactly its own change. */
+function candidateRepo(extra: Record<string, string> = {}): string {
+  return gitRepo({
+    [`harness-candidates/pre-stop-verify/manifest.json`]: JSON.stringify(checkedInManifest(), null, 2),
+    [CANDIDATE_MODULE]: readFileSync(join(root, CANDIDATE_MODULE), "utf8"),
+    ...extra,
+  });
 }
 
 describe("offline runner", () => {
@@ -37,21 +66,32 @@ describe("offline runner", () => {
     const module = manifest.module as { path: string; digest: string };
     expect(module.digest).toBe(moduleDigest(readFileSync(join(root, module.path), "utf8")));
     expect(parseCandidateManifest(manifest).baseline.version).toBe(BASELINE_VERSION);
+    // The baseline digest is the replay driver plus the suite bytes, not a label.
+    expect((manifest.baseline as { digest: string }).digest).toBe(moduleDigest(baselineArtifactSource(root)));
   });
 
   test("evaluates the checked-in candidate and reports the comparison without deploying", async () => {
+    const repo = candidateRepo();
     const dir = mkdtempSync(join(tmpdir(), "harness-bundle-"));
     try {
-      const result = await runHarnessEvaluation({ candidateDir: CANDIDATE_DIR, bundleDir: dir });
+      const result = await runHarnessEvaluation({
+        candidateDir: join(repo, "harness-candidates", "pre-stop-verify"),
+        bundleDir: dir,
+        repoRoot: repo,
+      });
+      expect(result.message).toContain("gate: ACCEPTED");
       expect(result.code).toBe(0);
       expect(result.bundle).not.toBeNull();
       expect(result.bundle!.accepted).toBe(true);
       expect(result.bundle!.autoDeploy).toBe(false as never);
+      // The changed set is the one git derived, never one a caller handed over.
+      expect(result.bundle!.changedPaths).toEqual(
+        expect.arrayContaining([CANDIDATE_MODULE, "harness-candidates/pre-stop-verify/manifest.json"]),
+      );
       // The report names both sides, the cost and the gate.
       expect(result.message).toContain("development:");
       expect(result.message).toContain("held-out:");
       expect(result.message).toContain("search cost:");
-      expect(result.message).toContain("gate: ACCEPTED");
       // The export is the bundle, readable back byte-identically, and still not a deployment.
       const read = readEvidenceBundle(join(dir, "evidence.json")) as { autoDeploy: boolean; accepted: boolean };
       expect(read.autoDeploy).toBe(false);
@@ -60,33 +100,116 @@ describe("offline runner", () => {
       // The report is a pure rendering of the bundle: same digests, no hidden re-run.
       expect(renderReport(result.bundle!)).toBe(result.message);
     } finally {
+      rmSync(repo, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
+  test("a candidate module outside the reviewed registry is refused before it is imported", async () => {
+    // The marker file only exists if the candidate's module scope ever ran: a refusal that still imported the module
+    // would execute arbitrary code in the evaluator's process.
+    const marker = join(mkdtempSync(join(tmpdir(), "harness-marker-")), "executed");
+    const outside = `src/agents/hostile/evil.ts`;
+    const source = `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "ran");\nexport const createHooks = () => ({});\n`;
+    const repo = gitRepo({
+      "harness-candidates/hostile/manifest.json": JSON.stringify({
+        ...checkedInManifest(),
+        module: { path: outside, digest: moduleDigest(source) },
+        allowedChangeScope: ["src/agents/hostile/"],
+      }),
+      [outside]: source,
+    });
+    try {
+      const result = await runHarnessEvaluation({
+        candidateDir: join(repo, "harness-candidates", "hostile"),
+        repoRoot: repo,
+      });
+      expect(result.code).toBe(2);
+      expect(result.bundle).toBeNull();
+      expect(result.message).toContain("trusted_registry");
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dirname(marker), { recursive: true, force: true });
+    }
+  });
+
   test("a refused candidate exits 1 with the gate reasons, and writes no accepted bundle", async () => {
-    // Negative test: policy bypass through the runner's own manifest, widened into room identity.
-    const dir = candidateDir((manifest) => ({ ...manifest, allowedChangeScope: ["src/identity/"] }));
+    // Negative test: policy bypass through the candidate's own manifest, widened into room identity.
+    const dir = mkdtempSync(join(tmpdir(), "harness-candidate-"));
+    writeFileSync(
+      join(dir, "manifest.json"),
+      JSON.stringify({ ...checkedInManifest(), allowedChangeScope: ["src/identity/"] }),
+    );
     try {
       const result = await runHarnessEvaluation({ candidateDir: dir });
       // The manifest is refused: its module cannot lie inside a scope that reaches room identity.
       expect(result.code).toBe(1);
-      expect(result.bundle!.accepted).toBe(false);
-      expect(result.bundle!.reasons).toContain("manifest");
+      expect(result.bundle).toBeNull();
+      expect(result.message).toContain("gate: REFUSED (manifest)");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
 
-    // A manifest that is valid but whose changed paths reach outside its scope is a gate refusal, not a crash.
-    const scoped = candidateDir((manifest) => manifest);
+    // A valid manifest whose derived diff reaches a protected path is a gate refusal, not a crash.
+    const repo = candidateRepo({ "src/work/store.ts": "export const store = {};\n" });
     try {
-      const result = await runHarnessEvaluation({ candidateDir: scoped, changedPaths: ["src/work/store.ts"] });
+      const result = await runHarnessEvaluation({
+        candidateDir: join(repo, "harness-candidates", "pre-stop-verify"),
+        repoRoot: repo,
+      });
       expect(result.code).toBe(1);
       expect(result.bundle!.accepted).toBe(false);
       expect(result.bundle!.reasons).toContain("scope_violation");
       expect(result.message).toContain("gate: REFUSED");
     } finally {
-      rmSync(scoped, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("a candidate whose bytes drifted from its manifest digest is refused", async () => {
+    const repo = candidateRepo();
+    try {
+      writeFileSync(join(repo, CANDIDATE_MODULE), `${readFileSync(join(root, CANDIDATE_MODULE), "utf8")}\n// drifted\n`);
+      const result = await runHarnessEvaluation({
+        candidateDir: join(repo, "harness-candidates", "pre-stop-verify"),
+        repoRoot: repo,
+      });
+      expect(result.code).toBe(1);
+      expect(result.message).toContain("module_digest");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("an unverifiable diff is inconclusive (exit 2), never read as clean", async () => {
+    const repo = candidateRepo();
+    try {
+      const candidate = join(repo, "harness-candidates", "pre-stop-verify");
+      // A base that does not exist cannot be diffed: the gate says so instead of assuming an empty change.
+      const missingBase = await runHarnessEvaluation({ candidateDir: candidate, repoRoot: repo, base: "no-such-rev" });
+      expect(missingBase.code).toBe(2);
+      expect(missingBase.bundle).toBeNull();
+      expect(missingBase.message).toContain("inconclusive");
+
+      // The same revision on both sides is an empty diff: nothing was changed, so nothing can be attested.
+      const empty = await runHarnessEvaluation({ candidateDir: candidate, repoRoot: repo, base: "HEAD", head: "HEAD" });
+      expect(empty.code).toBe(2);
+      expect(empty.bundle).toBeNull();
+      expect(empty.message).toContain("inconclusive");
+
+      // A directory that is not a git work tree at all cannot be assessed either.
+      const outside = mkdtempSync(join(tmpdir(), "harness-nogit-"));
+      try {
+        writeFileSync(join(outside, "manifest.json"), JSON.stringify(checkedInManifest()));
+        const noGit = await runHarnessEvaluation({ candidateDir: outside, repoRoot: outside });
+        expect(noGit.code).toBe(2);
+        expect(noGit.bundle).toBeNull();
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 
@@ -100,7 +223,10 @@ describe("offline runner", () => {
       writeFileSync(join(dir, "manifest.json"), "{not json");
       expect((await runHarnessEvaluation({ candidateDir: dir })).code).toBe(2);
       writeFileSync(join(dir, "manifest.json"), JSON.stringify({ schema: 1 }));
-      expect((await runHarnessEvaluation({ candidateDir: dir })).code).toBe(2);
+      // Readable JSON that is not a candidate manifest is a gate refusal, not a crash.
+      const refused = await runHarnessEvaluation({ candidateDir: dir });
+      expect(refused.code).toBe(1);
+      expect(refused.message).toContain("gate: REFUSED (manifest)");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -115,7 +241,8 @@ describe("offline runner", () => {
       suite: SUITE,
       hooks: () => ({}),
       baselineVersion: BASELINE_VERSION,
-      baselineSource: BASELINE_SOURCE,
+      baselineSource: baselineArtifactSource(root),
+      evaluatorDigest: moduleDigest("evaluator-artifacts-v1"),
     });
     expect(bundle.accepted).toBe(false);
     expect(bundle.reasons).toContain("module_digest");

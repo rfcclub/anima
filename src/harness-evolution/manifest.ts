@@ -36,7 +36,23 @@ export const EVALUATOR_PATHS = [
   "src/harness-evolution/fixtures.ts",
   "src/harness-evolution/simulate.ts",
   "src/harness-evolution/evaluate.ts",
+  "src/harness-evolution/baseline.ts",
+  "src/harness-evolution/bundle.ts",
+  "scripts/harness-evolution.ts",
 ] as const;
+
+/**
+ * The reviewed candidate registry. Candidate code is executed in the evaluator's own process (there is no
+ * separately enforced sandbox in this PoC), so acceptance is limited to modules that a person reviews and commits
+ * here. A manifest that names a module outside this registry is refused before the module is ever imported.
+ */
+export const TRUSTED_REGISTRY = ["harness-candidates/", "src/harness-evolution/candidates/"] as const;
+
+/** True when the candidate directory itself lies in the reviewed registry. */
+export function insideTrustedRegistry(dir: string): boolean {
+  const normalised = dir.replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+  return TRUSTED_REGISTRY.some((root) => inside(normalised, root.replace(/\/+$/, "")));
+}
 
 export interface CandidateBudget {
   /** Provider tokens a single fixture run may spend. */
@@ -60,6 +76,11 @@ export interface HarnessCandidateManifest {
   modelProfile: { provider: string; model: string; temperature: number };
   /** Repo-relative path prefixes the candidate is allowed to change. */
   allowedChangeScope: string[];
+  /**
+   * The benefit the candidate claims, declared before the run so that "no change at all" cannot be read as a pass.
+   * The gate requires at least this many additional verified held-out stops, with no fixture regressing.
+   */
+  expectedBenefit: { heldOutSuccessGain: number };
   budget: CandidateBudget;
   testSuite: { version: string; development: string; heldOut: string };
 }
@@ -71,6 +92,19 @@ const ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 export function moduleDigest(source: string): string {
   return `sha256:${createHash("sha256").update(source, "utf8").digest("hex")}`;
+}
+
+/** Canonical JSON: sorted keys, so two equal values are byte-identical evidence. */
+export function canonicalJson(value: unknown): string {
+  const canonical = (current: unknown): unknown => {
+    if (Array.isArray(current)) return current.map(canonical);
+    if (current !== null && typeof current === "object") {
+      const source = current as Record<string, unknown>;
+      return Object.fromEntries(Object.keys(source).sort().map((key) => [key, canonical(source[key])]));
+    }
+    return current;
+  };
+  return JSON.stringify(canonical(value));
 }
 
 const object = (value: unknown): value is Record<string, unknown> =>
@@ -166,6 +200,9 @@ export function parseCandidateManifest(input: unknown): HarnessCandidateManifest
     return fail("module.path", "must lie inside allowedChangeScope");
   }
 
+  if (!object(input.expectedBenefit)) return fail("expectedBenefit", "must be an object");
+  const heldOutSuccessGain = positiveInteger(input.expectedBenefit.heldOutSuccessGain, "expectedBenefit.heldOutSuccessGain");
+
   if (!object(input.budget)) return fail("budget", "must be an object");
   const budget: CandidateBudget = {
     maxTokens: positiveInteger(input.budget.maxTokens, "budget.maxTokens"),
@@ -192,6 +229,7 @@ export function parseCandidateManifest(input: unknown): HarnessCandidateManifest
     baseline,
     modelProfile,
     allowedChangeScope,
+    expectedBenefit: { heldOutSuccessGain },
     budget,
     testSuite,
   };
@@ -199,5 +237,5 @@ export function parseCandidateManifest(input: unknown): HarnessCandidateManifest
 
 /** Stable digest of the manifest itself, for evidence records. */
 export function manifestDigest(manifest: HarnessCandidateManifest): string {
-  return moduleDigest(JSON.stringify(manifest));
+  return moduleDigest(canonicalJson(manifest));
 }

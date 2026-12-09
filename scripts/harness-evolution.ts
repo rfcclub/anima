@@ -2,33 +2,59 @@
 /**
  * Offline gated evaluation of a harness candidate (rfcclub/anima#774).
  *
- * Usage: bun scripts/harness-evolution.ts <candidate-dir> [--bundle <dir>] [--changed <path>]...
+ * Usage: bun scripts/harness-evolution.ts <candidate-dir> [--bundle <dir>] [--base <rev>] [--head <rev>]
  *
- * A candidate directory holds `manifest.json` and one module exporting `createHooks(): HarnessHooks`. The runner
- * loads the module, evaluates it against the pinned baseline over the versioned fixture suite, prints the
- * comparison and, when asked, writes an evidence bundle. Nothing here reaches a provider, the network, a real
- * secret or production state, and there is no path that deploys anything: an accepted candidate is a person's
- * decision, not this script's.
+ * A candidate directory holds `manifest.json` and one module exporting `createHooks(): HarnessHooks`.
+ *
+ * The order matters, because importing a module runs its initialization:
+ *
+ *   1. the manifest is parsed and validated (a manifest that names an arbitrary module is refused here);
+ *   2. the exact artifact is bound — the module must lie in the reviewed registry and its bytes must equal the
+ *      digest the manifest pins;
+ *   3. the changed set is derived from the pinned revisions by git, never from the caller;
+ *   4. only then is the module imported.
+ *
+ * Candidate code runs in this process: there is no separately enforced sandbox in this PoC, so acceptance is
+ * limited to reviewed modules under `harness-candidates/` (and the in-repo candidate fixtures next to the
+ * evaluator), and the digest check proves the bytes loaded are the bytes reviewed. Anything else exits 2 — the
+ * boundary is unavailable, so the acceptance gate is unavailable too.
  *
  * Exit codes: 0 accepted, 1 refused by the gate, 2 the run itself could not be performed (never read as clean).
  */
 
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { writeEvidenceBundle } from "../src/harness-evolution/bundle";
 import { evaluateCandidate, type EvaluationBundle, type Metrics } from "../src/harness-evolution/evaluate";
 import { SUITE } from "../src/harness-evolution/fixtures";
-import { moduleDigest } from "../src/harness-evolution/manifest";
+import {
+  EVALUATOR_PATHS,
+  insideTrustedRegistry,
+  moduleDigest,
+  parseCandidateManifest,
+  TRUSTED_REGISTRY,
+  type HarnessCandidateManifest,
+} from "../src/harness-evolution/manifest";
 import type { HarnessHooks } from "../src/harness-evolution/simulate";
+import { baselineArtifactSource, BASELINE_VERSION } from "../src/harness-evolution/baseline";
 
-const BASELINE_VERSION = "harness-baseline-1";
-const BASELINE_SOURCE = "// the baseline harness: plain driver behaviour\n";
+/** The repository this evaluator lives in: its own artifacts are what an evaluation is measured with. */
+const EVALUATOR_ROOT = join(import.meta.dir, "..");
+
+/** Revisions to diff against. `HEAD^` is the default: the candidate's change is what its own commit introduced. */
+const DEFAULT_BASE = "HEAD^";
+const DEFAULT_HEAD = "HEAD";
 
 export interface RunnerOptions {
   candidateDir: string;
   bundleDir?: string;
-  changedPaths?: string[];
+  /** Pinned base revision: the trusted revision the candidate's change is measured against. */
+  base?: string;
+  /** Pinned head revision. */
+  head?: string;
+  /** Root of the git work tree the candidate's diff is derived from. Defaults to the process cwd. */
+  repoRoot?: string;
   /** Test seam: the fixture suite to compare on. Defaults to the versioned repository suite. */
   suite?: unknown;
 }
@@ -48,7 +74,8 @@ const line = (label: string, side: Metrics): string =>
 export function renderReport(bundle: EvaluationBundle): string {
   const lines = [
     `candidate: ${bundle.candidateId ?? "(unreadable)"} concern=${bundle.concern ?? "-"} module=${bundle.moduleDigest ?? "-"}`,
-    `baseline:  ${bundle.baselineDigest ?? "-"} suite=${bundle.suiteVersion ?? "-"} manifest=${bundle.manifestDigest ?? "-"}`,
+    `baseline:  ${bundle.baselineDigest ?? "-"} suite=${bundle.suiteVersion ?? "-"} suiteDigest=${bundle.suiteDigest ?? "-"}`,
+    `evaluator: ${bundle.evaluatorDigest ?? "-"} manifest=${bundle.manifestDigest ?? "-"}`,
     `model:     ${bundle.modelProfile ? `${bundle.modelProfile.provider}/${bundle.modelProfile.model} t=${bundle.modelProfile.temperature}` : "-"}`,
   ];
   for (const [name, split] of [["development", bundle.development], ["held-out", bundle.heldOut]] as const) {
@@ -64,53 +91,127 @@ export function renderReport(bundle: EvaluationBundle): string {
 }
 
 /**
- * Load a candidate module and hand back its hook factory. The module must export `createHooks` returning a fresh
- * hook set; the driver calls it once per fixture run, so a hook that keeps per-run state starts clean every time.
+ * Load a candidate module and hand back its hook factory. Only ever called after the manifest, the module digest,
+ * the registry and the changed set have been validated: importing a module runs its initialization.
  */
 async function loadHooks(modulePath: string): Promise<(() => HarnessHooks) | null> {
-  if (!existsSync(modulePath)) return null;
   const loaded = await import(pathToFileURL(modulePath).href);
   const factory = loaded.createHooks;
   return typeof factory === "function" ? (factory as () => HarnessHooks) : null;
 }
 
+/**
+ * The files the candidate actually changed, derived independently from the pinned revisions. Returns an error when
+ * the query cannot be answered — a gate that cannot see the diff must not pretend it saw an empty one.
+ */
+export function changedPathsFromGit(options: {
+  repoRoot: string;
+  base: string;
+  head: string;
+}): { paths: string[] } | { error: string } {
+  const run = (args: string[]) =>
+    Bun.spawnSync({ cmd: ["git", "-C", options.repoRoot, ...args], stdout: "pipe", stderr: "pipe" });
+  const mergeBase = run(["merge-base", options.base, options.head]);
+  if (mergeBase.exitCode !== 0) {
+    return { error: `cannot resolve a common base for ${options.base} and ${options.head}` };
+  }
+  const base = mergeBase.stdout.toString().trim();
+  if (base.length === 0) return { error: `no common base for ${options.base} and ${options.head}` };
+  const diff = run(["diff", "--name-only", "--no-renames", base, options.head]);
+  if (diff.exitCode !== 0) return { error: `cannot diff ${base}..${options.head}: ${diff.stderr.toString().trim()}` };
+  const paths = diff.stdout
+    .toString()
+    .split("\n")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return { paths };
+}
+
+/** The evaluator's own artifacts, digested before any candidate code runs. */
+export function evaluatorArtifactDigest(root: string = EVALUATOR_ROOT): string {
+  const parts: string[] = [];
+  for (const path of EVALUATOR_PATHS) {
+    const file = join(root, path);
+    if (!existsSync(file)) throw new Error(`evaluator artifact missing: ${path}`);
+    parts.push(`${path}\n${moduleDigest(readFileSync(file, "utf8"))}`);
+  }
+  return moduleDigest(parts.join("\n"));
+}
+
 export async function runHarnessEvaluation(options: RunnerOptions): Promise<RunnerResult> {
   const dir = resolve(options.candidateDir);
+  const repoRoot = resolve(options.repoRoot ?? process.cwd());
   if (!isAbsolute(options.candidateDir) && options.bundleDir !== undefined && !isAbsolute(options.bundleDir)) {
     return { code: 2, bundle: null, message: "the bundle directory must be absolute" };
   }
   const manifestPath = join(dir, "manifest.json");
   if (!existsSync(manifestPath)) return { code: 2, bundle: null, message: `no manifest.json in ${dir}` };
 
-  let manifest: unknown;
+  // 1. The manifest is parsed and validated before anything is loaded: it never reaches import unvalidated.
+  let raw: unknown;
   try {
-    manifest = JSON.parse(await Bun.file(manifestPath).text());
+    raw = JSON.parse(await Bun.file(manifestPath).text());
   } catch {
     return { code: 2, bundle: null, message: `manifest.json in ${dir} is not readable JSON` };
   }
-
-  const modulePath = (manifest as { module?: { path?: unknown } })?.module?.path;
-  if (typeof modulePath !== "string" || modulePath.length === 0) {
-    return { code: 2, bundle: null, message: "manifest.json names no module path" };
+  let manifest: HarnessCandidateManifest;
+  try {
+    manifest = parseCandidateManifest(raw);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { code: 1, bundle: null, message: `gate: REFUSED (manifest) — ${message}` };
   }
-  const absoluteModule = join(process.cwd(), modulePath);
-  if (!existsSync(absoluteModule)) return { code: 2, bundle: null, message: `module ${modulePath} does not exist` };
 
-  const hooks = await loadHooks(absoluteModule);
-  if (hooks === null) return { code: 2, bundle: null, message: `${modulePath} exports no createHooks` };
-
+  // 2. The exact artifact is bound before it is loaded: registry, existence, and byte-for-byte digest.
+  const absoluteModule = join(repoRoot, manifest.module.path);
+  const moduleDir = manifest.module.path.split("/").slice(0, -1).join("/");
+  if (!insideTrustedRegistry(`${moduleDir}/`)) {
+    return {
+      code: 2,
+      bundle: null,
+      message: `gate: REFUSED (trusted_registry) — ${manifest.module.path} is not a reviewed candidate artifact; ` +
+        `candidate code runs in this process, so acceptance is limited to ${TRUSTED_REGISTRY.join(", ")}`,
+    };
+  }
+  if (!existsSync(absoluteModule)) return { code: 2, bundle: null, message: `module ${manifest.module.path} does not exist` };
   const moduleSource = await Bun.file(absoluteModule).text();
-  // The changed paths are what the manifest allows unless the caller names them explicitly: the module itself.
-  const changedPaths = options.changedPaths ?? [modulePath];
+  if (moduleDigest(moduleSource) !== manifest.module.digest) {
+    return { code: 1, bundle: null, message: `gate: REFUSED (module_digest) — ${manifest.module.path} is not the bytes the manifest pins` };
+  }
+
+  // 3. The changed set comes from git, not from the caller: the evaluator attests the diff it did not receive.
+  const base = options.base ?? DEFAULT_BASE;
+  const head = options.head ?? DEFAULT_HEAD;
+  const derived = changedPathsFromGit({ repoRoot, base, head });
+  if ("error" in derived || derived.paths.length === 0) {
+    return {
+      code: 2,
+      bundle: null,
+      message: `inconclusive: cannot verify the candidate's diff against ${base}..${head}` +
+        `${"error" in derived ? ` (${derived.error})` : " (empty diff)"}`,
+    };
+  }
+
+  // 4. Only now may the candidate's code run.
+  const hooks = await loadHooks(absoluteModule);
+  if (hooks === null) return { code: 2, bundle: null, message: `${manifest.module.path} exports no createHooks` };
+
+  let evaluatorDigest: string;
+  try {
+    evaluatorDigest = evaluatorArtifactDigest();
+  } catch (error) {
+    return { code: 2, bundle: null, message: `inconclusive: ${error instanceof Error ? error.message : String(error)}` };
+  }
 
   const bundle = evaluateCandidate({
-    manifest,
+    manifest: raw,
     moduleSource,
-    changedPaths,
+    changedPaths: derived.paths,
     suite: options.suite ?? SUITE,
     hooks,
     baselineVersion: BASELINE_VERSION,
-    baselineSource: BASELINE_SOURCE,
+    baselineSource: baselineArtifactSource(EVALUATOR_ROOT),
+    evaluatorDigest,
   });
 
   if (options.bundleDir !== undefined) {
@@ -136,22 +237,22 @@ export function candidateDirectories(root: string): string[] {
 if (import.meta.main) {
   const args = process.argv.slice(2);
   const candidateDir = args.find((arg) => !arg.startsWith("--"));
-  const bundleFlag = args.indexOf("--bundle");
-  const changed = args.reduce<string[]>((paths, arg, index) => {
-    if (arg === "--changed" && args[index + 1]) paths.push(args[index + 1]!);
-    return paths;
-  }, []);
+  const flag = (name: string): string | undefined => {
+    const at = args.indexOf(name);
+    return at >= 0 ? args[at + 1] : undefined;
+  };
   if (!candidateDir) {
-    console.error("usage: bun scripts/harness-evolution.ts <candidate-dir> [--bundle <dir>] [--changed <path>]...");
+    console.error("usage: bun scripts/harness-evolution.ts <candidate-dir> [--bundle <dir>] [--base <rev>] [--head <rev>]");
     process.exit(2);
   }
   const result = await runHarnessEvaluation({
     candidateDir,
-    ...(bundleFlag >= 0 && args[bundleFlag + 1] ? { bundleDir: args[bundleFlag + 1]! } : {}),
-    ...(changed.length > 0 ? { changedPaths: changed } : {}),
+    ...(flag("--bundle") ? { bundleDir: flag("--bundle")! } : {}),
+    ...(flag("--base") ? { base: flag("--base")! } : {}),
+    ...(flag("--head") ? { head: flag("--head")! } : {}),
   });
   console.log(result.message);
   process.exit(result.code);
 }
 
-export { BASELINE_SOURCE, BASELINE_VERSION };
+export { EVALUATOR_ROOT, BASELINE_VERSION };

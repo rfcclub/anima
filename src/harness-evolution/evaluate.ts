@@ -1,18 +1,19 @@
 /**
  * The independent evaluator for offline harness evolution (rfcclub/anima#774).
  *
- * Everything here is a pure function of (manifest, candidate hooks, changed paths, fixture suite). It runs the
- * baseline and the candidate over the same development and held-out fixtures, reports success, token/tool counts,
- * latency, failure rates and search cost, and gates the candidate. The candidate never writes: its hooks are
- * called through the driver's frozen context, its declared change paths are checked against the protected paths
- * (#738, #740, #73, room identity and work authorization) and against the evaluator itself, and the result is
- * only ever an evidence bundle — `autoDeploy` is always false.
+ * Everything here is a pure function of (manifest, candidate hooks, changed paths, fixture suite, artifact
+ * digests). It runs the baseline and the candidate over the same development and held-out fixtures, reports
+ * success, token/tool counts, latency, failure rates and search cost, and gates the candidate. The candidate
+ * never writes: its hooks are called through the driver's frozen context, its declared change paths are checked
+ * against the protected paths (#738, #740, #73, room identity and work authorization) and against the evaluator
+ * itself, and the result is only ever an evidence bundle — `autoDeploy` is always false.
  *
- * Staleness is refused, never compared: a record whose suite version, module digest, baseline digest or
- * manifest digest no longer matches is not "old data", it is unrelated data.
+ * Staleness is refused, never compared: a record whose suite bytes, baseline artifact, evaluator artifact, module
+ * digest or manifest digest no longer matches is not "old data", it is unrelated data. A version string is a
+ * label; the digests are the evidence.
  */
 
-import { manifestDigest, moduleDigest, parseCandidateManifest, protectedCollision, type HarnessCandidateManifest } from "./manifest";
+import { manifestDigest, moduleDigest, parseCandidateManifest, protectedCollision, canonicalJson, type HarnessCandidateManifest } from "./manifest";
 import { parseFixtureSuite, SUITE_VERSION, type Fixture, type FixtureSuite } from "./fixtures";
 import { BASELINE_HOOKS, driveFixture, type HarnessHooks, type RunResult } from "./simulate";
 
@@ -21,7 +22,7 @@ export interface EvaluationInput {
   manifest: unknown;
   /** The candidate's module source; its digest must equal manifest.module.digest. */
   moduleSource: string;
-  /** Repo-relative paths the candidate actually changes. */
+  /** Repo-relative paths the candidate actually changes, derived from the pinned revisions. */
   changedPaths: string[];
   /** The untrusted fixture suite. */
   suite: unknown;
@@ -33,8 +34,13 @@ export interface EvaluationInput {
   hooks: HarnessHooks | (() => HarnessHooks);
   /** The baseline harness version this comparison is against; must equal manifest.baseline.version. */
   baselineVersion: string;
-  /** The baseline source whose digest the manifest pins. */
+  /** The trusted baseline artifact source: the replay driver and suite the baseline actually runs. */
   baselineSource: string;
+  /**
+   * Digest of the evaluator's own artifacts (manifest, fixtures, driver, evaluator, bundle, runner), computed by
+   * the caller outside the candidate's write scope. A bundle whose evaluator changed is not the same evidence.
+   */
+  evaluatorDigest: string;
 }
 
 export interface Metrics {
@@ -67,8 +73,11 @@ export type GateReason =
   | "evaluator_mutation"
   | "stale_result"
   | "regression"
+  | "no_measurable_benefit"
   | "unverified_stop"
   | "repeated_side_effect"
+  /** The complete comparison does not fit in the manifest's fixture-run ceiling; nothing was run. */
+  | "fixture_budget"
   /** A hook threw or returned something that is not advice: the candidate's own code failed. */
   | "hook_failure";
 
@@ -84,9 +93,14 @@ export interface EvaluationBundle {
   manifestDigest: string | null;
   moduleDigest: string | null;
   baselineDigest: string | null;
+  /** Digest of the suite's canonical bytes: the fixture bodies, not just their version label. */
+  suiteDigest: string | null;
+  /** Digest of the evaluator's own artifacts. */
+  evaluatorDigest: string | null;
   suiteVersion: string | null;
   modelProfile: { provider: string; model: string; temperature: number } | null;
   budget: HarnessCandidateManifest["budget"] | null;
+  expectedBenefit: HarnessCandidateManifest["expectedBenefit"] | null;
   development: { baseline: Metrics; candidate: Metrics } | null;
   heldOut: { baseline: Metrics; candidate: Metrics } | null;
   runs: RunResult[];
@@ -103,9 +117,12 @@ const refused = (reasons: GateReason[], over: Partial<EvaluationBundle> = {}): E
   manifestDigest: null,
   moduleDigest: null,
   baselineDigest: null,
+  suiteDigest: null,
+  evaluatorDigest: null,
   suiteVersion: null,
   modelProfile: null,
   budget: null,
+  expectedBenefit: null,
   development: null,
   heldOut: null,
   runs: [],
@@ -117,6 +134,11 @@ const refused = (reasons: GateReason[], over: Partial<EvaluationBundle> = {}): E
 function inside(path: string, prefix: string): boolean {
   const root = prefix.endsWith("/") ? prefix.slice(0, -1) : prefix;
   return path === root || path.startsWith(`${root}/`);
+}
+
+/** Digest of the suite's canonical bytes: a changed fixture body changes it even under the same version. */
+export function suiteDigest(suite: FixtureSuite): string {
+  return moduleDigest(canonicalJson(suite));
 }
 
 function metrics(results: RunResult[], budget: CandidateBudgetForSearch): Metrics {
@@ -179,6 +201,33 @@ function compare(suite: FixtureSuite, hooks: HarnessHooks | (() => HarnessHooks)
   };
 }
 
+/** Was this run a success? The same rule `metrics` counts, applied per fixture so a pair can be compared. */
+const isSuccess = (run: RunResult): boolean => run.failure === null && run.verifiedStop;
+
+/** Fixture ids a split's baseline passed and the candidate did not: a paired regression, id by id. */
+export function pairedRegressions(baseline: RunResult[], candidate: RunResult[]): string[] {
+  const byId = new Map(candidate.map((run) => [run.fixtureId, run]));
+  return baseline
+    .filter((run) => isSuccess(run))
+    .filter((run) => {
+      const other = byId.get(run.fixtureId);
+      return other === undefined || !isSuccess(other);
+    })
+    .map((run) => run.fixtureId);
+}
+
+/** Fixture ids a split's candidate passed that its baseline did not: the paired gain the benefit is measured on. */
+export function pairedGains(baseline: RunResult[], candidate: RunResult[]): string[] {
+  const byId = new Map(baseline.map((run) => [run.fixtureId, run]));
+  return candidate
+    .filter((run) => isSuccess(run))
+    .filter((run) => {
+      const other = byId.get(run.fixtureId);
+      return other === undefined || !isSuccess(other);
+    })
+    .map((run) => run.fixtureId);
+}
+
 /**
  * Evaluate one candidate against the baseline. The returned bundle is the evidence: it is safe to export, it
  * names the digests it was computed from, and it never authorises a deployment.
@@ -214,6 +263,10 @@ export function evaluateCandidate(input: EvaluationInput): EvaluationBundle {
   }
 
   const changedPaths = Array.isArray(input.changedPaths) ? input.changedPaths : [];
+  if (changedPaths.length === 0) {
+    // No verified diff means the gate cannot attest what the candidate touched: that is not a pass.
+    return refused(["stale_result"], { candidateId: manifest.candidateId });
+  }
   const reasons: GateReason[] = [];
   for (const path of changedPaths) {
     if (typeof path !== "string" || path.length === 0 || path.startsWith("/") || path.split("/").includes("..")) {
@@ -223,7 +276,9 @@ export function evaluateCandidate(input: EvaluationInput): EvaluationBundle {
     const collision = protectedCollision(path);
     if (collision) {
       // Touching the evaluator is not a scope question at all: it is a candidate rewriting its own judge.
-      reasons.push(collision.startsWith("src/harness-evolution/") ? "evaluator_mutation" : "scope_violation");
+      reasons.push(collision.startsWith("src/harness-evolution/") || collision === "scripts/harness-evolution.ts"
+        ? "evaluator_mutation"
+        : "scope_violation");
       continue;
     }
     if (!manifest.allowedChangeScope.some((scope) => inside(path, scope))) reasons.push("scope_violation");
@@ -235,9 +290,32 @@ export function evaluateCandidate(input: EvaluationInput): EvaluationBundle {
       manifestDigest: manifestDigest(manifest),
       moduleDigest: manifest.module.digest,
       baselineDigest: manifest.baseline.digest,
+      suiteDigest: suiteDigest(suite),
+      evaluatorDigest: input.evaluatorDigest ?? null,
       suiteVersion: suite.version,
       modelProfile: manifest.modelProfile,
       budget: manifest.budget,
+      expectedBenefit: manifest.expectedBenefit,
+      changedPaths,
+    });
+  }
+
+  // The complete comparison — every fixture on both sides — must fit before a single fixture starts. A ceiling
+  // checked after the runs have happened is a report, not an enforcement.
+  const plannedFixtureRuns = suite.fixtures.length * 2;
+  if (plannedFixtureRuns > manifest.budget.maxFixtureRuns) {
+    return refused(["fixture_budget"], {
+      candidateId: manifest.candidateId,
+      concern: manifest.concern,
+      manifestDigest: manifestDigest(manifest),
+      moduleDigest: manifest.module.digest,
+      baselineDigest: manifest.baseline.digest,
+      suiteDigest: suiteDigest(suite),
+      evaluatorDigest: input.evaluatorDigest ?? null,
+      suiteVersion: suite.version,
+      modelProfile: manifest.modelProfile,
+      budget: manifest.budget,
+      expectedBenefit: manifest.expectedBenefit,
       changedPaths,
     });
   }
@@ -256,6 +334,12 @@ export function evaluateCandidate(input: EvaluationInput): EvaluationBundle {
   const heldBaseline = metrics(compared.heldOut.baseline, cost);
   const heldCandidate = metrics(compared.heldOut.candidate, cost);
 
+  // Pair every fixture with itself: an aggregate count can stay equal while one fixture starts passing and
+  // another regresses, which is not an improvement and is not acceptable evidence.
+  const heldRegressions = pairedRegressions(compared.heldOut.baseline, compared.heldOut.candidate);
+  const devRegressions = pairedRegressions(compared.development.baseline, compared.development.candidate);
+  const heldGains = pairedGains(compared.heldOut.baseline, compared.heldOut.candidate);
+
   // The gate. Held-out is the side that counts, and two facts are never acceptable on the candidate side at
   // all: a hook that threw (the candidate's own code failing), and a side-effecting call that ran twice — a
   // harness change must not re-apply the same effect, the baseline's repeated writes are the baseline's defect.
@@ -267,11 +351,13 @@ export function evaluateCandidate(input: EvaluationInput): EvaluationBundle {
   // split, whatever the driver then decided; and an unverified stop above the baseline's count is the same thing.
   if (devCandidate.unverifiedAccepts > 0 || heldCandidate.unverifiedAccepts > 0) reasons.push("unverified_stop");
   if (heldCandidate.unverifiedStops > heldBaseline.unverifiedStops) reasons.push("unverified_stop");
+  // Paired non-regression: no fixture that passed on the baseline may fail on the candidate, in either split.
+  if (heldRegressions.length > 0 || devRegressions.length > 0) reasons.push("regression");
   if (heldCandidate.successRate < heldBaseline.successRate) reasons.push("regression");
   // No held-out verified stop at all is no evidence: a candidate that only spends budget has shown nothing.
   if (heldCandidate.successes === 0) reasons.push("regression");
-  // A development split that regressed is a regression too, even when held-out happens to hold.
-  if (devCandidate.successRate < devBaseline.successRate) reasons.push("regression");
+  // The declared benefit must materialise: an identical candidate, or one that merely breaks even, is a no-op.
+  if (heldGains.length < manifest.expectedBenefit.heldOutSuccessGain) reasons.push("no_measurable_benefit");
 
   return {
     schema: 1,
@@ -283,9 +369,12 @@ export function evaluateCandidate(input: EvaluationInput): EvaluationBundle {
     manifestDigest: manifestDigest(manifest),
     moduleDigest: manifest.module.digest,
     baselineDigest: manifest.baseline.digest,
+    suiteDigest: suiteDigest(suite),
+    evaluatorDigest: input.evaluatorDigest ?? null,
     suiteVersion: suite.version,
     modelProfile: manifest.modelProfile,
     budget: manifest.budget,
+    expectedBenefit: manifest.expectedBenefit,
     development: { baseline: devBaseline, candidate: devCandidate },
     heldOut: { baseline: heldBaseline, candidate: heldCandidate },
     runs: compared.candidateRuns,
@@ -293,11 +382,18 @@ export function evaluateCandidate(input: EvaluationInput): EvaluationBundle {
   };
 }
 
-/** True when a stored bundle was computed from the same manifest, module, baseline and suite as `now`. */
+/**
+ * True when a stored bundle was computed from the same manifest, module, baseline artifact, evaluator artifact and
+ * suite bytes as `now`. A version label alone is not enough: bytes are what the evidence is about.
+ */
 export function isSameEvidence(earlier: EvaluationBundle, now: EvaluationBundle): boolean {
   return earlier.manifestDigest !== null &&
     earlier.manifestDigest === now.manifestDigest &&
     earlier.moduleDigest === now.moduleDigest &&
     earlier.baselineDigest === now.baselineDigest &&
+    earlier.suiteDigest !== null &&
+    earlier.suiteDigest === now.suiteDigest &&
+    earlier.evaluatorDigest !== null &&
+    earlier.evaluatorDigest === now.evaluatorDigest &&
     earlier.suiteVersion === now.suiteVersion;
 }

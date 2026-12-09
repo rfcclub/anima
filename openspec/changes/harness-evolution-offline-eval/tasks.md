@@ -10,6 +10,10 @@
 - [x] Add the operator-facing runner `scripts/harness-evolution.ts` and the candidate directory
       `harness-candidates/pre-stop-verify/manifest.json`.
 - [x] Run the focused tests, the full suite and the publish guard.
+- [x] Revision after review: the runner validates the manifest, binds the artifact (trusted registry, existence,
+      byte digest) and derives the changed set from git *before* importing the candidate module; `fixture_budget` is
+      enforced before dispatch; the bundle pins the canonical suite digest and the evaluator artifact digest;
+      acceptance requires a predeclared `expectedBenefit` and paired non-regression by fixture id.
 
 ## Acceptance criteria mapping
 - AC-1 (four concerns mapped; narrow per-run hook adapter; no blanket rewrite): `src/harness-evolution/simulate.ts`
@@ -23,6 +27,14 @@
 - AC-5 (disposable workspace, no provider/secret/network, independent evaluator outside candidate write scope):
   `__tests__/harness-evolution/evaluate.test.ts` -> `negative tests > evaluator mutation: a candidate that rewrites its own judge is refused`
 - AC-6 (export an evidence bundle, no auto-deploy):
-  `__tests__/harness-evolution/runner.test.ts` -> `offline runner > evaluates a candidate directory, exports a bundle, and never deploys`
+  `__tests__/harness-evolution/runner.test.ts` -> `offline runner > evaluates the checked-in candidate and reports the comparison without deploying`
 - AC-7 (first candidate is a bounded loop-breaker plus pre-stop verification hook):
   `__tests__/harness-evolution/evaluate.test.ts` -> `offline evaluation > compares baseline and candidate on development and held-out fixtures with the required metrics`
+- AC-8 (artifact bound before load; the changed set is derived, not supplied):
+  `__tests__/harness-evolution/runner.test.ts` -> `offline runner > a candidate module outside the reviewed registry is refused before it is imported` and `offline runner > an unverifiable diff is inconclusive (exit 2), never read as clean`
+- AC-9 (fixture-run ceiling enforced before dispatch):
+  `__tests__/harness-evolution/evaluate.test.ts` -> `negative tests > fixture budget: a comparison that cannot fit is refused before any fixture runs`
+- AC-10 (paired non-regression and a predeclared benefit, so a no-op is not an acceptance):
+  `__tests__/harness-evolution/evaluate.test.ts` -> `negative tests > paired non-regression: a fix on one fixture does not pay for a break on another` and `negative tests > no-op: an identical candidate does not satisfy a declared benefit`
+- AC-11 (evidence freshness is bound to artifacts, not version strings):
+  `__tests__/harness-evolution/evaluate.test.ts` -> `negative tests > stale results: a changed fixture body under the same version is not the same evidence`
