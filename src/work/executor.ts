@@ -281,7 +281,13 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
               return `${limit} Keep working and commit finished steps on the work branch as you go. When the limit is reached you will ` +
                 "get separate turns to write the handoff note, so do not stop early to write it.";
             }
-            return "[progress] About an hour of work has passed. Commit your progress on the work branch if you have not yet.";
+            // A soft reminder, not a stop (rfcclub/anima#657): the worker commits and leaves a note, then carries on.
+            // The note is the one a limit stop captures, so it names this session's file and what it must say.
+            return "[progress] About an hour of work has passed. Commit your progress on the work branch if you have not yet, " +
+              `and write a handoff note to ../tmp/${handoffFileName(session.sessionId)} of what is done and what remains. ` +
+              (handoffTurns > 0
+                ? "You get separate turns at the limit to write it, so do not stop early: finish your current step first if it is nearly done."
+                : "Keep it short and keep working afterwards.");
           },
           ...(handoffTurns > 0 ? { handoff: {
             due: () => now() - startedAt >= input.deadlineMs,
