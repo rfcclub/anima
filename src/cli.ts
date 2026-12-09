@@ -38,6 +38,7 @@ import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless
 import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
 import { reviewRound, reviewThread, type ReviewRound } from "./mesh-jobs/review-thread";
 import { runCartridgeCli } from "./cartridge/cli";
+import { runSkillsCli } from "./skills/cli";
 import { runMeshTool } from "./mesh-a2a/agent-tools";
 import { rotateBearerToken } from "./services/abel-mem";
 import { appendBeamEntries, type BeamEntry } from "./dream/light-nap";
@@ -162,6 +163,9 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       return;
     case "cartridge":
       process.exitCode = await runCartridgeCli(rest);
+      break;
+    case "skills":
+      process.exitCode = await runSkillsCli(rest);
       break;
     case "seed":
       await seed(rest);
@@ -1111,6 +1115,8 @@ function usage(): never {
     '  anima work budget list [--agent <agent>]',
     '  Budget decisions use /work-budget in the authenticated Mesh work-loop inbox.',
     '  anima work retry-revise <workId> --job <failed-job-id> --head <full-sha> [--reviewer <login> ...]',
+    '  anima cartridge <validate|expand <name>|list|preview <agent> [--message <text>] [--mode <plan|edit|auto>]>',
+    '  anima skills eval <skill> --eval-set <path> --agent <room> [--runs N] [--budget N] [--tool <name>] [--description <text>] [--dry-run]',
     '  anima seed <agent> <path>',
     '  anima restart [--dev-only]',
   ].join("\n") + "\n");

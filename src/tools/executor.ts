@@ -7,6 +7,7 @@ import type { AgentMemoryStore } from "../memory/contract";
 import type { AnimaEntityStore } from "../memory/anima-entity-store";
 import type { ContextEngine } from "@anima/context-engine";
 import type { ToolPolicy } from "../config/types";
+import { activateSkill, ACTIVATE_TOOL, type SkillCatalog } from "../skills/activation";
 import { checkBroadScan, checkPolicy, checkSecretsPath, type PolicyRule } from "./policy-enforcer";
 import { handleWebChatTool } from "../web-chat/tool";
 import type { WebChatClient } from "../web-chat/client";
@@ -60,6 +61,8 @@ export interface ExecuteToolOptions {
   logCommand?: (record: ToolCommandRecord) => void;
   /** Limit for a bash or grep call, after which the command and everything it started are stopped. */
   commandTimeoutMs?: number;
+  /** The skills this turn served as catalog lines; only these can be activated. */
+  skillCatalog?: SkillCatalog;
 }
 
 /** Option, then `ANIMA_TOOL_COMMAND_TIMEOUT_MS`, then the default; only a finite positive value counts. */
@@ -195,6 +198,8 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
 
   try {
     switch (call.name) {
+      case ACTIVATE_TOOL:
+        return await activateSkill(opts.skillCatalog, args);
       case "anima_web_chat":
         return await handleWebChatTool(args, opts);
       case "bash":

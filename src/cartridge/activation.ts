@@ -3,6 +3,7 @@ import type { CartridgeLoader } from "./loader";
 import type { CartridgeEntry, CartridgeRegistry } from "./registry";
 import { estimateTokens } from "./registry";
 import type { CartridgeBlock, CartridgeKind, ExecutionPlan, SubstrateRetrievalPlan } from "./types";
+import { createSkillCatalogBuilder, type SkillCatalogBuilder } from "../skills/activation";
 
 const LAYER_ORDER: CartridgeKind[] = ["kernel", "persona", "role", "language", "framework", "project", "review", "task"];
 
@@ -20,6 +21,12 @@ export interface ActivationInput {
   budgetTokens?: number;
   /** Skip budget refusal (SC-008 force escape hatch). */
   force?: boolean;
+  /** The turn's model, so a stored skill eval can be checked (on-demand gate). */
+  model?: string;
+  /** The turn's provider; a stored eval is keyed by provider too when known. */
+  provider?: string;
+  /** Where a served catalog line is recorded; without it nothing goes on-demand. */
+  catalog?: SkillCatalogBuilder;
 }
 
 export interface ActivationResult {
@@ -66,7 +73,15 @@ export async function resolveActivation(
   const entry = input.entries.find((e) => e.name === name);
   if (!entry) return { base, events };
 
-  const check = await registry.budgetCheck(entry);
+  // Cost the cartridge as the turn will see it — a passed on-demand skill is a
+  // catalog line, not its body — without recording the costed lines in the turn's
+  // own catalog (a refused turn must not offer a skill it never served).
+  const check = await registry.budgetCheck(entry, {
+    model: input.model,
+    provider: input.provider,
+    // Without an activation path the turn inlines every skill, so cost that.
+    catalog: input.catalog ? createSkillCatalogBuilder() : undefined,
+  });
   const baseEstimate = base.reduce((sum, b) => sum + estimateTokens(b.content), 0);
   const budget = input.budgetTokens ?? check.budget;
   if (!input.force && (check.over || baseEstimate + check.estimate > budget)) {
@@ -79,7 +94,7 @@ export async function resolveActivation(
     return { base, events };
   }
 
-  const expanded = await registry.expand(entry);
+  const expanded = await registry.expand(entry, { model: input.model, provider: input.provider, catalog: input.catalog });
   events.push({
     type: "cartridge_activated",
     name: entry.name,
@@ -109,6 +124,12 @@ export interface ExecutionPlanInput {
   cartridgeOverride?: string | null;
   /** Fallback topK for cartridges without a retrieval policy. */
   fallbackTopK?: number;
+  /** The turn's model, so a stored skill eval can be checked (on-demand gate). */
+  model?: string;
+  /** The turn's provider; a stored eval is keyed by provider too when known. */
+  provider?: string;
+  /** Where a served catalog line is recorded; without it nothing goes on-demand. */
+  catalog?: SkillCatalogBuilder;
 }
 
 /** Resolve a full ExecutionPlan — multi-layer composition replacing single-slot activation. */
@@ -129,7 +150,7 @@ export async function resolveExecutionPlan(
     const entry = entries.find(e => e.name === name);
     if (entry) {
       universalEntries.push(entry);
-      const expanded = await registry.expand(entry);
+      const expanded = await registry.expand(entry, { model: input.model, provider: input.provider, catalog: input.catalog });
       universal.push(toBlock(entry, expanded));
     }
   }
@@ -155,7 +176,7 @@ export async function resolveExecutionPlan(
   if (input.cartridgeOverride === null) {
     // Force no pluggable layer winners; universal/dependencies still apply.
   } else if (overrideEntry && overrideEntry.kind) {
-    const expanded = await registry.expand(overrideEntry);
+    const expanded = await registry.expand(overrideEntry, { model: input.model, provider: input.provider, catalog: input.catalog });
     layerWinners.set(overrideEntry.kind, { entry: overrideEntry, expanded });
     events.push({ type: "cartridge_activated", name: overrideEntry.name, kind: overrideEntry.kind, scope: overrideEntry.scope, source: "override" });
   } else if (input.cartridgeOverride) {
@@ -168,7 +189,7 @@ export async function resolveExecutionPlan(
     const candidates = loader.resolveLayer(kind, entries, layerCtx);
     if (candidates.length > 0) {
       const winner = candidates[0].entry;
-      const expanded = await registry.expand(winner);
+      const expanded = await registry.expand(winner, { model: input.model, provider: input.provider, catalog: input.catalog });
       layerWinners.set(kind, { entry: winner, expanded });
     }
   }
@@ -186,7 +207,7 @@ export async function resolveExecutionPlan(
   // 4. Expand dependencies
   const dependencies: CartridgeBlock[] = [];
   for (const dep of dependencyEntries) {
-    const expanded = await registry.expand(dep);
+    const expanded = await registry.expand(dep, { model: input.model, provider: input.provider, catalog: input.catalog });
     dependencies.push(toBlock(dep, expanded));
   }
 

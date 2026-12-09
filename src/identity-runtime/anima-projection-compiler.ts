@@ -155,6 +155,9 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
         identity: request.identity,
         ...planPreferences(cartridges),
         cartridgeOverride: request.cartridgeOverride,
+        // No catalog is passed: the projection is built without the activation tool,
+        // so on-demand stays inlined on this path (fail closed, #685 review P1).
+        model: this.options.agent.config.provider.model,
         recentTasks: recentTasksFromEvents(this.options.recentEvents ?? []),
       },
     );
