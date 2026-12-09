@@ -103,7 +103,7 @@ export function buildWorkGoal(input: { work: WorkRecord; issue: WorkIssue; kind:
     ] : []),
   ];
   if (input.kind === "revise") {
-    lines.push("", "This is a revision. A reviewer asked for changes on your pull request. Address every finding by editing the files, commit the change, and call the publish tool action 'push' so the pull request head moves. Do not answer DONE unless you committed and pushed a new head; a no-op revision is a failure.", "<review>", (input.feedback ?? "(no feedback text was available; read the pull request)").trim(), "</review>");
+    lines.push("", "This is a revision. A reviewer asked for changes on your pull request. Address every finding by editing the files, commit the change, and call the publish tool action 'push' so the pull request head moves. Do not answer DONE unless you committed and pushed a new head; a no-op revision is a failure.", "Review threads: Before you push, resolve every review comment locally (fix it in the files, or decide it is not a defect and keep the reason). After the push, reply on every review thread with what changed (the commit) or why nothing did, then resolve it, using the review_threads, review_reply and review_resolve actions of the GitHub tool when you have it; a thread that is already resolved still gets a reply. Do not resolve a thread you did not reply to. If those actions are refused, say so in your DONE reason.", "<review>", (input.feedback ?? "(no feedback text was available; read the pull request)").trim(), "</review>");
   }
   const handoff = input.handoff;
   if (handoff?.covered && handoff.text.length > 0 && handoff.text.length <= HANDOFF_MAX_CHARS) {

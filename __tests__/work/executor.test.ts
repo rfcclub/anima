@@ -497,6 +497,10 @@ describe("the goal", () => {
     expect(g).toContain("This is a revision");
     expect(g).toContain("pull request head moves");
     expect(g).toContain("no-op revision is a failure");
+    // review-thread rule: resolve locally before the push, then reply and resolve on the pull request
+    expect(g).toContain("Before you push, resolve every review comment locally");
+    expect(g).toContain("After the push, reply on every review thread");
+    expect(g).toContain("a thread that is already resolved still gets a reply");
     expect(g).toContain("<review>\nplease add a test for the empty case");
     expect(g).not.toContain("action 'open_pr'");
   });
