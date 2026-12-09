@@ -14,3 +14,10 @@ test("CORE-DOC: operator docs list the core bind opt-in and its loopback default
   expect(ops).toContain("ANIMA_CORE_HOST");
   expect(ops).toContain("127.0.0.1");
 });
+
+test("CORE-DOC-2: the webhook guidance forwards only POST /webhook/telegram through a public proxy", () => {
+  const section = read("docs/SERVER_OPS.md").split("### Core HTTP binding and trusted hosts")[1] ?? "";
+  expect(section).toContain("Only `POST /webhook/telegram`");
+  expect(section).toContain("reject every other method and path");
+  expect(section).toContain("not client authentication");
+});
