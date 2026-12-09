@@ -73,7 +73,6 @@ export interface SessionConfig {
   defaultMode: PermissionMode;
   autoModeOptIn: boolean;
   compactThreshold: number;
-  idleTimeoutMs?: number;
   maxTokens?: number;
   /** Token budget for the substrate section of the compiled prompt (default 2000). */
   substrateViewMaxTokens?: number;
@@ -267,7 +266,6 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
       defaultMode,
       autoModeOptIn,
       compactThreshold: readNumber(session, "session.compactThreshold") ?? 60000,
-      idleTimeoutMs: readNumber(session, "session.idleTimeoutMs"),
       maxTokens: readNumber(session, "session.maxTokens"),
       substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
       resetAfterDream: readOptionalBoolean(session, "session.resetAfterDream"),
