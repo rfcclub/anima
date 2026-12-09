@@ -314,6 +314,66 @@ test("a non-streamed request (default) still parses a plain JSON body unchanged"
   expect(result.message.content).toBe("ok");
 });
 
+// ── per-request reasoning effort ─────────────────────────────────────────────
+// A reasoning model spends most of its output budget thinking. The request may
+// ask for less, but only when the model's provider entry lists the value, and
+// the request value wins over a model-level extraParams default.
+
+function reasoningDef(extra: Record<string, unknown> = {}, efforts: string[] | null = ["minimal", "low", "medium", "high"]): ProviderDef {
+  return providerDef({
+    models: [{ id: "deepseek-v4-flash", ...(efforts !== null ? { reasoningEfforts: efforts } : {}), ...extra }],
+  });
+}
+
+async function bodyFor(def: ProviderDef, reasoningEffort?: string): Promise<Record<string, unknown>> {
+  let captured: Record<string, unknown> = {};
+  globalThis.fetch = (async (_input, init = {}) => {
+    captured = JSON.parse(init.body as string);
+    return jsonResponse();
+  }) as typeof fetch;
+  await new OpenAIv1ChatProvider(def).query({
+    agent: "lena", mode: "plan", model: "deepseek-v4-flash",
+    messages: [{ role: "user", content: "hi" }],
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+  });
+  return captured;
+}
+
+test("reasoning effort: absent request value leaves the body without reasoning_effort", async () => {
+  const body = await bodyFor(reasoningDef());
+  expect("reasoning_effort" in body).toBe(false);
+});
+
+test("reasoning effort: a listed value is sent as reasoning_effort and max_tokens is untouched", async () => {
+  const body = await bodyFor(reasoningDef(), "minimal");
+  expect(body.reasoning_effort).toBe("minimal");
+  expect("max_tokens" in body).toBe(false);
+});
+
+test("reasoning effort: a value the model does not list is not sent and warns once", async () => {
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+  try {
+    const body = await bodyFor(reasoningDef(), "none");
+    expect("reasoning_effort" in body).toBe(false);
+    expect(warnings.filter((line) => line.includes("reasoning_effort"))).toHaveLength(1);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test("reasoning effort: a model with no allowlist never sends the field", async () => {
+  const body = await bodyFor(reasoningDef({}, null), "minimal");
+  expect("reasoning_effort" in body).toBe(false);
+});
+
+test("reasoning effort: the request value wins over the model extraParams default, which still applies alone", async () => {
+  const def = reasoningDef({ extraParams: { reasoning_effort: "low" } });
+  expect((await bodyFor(def, "minimal")).reasoning_effort).toBe("minimal");
+  expect((await bodyFor(def)).reasoning_effort).toBe("low");
+});
+
 function providerDef(overrides: Partial<ProviderDef> = {}): ProviderDef {
   return {
     id: "exampleprov",

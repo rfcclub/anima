@@ -10,6 +10,8 @@ export interface ProviderModelDef {
   id: string;
   label?: string;
   extraParams?: Record<string, unknown>;
+  /** reasoning_effort values this model accepts per request (OpenAI-compatible chat). Absent: a request value is never sent. */
+  reasoningEfforts?: string[];
 }
 
 export interface ProviderDef {
