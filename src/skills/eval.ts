@@ -136,7 +136,10 @@ function activationTool(): ProviderToolDefinition {
 
 function evalTools(subject: SkillEvalSubject): ProviderToolDefinition[] {
   return subject.tool
-    ? [activationTool(), { name: subject.tool, description: `Search long-term memory.`, parameters: { type: "object", properties: {} } }]
+    // The wrapper's tool is offered by name only: the eval measures whether the agent
+    // reaches for it instead of loading the skill, so a description copied from one
+    // particular skill (memory search) would bias the measurement.
+    ? [activationTool(), { name: subject.tool, description: `The tool this skill exists to call.`, parameters: { type: "object", properties: {} } }]
     : [activationTool()];
 }
 
@@ -167,8 +170,11 @@ function activatedName(call: ProviderToolCall): string {
  */
 function classify(call: ProviderToolCall | undefined, subject: SkillEvalSubject): SkillEvalOutcome {
   if (!call) return "other";
-  if (call.name === ACTIVATE_TOOL && activatedName(call) === subject.name) return "activated";
+  // A wrapper's own tool is checked first: if that tool happens to be the activation
+  // tool, a direct call is the redundancy the eval is meant to report, not an
+  // activation of the measured skill.
   if (subject.tool && call.name === subject.tool) return "direct_tool";
+  if (call.name === ACTIVATE_TOOL && activatedName(call) === subject.name) return "activated";
   return "other";
 }
 
@@ -195,14 +201,22 @@ async function runOnce(
   };
   const answer = options.provider.query(request);
   if (isAsyncGenerator<ProviderChunk>(answer)) {
+    // A streamed run reports its model on a usage chunk, so every chunk is inspected
+    // for one: a provider that falls back to another model must not slip past the
+    // mismatch check just because it streams.
+    let observedModel: string | undefined;
     for await (const chunk of answer) {
+      if (chunk.usage?.model) observedModel = chunk.usage.model;
       if (chunk.type === "tool_call" || chunk.type === "tool_use") {
         // Return from inside the loop: the generator is closed and nothing after the
         // first complete tool call is read.
-        return { outcome: classify(chunk.tool_call ?? chunk.tool_use, subject) };
+        return {
+          outcome: classify(chunk.tool_call ?? chunk.tool_use, subject),
+          ...(observedModel ? { observedModel } : {}),
+        };
       }
     }
-    return { outcome: "other" };
+    return { outcome: "other", ...(observedModel ? { observedModel } : {}) };
   }
   const response = await (answer as Promise<ProviderResponse>);
   // Only the first call is classified, exactly like the streamed path.

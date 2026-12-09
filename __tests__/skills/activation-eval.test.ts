@@ -321,6 +321,78 @@ describe("skill activation eval runner", () => {
     expect(report.passed).toBe(false);
   });
 
+  test("a streamed answer from another model earns no receipt", async () => {
+    // The streamed path must read the final usage chunk too: a provider that streams a
+    // fallback model's answer must not earn a receipt for the configured model.
+    const provider: Provider = {
+      name: "streaming",
+      query() {
+        return (async function* () {
+          yield { type: "text" as const, content: "answer" };
+          yield { type: "text" as const, content: "", usage: { input_tokens: 1, output_tokens: 1, model: "fallback-model" } };
+        })();
+      },
+    };
+
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: EVAL_SET,
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 1,
+    });
+
+    expect(report.model_mismatch).toBe(true);
+    expect(report.observed_models).toEqual(["fallback-model"]);
+    expect(report.passed).toBe(false);
+  });
+
+  test("a wrapper skill whose own tool is named activate_skill still counts direct calls as direct", async () => {
+    // A wrapper skill can exist to make the agent call a tool that happens to be called
+    // activate_skill; that call is the tool, not an activation of the measured skill.
+    const provider: Provider = {
+      name: "fake",
+      async query(): Promise<ProviderResponse> {
+        return toolCall(ACTIVATE_TOOL, {});
+      },
+    };
+
+    const report = await runSkillActivationEval({
+      skill: { ...SKILL, tool: ACTIVATE_TOOL },
+      evalSet: [{ query: "what did we decide", should_trigger: true }],
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 3,
+    });
+
+    expect(report.queries[0]).toMatchObject({ activated: 0, direct_tool: 3, other: 0 });
+    expect(report.redundant).toBe(true);
+  });
+
+  test("the wrapper's tool is offered with a neutral description, not a memory one", async () => {
+    const requests: ProviderRequest[] = [];
+    await runSkillActivationEval({
+      skill: { ...SKILL, tool: "deploy_preview" },
+      evalSet: [{ query: "what did we decide", should_trigger: true }],
+      provider: {
+        name: "fake",
+        async query(request: ProviderRequest): Promise<ProviderResponse> {
+          requests.push(request);
+          return { message: { role: "assistant", content: "answer" } };
+        },
+      },
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 1,
+    });
+
+    const tool = (requests[0]!.tools ?? []).find((entry) => entry.name === "deploy_preview");
+    expect(tool).toBeDefined();
+    expect(tool!.description).not.toContain("memory");
+  });
+
   test("an eval run writes nothing to memory, inboxes or the work queue", async () => {
     const root = await mkdtemp(join(tmpdir(), "skill-eval-isolation-"));
     for (const [dir, file, body] of [

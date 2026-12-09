@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -230,6 +230,7 @@ export class CartridgeRegistry {
    * Skills directory `skills/<name>/SKILL.md`.
    */
   private async resolveSkill(name: string): Promise<ResolvedSkill | null> {
+    if (!isSafeSkillName(name)) return null;
     for (const root of [this.projectRoot, this.globalRoot, this.colonyRoot]) {
       for (const path of [join(root, "skills", `${name}.md`), join(root, "skills", name, "SKILL.md")]) {
         if (!existsSync(path)) continue;
@@ -249,8 +250,15 @@ export class CartridgeRegistry {
     return null;
   }
 
-  async budgetCheck(entry: CartridgeEntry): Promise<{ over: boolean; estimate: number; budget: number }> {
-    const expanded = await this.expand(entry);
+  /** The token cost of the cartridge as the turn will actually see it. Passing the
+   *  turn's model and catalog lets a passed on-demand skill count as its catalog line
+   *  instead of its body, so the budget gate never refuses a turn the skill was
+   *  measured for. */
+  async budgetCheck(
+    entry: CartridgeEntry,
+    options: ExpandOptions = {},
+  ): Promise<{ over: boolean; estimate: number; budget: number }> {
+    const expanded = await this.expand(entry, options);
     const estimate = estimateTokens(expanded);
     const budget = entry.budgetTokens ?? 5000;
     return { over: estimate > budget, estimate, budget };
@@ -259,6 +267,7 @@ export class CartridgeRegistry {
   /** Read a skill file from the skills/ directories (project, global, colony).
    *  Returns content after the YAML frontmatter, or null if not found/unreadable. */
   async readSkill(name: string): Promise<string | null> {
+    if (!isSafeSkillName(name)) return null;
     // Search project first, then global, then colony
     for (const root of [this.projectRoot, this.globalRoot, this.colonyRoot]) {
       const path = join(root, "skills", `${name}.md`);
@@ -452,6 +461,18 @@ function parseSkillDeclarations(
     console.warn(`[cartridge] ${where}: each entry must be a skill name — ignored`);
   }
   return { names, activation };
+}
+
+/**
+ * Whether a declared skill name is a bare name inside the skills directory. A name is
+ * untrusted frontmatter, so anything that could step out of `skills/` — a path
+ * separator, a `..` segment or an absolute path — is refused rather than resolved.
+ */
+export function isSafeSkillName(name: string): boolean {
+  if (!name || isAbsolute(name)) return false;
+  // A separator or a `..` segment can step out of the skills directory, so a name
+  // must be a bare file stem.
+  return !name.includes("/") && !name.includes("\\") && !name.includes("..");
 }
 
 export const LOCKED_WRITE_SCOPES: readonly string[] = ["identity", "private", "heartwood"];

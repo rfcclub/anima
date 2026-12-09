@@ -3,7 +3,7 @@ import type { CartridgeLoader } from "./loader";
 import type { CartridgeEntry, CartridgeRegistry } from "./registry";
 import { estimateTokens } from "./registry";
 import type { CartridgeBlock, CartridgeKind, ExecutionPlan, SubstrateRetrievalPlan } from "./types";
-import type { SkillCatalogBuilder } from "../skills/activation";
+import { createSkillCatalogBuilder, type SkillCatalogBuilder } from "../skills/activation";
 
 const LAYER_ORDER: CartridgeKind[] = ["kernel", "persona", "role", "language", "framework", "project", "review", "task"];
 
@@ -73,7 +73,15 @@ export async function resolveActivation(
   const entry = input.entries.find((e) => e.name === name);
   if (!entry) return { base, events };
 
-  const check = await registry.budgetCheck(entry);
+  // Cost the cartridge as the turn will see it — a passed on-demand skill is a
+  // catalog line, not its body — without recording the costed lines in the turn's
+  // own catalog (a refused turn must not offer a skill it never served).
+  const check = await registry.budgetCheck(entry, {
+    model: input.model,
+    provider: input.provider,
+    // Without an activation path the turn inlines every skill, so cost that.
+    catalog: input.catalog ? createSkillCatalogBuilder() : undefined,
+  });
   const baseEstimate = base.reduce((sum, b) => sum + estimateTokens(b.content), 0);
   const budget = input.budgetTokens ?? check.budget;
   if (!input.force && (check.over || baseEstimate + check.estimate > budget)) {

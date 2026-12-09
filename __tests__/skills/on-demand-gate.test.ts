@@ -223,3 +223,77 @@ describe("recording an eval result", () => {
     expect(stored.results["model-b"]!.passed).toBe(false);
   });
 });
+
+describe("a declared skill name cannot escape the skills directory", () => {
+  test("a traversal-shaped name is never resolved, and the skill is skipped with a warning", async () => {
+    const root = await mkdtemp(join(tmpdir(), "skill-traversal-"));
+    await mkdir(join(root, "skills"), { recursive: true });
+    await mkdir(join(root, "cartridges", "shared"), { recursive: true });
+    // A file just outside skills/ that a `../` name would reach.
+    await writeFile(join(root, "secret.md"), "---\ndescription: not a skill\n---\n\nOUTSIDE SECRET\n");
+    await writeFile(
+      join(root, "cartridges", "shared", "programming.md"),
+      `---\ncategory: craft\nkind: role\nname: programming\nguides:\n  - ../secret\n---\n\n# Programming\n`,
+    );
+    const registry = new CartridgeRegistry({ projectRoot: root, globalRoot: "/nonexistent", colonyRoot: "/nonexistent" });
+    const warnings: string[] = [];
+    const original = console.warn;
+    console.warn = (message: unknown) => { warnings.push(String(message)); };
+    let text: string;
+    try {
+      const entry = (await registry.list("tester")).find((e) => e.name === "programming")!;
+      text = await registry.expand(entry, { model: "model-a" });
+      // The legacy/read path is guarded too.
+      expect(await registry.readSkill("../secret")).toBeNull();
+    } finally {
+      console.warn = original;
+    }
+
+    expect(text).not.toContain("OUTSIDE SECRET");
+    expect(text).toContain("# Programming");
+    expect(warnings.some((warning) => warning.includes("../secret"))).toBe(true);
+  });
+
+  test("an absolute path is not resolved as a skill name", async () => {
+    const root = await mkdtemp(join(tmpdir(), "skill-absolute-"));
+    await mkdir(join(root, "skills"), { recursive: true });
+    await mkdir(join(root, "cartridges", "shared"), { recursive: true });
+    await writeFile(
+      join(root, "cartridges", "shared", "programming.md"),
+      `---\ncategory: craft\nkind: role\nname: programming\nguides: ["/etc/passwd"]\n---\n\n# Programming\n`,
+    );
+    const registry = new CartridgeRegistry({ projectRoot: root, globalRoot: "/nonexistent", colonyRoot: "/nonexistent" });
+    const original = console.warn;
+    console.warn = () => {};
+    let text: string;
+    try {
+      const entry = (await registry.list("tester")).find((e) => e.name === "programming")!;
+      text = await registry.expand(entry, { model: "model-a" });
+      expect(await registry.readSkill("/etc/passwd")).toBeNull();
+    } finally {
+      console.warn = original;
+    }
+
+    expect(text).not.toContain("root:");
+    expect(text).toContain("# Programming");
+  });
+});
+
+describe("the budget gate sees what the turn will actually serve", () => {
+  test("a passing on-demand skill is costed as its catalog line, not its body", async () => {
+    const { root, registry } = await setup("", "budget_tokens: 200\nguides:\n  - name: recall-history\n    activation: on-demand\n");
+    // A body far over the cartridge's whole budget; the catalog line is not.
+    await writeFile(
+      join(root, "skills", "recall-history.md"),
+      `---\ntype: skill\ncategory: craft\nname: recall-history\ndescription: ${DESCRIPTION}\n---\n\n${"x".repeat(4000)}\n`,
+    );
+    await storeResult(root, "model-a", true);
+
+    const entry = (await registry.list("tester")).find((e) => e.name === "programming")!;
+    const inlined = await registry.budgetCheck(entry);
+    const served = await registry.budgetCheck(entry, { model: "model-a", catalog: createSkillCatalogBuilder() });
+
+    expect(inlined.over).toBe(true);
+    expect(served.over).toBe(false);
+  });
+});
