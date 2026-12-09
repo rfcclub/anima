@@ -107,6 +107,36 @@ describe("anima skills eval", () => {
     expect(errors.join("")).toContain("--dry-run");
   });
 
+  test("--tool makes a direct tool call a pass and reports the skill redundant", async () => {
+    const { root, roomsDir, skillPath, evalSet } = await setup("guides: [recall-history]\n");
+    const out: string[] = [];
+    const code = await runSkillsCli(
+      ["eval", "recall-history", "--eval-set", evalSet, "--agent", "cleo", "--tool", "recall_search"],
+      {
+        projectRoot: root,
+        resolveRoomsDir: () => roomsDir,
+        loadRoomConfig: roomConfigLoader(),
+        createProvider: async () => ({
+          name: "fake",
+          async query(request) {
+            const last = request.messages[request.messages.length - 1];
+            const text = typeof last?.content === "string" ? last.content : "";
+            return text.startsWith("what did we decide")
+              ? { message: { role: "assistant", content: null }, tool_calls: [{ id: "c1", name: "recall_search", arguments: "{}" }] }
+              : { message: { role: "assistant", content: "answer" } };
+          },
+        }),
+        write: (s) => out.push(s),
+        error: (s) => { throw new Error(s); },
+      },
+    );
+
+    expect(code).toBe(0);
+    expect(out.join("")).toContain("redundant");
+    const stored = JSON.parse(await Bun.file(skillEvalPath(skillPath)).text());
+    expect(stored.results["model-a"].passed).toBe(true);
+  });
+
   test("an unknown skill fails and names it", async () => {
     const { root, roomsDir, evalSet } = await setup("guides: [recall-history]\n");
     const errors: string[] = [];
