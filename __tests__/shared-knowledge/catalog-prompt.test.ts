@@ -48,3 +48,24 @@ describe("shared-knowledge catalog in the prompt", () => {
     expect(prompt.dynamicSuffix).not.toContain("Shared Knowledge");
   });
 });
+
+describe("the prompter's own boundary gate", () => {
+  const catalog = "## Shared Knowledge\n\n- notes: 1 document, newest 2026-02-01";
+
+  test("a declared remote recipient never receives the catalog, whatever text the caller passed", () => {
+    // A caller that forgets to gate must not leak source metadata off-host: the
+    // prompt builder itself fails closed for a recipient that is not local.
+    const remote = buildSystemPrompt(agent(), { sharedKnowledgeCatalog: catalog, provider: { localOnly: false } });
+    expect(remote.full).not.toContain("Shared Knowledge");
+    expect(remote.full).not.toContain("notes");
+    const undeclared = buildSystemPrompt(agent(), { sharedKnowledgeCatalog: catalog, provider: undefined });
+    expect(undeclared.full).toContain("## Shared Knowledge");
+  });
+
+  test("a local recipient keeps the catalog", () => {
+    const local = buildSystemPrompt(agent(), { sharedKnowledgeCatalog: catalog, provider: { localOnly: true } });
+    expect(local.full).toContain("## Shared Knowledge");
+    expect(local.dynamicSuffix).toContain("notes");
+    expect(local.staticPrefix).not.toContain("Shared Knowledge");
+  });
+});
