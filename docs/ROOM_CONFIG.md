@@ -151,7 +151,7 @@ policy:
     - grep
     - glob
     - edit
-  deniedPatterns:         # optional — blocked command patterns
+  deniedPatterns:         # optional — blocked command regexes
     - rm -rf
     - git push --force
 ```
@@ -161,7 +161,7 @@ policy:
 - **`allowedRoots`** *(required, string[])* — File system roots the agent is permitted to access. All other paths are denied.
 - **`readOnlyRoots`** *(optional, string[])* — Subset of allowedRoots that are read-only. Writes to these paths are denied even in edit mode.
 - **`allowedTools`** *(optional, string[])* — Required when `autoModeOptIn: true`. Whitelist of permitted tools in auto mode. Valid tools: `read`, `write`, `edit`, `grep`, `glob`, `bash`, `web_search`, `web_fetch`, etc.
-- **`deniedPatterns`** *(optional, string[])* — Shell command patterns to block. Applied as substring match.
+- **`deniedPatterns`** *(optional, string[])* — Shell command patterns to block. Each entry is a regular expression matched against the whole command line; a pattern that does not compile is a config error and the room refuses to load.
 
 ### Mode Behavior
 

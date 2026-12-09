@@ -222,3 +222,54 @@ ${extra}
     expect(() => loadRoomConfig(baseYaml("cartridges: [programming]\n"))).toThrow("cartridges");
   });
 });
+
+describe("deniedPatterns are validated at load time", () => {
+  const base = (patterns: string) => `
+identity:
+  name: pattern-agent
+  label: Pattern Agent
+provider:
+  type: openai
+policy:
+  allowedRoots: ["/tmp"]
+  deniedPatterns:
+${patterns}
+session:
+  defaultMode: plan
+boot:
+  gene: /tmp/gene.md
+  sessionContext:
+    - path: /tmp/context.md
+`;
+
+  test("an invalid regex is refused instead of degrading to a substring match", async () => {
+    const { loadRoomConfig, ConfigValidationError } = await import("../../src/config/types");
+    expect(() => loadRoomConfig(base('    - "(unclosed"'))).toThrow(ConfigValidationError);
+    expect(() => loadRoomConfig(base('    - "(unclosed"'))).toThrow("policy.deniedPatterns");
+  });
+
+  test("valid regexes load unchanged", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    expect(loadRoomConfig(base('    - "rm\\\\s+-rf"\n    - "\\\\.ssh"')).policy.deniedPatterns).toEqual(["rm\\s+-rf", "\\.ssh"]);
+  });
+
+  test("an absent block stays undefined", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    const yaml = `
+identity:
+  name: pattern-agent
+  label: Pattern Agent
+provider:
+  type: openai
+policy:
+  allowedRoots: ["/tmp"]
+session:
+  defaultMode: plan
+boot:
+  gene: /tmp/gene.md
+  sessionContext:
+    - path: /tmp/context.md
+`;
+    expect(loadRoomConfig(yaml).policy.deniedPatterns).toBeUndefined();
+  });
+});
