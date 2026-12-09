@@ -843,6 +843,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
     store.setState(w711.workId, "running");
     store.recordPullRequest(w711.workId, { number: 711, head, url: "https://github.com/rfcclub/anima/pull/711" });
     store.setState(w711.workId, "revising");
+    store.appendEvent(w711.workId, "revise-dispatched", { jobId: "job-711-revise", head, number: 711 });
 
     const queue = new RealisticMeshQueue();
     // Priority-100 new-issue start-work outranks europa's priority-0 pinned revise.
@@ -1005,6 +1006,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
     store.setState(w711.workId, "running");
     store.recordPullRequest(w711.workId, { number: 711, head, url: "https://github.com/rfcclub/anima/pull/711" });
     store.setState(w711.workId, "revising");
+    store.appendEvent(w711.workId, "revise-dispatched", { jobId: "job-711-revise-after-64", head, number: 711 });
 
     const queue = new RealisticMeshQueue();
     for (let i = 1; i <= 64; i += 1) {
@@ -1079,6 +1081,7 @@ describe("work-pinned-job-eligibility (#716)", () => {
     store.setState(w711.workId, "running");
     store.recordPullRequest(w711.workId, { number: 711, head, url: "https://github.com/rfcclub/anima/pull/711" });
     store.setState(w711.workId, "revising");
+    store.appendEvent(w711.workId, "revise-dispatched", { jobId: "job-711-revise-stall", head, number: 711 });
 
     const queue = new RealisticMeshQueue();
     queue.enqueue({
