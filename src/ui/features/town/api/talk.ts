@@ -411,7 +411,7 @@ export async function handleTalk(
   deps?: UIServerDeps,
 ): Promise<Response> {
   if (agentName === "@shared") return json({ error: "shared_conversation_requires_authorized_api" }, 403);
-  let body: { message?: string; imageData?: string; mode?: string; model?: string; addressee?: string; thinking?: { budget: 'low' | 'medium' | 'high' }; effort?: 'fast' | 'normal' | 'deep' };
+  let body: { message?: string; imageData?: string; mode?: string; model?: string; addressee?: string; thinking?: { budget: 'low' | 'medium' | 'high' }; effort?: 'fast' | 'normal' | 'deep'; reasoningEffort?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -892,6 +892,10 @@ export async function handleTalk(
   const modelOverride = body.model
     ? (body.model.includes("/") ? body.model.split("/").slice(1).join("/") : body.model)
     : undefined;
+  // Optional per-turn reasoning effort; anything that is not a short token is ignored rather than rejected.
+  const reasoningEffort = typeof body.reasoningEffort === "string" && /^[a-z0-9_-]{1,32}$/i.test(body.reasoningEffort)
+    ? body.reasoningEffort
+    : undefined;
 
   // Built inside the room lock (see the factory below), so a send that queued behind another reads the turns after
   // that one has finished, and the compaction runs under the lock too. Speaker resolution above is done first,
@@ -911,6 +915,7 @@ export async function handleTalk(
       mode: mode as PermissionMode,
       sessionId,
       modelOverride,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       memoryStore: agentMemoryStore,
       contextEngine: agentContextEngine as unknown as ContextEngine | undefined,
       contextConversationId: `ui:${talkAgent}:${sessionId}`,
