@@ -3,7 +3,8 @@ import { homedir } from "node:os";
 import { promises as dns } from "node:dns";
 import type { ProviderToolCall } from "../providers/interface";
 import { runMeshTool } from "../mesh-a2a/agent-tools";
-import type { AgentMemoryStore } from "../memory/contract";
+import type { AgentMemoryStore, MemoryScope } from "../memory/contract";
+import { isMemoryScope } from "../memory/scope";
 import type { AnimaEntityStore } from "../memory/anima-entity-store";
 import type { ContextEngine } from "@anima/context-engine";
 import type { ToolPolicy } from "../config/types";
@@ -636,9 +637,13 @@ async function handleAnimaMemoryTool(
 
   switch (toolName) {
     case "anima_remember": {
+      const scope = args.scope === undefined ? "fact" : args.scope;
+      if (!isMemoryScope(scope)) {
+        return JSON.stringify({ status: "error", message: `unknown memory scope: ${String(scope)}` });
+      }
       const entry = await store.remember({
         content: String(args.content ?? ""),
-        scope: (args.scope as string | undefined) as never ?? "fact",
+        scope,
         confidence: typeof args.confidence === "number" ? args.confidence : 0.8,
         tags: Array.isArray(args.tags) ? args.tags as string[] : [],
         source: String(args.source ?? "agent-tool"),
@@ -650,7 +655,9 @@ async function handleAnimaMemoryTool(
     case "anima_recall": {
       const entries = await store.recall(String(args.query ?? ""), {
         topK: typeof args.top_k === "number" ? args.top_k : 5,
-        scopes: Array.isArray(args.scopes) ? args.scopes as never[] : undefined,
+        scopes: Array.isArray(args.scopes)
+          ? args.scopes.filter((scope): scope is MemoryScope => isMemoryScope(scope))
+          : undefined,
         minConfidence: typeof args.min_confidence === "number" ? args.min_confidence : 0,
       });
       return JSON.stringify(entries.map((e) => ({ id: e.id, content: e.content, scope: e.scope, confidence: e.confidence })));

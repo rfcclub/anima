@@ -18,6 +18,7 @@ import { executeRetrievalPlan } from "../cartridge/retrieval";
 import type { ExecutionPlan, RetrievedMemory } from "../cartridge/types";
 import { produceIdentitySummary, tierSoul } from "../identity/engine";
 import { DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
+import { untrustedSection } from "../memory/untrusted";
 import type { MemoryAdapter } from "../memory/adapter";
 import { NullMemoryAdapter } from "../memory/null-adapter";
 import type { SessionStore } from "../memory/session-store";
@@ -207,7 +208,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
       sessionId: this.options.memoryRecall?.sessionId,
     });
     if (recalled.length === 0) return system;
-    return `${system}\n\n[Memory Context]\n${recalled.map((entry) => `- ${entry.content}`).join("\n")}`;
+    return `${system}\n\n${untrustedSection("[Memory Context]", recalled.map((entry) => entry.content))}`;
   }
 }
 

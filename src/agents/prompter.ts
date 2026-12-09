@@ -1,4 +1,5 @@
 import type { LoadedAgent } from "./loader";
+import { frameUntrustedMemory } from "../memory/untrusted";
 import type { PermissionMode } from "../config/types";
 import type { CartridgeBlock, ExecutionPlan, IdentitySummary, RetrievedMemory } from "../cartridge/types";
 import { LOOP_DIRECTIVE } from "./loop";
@@ -284,7 +285,10 @@ function formatMemoryRecall(loadedAgent: LoadedAgent, dynamicRecall: string[] = 
     return undefined;
   }
 
-  return sections.join("\n\n");
+  // Recall text and extra-action stdout are replayed data: an agent can store
+  // arbitrary text with `anima_remember`, and stdout carries whatever the action
+  // read. Fence it so it cannot act as a system-role instruction.
+  return frameUntrustedMemory(sections.join("\n\n"));
 }
 
 function modeDirective(mode: PermissionMode): string {
