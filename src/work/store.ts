@@ -1964,6 +1964,9 @@ export class WorkStore {
       const events = this.listEvents(input.workId);
       const stalled = events.filter((event) => event.kind === "revise-stalled").at(-1);
       if (!stalled || stalled.seq !== input.stalledSeq) return false;
+      const stalledHead = typeof (stalled.detail as { head?: unknown } | null)?.head === "string"
+        ? (stalled.detail as { head: string }).head : "";
+      if (!stalledHead || stalledHead.toLowerCase() !== input.head.toLowerCase()) return false;
       if (events.some((event) => event.kind === "session-reserved" && event.seq > stalled.seq)) return false;
       this.setState(input.workId, "revising");
       this.writeEvent(input.workId, "revise-dispatched", {
@@ -1980,10 +1983,14 @@ export class WorkStore {
     return this.db.transaction(() => {
       const work = this.getWork(input.workId);
       if (!work || work.state !== "blocked" || work.blockedReason !== REVISE_STALLED_REASON ||
-          work.generation !== input.generation) return false;
+          work.generation !== input.generation ||
+          (work.prHead ?? "").toLowerCase() !== input.head.toLowerCase()) return false;
       const events = this.listEvents(input.workId);
       const stalled = events.filter((event) => event.kind === "revise-stalled").at(-1);
       if (!stalled) return false;
+      const stalledHead = typeof (stalled.detail as { head?: unknown } | null)?.head === "string"
+        ? (stalled.detail as { head: string }).head : "";
+      if (!stalledHead || stalledHead.toLowerCase() !== input.head.toLowerCase()) return false;
       const isLateClaim = input.jobState === "late-claim";
       if (events.some((event) => {
         if (event.kind !== "revise-late-report" || event.seq <= stalled.seq) return false;

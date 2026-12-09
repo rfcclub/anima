@@ -143,10 +143,12 @@ test("[AC-1] parks stalled revising work with revise-stalled event, guards open 
     const dispatched: Record<string, unknown>[] = [];
     const pollIssue = () => dispatchApprovedIssues({
       config: makePipelineCfg(),
-      work: makeWorkCfg(),
+      work: { ...makeWorkCfg(), extraAuthors: [] },
       store,
       mesh: { enqueue: async (job) => { dispatched.push(job); return { id: `start-${dispatched.length}`, state: "queued", createdAt: clock }; } },
-      gh: async () => JSON.stringify([{ number: 99, body: "next approved issue", createdAt: new Date(clock).toISOString(), labels: [{ name: "orca:approved" }] }]),
+      gh: async (args: string[]) => args[0] === "api"
+        ? JSON.stringify(["orca:approved"])
+        : JSON.stringify([{ number: 99, body: "next approved issue", createdAt: new Date(clock).toISOString(), labels: [{ name: "orca:approved" }] }]),
       log: () => {},
       now: () => clock,
       reviseStallMs: 1_000,
@@ -241,10 +243,12 @@ test("[AC-1] parks stalled revising work with revise-stalled event, guards open 
     const dispatched2: Record<string, unknown>[] = [];
     const count2 = await dispatchApprovedIssues({
       config: makePipelineCfg(),
-      work: makeWorkCfg(),
+      work: { ...makeWorkCfg(), extraAuthors: [] },
       store,
       mesh: { enqueue: async (job) => { dispatched2.push(job); return { id: "start-belt", state: "queued", createdAt: clock }; } },
-      gh: async () => JSON.stringify([{ number: 100, body: "belt and suspenders issue", createdAt: new Date(clock).toISOString(), labels: [{ name: "orca:approved" }] }]),
+      gh: async (args: string[]) => args[0] === "api"
+        ? JSON.stringify(["orca:approved"])
+        : JSON.stringify([{ number: 100, body: "belt and suspenders issue", createdAt: new Date(clock).toISOString(), labels: [{ name: "orca:approved" }] }]),
       log: () => {},
       now: () => clock,
       reviseStallMs: 1_000,
@@ -519,7 +523,7 @@ test("[AC-3] retry-revise accepts configured extra authors and stalled-blocked w
       const fakePr = join(root, "pr.json");
       const fakeReviews = join(root, "reviews.json");
       const cfgPath = join(root, "mesh-jobs.json");
-      writeFileSync(fakeIssue, JSON.stringify({ title: "issue", body: BODY }));
+      writeFileSync(fakeIssue, JSON.stringify({ title: "issue", body: BODY, labels: [] }));
       writeFileSync(fakePr, JSON.stringify({
         number: jadePr.number, html_url: jadePr.url, state: jadePr.state, merged_at: null,
         head: { sha: jadeHead, ref: jadePr.headRef }, base: { ref: jadePr.baseRef, repo: { full_name: jadePr.repo } },
@@ -975,6 +979,63 @@ test("defers claims racing dispatch/admission and refuses unrecorded revise jobs
     });
     expect(forgedOut).toEqual({ kind: "report", report: { outcome: "failed" } });
     expect(forgedRuns).toBe(0);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, TEST_TIMEOUT_MS);
+
+test("refuses out-of-scope parked head on recordLateReviseReport and admitStalledRevisionRetry", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "revise-stall-head-")));
+  const clock = 1_700_000_000_000;
+  const store = WorkStore.open(join(root, "work.db"), { rootBase: root, now: () => clock });
+  try {
+    const work = seedRevisingWork(store, { workId: "whead01" });
+    const otherHead = "9".repeat(40);
+    expect(store.parkStalledRevision({
+      workId: work.workId, author: work.author, generation: work.generation,
+      head: HEAD, jobId: JOB_STALLED, elapsedMs: 5_000, eventSeq: store.latestEventSequence(work.workId),
+    })).toBe(true);
+    const stalled = store.listEvents(work.workId).filter((e) => e.kind === "revise-stalled").at(-1)!;
+
+    // Out-of-scope head on recordLateReviseReport must return false and not write an event.
+    expect(store.recordLateReviseReport({
+      workId: work.workId, generation: work.generation, jobId: JOB_STALLED,
+      head: otherHead, jobState: "reported",
+    })).toBe(false);
+    expect(store.listEvents(work.workId).filter((e) => e.kind === "revise-late-report")).toHaveLength(0);
+
+    // Matching parked head succeeds idempotently.
+    expect(store.recordLateReviseReport({
+      workId: work.workId, generation: work.generation, jobId: JOB_STALLED,
+      head: HEAD, jobState: "reported",
+    })).toBe(true);
+    expect(store.listEvents(work.workId).filter((e) => e.kind === "revise-late-report")).toHaveLength(1);
+
+    // If the recorded revise-stalled event carries a different head than work.prHead, both operations fail closed.
+    const drifted = seedRevisingWork(store, { workId: "whead02", issue: 9 });
+    store.setState(drifted.workId, "blocked", "revise job stalled");
+    store.appendEvent(drifted.workId, "revise-stalled", { jobId: JOB_STALLED, head: otherHead, elapsedMs: 5_000 });
+    const driftedStalled = store.listEvents(drifted.workId).filter((e) => e.kind === "revise-stalled").at(-1)!;
+    const driftedWork = store.getWork(drifted.workId)!;
+
+    expect(store.recordLateReviseReport({
+      workId: drifted.workId, generation: driftedWork.generation, jobId: JOB_STALLED,
+      head: HEAD, jobState: "reported",
+    })).toBe(false);
+    expect(store.admitStalledRevisionRetry({
+      workId: drifted.workId, generation: driftedWork.generation, number: driftedWork.prNumber!,
+      head: HEAD, stalledSeq: driftedStalled.seq, jobId: JOB_EXPIRED_2, outboxKey: "revise:retry:drifted",
+    })).toBe(false);
+    expect(store.getWork(drifted.workId)!.state).toBe("blocked");
+
+    // Matching parked head admits the stalled retry and transitions to revising.
+    const parkedWork = store.getWork(work.workId)!;
+    expect(store.admitStalledRevisionRetry({
+      workId: parkedWork.workId, generation: parkedWork.generation, number: parkedWork.prNumber!,
+      head: HEAD, stalledSeq: stalled.seq, jobId: JOB_EXPIRED_2, outboxKey: "revise:retry:ok",
+    })).toBe(true);
+    expect(store.getWork(work.workId)!.state).toBe("revising");
   } finally {
     store.close();
     rmSync(root, { recursive: true, force: true });

@@ -612,8 +612,10 @@ export class Reconciler {
     const reported = job.state === "reported" || job.state === "completed" ||
       (Array.isArray(job.claims) && job.claims.some((claim) => claim.state === "reported"));
     if (!reported) return;
-    const head = typeof detail?.head === "string" && detail.head ? detail.head : (work.prHead ?? "");
-    store.recordLateReviseReport({ workId: work.workId, generation: work.generation, jobId, head, jobState: job.state });
+    const parkedHead = typeof detail?.head === "string" ? detail.head : "";
+    if (!parkedHead) return;
+    if (typeof job.target?.headSha === "string" && job.target.headSha.toLowerCase() !== parkedHead.toLowerCase()) return;
+    store.recordLateReviseReport({ workId: work.workId, generation: work.generation, jobId, head: parkedHead, jobState: job.state });
   }
 
   /** Whether the revise job dispatched for this work and head is still live (queued, claimed or running). */
