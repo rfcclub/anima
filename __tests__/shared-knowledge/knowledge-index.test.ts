@@ -9,6 +9,7 @@ import {
   defaultKnowledgeRoot,
   formatKnowledgeCatalog,
   isExcludedKnowledgePath,
+  isWithinKnowledgeRoot,
   knowledgeCatalog,
   queryKnowledge,
   refreshKnowledgeIndex,
@@ -250,6 +251,18 @@ describe("symlinks never reach content outside the shared directory", () => {
     expect(result.indexed).toBe(3);
     expect(queryKnowledge({ index: indexPath(), query: "linked directory", topK: 5 })).toEqual([]);
     expect(knowledgeCatalog({ index: indexPath() }).map((entry) => entry.source)).not.toContain("linked-source");
+  });
+});
+
+describe("containment check handles a filesystem-root shared directory", () => {
+  test("a root of / still accepts documents beneath it and rejects the root itself", () => {
+    // "/" already ends in the separator: appending another one would make every
+    // file look outside the tree and silently index nothing.
+    expect(isWithinKnowledgeRoot("/", "/notes/decisions.md")).toBe(true);
+    expect(isWithinKnowledgeRoot("/", "/")).toBe(false);
+    expect(isWithinKnowledgeRoot("/shared", "/shared/notes/a.md")).toBe(true);
+    expect(isWithinKnowledgeRoot("/shared", "/shared-other/a.md")).toBe(false);
+    expect(isWithinKnowledgeRoot("/shared", "/shared")).toBe(false);
   });
 });
 
