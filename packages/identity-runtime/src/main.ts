@@ -8,6 +8,7 @@ import { loadMeshEnrollmentConfig } from "./mesh-enrollment.ts";
 import { installRuntimeShutdown } from "./lifecycle.ts";
 import { readRosterAgentIds, resolveColonyPath } from "./roster.ts";
 import { startTenantIdentityRuntimeHttp } from "./tenant-http.ts";
+import { defaultListenerHost, listenerScheme, resolveListenerTls } from "./listener-transport.ts";
 import { parseServicePrincipals, servicePrincipalTenantSecurity } from "./tenant-security.ts";
 import { TenantIdentityRuntime } from "./tenant-runtime.ts";
 
@@ -61,15 +62,21 @@ const runtime = new TenantIdentityRuntime({
     serviceTenants,
   }),
 });
+const serviceSecurity = servicePrincipalTenantSecurity(servicePrincipals, {
+  requiredPrincipals: serviceTenants.map((service) => ({ principalId: service.principalId })),
+});
+/** TLS material is operator configuration; absent means plaintext. */
+const listenerTls = resolveListenerTls(Bun.env);
 const server = startTenantIdentityRuntimeHttp(
   runtime,
-  Bun.env.IDENTITY_RUNTIME_HOST ?? "0.0.0.0",
+  Bun.env.IDENTITY_RUNTIME_HOST ?? defaultListenerHost(serviceSecurity),
   Number(Bun.env.IDENTITY_RUNTIME_PORT ?? "13541"),
   // With no configured principal this boundary authenticates nobody, which is correct: a service
   // join is then refused instead of being admitted on request-supplied metadata alone.
-  servicePrincipalTenantSecurity(servicePrincipals, {
-    requiredPrincipals: serviceTenants.map((service) => ({ principalId: service.principalId })),
-  }),
+  serviceSecurity,
+  listenerTls,
 );
 installRuntimeShutdown({ runtime, server, closeResources: () => mesh.close() });
-console.log("identity-runtime listening on http://" + server.hostname + ":" + server.port);
+console.log(
+  "identity-runtime listening on " + listenerScheme(listenerTls) + "://" + server.hostname + ":" + server.port,
+);

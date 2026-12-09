@@ -64,6 +64,14 @@ export {
   tenantIdentityRuntimeFetch,
 } from "./tenant-http.ts";
 export {
+  assertConfidentialServiceTransport,
+  defaultListenerHost,
+  isLoopbackHostname,
+  listenerScheme,
+  resolveListenerTls,
+  type ListenerTls,
+} from "./listener-transport.ts";
+export {
   privateTenantRuntimeSecurity,
   uuidBearerTenantSecurity,
   servicePrincipalTenantSecurity,

@@ -12,6 +12,7 @@ import {
   type TenantCaller,
   type TenantRuntimeSecurity,
 } from "./tenant-security.ts";
+import { assertConfidentialServiceTransport, type ListenerTls } from "./listener-transport.ts";
 
 export {
   privateTenantRuntimeSecurity,
@@ -24,15 +25,30 @@ export {
   type TenantRuntimeSecurity,
 } from "./tenant-security.ts";
 
+/**
+ * Start the public listener.
+ *
+ * A security policy that authenticates service bearer credentials makes those credentials the
+ * identity, so the listener refuses to bind a plaintext routable address for it: TLS material or a
+ * loopback bind address is required. The check runs before `Bun.serve()`, so a misconfigured
+ * deployment fails startup instead of exposing a replayable credential.
+ */
 export function startTenantIdentityRuntimeHttp(
   runtime: TenantIdentityRuntime,
   host: string,
   port: number,
   security: TenantRuntimeSecurity = privateTenantRuntimeSecurity,
+  tls?: ListenerTls,
 ): ReturnType<typeof Bun.serve> {
+  assertConfidentialServiceTransport({
+    hostname: host,
+    bearerServiceAdmission: security.requiresConfidentialTransport === true,
+    ...(tls ? { tls } : {}),
+  });
   return Bun.serve({
     hostname: host,
     port,
+    ...(tls ? { tls: { cert: tls.cert, key: tls.key } } : {}),
     fetch: tenantIdentityRuntimeFetch(runtime, security),
   });
 }

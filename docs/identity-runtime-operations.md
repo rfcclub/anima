@@ -43,6 +43,17 @@ Admission is operator configuration, and a name alone proves nothing. Request me
 
 The boundary authenticates a bearer credential and reports the matching service principal to the runtime; the request body cannot supply or override it. A service join is therefore admitted only when it arrives with the authenticated principal configured for that tenant **and** its `clientId` and installation `harness`, `cwd` and `machine` match exactly. A request with no credential, a credential belonging to another principal, another client, a different installation, or no stated installation is refused before a lease, session or Mesh enrollment exists. The tuple is an additional constraint, never the proof.
 
+## Transport confidentiality for service admission
+
+A service principal's bearer credential **is** its identity: anyone who reads it off the wire can replay it and receive that service's session, lease and Mesh enrollment. In-process tests do not establish transport confidentiality, so the listener enforces it at start:
+
+- `IDENTITY_RUNTIME_TLS_CERT_FILE` and `IDENTITY_RUNTIME_TLS_KEY_FILE` are set together or not at all. A half-configured pair, an unreadable file, or empty material fails startup instead of silently downgrading to plaintext. Both files make the listener serve `https` and the startup log names that scheme.
+- When service principals are configured, the listener refuses to bind a plaintext routable address (for example `0.0.0.0` or a private-network IP) before it opens a socket. Either configure TLS material or bind loopback (`127.0.0.1`), which never puts the credential on a network.
+- Such a listener also stops defaulting to `0.0.0.0`: with no `IDENTITY_RUNTIME_HOST` it binds `127.0.0.1`, and an operator who wants a routable address names it explicitly along with the TLS material.
+- A boundary that authenticates no bearer credential is unchanged: it keeps the historical `0.0.0.0` default and relies on private-network placement, and a service join through it is still refused because it establishes no caller.
+
+A TLS-terminating proxy in front of the listener is an equivalent deployment only if the hop from the proxy to the listener is itself trusted and the listener is not additionally exposed; the listener cannot verify that, so a routable plaintext bind is always a startup failure rather than a documented option. The poller's own admission, provisioning and restart remain separately authorized operator steps.
+
 A service principal is scoped to service tenants only: presenting it on an agent tenant is refused, so a service credential can never borrow a model identity. A service therefore holds only its own authenticated Mesh session; it gains no model-agent memory or identity, and it can only ever enroll as its own stable installation ID. The default listener still relies on private-network placement for agent traffic; it does not authenticate agent callers, so it reports them as unauthenticated and a service join through it is refused.
 
 ## Observability and recovery

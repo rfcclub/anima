@@ -20,6 +20,11 @@ export interface TenantRuntimeSecurity {
    * authenticates nobody (the private-network default), so every request is unauthenticated.
    */
   caller?(request: Request): TenantCaller | Promise<TenantCaller>;
+  /**
+   * True when this boundary authenticates a bearer credential. Such a boundary must not serve it
+   * in plaintext over a network: a captured credential is the identity. Absent means it does not.
+   */
+  readonly requiresConfidentialTransport?: boolean;
 }
 
 /** The deployment default for a listener already restricted to a private network. */
@@ -31,6 +36,9 @@ export const privateTenantRuntimeSecurity: TenantRuntimeSecurity = {
 export function uuidBearerTenantSecurity(token: string): TenantRuntimeSecurity {
   return {
     admit: (request) => request.headers.get("authorization") === "Bearer " + token,
+    // It authenticates a bearer credential, so it is bound by the same transport rule as a
+    // service principal: the credential must not cross a network in plaintext.
+    requiresConfidentialTransport: true,
   };
 }
 
@@ -82,6 +90,9 @@ export function servicePrincipalTenantSecurity(
     return match;
   };
   return {
+    // A bearer credential is only confidential over TLS or loopback; the listener enforces that
+    // before it binds. No configured principal means no bearer is authenticated here.
+    requiresConfidentialTransport: tokens.size > 0,
     // The listener's network placement is unchanged: it still admits agent traffic as before.
     // What changes is that a service join now needs a principal this boundary can name, and the
     // runtime refuses it otherwise. Rejecting every request here would silently break agent
