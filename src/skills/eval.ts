@@ -46,8 +46,6 @@ export interface SkillEvalOptions {
   /** Total runs a single eval may spend; stops early when reached. */
   maxRuns?: number;
   threshold?: number;
-  /** Overrides the shipped catalog line for the skill (a description override). */
-  catalogLine?: string;
   signal?: AbortSignal;
 }
 
@@ -119,12 +117,12 @@ function evalTools(subject: SkillEvalSubject): ProviderToolDefinition[] {
 }
 
 /** The system prompt a run sees: the catalog and the activation protocol, never a body. */
-function buildEvalSystem(subject: SkillEvalSubject, catalogLine?: string): string {
+function buildEvalSystem(subject: SkillEvalSubject): string {
   return [
     `# Skills`,
     `Skills are loaded on demand. Their catalog is below; a skill's body is loaded by calling ${ACTIVATE_TOOL}.`,
     ``,
-    catalogLine ?? renderEvalCatalog(subject),
+    renderEvalCatalog(subject),
   ].join("\n");
 }
 
@@ -146,7 +144,7 @@ async function runOnce(
     agent: options.agent,
     mode: "plan",
     model: options.model,
-    system: buildEvalSystem(subject, options.catalogLine),
+    system: buildEvalSystem(subject),
     messages: [{ role: "user", content: query.query }],
     tools: evalTools(subject),
     signal: options.signal,
