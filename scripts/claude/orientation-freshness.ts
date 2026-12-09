@@ -14,7 +14,7 @@
  * "unverified": the head already tells the agent to search before relying on it.
  * This command reads local files only and calls no network service.
  */
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { ORIENTATIONS, orientationWarning, type Orientation } from "./orientation.ts";
 
@@ -60,8 +60,17 @@ function locate(repository: string, roots: string[]): string | undefined {
     if (basename(root) === repository && existsSync(join(root, ".git"))) return root;
     const direct = resolve(root, repository);
     if (existsSync(join(direct, ".git"))) return direct;
-    for (const candidate of new Bun.Glob(`{${repository},${repository}/*}/tree`).scanSync({ cwd: root, onlyFiles: false })) {
-      const path = join(root, candidate);
+    // One level of work directories (`<root>/<repository>/<work>/tree`), the
+    // layout the work harness uses. Plain readdir keeps this independent of glob
+    // brace and symlink behaviour.
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(direct);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const path = join(direct, entry, "tree");
       if (existsSync(join(path, ".git"))) return path;
     }
   }
