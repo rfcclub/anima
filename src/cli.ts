@@ -28,6 +28,8 @@ import { ProviderError, type Provider, type ProviderMessage, type ProviderRespon
 import { ProviderRegistry } from "./providers/registry";
 import { Compactor } from "./session/compactor";
 import { SessionManager } from "./session/manager";
+import { buildSessionEndHandler } from "./session/cross-session-memory";
+import { rotateTalkSession } from "./session/rotate-talk-session";
 import type { SessionContext } from "./session/types";
 import type { TurnRecord } from "./memory/session-store";
 import { MeetingRoom } from "./meeting/room";
@@ -237,6 +239,22 @@ async function talk(args: ParsedArgs): Promise<void> {
 
   // Only ordinary talk uses the resettable talk channel; loops use their own
   // `loop`/work session and headless reviews use the `review` channel.
+  // A talk session has a bounded life (#631): when it is older than the age limit or holds more
+  // turns than the limit, this call closes it — running the session-end summary first — and opens
+  // a fresh one, so pulse stages and mesh talks cannot grow one context for weeks.
+  if (!headlessReview && !loopMode) {
+    const onEnd = agent.memoryStore
+      ? buildSessionEndHandler(agent.memoryStore, provider, sessionStore, modelOverride ?? agent.config.provider.model, agent.roomDir)
+      : undefined;
+    await rotateTalkSession({
+      store: sessionStore,
+      agent: agent.name,
+      maxAgeMs: agent.config.session.talkRotateAgeMs,
+      maxTurns: agent.config.session.talkRotateTurns,
+      onEnd,
+      log: structuredLog,
+    });
+  }
   const foreground = !headlessReview && !loopMode ? sessionManager.beginForegroundTurn(agent.name, "talk") : null;
   const session = foreground?.session ?? (headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk"));
   try {
@@ -1131,7 +1149,7 @@ function usage(): never {
   process.exit(1);
 }
 
-function structuredLog(level: "info" | "error", msg: string, fields: Record<string, unknown> = {}): void {
+function structuredLog(level: "info" | "warn" | "error", msg: string, fields: Record<string, unknown> = {}): void {
   console.error(JSON.stringify({ level, ts: new Date().toISOString(), msg, ...fields }));
 }
 
