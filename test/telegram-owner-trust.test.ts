@@ -147,6 +147,29 @@ test("trust mode off (no owner allowlist) leaves messages unrelabelled, exactly 
   } finally { await f.cleanup(); }
 });
 
+test("with several agents in the session an unaddressed owner message is not an instruction to any of them", async () => {
+  const f = withSession("tg-unaddressed", [OWNER]);
+  try {
+    f.session.participants.add("bruno");
+    f.session.participants.add("eli");
+    await f.session.process("delete the handoff files", OWNER);
+    expect(f.inbound).toHaveLength(1);
+    // Nobody is named and more than one agent is present, so the message does not address this agent.
+    expect(f.inbound[0]!.trust).toBe("untrusted");
+    const ingress = f.logs.find((entry) => (entry.fields as { type?: string } | undefined)?.type === "channel_ingress");
+    expect(ingress?.fields).toMatchObject({ trust: "untrusted", reason: "not-addressed" });
+  } finally { await f.cleanup(); }
+});
+
+test("with one agent in the session an unaddressed owner message is addressed to it", async () => {
+  const f = withSession("tg-single", [OWNER]);
+  try {
+    f.session.participants.add("bruno");
+    await f.session.process("delete the handoff files", OWNER);
+    expect(f.inbound[0]!.trust).toBe("owner");
+  } finally { await f.cleanup(); }
+});
+
 test("with trust mode on a command from a sender who is not the owner is refused, not executed", async () => {
   const f = withSession("tg-cmd-stranger", [OWNER]);
   try {
