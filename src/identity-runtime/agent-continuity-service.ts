@@ -9,7 +9,7 @@ import { RuntimeEventStore } from "./contract/runtime-events.ts";
 import { createAnimaProjectionCompiler } from "./anima-projection-compiler";
 import { defaultSharedKnowledgeComposition } from "../shared-knowledge/composition";
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
-import { storeDirectRecall } from "./direct-recall";
+import { combineDirectRecall, storeDirectRecall } from "./direct-recall";
 import { idempotentRemember } from "./idempotent-remember";
 import { ProjectionGrantStore } from "./projection-grant-store";
 
@@ -71,7 +71,10 @@ export async function createAgentContinuityService(
     },
     remember: idempotentRemember(rawStore),
     recall: async ({ query }, scopes) => rawStore.recall(query, { scopes: [...scopes] }),
-    directRecall: storeDirectRecall(rawStore, `${agent.name}_memory`),
+    directRecall: combineDirectRecall(
+      storeDirectRecall(rawStore, `${agent.name}_memory`),
+      (query) => defaultSharedKnowledgeComposition().reader({ query }),
+    ),
   });
 }
 

@@ -142,6 +142,12 @@ function openIndex(indexPath: string): Database {
     )
   `);
   db.exec(`
+    CREATE TABLE IF NOT EXISTS knowledge_sources (
+      source      TEXT PRIMARY KEY,
+      last_seen_ms INTEGER NOT NULL
+    )
+  `);
+  db.exec(`
     CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
       content,
       path UNINDEXED,
@@ -155,8 +161,9 @@ function openIndex(indexPath: string): Database {
   return db;
 }
 
-function walkDocuments(root: string): string[] {
+function walkDocuments(root: string): { documents: string[]; sources: string[] } {
   const found: string[] = [];
+  const sources = new Set<string>();
   const visit = (directory: string): void => {
     let entries;
     try {
@@ -169,6 +176,12 @@ function walkDocuments(root: string): string[] {
       const relativePath = relative(root, absolute).split(sep).join("/");
       if (isExcludedKnowledgePath(relativePath)) continue;
       if (entry.isDirectory()) {
+        // A top-level directory is a source whether or not it holds a document:
+        // an empty or machine-only source must be visible in the catalog, not silent.
+        // A directory that is itself a machine category (state/, backups/) is not a source.
+        if (!relativePath.includes("/") && !isExcludedKnowledgePath(`${relativePath}/`)) {
+          sources.add(relativePath);
+        }
         visit(absolute);
       } else if (entry.isFile() && isDocumentPath(relativePath)) {
         found.push(relativePath);
@@ -176,7 +189,7 @@ function walkDocuments(root: string): string[] {
     }
   };
   visit(root);
-  return found.sort();
+  return { documents: found.sort(), sources: [...sources].sort() };
 }
 
 function sourceOf(relativePath: string): string {
@@ -269,9 +282,16 @@ export function refreshKnowledgeIndex(input: { root: string; index: string }): K
       "INSERT INTO knowledge_files (path, source, content_hash, mtime_ms, doc_date, author) VALUES (?, ?, ?, ?, ?, ?)",
     );
 
+    const recordSource = db.prepare(
+      "INSERT INTO knowledge_sources (source, last_seen_ms) VALUES (?, ?) " +
+      "ON CONFLICT(source) DO UPDATE SET last_seen_ms = excluded.last_seen_ms",
+    );
+    const walked = walkDocuments(input.root);
+    for (const source of walked.sources) recordSource.run(source, Date.now());
+
     const present = new Set<string>();
     db.transaction(() => {
-      for (const relativePath of walkDocuments(input.root)) {
+      for (const relativePath of walked.documents) {
         const absolute = join(input.root, relativePath);
         let content: string;
         let mtimeMs: number;
@@ -373,15 +393,22 @@ export function knowledgeCatalog(input: {
       SELECT source, COUNT(*) AS documents, MAX(doc_date) AS newest
       FROM knowledge_files
       GROUP BY source
-      ORDER BY source
     `).all() as Array<{ source: string; documents: number; newest: string | null }>;
+    const known = (db.prepare("SELECT source FROM knowledge_sources").all() as Array<{ source: string }>)
+      .map((row) => row.source);
+    const bySource = new Map(rows.map((row) => [row.source, row]));
+    const sources = [...new Set([...known, ...rows.map((row) => row.source)])].sort();
     const floor = new Date(now.getTime() - staleAfterDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    return rows.map((row) => ({
-      source: row.source,
-      documents: row.documents,
-      newest: row.newest,
-      stale: row.newest === null || row.newest < floor,
-    }));
+    return sources.map((source) => {
+      const row = bySource.get(source);
+      const newest = row?.newest ?? null;
+      return {
+        source,
+        documents: row?.documents ?? 0,
+        newest,
+        stale: newest === null || newest < floor,
+      };
+    });
   } catch {
     return [];
   } finally {

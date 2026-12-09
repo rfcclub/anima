@@ -61,3 +61,15 @@ export function defaultSharedKnowledgeComposition(): SharedKnowledgeComposition 
   defaultComposition ??= createSharedKnowledge();
   return defaultComposition;
 }
+
+/**
+ * The catalog as a prompt string, safe to call from any prompt-building path.
+ * A host without a shared directory, or without an index, gets an empty string.
+ */
+export function sharedKnowledgeCatalogText(): string {
+  try {
+    return defaultSharedKnowledgeComposition().catalog();
+  } catch {
+    return "";
+  }
+}

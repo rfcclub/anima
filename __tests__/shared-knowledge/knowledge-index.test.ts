@@ -196,6 +196,8 @@ describe("freshness catalog", () => {
     const now = new Date("2026-02-15T00:00:00.000Z");
     expect(knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 30 })).toEqual([
       { source: "familia", documents: 1, newest: "2024-01-05", stale: true },
+      // Machine-only: walked, but every file in it was excluded, so it shows zero documents.
+      { source: "hive", documents: 0, newest: null, stale: true },
       { source: "notes", documents: 2, newest: "2026-02-01", stale: false },
     ]);
   });
@@ -206,6 +208,7 @@ describe("freshness catalog", () => {
     expect(knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 10 }))
       .toEqual([
         { source: "familia", documents: 1, newest: "2024-01-05", stale: true },
+        { source: "hive", documents: 0, newest: null, stale: true },
         { source: "notes", documents: 2, newest: "2026-02-01", stale: true },
       ]);
   });
@@ -226,5 +229,24 @@ describe("freshness catalog", () => {
   test("an empty index renders no catalog at all", () => {
     refreshKnowledgeIndex({ root, index: indexPath() });
     expect(formatKnowledgeCatalog([])).toBe("");
+  });
+});
+
+describe("an empty source is visible, not silent", () => {
+  test("a known source with no indexed document is listed with zero documents and flagged stale", () => {
+    mkdirSync(join(root, "hive-digests"), { recursive: true });
+    write("hive-digests/audit.log", "machine output only");
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const catalog = knowledgeCatalog({
+      index: indexPath(),
+      now: new Date("2026-02-15T00:00:00.000Z"),
+      staleAfterDays: 30,
+    });
+    expect(catalog).toEqual([
+      { source: "familia", documents: 1, newest: "2024-01-05", stale: true },
+      { source: "hive", documents: 0, newest: null, stale: true },
+      { source: "hive-digests", documents: 0, newest: null, stale: true },
+      { source: "notes", documents: 2, newest: "2026-02-01", stale: false },
+    ]);
   });
 });

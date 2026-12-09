@@ -35,6 +35,7 @@ import type { ProjectionManifest } from "@anima/continuity-core";
 import { joinAnimaIdentityRuntime, type IdentityRuntimeJoinClient } from "../identity-runtime/anima-adapter";
 import { buildCurrentIdentitySummary as readCurrentIdentitySummary } from "../identity-runtime/current-identity-summary";
 import { AnimaProjectionCompiler } from "../identity-runtime/anima-projection-compiler";
+import { sharedKnowledgeCatalogText } from "../shared-knowledge/composition";
 
 // ── Context Engine integration (Phase 3) ──────────
 import type { ContextEngine } from "@anima/context-engine";
@@ -45,6 +46,7 @@ import { estimateTokens } from "../utils/tokens";
 import { priorSummaryMessages } from "../session/castle-compaction";
 
 const MAX_TOOL_ITERATIONS = 64;
+
 /** Estimated tokens of prior history a turn sends; older messages stay stored but are not sent (rfcclub/anima#125). */
 export const PRIOR_HISTORY_TOKEN_BUDGET = 30_000;
 
@@ -715,6 +717,7 @@ export class AgentSession {
         currentIdentitySummary,
         trustedMemories,
         unverifiedMemories,
+        sharedKnowledgeCatalog: sharedKnowledgeCatalogText(),
       });
     } else {
       systemPromptResult = buildSystemPrompt(options.agent, {
@@ -723,6 +726,7 @@ export class AgentSession {
         currentIdentitySummary,
         baseCartridges: activation.base,
         activeCartridge: activation.active,
+        sharedKnowledgeCatalog: sharedKnowledgeCatalogText(),
       });
     }
     ({ full: system, staticPrefix, staticHash } = systemPromptResult);

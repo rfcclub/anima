@@ -12,7 +12,7 @@ import { defaultSharedKnowledgeComposition } from "../shared-knowledge/compositi
 import { compileCoreIdentity, readCoreIdentityProjection, type CoreIdentityPaths } from "./core-identity-compiler";
 import { startCoreIdentityWatcher } from "./core-identity-watcher";
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
-import { storeDirectRecall } from "./direct-recall";
+import { combineDirectRecall, storeDirectRecall } from "./direct-recall";
 import { idempotentRemember } from "./idempotent-remember";
 import { ProjectionGrantStore } from "./projection-grant-store";
 
@@ -73,7 +73,10 @@ export async function createEliContinuityService(
     },
     remember: idempotentRemember(rawStore),
     recall: async ({ query }, scopes) => rawStore.recall(query, { scopes: [...scopes] }),
-    directRecall: storeDirectRecall(rawStore, "eli_memory"),
+    directRecall: combineDirectRecall(
+      storeDirectRecall(rawStore, "eli_memory"),
+      (query) => defaultSharedKnowledgeComposition().reader({ query }),
+    ),
   });
 }
 
