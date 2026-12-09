@@ -161,6 +161,16 @@ describe("local-only content contract", () => {
     // A positively identified local endpoint without a scheme stays local.
     expect(isLoopbackBaseUrl("127.0.0.1:11434/v1")).toBe(true);
     expect(isLoopbackBaseUrl("localhost:1234/v1")).toBe(true);
+    // A UNC share is a remote host, so a scheme-less `\\server\share` stays remote.
+    expect(isLoopbackBaseUrl("\\\\server\\share\\model")).toBe(false);
+  });
+
+  test("local executables and sockets stay local, including a Windows drive path", () => {
+    expect(isLoopbackBaseUrl("/usr/local/bin/llama-server")).toBe(true);
+    expect(isLoopbackBaseUrl("./bin/llama")).toBe(true);
+    expect(isLoopbackBaseUrl("~/bin/llama")).toBe(true);
+    expect(isLoopbackBaseUrl("file:///opt/models/llama")).toBe(true);
+    expect(isLoopbackBaseUrl("C:\\models\\llama.exe")).toBe(true);
   });
 
   test("a provider bound to every interface is not local", () => {
