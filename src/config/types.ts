@@ -83,6 +83,10 @@ export interface SessionConfig {
   resetAfterDream?: boolean;
   /** Idle threshold for that reset; a session with a newer turn is left alone. Default 30 minutes. */
   resetIdleMs?: number;
+  /** Age at which the next `anima talk` closes this agent's open talk session and starts a fresh one. Default one day. */
+  talkRotateAgeMs?: number;
+  /** Turn count at which the next `anima talk` rotates the open talk session. Default 200. */
+  talkRotateTurns?: number;
 }
 
 export interface BootConfig {
@@ -287,6 +291,8 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
       substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
       resetAfterDream: readOptionalBoolean(session, "session.resetAfterDream"),
       resetIdleMs: readNumber(session, "session.resetIdleMs"),
+      talkRotateAgeMs: readNumber(session, "session.talkRotateAgeMs"),
+      talkRotateTurns: readNumber(session, "session.talkRotateTurns"),
     },
     boot: {
       gene,

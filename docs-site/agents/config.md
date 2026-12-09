@@ -85,6 +85,8 @@ Only `allowedTools` is enforced today. See [Tool Policy](../tools/policy.md).
 | `autoModeOptIn` | boolean | `false` | Must be `true` before `auto` is allowed. Requires `policy.allowedTools` |
 | `compactThreshold` | number | `60000` | Token threshold for session compaction |
 | `maxTokens` | number | none | Max output tokens |
+| `talkRotateAgeMs` | number | `86400000` | The next `anima talk` rotates an open talk session older than this (one day) |
+| `talkRotateTurns` | number | `200` | The next `anima talk` rotates an open talk session with more turns than this |
 
 ## boot
 
