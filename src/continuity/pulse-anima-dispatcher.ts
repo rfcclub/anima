@@ -171,7 +171,7 @@ export async function runPulseAnimaStage(stage: PulseAnimaStage, agentId: string
  *  script's own stale "every 6h" header comment. Hours 1 and 22 are skipped
  *  to leave overnight room for the daily and weekly dream jobs and to
  *  interleave with the colony-mesh-talk schedule. */
-const PULSE_ANIMA_SLOT_HOURS = new Set([4, 7, 10, 13, 16, 19]);
+export const PULSE_ANIMA_SLOT_HOURS = new Set([4, 7, 10, 13, 16, 19]);
 
 export interface PulseAnimaDispatcherDeps {
   readState: () => PulseAnimaState;

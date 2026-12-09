@@ -246,7 +246,7 @@ fi
 # 9. Verify the restart actually worked: a restart command exiting 0 does not
 # prove the new process came up; this polls /health and fails the deploy
 # loudly instead of leaving a dead server undetected.
-echo "[9/10] Verifying server health..."
+echo "[9/11] Verifying server health..."
 if (cd "$PROJECT_DIR" && bun scripts/verify-health.ts "http://127.0.0.1:${PORT:-3700}/health"); then
   :
 else
@@ -254,7 +254,22 @@ else
   exit 1
 fi
 
-echo "[10/10] Done."
+# 10. Retire the old Pulse LaunchAgent (pulse-single-owner PO-7). It and
+# castle's dispatcher have both been running every Pulse slot since
+# 2026-09-05, paying for two runs of each stage. This runs LAST, after the
+# server is verified healthy: the step refuses to retire unless /health
+# reports the castle dispatcher running, so a degraded startup can never
+# leave the slots with no scheduler at all. A refusal is not a deploy
+# failure — deploying inside a slot hour is legitimate; the job simply stays
+# loaded until a deploy outside one succeeds.
+echo "[10/11] Retiring the old Pulse LaunchAgent..."
+if (cd "$PROJECT_DIR" && bun scripts/retire-pulse-launchagent.ts); then
+  :
+else
+  echo "  ⚠ Pulse LaunchAgent still scheduled — re-run this step outside a slot hour."
+fi
+
+echo "[11/11] Done."
 echo ""
 echo "=== ~/.anima/ structure ==="
 echo "  dist/          — compiled server.js + cli.js"
