@@ -190,6 +190,13 @@ Three boundaries make the block safe to place in a system prompt:
   source. A bare origin label such as `dream-sweep` is not evidence, so it does
   not satisfy `evidence_required`.
 
+The record cap is also enforced at read time: a source may declare at most 500
+records (a larger `limit` fails `validateMap()`), and a map that bypassed
+validation still cannot make the adapter ask the store for an unbounded page.
+A legacy record that predates the scope column reports an empty scope; its kind
+comes from the record type, the same field the store matched it on, so such
+rows reach the rendered block instead of being dropped between read and render.
+
 Selection applies the filter *before* the limit through the store's optional
 bounded `recent()` port (`RecentFilterOptions`), so the newest matching record is
 not lost behind an arbitrary startup sample. A store that does not implement the

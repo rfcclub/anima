@@ -488,6 +488,71 @@ describe("memory substrate source", () => {
     expect(subset.validateMap().valid).toBe(true);
   });
 
+  test("validateMap rejects a limit above the hard record cap", () => {
+    // A map must not be able to ask the store for an unbounded page: the
+    // declared cap is the promise the bounds make to the agent.
+    const tooLarge = new MappedFilesystemAdapter(
+      memoryMap(root(), { kinds: ["decision"], limit: 1_000_000 }),
+      { mapPath: "unused" },
+    );
+    const tooLargeResult = tooLarge.validateMap();
+    expect(tooLargeResult.valid).toBe(false);
+    expect(tooLargeResult.diagnostics.some((d) => d.code === "invalid_limit")).toBe(true);
+
+    const atCap = new MappedFilesystemAdapter(
+      memoryMap(root(), { kinds: ["decision"], limit: 500 }),
+      { mapPath: "unused" },
+    );
+    expect(atCap.validateMap().valid).toBe(true);
+  });
+
+  test("an oversized limit still reads at most the hard cap from the store", async () => {
+    // retrieve() is fail-soft: even a map that bypassed validation cannot make
+    // the adapter read an unbounded page out of the store.
+    const entries = Array.from({ length: 60 }, (_, i) =>
+      entry(`r-${String(i).padStart(2, "0")}`, "decision", daysAgo(1 + i / 100)),
+    );
+    let requested = 0;
+    const store: AgentMemoryStore = {
+      ...fakeStore(entries),
+      async recent(options: RecentFilterOptions) {
+        requested = Math.max(requested, options.limit);
+        return entries.slice(0, Math.min(options.limit, entries.length));
+      },
+    };
+    const adapter = new MappedFilesystemAdapter(
+      memoryMap(root(), { kinds: ["decision"], limit: 1_000_000 }),
+      { mapPath: "unused", memoryStore: store },
+    );
+    await adapter.retrieve({ scopes: ["recent_learning"] });
+    expect(requested).toBeLessThanOrEqual(500);
+  });
+
+  test("legacy records with an empty scope are still selectable by kind", async () => {
+    // Rows written before the scope column existed report an empty scope.
+    // A real store matches them by their type; the substrate layer must not
+    // discard what the store deliberately returned.
+    const legacy = entry("legacy-1", "decision", daysAgo(2), "legacy decision");
+    // A legacy row carries its kind in the record type, not the scope column.
+    const store: AgentMemoryStore = {
+      ...fakeStore([legacy]),
+      async recent() {
+        return [
+          { ...legacy, scope: "" as unknown as MemoryScope, metadata: { _dedicated_memory_type: "decision" } },
+        ];
+      },
+    };
+    const adapter = new MappedFilesystemAdapter(
+      memoryMap(root(), { kinds: ["decision"], limit: 5 }),
+      { mapPath: "unused", memoryStore: store },
+    );
+    const results = await adapter.retrieve({ scopes: ["recent_learning"] });
+    expect(results[0].status).toBe("ok");
+    expect(results[0].content).toContain("legacy decision");
+    expect(results[0].memoryProvenance?.map((p) => p.id)).toEqual(["legacy-1"]);
+    expect(results[0].memoryProvenance?.[0].kind).toBe("decision");
+  });
+
   test("validateMap treats limit and max_chars as optional", () => {
     const adapter = new MappedFilesystemAdapter(
       memoryMap(root(), { kinds: ["decision"] }),

@@ -85,6 +85,12 @@ const DEFAULT_MEMORY_MAX_CHARS = 4_000;
 const MEMORY_FETCH_FACTOR = 10;
 const MEMORY_FETCH_MIN = 50;
 const MEMORY_FETCH_MAX = 500;
+/**
+ * Absolute ceiling on how many records one memory source may read, whatever a
+ * map declares. The declared `limit` is the promise the bounds make; this keeps
+ * a map that bypassed validateMap() from asking the store for a huge page.
+ */
+const MEMORY_RECORD_LIMIT_MAX = MEMORY_FETCH_MAX;
 const MEMORY_SOURCE_FIELDS = new Set([
   "type",
   "kinds",
@@ -320,7 +326,7 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
       }
       let memoryRendered = false;
       for (let i = 0; i < memorySources.length; i++) {
-        const result = await this.retrieveMemorySource(scope, memorySources[i], i);
+        const result = await this.retrieveMemorySource(scope, memorySources[i]);
         if (!result) continue;
         byPath.set(result.id, result);
         memoryRendered = true;
@@ -417,7 +423,7 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
     scope: string,
     config: MemorySourceConfigV1,
   ): Promise<AgentMemoryEntry[]> {
-    const limit = config.limit ?? DEFAULT_MEMORY_LIMIT;
+    const limit = Math.min(Math.max(1, Math.trunc(config.limit ?? DEFAULT_MEMORY_LIMIT)), MEMORY_RECORD_LIMIT_MAX);
     const kinds = eligibleMemoryKinds(scope, config);
     // Every declared kind was locked: read nothing rather than reading the
     // whole store and filtering it down here.
@@ -613,6 +619,16 @@ export class MappedFilesystemAdapter implements SubstrateAdapter {
               code: "invalid_limit",
               severity: "error",
               message: `limit must be a positive integer`,
+            });
+            valid = false;
+          } else if (typeof limit === "number" && limit > MEMORY_RECORD_LIMIT_MAX) {
+            // A declared cap is a promise to the agent: a map cannot ask the
+            // store for an effectively unbounded page.
+            diagnostics.push({
+              path: `${prefix}.limit`,
+              code: "invalid_limit",
+              severity: "error",
+              message: `limit must not exceed the hard record cap of ${MEMORY_RECORD_LIMIT_MAX}`,
             });
             valid = false;
           }
@@ -823,7 +839,7 @@ function selectMemoryRecords(
       ? undefined
       : Date.now() - config.max_age_days * 24 * 60 * 60 * 1000;
   return entries
-    .filter((entry) => allowed.has(entry.scope))
+    .filter((entry) => allowed.has(entryKind(entry)))
     .filter((entry) => {
       if (cutoff === undefined) return true;
       const at = Date.parse(entry.createdAt);
@@ -832,6 +848,27 @@ function selectMemoryRecords(
     .filter((entry) => (config.evidence_required ? evidenceReference(entry) !== undefined : true))
     .sort(byRecencyDesc)
     .slice(0, limit);
+}
+
+/**
+ * The record kind a store entry reports.
+ *
+ * A store may return legacy rows written before records carried an explicit
+ * scope; such a row reports an empty scope and its kind lives in the record
+ * type instead. The store itself matches those rows on that type, so the
+ * substrate layer must resolve the same kind here or the rows vanish between
+ * the read and the render. A record that reports a scope is taken at its word,
+ * which keeps the locked-scope policy enforceable on whatever a store returns.
+ */
+function entryKind(entry: AgentMemoryEntry): string {
+  const scope = typeof entry.scope === "string" ? entry.scope.trim() : "";
+  if (scope.length > 0) return scope;
+  const meta = entry.metadata ?? {};
+  for (const key of ["_dedicated_memory_type", "memory_type", "memoryType", "type"]) {
+    const value = meta[key];
+    if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  }
+  return scope;
 }
 
 /**
@@ -878,7 +915,8 @@ function renderMemoryRecords(
   for (const entry of entries) {
     const reference = evidenceReference(entry);
     const citation = `(id: ${entry.id}, ${entry.createdAt}${reference ? `, ref: ${reference}` : ""})`;
-    const prefix = `- [${entry.scope}] `;
+    const kind = entryKind(entry);
+    const prefix = `- [${kind}] `;
     // Every appended line costs exactly one separator: the newline before it.
     const separator = 1;
     const available = maxChars - used - separator;
@@ -886,7 +924,7 @@ function renderMemoryRecords(
     const full = `${prefix}${text} ${citation}`;
     const dated: Omit<MemoryRecordProvenance, "reference"> = {
       id: entry.id,
-      kind: entry.scope,
+      kind,
       date: entry.createdAt,
     };
     const recordProvenance = reference ? { ...dated, reference } : dated;

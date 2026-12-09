@@ -102,7 +102,7 @@ Most of what an agent learns after setup is written to its memory store, not to 
 - Filtering happens before the limit, through the store's bounded `recent()` port. A store that does not implement it falls back to its startup sample and warns that the result may be incomplete.
 - `evidence_required: true` keeps only records that carry a real provenance reference (a parent id, a reference field in the metadata, or a `<scheme>:<target>` source). A bare origin label such as `dream-sweep` does not count.
 - Fail-soft: if the store is missing, locked or empty the scope resolves to no content and logs a warning; compilation still proceeds.
-- `max_age_days`, `limit` and `max_chars` must be positive; `weight` must be within `0.0`–`1.0`; unknown fields and unknown `kinds` values fail `validateMap()`.
+- `max_age_days`, `limit` and `max_chars` must be positive and `limit` may not exceed the hard cap of 500 records; `weight` must be within `0.0`–`1.0`; unknown fields and unknown `kinds` values fail `validateMap()`. Even a map that bypassed validation cannot make the adapter read more than 500 records.
 
 ### Path Resolution
 
