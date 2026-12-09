@@ -17,7 +17,7 @@ import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
 import { checkRecoveryCheckpoint } from "./recover";
-import { LEGACY_ALLOWANCE_BLOCK_REASON, LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type OutboxEntry, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
+import { LEGACY_ALLOWANCE_BLOCK_REASON, LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, REVISION_UNRUNNABLE_BLOCK_REASON, type OutboxEntry, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 
@@ -216,7 +216,16 @@ export class Reconciler {
     if (options.revise && work.prHead && pr.headSha.toLowerCase() === work.prHead.toLowerCase()) {
       return { ok: false, reason: "no new commit since the review that asked for changes" };
     }
+    // A push that moved the head leaves any operation still pending for the head it replaced with nothing to do: the
+    // new head is what gets reviewed, and a revise queued for the old one would be refused for the wrong head anyway.
+    const moved = work.prHead !== null && work.prHead.toLowerCase() !== pr.headSha.toLowerCase();
     store.recordPullRequest(workId, { number: pr.number, head: pr.headSha, url: pr.url });
+    if (moved) {
+      const retired = store.supersedeOlderHeads(workId, { number: pr.number, head: pr.headSha });
+      if (retired.length > 0) {
+        store.appendEvent(workId, "head-jobs-retired", { number: pr.number, head: pr.headSha, keys: retired });
+      }
+    }
     this.queueReview(work, pr.number, pr.headSha);
     // A revision session's push is a head change too: the reviewers who asked on the earlier head are told here,
     // because the reconciler may never observe this head as a change (rfcclub/anima#730). A draft, closed or merged
@@ -770,13 +779,15 @@ export class Reconciler {
 
   /**
    * Whether a moved pull request head may lift this work's block. A no-progress block is exactly what the new head
-   * answers, and a lane limit (sessions or time) ended a round whose work is now on GitHub, so both defer to the new
-   * head. Any other block — an approval change, a reconciliation finding — is not answered by a commit and keeps it.
+   * answers, a lane limit (sessions or time) ended a round whose work is now on GitHub, and a revision the reconciler
+   * could not run named a head nobody has any more, so all three defer to the new head (rfcclub/anima#646). Any other
+   * block — an approval change, a finding a commit cannot answer — keeps it.
    */
   private mayLift(work: WorkRecord): boolean {
     if (work.state !== "blocked") return true;
     const reason = work.blockedReason ?? "";
-    return NO_PROGRESS_BLOCK_REASON.test(reason) || LIMIT_BLOCK_REASON.test(reason);
+    return NO_PROGRESS_BLOCK_REASON.test(reason) || LIMIT_BLOCK_REASON.test(reason) ||
+      reason === REVISION_UNRUNNABLE_BLOCK_REASON;
   }
 
   /**

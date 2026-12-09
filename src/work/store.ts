@@ -56,7 +56,12 @@ export interface OutboxEntry {
   workId: string;
   purpose: "review" | "revise" | "confirm" | "contact" | "owner-notice";
   payload: unknown;
-  status: "pending" | "done";
+  /**
+   * `superseded` is an operation that was never sent and never will be: the head it named moved on, so the pull
+   * request's new head owns the work instead (rfcclub/anima#646). It is not `done`, so a later slide cannot read it
+   * as an enqueue that happened.
+   */
+  status: "pending" | "done" | "superseded";
   attempts: number;
   retryAt: number;
   lastError: string | null;
@@ -357,6 +362,13 @@ export const LEGACY_ALLOWANCE_BLOCK_REASON =
 
 /** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
 export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
+
+/**
+ * The block the reconciler writes when the revision it queued for a head can no longer run (rfcclub/anima#646).
+ * A new head on the pull request is exactly what answers it: the revision it named is history, and the new head
+ * deserves its own review instead of the work waiting for a person.
+ */
+export const REVISION_UNRUNNABLE_BLOCK_REASON = "revision job cannot run; recovery required";
 
 /** Records the no-progress block with the reason the reconciler recognizes (rfcclub/anima#712). */
 export function noProgressReason(maxStalledRounds: number): string {
@@ -1732,7 +1744,12 @@ export class WorkStore {
       this.latestEventSequence(expected.workId) === eventSeq);
   }
 
-  /** Record a moved head and its review intent only if the observed work is still current. */
+  /**
+   * Record a moved head and its review intent only if the observed work is still current, and retire the review and
+   * revise operations still waiting for an older head of the same pull request in the same transaction
+   * (rfcclub/anima#646). A revision queued for a head nobody has any more can only be refused by its author, and a
+   * review queued for it reviews code that is gone, so neither is left pending behind the new head.
+   */
   recordObservedHead(input: {
     expected: WorkRecord; eventSeq: number; pr: { number: number; head: string; url: string };
     review: { key: string; payload: unknown };
@@ -1742,9 +1759,29 @@ export class WorkStore {
       if (!this.matchesObservation(expected, eventSeq, pr.number)) return false;
       this.recordPullRequest(expected.workId, pr);
       this.setState(expected.workId, "in-review");
+      const retired = this.supersedeOlderHeads(expected.workId, { number: pr.number, head: pr.head });
       this.enqueueOutbox({ ...review, workId: expected.workId, purpose: "review" });
+      if (retired.length > 0) this.writeEvent(expected.workId, "head-jobs-retired", { number: pr.number, head: pr.head, keys: retired });
       return true;
     }).immediate();
+  }
+
+  /**
+   * Close every review and revise operation still pending for another head of the same pull request, and return the
+   * keys that were closed. Only operations that were never handed to Mesh are touched: a dispatched job's own
+   * lifecycle is what settles it.
+   */
+  supersedeOlderHeads(workId: string, pr: { number: number; head: string }): string[] {
+    const head = pr.head.toLowerCase();
+    const retired: string[] = [];
+    for (const entry of this.listOutbox(workId)) {
+      if (entry.status !== "pending" || (entry.purpose !== "review" && entry.purpose !== "revise")) continue;
+      const target = entry.payload as { number?: unknown; head?: unknown } | null;
+      if (target?.number !== pr.number || typeof target.head !== "string" || target.head.toLowerCase() === head) continue;
+      this.supersedeOutbox(entry.key);
+      retired.push(entry.key);
+    }
+    return retired;
   }
 
   /** Settle terminal PR evidence without replacing a newer work decision. */
@@ -1781,7 +1818,7 @@ export class WorkStore {
     this.db.run("UPDATE works SET start_job_id = COALESCE(start_job_id, ?), updated_at = ? WHERE work_id = ?", [jobId, this.stamp(), workId]);
   }
 
-  /** Returns false when an operation with this key already exists (done or pending). */
+  /** Returns false when an operation with this key already exists (done, pending or superseded). */
   enqueueOutbox(entry: { key: string; workId: string; purpose: OutboxEntry["purpose"]; payload: unknown }): boolean {
     const r = this.db.run(
       "INSERT OR IGNORE INTO work_outbox (key, work_id, purpose, payload_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
@@ -1848,7 +1885,7 @@ export class WorkStore {
         if (session.endedUnknown || !stop?.trusted || stop.interrupted || stop.cessation !== "proven") return false;
       }
       this.setState(input.workId, input.next,
-        input.next === "blocked" ? "revision job cannot run; recovery required" : undefined);
+        input.next === "blocked" ? REVISION_UNRUNNABLE_BLOCK_REASON : undefined);
       return true;
     }).immediate();
   }
@@ -1876,6 +1913,11 @@ export class WorkStore {
 
   completeOutbox(key: string): void {
     this.db.run("UPDATE work_outbox SET status = 'done', done_at = ?, last_error = NULL WHERE key = ?", [this.stamp(), key]);
+  }
+
+  /** Close an operation that was never sent and never will be, because the head it named moved on (rfcclub/anima#646). */
+  supersedeOutbox(key: string): void {
+    this.db.run("UPDATE work_outbox SET status = 'superseded', done_at = ?, last_error = NULL WHERE key = ? AND status = 'pending'", [this.stamp(), key]);
   }
 
   retryOutbox(key: string, retryAtMs: number, error: string): void {
