@@ -57,8 +57,14 @@ export interface AgentIdentityKey {
   trustAnchorId: string;
   state: KeyState;
   notBefore: number;
-  /** Overlap end for a rotated-out key; null means no scheduled end. */
+  /** Effective end of authority: the key's own expiry, capped by any rotation overlap. */
   notAfter: number | null;
+  /**
+   * The successor this key was rotated to, recorded separately from `notAfter`.
+   * A key with no successor was simply enrolled with a finite validity window and
+   * is NOT a half-finished rotation.
+   */
+  supersededBy: string | null;
   createdAt: number;
   activatedAt: number | null;
   retiredAt: number | null;
@@ -126,11 +132,132 @@ export function authorizeKey(input: AuthorizeKeyInput): KeyAuthority {
   return { allowed: true, agentId: key.agentId, keyId: key.keyId, purpose: key.purpose, version: key.version, notAfter: key.notAfter };
 }
 
-/** A trusted timestamp source the evidence verifier accepts; evidence must be covered by one. */
+// ── canonical encoding and the mutation a grant authorizes ─────────────────────
+
+/**
+ * Deterministic JSON: object keys are emitted in sorted order at every depth, so
+ * two structurally identical inputs always encode to the same bytes. Optional
+ * properties that are `undefined` are dropped, exactly as `JSON.stringify` does,
+ * but observable property order can never influence the result.
+ */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item ?? null)).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const entries = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`);
+  return `{${entries.join(",")}}`;
+}
+
+/** Domain separator: a proof for one protocol can never be replayed into another. */
+export const IDENTITY_MUTATION_DOMAIN = "anima.identity.v1";
+
+export type IdentityOperationKind = "enroll" | "rotate" | "revoke" | "recover";
+
+/**
+ * Freshness policy carried by the mutation: a grant must be issued no earlier
+ * than `at - maxAgeMs`, so an old proof cannot authorize a new transition.
+ */
+export interface GrantFreshness {
+  maxAgeMs: number;
+  /** The store clock reading at which the mutation is applied. */
+  at: number;
+}
+
+/**
+ * The canonical, domain-separated description of the exact lifecycle mutation a
+ * grant authorizes. The verifier receives this alongside the opaque proof, so it
+ * can compare the grant's signed claims with the requested operation, agent,
+ * target key, replacement public key, policy fields and freshness window.
+ */
+export interface IdentityMutation {
+  domain: typeof IDENTITY_MUTATION_DOMAIN;
+  operation: IdentityOperationKind;
+  /** The operation identity: a proof is bound to this exact request. */
+  operationId: string;
+  agentId: string;
+  /**
+   * The key the operation acts on. For `enroll`, `rotate` and `revoke` this is the
+   * target key; for `recover` it is the replacement key, with the compromised key
+   * named separately in `compromisedKeyId`.
+   */
+  keyId: string;
+  /** Only for `recover`: the key whose private half is known compromised. */
+  compromisedKeyId: string | null;
+  /** Replacement/new public key, when the operation adds one. */
+  publicKey: string | null;
+  purpose: KeyPurpose | null;
+  notBefore: number | null;
+  notAfter: number | null;
+  overlapMs: number | null;
+  reason: string | null;
+  /** Revision the caller expected; a grant for one revision cannot authorize another. */
+  expectedRevision: number | null;
+  freshness: GrantFreshness;
+}
+
+/** The canonical string a verifier must require its proof to bind. */
+export function encodeIdentityMutation(mutation: IdentityMutation): string {
+  const { domain, ...rest } = mutation;
+  return `${domain}|${canonicalJson(rest)}`;
+}
+
+// ── recovery authority ────────────────────────────────────────────────────────
+
+export type RecoveryAuthorityRefusal =
+  | "trust-unavailable"
+  | "anchor-not-registered"
+  | "not-a-recovery-anchor"
+  | "same-anchor-as-compromised-key";
+
+export interface RecoveryAuthorityInput {
+  /** Anchor that would authorize the recovery. */
+  authorizationAnchorId: string;
+  /** Anchors configured as independent recovery roots; fixed by the operator. */
+  recoveryAnchors: readonly string[];
+  /** Every anchor the store trusts. */
+  trustAnchors: readonly string[];
+  /** The key whose private half is compromised, or null when it is unknown. */
+  compromisedKey: AgentIdentityKey | null;
+  trustState: "available" | "unavailable";
+}
+
+/**
+ * What counts as independent recovery authority. The recovering anchor must be a
+ * registered recovery root AND must not be the anchor that enrolled or last
+ * rotated the compromised key: a key's own lineage cannot vouch for its
+ * replacement, and neither can the compromised key's own signature.
+ */
+export function recoveryAuthority(
+  input: RecoveryAuthorityInput,
+): { allowed: true; anchorId: string } | { allowed: false; reason: RecoveryAuthorityRefusal } {
+  if (input.trustState === "unavailable") return { allowed: false, reason: "trust-unavailable" };
+  if (!input.trustAnchors.includes(input.authorizationAnchorId)) return { allowed: false, reason: "anchor-not-registered" };
+  if (!input.recoveryAnchors.includes(input.authorizationAnchorId)) return { allowed: false, reason: "not-a-recovery-anchor" };
+  if (input.compromisedKey && input.compromisedKey.trustAnchorId === input.authorizationAnchorId) {
+    return { allowed: false, reason: "same-anchor-as-compromised-key" };
+  }
+  return { allowed: true, anchorId: input.authorizationAnchorId };
+}
+
+// ── historical evidence ───────────────────────────────────────────────────────
+
+/**
+ * A trusted timestamp checkpoint the evidence verifier accepts. It must (a) be
+ * itself verified by trusted time, (b) be bound to the exact evidence artifact
+ * through its digest, and (c) predate the earliest known compromise or
+ * revocation of the signing key.
+ */
 export interface EvidenceCheckpoint {
   sequence: number;
   /** The trusted time the checkpoint was taken. */
   signedAt: number;
+  /** Digest of the exact evidence artifact this checkpoint covers. */
+  evidenceDigest: string;
+  /** Whether the checkpoint's own timestamp was verified by a trusted authority. */
+  verified: boolean;
 }
 
 export type HistoricalEvidenceRefusal =
@@ -140,7 +267,11 @@ export type HistoricalEvidenceRefusal =
   | "cross-agent"
   | "signature-invalid"
   | "no-trusted-checkpoint"
+  | "checkpoint-not-verified"
+  | "checkpoint-evidence-mismatch"
   | "checkpoint-not-covering-evidence"
+  | "checkpoint-after-compromise"
+  | "checkpoint-after-revocation"
   | "outside-key-validity"
   | "key-compromised";
 
@@ -165,6 +296,8 @@ export interface HistoricalEvidenceInput {
   /** The signature's claimed signing time; only trusted through a covering checkpoint. */
   signedAt: number;
   signatureVerified: boolean;
+  /** Digest of the presented evidence artifact; must match the checkpoint's binding. */
+  evidenceDigest: string;
   checkpoint: EvidenceCheckpoint | null;
   trustState: "available" | "unavailable";
 }
@@ -172,8 +305,10 @@ export interface HistoricalEvidenceInput {
 /**
  * Verification of already-recorded history, kept strictly separate from current
  * authorization. A valid signature proves only that a key signed something: the
- * caller must supply `signatureVerified` and a trusted checkpoint covering the
- * claimed time. Signatures made at or after a declared compromise are refused
+ * caller must supply `signatureVerified` and a verified trusted checkpoint that
+ * is bound to this exact evidence artifact and whose trusted time predates the
+ * key's compromise or revocation. Only then does the claimed signing time mean
+ * anything. Signatures made at or after a declared compromise are refused
  * outright; earlier ones are returned as historical evidence (never authority).
  */
 export function classifyHistoricalEvidence(input: HistoricalEvidenceInput): HistoricalEvidenceVerdict {
@@ -184,19 +319,34 @@ export function classifyHistoricalEvidence(input: HistoricalEvidenceInput): Hist
   if (!key) return { verdict: "refused", reason: "unknown-key" };
   if (key.agentId !== input.agentId) return { verdict: "refused", reason: "cross-agent" };
   if (!input.signatureVerified) return { verdict: "refused", reason: "signature-invalid" };
-  if (!input.checkpoint) return { verdict: "refused", reason: "no-trusted-checkpoint" };
-  if (input.checkpoint.signedAt < input.signedAt) return { verdict: "refused", reason: "checkpoint-not-covering-evidence" };
+  const checkpoint = input.checkpoint;
+  if (!checkpoint) return { verdict: "refused", reason: "no-trusted-checkpoint" };
+  if (!checkpoint.verified) return { verdict: "refused", reason: "checkpoint-not-verified" };
+  if (!input.evidenceDigest || checkpoint.evidenceDigest !== input.evidenceDigest) {
+    return { verdict: "refused", reason: "checkpoint-evidence-mismatch" };
+  }
+  if (checkpoint.signedAt < input.signedAt) return { verdict: "refused", reason: "checkpoint-not-covering-evidence" };
   if (input.signedAt < key.notBefore) return { verdict: "refused", reason: "outside-key-validity" };
   if (key.notAfter !== null && input.signedAt >= key.notAfter) return { verdict: "refused", reason: "outside-key-validity" };
-  if (key.revocationReason === "compromise" && key.compromisedAt !== null && input.signedAt >= key.compromisedAt) {
+  if (key.compromisedAt !== null && input.signedAt >= key.compromisedAt) {
     return { verdict: "refused", reason: "key-compromised" };
+  }
+  // The claimed time is only as trustworthy as the checkpoint: if the trusted
+  // observation itself is dated at or after the earliest known compromise (or
+  // revocation) of the key, we cannot tell pre-compromise evidence from a
+  // forgery, so the answer is indeterminate and refused.
+  if (key.compromisedAt !== null && checkpoint.signedAt >= key.compromisedAt) {
+    return { verdict: "refused", reason: "checkpoint-after-compromise" };
+  }
+  if (key.revokedAt !== null && checkpoint.signedAt >= key.revokedAt) {
+    return { verdict: "refused", reason: "checkpoint-after-revocation" };
   }
   return {
     verdict: "historical-evidence",
     agentId: key.agentId,
     keyId: key.keyId,
     keyState: key.state,
-    checkpointSequence: input.checkpoint.sequence,
+    checkpointSequence: checkpoint.sequence,
     currentAuthorization: false,
     compromisedKey: key.revocationReason === "compromise",
   };

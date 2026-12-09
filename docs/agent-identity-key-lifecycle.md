@@ -28,22 +28,40 @@ pending ──▶ active ──▶ retired ──▶ revoked
 ```
 
 - `revoked` is terminal; a revoked key can never be reactivated.
-- A rotated-out key stays `active` through the overlap window
-  (`notAfter = notBefore + overlapMs`) and is then `retired` by an explicit
-  `retireDueKeys(agentId, now)` call. It can still be `revoked` later if a
+- A rotated-out key stays `active` through the overlap window and is then
+  `retired` by an explicit `retireDueKeys(agentId, now)` call. Its `supersededBy`
+  field names the successor; `notAfter` is the effective end of its authority,
+  capped by its own original expiry. It can still be `revoked` later if a
   compromise is discovered after rotation.
 
 ## Trust anchor (the recovery root)
 
-- The store is constructed with a fixed `trustAnchors` list and one injected
-  `verifyAuthorization(grant)` verifier. There is **no** method on the store that
-  adds, replaces or reads an anchor; no agent- or LLM-facing surface can change
-  the trust root. Changing the anchor set is a code/deploy change.
+- The store is constructed with a fixed `trustAnchors` list, an optional
+  `recoveryAnchors` subset and one injected
+  `verifyAuthorization(grant, mutation)` verifier. There is **no** method on the
+  store that adds, replaces or reads an anchor; no agent- or LLM-facing surface
+  can change the trust root. Changing the anchor set is a code/deploy change.
 - Every enrollment, rotation, revocation and compromise recovery requires a
   `TrustAnchorGrant { anchorId, proof }` whose `anchorId` is in that list and
   whose `proof` the verifier accepts. A refusal writes nothing.
+- The verifier does not receive an anonymous blob: it receives the grant **and**
+  the canonical, domain-separated `IdentityMutation` being authorized (see
+  "Grant binding" below), so it must check that the grant's signed claims match
+  that operation, agent, target key, replacement key and freshness window.
 - Pass `trustState: "unavailable"` (or run with an unreadable store) to make
   every decision fail closed (`trust-unavailable`).
+
+### Grant binding
+
+`IdentityMutation` is the caller-visible contract for what a proof authorizes.
+`encodeIdentityMutation(mutation)` produces a canonical, key-order-independent
+string prefixed with the domain separator `anima.identity.v1`. It carries the
+operation kind, the `operationId`, the agent, the target key, the replacement
+public key, the policy fields (`purpose`, `notBefore`, `notAfter`, `overlapMs`,
+`reason`, `expectedRevision`, `compromisedKeyId`) and the freshness policy
+(`{ maxAgeMs, at }`). A verifier that does not bind those fields cannot tell a
+grant for one action from a grant for another, so a conforming verifier compares
+them before returning `true`.
 
 ## Operator procedure
 
@@ -61,9 +79,15 @@ pending ──▶ active ──▶ retired ──▶ revoked
    notBefore: now, overlapMs, reason: "rotation", authorization,
    expectedRevision: currentRevision })`.
 2. `expectedRevision` makes a stale view fail (`stale-revision`) instead of
-   forking. A rotation attempted while a previous rotated-out key has not yet
-   been retired fails `concurrent-rotation`; run `retireDueKeys` first.
-3. After the overlap end, call `retireDueKeys(agentId, now)` to move expired keys
+   forking. A rotation attempted while a previously rotated-out key still has an
+   unretired successor fails `concurrent-rotation`; run `retireDueKeys` first.
+   This check keys on the recorded `supersededBy` link, **not** on `notAfter`, so
+   a key that was simply enrolled with a finite validity window is never mistaken
+   for a half-finished rotation.
+3. The predecessor's overlap is capped at its own expiry
+   (`notAfter = min(originalNotAfter, notBefore + overlapMs)`): rotating does not
+   extend the authority of the key it replaces.
+4. After the overlap end, call `retireDueKeys(agentId, now)` to move expired keys
    to `retired`. Both keys authorize during the overlap; only the new one survives it.
 
 ### Revoke a key
@@ -77,13 +101,19 @@ survives restart; a revoked key never grants new authority.
 1. Treat the compromised key as untrusted: a signature by that key alone is
    **never** enough. `recoverCompromisedKey` refuses an authorization of
    `kind: "key-signature"` with `requires-independent-authorization`.
-2. Obtain a grant from an **independent** trusted anchor (for example the DR
-   root, distinct from the operator root that enrolled the key).
+2. Obtain a grant from an **independent** recovery root. Independence is defined
+   by `recoveryAuthority(...)`: the anchor must be listed in `recoveryAnchors`
+   and must not be the anchor that enrolled or last rotated the compromised key
+   (`same-anchor-as-compromised-key`). `operator-root` can enroll, rotate and
+   revoke but can never recover; a key's own lineage cannot vouch for its
+   replacement.
 3. Call `recoverCompromisedKey({ operationId, agentId, compromisedKeyId,
    keyId: replacementKeyId, publicKey, reason: "compromise", authorization:
    { kind: "trust-anchor", ...grant } })`. In one transaction this revokes the
    compromised key (state `revoked`, reason `compromise`, `compromisedAt` set)
    and enrolls the replacement. The stable agent ID is unchanged.
+4. An already-revoked key is refused (`already-revoked`) instead of being
+   re-revoked, so the audit trail has no duplicate `key_revoked` event.
 
 ### Back up and restore
 
@@ -100,16 +130,24 @@ and operation records travel with the identity.
 
 ## Recovery after interruption
 
-Every mutation writes a `pending` intent row, then one transaction applies the
-state change, the audit event and the completion. A crash between the two leaves
-the transaction unapplied and the intent `pending`:
+Every mutation writes a `pending` intent row carrying the operation's content
+digest and a random **attempt token**, then one transaction re-asserts ownership
+of the row and applies the state change, the audit event and the completion
+together. A crash between the two leaves the transaction unapplied and the
+intent `pending`:
 
 - `pendingOperations()` lists intents left pending by a crash.
-- `recoverOperation(operationId)` releases one (`"abandoned"`) so the same
-  operation id can be retried with no half-written state.
+- `recoverOperation(operationId)` marks one `"abandoned"` and clears its attempt
+  token; the content digest is preserved, so a retry with different content is
+  still refused.
+- The interrupted holder is fenced: its next state write or completion finds the
+  row no longer owned by its token, throws, and rolls the whole transaction back
+  (`fenced`). A stale attempt therefore cannot apply or complete a mutation that
+  recovery has since re-issued, even from another store instance.
 - A retried operation id whose content changed is refused
   (`operation-replay-mismatch`); an identical completed retry replays the
-  recorded result and appends no second audit event.
+  recorded result and appends no second audit event. Content hashing is
+  canonical, so property order in the input object cannot change the digest.
 
 ## Evidence versus authority
 
@@ -119,11 +157,26 @@ Two separate questions, two separate functions:
   authorize new work? Only an `active`, in-window, purpose-matching key of the
   exact agent passes.
 - `classifyHistoricalEvidence(...)` answers **history**: did this key sign this
-  record? The caller must supply `signatureVerified` and a trusted checkpoint
-  (`EvidenceCheckpoint { sequence, signedAt }`) whose `signedAt` covers the
-  record's claimed time. Signatures at or after a declared compromise are
-  refused (`key-compromised`); earlier ones return `historical-evidence` with
-  `currentAuthorization: false` and `compromisedKey: true`.
+  record? A signature is only evidence of history when all of the following hold,
+  otherwise the answer is refused (no silent downgrade):
+  - the checkpoint's own time is trusted (`verified: true`, else
+    `checkpoint-not-verified`);
+  - the checkpoint is bound to the **exact** evidence artifact: its
+    `evidenceDigest` must equal the presented `evidenceDigest`
+    (`checkpoint-evidence-mismatch`), so it proves that *this* record existed at
+    that time, not merely that *some* record did;
+  - the checkpoint's trusted time covers the claimed signing time
+    (`checkpoint-not-covering-evidence`);
+  - the trusted observation itself predates the earliest known compromise
+    (`checkpoint-after-compromise`) and revocation (`checkpoint-after-revocation`);
+    when the checkpoint is later than either, provenance is indeterminate and the
+    verdict is refused rather than guessed;
+  - the claimed time is inside the key's own validity window; and
+  - the signature was not made at or after a declared compromise
+    (`key-compromised`).
+
+  A passing verdict returns `historical-evidence` with `currentAuthorization:
+  false` and `compromisedKey: true` when the key was later found compromised.
 
 Historical evidence never authorizes current work. A verified historical
 signature is not permission to act.
@@ -132,7 +185,10 @@ signature is not permission to act.
 
 - Unreadable or corrupt store: every answer is `trust-unavailable`.
 - Unavailable grant trust state: every mutation refuses.
-- No trusted checkpoint: evidence is refused (`no-trusted-checkpoint`).
+- No trusted checkpoint: evidence is refused (`no-trusted-checkpoint`); an
+  unverified, unbound or post-compromise checkpoint is refused as well.
+- No configured recovery root, or a recovery grant from the compromised key's
+  own anchor: recovery is refused.
 
 ## No secrets in logs, model context or exports
 

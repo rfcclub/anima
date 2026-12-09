@@ -5,10 +5,16 @@ import {
   KEY_ALGORITHMS,
   KEY_ID_PATTERN,
   KEY_PURPOSES,
+  IDENTITY_MUTATION_DOMAIN,
   authorizeKey,
   canTransitionKey,
+  canonicalJson,
+  recoveryAuthority,
   type AgentIdentityKey,
   type AgentIdentityRecord,
+  type GrantFreshness,
+  type IdentityMutation,
+  type IdentityOperationKind,
   type KeyAuthority,
   type KeyAuthorityRefusal,
   type KeyPurpose,
@@ -20,16 +26,17 @@ import {
  * Durable lifecycle for stable agent identities and their replaceable keys.
  *
  * Every mutation runs through one SQLite transaction that also appends the audit
- * event, so a reader never sees a half-applied transition. An operation id makes
- * a retried request idempotent: the recorded result is replayed, never re-applied.
- * A row left `pending` by a crash is visible to an operator tool and can be
- * abandoned before the same operation is retried.
+ * event and completes the operation row, so a reader never sees a half-applied
+ * transition. An operation id makes a retried request idempotent: the recorded
+ * result is replayed, never re-applied. Each attempt carries a fencing token, so
+ * an interrupted holder that wakes up later cannot apply or complete an
+ * operation that recovery has since re-issued (see `recoverOperation`).
  *
  * The store only ever holds public keys. Private material stays in the operator's
  * secret storage and is never passed in or returned here.
  */
 
-/** One operator-configured trust anchor vouching for an enrollment, rotation or recovery. */
+/** One operator-configured trust anchor vouching for a lifecycle mutation. */
 export interface TrustAnchorGrant {
   anchorId: string;
   /** Opaque proof verified by `verifyAuthorization`; never stored or logged. */
@@ -42,11 +49,29 @@ export type Authorization =
   | { kind: "trust-anchor"; anchorId: string; proof: string; trustState?: "available" | "unavailable" }
   | { kind: "key-signature"; keyId: string };
 
+/**
+ * Verifies a trust anchor's proof **against the mutation being authorized**. The
+ * verifier receives the canonical, domain-separated mutation (operation kind,
+ * operation id, agent, target key, replacement public key, policy fields and
+ * freshness window), so a proof issued for a different action, agent or key
+ * cannot authorize this one. Returning `false` or throwing refuses the mutation.
+ */
+export type MutationVerifier = (grant: TrustAnchorGrant, mutation: IdentityMutation) => boolean;
+
 export interface AgentIdentityStoreOptions {
   dbPath: string;
   /** Fixed at construction: the public surface offers no way to add or replace an anchor. */
   trustAnchors: readonly string[];
-  verifyAuthorization: (grant: TrustAnchorGrant) => boolean;
+  /**
+   * The subset of `trustAnchors` that counts as *independent* recovery authority.
+   * Kid keys outside this set can enroll, rotate and revoke but can never recover
+   * from a compromise. Empty by default: recovery is impossible unless the
+   * operator deliberately configures a recovery root.
+   */
+  recoveryAnchors?: readonly string[];
+  verifyAuthorization: MutationVerifier;
+  /** How old a grant may be and still authorize a mutation. Defaults to five minutes. */
+  grantMaxAgeMs?: number;
   now?: () => number;
 }
 
@@ -66,11 +91,14 @@ export type IdentityFailureReason =
   | "unauthorized-revocation"
   | "unauthorized-recovery"
   | "requires-independent-authorization"
+  | "not-a-recovery-anchor"
+  | "same-anchor-as-compromised-key"
   | "already-revoked"
   | "stale-revision"
   | "concurrent-rotation"
   | "operation-replay-mismatch"
   | "operation-pending"
+  | "fenced"
   | "interrupted"
   | "trust-unavailable";
 
@@ -100,7 +128,7 @@ export interface RotateInput {
   reason: RotationReason;
   authorization: TrustAnchorGrant | null;
   expectedRevision?: number;
-  /** Test-only seam: throws after the state writes so a rollback and recovery can be exercised. */
+  /** Test-only seam: fails after the state writes so a rollback and recovery can be exercised. */
   faultAfterStateWrite?: boolean;
 }
 
@@ -168,12 +196,16 @@ export type ExportedIdentityMetadata = {
     state: KeyState;
     notBefore: number;
     notAfter: number | null;
+    supersededBy: string | null;
   }>;
 };
 
 class FaultInjected extends Error {}
+/** Thrown inside a transaction when the attempt no longer owns its operation row. */
+class Fenced extends Error {}
 
 const PUBLIC_KEY_BYTES = 32;
+const DEFAULT_GRANT_MAX_AGE_MS = 5 * 60_000;
 
 function encodePublicKey(raw: Buffer): string {
   return raw.toString("base64url");
@@ -186,20 +218,25 @@ function decodePublicKey(value: string): Buffer | null {
   return encodePublicKey(raw) === value ? raw : null;
 }
 
-const hash = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+/** Canonical hash: identical inputs always hash the same regardless of key order. */
+const hash = (value: unknown): string => createHash("sha256").update(canonicalJson(value)).digest("hex");
 
 export class AgentIdentityStore {
   private readonly db: Database;
   private readonly anchors: ReadonlySet<string>;
-  private readonly verify: (grant: TrustAnchorGrant) => boolean;
+  private readonly recoveryAnchors: ReadonlySet<string>;
+  private readonly verify: MutationVerifier;
   private readonly now: () => number;
+  private readonly grantMaxAgeMs: number;
   /** Set when the database could not be opened or read: every answer fails closed. */
   private unavailable = false;
 
   constructor(options: AgentIdentityStoreOptions) {
     this.anchors = new Set(options.trustAnchors);
+    this.recoveryAnchors = new Set(options.recoveryAnchors ?? []);
     this.verify = options.verifyAuthorization;
     this.now = options.now ?? Date.now;
+    this.grantMaxAgeMs = options.grantMaxAgeMs ?? DEFAULT_GRANT_MAX_AGE_MS;
     this.db = new Database(options.dbPath, { create: true });
     try {
       this.db.exec("PRAGMA busy_timeout = 5000");
@@ -228,6 +265,7 @@ export class AgentIdentityStore {
       state TEXT NOT NULL,
       not_before INTEGER NOT NULL,
       not_after INTEGER,
+      superseded_by TEXT,
       created_at INTEGER NOT NULL,
       activated_at INTEGER,
       retired_at INTEGER,
@@ -251,9 +289,24 @@ export class AgentIdentityStore {
       kind TEXT NOT NULL,
       content_hash TEXT NOT NULL,
       status TEXT NOT NULL,
+      attempt_token TEXT,
       result_json TEXT,
       created_at INTEGER NOT NULL
     )`);
+    this.migrateSchema();
+  }
+
+  /** Additive migrations so a database written by an earlier build keeps working. */
+  private migrateSchema(): void {
+    const columns = (table: string): Set<string> =>
+      new Set((this.db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((row) => row.name));
+    if (!columns("agent_identity_keys").has("superseded_by")) {
+      this.db.run("ALTER TABLE agent_identity_keys ADD COLUMN superseded_by TEXT");
+    }
+    const operations = columns("agent_identity_operations");
+    if (!operations.has("attempt_token")) {
+      this.db.run("ALTER TABLE agent_identity_operations ADD COLUMN attempt_token TEXT");
+    }
   }
 
   close(): void {
@@ -282,7 +335,7 @@ export class AgentIdentityStore {
   private keys(agentId: string): AgentIdentityKey[] {
     return (this.db.query(
       `SELECT key_id, agent_id, version, purpose, algorithm, public_key, trust_anchor_id, state, not_before, not_after,
-              created_at, activated_at, retired_at, revoked_at, revocation_reason, compromised_at
+              superseded_by, created_at, activated_at, retired_at, revoked_at, revocation_reason, compromised_at
        FROM agent_identity_keys WHERE agent_id = ? ORDER BY version ASC`,
     ).all(agentId) as KeyRow[]).map(toKey);
   }
@@ -318,6 +371,7 @@ export class AgentIdentityStore {
         state: key.state,
         notBefore: key.notBefore,
         notAfter: key.notAfter,
+        supersededBy: key.supersededBy,
       })),
     };
   }
@@ -345,21 +399,28 @@ export class AgentIdentityStore {
   }
 
   enroll(input: EnrollInput): IdentityResult {
-    return this.mutate("enroll", input.operationId, input, () => {
+    const at = this.now();
+    return this.mutate("enroll", input.operationId, input, at, (fence) => {
       if (!AGENT_ID_PATTERN.test(input.agentId)) return fail("invalid-identity");
       if (!KEY_ID_PATTERN.test(input.keyId)) return fail("invalid-key-id");
       if (!decodePublicKey(input.publicKey)) return fail("invalid-public-key");
       if (!KEY_PURPOSES.includes(input.purpose)) return fail("invalid-purpose");
-      if (!this.anchorAuthorized(input.authorization)) return fail("unauthorized-enrollment");
+      // Authorization is checked before any store state is inspected, so an
+      // unauthorized caller learns nothing about existing identities or key ids.
+      if (!this.authorizeMutation(input.authorization, this.enrollMutation(input, at), at)) {
+        return fail("unauthorized-enrollment");
+      }
+      const existingKey = this.keyRow(input.keyId);
+      if (existingKey) return fail(existingKey.agent_id === input.agentId ? "duplicate-key" : "key-belongs-to-another-agent");
       if (this.rawIdentityRow(input.agentId)) return fail("identity-exists");
+      fence.assertOwned();
 
-      const at = this.now();
       this.db.run("INSERT INTO agent_identities (agent_id, created_at, revision) VALUES (?, ?, 1)", [input.agentId, at]);
       this.appendAudit({ agentId: input.agentId, kind: "identity_created", keyId: null, at, detail: {} });
       this.insertKey({
         keyId: input.keyId, agentId: input.agentId, version: 1, purpose: input.purpose, algorithm: KEY_ALGORITHMS[0],
-        publicKey: input.publicKey, trustAnchorId: this.anchorId(input.authorization), state: "active",
-        notBefore: input.notBefore, notAfter: input.notAfter ?? null, createdAt: at, activatedAt: at,
+        publicKey: input.publicKey, trustAnchorId: this.anchorId(input.authorization!), state: "active",
+        notBefore: input.notBefore, notAfter: input.notAfter ?? null, supersededBy: null, createdAt: at, activatedAt: at,
       });
       this.appendAudit({ agentId: input.agentId, kind: "key_enrolled", keyId: input.keyId, at, detail: { purpose: input.purpose, version: 1 } });
       return ok(input.agentId, input.keyId, 1, "active");
@@ -367,40 +428,54 @@ export class AgentIdentityStore {
   }
 
   rotate(input: RotateInput): IdentityResult {
-    return this.mutate("rotate", input.operationId, input, () => {
+    const at = this.now();
+    return this.mutate("rotate", input.operationId, input, at, (fence) => {
       if (!AGENT_ID_PATTERN.test(input.agentId)) return fail("invalid-identity");
       if (!KEY_ID_PATTERN.test(input.keyId)) return fail("invalid-key-id");
       if (!decodePublicKey(input.publicKey)) return fail("invalid-public-key");
       if (!Number.isFinite(input.overlapMs) || input.overlapMs < 0) return fail("invalid-overlap");
-      if (!this.anchorAuthorized(input.authorization)) return fail("unauthorized-rotation");
+      if (!this.authorizeMutation(input.authorization, this.rotateMutation(input, at), at)) {
+        return fail("unauthorized-rotation");
+      }
       const identity = this.requireIdentity(input.agentId);
       if (!identity) return fail("unknown-agent");
       if (input.expectedRevision !== undefined && input.expectedRevision !== identity.revision) return fail("stale-revision");
       const existing = this.keyRow(input.keyId);
       if (existing) return fail(existing.agent_id === input.agentId ? "duplicate-key" : "key-belongs-to-another-agent");
-      // A rotated-out key that is still unretired means another rotation has not been
-      // reconciled yet; a second one would fork the generation chain.
-      if (identity.keys.some((key) => key.state === "active" && key.notAfter !== null)) return fail("concurrent-rotation");
+      // A key that was already rotated out and not yet retired means another
+      // rotation has not been reconciled; a second one would fork the chain. This
+      // is keyed on the recorded successor, never on `notAfter`, so a normally
+      // enrolled key with a finite validity window can still rotate ahead of expiry.
+      if (identity.keys.some((key) => key.state === "active" && key.supersededBy !== null)) return fail("concurrent-rotation");
+      fence.assertOwned();
 
-      const at = this.now();
       const nextVersion = Math.max(...identity.keys.map((key) => key.version)) + 1;
-      const anchorId = this.anchorId(input.authorization);
+      const anchorId = this.anchorId(input.authorization!);
+      const purpose = this.previousPurpose(identity);
+      const overlapEnd = input.notBefore + input.overlapMs;
       for (const key of identity.keys) {
-        if (key.state !== "active" || key.notAfter !== null) continue;
-        this.db.run("UPDATE agent_identity_keys SET not_after = ? WHERE key_id = ?", [input.notBefore + input.overlapMs, key.keyId]);
+        if (key.state !== "active" || key.supersededBy !== null) continue;
+        // Cap the overlap at the predecessor's own expiry: rotation never extends
+        // the authority of the key it replaces.
+        const notAfter = key.notAfter === null ? overlapEnd : Math.min(key.notAfter, overlapEnd);
+        const applied = this.db.run(
+          "UPDATE agent_identity_keys SET not_after = ?, superseded_by = ? WHERE key_id = ? AND state = 'active' AND superseded_by IS NULL",
+          [notAfter, input.keyId, key.keyId],
+        );
+        if (changes(applied) === 0) continue;
         this.appendAudit({
           agentId: input.agentId, kind: "key_rotated", keyId: key.keyId, at,
-          detail: { successor: input.keyId, reason: input.reason, notAfter: input.notBefore + input.overlapMs },
+          detail: { successor: input.keyId, reason: input.reason, notAfter },
         });
       }
       this.insertKey({
-        keyId: input.keyId, agentId: input.agentId, version: nextVersion, purpose: this.previousPurpose(identity),
+        keyId: input.keyId, agentId: input.agentId, version: nextVersion, purpose,
         algorithm: KEY_ALGORITHMS[0], publicKey: input.publicKey, trustAnchorId: anchorId, state: "active",
-        notBefore: input.notBefore, notAfter: null, createdAt: at, activatedAt: at,
+        notBefore: input.notBefore, notAfter: null, supersededBy: null, createdAt: at, activatedAt: at,
       });
       this.appendAudit({
         agentId: input.agentId, kind: "key_enrolled", keyId: input.keyId, at,
-        detail: { purpose: this.previousPurpose(identity), version: nextVersion, reason: input.reason },
+        detail: { purpose, version: nextVersion, reason: input.reason },
       });
       this.bumpRevision(input.agentId);
       if (input.faultAfterStateWrite) throw new FaultInjected();
@@ -409,15 +484,19 @@ export class AgentIdentityStore {
   }
 
   revoke(input: RevokeInput): IdentityResult {
-    return this.mutate("revoke", input.operationId, input, () => {
-      if (!this.anchorAuthorized(input.authorization)) return fail("unauthorized-revocation");
+    const at = this.now();
+    return this.mutate("revoke", input.operationId, input, at, (fence) => {
+      if (!this.authorizeMutation(input.authorization, this.revokeMutation(input, at), at)) {
+        return fail("unauthorized-revocation");
+      }
       const identity = this.requireIdentity(input.agentId);
       if (!identity) return fail("unknown-agent");
       if (input.expectedRevision !== undefined && input.expectedRevision !== identity.revision) return fail("stale-revision");
       const key = identity.keys.find((candidate) => candidate.keyId === input.keyId);
       if (!key) return fail(this.keyRow(input.keyId) ? "key-belongs-to-another-agent" : "unknown-key");
       if (!canTransitionKey(key.state, "revoked")) return fail("already-revoked");
-      this.revokeKey(key.keyId, input.reason, this.now());
+      fence.assertOwned();
+      this.revokeKey(key.keyId, input.reason, at);
       this.bumpRevision(input.agentId);
       return ok(input.agentId, key.keyId, key.version, "revoked");
     });
@@ -425,30 +504,52 @@ export class AgentIdentityStore {
 
   /**
    * Compromise recovery. The compromised key cannot authorize its own replacement:
-   * only an independent trusted anchor may. The revocation, the new key and the
-   * audit events commit in one transaction.
+   * only an **independent** trusted anchor may, meaning an anchor configured as a
+   * recovery root that is also not the anchor that enrolled or last rotated the
+   * compromised key. The revocation, the new key and the audit events commit in
+   * one transaction, fenced on this attempt's ownership of the operation row.
    */
   recoverCompromisedKey(input: RecoverInput): IdentityResult {
-    return this.mutate("recover", input.operationId, input, () => {
+    const at = this.now();
+    return this.mutate("recover", input.operationId, input, at, (fence) => {
       if (input.authorization.kind === "key-signature") return fail("requires-independent-authorization");
       if (input.authorization.trustState === "unavailable") return fail("trust-unavailable");
-      if (!this.anchorAuthorized(input.authorization)) return fail("unauthorized-recovery");
       const identity = this.requireIdentity(input.agentId);
       if (!identity) return fail("unknown-agent");
       const compromised = identity.keys.find((key) => key.keyId === input.compromisedKeyId);
       if (!compromised) return fail(this.keyRow(input.compromisedKeyId) ? "key-belongs-to-another-agent" : "unknown-key");
+      // A revoked key is already out of service; revoking it again would only
+      // append a misleading audit event.
+      if (!canTransitionKey(compromised.state, "revoked")) return fail("already-revoked");
       if (!decodePublicKey(input.publicKey)) return fail("invalid-public-key");
       if (!KEY_ID_PATTERN.test(input.keyId)) return fail("invalid-key-id");
       const existing = this.keyRow(input.keyId);
       if (existing) return fail(existing.agent_id === input.agentId ? "duplicate-key" : "key-belongs-to-another-agent");
 
-      const at = this.now();
+      const authority = recoveryAuthority({
+        authorizationAnchorId: input.authorization.anchorId,
+        recoveryAnchors: [...this.recoveryAnchors],
+        trustAnchors: [...this.anchors],
+        compromisedKey: compromised,
+        trustState: "available",
+      });
+      if (!authority.allowed) {
+        if (authority.reason === "trust-unavailable") return fail("trust-unavailable");
+        if (authority.reason === "anchor-not-registered") return fail("unauthorized-recovery");
+        if (authority.reason === "not-a-recovery-anchor") return fail("not-a-recovery-anchor");
+        return fail("same-anchor-as-compromised-key");
+      }
+      if (!this.authorizeMutation(input.authorization, this.recoverMutation(input, at), at)) {
+        return fail("unauthorized-recovery");
+      }
+      fence.assertOwned();
+
       this.revokeKey(compromised.keyId, "compromise", at);
       const nextVersion = Math.max(...identity.keys.map((key) => key.version)) + 1;
       this.insertKey({
         keyId: input.keyId, agentId: input.agentId, version: nextVersion, purpose: compromised.purpose,
         algorithm: KEY_ALGORITHMS[0], publicKey: input.publicKey, trustAnchorId: this.anchorId(input.authorization), state: "active",
-        notBefore: input.notBefore ?? at, notAfter: null, createdAt: at, activatedAt: at,
+        notBefore: input.notBefore ?? at, notAfter: null, supersededBy: null, createdAt: at, activatedAt: at,
       });
       this.appendAudit({
         agentId: input.agentId, kind: "key_enrolled", keyId: input.keyId, at,
@@ -470,15 +571,23 @@ export class AgentIdentityStore {
     if (!identity) return [];
     const due = identity.keys.filter((key) => key.state === "active" && key.notAfter !== null && at >= key.notAfter);
     if (due.length === 0) return [];
+    const retired: string[] = [];
     this.db.transaction(() => {
       for (const key of due) {
         if (!canTransitionKey(key.state, "retired")) continue;
-        this.db.run("UPDATE agent_identity_keys SET state = 'retired', retired_at = ? WHERE key_id = ? AND state = 'active'", [at, key.keyId]);
+        const applied = this.db.run(
+          "UPDATE agent_identity_keys SET state = 'retired', retired_at = ? WHERE key_id = ? AND state = 'active'",
+          [at, key.keyId],
+        );
+        // A concurrent state change means this key is no longer ours to retire: do
+        // not append an audit event for a transition that did not happen.
+        if (changes(applied) === 0) continue;
         this.appendAudit({ agentId, kind: "key_retired", keyId: key.keyId, at, detail: {} });
+        retired.push(key.keyId);
       }
-      this.bumpRevision(agentId);
-    })();
-    return due.map((key) => key.keyId);
+      if (retired.length > 0) this.bumpRevision(agentId);
+    }).immediate();
+    return retired;
   }
 
   /** Pending operations left by an interrupted process; inspect, then `recoverOperation`. */
@@ -488,82 +597,243 @@ export class AgentIdentityStore {
       .all() as Array<{ operation_id: string }>).map((row) => row.operation_id);
   }
 
-  /** Releases a pending operation so it can be retried; the durable state is unchanged. */
+  /**
+   * Abandons a pending operation so it can be retried. The operation's content
+   * digest is preserved (a retry with different content is still refused) and the
+   * attempt token is cleared, so the interrupted holder can no longer apply or
+   * complete the operation: its next fenced write fails inside the transaction.
+   */
   recoverOperation(operationId: string): "abandoned" | "already-completed" | "unknown" {
     if (this.unavailable) return "unknown";
-    const row = this.db.query("SELECT status FROM agent_identity_operations WHERE operation_id = ?").get(operationId) as
-      | { status: string }
-      | null;
-    if (!row) return "unknown";
-    if (row.status !== "pending") return "already-completed";
-    this.db.run("DELETE FROM agent_identity_operations WHERE operation_id = ? AND status = 'pending'", [operationId]);
-    return "abandoned";
+    return this.db.transaction((): "abandoned" | "already-completed" | "unknown" => {
+      const row = this.db.query("SELECT status FROM agent_identity_operations WHERE operation_id = ?").get(operationId) as
+        | { status: string }
+        | null;
+      if (!row) return "unknown";
+      if (row.status !== "pending") return "already-completed";
+      // Clearing the token is what fences the previous holder out: any later
+      // fenced write by that attempt no longer matches and rolls back.
+      const applied = this.db.run(
+        "UPDATE agent_identity_operations SET status = 'abandoned', attempt_token = NULL WHERE operation_id = ? AND status = 'pending'",
+        [operationId],
+      );
+      return changes(applied) === 0 ? "unknown" : "abandoned";
+    }).immediate();
   }
 
   // ── internals ────────────────────────────────────────────────────────────────
 
   /**
-   * Two phases: the intent row commits first (so a crash leaves it visible), then
-   * one transaction applies the state change, the audit event and the completion.
+   * Two phases: the intent row (content digest + canonical mutation + attempt
+   * token) commits first, so a crash leaves it visible, then one transaction
+   * re-asserts ownership and applies the state change, the audit event and the
+   * completion together.
    */
-  private mutate(kind: string, operationId: string, input: object, apply: () => IdentityResult): IdentityResult {
+  private mutate(
+    kind: IdentityOperationKind,
+    operationId: string,
+    input: object,
+    at: number,
+    apply: (fence: OperationFence) => IdentityResult,
+  ): IdentityResult {
     if (this.unavailable) return fail("trust-unavailable");
-    const contentHash = hash({ kind, ...input });
-    const created = this.beginOperation(kind, operationId, (input as { agentId: string }).agentId, contentHash);
-    if (created !== "started") return created;
+    // The test-only crash seam is not part of the operation's content: a retry of
+    // the same operation after an interruption must still be recognised as one.
+    const { faultAfterStateWrite: _fault, ...content } = input as { faultAfterStateWrite?: boolean };
+    const contentHash = hash({ kind, ...content });
+    const attemptToken = randomUUID();
+    // Recording the intent and taking ownership of it happen in one immediate
+    // transaction, so another store instance can never observe the row between
+    // the insert and the token claim.
+    const begun = this.db.transaction(() => {
+      const decision = this.beginOperation(kind, operationId, (input as { agentId: string }).agentId, contentHash, at);
+      if (decision !== "started") return decision;
+      this.db.run(
+        "UPDATE agent_identity_operations SET status = 'pending', attempt_token = ? WHERE operation_id = ?",
+        [attemptToken, operationId],
+      );
+      return "started";
+    }).immediate();
+    if (begun !== "started") return begun;
 
     let result: IdentityResult;
     try {
+      // `.immediate()` takes the write lock before the ownership check, so the
+      // fence and the state writes it guards cannot interleave with another
+      // connection's recovery or takeover.
       result = this.db.transaction(() => {
-        const outcome = apply();
+        const outcome = apply({
+          assertOwned: () => {
+            const owner = this.db.query(
+              "SELECT status, attempt_token FROM agent_identity_operations WHERE operation_id = ?",
+            ).get(operationId) as { status: string; attempt_token: string | null } | null;
+            if (!owner || owner.status !== "pending" || owner.attempt_token !== attemptToken) throw new Fenced();
+          },
+        });
         if (!outcome.ok) return outcome;
-        this.completeOperation(operationId, outcome);
+        this.completeOperation(operationId, attemptToken, outcome);
         return outcome;
-      })();
+      }).immediate();
     } catch (error) {
       // The transaction rolled back; the pending row stays so recovery can see it.
       if (error instanceof FaultInjected) return fail("interrupted");
+      if (error instanceof Fenced) return fail("fenced");
       throw error;
     }
-    if (!result.ok) this.db.run("DELETE FROM agent_identity_operations WHERE operation_id = ? AND status = 'pending'", [operationId]);
+    if (!result.ok) {
+      this.db.run(
+        "DELETE FROM agent_identity_operations WHERE operation_id = ? AND status = 'pending' AND attempt_token = ?",
+        [operationId, attemptToken],
+      );
+    }
     return result;
   }
 
-  private beginOperation(kind: string, operationId: string, agentId: string, contentHash: string): "started" | IdentityResult {
+  private beginOperation(
+    kind: IdentityOperationKind,
+    operationId: string,
+    agentId: string,
+    contentHash: string,
+    at: number,
+  ): "started" | IdentityResult {
     const existing = this.db.query(
       "SELECT status, content_hash, result_json FROM agent_identity_operations WHERE operation_id = ?",
     ).get(operationId) as { status: string; content_hash: string; result_json: string | null } | null;
     if (existing) {
       if (existing.content_hash !== contentHash) return fail("operation-replay-mismatch");
       if (existing.status === "completed" && existing.result_json) return JSON.parse(existing.result_json) as IdentityResult;
-      return fail("operation-pending");
+      // `pending` here can only be a live holder or a crash residue, and only
+      // `recoverOperation` may turn the latter into `abandoned`.
+      if (existing.status !== "abandoned") return fail("operation-pending");
+    }
+    if (existing) {
+      this.db.run(
+        "UPDATE agent_identity_operations SET kind = ?, created_at = ? WHERE operation_id = ?",
+        [kind, at, operationId],
+      );
+      return "started";
     }
     this.db.run(
       "INSERT INTO agent_identity_operations (operation_id, agent_id, kind, content_hash, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
-      [operationId, agentId, kind, contentHash, this.now()],
+      [operationId, agentId, kind, contentHash, at],
     );
     return "started";
   }
 
-  private completeOperation(operationId: string, result: IdentityResult): void {
-    this.db.run(
-      "UPDATE agent_identity_operations SET status = 'completed', result_json = ? WHERE operation_id = ? AND status = 'pending'",
-      [JSON.stringify(result), operationId],
+  /**
+   * Completion is fenced: it only writes while this attempt still owns a pending
+   * row. Zero affected rows means another attempt took the operation over, so the
+   * whole transaction (state writes included) is rolled back.
+   */
+  private completeOperation(operationId: string, attemptToken: string, result: IdentityResult): void {
+    const applied = this.db.run(
+      "UPDATE agent_identity_operations SET status = 'completed', result_json = ?, attempt_token = NULL WHERE operation_id = ? AND status = 'pending' AND attempt_token = ?",
+      [JSON.stringify(result), operationId, attemptToken],
     );
+    if (changes(applied) === 0) throw new Fenced();
   }
 
-  private anchorAuthorized(authorization: TrustAnchorGrant | null): boolean {
+  /** Builds and verifies the canonical mutation a grant has to authorize. */
+  private authorizeMutation(
+    authorization: TrustAnchorGrant | null,
+    mutation: IdentityMutation,
+    at: number,
+  ): boolean {
     if (!authorization) return false;
     if (authorization.trustState === "unavailable") return false;
     if (!this.anchors.has(authorization.anchorId)) return false;
+    // The freshness window is part of the mutation the proof must bind, so a grant
+    // issued for an earlier window cannot authorize this application of it.
+    if (mutation.freshness.at !== at || mutation.freshness.maxAgeMs !== this.grantMaxAgeMs) return false;
     try {
-      return this.verify({ anchorId: authorization.anchorId, proof: authorization.proof }) === true;
+      return this.verify({ anchorId: authorization.anchorId, proof: authorization.proof }, mutation) === true;
     } catch {
       return false;
     }
   }
 
-  private anchorId(authorization: TrustAnchorGrant | { anchorId: string }): string {
+  private freshness(at: number): GrantFreshness {
+    return { maxAgeMs: this.grantMaxAgeMs, at };
+  }
+
+  private enrollMutation(input: EnrollInput, at: number): IdentityMutation {
+    return {
+      domain: IDENTITY_MUTATION_DOMAIN,
+      operation: "enroll",
+      operationId: input.operationId,
+      agentId: input.agentId,
+      keyId: input.keyId,
+      publicKey: input.publicKey,
+      purpose: input.purpose,
+      notBefore: input.notBefore,
+      notAfter: input.notAfter ?? null,
+      overlapMs: null,
+      reason: null,
+      expectedRevision: null,
+      compromisedKeyId: null,
+      freshness: this.freshness(at),
+    };
+  }
+
+  private rotateMutation(input: RotateInput, at: number): IdentityMutation {
+    return {
+      domain: IDENTITY_MUTATION_DOMAIN,
+      operation: "rotate",
+      operationId: input.operationId,
+      agentId: input.agentId,
+      keyId: input.keyId,
+      publicKey: input.publicKey,
+      purpose: null,
+      notBefore: input.notBefore,
+      notAfter: null,
+      overlapMs: input.overlapMs,
+      reason: input.reason,
+      expectedRevision: input.expectedRevision ?? null,
+      compromisedKeyId: null,
+      freshness: this.freshness(at),
+    };
+  }
+
+  private revokeMutation(input: RevokeInput, at: number): IdentityMutation {
+    return {
+      domain: IDENTITY_MUTATION_DOMAIN,
+      operation: "revoke",
+      operationId: input.operationId,
+      agentId: input.agentId,
+      keyId: input.keyId,
+      publicKey: null,
+      purpose: null,
+      notBefore: null,
+      notAfter: null,
+      overlapMs: null,
+      reason: input.reason,
+      expectedRevision: input.expectedRevision ?? null,
+      compromisedKeyId: null,
+      freshness: this.freshness(at),
+    };
+  }
+
+  private recoverMutation(input: RecoverInput, at: number): IdentityMutation {
+    const replacement = input.keyId;
+    return {
+      domain: IDENTITY_MUTATION_DOMAIN,
+      operation: "recover",
+      operationId: input.operationId,
+      agentId: input.agentId,
+      keyId: replacement,
+      publicKey: input.publicKey,
+      purpose: null,
+      notBefore: input.notBefore ?? null,
+      notAfter: null,
+      overlapMs: null,
+      reason: input.reason,
+      expectedRevision: null,
+      compromisedKeyId: input.compromisedKeyId,
+      freshness: this.freshness(at),
+    };
+  }
+
+  private anchorId(authorization: { anchorId: string }): string {
     return authorization.anchorId;
   }
 
@@ -585,29 +855,36 @@ export class AgentIdentityStore {
 
   private insertKey(key: {
     keyId: string; agentId: string; version: number; purpose: KeyPurpose; algorithm: string; publicKey: string;
-    trustAnchorId: string; state: KeyState; notBefore: number; notAfter: number | null; createdAt: number; activatedAt: number | null;
+    trustAnchorId: string; state: KeyState; notBefore: number; notAfter: number | null; supersededBy: string | null;
+    createdAt: number; activatedAt: number | null;
   }): void {
     this.db.run(
       `INSERT INTO agent_identity_keys
         (key_id, agent_id, version, purpose, algorithm, public_key, trust_anchor_id, state, not_before, not_after,
-         created_at, activated_at, retired_at, revoked_at, revocation_reason, compromised_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`,
+         superseded_by, created_at, activated_at, retired_at, revoked_at, revocation_reason, compromised_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`,
       [key.keyId, key.agentId, key.version, key.purpose, key.algorithm, key.publicKey, key.trustAnchorId,
-        key.state, key.notBefore, key.notAfter, key.createdAt, key.activatedAt],
+        key.state, key.notBefore, key.notAfter, key.supersededBy, key.createdAt, key.activatedAt],
     );
   }
 
+  /**
+   * Applies a revocation only while the key can still transition to `revoked`, and
+   * only once: a key already revoked appends no second audit event.
+   */
   private revokeKey(keyId: string, reason: RevocationReason, at: number): void {
     const row = this.db.query("SELECT agent_id, state FROM agent_identity_keys WHERE key_id = ?").get(keyId) as
       | { agent_id: string; state: KeyState }
       | null;
     if (!row) return;
-    this.db.run(
+    if (!canTransitionKey(row.state, "revoked")) return;
+    const applied = this.db.run(
       `UPDATE agent_identity_keys
        SET state = 'revoked', revoked_at = ?, revocation_reason = ?, compromised_at = ?
-       WHERE key_id = ?`,
-      [at, reason, reason === "compromise" ? at : null, keyId],
+       WHERE key_id = ? AND state = ?`,
+      [at, reason, reason === "compromise" ? at : null, keyId, row.state],
     );
+    if (changes(applied) === 0) return;
     this.appendAudit({ agentId: row.agent_id, kind: "key_revoked", keyId, at, detail: { reason } });
   }
 
@@ -623,6 +900,18 @@ export class AgentIdentityStore {
   }
 }
 
+/** The ownership check a caller's transaction closure can run before writing. */
+export interface OperationFence {
+  /** Throws (rolling the transaction back) when this attempt no longer owns the operation row. */
+  assertOwned(): void;
+}
+
+/** `bun:sqlite` reports affected rows on the statement, not as a return value. */
+function changes(statement: { changes?: number } | unknown): number {
+  const value = (statement as { changes?: number }).changes;
+  return typeof value === "number" ? value : 0;
+}
+
 interface KeyRow {
   key_id: string;
   agent_id: string;
@@ -634,6 +923,7 @@ interface KeyRow {
   state: KeyState;
   not_before: number;
   not_after: number | null;
+  superseded_by: string | null;
   created_at: number;
   activated_at: number | null;
   retired_at: number | null;
@@ -663,6 +953,7 @@ function toKey(row: KeyRow): AgentIdentityKey {
     state: row.state,
     notBefore: row.not_before,
     notAfter: row.not_after,
+    supersededBy: row.superseded_by,
     createdAt: row.created_at,
     activatedAt: row.activated_at,
     retiredAt: row.retired_at,
