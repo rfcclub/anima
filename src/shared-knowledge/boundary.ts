@@ -54,11 +54,15 @@ export function isLoopbackBaseUrl(baseUrl: string | undefined): boolean {
   if (!value) return false;
   // A network-path reference (`//host/share`) starts with `/` but names a host, so
   // it is a UNC share like `\\server\share`: local only when that host is loopback.
-  // Judging it as a filesystem path would fail open for a remote machine.
-  if (value.startsWith("//")) {
+  // Judging it as a filesystem path would fail open for a remote machine. WHATWG
+  // URL resolution for special schemes treats `\` exactly like `/`, so `/\host/x`,
+  // `\\host\x` and `\host\x` name that host too and must be judged the same way.
+  const leadingSeparators = /^[/\\]+/.exec(value)?.[0];
+  if (leadingSeparators && (leadingSeparators.length > 1 || leadingSeparators === "\\")) {
     try {
       return isLoopbackHostname(new URL(`http:${value}`).hostname);
     } catch {
+      // No authority to judge: unidentifiable, so remote.
       return false;
     }
   }

@@ -203,6 +203,22 @@ describe("local-only content contract", () => {
     expect(isLoopbackBaseUrl("//127.0.0.1:11434/v1")).toBe(true);
   });
 
+  test("a backslash network path is remote, never a local filesystem path", () => {
+    // WHATWG resolution for special schemes treats `\` exactly like `/`, so
+    // `/\host/x` is a protocol-relative reference to `host`, not a path on this
+    // machine. Reading it as local would let the catalog leave the host.
+    expect(isLoopbackBaseUrl("/\\evil.example/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("\\/evil.example/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("\\\\/evil.example/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("\\\\evil.example\\v1")).toBe(false);
+    expect(isLoopbackBaseUrl("\\evil.example\\v1")).toBe(false);
+    // The same forms naming this machine stay local, like their `//` spelling.
+    expect(isLoopbackBaseUrl("/\\localhost:1234/v1")).toBe(true);
+    expect(isLoopbackBaseUrl("\\\\localhost\\share\\model")).toBe(true);
+    // A single leading `/` (no backslash) is still an ordinary local path.
+    expect(isLoopbackBaseUrl("/opt/models/llama")).toBe(true);
+  });
+
   test("a file URL is local only for this machine's own host", () => {
     // `file://host/path` names another machine's share; only an empty or loopback
     // host denotes a path on this machine.
