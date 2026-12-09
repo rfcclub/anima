@@ -1531,7 +1531,7 @@ describe("orca:high-priority", () => {
     expect(reviews[0]).toMatchObject({ target: { repo: "rfcclub/other", number: 9 }, priority: HIGH_PRIORITY });
   });
 
-  test("a labelled blocked work is still deferred while other works hold the backlog slots", async () => {
+  test("a labelled blocked work is still deferred while continued works hold the backlog slots", async () => {
     const body = "blocked and fast";
     const logs = logLines();
     const enqueued: Array<Record<string, any>> = [];
@@ -1545,6 +1545,8 @@ describe("orca:high-priority", () => {
           workRecord({ workId: "wrunning0001", issue: 21, state: "running", approvedDigest: "111111111111" }),
           workRecord({ workId: "wrunning0002", issue: 22, state: "running", approvedDigest: "222222222222" }),
         ],
+        listEvents: (workId: string) => workId.startsWith("wrunning")
+          ? [{ seq: 1, workId, at: "2026-11-01T00:00:00Z", kind: "limit-continuation", data: {} }] : [],
       },
       mesh: sink(enqueued),
       gh: async () => JSON.stringify([issue(7, body, ["orca:intent", "orca:approved", HIGH])]),
