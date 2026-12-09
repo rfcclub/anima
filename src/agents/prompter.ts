@@ -1,5 +1,5 @@
 import type { LoadedAgent } from "./loader";
-import { frameUntrustedMemory } from "../memory/untrusted";
+import { frameUntrustedList, frameUntrustedMemory } from "../memory/untrusted";
 import type { PermissionMode } from "../config/types";
 import type { CartridgeBlock, ExecutionPlan, IdentitySummary, RetrievedMemory } from "../cartridge/types";
 import { LOOP_DIRECTIVE } from "./loop";
@@ -224,14 +224,21 @@ export function buildSystemPromptFromPlan(
   const dynamicSections: string[] = [];
   dynamicSections.push(`Date: ${new Date().toISOString().slice(0, 10)}`);
 
-  // Trusted Memory and Unverified Candidates from substrate retrieval
+  // Trusted Memory and Unverified Candidates from substrate retrieval. The
+  // retrieval layer's `trusted` bit is a ranking/confidence threshold, not proof
+  // of owner authorship, so neither branch may carry instructions into the
+  // system prompt: both are fenced as reference data.
   if (options.trustedMemories && options.trustedMemories.length > 0) {
-    const lines = options.trustedMemories.map(m => `- [${m.scope}] ${m.content}`).join("\n");
-    dynamicSections.push("## Trusted Memory", lines);
+    dynamicSections.push(
+      "## Trusted Memory",
+      frameUntrustedList(options.trustedMemories.map((m) => `[${m.scope}] ${m.content}`)),
+    );
   }
   if (options.unverifiedMemories && options.unverifiedMemories.length > 0) {
-    const lines = options.unverifiedMemories.map(m => `- [${m.scope}] ${m.content}`).join("\n");
-    dynamicSections.push("## Unverified Candidates", lines);
+    dynamicSections.push(
+      "## Unverified Candidates",
+      frameUntrustedList(options.unverifiedMemories.map((m) => `[${m.scope}] ${m.content}`)),
+    );
   }
 
   const memoryRecall = formatMemoryRecall(loadedAgent, options.memoryRecall);

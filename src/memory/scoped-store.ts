@@ -101,17 +101,32 @@ export class ScopedMemoryStore implements AgentMemoryStore {
 }
 
 /**
- * Guard a store for agent writes. Always wrapped: with no active cartridge the
- * defaults apply, but the locked scopes and the scope-value check must hold for
- * every agent, not only for those that have a cartridge.
+ * Guard a store with the write policy of the cartridge that is active, if any.
+ *
+ * With a cartridge the decorated store keeps the narrow cartridge policy; with
+ * none the raw store is returned unchanged, so a session without a cartridge
+ * keeps every capability its backend offers (stats, listing, scratchpad, …).
+ * The locked scopes and the scope-value check still hold for every agent write,
+ * because the agent-write boundary (`anima_remember`) applies the default policy
+ * itself when the store it was handed is not already guarded.
  */
 export function guardMemoryStore(
   store: AgentMemoryStore | undefined,
   active?: { name: string; memory?: { writeScopes: MemoryScope[] } },
 ): AgentMemoryStore | undefined {
-  if (!store) return store;
+  if (!store || !active) return store;
   return new ScopedMemoryStore(store, {
-    cartridge: active?.name,
-    writeScopes: active?.memory?.writeScopes,
+    cartridge: active.name,
+    writeScopes: active.memory?.writeScopes,
   });
+}
+
+/**
+ * The store agent writes must go through. An already-guarded store keeps its
+ * cartridge policy; anything else (a raw `agent.memoryStore`, as the CLI `talk`
+ * path supplies) gets the default no-cartridge policy, so a valid-but-locked
+ * scope is refused at every entry point, not only inside `AgentSession`.
+ */
+export function guardAgentWrites(store: AgentMemoryStore): AgentMemoryStore {
+  return store instanceof ScopedMemoryStore ? store : new ScopedMemoryStore(store, {});
 }
