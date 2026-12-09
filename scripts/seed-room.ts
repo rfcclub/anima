@@ -184,7 +184,6 @@ function buildConfig(
     session: {
       defaultMode: "plan",
       autoModeOptIn: false,
-      idleTimeoutMs: 300000,
       maxTokens: 4096,
     },
     gate: {
