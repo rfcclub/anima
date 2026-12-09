@@ -8,6 +8,9 @@
  *              tags point to are scanned, NOT their ancestors: a leak removed in an older commit is missed. Public mode implies it.
  *   --since    only the commits reachable from HEAD and not from <ref> (what a push to that remote would publish), for example
  *              --since origin/master. Commits already on the remote were checked when they were published. Replaces --history.
+ *              This is a scoped diagnostic, not proof that a push is safe: the ref is only a local name, so the excluded history is
+ *              assumed (not verified) to be public on the destination, and only the current branch tip is scanned. Tags are still
+ *              checked, but a push of other refs is not. Use the unscoped guard (the default) when that evidence is missing.
  *
  * Exit code 0: no errors. 1: at least one error. 2: the check itself could not run (for example Git failed): never read that as "clean".
  * It never prints a secret value: only rule, a redacted location and a masked hint.
