@@ -114,6 +114,38 @@ describe("publish guard", () => {
     expect(() => runGuard({ repo: dir, publicMode: true, history: true, since: "no-such-ref", secretFiles: [] })).toThrow(GuardError);
   });
 
+  test("since with nothing new still checks the tags", () => {
+    const dir = repo({ "a.md": "clean\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "tag", "-a", "v1", "-m", "release by jane@example.com");
+    const found = runGuard({ repo: dir, publicMode: true, history: true, since: "HEAD", secretFiles: [] }).map((f) => f.rule);
+    expect(found).toContain("email");
+  });
+
+  describe("command line", () => {
+    const script = new URL("./publish-guard.ts", import.meta.url).pathname;
+    const cli = (...args: string[]) => spawnSync(process.execPath, [script, ...args], { env, encoding: "utf8" });
+
+    test("the repository path is still read when --since is absent", () => {
+      const dir = repo({ "a.md": "clean\n" });
+      const run = cli(dir, "--public", "--history");
+      expect(run.status).toBe(0);
+      expect(run.stderr).toContain("no errors");
+    });
+
+    test("the repository path is read before or after --since, and its value is not taken as the path", () => {
+      const dir = repo({ "a.md": "clean\n" });
+      for (const args of [[dir, "--since", "HEAD"], ["--since", "HEAD", dir]]) {
+        const run = cli(...args, "--public");
+        expect(run.status).toBe(0);
+        expect(run.stderr).toContain("no errors");
+      }
+    });
+
+    test("a repository path is required", () => {
+      expect(cli("--public").status).toBe(2);
+    });
+  });
+
   test("public mode rejects non-English text and warns on colony information", () => {
     const dir = repo({ "a.md": "Em ch\u01b0a r\u00f5 \u00fd anh\n", "b.md": "reviewed by Zorblax\n" });
     const found = runGuard({ repo: dir, publicMode: true, history: false, secretFiles: [] });

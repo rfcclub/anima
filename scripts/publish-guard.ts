@@ -163,9 +163,8 @@ export function runGuard(opts: GuardOptions): Finding[] {
   }
   const range = since !== undefined ? ["HEAD", "--not", since] : history ? ["--all"] : ["HEAD", "--tags"];
   const revs = git(repo, ["rev-list", ...range]).out.split("\n").filter(Boolean);
-  // nothing new to publish: every commit is already on the ref
-  if (since !== undefined && revs.length === 0) return [];
-  if (revs.length === 0) throw new GuardError("no commits to check in " + repo);
+  // nothing new to publish with --since: the commit scans below run over no revisions, but the tag and allowlist checks still run
+  if (since === undefined && revs.length === 0) throw new GuardError("no commits to check in " + repo);
   // without --history: the current tree, plus every commit a tag points to (git push --tags would publish those)
   const scanRevs = history || since !== undefined ? revs : ["HEAD", ...git(repo, ["rev-list", "--no-walk", "--tags"]).out.split("\n").filter(Boolean)];
   const values = secretValues(opts.secretFiles ?? defaultSecretFiles());
@@ -327,7 +326,8 @@ if (import.meta.main) {
   const sinceAt = args.indexOf("--since");
   const since = sinceAt >= 0 ? args[sinceAt + 1] : undefined;
   if (sinceAt >= 0 && (since === undefined || since.startsWith("--"))) { console.error("--since needs a ref, for example --since origin/master"); process.exit(2); }
-  const repo = args.find((a, i) => !a.startsWith("--") && i !== sinceAt + 1);
+  const valueAt = sinceAt >= 0 ? sinceAt + 1 : -1;
+  const repo = args.find((a, i) => !a.startsWith("--") && i !== valueAt);
   if (!repo) { console.error("usage: bun scripts/publish-guard.ts <repo> [--public] [--history] [--since <ref>] [--json]"); process.exit(2); }
   let findings: Finding[];
   try {
