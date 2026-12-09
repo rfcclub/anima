@@ -533,13 +533,40 @@ export function knowledgeCatalog(input: {
   }
 }
 
+/** Longest source label rendered in the catalog; a longer name is cut, never wrapped. */
+const CATALOG_SOURCE_MAX_CHARS = 80;
+
+/**
+ * A source name as one inert label, never as prompt text.
+ *
+ * A source is a top-level directory name, so a writer with access to the shared
+ * tree controls it — and this catalog is appended to every eligible agent's
+ * prompt. Newlines, other control characters and line/paragraph separators are
+ * folded to a single space so a name cannot start a new line or a new prompt
+ * section, backticks are replaced so the quoted span cannot be closed, and the
+ * result is trimmed and length-capped. The name stays visible as data.
+ */
+function formatCatalogSourceName(source: string): string {
+  const folded = source
+    // Unicode line/paragraph separators are line breaks to a tokenizer too.
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ")
+    .replace(/`/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!folded) return "(unnamed)";
+  const chars = [...folded];
+  if (chars.length <= CATALOG_SOURCE_MAX_CHARS) return folded;
+  return `${chars.slice(0, CATALOG_SOURCE_MAX_CHARS - 1).join("")}…`;
+}
+
 /** The short catalog every agent gets: what exists, how many, how fresh, and how to query it. */
 export function formatKnowledgeCatalog(sources: readonly KnowledgeSourceFreshness[]): string {
   if (sources.length === 0) return "";
   const lines = sources.map((entry) => {
     const newest = entry.newest ?? "no dated document";
     const flag = entry.stale ? " — stale, nothing recent when this catalog was built" : "";
-    return `- ${entry.source}: ${entry.documents} document${entry.documents === 1 ? "" : "s"}, newest ${newest}${flag}`;
+    const name = formatCatalogSourceName(entry.source);
+    return `- \`${name}\`: ${entry.documents} document${entry.documents === 1 ? "" : "s"}, newest ${newest}${flag}`;
   });
   return [
     "## Shared Knowledge",
