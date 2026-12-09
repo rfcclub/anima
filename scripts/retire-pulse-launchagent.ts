@@ -13,21 +13,45 @@
  * a slot with no owner:
  *  - outside a slot hour (a slot that started would be killed mid-run),
  *  - only when `/health` reports castle's Pulse dispatcher running
- *    (`pulse-readiness.ts` — a degraded startup still answers 200), and
- *  - only when no kick script is still running.
+ *    (`pulse-readiness.ts` — a degraded startup still answers 200),
+ *  - only when the dispatcher's prerequisites are actually there (state.json
+ *    readable, pre/post/stage scripts present) — `ReflectionScheduler.start()`
+ *    installs the timer and `/health` turns `running` before a single stage
+ *    has run, so a host missing the Pulse directory would otherwise report
+ *    `running` and lose the only scheduler that worked, and
+ *  - only when no kick script is still running (a failed probe is not
+ *    "no kick" — it refuses).
  *
  * The plist is renamed aside rather than deleted, so login does not load the
  * job again but the removed definition remains inspectable.
+ *
+ * The exit code tells deploy.sh what happened; `still-loaded` must fail the
+ * deploy rather than continue with both schedulers running.
  */
 
 import { existsSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PULSE_ANIMA_HEALTH_FIELD, PULSE_ANIMA_RUNNING } from "../src/continuity/pulse-readiness";
-import { PULSE_ANIMA_SLOT_HOURS } from "../src/continuity/pulse-anima-dispatcher";
+import { PULSE_ANIMA_SLOT_HOURS, readPulseAnimaState } from "../src/continuity/pulse-anima-dispatcher";
 
 /** The LaunchAgent that still runs `pulse-anima-kick.sh`. */
 export const PULSE_ANIMA_LAUNCHD_LABEL = "com.anima.pulse-anima";
+
+/** Default `<colony-dir>/hive/pulse-anima` — the same PULSE_DIR
+ *  `reflection-engine.ts` wires into the dispatcher. */
+export function pulseAnimaDir(home: string = homedir()): string {
+  return join(home, "agora", "hive", "pulse-anima");
+}
+
+/** Every script the castle sequence invokes, plus the state file it reads. */
+const PULSE_ANIMA_REQUIRED_SCRIPTS = [
+  "pulse-anima-pre.sh",
+  "pulse-anima-post.sh",
+  "pulse-anima-cycle.sh",
+  "pulse-anima-stage-event.sh",
+  "disruption-check.sh",
+] as const;
 
 export interface CommandRun {
   exitCode: number;
@@ -37,46 +61,120 @@ export interface CommandRun {
 
 export type CommandRunner = (cmd: string, args: string[]) => CommandRun | Promise<CommandRun>;
 
+/** Whether castle can actually run a slot: an installed timer is not enough. */
+export interface PulseReadiness {
+  ready: boolean;
+  reason?: string;
+}
+
+/** Checks the prerequisites the dispatcher reads on execution, not on
+ *  startup: `state.json` (rotation `next` per stage) and the scripts. */
+export function checkPulseReadiness(
+  dir: string = pulseAnimaDir(),
+  exists: (path: string) => boolean = existsSync,
+): PulseReadiness {
+  const stateFilePath = join(dir, "state.json");
+  if (!exists(stateFilePath)) {
+    return { ready: false, reason: `pulse-anima state.json is missing (${stateFilePath})` };
+  }
+  try {
+    readPulseAnimaState(stateFilePath);
+  } catch (err) {
+    return {
+      ready: false,
+      reason: `pulse-anima state.json is not usable (${stateFilePath}): ${(err as Error).message}`,
+    };
+  }
+  const missing = PULSE_ANIMA_REQUIRED_SCRIPTS.filter((script) => !exists(join(dir, script)));
+  if (missing.length > 0) {
+    return { ready: false, reason: `pulse-anima scripts are missing in ${dir}: ${missing.join(", ")}` };
+  }
+  return { ready: true };
+}
+
+/** `pgrep` answered: 0 = a kick is alive, 1 = no match, anything else is a
+ *  failed probe — not evidence that a kick stopped. */
+export type KickStatus = "none" | "running" | "unknown";
+
+export async function probeKick(
+  runner: CommandRunner,
+  pattern = "pulse-anima-kick.sh",
+): Promise<KickStatus> {
+  let result: CommandRun;
+  try {
+    result = await runner("pgrep", ["-f", pattern]);
+  } catch {
+    return "unknown";
+  }
+  if (result.exitCode === 0) return "running";
+  if (result.exitCode === 1) return "none";
+  return "unknown";
+}
+
+/** Why retirement was refused. Each reason has its own exit code so the
+ *  deploy can tell "legitimate, try later" from "this deploy is not safe". */
+export type RefusalCode =
+  | "slot-hour"
+  | "castle-not-running"
+  | "pulse-not-ready"
+  | "kick-running"
+  | "kick-unknown";
+
 export type RetirementDecision =
   | { action: "retire" }
-  | { action: "refuse"; reason: string };
+  | { action: "refuse"; reason: string; code: RefusalCode };
 
-/** The three preconditions, checked before any command runs. */
+/** The preconditions, all checked before any command runs. */
 export function decideRetirement(input: {
   now: Date;
   castlePulseRunning: boolean;
-  kickRunning: boolean;
+  readiness: PulseReadiness;
+  kick: KickStatus;
 }): RetirementDecision {
   if (PULSE_ANIMA_SLOT_HOURS.has(input.now.getHours())) {
     return {
       action: "refuse",
+      code: "slot-hour",
       reason: `a Pulse slot hour (${input.now.getHours()}:00 local) is in progress — deploy outside 04/07/10/13/16/19 local`,
     };
   }
   if (!input.castlePulseRunning) {
     return {
       action: "refuse",
+      code: "castle-not-running",
       reason: `/health does not report ${PULSE_ANIMA_HEALTH_FIELD}=${PULSE_ANIMA_RUNNING} — castle is not scheduling the slots`,
     };
   }
-  if (input.kickRunning) {
+  if (!input.readiness.ready) {
     return {
       action: "refuse",
-      reason: "pulse-anima-kick.sh is still running",
+      code: "pulse-not-ready",
+      reason: `${input.readiness.reason ?? "Pulse prerequisites are missing"} — the running scheduler could not run a slot`,
+    };
+  }
+  if (input.kick === "running") {
+    return { action: "refuse", code: "kick-running", reason: "pulse-anima-kick.sh is still running" };
+  }
+  if (input.kick === "unknown") {
+    return {
+      action: "refuse",
+      code: "kick-unknown",
+      reason: "could not tell whether pulse-anima-kick.sh is still running (pgrep failed)",
     };
   }
   return { action: "retire" };
 }
 
 export type RetireResult =
-  | { action: "refused"; reason: string }
+  | { action: "refused"; reason: string; code: RefusalCode }
   | { action: "retired"; bootedOut: boolean; plistRetiredTo: string | null }
   | { action: "still-loaded" };
 
 export interface RetireOptions {
   now: Date;
   castlePulseRunning: boolean;
-  kickRunning: boolean;
+  readiness: PulseReadiness;
+  kick: KickStatus;
   runner: CommandRunner;
   /** Where the loaded job's definition lives, if it is still on disk. */
   plistPath: string;
@@ -92,7 +190,9 @@ export interface RetireOptions {
  *  fails. */
 export async function retirePulseLaunchAgent(options: RetireOptions): Promise<RetireResult> {
   const decision = decideRetirement(options);
-  if (decision.action === "refuse") return { action: "refused", reason: decision.reason };
+  if (decision.action === "refuse") {
+    return { action: "refused", reason: decision.reason, code: decision.code };
+  }
 
   const uid = options.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
   const target = `gui/${uid}/${PULSE_ANIMA_LAUNCHD_LABEL}`;
@@ -122,15 +222,32 @@ export async function retirePulseLaunchAgent(options: RetireOptions): Promise<Re
   return { action: "retired", bootedOut, plistRetiredTo };
 }
 
-/** True when a kick script process is still alive. */
-async function kickRunning(runner: CommandRunner): Promise<boolean> {
-  const result = await runner("pgrep", ["-f", "pulse-anima-kick.sh"]);
-  return result.exitCode === 0;
+/** Exit codes deploy.sh keys off. A slot-hour refusal is legitimate (the job
+ *  simply stays loaded for a later deploy); everything that means "the
+ *  replacement is not usable, or the old job is still there" is a failure. */
+export const RETIRE_EXIT_CODE = {
+  retired: 0,
+  unexpected: 1,
+  "slot-hour": 3,
+  "still-loaded": 4,
+  "castle-not-running": 5,
+  "pulse-not-ready": 6,
+  "kick-running": 7,
+  "kick-unknown": 7,
+} as const;
+
+export function retirementExitCode(result: RetireResult): number {
+  if (result.action === "retired") return RETIRE_EXIT_CODE.retired;
+  if (result.action === "still-loaded") return RETIRE_EXIT_CODE["still-loaded"];
+  return RETIRE_EXIT_CODE[result.code];
 }
 
 /** Reads `pulseAnima` off the running server's `/health`. A server that does
  *  not answer is not "running" — refusing is the safe direction. */
-async function castlePulseRunning(healthUrl: string, fetcher: typeof fetch = fetch): Promise<boolean> {
+export async function castlePulseRunning(
+  healthUrl: string,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
   try {
     const response = await fetcher(healthUrl);
     if (!response.ok) return false;
@@ -139,6 +256,13 @@ async function castlePulseRunning(healthUrl: string, fetcher: typeof fetch = fet
   } catch {
     return false;
   }
+}
+
+/** The one health URL this deploy uses — deploy.sh passes the same value to
+ *  its health check and to this step, so a non-default `PORT` cannot make the
+ *  two look at different servers. */
+export function resolveHealthUrl(env: Record<string, string | undefined>): string {
+  return env.ANIMA_HEALTH_URL ?? `http://127.0.0.1:${env.PORT ?? "3700"}/health`;
 }
 
 async function main(): Promise<void> {
@@ -152,27 +276,31 @@ async function main(): Promise<void> {
   };
   const result = await retirePulseLaunchAgent({
     now: new Date(),
-    castlePulseRunning: await castlePulseRunning(process.env.ANIMA_HEALTH_URL ?? "http://127.0.0.1:3700/health"),
-    kickRunning: await kickRunning(runner),
+    castlePulseRunning: await castlePulseRunning(resolveHealthUrl(process.env)),
+    readiness: checkPulseReadiness(),
+    kick: await probeKick(runner),
     runner,
     plistPath: join(homedir(), "Library", "LaunchAgents", `${PULSE_ANIMA_LAUNCHD_LABEL}.plist`),
     stamp: new Date().toISOString().replace(/[-:T]/g, "").slice(0, 15),
   });
 
   if (result.action === "refused") {
-    console.error(`  ⚠ LaunchAgent ${PULSE_ANIMA_LAUNCHD_LABEL} NOT retired: ${result.reason}`);
-    console.error("    Re-run this step later, outside a slot hour.");
-    process.exit(1);
-  }
-  if (result.action === "still-loaded") {
+    console.error(`  ⚠ LaunchAgent ${PULSE_ANIMA_LAUNCHD_LABEL} NOT retired [${result.code}]: ${result.reason}`);
+    if (result.code === "slot-hour") {
+      console.error("    Re-run this step later, outside a slot hour.");
+    } else {
+      console.error("    The old job stays loaded; fix the reason above and re-run the deploy.");
+    }
+  } else if (result.action === "still-loaded") {
     console.error(`  ⚠ ${PULSE_ANIMA_LAUNCHD_LABEL} is still loaded after bootout — plist kept for inspection`);
-    process.exit(1);
+  } else {
+    console.log(
+      `  ✓ LaunchAgent ${PULSE_ANIMA_LAUNCHD_LABEL} retired`
+      + (result.bootedOut ? " (booted out)" : " (was not loaded)")
+      + (result.plistRetiredTo ? `; plist renamed to ${result.plistRetiredTo}` : "; no plist on disk"),
+    );
   }
-  console.log(
-    `  ✓ LaunchAgent ${PULSE_ANIMA_LAUNCHD_LABEL} retired`
-    + (result.bootedOut ? " (booted out)" : " (was not loaded)")
-    + (result.plistRetiredTo ? `; plist renamed to ${result.plistRetiredTo}` : "; no plist on disk"),
-  );
+  process.exit(retirementExitCode(result));
 }
 
 if (import.meta.main) {

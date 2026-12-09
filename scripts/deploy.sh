@@ -246,8 +246,15 @@ fi
 # 9. Verify the restart actually worked: a restart command exiting 0 does not
 # prove the new process came up; this polls /health and fails the deploy
 # loudly instead of leaving a dead server undetected.
-echo "[9/11] Verifying server health..."
-if (cd "$PROJECT_DIR" && bun scripts/verify-health.ts "http://127.0.0.1:${PORT:-3700}/health"); then
+#
+# HEALTH_URL is computed ONCE and handed to both this check and the retirement
+# step below. When each step derived its own default, a deploy with a
+# non-default PORT verified one server and asked another whether castle was
+# scheduling — either retiring against the wrong server or leaving both
+# schedulers running.
+HEALTH_URL="${ANIMA_HEALTH_URL:-http://127.0.0.1:${PORT:-3700}/health}"
+echo "[9/11] Verifying server health ($HEALTH_URL)..."
+if (cd "$PROJECT_DIR" && bun scripts/verify-health.ts "$HEALTH_URL"); then
   :
 else
   echo "  ⚠ deploy did NOT verify healthy — check $ANIMA_HOME/logs/server.log"
@@ -263,11 +270,45 @@ fi
 # failure — deploying inside a slot hour is legitimate; the job simply stays
 # loaded until a deploy outside one succeeds.
 echo "[10/11] Retiring the old Pulse LaunchAgent..."
-if (cd "$PROJECT_DIR" && bun scripts/retire-pulse-launchagent.ts); then
-  :
-else
-  echo "  ⚠ Pulse LaunchAgent still scheduled — re-run this step outside a slot hour."
-fi
+# The exit status is kept: the reasons mean different things. A slot-hour
+# refusal (3) is legitimate — the job stays loaded for a later deploy. An
+# agent still loaded after bootout (4) means BOTH schedulers are running and
+# this deploy did not do its job, so it must fail instead of printing a
+# "try again later" line the same way a benign refusal does.
+RETIRE_STATUS=0
+(cd "$PROJECT_DIR" && ANIMA_HEALTH_URL="$HEALTH_URL" bun scripts/retire-pulse-launchagent.ts) || RETIRE_STATUS=$?
+case "$RETIRE_STATUS" in
+  0)
+    ;;
+  3)
+    echo "  • Pulse LaunchAgent not retired: a Pulse slot hour is in progress."
+    echo "    Re-run the deploy outside 04/07/10/13/16/19 local; the job stays loaded until then."
+    ;;
+  4)
+    echo "  ✗ com.anima.pulse-anima is STILL LOADED after bootout — both schedulers are running."
+    echo "    Deploy failed: unload it by hand (launchctl bootout gui/$(id -u)/com.anima.pulse-anima)."
+    exit 1
+    ;;
+  5)
+    echo "  ✗ Pulse LaunchAgent not retired: /health ($HEALTH_URL) does not report castle scheduling."
+    echo "    Deploy failed: fix the castle scheduler, then deploy again."
+    exit 1
+    ;;
+  6)
+    echo "  ✗ Pulse LaunchAgent not retired: castle is missing Pulse prerequisites (state.json or scripts)."
+    echo "    Deploy failed: fix the errors above, then deploy again."
+    exit 1
+    ;;
+  7)
+    echo "  ✗ Pulse LaunchAgent not retired: a kick script is still running or its probe failed."
+    echo "    Deploy failed: wait for the kick to finish, then deploy again."
+    exit 1
+    ;;
+  *)
+    echo "  ✗ Pulse LaunchAgent retirement failed unexpectedly (status $RETIRE_STATUS)."
+    exit 1
+    ;;
+esac
 
 echo "[11/11] Done."
 echo ""
