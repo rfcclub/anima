@@ -313,6 +313,7 @@ async function talk(args: ParsedArgs): Promise<void> {
           mode: effectiveMode,
           memoryRecall,
           sharedKnowledgeCatalog: sharedKnowledgeCatalogText(provider),
+          provider,
         });
       }
       return buildHeadlessPromptParts({ name: agent.name, label: agent.label, repo: reviewRepo as string, profile: "review" });

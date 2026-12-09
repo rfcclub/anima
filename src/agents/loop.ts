@@ -291,6 +291,7 @@ export async function runLoopMode(
           mode: (options.permissionMode as never) ?? agent.config.session.defaultMode,
           loop: true,
           sharedKnowledgeCatalog: sharedKnowledgeCatalogText(provider),
+          provider,
         });
       if (options.host) stepId = options.host.beginStep({ seq: i, kind: "provider", sessionId });
       const result = await provider.query({

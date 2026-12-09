@@ -3,10 +3,31 @@ import type { PermissionMode } from "../config/types";
 import type { CartridgeBlock, ExecutionPlan, IdentitySummary, RetrievedMemory } from "../cartridge/types";
 import { LOOP_DIRECTIVE } from "./loop";
 import { formatBootstrapContent } from "../session/cross-session-memory";
+import { sharedKnowledgeMayReachProvider } from "../shared-knowledge/boundary";
 
 const MAX_FILE_CHARS = 4_000;
 
 const CARTRIDGE_SCOPE_RANK: Record<string, number> = { shared: 0, agent: 1 };
+
+/**
+ * The catalog text this recipient may receive, or "" to omit the section. The
+ * boundary is the same one the composition applies: a local provider, or the
+ * owner's explicit opt-in, or nothing.
+ */
+function gatedSharedKnowledgeCatalog(
+  options: Pick<SystemPromptOptions, "sharedKnowledgeCatalog" | "provider">,
+  env: Record<string, string | undefined> = Bun.env,
+): string {
+  const catalog = options.sharedKnowledgeCatalog?.trim();
+  if (!catalog) return "";
+  // An undeclared recipient is not evidence of a remote one: prompt paths whose
+  // catalog was already gated upstream (e.g. a continuity recipient) pass none.
+  // A recipient that declares itself non-local is always dropped, unless the
+  // owner opted in.
+  if (options.provider === undefined) return catalog;
+  if (!sharedKnowledgeMayReachProvider(options.provider, env)) return "";
+  return catalog;
+}
 
 export interface SystemPromptOptions {
   mode?: PermissionMode;
@@ -25,6 +46,14 @@ export interface SystemPromptOptions {
    * the cache boundary and never perturbs the cacheable prefix.
    */
   sharedKnowledgeCatalog?: string;
+  /**
+   * The recipient of this prompt. Passing it gates the catalog here as well as
+   * at the composition that renders it, so a caller that forgets cannot leak
+   * source metadata: a recipient that declares itself non-local receives no
+   * shared-knowledge section (unless the owner opted in). An omitted recipient
+   * means the catalog was already gated upstream (e.g. a continuity recipient).
+   */
+  provider?: { localOnly?: boolean };
 }
 
 export interface StructuredPrompt {
@@ -117,8 +146,9 @@ export function buildSystemPrompt(
     dynamicSections.push(bootstrap);
   }
 
-  if (options.sharedKnowledgeCatalog?.trim()) {
-    dynamicSections.push(options.sharedKnowledgeCatalog.trim());
+  const sharedKnowledgeCatalog = gatedSharedKnowledgeCatalog(options);
+  if (sharedKnowledgeCatalog) {
+    dynamicSections.push(sharedKnowledgeCatalog);
   }
 
   const dynamicSuffix = dynamicSections.length > 0
@@ -253,8 +283,9 @@ export function buildSystemPromptFromPlan(
     dynamicSections.push(bootstrap);
   }
 
-  if (options.sharedKnowledgeCatalog?.trim()) {
-    dynamicSections.push(options.sharedKnowledgeCatalog.trim());
+  const sharedKnowledgeCatalog = gatedSharedKnowledgeCatalog(options);
+  if (sharedKnowledgeCatalog) {
+    dynamicSections.push(sharedKnowledgeCatalog);
   }
 
   const dynamicSuffix = dynamicSections.length > 0

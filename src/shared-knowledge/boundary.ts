@@ -16,17 +16,30 @@
 /** Loopback names. `0.0.0.0`/`[::]` are *not* here: they mean "all interfaces". */
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "[::1]", "::1"]);
 
+/** One dotted-quad octet, 0–255. A value outside that range is not an address. */
+const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+
+/**
+ * A dotted quad naming `127.0.0.0/8`. Every octet is validated as 0–255, so a
+ * malformed value such as `127.256.0.1` is not an address at all and never
+ * matches: the boundary fails closed rather than calling it local.
+ */
+const IPV4_LOOPBACK = new RegExp(`^127(?:\\.${IPV4_OCTET}){3}$`);
+
 /**
  * A scheme-less endpoint that positively names this machine, e.g.
  * `127.0.0.1:11434` or `localhost:1234/v1`. Anything else without a scheme is a
  * host name or an unknown destination and is treated as remote.
  */
-const SCHEMELESS_LOOPBACK = /^(?:127(?:\.\d{1,3}){3}|localhost|\[::1\]|::1)(?::\d+)?(?:[/?#]|$)/i;
+const SCHEMELESS_LOOPBACK = new RegExp(
+  `^(?:127(?:\\.${IPV4_OCTET}){3}|localhost|\\[::1\\]|::1)(?::\\d+)?(?:[/?#]|$)`,
+  "i",
+);
 
 function isLoopbackHostname(hostname: string): boolean {
   if (LOOPBACK_HOSTNAMES.has(hostname.toLowerCase())) return true;
   // All of 127.0.0.0/8 is loopback; `0.0.0.0` and `[::]` are every interface.
-  return /^127(?:\.\d{1,3}){3}$/.test(hostname);
+  return IPV4_LOOPBACK.test(hostname);
 }
 
 /**

@@ -179,6 +179,18 @@ describe("local-only content contract", () => {
     expect(isLoopbackBaseUrl("http://[::]:11434/v1")).toBe(false);
     expect(isLoopbackBaseUrl("http://127.0.0.5:11434/v1")).toBe(true);
   });
+
+  test("a malformed address is remote, never positively local", () => {
+    // Octets above 255 are not an address at all; matching them as `127.x` would
+    // mark a destination local and let indexed passages reach it.
+    expect(isLoopbackBaseUrl("127.256.0.1")).toBe(false);
+    expect(isLoopbackBaseUrl("127.999.999.999:11434")).toBe(false);
+    expect(isLoopbackBaseUrl("127.0.0.256")).toBe(false);
+    expect(isLoopbackBaseUrl("http://127.256.0.1:11434/v1")).toBe(false);
+    // A well-formed loopback address is still local.
+    expect(isLoopbackBaseUrl("127.0.0.1")).toBe(true);
+    expect(isLoopbackBaseUrl("127.255.255.254:11434")).toBe(true);
+  });
 });
 
 describe("the prompt boundary of a continuity recipient", () => {
