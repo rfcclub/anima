@@ -89,6 +89,17 @@ export async function writeSessionSummary(
 ): Promise<void> {
   if (turns.length === 0) return;
 
+  // One durable summary per session (#631). Rotation claims the session before it summarizes, and a
+  // claimed session can no longer be extended (a new foreground turn opens a fresh session), so
+  // exactly one summary is written. The key is stable across attempts: if a rotator dies between the
+  // write and the end, the next attempt resumes from this key instead of paying for the same summary
+  // and duplicating the memory entry. Stores without findByTag cannot dedupe.
+  const idempotencyKey = sessionSummaryKey(sessionId);
+  if (await memoryStore.findByTag?.(idempotencyKey)) {
+    console.log(`[cross-session-memory] summary already written for session ${sessionId}`);
+    return;
+  }
+
   const sessionTurns: SessionTurn[] = turns.map((t) => ({
     timestamp: t.ts,
     type: "turn" as const,
@@ -110,7 +121,7 @@ export async function writeSessionSummary(
   await memoryStore.remember({
     content: summary.summary,
     scope: "observation",
-    tags: ["session-summary", `session-${sessionId}`],
+    tags: ["session-summary", `session-${sessionId}`, idempotencyKey],
     confidence: 0.8,
     source: "cross-session-memory",
     metadata: {
@@ -121,6 +132,11 @@ export async function writeSessionSummary(
   });
 
   console.log(`[cross-session-memory] summary written for session ${sessionId} (${summary.turnCount} turns)`);
+}
+
+/** The stable idempotency key of a session's cross-session summary (#631). */
+export function sessionSummaryKey(sessionId: string): string {
+  return `session-summary-key:${sessionId}`;
 }
 
 /**
