@@ -17,15 +17,20 @@ import { spawnGh, type GhRunner } from "./github";
 import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
-import { LIMIT_BLOCK_REASON, WorkStore, type WorkRecord, type WorkState } from "../work/store";
+import { DEFAULT_REVISE_STALL_MS, LIMIT_BLOCK_REASON, WorkStore, latestReviseProgressMs, type WorkRecord, type WorkState } from "../work/store";
 import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
 import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
+import { ASSIGNED_LABEL, DEFAULT_STALE_CLAIM_MS, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, parseClaimedAgent } from "../work/approval";
+import { createGhIssueClaimPort, type IssueClaimPort } from "../work/issue-claims";
 
 const DAY_MS = 24 * 3_600_000;
-/** A blocked work is continued only while fewer works than this hold a slot (see holdsSlot). */
+/**
+ * A blocked work is continued only while fewer continued works than this hold a slot (see holdsSlot). Only works that
+ * already continued from a limit block count: new work keeps the lane busy all day, and counting it starved the backlog (#844).
+ */
 const BACKLOG_IN_FLIGHT_LIMIT = 2;
 /** An approved issue that also carries this label is parked by the owner: no new work, no continuation, no re-dispatch. */
 export const PARKED_LABEL = "orca:backlog";
@@ -56,6 +61,8 @@ export interface PipelineConfig {
   maxReviewPerPoll: number;
   /** How many times a start job that expired unclaimed is enqueued again for the same work (default 2). */
   maxStartRedispatch?: number;
+  /** How long an idle `claimed:<agent>` label with no open PR or recent PR/commit activity is held before release (default 24h). */
+  staleClaimMs?: number;
 }
 
 /** `ANIMA_PIPELINE_CONFIG` wins; otherwise the file beside the other secrets. */
@@ -76,7 +83,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
     throw new Error("pipeline config must contain valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("pipeline config must be an object");
-  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "laneLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
+  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "laneLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch", "staleClaimMs"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) throw new Error(`pipeline config: unknown field ${key}`);
 
   if (!Array.isArray(raw.repos) || raw.repos.length === 0) throw new Error("pipeline config: repos must be a non-empty array");
@@ -133,9 +140,15 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
     throw new Error("pipeline config: maxStartRedispatch must be an integer between 0 and 10");
   }
 
+  if (raw.staleClaimMs !== undefined && (typeof raw.staleClaimMs !== "number" || !Number.isInteger(raw.staleClaimMs) || raw.staleClaimMs < 60_000)) {
+    throw new Error("pipeline config: staleClaimMs must be an integer >= 60000");
+  }
+  const staleClaimMs = raw.staleClaimMs as number | undefined;
+
   return {
     repos, reviewRepos, intervalMs, issueLabel, ...(laneLabel === undefined ? {} : { laneLabel }), intentLabel, notBefore,
     maxPerPoll, maxIntentPerPoll, maxReviewPerPoll, maxStartRedispatch,
+    ...(staleClaimMs === undefined ? {} : { staleClaimMs }),
   };
 }
 
@@ -230,7 +243,13 @@ export interface IssueDispatchDeps {
   gh: GhRunner;
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice outside the lane. */
   notify?: RereviewNotify;
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label writes and stale release. */
+  issueClaims?: IssueClaimPort;
   log: ConsumerLog;
+  /** How long a revising work without progress holds reviseWaiting / a slot (default 2 hours). */
+  reviseStallMs?: number;
+  /** Overrides `config.staleClaimMs` for stale `claimed:<agent>` release (default 24h). */
+  staleClaimMs?: number;
   now?: () => number;
   /** Refresh work states before deciding which author has a runnable revision. */
   beforeIssueDispatch?: () => Promise<void>;
@@ -284,6 +303,21 @@ function resolveAuthorMeshId(work: MeshJobsWorkConfig, agent: string): string | 
   return trimmed ? trimmed : null;
 }
 
+/** Best-effort removal of this work's own `claimed:<author>` label when abandoning or expiring a work. */
+async function releaseOwnClaimBestEffort(
+  deps: IssueDispatchDeps,
+  record: Pick<WorkRecord, "workId" | "repo" | "issue" | "author">,
+): Promise<void> {
+  if (!deps.issueClaims) return;
+  try {
+    await deps.issueClaims.releaseIssueClaim({ repo: record.repo, issue: record.issue, author: record.author });
+  } catch (error) {
+    deps.log("error", "could not release issue claim", {
+      repo: record.repo, issue: record.issue, workId: record.workId, author: record.author, error: errorText(error),
+    });
+  }
+}
+
 /**
  * A work that was created for a start job but never ran (`queued`, no session) is orphaned when that job expires
  * unclaimed: the work stays queued and every later poll skips the issue. Returns true when the issue is handled here
@@ -323,6 +357,7 @@ async function recoverQueuedWork(
     if (attempts >= max) {
       setState.call(store, record.workId, "blocked", `start job expired ${attempts + 1} times without running`);
       log("info", "work blocked: start job expired", { repo, issue, workId: record.workId, attempts: attempts + 1 });
+      await releaseOwnClaimBestEffort(deps, record);
       return false;
     }
     const next = await mesh.enqueue(buildStartWorkJob({ ...input, attempt: attempts + 1 }));
@@ -336,12 +371,29 @@ async function recoverQueuedWork(
   }
 }
 
+/** Whether the issue's current labels leave it to the lane: readable, unassigned, and unclaimed. */
+async function issueIsLaneEligible(
+  gh: GhRunner, repo: string, issue: number,
+): Promise<{ ok: true } | { ok: false; claimed?: string[] }> {
+  try {
+    const raw = await gh(["api", `repos/${repo}/issues/${issue}`, "--jq", "[.labels[].name]"]);
+    const names = JSON.parse(raw) as unknown;
+    if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) return { ok: false };
+    if (names.includes(ASSIGNED_LABEL)) return { ok: false };
+    const claimed = findClaimedLabels(names);
+    if (claimed.length > 0) return { ok: false, claimed };
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+}
+
 /**
  * Confirm a blocked issue is still approved (and, when a lane label is configured, still in the lane), not parked,
- * and has no merged closing PR. Any incomplete response fails closed.
+ * not claimed by another agent, and has no merged closing PR. Any incomplete response fails closed.
  */
 export async function issueStillNeedsWork(
-  gh: GhRunner, repo: string, issue: number, digest: string, label: string, laneLabel?: string,
+  gh: GhRunner, repo: string, issue: number, digest: string, label: string, laneLabel?: string, ownClaimLabel?: string,
 ): Promise<boolean> {
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){state body labels(first:100){nodes{name} pageInfo{hasNextPage}} closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
@@ -354,37 +406,66 @@ export async function issueStillNeedsWork(
     const current = parsed.data?.repository?.issue;
     const labels = current?.labels;
     const prs = current?.closedByPullRequestsReferences;
+    const labelNames = Array.isArray(labels?.nodes)
+      ? labels.nodes.map((entry) => (typeof entry?.name === "string" ? entry.name : "")).filter(Boolean)
+      : [];
+    const ownAgent = ownClaimLabel ? parseClaimedAgent(ownClaimLabel) : null;
     return !parsed.errors && current?.state === "OPEN" && typeof current.body === "string" && issueDigest(current.body) === digest &&
-      Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false && labels.nodes.some((entry) => entry.name === label) &&
-      (laneLabel === undefined || labels.nodes.some((entry) => entry.name === laneLabel)) &&
-      !labels.nodes.some((entry) => entry.name === PARKED_LABEL) &&
+      Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false && labelNames.includes(label) &&
+      (laneLabel === undefined || labelNames.includes(laneLabel)) &&
+      !labelNames.includes(PARKED_LABEL) &&
+      !labelNames.includes(ASSIGNED_LABEL) &&
+      !hasForeignClaimLabel(labelNames, ownAgent) &&
       Array.isArray(prs?.nodes) && prs.pageInfo?.hasNextPage === false && prs.nodes.every((entry) => entry.merged === false);
   } catch {
     return false;
   }
 }
 
+/** Whether a revising work has had job progress within `reviseStallMs` (rfcclub/anima#781). */
+function reviseWithinLimit(store: IssueDispatchDeps["store"], record: WorkRecord, now: number, limitMs: number): boolean {
+  if (record.state !== "revising") return true;
+  const events = store.listEvents ? store.listEvents(record.workId) : [];
+  const progress = latestReviseProgressMs(events, record.prHead);
+  const lastAt = progress ? progress.lastProgressAt : (Date.parse(record.updatedAt) || 0);
+  return now - lastAt < limitMs;
+}
+
 /**
- * Whether a work counts against the backlog limit: running or revising always; queued or checkpointed only while
- * something touched it within a job's lifetime, so a dead checkpoint the poll never visits cannot hold a slot forever.
+ * Whether a work counts against the backlog limit: running always; revising only while progress is within
+ * reviseStallMs; queued or checkpointed only while something touched it within a job's lifetime.
  */
-function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: number): boolean {
-  if (record.state === "running" || record.state === "revising") return true;
+function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: number, reviseStallMs = DEFAULT_REVISE_STALL_MS): boolean {
+  if (record.state === "running") return true;
+  if (record.state === "revising") return reviseWithinLimit(store, record, now, reviseStallMs);
   if (record.state !== "queued" && record.state !== "checkpointed") return false;
   const last = Math.max(Date.parse(record.updatedAt) || 0,
     ...(store.listEvents ? store.listEvents(record.workId).map((event) => Date.parse(event.at) || 0) : []));
   return now - last < DAY_MS;
 }
 
+/** True once the work has been continued after an execution limit, so it belongs to the draining backlog. */
+function hasContinuedAfterLimit(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
+  return store.listEvents ? store.listEvents(record.workId).some((event) => event.kind === "limit-continuation") : false;
+}
+
 /**
- * Configured authors that currently have no open PR waiting for or running a revision (rfcclub/anima#712, #716).
+ * Configured authors that currently have no open PR waiting for or running a revision (rfcclub/anima#712, #716, #781).
  * Reserving a revision changes the work to running, so that author keeps priority while the session executes,
  * while other idle authors in the pool remain eligible for newly approved issues.
+ * A revising work whose last progress event is past reviseStallMs does not hold the author busy.
  */
-function freeAuthorsForNewWork(store: IssueDispatchDeps["store"], work: MeshJobsWorkConfig): Array<{ agent: string; meshId: string }> {
+function freeAuthorsForNewWork(
+  store: IssueDispatchDeps["store"],
+  work: MeshJobsWorkConfig,
+  now: number,
+  reviseStallMs = DEFAULT_REVISE_STALL_MS,
+): Array<{ agent: string; meshId: string }> {
   const busy = new Set(
     store.listWorks()
-      .filter((record) => record.prNumber !== null && (record.state === "revising" || record.state === "running"))
+      .filter((record) =>
+        record.prNumber !== null &&
+        (record.state === "running" || (record.state === "revising" && reviseWithinLimit(store, record, now, reviseStallMs))))
       .map((record) => record.author),
   );
   const configured = [
@@ -394,11 +475,13 @@ function freeAuthorsForNewWork(store: IssueDispatchDeps["store"], work: MeshJobs
   return configured.filter((entry) => !busy.has(entry.agent));
 }
 
-/** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
+/**
+ * Cheap, local checks first: only a limit block with a work root may cost remote calls. A work carries no allowance
+ * any more (rfcclub/anima#776): the store re-arms it once per trusted limit stop, and the next session is then
+ * decided by the agent's budget.
+ */
 function mayContinue(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
-  if (!LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") || !existsSync(record.root)) return false;
-  const used = store.listEvents ? store.listEvents(record.workId).filter((event) => event.kind === "limit-continuation").length : 0;
-  return used < record.caps.maxContinuations;
+  return LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") && existsSync(record.root);
 }
 
 /** Recover an existing checkpoint without guessing about the original job or racing a local supervisor. */
@@ -435,7 +518,7 @@ async function recoverCheckpointedWork(
       const current = await mesh.getJob(currentId);
       if (current.id !== currentId || !(await startJobIsDead(mesh, current, authorMeshId))) return false;
       // Every replacement enqueue rechecks the issue, including a retry after an allowance was already granted.
-      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.laneLabel))) return false;
+      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.laneLabel, claimLabelFor(record.author)))) return false;
       if (!unchanged(fresh())) return false;
       const competing = store.listWorks().some((candidate) => candidate.workId !== record.workId &&
         candidate.repo.toLowerCase() === repo.toLowerCase() && candidate.issue === issue && ACTIVE_STATES.has(candidate.state));
@@ -451,6 +534,7 @@ async function recoverCheckpointedWork(
       const attempts = events.filter((event) => event.kind === REDISPATCH_EVENT && event.seq > (reset?.seq ?? 0)).length;
       if (attempts >= (config.maxStartRedispatch ?? 2)) {
         store.setState(record.workId, "blocked", `start job expired ${attempts + 1} times without running`);
+        await releaseOwnClaimBestEffort(deps, record);
         return continued;
       }
       const next = await mesh.enqueue(buildStartWorkJob({ repo, issue, digest, authorMeshId,
@@ -500,6 +584,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
         && (issue.labels ?? []).some((label) => label?.name === config.issueLabel)
         && (config.laneLabel === undefined || (issue.labels ?? []).some((label) => label?.name === config.laneLabel))
         && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
+        && !(issue.labels ?? []).some((label) => label?.name === ASSIGNED_LABEL)
         && (config.notBefore === undefined
           || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore)));
     } catch {
@@ -509,8 +594,22 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     for (const issue of issues) polled.push({ repo, issue });
   }
 
-  // One order across every repository, so the shared per-poll cap goes to a labelled item first wherever it sits.
-  for (const { repo, issue } of labelledFirst(polled, (entry) => entry.issue.labels)) {
+  // Give already-started backlog work a turn before fresh issues consume the shared poll cap (#844).
+  // This snapshot only sets the order; recovery still re-reads the work, issue and old claim under the same gates.
+  const approvalKey = (repo: string, number: number, digest: string) => `${repo.toLowerCase()}#${number}@${digest.toLowerCase()}`;
+  const latestByApproval = new Map<string, WorkRecord>(store.listWorks().map((record) =>
+    [approvalKey(record.repo, record.issue, record.approvedDigest), record]));
+  const recovering: typeof polled = [];
+  const other: typeof polled = [];
+  for (const entry of labelledFirst(polled, ({ issue }) => issue.labels)) {
+    const latest = latestByApproval.get(approvalKey(entry.repo, entry.issue.number, issueDigest(entry.issue.body)));
+    const continuation = latest?.prNumber === null && latest.sessionsUsed > 0 && (
+      (latest.state === "blocked" && LIMIT_BLOCK_REASON.test(latest.blockedReason ?? "")) ||
+      (latest.state === "checkpointed" && hasContinuedAfterLimit(store, latest))
+    );
+    (continuation ? recovering : other).push(entry);
+  }
+  for (const { repo, issue } of [...recovering, ...other]) {
     if (dispatched >= config.maxPerPoll) break;
     const high = hasHighPriority(issue.labels);
     const priority = high ? HIGH_PRIORITY : undefined;
@@ -523,6 +622,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       if (!store.setState) continue;
       store.setState(stale.workId, "blocked", "superseded: the approved issue text changed before the work started");
       log("info", "queued work superseded by a new approval", { repo, issue: issue.number, workId: stale.workId });
+      await releaseOwnClaimBestEffort(deps, stale);
       open = open.filter((r) => r.workId !== stale.workId);
     }
     if (open.length > 0) {
@@ -540,7 +640,8 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     if (latest?.state === "blocked" && latest.sessionsUsed > 0 && latest.prNumber === null && mayContinue(store, latest)) {
       // Drain the blocked backlog slowly: a start job expires a day after it is queued, so flooding the queue
       // behind one author would only expire the jobs and block the works again.
-      const inFlight = store.listWorks().filter((record) => holdsSlot(store, record, now())).length;
+      const inFlight = store.listWorks().filter((record) =>
+        holdsSlot(store, record, now(), deps.reviseStallMs) && hasContinuedAfterLimit(store, record)).length;
       if (inFlight >= BACKLOG_IN_FLIGHT_LIMIT) {
         log("info", "blocked work continuation deferred: other works are in flight", { repo, issue: issue.number, inFlight });
         continue;
@@ -554,11 +655,48 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
       continue;
     }
-    // Open pull requests come first per author (rfcclub/anima#712, #716): defer only when every configured
-    // author is revising/running a PR. Keep all configured authors eligible on a new-issue job because Mesh
-    // idempotency preserves the original row's eligible list across polls; busy authors release new-work claims
-    // in the consumer until their own revision settles.
-    const eligibleAuthors = freeAuthorsForNewWork(store, work);
+    // No own active or recoverable work exists for this approval: any `claimed:*` label on the snapshot belongs to
+    // another agent. Release it only when stale and idle; otherwise skip the issue so nobody duplicates work (#833).
+    const snapshotClaims = findClaimedLabels(issue.labels);
+    if (snapshotClaims.length > 0) {
+      const staleClaimMs = deps.staleClaimMs ?? config.staleClaimMs ?? DEFAULT_STALE_CLAIM_MS;
+      const stillClaimed: string[] = [];
+      for (const claimedLabel of snapshotClaims) {
+        if (!deps.issueClaims) {
+          stillClaimed.push(claimedLabel);
+          continue;
+        }
+        try {
+          const released = await deps.issueClaims.releaseStaleClaimIfIdle({
+            repo, issue: issue.number, claimedLabel, staleClaimMs, now: now(),
+          });
+          if (!released.released) stillClaimed.push(claimedLabel);
+        } catch (error) {
+          log("error", "stale claim check failed", { repo, issue: issue.number, claimedLabel, error: errorText(error) });
+          stillClaimed.push(claimedLabel);
+        }
+      }
+      if (stillClaimed.length > 0) {
+        log("info", "issue dispatch skipped: claimed by another agent", { repo, issue: issue.number, labels: stillClaimed });
+        continue;
+      }
+    }
+    // The list above is a snapshot; the owner or another agent may have taken the issue since it was read. Read the
+    // labels again right before the first enqueue and fail closed when they cannot be read.
+    const eligibility = await issueIsLaneEligible(deps.gh, repo, issue.number);
+    if (!eligibility.ok) {
+      if (eligibility.claimed && eligibility.claimed.length > 0) {
+        log("info", "issue dispatch skipped: claimed by another agent", { repo, issue: issue.number, labels: eligibility.claimed });
+      } else {
+        log("info", "issue dispatch skipped: assigned directly or labels unreadable", { repo, issue: issue.number });
+      }
+      continue;
+    }
+    // Open pull requests come first per author (rfcclub/anima#712, #716, #781): defer only when every configured
+    // author is revising (within reviseStallMs) or running a PR. Keep all configured authors eligible on a new-issue
+    // job because Mesh idempotency preserves the original row's eligible list across polls; busy authors release
+    // new-work claims in the consumer until their own revision settles.
+    const eligibleAuthors = freeAuthorsForNewWork(store, work, now(), deps.reviseStallMs);
     if (eligibleAuthors.length === 0) {
       log("info", "issue dispatch deferred: the author has a pull request waiting for changes", { repo, issue: issue.number });
       continue;
@@ -902,6 +1040,12 @@ export interface StartPipelineOptions {
   log: ConsumerLog;
   gh?: GhRunner;
   store?: WorkStore;
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); defaults to the gh-backed port. */
+  issueClaims?: IssueClaimPort;
+  /** How long a revising work without progress holds reviseWaiting / a slot (default 2 hours). */
+  reviseStallMs?: number;
+  /** Overrides `config.staleClaimMs` for stale `claimed:<agent>` release (default 24h). */
+  staleClaimMs?: number;
   now?: () => number;
   beforeIssueDispatch?: () => Promise<void>;
 }
@@ -919,6 +1063,7 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
     const store = options.store ?? WorkStore.open();
     const mesh = new MeshJobsClient(gatewayUrl, () => presence.inbox(work.enqueuer)?.capability ?? null);
     const gh = options.gh ?? spawnGh();
+    const issueClaims = options.issueClaims ?? createGhIssueClaimPort(gh);
     // The same port the reconciler uses: a reviewer's mesh ID is the target and the text is the message. Without a
     // presence that can send, pull requests outside the lane get no re-review notice (rfcclub/anima#730).
     const notify = meshRereviewNotify({
@@ -951,7 +1096,14 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
       if (running) return;
       running = true;
       try {
-        const deps = { config, work, store, mesh, gh, log, now: options.now, beforeIssueDispatch: options.beforeIssueDispatch, ...(notify ? { notify } : {}) };
+        const deps = {
+          config, work, store, mesh, gh, issueClaims, log,
+          now: options.now,
+          beforeIssueDispatch: options.beforeIssueDispatch,
+          ...(options.reviseStallMs !== undefined ? { reviseStallMs: options.reviseStallMs } : {}),
+          ...(options.staleClaimMs !== undefined ? { staleClaimMs: options.staleClaimMs } : {}),
+          ...(notify ? { notify } : {}),
+        };
         await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps)]);
         // Started, not awaited: the lane dispatch above is what a tick owes; the notice poll keeps its own cadence.
         void pollRereviews(deps);

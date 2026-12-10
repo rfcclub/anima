@@ -497,6 +497,10 @@ describe("the goal", () => {
     expect(g).toContain("This is a revision");
     expect(g).toContain("pull request head moves");
     expect(g).toContain("no-op revision is a failure");
+    // review-thread rule: resolve locally before the push, then reply and resolve on the pull request
+    expect(g).toContain("Before you push, resolve every review comment locally");
+    expect(g).toContain("After the push, reply on every review thread");
+    expect(g).toContain("a thread that is already resolved still gets a reply");
     expect(g).toContain("<review>\nplease add a test for the empty case");
     expect(g).not.toContain("action 'open_pr'");
   });
@@ -529,7 +533,10 @@ sbx("a loop session near its deadline (wind-down)", () => {
     await run(executor, { maxIterations: 50 });
     const prompt = messagesOf(p, 1);
     expect(prompt).toMatch(/keep working/i);
-    expect(prompt).toMatch(/separate turns to write the handoff note/i);
+    // No handoff turns (the block's setup): the notice says the session stops, not that turns are coming.
+    expect(prompt).toMatch(/session stops/i);
+    expect(prompt).toMatch(/handoff note/i);
+    expect(prompt).not.toMatch(/separate turns/i);
     expect(prompt).not.toMatch(/stop starting new work|write now|immediately/i);
   });
 
@@ -546,7 +553,8 @@ sbx("a loop session near its deadline (wind-down)", () => {
     const { executor } = setup(p, { now: () => 1_000 });
     await run(executor, { maxIterations: 1 });
     expect(messagesOf(p, 0)).toMatch(/iteration limit/i);
-    expect(messagesOf(p, 0)).toMatch(/separate turns to write the handoff note/i);
+    expect(messagesOf(p, 0)).toMatch(/session stops/i);
+    expect(messagesOf(p, 0)).toMatch(/handoff note/i);
   });
 
   test("counts workspace preparation against the deadline reminder", async () => {
@@ -568,7 +576,7 @@ sbx("a loop session near its deadline (wind-down)", () => {
     await run(executor, { maxIterations: 12 });
     expect(messagesOf(p, 1)).not.toMatch(/handoff/i);
     expect(messagesOf(p, 2)).toMatch(/handoff/i);
-    expect(messagesOf(p, 2)).toMatch(/separate turns/i);
+    expect(messagesOf(p, 2)).toMatch(/handoff note/i);
   });
 
   test("reminds when cumulative execution crosses an hour across sessions", async () => {

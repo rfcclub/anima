@@ -2,7 +2,7 @@ import { redactSecrets } from "../work/publish-secrets";
 import { intentRevision, type IntentTarget } from "../tools/review-budget";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob, type MeshJobReport } from "./client";
 import { buildIntentReviewMessage, buildReviewMessage } from "./review-message";
-import { parseReviewText, type ReviewEvent } from "./review-text";
+import { parseReviewText, reviewConclusion, type ReviewEvent } from "./review-text";
 
 /** The `/jobs` calls one worker makes; `MeshJobsClient` implements it. */
 export interface JobsPort {
@@ -43,10 +43,16 @@ export interface GitHubReader {
     headSha: string; state: "open" | "closed"; merged: boolean; title: string; body: string; author: string;
   }>;
   diff(repo: string, n: number): Promise<string>;
-  issue(repo: string, n: number): Promise<{ title: string; body: string }>;
+  issue(repo: string, n: number): Promise<{ title: string; body: string; labels?: string[] }>;
   reviews(repo: string, n: number): Promise<PullRequestReview[]>;
   /** Issue snapshot with comments; required for review-intent jobs. */
   issueState?(repo: string, n: number): Promise<IssueState>;
+  /**
+   * A repository's visibility, for deciding whether a proposal verdict may reach the colony bank (#664).
+   * Optional, and a failure is `unknown`: the colony is never told about a verdict whose audience the
+   * host could not establish.
+   */
+  repositoryVisibility?(repo: string): Promise<"public" | "private" | "internal" | "unknown">;
 }
 
 /** Runs one agent turn. It must stop when `signal` aborts. */
@@ -105,6 +111,21 @@ export interface MeshJobConsumerOptions {
    * tree and must review from the diff alone. The checkout is disposed by the consumer when the turn ends.
    */
   prepareReviewTree?(input: { repo: string; headSha: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
+  /**
+   * Retains a completed review's verdict to Hindsight (#664). Optional: absent means nothing leaves the process.
+   * It is failure-soft — a throw is logged without the review text and never changes the review's outcome — and it
+   * is called only when the review actually landed on GitHub.
+   */
+  retainReviewVerdict?(input: {
+    agent: string; repo: string; number: number;
+    /** `pr` for a change review, `issue` for a proposal (intent) review. */
+    on: "pr" | "issue";
+    /** What the review decided on: only a proposal review can be a colony conclusion. */
+    kind: "proposal" | "change";
+    /** The repository's visibility; `unknown` is not public and never reaches the colony. */
+    visibility: "public" | "private" | "internal" | "unknown";
+    verdict: string; conclusion: string;
+  }): Promise<void>;
   /** How long a worker leaves the queue alone after handing a claim back, so a released job is not re-claimed in a loop. Default 30 s. */
   releaseBackoffMs?: number;
   now?: () => number;
@@ -497,7 +518,10 @@ export class MeshJobConsumer {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
         return "lease-lost";
       }
-      if (evidence) return { outcome: "done", evidenceRef: evidence.url };
+      if (evidence) {
+        await this.retainLandedReview(worker, repo, number, evidence.body);
+        return { outcome: "done", evidenceRef: evidence.url };
+      }
 
       // A timed-out turn always fails as a timeout: text it happened to write before the abort is not a review the
       // host may post (#725).
@@ -543,7 +567,10 @@ export class MeshJobConsumer {
         this.log("info", "mesh job lease lost", { agent: worker.agent, claimId: claim.id });
         return "lease-lost";
       }
-      if (posted) return { outcome: "done", evidenceRef: posted.url };
+      if (posted) {
+        await this.retainLandedReview(worker, repo, number, posted.body);
+        return { outcome: "done", evidenceRef: posted.url };
+      }
       return failed("review-not-posted", { posted: "review tool accepted the text but no review is on the head" });
     } catch (error) {
       // A lost lease is never a review failure: the claim belongs to someone else, so nothing is reported and the
@@ -559,6 +586,48 @@ export class MeshJobConsumer {
       return failed("tool-error", { tool: "anima_github", error: redactSecrets(errorText(error)) });
     } finally {
       lease.stop();
+    }
+  }
+
+  /** The verdict parsed out of a landed change review's body, retained as a `change` review (#664). */
+  private async retainLandedReview(worker: Worker, repo: string, pr: number, body: string): Promise<void> {
+    const parsed = parseReviewText(body, worker.agent);
+    if (!parsed) return;
+    await this.retainVerdict(worker, {
+      repo, number: pr, on: "pr", kind: "change", verdict: parsed.event, conclusion: reviewConclusion(body, worker.agent),
+    });
+  }
+
+  /**
+   * Hand a landed review's verdict to the agent's learning (#664). Only the verdict and its short conclusion go:
+   * the review body is parsed to a conclusion and never logged or retained whole. A failure here is the agent's
+   * learning not landing, not a review failing, so it is logged and the review keeps its `done` outcome.
+   *
+   * The review's kind and the repository's visibility are decided here and handed over with the verdict: only a
+   * proposal review of a public repository may reach the colony bank, and an unreadable visibility is `unknown`,
+   * which is not public. An ordinary pull-request review is never a collective conclusion.
+   */
+  private async retainVerdict(
+    worker: Worker,
+    target: { repo: string; number: number; on: "pr" | "issue"; kind: "proposal" | "change"; verdict: string; conclusion: string },
+  ): Promise<void> {
+    const retain = this.options.retainReviewVerdict;
+    if (!retain) return;
+    let visibility: "public" | "private" | "internal" | "unknown" = "unknown";
+    try {
+      visibility = (await this.options.github.repositoryVisibility?.(target.repo)) ?? "unknown";
+    } catch {
+      visibility = "unknown"; // an unreadable visibility never grants colony sharing
+    }
+    try {
+      await retain({
+        agent: worker.agent, repo: target.repo, number: target.number, on: target.on, kind: target.kind,
+        visibility, verdict: target.verdict, conclusion: target.conclusion,
+      });
+    } catch (error) {
+      this.log("error", "hindsight retain of the review verdict failed", {
+        agent: worker.agent, repo: target.repo, number: target.number, error: redactSecrets(errorText(error)),
+      });
     }
   }
 
@@ -621,6 +690,11 @@ export class MeshJobConsumer {
       });
       return { outcome: "failed" };
     }
+    // A proposal verdict is a collective conclusion when the repository is public (#664). Its conclusion is
+    // the intent of record's title — GitHub data, never the reviewer's private reasoning.
+    await this.retainVerdict(worker, {
+      repo, number, on: "issue", kind: "proposal", verdict: "APPROVE", conclusion: `Intent approved: ${before.title}`,
+    });
     return { outcome: "done", evidenceRef: button!.url };
   }
 

@@ -184,9 +184,7 @@ export function createHostPublish(deps: HostPublishDeps): (input: HostPublishInp
           workId: work.workId,
           stopCause: input.stopCause,
           execMsUsed: work.execMsUsed,
-          workWallMs: work.caps.workWallMs,
           sessionsUsed: work.sessionsUsed,
-          maxSessions: work.caps.maxSessions,
           testCommand,
         };
       },

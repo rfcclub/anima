@@ -22,6 +22,7 @@
     "docs:preview": "vitepress preview docs-site",
     "skills:sync": "bun scripts/sync-skills.ts",
     "skills:check": "bun scripts/sync-skills.ts --check",
+    "crypto:check": "bun scripts/crypto-inventory.ts --check",
     "postinstall": "bun run skills:sync"
   },
   "dependencies": {

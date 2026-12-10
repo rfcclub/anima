@@ -39,6 +39,13 @@ Precedence: the explicit blockers in the first row (regression, red CI, exposed 
 - Non-severe findings do not block. The merger files one bug per finding (English, with the reproduction) when merging.
 - Never turn a failed gate into a pass to finish faster; fix it or file it as a severe finding.
 
+## Review threads (owner, 2026-12-09; every author, agent and worker)
+
+- Before a push, resolve every review comment locally: fix it in the files, or decide it is not a defect and keep the reason. Do not push with an open comment you have not answered.
+- After the push, reply on every review thread on the pull request with what changed (the commit) or why nothing did, then resolve the thread. Never resolve a thread without a reply.
+- A thread that is already resolved still gets a reply, and is resolved again if it was reopened.
+- The reply is English, states the evidence (commit, test, measured output), and does not quote private chat.
+
 ## Merging
 
 Merge when the head is approved by someone other than the author, CI is green, and no severe finding is open. The owner may override in either direction; an explicit owner order beats this document.

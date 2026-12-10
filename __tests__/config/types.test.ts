@@ -135,6 +135,32 @@ memory:
     expect(config.memory?.hindsightBank).toBe("anima-cleo-pilot");
     expect(config.memory?.hindsightTimeoutMs).toBe(7000);
     expect(config.memory?.hindsightTopK).toBe(3);
+    // Recall alone is not outbound consent: hindsightRetain defaults to absent (no write).
+    expect(config.memory?.hindsightRetain).toBeUndefined();
+  });
+
+  test("hindsightRetain is parsed as its own opt-in, separate from the recall bank", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    const yaml = `
+identity:
+  name: pilot-agent
+  label: Pilot Agent
+provider:
+  type: openai
+policy:
+  allowedRoots: ["/tmp"]
+session:
+  defaultMode: plan
+boot:
+  gene: /tmp/gene.md
+  sessionContext:
+    - path: /tmp/context.md
+memory:
+  type: shared
+  hindsightBank: anima-pilot-agent
+  hindsightRetain: true
+`;
+    expect(loadRoomConfig(yaml).memory?.hindsightRetain).toBe(true);
   });
 });
 
@@ -220,5 +246,56 @@ ${extra}
     expect(() => loadRoomConfig(baseYaml("cartridges:\n  budgetTokens: lots\n"))).toThrow("cartridges.budgetTokens");
     expect(() => loadRoomConfig(baseYaml("cartridges:\n  defaultRole: [programming]\n"))).toThrow("cartridges.defaultRole");
     expect(() => loadRoomConfig(baseYaml("cartridges: [programming]\n"))).toThrow("cartridges");
+  });
+});
+
+describe("deniedPatterns are validated at load time", () => {
+  const base = (patterns: string) => `
+identity:
+  name: pattern-agent
+  label: Pattern Agent
+provider:
+  type: openai
+policy:
+  allowedRoots: ["/tmp"]
+  deniedPatterns:
+${patterns}
+session:
+  defaultMode: plan
+boot:
+  gene: /tmp/gene.md
+  sessionContext:
+    - path: /tmp/context.md
+`;
+
+  test("an invalid regex is refused instead of degrading to a substring match", async () => {
+    const { loadRoomConfig, ConfigValidationError } = await import("../../src/config/types");
+    expect(() => loadRoomConfig(base('    - "(unclosed"'))).toThrow(ConfigValidationError);
+    expect(() => loadRoomConfig(base('    - "(unclosed"'))).toThrow("policy.deniedPatterns");
+  });
+
+  test("valid regexes load unchanged", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    expect(loadRoomConfig(base('    - "rm\\\\s+-rf"\n    - "\\\\.ssh"')).policy.deniedPatterns).toEqual(["rm\\s+-rf", "\\.ssh"]);
+  });
+
+  test("an absent block stays undefined", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    const yaml = `
+identity:
+  name: pattern-agent
+  label: Pattern Agent
+provider:
+  type: openai
+policy:
+  allowedRoots: ["/tmp"]
+session:
+  defaultMode: plan
+boot:
+  gene: /tmp/gene.md
+  sessionContext:
+    - path: /tmp/context.md
+`;
+    expect(loadRoomConfig(yaml).policy.deniedPatterns).toBeUndefined();
   });
 });

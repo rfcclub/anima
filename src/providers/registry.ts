@@ -322,6 +322,10 @@ function requireModels(parent: Record<string, unknown>, source: string): Provide
     if (!isRecord(model) || typeof model.id !== "string" || model.id.length === 0) {
       throw new Error(`invalid model at ${source}#models[${index}]`);
     }
+    if (model.reasoningEfforts !== undefined &&
+      (!Array.isArray(model.reasoningEfforts) || !model.reasoningEfforts.every((value) => typeof value === "string" && value.length > 0))) {
+      throw new Error(`invalid reasoningEfforts at ${source}#models[${index}]: expected a list of non-empty strings`);
+    }
     return {
       ...model,
       id: model.id,

@@ -76,8 +76,8 @@ class Executor implements SessionExecutor {
 
 const DONE: SessionResult = { stopCause: "done", iterations: 2, execMs: 1000, cessation: "proven" };
 
-function claimAndJob(type: "start-work" | "revise", n: number) {
-  const claim = { id: `claim-${n}`, jobId: `job-x${n}`, worker: "finn", state: "active", leaseExpiresAt: 9e12, evidenceRef: null } as MeshClaim;
+function claimAndJob(type: "start-work" | "revise", n: number, jobId = `job-x${n}`) {
+  const claim = { id: `claim-${n}`, jobId, worker: "finn", state: "active", leaseExpiresAt: 9e12, evidenceRef: null } as MeshClaim;
   const job = {
     id: claim.jobId, enqueuer: "owner@mesh", type, target: {
       repo: "rfcclub/anima", kind: type === "revise" ? "pr" : "issue", number: type === "revise" ? 12 : 7,
@@ -110,7 +110,7 @@ test("a revise session that says done without a new commit is not accepted, and 
   expect(store.getWork(WORK_ID)!.state).toBe("revising");
 
   // the revise session says done but the pull request head is still the reviewed one
-  const second = claimAndJob("revise", 2);
+  const second = claimAndJob("revise", 2, mesh.jobs("revise")[0]!.id);
   const outcome2 = await handler([DONE]).run({ worker: "finn", ...second });
   expect(outcome2).toMatchObject({ kind: "report", report: { outcome: "failed" } });
   const work = store.getWork(WORK_ID)!;
@@ -129,7 +129,7 @@ test("a revise session that did push a new commit goes back to review on the new
   github.reviewList = [{ id: 1, state: "CHANGES_REQUESTED", commitId: HEAD1, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "https://github.com/rfcclub/anima/pull/12#pullrequestreview-1", submittedAt: "2026-10-22T13:00:00Z" }];
   await reconciler.tick();
   const outcome = await handler([DONE], () => { github.current = { ...github.current, headSha: HEAD2 }; })
-    .run({ worker: "finn", ...claimAndJob("revise", 2) });
+    .run({ worker: "finn", ...claimAndJob("revise", 2, mesh.jobs("revise")[0]!.id) });
   expect(outcome).toMatchObject({ kind: "report", report: { outcome: "done" } });
   expect(store.getWork(WORK_ID)!.state).toBe("in-review");
   expect(store.getWork(WORK_ID)!.prHead).toBe(HEAD2);

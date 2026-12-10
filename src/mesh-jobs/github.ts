@@ -24,8 +24,13 @@ export function ghReader(run: GhRunner): GitHubReader {
       return run(["pr", "diff", String(n), "--repo", repo]);
     },
     async issue(repo, n) {
-      const issue = JSON.parse(await run(["issue", "view", String(n), "--repo", repo, "--json", "title,body"])) as { title: string; body: string | null };
-      return { title: issue.title, body: issue.body ?? "" };
+      const issue = JSON.parse(await run(["issue", "view", String(n), "--repo", repo, "--json", "title,body,labels"])) as {
+        title: string; body: string | null; labels?: Array<{ name?: string }>;
+      };
+      // A response without a labels array is an unknown, not "no labels": the dispatcher would run a first
+      // session on an issue it may have been assigned away from. Absent labels fail closed (rfcclub/anima#733).
+      if (!Array.isArray(issue.labels)) throw new Error(`issue labels unreadable: ${repo}#${n}`);
+      return { title: issue.title, body: issue.body ?? "", labels: issue.labels.map((label) => String(label.name ?? "")).filter(Boolean) };
     },
     async issueState(repo, n) {
       const issue = JSON.parse(await run(["api", `repos/${repo}/issues/${n}`])) as {
@@ -48,6 +53,19 @@ export function ghReader(run: GhRunner): GitHubReader {
           url: String(comment.html_url ?? ""),
         })),
       };
+    },
+    async repositoryVisibility(repo) {
+      // The audience of a verdict, so the colony bank only ever holds a public conclusion (#664). Anything
+      // other than an explicit "public" is not public: a read failure is `unknown`, never a grant.
+      try {
+        const raw = await run(["api", `repos/${repo}`, "--jq", ".visibility"]);
+        const visibility = raw.trim().toLowerCase();
+        return visibility === "public" || visibility === "private" || visibility === "internal"
+          ? visibility
+          : "unknown";
+      } catch {
+        return "unknown";
+      }
     },
     async reviews(repo, n) {
       const out = await run([

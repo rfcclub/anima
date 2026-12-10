@@ -103,7 +103,7 @@ export function buildWorkGoal(input: { work: WorkRecord; issue: WorkIssue; kind:
     ] : []),
   ];
   if (input.kind === "revise") {
-    lines.push("", "This is a revision. A reviewer asked for changes on your pull request. Address every finding by editing the files, commit the change, and call the publish tool action 'push' so the pull request head moves. Do not answer DONE unless you committed and pushed a new head; a no-op revision is a failure.", "<review>", (input.feedback ?? "(no feedback text was available; read the pull request)").trim(), "</review>");
+    lines.push("", "This is a revision. A reviewer asked for changes on your pull request. Address every finding by editing the files, commit the change, and call the publish tool action 'push' so the pull request head moves. Do not answer DONE unless you committed and pushed a new head; a no-op revision is a failure.", "Review threads: Before you push, resolve every review comment locally (fix it in the files, or decide it is not a defect and keep the reason). After the push, reply on every review thread with what changed (the commit) or why nothing did, then resolve it, using the review_threads, review_reply and review_resolve actions of the GitHub tool when you have it; a thread that is already resolved still gets a reply. Do not resolve a thread you did not reply to. If those actions are refused, say so in your DONE reason.", "<review>", (input.feedback ?? "(no feedback text was available; read the pull request)").trim(), "</review>");
   }
   const handoff = input.handoff;
   if (handoff?.covered && handoff.text.length > 0 && handoff.text.length <= HANDOFF_MAX_CHARS) {
@@ -273,15 +273,29 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
             const iterationNotice = !iterationReminderSent && last - iteration <= 10;
             const hourly = work.execMsUsed + elapsed >= nextReminder;
             if (!deadlineNotice && !iterationNotice && !hourly) return;
-            if (deadlineNotice) deadlineReminderSent = true;
-            if (iterationNotice) iterationReminderSent = true;
-            if (hourly) nextReminder = (Math.floor((work.execMsUsed + elapsed) / REMINDER_INTERVAL_MS) + 1) * REMINDER_INTERVAL_MS;
+            const notices: string[] = [];
+            // A limit notice and the hourly reminder can fall on the same turn (rfcclub/anima#657 review): both are
+            // delivered together, so the hourly one is never consumed without being shown.
             if (deadlineNotice || iterationNotice) {
+              if (deadlineNotice) deadlineReminderSent = true;
+              if (iterationNotice) iterationReminderSent = true;
               const limit = deadlineNotice ? "[time] This session is nearly out of time." : "[limit] This session is approaching its iteration limit.";
-              return `${limit} Keep working and commit finished steps on the work branch as you go. When the limit is reached you will ` +
-                "get separate turns to write the handoff note, so do not stop early to write it.";
+              notices.push(`${limit} Keep working and commit finished steps on the work branch as you go. ` +
+                (handoffTurns > 0
+                  ? "When the limit is reached you will get separate turns to write the handoff note, so do not stop early to write it."
+                  : "When the limit is reached the session stops, so write the handoff note as soon as you finish your current step."));
             }
-            return "[progress] About an hour of work has passed. Commit your progress on the work branch if you have not yet.";
+            if (hourly) {
+              nextReminder = (Math.floor((work.execMsUsed + elapsed) / REMINDER_INTERVAL_MS) + 1) * REMINDER_INTERVAL_MS;
+              // A soft reminder, not a stop (rfcclub/anima#657): the worker commits and leaves a note, then carries on.
+              // The note is the one a limit stop captures, so it names this session's file and what it must say.
+              notices.push("[progress] About an hour of work has passed. Commit your progress on the work branch if you have not yet, " +
+                `and write a handoff note to ../tmp/${handoffFileName(session.sessionId)} of what is done and what remains. ` +
+                (handoffTurns > 0
+                  ? "You get separate turns at the limit to write it, so do not stop early: finish your current step first if it is nearly done."
+                  : "Keep it short and keep working afterwards."));
+            }
+            return notices.join("\n\n");
           },
           ...(handoffTurns > 0 ? { handoff: {
             due: () => now() - startedAt >= input.deadlineMs,

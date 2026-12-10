@@ -108,7 +108,7 @@ For a temporary local Mesh override in a disposable development checkout, run `b
 
 Each agent lives in a room directory containing a `config.yaml`. Key sections:
 
-Path and shell-pattern checks default to `policy.enforce: warn`: a violating tool call is logged and still runs. `block` refuses the call; `off` skips these checks. The separate guard for GitHub App secret paths stays active even with `off`. Shell pattern matching is not a sandbox. See [Tool Policy](docs-site/tools/policy.md) for the exact rules and limits.
+If a room omits `policy.enforce`, its path and shell-pattern checks default to `warn`: a violating tool call is logged and still runs. At startup, the server logs a `tool_policy_default_warn` warning listing the rooms that inherit this default. `block` refuses the call; `off` skips these checks. The separate guard for GitHub App secret paths stays active even with `off`. Shell pattern matching is not a sandbox. See [Tool Policy](docs-site/tools/policy.md) for the exact rules and limits.
 
 ```yaml
 identity:
@@ -141,7 +141,6 @@ session:
   defaultMode: auto        # plan | edit | auto
   autoModeOptIn: true      # enables autonomous tool use
   compactThreshold: 60000  # token count before compaction triggers
-  idleTimeoutMs: 300000    # session idle timeout (ms)
   maxTokens: 4096          # max output tokens
 
 boot:
@@ -186,6 +185,8 @@ The `ModeRouter` resolves `type@model` references from room config `modeMap` ent
 | `ANIMA_UI_ENABLED` | Set to `"true"` to start the Agent Town Web UI alongside the server |
 | `ANIMA_UI_HOST` | Address the Web UI binds to (default `127.0.0.1`; `0.0.0.0` exposes it to the network and trusts network clients, it is not authentication) |
 | `ANIMA_UI_ALLOWED_ORIGINS` | Comma-separated origins (for example `http://host.example.com:3000`) that may call the Web UI API besides loopback; also the trusted `Host` names |
+| `ANIMA_CORE_HOST` | Address the core API binds to (default `127.0.0.1`; any other value exposes it to the network and trusts network clients, it is not authentication) |
+| `ANIMA_CORE_ALLOWED_ORIGINS` | Comma-separated origins (for example `https://core.example.com`) that may call the core API besides loopback; also the trusted `Host` names |
 | `PORT` | HTTP server port (default: `3700`) |
 | `ANIMA_TELEGRAM_BOT_TOKEN` | Telegram bot token from @BotFather |
 | `ANIMA_TELEGRAM_WEBHOOK_SECRET` | Secret token for webhook validation |

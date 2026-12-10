@@ -50,13 +50,14 @@ describe("identity (WL-1)", () => {
     expect(b.work.root).toContain("b/x/");
   });
 
-  test("a work records its pinned author, provider, model and materialised caps", () => {
+  test("a work records its pinned author, provider, model and the one-session bounds (no per-work allowance)", () => {
     const s = open();
     const w = create(s).work;
     expect(w.author).toBe("finn");
     expect(w.provider).toBe("agnes");
     expect(w.model).toBe("agnes-3.0-flash");
-    expect(w.caps.maxSessions).toBe(3);
+    // A work carries no session-count or total-time allowance (#776); only the bounds of one session.
+    expect(w.caps).toEqual({ maxStalledRounds: 3, maxIterationsPerSession: 5, sessionWallMs: 10 * 60_000 });
     expect(w.state).toBe("queued");
     expect(w.branch).toBe(`work/7-${w.workId}`);
   });
@@ -143,11 +144,11 @@ describe("identity (WL-1)", () => {
   });
 });
 
-describe("sessions and caps (WL-9)", () => {
-  test("three sessions are reserved and the fourth is refused with the work blocked", () => {
+describe("sessions and the agent's budget (WL-9, #776)", () => {
+  test("a work has no session allowance: it keeps reserving sessions while its agent has budget", () => {
     const s = open();
     const w = create(s).work;
-    for (let i = 1; i <= 3; i++) {
+    for (let i = 1; i <= 4; i++) {
       const r = s.reserveSession(w.workId, { jobId: "j1", claimId: `c${i}` });
       expect(r.ok).toBe(true);
       if (r.ok) {
@@ -155,15 +156,11 @@ describe("sessions and caps (WL-9)", () => {
         s.closeSession(r.session.sessionId, { iterations: 1, execMs: 1000, stopCause: "max_reached" });
       }
     }
-    const fourth = s.reserveSession(w.workId, { jobId: "j1", claimId: "c4" });
-    expect(fourth.ok).toBe(false);
-    if (!fourth.ok) expect(fourth.reason).toBe("sessions");
-    expect(s.getWork(w.workId)!.state).toBe("blocked");
-    expect(s.getWork(w.workId)!.blockedReason).toContain("sessions");
-    expect(s.getWork(w.workId)!.sessionsUsed).toBe(3);
+    expect(s.getWork(w.workId)!.state).not.toBe("blocked");
+    expect(s.getWork(w.workId)!.sessionsUsed).toBe(4);
   });
 
-  test("a reservation carries the iteration limit and a deadline bounded by the remaining work time", () => {
+  test("a reservation carries the iteration limit and one session's wall time", () => {
     const s = open();
     const w = create(s).work;
     const r1 = s.reserveSession(w.workId, { jobId: "j", claimId: "c1" });
@@ -171,18 +168,26 @@ describe("sessions and caps (WL-9)", () => {
     expect(r1.ok && r1.deadlineMs).toBe(10 * 60_000);
     if (r1.ok) s.closeSession(r1.session.sessionId, { iterations: 5, execMs: 25 * 60_000, stopCause: "max_reached" });
     const r2 = s.reserveSession(w.workId, { jobId: "j", claimId: "c2" });
-    expect(r2.ok && r2.deadlineMs).toBe(5 * 60_000);
+    expect(r2.ok && r2.deadlineMs).toBe(10 * 60_000);
   });
 
-  test("when the work wall time is spent no session starts and the work is blocked", () => {
+  test("a spent agent budget leaves the work waiting and files one request, never blocking it", () => {
     const s = open();
     const w = create(s).work;
-    const r1 = s.reserveSession(w.workId, { jobId: "j", claimId: "c1" });
-    if (r1.ok) s.closeSession(r1.session.sessionId, { iterations: 5, execMs: 30 * 60_000, stopCause: "deadline" });
+    // One session never spends past the time bound it holds (#776 review), so the whole grant takes many sessions.
+    for (let n = 0; s.agentBudget("finn").remainingMs > 0; n++) {
+      const r = s.reserveSession(w.workId, { jobId: "j", claimId: `c${n}` });
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      s.closeSession(r.session.sessionId, { iterations: 1, execMs: r.session.heldMs, stopCause: "deadline" });
+    }
     const r2 = s.reserveSession(w.workId, { jobId: "j", claimId: "c2" });
     expect(r2.ok).toBe(false);
-    if (!r2.ok) expect(r2.reason).toBe("time");
-    expect(s.getWork(w.workId)!.state).toBe("blocked");
+    if (!r2.ok) expect(r2.reason).toBe("budget");
+    const after = s.getWork(w.workId)!;
+    expect(after.state).toBe("checkpointed");
+    expect(after.blockedReason).toBeNull();
+    expect(s.listBudgetRequests("finn")).toHaveLength(1);
   });
 
   test("closing a session adds its iterations and time to the work counters", () => {
@@ -260,7 +265,7 @@ describe("durability across restart", () => {
     expect(b.recoverOpenSessions().length).toBe(0);
   });
 
-  test("recovering after a reclaim does not give a fourth session", () => {
+  test("recovering after a reclaim charges the open session's time to the agent, not to the work", () => {
     const path = tempDb();
     const a = open(path);
     const w = create(a).work;
@@ -268,12 +273,16 @@ describe("durability across restart", () => {
       const r = a.reserveSession(w.workId, { jobId: "j", claimId: `c${i}` });
       if (r.ok) a.closeSession(r.session.sessionId, { iterations: 1, execMs: 1000, stopCause: "max_reached" });
     }
-    a.reserveSession(w.workId, { jobId: "j", claimId: "c-open" }); // left open when the process dies
+    const held = a.reserveSession(w.workId, { jobId: "j", claimId: "c-open" }); // left open when the process dies
+    expect(held.ok).toBe(true);
     a.close();
     const b = open(path);
     b.recoverOpenSessions();
+    // The open session's whole deadline is charged to the agent's budget and the work keeps its non-terminal state.
+    expect(b.agentBudget("finn").spentMs).toBe(2_000 + 10 * 60_000);
+    expect(b.getWork(w.workId)!.state).not.toBe("blocked");
     const r = b.reserveSession(w.workId, { jobId: "j", claimId: "c9" });
-    expect(r.ok).toBe(false);
+    expect(r.ok).toBe(true);
   });
 });
 
