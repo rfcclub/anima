@@ -7,6 +7,8 @@ import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../too
 import { reviewPoster, reviewTreePreparer } from "./review-tree";
 import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
 import { reviewStdoutText } from "./review-text";
+import { reviewLoadGuard, type ReviewLoadGuard } from "./review-limits";
+import { WorkStore } from "../work/store";
 
 /**
  * Where a review tree clones from: the work loop's `cloneUrl` when it is configured, else the repository's GitHub
@@ -146,29 +148,53 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       log("error", "mesh job consumer needs mesh presence (ANIMA_MESH_PRESENCE=on) — off");
       return null;
     }
-    const makeConsumer = (work?: WorkJobHandler) => new MeshJobConsumer({
-      workers: config.workers.map((worker) => ({
-        agent: worker.agent,
-        // Read on every call: the credential changes when the agent rejoins.
-        jobs: new MeshJobsClient(config.gatewayUrl, () => presence.inbox(worker.agent)?.capability ?? null),
-        ...(worker.provider && worker.model ? { provider: worker.provider, model: worker.model } : {}),
-      })),
-      github: ghReader(spawnGh()),
-      runTurn: cliTurnRunner(undefined, log),
-      // A review reads the code at its head, and a review the agent wrote but never submitted is posted for it
-      // through the agent's own App (#725). The body is passed through unchanged and never logged here.
-      prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo)),
-      postReview: reviewPoster(),
-      heartbeatMs: config.heartbeatMs,
-      turnTimeoutMs: config.turnTimeoutMs,
-      ...(work ? { work } : {}),
-      ...(config.work ? {
-        releaseBackoffMs: config.work.releaseBackoffMs,
-        intentReviewers: config.work.reviewers.map(({ agent, login }) => ({ agent, login })),
-        approvalLabel,
-      } : {}),
-      log,
-    });
+    // Review load caps (rfcclub/anima#823): the guard counts a reviewer's open pull requests and the reviewers on one
+    // head from the work store, so a claim costs no GitHub call. Built lazily and once, so every consumer and the
+    // work loop share one store connection; absent when neither cap is configured, which keeps the old behavior.
+    let approvalLabel = "orca:approved";
+    let guard: ReviewLoadGuard | null = null;
+    const loadGuard = (): ReviewLoadGuard | null => {
+      const work = config.work;
+      if (!work) return null;
+      if (work.maxOpenReviewsPerReviewer === undefined && work.maxReviewersPerPr === undefined) return null;
+      guard ??= reviewLoadGuard({
+        store: WorkStore.open(),
+        reviewers: work.reviewers,
+        limits: {
+          ...(work.maxOpenReviewsPerReviewer !== undefined ? { maxOpenReviewsPerReviewer: work.maxOpenReviewsPerReviewer } : {}),
+          ...(work.maxReviewersPerPr !== undefined ? { maxReviewersPerPr: work.maxReviewersPerPr } : {}),
+          ...(work.outsidePoolReviewers ? { outsidePoolReviewers: work.outsidePoolReviewers } : {}),
+        },
+      });
+      return guard;
+    };
+    const makeConsumer = (work?: WorkJobHandler) => {
+      const reviewLoad = loadGuard();
+      return new MeshJobConsumer({
+        workers: config.workers.map((worker) => ({
+          agent: worker.agent,
+          // Read on every call: the credential changes when the agent rejoins.
+          jobs: new MeshJobsClient(config.gatewayUrl, () => presence.inbox(worker.agent)?.capability ?? null),
+          ...(worker.provider && worker.model ? { provider: worker.provider, model: worker.model } : {}),
+        })),
+        github: ghReader(spawnGh()),
+        runTurn: cliTurnRunner(undefined, log),
+        // A review reads the code at its head, and a review the agent wrote but never submitted is posted for it
+        // through the agent's own App (#725). The body is passed through unchanged and never logged here.
+        prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo)),
+        postReview: reviewPoster(),
+        heartbeatMs: config.heartbeatMs,
+        turnTimeoutMs: config.turnTimeoutMs,
+        ...(work ? { work } : {}),
+        ...(config.work ? {
+          releaseBackoffMs: config.work.releaseBackoffMs,
+          intentReviewers: config.work.reviewers.map(({ agent, login }) => ({ agent, login })),
+          approvalLabel,
+          ...(reviewLoad ? { reviewLoad } : {}),
+        } : {}),
+        log,
+      });
+    };
     const describeWorkers = () => config.workers.map((w) => {
       const id = presence.meshId(w.agent) ?? `${w.agent} (not yet online)`;
       return w.model ? `${id} (${w.provider}/${w.model})` : id;
@@ -188,7 +214,6 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     const timers: Array<ReturnType<typeof setInterval>> = [];
     let stopped = false;
     let stopPipeline: (() => void) | null = null;
-    let approvalLabel = "orca:approved";
     void (async () => {
       let handler: WorkJobHandler | undefined;
       let reconcile: (() => Promise<void>) | undefined;

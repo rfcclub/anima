@@ -327,4 +327,63 @@ describe("loadMeshJobsConfig", () => {
       expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.extraAuthors/);
     });
   });
+
+  describe("work review load caps (rfcclub/anima#823)", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn",
+        base: "master", reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], ...extra,
+      },
+    });
+
+    test("both caps are off until configured, so the parse of a default config is unchanged", () => {
+      write(work());
+      const loaded = loadMeshJobsConfig(path)!.work!;
+      expect(loaded.maxOpenReviewsPerReviewer).toBeUndefined();
+      expect(loaded.maxReviewersPerPr).toBeUndefined();
+      expect(loaded.outsidePoolReviewers).toBeUndefined();
+      expect(Object.keys(loaded)).not.toContain("maxOpenReviewsPerReviewer");
+    });
+
+    test("a configured cap is kept, and each one stands alone", () => {
+      write(work({ maxOpenReviewsPerReviewer: 2, maxReviewersPerPr: 2 }));
+      const loaded = loadMeshJobsConfig(path)!.work!;
+      expect(loaded.maxOpenReviewsPerReviewer).toBe(2);
+      expect(loaded.maxReviewersPerPr).toBe(2);
+      write(work({ maxReviewersPerPr: 1 }));
+      expect(loadMeshJobsConfig(path)!.work!.maxOpenReviewsPerReviewer).toBeUndefined();
+      expect(loadMeshJobsConfig(path)!.work!.maxReviewersPerPr).toBe(1);
+    });
+
+    test.each([
+      ["a string", "2"],
+      ["zero", 0],
+      ["below one", -1],
+      ["not an integer", 1.5],
+      ["beyond a safe integer", Number.MAX_SAFE_INTEGER + 1],
+    ])("%s is rejected for both caps", (_name, value) => {
+      for (const field of ["maxOpenReviewsPerReviewer", "maxReviewersPerPr"]) {
+        write(work({ [field]: value }));
+        expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(new RegExp(`invalid work\\.${field}`));
+      }
+    });
+
+    test("a list of outside-pool reviewers is accepted and kept", () => {
+      write(work({ outsidePoolReviewers: ["outside-bot", "cleo@anima"] }));
+      expect(loadMeshJobsConfig(path)!.work!.outsidePoolReviewers).toEqual(["outside-bot", "cleo@anima"]);
+    });
+
+    test.each([
+      ["a non-array", "outside-bot"],
+      ["a non-string entry", [7]],
+      ["an empty entry", [""]],
+      ["an untrimmed entry", [" cleo"]],
+      ["a duplicate (any case)", ["outside-bot", "OUTSIDE-bot"]],
+      ["fifty-one entries", Array.from({ length: 51 }, (_, i) => `bot${i}`)],
+    ])("%s is rejected", (_name, value) => {
+      write(work({ outsidePoolReviewers: value }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.outsidePoolReviewers/);
+    });
+  });
 });

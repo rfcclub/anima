@@ -1440,6 +1440,39 @@ describe("pull request review dispatch", () => {
     expect(enqueued).toHaveLength(0);
   });
 
+  test("a pull request the poll no longer lists frees the review claims it held (rfcclub/anima#823)", async () => {
+    const finished: Array<{ repo: string; number: number }> = [];
+    await dispatchPrReviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [],
+        reviewClaimNumbers: () => [230, 231],
+        finishReviewClaims: (input) => { finished.push(input); },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async () => JSON.stringify([pr(230)]),
+      log: () => {},
+    });
+    // 230 is still open; 231 closed or merged since it was claimed.
+    expect(finished).toEqual([{ repo: "rfcclub/anima", number: 231 }]);
+  });
+
+  test("a list at the poll limit proves nothing is closed, so no claim is freed", async () => {
+    const finished: Array<{ repo: string; number: number }> = [];
+    await dispatchPrReviews({
+      config: CONFIG, work: WORK,
+      store: {
+        listWorks: () => [],
+        reviewClaimNumbers: () => [1],
+        finishReviewClaims: (input) => { finished.push(input); },
+      },
+      mesh: { enqueue: async () => ({ id: "job-r", state: "queued", createdAt: Date.now() }) as never },
+      gh: async () => JSON.stringify(Array.from({ length: 100 }, (_, i) => pr(i + 10))),
+      log: () => {},
+    });
+    expect(finished).toEqual([]);
+  });
+
   test("honors the cutoff and the per-poll cap", async () => {
     const enqueued: unknown[] = [];
     const count = await dispatchPrReviews({

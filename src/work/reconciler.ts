@@ -854,6 +854,9 @@ export class Reconciler {
    */
   private async settle(work: WorkRecord, pr: PullRequestInfo, eventSeq: number): Promise<void> {
     const { store, github, config } = this.deps;
+    // A closed or merged pull request frees every review slot its reviewers held (rfcclub/anima#823): the load
+    // counted by the claim path drops at once, so a reviewer at the cap is eligible again on the next poll.
+    store.finishReviewClaims({ repo: work.repo, number: pr.number });
     const reviews = pr.merged ? await github.reviews(work.repo, work.prNumber!) : [];
     const authorActor = this.requireAuthorActor(work);
     const reviewerLogins = config.reviewers.map((r) => r.login);
