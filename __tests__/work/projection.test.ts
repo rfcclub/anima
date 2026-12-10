@@ -52,6 +52,19 @@ describe("projection", () => {
     expect(item.blockedReason).toBeNull();
   });
 
+  test("the pinned provider profile and its events are visible (issue #740)", () => {
+    const config = loadWorkConfig({ profiles: { defaultProfile: "steady", profiles: {
+      steady: { provider: "alpha", model: "alpha-1" },
+      quick: { provider: "beta", model: "beta-2" },
+    } } });
+    const w = store.createWork({ repo: "rfcclub/anima", issue: 900, approvedDigest: "d1d1d1d1d1d1", config, profile: "quick" }).work;
+    const item = readWorkProjection(path).works[0]!;
+    expect(item).toMatchObject({ profile: "quick", provider: "beta", model: "beta-2" });
+    const pinned = item.events.find((e) => e.kind === "profile-pinned");
+    expect(pinned?.detail).toMatchObject({ profile: "quick", provider: "beta", model: "beta-2", source: "issue-label" });
+    expect(w.profile).toBe("quick");
+  });
+
   test("a blocked work shows its reason", () => {
     const w = mk();
     store.setState(w.workId, "blocked", "isolation unavailable: probe failed");
@@ -112,7 +125,7 @@ function reserve(workId: string): string {
 
 describe("describeWork", () => {
   const base = {
-    workId: "w1", repo: "a/x", issue: 7, author: "finn", provider: "agnes", model: "agnes-3.0-flash", state: "checkpointed" as const,
+    workId: "w1", repo: "a/x", issue: 7, author: "finn", profile: null, provider: "agnes", model: "agnes-3.0-flash", state: "checkpointed" as const,
     blockedReason: null, pr: null, usage: { sessionsUsed: 1, iterationsUsed: 5, execMsUsed: 90_000 },
     budget: { agent: "finn", grantedMs: 5 * 3_600_000, spentMs: 90_000, remainingMs: 5 * 3_600_000 - 90_000, openRequests: [], waitingWorks: [] },
     lastProgress: { at: "2026-10-22T12:00:00.000Z", kind: "session-closed" }, events: [],
@@ -138,6 +151,11 @@ describe("describeWork", () => {
     const d = describeWork({ ...base, state: "blocked", blockedReason: "safety check failed: tree is dirty", pr: { number: 12, url: "https://github.com/a/x/pull/12", head: "a".repeat(40) } });
     expect(d.blockedLine).toBe("Blocked: safety check failed: tree is dirty");
     expect(d.prLink).toEqual({ label: "PR #12", url: "https://github.com/a/x/pull/12" });
+  });
+
+  test("the pinned profile is named in the summary when there is one (issue #740)", () => {
+    expect(describeWork({ ...base, profile: "quick", provider: "beta", model: "beta-2" }).profileLine).toBe("profile quick · beta/beta-2");
+    expect(describeWork({ ...base, profile: null }).profileLine).toBeNull();
   });
 
   test("no blocked line and no link when there is nothing to say", () => {

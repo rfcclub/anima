@@ -35,7 +35,7 @@ import { WorkStore } from "./store";
 import { readRecoveryTreeGit, readTreeGit } from "./workspace";
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
-import { createWorkProvider } from "./provider-fallback";
+import { createWorkProvider, legacyFallback } from "./provider-fallback";
 import type { BudgetEvidence, StopRecord, WorkRecord } from "./store";
 
 export interface ProductionWorkInput {
@@ -239,10 +239,10 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     runner: createContainerRunner(),
     createProvider: async (work) => createWorkProvider({
       work: { provider: work.provider, model: work.model },
-      ...(config.fallback ? { fallback: config.fallback } : {}),
+      ...(legacyFallback(config) ? { fallback: legacyFallback(config)! } : {}),
       create: (cfg) => createProviderForType(cfg as never),
-      onFallback: (error) => log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code }),
-      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
+      onFallback: (error) => log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: legacyFallback(config)?.provider, code: error.code }),
+      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: legacyFallback(config)?.provider, error: String(error) }),
     }),
     treeGit: gitInTree,
     log: (message) => log("info", message),
@@ -264,13 +264,14 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
 
   const executor = createSessionExecutor({
     store, sessionStore, sessionManager, log,
-    // the pinned provider and model; only the configured work fallback answers a turn it cannot (rate limit, quota, server error, timeout)
+    // the pinned provider and model; with no profiles the legacy per-turn fallback may answer a turn it cannot
+    // (rate limit, quota, server error, timeout). In profile mode a turn always runs on the reserved provider's slot.
     createProvider: async (work) => createWorkProvider({
       work: { provider: work.provider, model: work.model },
-      ...(config.fallback ? { fallback: config.fallback } : {}),
+      ...(legacyFallback(config) ? { fallback: legacyFallback(config)! } : {}),
       create: (cfg) => createProviderForType(cfg as never),
-      onFallback: (error) => log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code }),
-      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
+      onFallback: (error) => log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: legacyFallback(config)?.provider, code: error.code }),
+      onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: legacyFallback(config)?.provider, error: String(error) }),
     }),
     loadIdentity: (name) => loader.loadIdentity(name),
     issue: (work) => github.issue(work.repo, work.issue),

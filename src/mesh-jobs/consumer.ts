@@ -43,6 +43,7 @@ export interface GitHubReader {
     headSha: string; state: "open" | "closed"; merged: boolean; title: string; body: string; author: string;
   }>;
   diff(repo: string, n: number): Promise<string>;
+  /** The issue's text; `labels` (when the adapter reports them) names a work's provider profile at creation. */
   issue(repo: string, n: number): Promise<{ title: string; body: string; labels?: string[] }>;
   reviews(repo: string, n: number): Promise<PullRequestReview[]>;
   /** Issue snapshot with comments; required for review-intent jobs. */

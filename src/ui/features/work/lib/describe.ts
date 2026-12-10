@@ -8,6 +8,7 @@ export interface WorkDescription {
   /** What the work used and the budget of the agent that carries it; a work carries no allowance. */
   usageLine: string;
   progressLine: string;
+  profileLine: string | null;
   blockedLine: string | null;
   prLink: { label: string; url: string } | null;
 }
@@ -37,6 +38,7 @@ export function describeWork(work: ProjectedWork): WorkDescription {
     title: `${work.repo}#${work.issue}`,
     stateLabel: work.state,
     usageLine: `sessions ${u.sessionsUsed} · time ${duration(u.execMsUsed)} · ${budgetLine}`,
+    profileLine: work.profile ? `profile ${work.profile} · ${work.provider}/${work.model}` : null,
     progressLine: work.lastProgress ? `last: ${work.lastProgress.kind} at ${work.lastProgress.at}` : "no progress yet",
     blockedLine: work.blockedReason ? `Blocked: ${work.blockedReason}` : null,
     prLink: work.pr && work.pr.url ? { label: `PR #${work.pr.number}`, url: work.pr.url } : null,

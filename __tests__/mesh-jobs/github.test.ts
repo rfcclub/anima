@@ -11,7 +11,7 @@ describe("ghReader", () => {
     const outputs: Record<string, string> = {
       "pr view": JSON.stringify({ headRefOid: "abc1234def", state: "OPEN", mergedAt: null, title: "Queue", body: "closes #76", author: { login: "example-author" } }),
       "pr diff": "diff --git a/x b/x\n",
-      "issue view": JSON.stringify({ title: "Intent", body: "BODY", labels: [{ name: "orca:approved" }] }),
+      "issue view": JSON.stringify({ title: "Intent", body: "BODY", labels: [{ name: "profile:steady" }, { name: "orca:approved" }] }),
       api: [
         JSON.stringify({ commitId: "abc1234def", body: "Reviewer: jade", submittedAt: "2026-10-14T01:02:00Z", url: "https://github.com/r/p/pull/80#pullrequestreview-1", authorType: "Bot" }),
         JSON.stringify({ commitId: "abc1234def", body: "", submittedAt: null, url: "https://github.com/r/p/pull/80#pullrequestreview-2" }),
@@ -25,7 +25,7 @@ describe("ghReader", () => {
 
     expect(await reader.pullRequest("rfcclub/anima", 80)).toEqual({ headSha: "abc1234def", state: "open", merged: false, title: "Queue", body: "closes #76", author: "example-author" });
     expect(await reader.diff("rfcclub/anima", 80)).toBe("diff --git a/x b/x\n");
-    expect(await reader.issue("rfcclub/anima", 76)).toEqual({ title: "Intent", body: "BODY", labels: ["orca:approved"] });
+    expect(await reader.issue("rfcclub/anima", 76)).toEqual({ title: "Intent", body: "BODY", labels: ["profile:steady", "orca:approved"] });
     expect(await reader.reviews("rfcclub/anima", 80)).toEqual([
       { commitId: "abc1234def", body: "Reviewer: jade", submittedAt: "2026-10-14T01:02:00Z", url: "https://github.com/r/p/pull/80#pullrequestreview-1", authorType: "Bot" },
     ]);

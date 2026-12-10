@@ -124,3 +124,13 @@ export async function createWorkProvider(input: {
     ...(input.onUnavailable ? { onUnavailable: input.onUnavailable } : {}),
   });
 }
+
+/**
+ * The legacy per-turn fallback pair a host may configure (issue #740): kept for hosts that have not defined profiles,
+ * where every work runs the single host-wide pair. In profile mode the fallback is never used — a turn must run on the
+ * provider whose slot the session reserved, and a switch to another provider is the bounded, recorded profile switch.
+ */
+export function legacyFallback(work: { fallback?: { provider: string; model: string }; profiles?: unknown }): { provider: string; model: string } | undefined {
+  if (work.profiles) return undefined;
+  return work.fallback;
+}

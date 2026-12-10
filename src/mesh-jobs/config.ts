@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { loadWorkConfig, type BudgetConfig, type WorkCaps } from "../work/config";
+import { loadWorkConfig, type BudgetConfig, type WorkCaps, type WorkProfiles, type WorkProviderCaps } from "../work/config";
 
 /** One ANIMA agent. It works as its mesh ID, with the credential of its current enrollment (rfcclub/anima#103). */
 export interface MeshJobsWorker {
@@ -36,6 +36,14 @@ export interface MeshJobsWorkConfig {
   silentToolRepairs?: boolean;
   /** Optional limits for new works; omitted limits use the work defaults. */
   caps?: Partial<WorkCaps>;
+  /**
+   * Named provider profiles (issue #740) and the name of the default one. Absent: the single configured pair is the
+   * default and every work behaves as before. A profile carries no key, token or endpoint.
+   */
+  profiles?: WorkProfiles;
+  defaultProfile?: string;
+  /** Per-provider session capacity, shared by every profile that names the provider (issue #740). */
+  providerCaps?: Record<string, WorkProviderCaps>;
   /** The budget granted to each agent (rfcclub/anima#776); omitted values use the work defaults. */
   budget?: Partial<BudgetConfig>;
   /** The GitHub login the author's pull requests and reviews carry. */
@@ -174,7 +182,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "budget", "externalAdapter", "hostPublish", "silentToolRepairs", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "budget", "profiles", "defaultProfile", "providerCaps", "externalAdapter", "hostPublish", "silentToolRepairs", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -295,6 +303,28 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
       fail("caps");
     }
   }
+  // Named profiles (issue #740): the same validation the work config uses, so a bad profile is refused here.
+  let profiles: WorkProfiles | undefined;
+  let providerCaps: Record<string, WorkProviderCaps> | undefined;
+  // Each map is validated on its own, so a bad profile is reported as `profiles` and a bad pool as `providerCaps`
+  // even when both are present (issue #740).
+  if (raw.profiles !== undefined || raw.defaultProfile !== undefined) {
+    try {
+      profiles = loadWorkConfig({
+        ...(caps !== undefined ? { caps } : {}),
+        profiles: { defaultProfile: raw.defaultProfile, profiles: raw.profiles } as unknown as WorkProfiles,
+      }).profiles;
+    } catch {
+      fail("profiles");
+    }
+  }
+  if (raw.providerCaps !== undefined) {
+    try {
+      providerCaps = loadWorkConfig({ providerCaps: raw.providerCaps as Record<string, WorkProviderCaps> }).providerCaps;
+    } catch {
+      fail("providerCaps");
+    }
+  }
   let budget: Partial<BudgetConfig> | undefined;
   if (raw.budget !== undefined) {
     if (typeof raw.budget !== "object" || raw.budget === null || Array.isArray(raw.budget)) fail("budget");
@@ -369,7 +399,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   if (typeof silentToolRepairs !== "boolean") fail("silentToolRepairs");
   const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}),
+    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), ...(profiles ? { profiles, defaultProfile: profiles.defaultProfile } : {}), ...(providerCaps ? { providerCaps } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}),
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl, staleChangeRequestMs,
     ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
     ...(budgetOwnerMeshId ? { budgetOwnerMeshId } : {}),

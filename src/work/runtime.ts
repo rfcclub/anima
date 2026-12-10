@@ -158,6 +158,8 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       ...(config.caps !== undefined ? { caps: config.caps } : {}),
       ...(config.budget !== undefined ? { budget: config.budget } : {}),
       ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
+      ...(config.profiles ? { profiles: config.profiles } : {}),
+      ...(config.providerCaps ? { providerCaps: config.providerCaps } : {}),
     }),
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
     now: deps.now,

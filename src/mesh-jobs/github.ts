@@ -30,7 +30,7 @@ export function ghReader(run: GhRunner): GitHubReader {
       // A response without a labels array is an unknown, not "no labels": the dispatcher would run a first
       // session on an issue it may have been assigned away from. Absent labels fail closed (rfcclub/anima#733).
       if (!Array.isArray(issue.labels)) throw new Error(`issue labels unreadable: ${repo}#${n}`);
-      return { title: issue.title, body: issue.body ?? "", labels: issue.labels.map((label) => String(label.name ?? "")).filter(Boolean) };
+      return { title: issue.title, body: issue.body ?? "", labels: issue.labels.map((label) => String(label?.name ?? "")).filter(Boolean) };
     },
     async issueState(repo, n) {
       const issue = JSON.parse(await run(["api", `repos/${repo}/issues/${n}`])) as {
