@@ -13,7 +13,8 @@ const localRequest = (path: string, method = "POST", extra: Record<string, strin
   });
 
 test("CORE-1 binds loopback by default and respects explicit opt-in", () => {
-  for (const [env, hostname] of [[{}, "127.0.0.1"], [{ ANIMA_CORE_HOST: "0.0.0.0" }, "0.0.0.0"]] as const) {
+  // A non-loopback bind requires ANIMA_API_TOKEN (api-auth fails closed without it).
+  for (const [env, hostname] of [[{}, "127.0.0.1"], [{ ANIMA_CORE_HOST: "0.0.0.0", ANIMA_API_TOKEN: "fixture-token" }, "0.0.0.0"]] as const) {
     const server = startCoreHttpServer(() => new Response("ok"), { port: 0, env });
     servers.push(server);
     expect(server.hostname).toBe(hostname);
@@ -100,7 +101,7 @@ test("CORE-1 core origin settings are independent of UI and scheme/port stay exa
 // reports localhost while accepting non-loopback connections on affected Bun.
 const hostAddress = Object.values(networkInterfaces()).flat().find(a => a && !a.internal && a.family === "IPv4")?.address;
 test.skipIf(!hostAddress)("CORE-1 regression: blank/whitespace bind never accepts this host's non-loopback address", async () => {
-  const wildcard = startCoreHttpServer(() => new Response("control"), { port: 0, env: { ANIMA_CORE_HOST: "0.0.0.0" } });
+  const wildcard = startCoreHttpServer(() => new Response("control"), { port: 0, env: { ANIMA_CORE_HOST: "0.0.0.0", ANIMA_API_TOKEN: "fixture-token" } });
   servers.push(wildcard);
   const request = (port: number) => fetch(`http://${hostAddress}:${port}/health`, { headers: { host: `127.0.0.1:${port}` }, signal: AbortSignal.timeout(1500) });
   expect((await request(wildcard.port!)).status).toBe(200);
