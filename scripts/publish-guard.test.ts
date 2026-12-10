@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { GuardError, runGuard, secretValues } from "./publish-guard";
+import { workAuthorIdentity } from "../src/work/author-identity";
+import { WORK_COMMIT_IDENTITY } from "../src/work/sandbox";
 
 const roots: string[] = [];
 // Owner and agent names are read from a local file, never from the source: the tests use invented names.
@@ -45,6 +47,27 @@ describe("publish guard", () => {
 
   test("the GitHub noreply forms are accepted", () => {
     for (const email of ["noreply@github.com", "rfcclub@users.noreply.github.com", "99+rfcclub@users.noreply.github.com"]) expect(rules(repo({ "a.txt": "x\n" }, email))).not.toContain("email");
+  });
+
+  test("the work lane's identities are accepted in commit metadata: bot form and the reserved .invalid address", () => {
+    for (const email of ["338367015+erza-gotako[bot]@users.noreply.github.com", "anima-work@anima.invalid", "maria@anima.invalid"]) {
+      expect(rules(repo({ "a.txt": "x\n" }, email), { history: true })).not.toContain("email");
+    }
+  });
+
+  test("the real identities the lane generates pass the public guard on a fresh commit: default, roster fallback, registered bot", () => {
+    const roster = { erza: { appId: 1, slug: "erza-gotako", botId: 338367015 } };
+    const emails = [WORK_COMMIT_IDENTITY.email, workAuthorIdentity("maria", roster).email, workAuthorIdentity("erza", roster).email];
+    for (const email of emails) expect(rules(repo({ "a.txt": "x\n" }, email), { publicMode: true, history: true })).not.toContain("email");
+  });
+
+  test("unrelated addresses are still rejected, and .invalid is accepted only for the work lane's form in author fields", () => {
+    for (const email of ["x@other.invalid", "someone@example.org", "x@anima.invalid.example.org", "a.b@anima.invalid"]) {
+      expect(rules(repo({ "a.txt": "x\n" }, email), { history: true })).toContain("email");
+    }
+    const dir = repo({ "a.txt": "x\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "see maria@anima.invalid for details");
+    expect(rules(dir, { history: true })).toContain("email");
   });
 
   test("tracked evidence, handoff and credential files are errors", () => {
