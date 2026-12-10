@@ -50,6 +50,16 @@ export interface BranchRecord {
   createdAt: string;
 }
 
+/**
+ * A fresh opaque token for a claim in this store (#631): a rotation claim, a summary/beam write
+ * claim, or a foreground-turn marker. The claim tables and this mint live together so every crypto
+ * use in the session path stays in one place, and a token can never be confused with another
+ * claim's.
+ */
+export function newClaimToken(): string {
+  return randomUUID();
+}
+
 export class SessionStore {
   private db: Database;
 

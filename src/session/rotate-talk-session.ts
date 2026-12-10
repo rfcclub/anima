@@ -1,5 +1,4 @@
-import { randomUUID } from "node:crypto";
-import type { SessionRecord, SessionStore } from "../memory/session-store";
+import { newClaimToken, type SessionRecord, type SessionStore } from "../memory/session-store";
 import type { SessionEndResult } from "./cross-session-memory";
 
 /**
@@ -76,7 +75,7 @@ async function sweepOrphanedRotations(options: {
     if (!claim) continue;
     if (claim.at && claim.at > staleBefore) continue; // a live rotator owns it
     const activity = store.sessionActivity(session.id);
-    const token = randomUUID();
+    const token = newClaimToken();
     if (!store.claimSessionRotation(session.id, activity.lastTurnId, activity.foregroundVersion, token, staleBefore)) {
       continue; // changed or taken over since the snapshot
     }
@@ -185,7 +184,7 @@ export async function rotateTalkSession(options: RotateTalkSessionOptions): Prom
       : undefined;
   if (!reason) return { session: open, rotated: false };
 
-  const token = randomUUID();
+  const token = newClaimToken();
   // Claim freshness is wall-clock liveness, not the session's age clock, so it uses Date.now().
   const staleBefore = new Date(Date.now() - claimStaleMs).toISOString();
   if (!store.claimSessionRotation(open.id, lastTurnId, foregroundVersion, token, staleBefore)) {

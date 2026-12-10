@@ -10,9 +10,8 @@
  * Dependencies: agent-memory-contract (AgentMemoryStore), Compactor, SessionStore
  */
 
-import { randomUUID } from "node:crypto";
 import type { AgentMemoryStore } from "../memory/contract";
-import type { SessionStore, TurnRecord } from "../memory/session-store";
+import { newClaimToken, type SessionStore, type TurnRecord } from "../memory/session-store";
 import type { Provider } from "../providers/interface";
 import { Compactor } from "./compactor";
 import type { SessionTurn } from "./types";
@@ -112,7 +111,7 @@ async function lightNapOnce(
   }
   const lastTurnId = turns[turns.length - 1]!.id;
   const effectKey = sessionBeamsKey(sessionId, lastTurnId);
-  const token = randomUUID();
+  const token = newClaimToken();
   const claim = claimWriteClaimed(claimStore, effectKey, sessionId, lastTurnId, token, claimStaleMs);
   if (claim === "done") return "complete";
   if (claim === "busy") {
@@ -129,13 +128,35 @@ async function lightNapOnce(
       return "incomplete";
     }
   }
+  // The beam claim is a lease like the summary's: a pass that outlives the stale window must not
+  // be takeoverable mid-append, so the liveness stamp is refreshed for as long as this call works
+  // (#631 review). Without it a peer would take over and append concurrently.
+  let lostClaim = false;
+  const renewInterval = Math.max(10, Math.floor(claimStaleMs / 3));
+  const renewTimer = setInterval(() => {
+    if (lostClaim) return;
+    if (!claimStore.renewSummaryWrite(effectKey, token)) {
+      lostClaim = true;
+      clearInterval(renewTimer);
+    }
+  }, renewInterval);
+
   try {
     await lightNapFromTurns(roomDir, agentName, sessionId, turns);
+    if (lostClaim || !claimStore.renewSummaryWrite(effectKey, token)) {
+      // A peer took the claim over while this pass ran, so it may be appending the same beams. Not
+      // durable under our ownership: report it unfinished so a rotation keeps the session and a
+      // later handler settles the effect (#631 review).
+      console.log(`[cross-session-memory] beam claim for session ${sessionId} was taken over; not done`);
+      return "incomplete";
+    }
   } catch (err) {
     // The append failed. Giving the claim back makes the beams retryable; reporting complete would
     // mark the effect done and lose them (#631 review).
     claimStore.releaseSummaryWrite(effectKey, token);
     throw err;
+  } finally {
+    clearInterval(renewTimer);
   }
   claimStore.completeSummaryWrite(effectKey, token);
   return "complete";
@@ -244,7 +265,7 @@ export async function writeSessionSummary(
 
   let claimToken: string | undefined;
   if (claimStore) {
-    claimToken = randomUUID();
+    claimToken = newClaimToken();
     const claim = claimWriteClaimed(claimStore, idempotencyKey, sessionId, lastTurnId, claimToken, claimStaleMs);
     if (claim === "done") {
       console.log(`[cross-session-memory] summary already written for session ${sessionId}`);
@@ -319,17 +340,9 @@ export async function writeSessionSummary(
       return "unresolved";
     }
 
-    // Idempotent by key at the destination: a takeover that raced a slow write may have persisted
-    // this turn set already, and `findByTag` is the only dedupe a store offers.
-    if (await memoryStore.findByTag?.(idempotencyKey)) {
-      console.log(`[cross-session-memory] summary already present for session ${sessionId}`);
-      if (claimStore && claimToken) claimStore.completeSummaryWrite(idempotencyKey, claimToken);
-      return "already";
-    }
-
-    await memoryStore.remember({
+    const entry = {
       content: summary.summary,
-      scope: "observation",
+      scope: "observation" as const,
       tags: ["session-summary", `session-${sessionId}`, idempotencyKey],
       confidence: 0.8,
       source: "cross-session-memory",
@@ -338,11 +351,39 @@ export async function writeSessionSummary(
         sessionId,
         dateRange: summary.dateRange,
       },
-    });
+    };
+
+    // The destination write is atomic when the store supports it (#631 review): `findByTag` +
+    // `remember` is a check-then-write, so a handler paused inside `remember` past the stale window
+    // could be taken over, the new owner look up the (still absent) tag, and both persist. A store
+    // that offers `rememberOnce` does the lookup and the insert in one transaction instead.
+    let wrote = true;
+    if (memoryStore.rememberOnce) {
+      wrote = (await memoryStore.rememberOnce(idempotencyKey, entry)).wrote;
+      if (!wrote) console.log(`[cross-session-memory] summary already present for session ${sessionId}`);
+    } else {
+      // Best-effort fallback for stores with neither method: the claim lease is all the fencing
+      // there is, and a takeover can still duplicate the entry.
+      if (await memoryStore.findByTag?.(idempotencyKey)) {
+        console.log(`[cross-session-memory] summary already present for session ${sessionId}`);
+        if (claimStore && claimToken) claimStore.completeSummaryWrite(idempotencyKey, claimToken);
+        return "already";
+      }
+      await memoryStore.remember(entry);
+    }
+
+    // The claim is re-checked after the write. A handler paused past the stale window may have been
+    // taken over, in which case the new owner is summarizing the same turn set; the atomic write
+    // above keeps that from duplicating the entry, but this call no longer owns the effect and must
+    // not mark it done.
+    if (claimStore && claimToken && (lostClaim || !claimStore.renewSummaryWrite(idempotencyKey, claimToken))) {
+      console.log(`[cross-session-memory] summary claim for session ${sessionId} was taken over during the write`);
+      return "unresolved";
+    }
     if (claimStore && claimToken) claimStore.completeSummaryWrite(idempotencyKey, claimToken);
 
-    console.log(`[cross-session-memory] summary written for session ${sessionId} (${summary.turnCount} turns)`);
-    return "wrote";
+    console.log(`[cross-session-memory] summary ${wrote ? "written" : "already present"} for session ${sessionId} (${summary.turnCount} turns)`);
+    return wrote ? "wrote" : "already";
   } catch (err) {
     // The turn set was not summarized after all: give the claim back so a retry can persist it,
     // and let the failure reach the caller so it does not end the session without continuity.

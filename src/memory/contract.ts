@@ -93,4 +93,21 @@ export interface AgentMemoryStore {
    * treat its absence as "cannot dedupe" and always write.
    */
   findByTag?(tag: string): Promise<AgentMemoryEntry | undefined>;
+  /**
+   * Persist `entry` at most once for `tag`, atomically.
+   *
+   * `findByTag` followed by `remember` is a check-then-write: two writers paused at the wrong
+   * moment both see "absent" and both persist. Callers that must land an entry exactly once (the
+   * cross-session summary) use this instead when the store offers it: the lookup and the insert
+   * happen in one transaction, so a writer that lost its lease cannot duplicate the entry — it
+   * observes the winner's entry and reports `wrote: false`.
+   *
+   * `tag` is also added to the entry's tags when the entry is written, so a later `findByTag`
+   * finds it. Stores that cannot make the write atomic omit this method; callers fall back to
+   * `findByTag` + `remember`, which is best-effort.
+   */
+  rememberOnce?(
+    tag: string,
+    entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
+  ): Promise<{ entry: AgentMemoryEntry; wrote: boolean }>;
 }

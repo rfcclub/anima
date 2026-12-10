@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import type { SessionRecord, SessionStore } from "../memory/session-store";
+import { newClaimToken, type SessionRecord, type SessionStore } from "../memory/session-store";
 import type { HandoffTurn } from "./handoff-turn";
+import type { SessionEndResult } from "./cross-session-memory";
 import { DEFAULT_ROTATION_CLAIM_STALE_MS } from "./rotate-talk-session";
 
 /** Default idle threshold: a session whose newest turn is older than this is reset after the nightly dream. */
@@ -22,8 +22,12 @@ export interface ResetIdleSessionsOptions {
   shouldReset?: (agent: string) => boolean;
   /** Runs before the session ends so the agent can write its handoff; its failure never blocks the reset. */
   handoff?: HandoffTurn;
-  /** The same end handler `newSession` fires: writes the session summary into memory. */
-  onEnd?: (sessionId: string, agent: string, store?: SessionStore) => Promise<void>;
+  /**
+   * The same end handler `newSession` fires: writes the session summary into memory. It reports
+   * `"incomplete"` when its summary/beam work is still owned by a live peer and throws when a
+   * write failed; either way the session is kept open so the continuity effects can be retried.
+   */
+  onEnd?: (sessionId: string, agent: string, store?: SessionStore) => Promise<SessionEndResult | void>;
   /** A rotation claim whose liveness stamp is older than this belongs to a dead rotator. Default 10 minutes. */
   claimStaleMs?: number;
   now?: () => number;
@@ -140,7 +144,7 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
         let claimToken: string | undefined;
         if (rotation) {
           const claimedAt = rotation.at ? Date.parse(rotation.at) : 0;
-          claimToken = randomUUID();
+          claimToken = newClaimToken();
           if (claimedAt > Date.parse(claimStaleBefore)
             || !currentStore.claimSessionRotation(session.id, lastTurnId, foregroundVersion, claimToken, claimStaleBefore)) {
             result.skipped.push({ agent, sessionId: session.id });
@@ -148,11 +152,27 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
           }
         }
         if (onEnd) {
+          // The end handler reports `"incomplete"` while its summary/beam work is owned by a live
+          // peer, and throws when a write fails. Either way its continuity effects are not durable
+          // yet, so ending the session now would drop the conversation for good: keep it open and
+          // give the claim back, exactly as the rotation path does (#631 review). The next pass
+          // retries the end.
+          let outcome: SessionEndResult | undefined;
           try {
-            await onEnd(session.id, agent, currentStore);
+            outcome = (await onEnd(session.id, agent, currentStore)) as SessionEndResult | undefined;
           } catch (err) {
-            // The summary failed, but the stale context is still dropped.
-            log("error", "session end handler failed; ending the session anyway", { agent, sessionId: session.id, error: errorMessage(err) });
+            if (claimToken) currentStore.releaseSessionRotation(session.id, claimToken);
+            log("error", "session end handler failed; keeping the session open", {
+              agent, sessionId: session.id, error: errorMessage(err),
+            });
+            result.failed.push({ agent, error: errorMessage(err) });
+            continue;
+          }
+          if (outcome === "incomplete") {
+            if (claimToken) currentStore.releaseSessionRotation(session.id, claimToken);
+            log("warn", "session summary still unfinished; keeping the session open", { agent, sessionId: session.id });
+            result.skipped.push({ agent, sessionId: session.id });
+            continue;
           }
         }
         const ended = claimToken
