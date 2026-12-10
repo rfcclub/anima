@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import type { AgentMemoryStore, AgentMemoryEntry } from "../../src/memory/contract";
 import type { TurnRecord } from "../../src/memory/session-store";
 import { parseBeamEntries } from "../../src/dream/light-nap";
-import { lightNapFromTurns } from "../../src/session/cross-session-memory";
+import { lightNapFromTurns, writeSessionSummary } from "../../src/session/cross-session-memory";
+import { SessionStore } from "../../src/memory/session-store";
 
 function makeTurn(overrides: Partial<TurnRecord> = {}): TurnRecord {
   return {
@@ -126,5 +127,144 @@ describe("cross-session-memory — module", () => {
     expect(onEndAgent).toBe("test-agent");
 
     try { unlinkSync(dbPath); } catch {}
+  });
+});
+
+// ── Atomic summary idempotency at the write boundary (#631) ───────────────────
+//
+// A rotation lease alone cannot make the summary exactly-once: a rotator paused past the stale
+// window loses its claim, and its already-running end handler still reaches the write. The claim
+// below lives in the shared session database and is taken *at the write*, so two handlers — even
+// in different processes — cannot both persist the same turn set.
+
+describe("cross-session-memory — exactly-once summary writes", () => {
+  function makeSessionStorePair() {
+    const dbPath = join(tmpdir(), `test-summary-claim-${Date.now()}-${Math.random()}.db`);
+    const first = new SessionStore(dbPath);
+    const second = new SessionStore(dbPath);
+    return { dbPath, first, second };
+  }
+
+  function memoryStoreWithoutTagLookup(written: Array<{ tags?: string[] }>) {
+    // No findByTag: this store cannot dedupe by itself, so the write boundary must.
+    return {
+      remember: async (entry: { tags?: string[] }) => {
+        written.push(entry);
+        return { id: String(written.length), createdAt: new Date().toISOString(), ...entry } as any;
+      },
+      recall: async () => [],
+      bootstrap: async () => [],
+    } as any;
+  }
+
+  test("two concurrent summaries of the same turns write one entry", async () => {
+    const { dbPath, first, second } = makeSessionStorePair();
+    const session = first.createSession("finn", "talk");
+    first.appendTurn(session.id, "user", "old context");
+    const turns = first.getTurns(session.id);
+
+    const written: Array<{ tags?: string[] }> = [];
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => { openGate = resolve; });
+    const provider = {
+      name: "fake",
+      query: async () => {
+        // Neither handler may reach the write before the other has had its chance to start.
+        await gate;
+        return { message: { role: "assistant" as const, content: "summary" } };
+      },
+    } as any;
+
+    const race = Promise.all([
+      writeSessionSummary(memoryStoreWithoutTagLookup(written), provider, session.id, turns, undefined, first),
+      writeSessionSummary(memoryStoreWithoutTagLookup(written), provider, session.id, turns, undefined, second),
+    ]);
+    // Let both handlers get as far as they can, then release the provider calls together.
+    await new Promise((r) => setTimeout(r, 50));
+    openGate();
+    await race;
+
+    expect(written).toHaveLength(1);
+    first.close();
+    second.close();
+    rmSync(dbPath, { force: true });
+  });
+
+  test("a failed write gives the claim back so a retry still persists the summary", async () => {
+    const { dbPath, first, second } = makeSessionStorePair();
+    const session = first.createSession("finn", "talk");
+    first.appendTurn(session.id, "user", "old context");
+    const turns = first.getTurns(session.id);
+
+    const written: Array<{ tags?: string[] }> = [];
+    let failNext = true;
+    const memoryStore = {
+      remember: async (entry: { tags?: string[] }) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error("memory backend down");
+        }
+        written.push(entry);
+        return { id: "1", createdAt: new Date().toISOString(), ...entry } as any;
+      },
+      recall: async () => [],
+      bootstrap: async () => [],
+    } as any;
+    const provider = {
+      name: "fake",
+      query: async () => ({ message: { role: "assistant" as const, content: "summary" } }),
+    } as any;
+
+    await expect(writeSessionSummary(memoryStore, provider, session.id, turns, undefined, first)).rejects.toThrow();
+
+    // The turn set was not lost with the failed write: the next attempt writes it.
+    await writeSessionSummary(memoryStore, provider, session.id, turns, undefined, second);
+    expect(written).toHaveLength(1);
+    first.close();
+    second.close();
+    rmSync(dbPath, { force: true });
+  });
+});
+
+describe("cross-session-memory — write claim fencing", () => {
+  test("a handler that lost the write claim cannot persist a duplicate summary", async () => {
+    const dbPath = join(tmpdir(), `test-summary-fence-${Date.now()}-${Math.random()}.db`);
+    const first = new SessionStore(dbPath);
+    const second = new SessionStore(dbPath);
+    const session = first.createSession("finn", "talk");
+    first.appendTurn(session.id, "user", "old context");
+    const key = `session-summary-key:${session.id}:1`;
+
+    // Two handlers, two processes. The first claims, then stalls past the stale window: by the time
+    // the second one looks, the first claim is older than the stale threshold.
+    expect(first.claimSummaryWrite(key, session.id, 1, "token-a", new Date(0).toISOString())).toBe("claimed");
+    const windowElapsed = new Date(Date.now() + 60_000).toISOString();
+    expect(second.claimSummaryWrite(key, session.id, 1, "token-b", windowElapsed)).toBe("claimed");
+    // Only the new owner may write; the stalled handler's fence renew finds the claim gone.
+    expect(first.renewSummaryWrite(key, "token-a")).toBe(false);
+    expect(second.renewSummaryWrite(key, "token-b")).toBe(true);
+
+    // Once the owner recorded the write, the key is durable: nobody summarizes that turn set again.
+    expect(second.completeSummaryWrite(key, "token-b")).toBe(true);
+    expect(first.claimSummaryWrite(key, session.id, 1, "token-c", new Date(0).toISOString())).toBe("done");
+    first.close();
+    second.close();
+    rmSync(dbPath, { force: true });
+  });
+
+  test("a failed write gives the claim back and a retry can take it", async () => {
+    const dbPath = join(tmpdir(), `test-summary-release-${Date.now()}-${Math.random()}.db`);
+    const store = new SessionStore(dbPath);
+    const session = store.createSession("finn", "talk");
+    store.appendTurn(session.id, "user", "old context");
+    const key = `session-summary-key:${session.id}:1`;
+
+    expect(store.claimSummaryWrite(key, session.id, 1, "token-a", new Date(0).toISOString())).toBe("claimed");
+    // While the claim is live and fresh, another handler must not duplicate the work.
+    expect(store.claimSummaryWrite(key, session.id, 1, "token-b", new Date(0).toISOString())).toBe("busy");
+    store.releaseSummaryWrite(key, "token-a");
+    expect(store.claimSummaryWrite(key, session.id, 1, "token-c", new Date(0).toISOString())).toBe("claimed");
+    store.close();
+    rmSync(dbPath, { force: true });
   });
 });

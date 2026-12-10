@@ -164,6 +164,21 @@ export class SessionStore {
       if (!(error instanceof Error) || !error.message.includes("duplicate column name")) throw error;
     }
 
+    // Exactly one cross-session summary per (session, covered turns) (#631). The rotation claim is a
+    // lease: a rotator paused past the stale window loses it while its end handler keeps running.
+    // This table is the write-boundary fence instead — claimed atomically right before the memory
+    // write, and durable once the write lands, so two handlers cannot persist the same summary.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS session_summary_writes (
+        summary_key  TEXT PRIMARY KEY,
+        session_id   TEXT NOT NULL,
+        last_turn_id INTEGER NOT NULL,
+        claim_token  TEXT,
+        claimed_at   TEXT NOT NULL,
+        state        TEXT NOT NULL DEFAULT 'claiming'
+      )
+    `);
+
     // One durable summary per castle session (rfcclub/anima#127): the earlier conversation that compaction
     // folded away. `version` lets a compaction publish only if no other one published since its snapshot.
     this.db.run(`
@@ -686,6 +701,73 @@ export class SessionStore {
     this.db.run(
       "UPDATE sessions SET rotation_claim = NULL, rotation_claim_at = NULL WHERE id = ? AND rotation_claim = ?",
       [id, token],
+    );
+  }
+
+  /**
+   * Claim the right to write the one cross-session summary of a session's turns through
+   * `lastTurnId` (#631). The rotation lease cannot make this exactly-once: a rotator paused past
+   * the stale window loses its claim while its end handler keeps running, so the write itself is
+   * fenced here, in the session database both handlers share.
+   *
+   * Returns `"done"` when that turn set is already summarized, `"busy"` when another live handler
+   * holds the write, and `"claimed"` when this caller now owns it. A claim older than `staleBefore`
+   * is taken over, so a handler that died before writing cannot block the summary forever.
+   */
+  claimSummaryWrite(
+    summaryKey: string,
+    sessionId: string,
+    lastTurnId: number,
+    token: string,
+    staleBefore: string,
+  ): "claimed" | "done" | "busy" {
+    return this.transaction(() => {
+      const row = this.db
+        .query("SELECT state, claim_token, claimed_at FROM session_summary_writes WHERE summary_key = ?")
+        .get(summaryKey) as { state: string; claim_token: string | null; claimed_at: string } | undefined;
+      if (row?.state === "done") return "done";
+      if (row && row.state === "claiming" && row.claimed_at > staleBefore) return "busy";
+      this.db.run(`
+        INSERT INTO session_summary_writes (summary_key, session_id, last_turn_id, claim_token, claimed_at, state)
+        VALUES (?, ?, ?, ?, ?, 'claiming')
+        ON CONFLICT(summary_key) DO UPDATE SET
+          session_id = excluded.session_id,
+          last_turn_id = excluded.last_turn_id,
+          claim_token = excluded.claim_token,
+          claimed_at = excluded.claimed_at,
+          state = 'claiming'
+      `, [summaryKey, sessionId, lastTurnId, token, new Date().toISOString()]);
+      return "claimed";
+    });
+  }
+
+  /**
+   * Refresh the write claim's liveness stamp and report whether it is still ours (#631). Called
+   * immediately before the memory write: a handler whose claim was taken over while its provider
+   * call ran must not write, or the summary would land twice.
+   */
+  renewSummaryWrite(summaryKey: string, token: string, at = new Date().toISOString()): boolean {
+    const result = this.db.run(
+      "UPDATE session_summary_writes SET claimed_at = ? WHERE summary_key = ? AND claim_token = ? AND state = 'claiming'",
+      [at, summaryKey, token],
+    );
+    return Number(result.changes) === 1;
+  }
+
+  /** Record that the summary was written, so the same turn set is never summarized again. */
+  completeSummaryWrite(summaryKey: string, token: string): boolean {
+    const result = this.db.run(
+      "UPDATE session_summary_writes SET state = 'done' WHERE summary_key = ? AND claim_token = ? AND state = 'claiming'",
+      [summaryKey, token],
+    );
+    return Number(result.changes) === 1;
+  }
+
+  /** Give the write claim back after a failed write, so a retry can persist the summary. */
+  releaseSummaryWrite(summaryKey: string, token: string): void {
+    this.db.run(
+      "DELETE FROM session_summary_writes WHERE summary_key = ? AND claim_token = ? AND state = 'claiming'",
+      [summaryKey, token],
     );
   }
 

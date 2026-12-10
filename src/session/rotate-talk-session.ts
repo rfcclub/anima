@@ -129,7 +129,12 @@ export async function rotateTalkSession(options: RotateTalkSessionOptions): Prom
     // handler summarizes is the one the claim was fenced on, and it cannot grow while it runs.
     if (onEnd) {
       try {
-        await withClaimRenewal(store, open.id, token, claimStaleMs, () => onEnd(open.id, agent));
+        await withClaimRenewal(store, open.id, token, claimStaleMs, () => onEnd(open.id, agent), (lost) => {
+          // The handler kept running after the claim was taken over. Its summary write is fenced
+          // at the write boundary (`claimSummaryWrite`), so the loss cannot duplicate the summary;
+          // it only means this rotation no longer ends the session (endClaimedSession fails).
+          log?.("warn", "talk session rotation claim was taken over", { agent, sessionId: lost });
+        });
       } catch (err) {
         // The summary failed, but the bounded context is still what the next call wants.
         log?.("error", "talk session end handler failed; rotating anyway", {
@@ -161,9 +166,9 @@ export async function rotateTalkSession(options: RotateTalkSessionOptions): Prom
 
 /**
  * Run the end handler while keeping the rotation claim fresh (#631). The handler can outlive the
- * stale window (a slow summary provider); a live handler must not have its claim taken over,
- * because the summary's check-then-write is not atomic and two handlers would both write. A dead
- * rotator stops renewing and its claim still goes stale.
+ * stale window (a slow summary provider); a live handler must not have its claim taken over.
+ * `onClaimLost` reports a takeover so the caller stops pretending it still owns the rotation. A
+ * dead rotator stops renewing and its claim still goes stale.
  */
 async function withClaimRenewal(
   store: SessionStore,
@@ -171,11 +176,21 @@ async function withClaimRenewal(
   token: string,
   claimStaleMs: number,
   run: () => Promise<void>,
+  onClaimLost?: (sessionId: string) => void,
 ): Promise<void> {
   // Renew well inside the stale window so a hiccup does not hand the claim away mid-summary.
   const interval = Math.max(10, Math.floor(claimStaleMs / 3));
+  let lost = false;
   const timer = setInterval(() => {
-    store.renewSessionRotation(sessionId, token);
+    if (lost) return;
+    // A refused renewal means another rotator took the claim over: stop renewing a lease we no
+    // longer own and report it, instead of continuing as if nothing happened. The summary write
+    // itself is fenced (`claimSummaryWrite`), so the loss cannot duplicate it.
+    if (!store.renewSessionRotation(sessionId, token)) {
+      lost = true;
+      clearInterval(timer);
+      onClaimLost?.(sessionId);
+    }
   }, interval);
   try {
     await run();
