@@ -17,6 +17,7 @@ import { chooseReviewers, type ReviewerAssignment, type ReviewerChoice } from ".
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
+import type { IssueClaimPort } from "./issue-claims";
 import { checkRecoveryCheckpoint } from "./recover";
 import { DEFAULT_REVISE_STALL_MS, LEGACY_ALLOWANCE_BLOCK_REASON, LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, REVISE_STALLED_REASON, latestReviseProgressMs, type OutboxEntry, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { TreeRead } from "./stops";
@@ -124,6 +125,8 @@ export interface ReconcilerDeps {
    * so an inbox that was not registered yet when the runtime was built is used once it is (rfcclub/anima#734 review).
    */
   ownerMeshId?: string | (() => string | null | undefined);
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label removal. */
+  issueClaims?: IssueClaimPort;
 }
 
 const DAY_MS = 24 * 3_600_000;
@@ -853,7 +856,7 @@ export class Reconciler {
    * pull request leaves the work blocked; the same block is written once, not on every tick.
    */
   private async settle(work: WorkRecord, pr: PullRequestInfo, eventSeq: number): Promise<void> {
-    const { store, github, config } = this.deps;
+    const { store, github, config, issueClaims } = this.deps;
     const reviews = pr.merged ? await github.reviews(work.repo, work.prNumber!) : [];
     const authorActor = this.requireAuthorActor(work);
     const reviewerLogins = config.reviewers.map((r) => r.login);
@@ -873,11 +876,22 @@ export class Reconciler {
     const decision = pr.merged && laneBlocked && decided.kind === "blocked"
       ? { kind: "accepted" as const, approvals: [] }
       : decided;
+    const alreadySameBlock = decision.kind === "blocked" && work.state === "blocked" && work.blockedReason === decision.reason;
+    let settled = false;
     if (decision.kind === "blocked") {
-      store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha }, decision });
+      settled = store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha }, decision });
     } else if (decision.kind === "accepted") {
-      store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha },
+      settled = store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha },
         decision: { kind: "accepted", approvals: decision.approvals.map((r) => r.id) } });
+    }
+    if (settled && !alreadySameBlock && issueClaims) {
+      try {
+        await issueClaims.releaseIssueClaim({ repo: work.repo, issue: work.issue, author: work.author });
+      } catch (error) {
+        this.log("error", "could not release issue claim after settling pull request", {
+          workId: work.workId, repo: work.repo, issue: work.issue, author: work.author, error: errorText(error),
+        });
+      }
     }
   }
 

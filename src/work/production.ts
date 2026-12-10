@@ -23,6 +23,7 @@ import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./a
 import { createLowAdapter } from "./adapter-low";
 import { createContainerRunner } from "./container-runner";
 import { ghWorkGitHub } from "./gh-adapter";
+import { createGhIssueClaimPort } from "./issue-claims";
 import { createPublisher, type Publisher } from "./publish";
 import { createHostPublish, sandboxedFetchSpawn } from "./publish-host";
 import { createHostCheckpoint } from "./publish-checkpoint-host";
@@ -226,6 +227,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
   const gh = spawnGh();
   const github = ghReader(gh);
   const workGithub = ghWorkGitHub(gh);
+  const issueClaims = createGhIssueClaimPort(gh);
   const meshClient = new MeshJobsClient(input.gatewayUrl, () => input.presence.inbox(config.enqueuer)?.capability ?? null);
   const enqueuer = {
     enqueue: (job: Record<string, unknown>) => meshClient.enqueue(job),
@@ -324,6 +326,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
   log("info", "work loop enabled", { author: config.author, base: config.base, ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
+    issueClaims,
     // The evidence a refused session's budget request carries: the handoff note and the head its agent stopped on.
     budgetEvidence: (work) => budgetEvidenceFromHandoff(store, work),
     ...(input.busyAgents ? { busyAgents: input.busyAgents } : {}),

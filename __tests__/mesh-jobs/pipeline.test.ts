@@ -14,10 +14,12 @@ import {
   notifyRereviews,
   intentRevision,
   issueDigest,
+  issueStillNeedsWork,
   loadPipelineConfig,
   type PipelineConfig,
 } from "../../src/mesh-jobs/pipeline";
 import { issueDigest12 } from "../../src/work/approval";
+import type { IssueClaimPort } from "../../src/work/issue-claims";
 import type { MeshJobsWorkConfig } from "../../src/mesh-jobs/config";
 import { HIGH_PRIORITY, HIGH_PRIORITY_LABEL, hasHighPriority } from "../../src/work/priority";
 import { WorkStore, type WorkRecord } from "../../src/work/store";
@@ -1602,5 +1604,203 @@ describe("orca:high-priority", () => {
       log: () => {},
     });
     expect(enqueued[0]!.priority ?? 0).toBe(0);
+  });
+});
+
+describe("issue claim lifecycle in pipeline (#833)", () => {
+  test("loadPipelineConfig validates staleClaimMs as an integer >= 60000", () => {
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", staleClaimMs: 3_600_000 });
+    expect(loadPipelineConfig(path)!.staleClaimMs).toBe(3_600_000);
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", staleClaimMs: 59_999 });
+    expect(errorOf(() => loadPipelineConfig(path))).toContain("staleClaimMs");
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", staleClaimMs: 60_000.5 });
+    expect(errorOf(() => loadPipelineConfig(path))).toContain("staleClaimMs");
+  });
+
+  test("skips an approved issue claimed by another agent and logs the reason", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const logs = logLines();
+    const count = await dispatchApprovedIssues({
+      config: CONFIG,
+      work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (job) => { enqueued.push(job); return { id: "j1", state: "queued", createdAt: 1_000 }; } },
+      gh: ghList([issue(7, "body", ["orca:approved", "claimed:cleo"])]),
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((entry) => entry.message === "issue dispatch skipped: claimed by another agent")).toBe(true);
+  });
+
+  test("pre-enqueue fresh label check skips when a foreign claimed:* label appeared after snapshot", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const logs = logLines();
+    const count = await dispatchApprovedIssues({
+      config: CONFIG,
+      work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (job) => { enqueued.push(job); return { id: "j1", state: "queued", createdAt: 1_000 }; } },
+      gh: ghList([issue(7, "body", ["orca:approved"])], () => ["orca:approved", "claimed:cleo"]),
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((entry) => entry.message === "issue dispatch skipped: claimed by another agent")).toBe(true);
+  });
+
+  test("own claimed:<author> does not block own queued recovery or issueStillNeedsWork", async () => {
+    const body = "approved body";
+    const digest = issueDigest(body);
+    const store = WorkStore.open(":memory:", { rootBase: dir });
+    try {
+      const created = store.createWork({
+        repo: "rfcclub/anima", issue: 7, approvedDigest: digest, config: loadWorkConfig({ author: "finn" }),
+      }).work;
+      const enqueued: Array<Record<string, any>> = [];
+      let call = 0;
+      const count = await dispatchApprovedIssues({
+        config: CONFIG,
+        work: WORK,
+        store,
+        mesh: {
+          enqueue: async (job) => {
+            enqueued.push(job);
+            call += 1;
+            return { id: `j-${call}`, state: call === 1 ? "expired" : "queued", createdAt: 1_000 };
+          },
+          getJob: async (id) => ({ id, state: "expired", claims: [] } as any),
+        },
+        gh: ghList([issue(7, body, ["orca:approved", "claimed:finn"])]),
+        log: () => {},
+        now: () => 1_000,
+      });
+      expect(count).toBe(1);
+      expect(enqueued[1]!.workRef).toBe(`${created.workId}.${digest}`);
+
+      // issueStillNeedsWork allows own claimed:finn and rejects foreign claimed:cleo.
+      const graphql = (labels: string[]) => async () => JSON.stringify({
+        data: {
+          repository: {
+            issue: {
+              state: "OPEN",
+              body,
+              labels: { nodes: labels.map((name) => ({ name })), pageInfo: { hasNextPage: false } },
+              closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } },
+            },
+          },
+        },
+      });
+      expect(await issueStillNeedsWork(graphql(["orca:approved", "claimed:finn"]), "rfcclub/anima", 7, digest, "orca:approved", undefined, "claimed:finn")).toBe(true);
+      expect(await issueStillNeedsWork(graphql(["orca:approved", "claimed:cleo"]), "rfcclub/anima", 7, digest, "orca:approved", undefined, "claimed:finn")).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("releases stale idle foreign claim and dispatches, or fails closed when still active/unreadable", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const staleChecks: Array<{ claimedLabel: string; staleClaimMs: number }> = [];
+    let liveLabels = ["orca:approved", "claimed:cleo"];
+    const issueClaims: IssueClaimPort = {
+      async claimIssue(input) { return { claimed: true, label: `claimed:${input.author}` }; },
+      async releaseIssueClaim() {},
+      async releaseStaleClaimIfIdle(input) {
+        staleChecks.push({ claimedLabel: input.claimedLabel, staleClaimMs: input.staleClaimMs });
+        liveLabels = ["orca:approved"];
+        return { released: true, reason: "released stale claim after 1h" };
+      },
+    };
+
+    const count = await dispatchApprovedIssues({
+      config: { ...CONFIG, staleClaimMs: 3_600_000 },
+      work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (job) => { enqueued.push(job); return { id: "j1", state: "queued", createdAt: 1_000 }; } },
+      gh: ghList([issue(7, "body", ["orca:approved", "claimed:cleo"])], () => liveLabels),
+      issueClaims,
+      log: () => {},
+      now: () => 1_000,
+    });
+    expect(staleChecks).toEqual([{ claimedLabel: "claimed:cleo", staleClaimMs: 3_600_000 }]);
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(1);
+
+    // Fail closed when stale claim check throws.
+    const enqueued2: Array<Record<string, any>> = [];
+    const logs = logLines();
+    const count2 = await dispatchApprovedIssues({
+      config: CONFIG,
+      work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (job) => { enqueued2.push(job); return { id: "j2", state: "queued", createdAt: 1_000 }; } },
+      gh: ghList([issue(7, "body", ["orca:approved", "claimed:cleo"])]),
+      issueClaims: {
+        ...issueClaims,
+        async releaseStaleClaimIfIdle() { throw new Error("gh failed"); },
+      },
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+    expect(count2).toBe(0);
+    expect(enqueued2).toHaveLength(0);
+    expect(logs.some((entry) => entry.message === "issue dispatch skipped: claimed by another agent")).toBe(true);
+  });
+
+  test("releases own claim when superseding or expiring an unstarted work", async () => {
+    const store = WorkStore.open(":memory:", { rootBase: dir });
+    try {
+      const released: Array<{ repo: string; issue: number; author: string }> = [];
+      const issueClaims: IssueClaimPort = {
+        async claimIssue(input) { return { claimed: true, label: `claimed:${input.author}` }; },
+        async releaseIssueClaim(input) { released.push({ repo: input.repo, issue: input.issue, author: input.author }); },
+        async releaseStaleClaimIfIdle() { return { released: false, reason: "not stale" }; },
+      };
+
+      // 1) Superseded unstarted work (issue body edited) releases old work's claim.
+      const oldWork = store.createWork({
+        repo: "rfcclub/anima", issue: 7, approvedDigest: issueDigest("old body"), config: loadWorkConfig({ author: "finn" }),
+      }).work;
+      await dispatchApprovedIssues({
+        config: CONFIG,
+        work: WORK,
+        store,
+        mesh: { enqueue: async () => ({ id: "j-new", state: "queued", createdAt: 1_000 }) },
+        gh: ghList([issue(7, "new body", ["orca:approved"])]),
+        issueClaims,
+        log: () => {},
+        now: () => 1_000,
+      });
+      expect(store.getWork(oldWork.workId)!.state).toBe("blocked");
+      expect(released).toEqual([{ repo: "rfcclub/anima", issue: 7, author: "finn" }]);
+
+      // 2) Expired unstarted work past maxStartRedispatch releases own claim.
+      const expiredBody = "expired body";
+      const expiredWork = store.createWork({
+        repo: "rfcclub/anima", issue: 8, approvedDigest: issueDigest(expiredBody), config: loadWorkConfig({ author: "finn" }),
+      }).work;
+      await dispatchApprovedIssues({
+        config: { ...CONFIG, maxStartRedispatch: 0 },
+        work: WORK,
+        store,
+        mesh: {
+          enqueue: async () => ({ id: "j-exp", state: "expired", createdAt: 1_000 }),
+          getJob: async () => ({ id: "j-exp", state: "expired", claims: [] } as any),
+        },
+        gh: ghList([issue(8, expiredBody, ["orca:approved", "claimed:finn"])]),
+        issueClaims,
+        log: () => {},
+        now: () => 1_000,
+      });
+      expect(store.getWork(expiredWork.workId)!.state).toBe("blocked");
+      expect(released).toEqual([
+        { repo: "rfcclub/anima", issue: 7, author: "finn" },
+        { repo: "rfcclub/anima", issue: 8, author: "finn" },
+      ]);
+    } finally {
+      store.close();
+    }
   });
 });
