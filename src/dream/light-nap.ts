@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { lstat, mkdir, open, readFile, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, readFile, unlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 const BEAM_KEYWORDS = ["insight", "learned", "discovered", "realized", "pattern"];
@@ -60,19 +60,6 @@ export async function appendBeamEntries(roomDir: string, beams: BeamEntry[]): Pr
  */
 const beamFileLocks = new Map<string, Promise<unknown>>();
 
-/**
- * Serialize one beam file's read-modify-write, in this process and across processes (#631).
- *
- * The in-process chain is not enough: `anima talk`, the pulse and the server can each end a
- * session for the same agent at once, and two processes appending to one date file would drop one
- * side's beams. So the whole append also holds an exclusive lock file next to the beam file; a
- * holder that dies leaves the lock behind, and a lock older than {@link BEAM_LOCK_STALE_MS} is
- * broken so a crash cannot wedge the file forever.
- */
-const BEAM_LOCK_STALE_MS = 2 * 60 * 1000;
-const BEAM_LOCK_RETRY_MS = 25;
-const BEAM_LOCK_WAIT_MS = 30 * 1000;
-
 async function withBeamFileLock<T>(filePath: string, run: () => Promise<T>): Promise<T> {
   const previous = beamFileLocks.get(filePath) ?? Promise.resolve();
   // The queued promise is what the map holds, so the delete below can find it again.
@@ -85,37 +72,151 @@ async function withBeamFileLock<T>(filePath: string, run: () => Promise<T>): Pro
   }
 }
 
-async function withBeamFileLockFile<T>(filePath: string, run: () => Promise<T>): Promise<T> {
-  await mkdir(dirname(filePath), { recursive: true });
-  const lockPath = `${filePath}.lock`;
-  const deadline = Date.now() + BEAM_LOCK_WAIT_MS;
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
-  while (!handle) {
-    try {
-      handle = await open(lockPath, "wx");
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      // A lock older than the stale window belongs to a process that died mid-append.
-      try {
-        const stat = await lstat(lockPath);
-        if (Date.now() - stat.mtimeMs > BEAM_LOCK_STALE_MS) {
-          await unlink(lockPath).catch(() => {});
-          continue;
-        }
-      } catch {
-        continue; // released between the failed create and the stat
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`timed out waiting for beam file lock: ${lockPath}`);
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, BEAM_LOCK_RETRY_MS));
+/**
+ * How long a holder may go without a heartbeat before its lock is considered abandoned, and how
+ * long a waiter tries before giving up. Exported so a test can drive the protocol with short
+ * timings instead of the production windows.
+ */
+export interface BeamLockTiming {
+  staleMs?: number;
+  waitMs?: number;
+  retryMs?: number;
+  heartbeatMs?: number;
+}
+
+/** A held beam-file lock: `release` is owner-checked, so it can never remove a peer's lock. */
+export interface BeamFileLock {
+  release: () => Promise<void>;
+}
+
+interface BeamLockOwner {
+  token: string;
+  pid: number;
+}
+
+const BEAM_LOCK_STALE_MS = 2 * 60 * 1000;
+const BEAM_LOCK_RETRY_MS = 25;
+const BEAM_LOCK_WAIT_MS = 30 * 1000;
+const BEAM_LOCK_HEARTBEAT_MS = 20 * 1000;
+
+/** The owner recorded in a lock file, or undefined for one this protocol did not write. */
+function readBeamLockOwner(raw: string): BeamLockOwner | undefined {
+  try {
+    const parsed = JSON.parse(raw) as Partial<BeamLockOwner>;
+    if (typeof parsed.token === "string" && typeof parsed.pid === "number") {
+      return { token: parsed.token, pid: parsed.pid };
     }
+  } catch {
+    // An empty or half-written file is not a live owner of this protocol.
   }
+  return undefined;
+}
+
+/** Whether `pid` still names a running process on this host. EPERM means it exists but is not ours. */
+function isProcessAlive(pid: number): boolean {
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Acquire a beam file's exclusive lock across processes (#631).
+ *
+ * The holder writes owner metadata (a random token and its pid) into the lock file and refreshes
+ * the file's mtime while it works. A waiter only ever breaks a lock whose owner is *provably gone*:
+ * the file must be older than `staleMs` **and** its recorded pid must no longer be running. A live
+ * process paused past the stale window keeps its pid, so its lock is never taken over — a fixed
+ * mtime age alone would let a stalled holder be evicted and then have it delete the new owner's
+ * lock on resume (#631 review). Release is owner-checked: it unlinks the lock only while the token
+ * in the file is still ours.
+ */
+export async function acquireBeamFileLock(
+  lockPath: string,
+  timing: BeamLockTiming = {},
+): Promise<BeamFileLock> {
+  const staleMs = timing.staleMs ?? BEAM_LOCK_STALE_MS;
+  const waitMs = timing.waitMs ?? BEAM_LOCK_WAIT_MS;
+  const retryMs = timing.retryMs ?? BEAM_LOCK_RETRY_MS;
+  const heartbeatMs = timing.heartbeatMs ?? BEAM_LOCK_HEARTBEAT_MS;
+  // The token only needs to be unique among holders of this one lock file, not unpredictable, so
+  // it is minted here without a new crypto call site (#631 review, crypto inventory).
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const owner: BeamLockOwner = { token, pid: process.pid };
+  const payload = JSON.stringify(owner);
+
+  await mkdir(dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + waitMs;
+  while (true) {
+    // `link` publishes a fully written candidate atomically: a waiter can never read a half-written
+    // lock and mistake it for a dead owner.
+    const candidate = `${lockPath}.${token}`;
+    await writeFile(candidate, payload, "utf-8");
+    try {
+      await link(candidate, lockPath);
+      break;
+    } catch (err) {
+      await unlink(candidate).catch(() => {});
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    // Someone holds the lock. Reclaim it only if its owner is gone, not merely slow.
+    try {
+      const [raw, stat] = await Promise.all([readFile(lockPath, "utf-8"), lstat(lockPath)]);
+      const current = readBeamLockOwner(raw);
+      const stale = Date.now() - stat.mtimeMs > staleMs;
+      const abandoned = current ? !isProcessAlive(current.pid) : stale;
+      if (stale && abandoned) {
+        await unlink(lockPath).catch(() => {});
+        continue;
+      }
+    } catch {
+      continue; // released between the failed link and the inspection
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`timed out waiting for beam file lock: ${lockPath}`);
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, retryMs));
+  }
+
+  // Keep the lock fresh while we work, so a waiter sees a live holder rather than a stale file.
+  const heartbeat = setInterval(() => {
+    void readFile(lockPath, "utf-8")
+      .then((raw) => {
+        if (readBeamLockOwner(raw)?.token !== token) return; // no longer ours: stop touching it
+        const now = new Date();
+        return utimes(lockPath, now, now);
+      })
+      .catch(() => {});
+  }, heartbeatMs);
+  heartbeat.unref?.();
+
+  let released = false;
+  return {
+    release: async () => {
+      if (released) return;
+      released = true;
+      clearInterval(heartbeat);
+      // Owner-checked: a peer that took over a lock we had lost is never deleted by our release.
+      try {
+        const raw = await readFile(lockPath, "utf-8");
+        if (readBeamLockOwner(raw)?.token !== token) return;
+      } catch {
+        return;
+      }
+      await unlink(lockPath).catch(() => {});
+    },
+  };
+}
+
+async function withBeamFileLockFile<T>(filePath: string, run: () => Promise<T>): Promise<T> {
+  const lock = await acquireBeamFileLock(`${filePath}.lock`);
   try {
     return await run();
   } finally {
-    await handle.close().catch(() => {});
-    await unlink(lockPath).catch(() => {});
+    await lock.release();
   }
 }
 
