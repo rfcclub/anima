@@ -185,6 +185,8 @@ The `ModeRouter` resolves `type@model` references from room config `modeMap` ent
 | `ANIMA_UI_ENABLED` | Set to `"true"` to start the Agent Town Web UI alongside the server |
 | `ANIMA_UI_HOST` | Address the Web UI binds to (default `127.0.0.1`; `0.0.0.0` exposes it to the network and trusts network clients, it is not authentication) |
 | `ANIMA_UI_ALLOWED_ORIGINS` | Comma-separated origins (for example `http://host.example.com:3000`) that may call the Web UI API besides loopback; also the trusted `Host` names |
+| `ANIMA_CORE_HOST` | Address the core API binds to (default `127.0.0.1`; any other value exposes it to the network and trusts network clients, it is not authentication) |
+| `ANIMA_CORE_ALLOWED_ORIGINS` | Comma-separated origins (for example `https://core.example.com`) that may call the core API besides loopback; also the trusted `Host` names |
 | `PORT` | HTTP server port (default: `3700`) |
 | `ANIMA_TELEGRAM_BOT_TOKEN` | Telegram bot token from @BotFather |
 | `ANIMA_TELEGRAM_WEBHOOK_SECRET` | Secret token for webhook validation |
