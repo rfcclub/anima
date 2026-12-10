@@ -66,6 +66,35 @@ ANIMA_TELEGRAM_WEBHOOK_SECRET=my-secret
 ANIMA_TELEGRAM_WEBHOOK_URL=https://example.trycloudflare.com
 ```
 
+### Core HTTP binding and trusted hosts
+
+The core server (port `3700`) binds to `127.0.0.1` by default. Local callers —
+deploy health checks, the CLI and identity-runtime — keep working with no
+configuration because they send no `Origin`. Every route is refused for an
+untrusted `Host` and for a cross-origin browser mutation before dispatch.
+
+| Variable | Purpose |
+|----------|---------|
+| `ANIMA_CORE_HOST` | Address the core API binds to (default `127.0.0.1`; any other value exposes it to the network) |
+| `ANIMA_CORE_ALLOWED_ORIGINS` | Comma-separated origins (for example `https://core.example.com`) that may call the core API besides loopback; also the trusted `Host` names for a reverse proxy or tunnel |
+
+Exposing the core server trusts that network. A trusted `Host` only proves the
+request arrived through an address you configured; the Host/Origin guard is
+not client authentication and not bearer authentication. Restrict remote access
+with a firewall or an authenticated reverse proxy. Telegram polling needs no
+inbound path.
+
+Telegram webhook mode stays supported, but a public tunnel must not expose the
+whole core API. Only `POST /webhook/telegram` may be forwarded from the public
+endpoint; configure the proxy or tunnel to reject every other method and path,
+so `/ai/v1/*`, `/dream`, `/internal/continuity/*` and the rest stay on the private
+listener. Point the proxy at a core server bound to `ANIMA_CORE_HOST` and add
+the tunnel host to `ANIMA_CORE_ALLOWED_ORIGINS` so the forwarded `Host` is
+trusted; the webhook's secret token check is unchanged and still answers 401
+without it. That secret protects only the webhook handler, so authenticate and
+rate-limit the public endpoint at the proxy (or with a token on any route you
+expose) too.
+
 ## Logging
 
 ANIMA uses structured JSON logging. Every log line is a JSON object:
