@@ -164,10 +164,12 @@ export class SessionStore {
       if (!(error instanceof Error) || !error.message.includes("duplicate column name")) throw error;
     }
 
-    // Exactly one cross-session summary per (session, covered turns) (#631). The rotation claim is a
-    // lease: a rotator paused past the stale window loses it while its end handler keeps running.
-    // This table is the write-boundary fence instead — claimed atomically right before the memory
-    // write, and durable once the write lands, so two handlers cannot persist the same summary.
+    // Exactly one durable effect per (session, covered turns) (#631): the cross-session summary and
+    // the LightNap beam pass. The rotation claim is a lease: a rotator paused past the stale window
+    // loses it while its end handler keeps running. This table is the write-boundary fence instead —
+    // claimed atomically right before each effect, and durable once it lands, so two handlers cannot
+    // persist the same summary or append the same beams. Each effect uses its own key, so a crash
+    // between them retries the one that did not land.
     this.db.run(`
       CREATE TABLE IF NOT EXISTS session_summary_writes (
         summary_key  TEXT PRIMARY KEY,

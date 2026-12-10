@@ -19,15 +19,30 @@ import type { SessionTurn } from "./types";
 import { LightNap } from "../dream/light-nap";
 
 /**
+ * Outcome of one session end (#631).
+ *
+ * `"complete"` means every side effect of the end landed (or is durably owned by a live peer), so
+ * the caller may end the session. `"incomplete"` means the continuity summary is not written yet
+ * and still belongs to someone else: the caller must leave the session open, because ending it
+ * would drop a conversation whose memory was never persisted and no later rotation would revisit
+ * it.
+ */
+export type SessionEndResult = "complete" | "incomplete";
+
+/**
  * Build a session-end handler for an agent with cross-session memory enabled.
  *
- * Returns an async function suitable for SessionManagerOptions.onEnd.
- * Fetches the session's turns from the SessionStore and writes a summary
- * via writeSessionSummary. When `roomDir` is given, also runs LightNap over
- * the same turns — Town/Castle chat (`SessionManager`) had no beam-writing
- * path at all until this (only Telegram's `SessionLifecycle.onClose` wrote
- * beams), so DeepDream/LucidDream never saw anything from a Town/Castle
- * conversation. (requirement: LightNap applies to Town/Castle too)
+ * Returns an async function suitable for SessionManagerOptions.onEnd. It fetches the session's
+ * turns from the SessionStore and writes a summary via writeSessionSummary. When `roomDir` is
+ * given, also runs LightNap over the same turns — Town/Castle chat (`SessionManager`) had no
+ * beam-writing path at all until this (only Telegram's `SessionLifecycle.onClose` wrote beams), so
+ * DeepDream/LucidDream never saw anything from a Town/Castle conversation. (requirement: LightNap
+ * applies to Town/Castle too)
+ *
+ * A summary that could not be written throws (so a caller that ends the session anyway — a /new
+ * ending a conversation on request — reports it), and one whose turn set is still owned by a live
+ * peer returns `"incomplete"` (the owner is writing it, so ending the session now would race the
+ * write instead of waiting for it). A rotation treats both as "keep the session".
  */
 export function buildSessionEndHandler(
   memoryStore: AgentMemoryStore,
@@ -35,29 +50,76 @@ export function buildSessionEndHandler(
   sessionStore: SessionStore,
   model?: string,
   roomDir?: string,
-): (sessionId: string, agentName: string) => Promise<void> {
-  return async (sessionId: string, agentName: string): Promise<void> => {
-    try {
-      const turns = sessionStore.getTurns(sessionId);
-      if (turns.length === 0) {
-        console.log(`[cross-session-memory] session ${sessionId} has no turns, skipping summary`);
-        return;
-      }
-      // The session store is the write-boundary fence: it owns the claim that makes the summary
-      // land exactly once even when two processes summarize the same turn set (#631).
-      const wrote = await writeSessionSummary(memoryStore, provider, sessionId, turns, model, sessionStore);
-      // LightNap is the handler's other side effect, over the same turns. Gate it on this handler
-      // actually owning the write: a second handler for an already-summarized turn set (a
-      // stale-claim takeover, or the same session ended twice) must not append the beams again
-      // (#631). `appendBeamEntries` also dedupes by (session, timestamp, content) as a second net,
-      // since the beam files are shared across sessions.
-      if (roomDir && wrote) {
-        await lightNapFromTurns(roomDir, agentName, sessionId, turns);
-      }
-    } catch (err) {
-      console.error(`[cross-session-memory] handler failed for ${agentName}:`, err);
+  summaryOptions?: WriteSessionSummaryOptions,
+): (sessionId: string, agentName: string) => Promise<SessionEndResult> {
+  return async (sessionId: string, agentName: string): Promise<SessionEndResult> => {
+    const turns = sessionStore.getTurns(sessionId);
+    if (turns.length === 0) {
+      console.log(`[cross-session-memory] session ${sessionId} has no turns, skipping summary`);
+      return "complete";
     }
+    // The session store is the write-boundary fence: it owns the claim that makes the summary
+    // land exactly once even when two processes summarize the same turn set (#631).
+    const outcome = await writeSessionSummary(memoryStore, provider, sessionId, turns, model, sessionStore, summaryOptions);
+    if (outcome === "unresolved") {
+      // Another live handler owns this turn set's summary. Ending the session now would let a
+      // rotation close it before that summary lands, and nothing would revisit it (#631 review).
+      console.log(`[cross-session-memory] summary for session ${sessionId} is still owned elsewhere; not done`);
+      return "incomplete";
+    }
+    // LightNap is the handler's other side effect, over the same turns. It has its own durable
+    // completion state keyed on the same turn set, so it runs even when an earlier handler already
+    // wrote the summary: a crash between the summary and the beams must not skip the beams forever
+    // (#631 review). Two handlers on one turn set still leave one beam set, because the effect is
+    // claimed at the beam write and `appendBeamEntries` dedupes by (session, timestamp, content)
+    // as a second net.
+    if (roomDir) {
+      await lightNapOnce(roomDir, agentName, sessionId, turns, sessionStore);
+    }
+    return "complete";
   };
+}
+
+/**
+ * Run LightNap for one session-end turn set exactly once, with its own durable completion state
+ * (#631). Keyed on the turn set rather than on whether this invocation wrote the summary, so a
+ * handler that starts after a crash between the summary write and the beams still writes the
+ * beams: the summary key being `done` no longer implies the light nap happened.
+ */
+async function lightNapOnce(
+  roomDir: string,
+  agentName: string,
+  sessionId: string,
+  turns: TurnRecord[],
+  claimStore?: SessionStore,
+  claimStaleMs = DEFAULT_SUMMARY_CLAIM_STALE_MS,
+  claimWaitMs = DEFAULT_SUMMARY_CLAIM_WAIT_MS,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+): Promise<void> {
+  if (!claimStore) {
+    await lightNapFromTurns(roomDir, agentName, sessionId, turns);
+    return;
+  }
+  const lastTurnId = turns[turns.length - 1]!.id;
+  const effectKey = sessionBeamsKey(sessionId, lastTurnId);
+  const token = randomUUID();
+  const claim = claimWriteClaimed(claimStore, effectKey, sessionId, lastTurnId, token, claimStaleMs);
+  if (claim === "done") return;
+  if (claim === "busy") {
+    // A live handler owns the beams for this turn set. Wait for it; if it died, its claim goes
+    // stale and this handler writes them instead of leaving the beams to nobody.
+    const resolved = await waitForSummaryClaim(
+      claimStore, effectKey, sessionId, lastTurnId, token, claimStaleMs, claimWaitMs, sleep,
+    );
+    if (resolved !== "claimed") return;
+  }
+  try {
+    await lightNapFromTurns(roomDir, agentName, sessionId, turns);
+  } catch (err) {
+    claimStore.releaseSummaryWrite(effectKey, token);
+    throw err;
+  }
+  claimStore.completeSummaryWrite(effectKey, token);
 }
 
 /**
@@ -104,20 +166,37 @@ export interface WriteSessionSummaryOptions {
 }
 
 /**
- * Generate a continuity summary from session turns and persist it, returning whether this call
- * wrote it.
+ * What {@link writeSessionSummary} did with the turn set (#631):
+ *
+ * - `"wrote"`: this call persisted the summary.
+ * - `"already"`: the turn set was already summarized (or holds nothing to summarize).
+ * - `"unresolved"`: a live peer still owns the write after the bounded wait, or this call lost the
+ *   claim while it ran. Nothing was persisted *by this call*, and the caller must not treat the
+ *   turn set as summarized: ending the session now could drop the conversation's memory.
+ */
+export type SummaryWriteOutcome = "wrote" | "already" | "unresolved";
+
+/**
+ * Generate a continuity summary from session turns and persist it.
  *
  * At most one durable summary per (session, covered turns) (#631). Rotation claims the session
  * before it summarizes, but that claim is only a lease: a rotator paused past the stale window
  * loses it while its end handler keeps running. So the *write* is fenced too, in the session
  * database both handlers share: `claimStore.claimSummaryWrite` decides who may summarize the turn
- * set, and a handler whose claim was taken over while its provider call ran skips its write
- * instead of duplicating the summary. Without a claim store the handler falls back to the memory
- * store's tag lookup, which is best-effort.
+ * set, the claim is renewed for as long as this call works — through the provider call *and* the
+ * memory write, so a slow `remember` cannot be taken over mid-write — and a handler whose claim was
+ * taken over renews false and reports `"unresolved"` instead of pretending it wrote. Without a
+ * claim store the handler falls back to the memory store's tag lookup, which is best-effort.
+ *
+ * The write is also idempotent by key at the destination: before writing, the summary's own
+ * idempotency tag is looked up, so a takeover that raced an in-flight write does not duplicate the
+ * entry in a store that supports `findByTag`.
  *
  * A handler that finds the write claimed by a live peer waits for that peer's outcome instead of
  * dropping the summary: if the peer dies before writing, its claim goes stale, this caller takes
- * it over, and the summary is not lost.
+ * it over, and the summary is not lost. If the peer is still working when the wait runs out the
+ * result is `"unresolved"`, not a silent success — the caller keeps the session open so the
+ * summary can still land.
  */
 export async function writeSessionSummary(
   memoryStore: AgentMemoryStore,
@@ -127,8 +206,8 @@ export async function writeSessionSummary(
   model?: string,
   claimStore?: SessionStore,
   options: WriteSessionSummaryOptions = {},
-): Promise<boolean> {
-  if (turns.length === 0) return false;
+): Promise<SummaryWriteOutcome> {
+  if (turns.length === 0) return "already";
 
   const claimStaleMs = options.claimStaleMs ?? DEFAULT_SUMMARY_CLAIM_STALE_MS;
   const claimWaitMs = options.claimWaitMs ?? DEFAULT_SUMMARY_CLAIM_WAIT_MS;
@@ -147,7 +226,7 @@ export async function writeSessionSummary(
     const claim = claimWriteClaimed(claimStore, idempotencyKey, sessionId, lastTurnId, claimToken, claimStaleMs);
     if (claim === "done") {
       console.log(`[cross-session-memory] summary already written for session ${sessionId}`);
-      return false;
+      return "already";
     }
     if (claim === "busy") {
       // A live handler owns this exact turn set. Wait for it rather than returning: at-most-once
@@ -157,16 +236,18 @@ export async function writeSessionSummary(
       );
       if (resolved === "done") {
         console.log(`[cross-session-memory] summary already written elsewhere for session ${sessionId}`);
-        return false;
+        return "already";
       }
       if (resolved !== "claimed") {
+        // The owner is alive and still working. Report it as unfinished so a rotation keeps the
+        // session: returning `"already"` here would close a session whose summary never landed.
         console.log(`[cross-session-memory] summary for session ${sessionId} is still being written elsewhere`);
-        return false;
+        return "unresolved";
       }
     }
   } else if (await memoryStore.findByTag?.(idempotencyKey)) {
     console.log(`[cross-session-memory] summary already written for session ${sessionId}`);
-    return false;
+    return "already";
   }
 
   const sessionTurns: SessionTurn[] = turns.map((t) => ({
@@ -183,9 +264,9 @@ export async function writeSessionSummary(
     model,
   });
 
-  // The write claim is a lease too: a provider call slower than the stale window must not let a
-  // second handler take the claim and pay for the same summary again, so it is renewed while
-  // summarizing, exactly like the rotation lease.
+  // The write claim is a lease too: work slower than the stale window — the provider call *or* the
+  // memory write — must not let a second handler take the claim and pay for the same summary
+  // again, so the heartbeat stays on until the write has landed (#631 review).
   let lostClaim = false;
   const renewInterval = Math.max(10, Math.floor(claimStaleMs / 3));
   const renewTimer = claimStore && claimToken
@@ -198,30 +279,32 @@ export async function writeSessionSummary(
     }, renewInterval)
     : undefined;
 
-  let summary;
-  try {
-    summary = await compactor.summarize(sessionTurns);
-  } catch (err) {
-    if (renewTimer) clearInterval(renewTimer);
+  const releaseClaim = () => {
     if (claimStore && claimToken) claimStore.releaseSummaryWrite(idempotencyKey, claimToken);
-    throw err;
-  } finally {
-    if (renewTimer) clearInterval(renewTimer);
-  }
-  if (!summary) {
-    if (claimStore && claimToken) claimStore.releaseSummaryWrite(idempotencyKey, claimToken);
-    return false;
-  }
+  };
 
-  if (claimStore && claimToken && !claimStore.renewSummaryWrite(idempotencyKey, claimToken)) {
-    // The claim went stale and another handler took it over while this one was summarizing. The
-    // new owner writes the summary; writing it here too would duplicate it.
-    console.log(`[cross-session-memory] summary claim for session ${sessionId} was taken over; skipping write`);
-    return false;
-  }
-
-  const dateRange = summary.dateRange;
   try {
+    const summary = await compactor.summarize(sessionTurns);
+    if (!summary) {
+      releaseClaim();
+      return "already";
+    }
+
+    if (claimStore && claimToken && (lostClaim || !claimStore.renewSummaryWrite(idempotencyKey, claimToken))) {
+      // The claim went stale and another handler took it over while this one was summarizing. The
+      // new owner writes the summary; writing it here too would duplicate it.
+      console.log(`[cross-session-memory] summary claim for session ${sessionId} was taken over; skipping write`);
+      return "unresolved";
+    }
+
+    // Idempotent by key at the destination: a takeover that raced a slow write may have persisted
+    // this turn set already, and `findByTag` is the only dedupe a store offers.
+    if (await memoryStore.findByTag?.(idempotencyKey)) {
+      console.log(`[cross-session-memory] summary already present for session ${sessionId}`);
+      if (claimStore && claimToken) claimStore.completeSummaryWrite(idempotencyKey, claimToken);
+      return "already";
+    }
+
     await memoryStore.remember({
       content: summary.summary,
       scope: "observation",
@@ -231,18 +314,21 @@ export async function writeSessionSummary(
       metadata: {
         turnCount: summary.turnCount,
         sessionId,
-        dateRange,
+        dateRange: summary.dateRange,
       },
     });
-  } catch (err) {
-    // The turn set was not summarized after all: give the claim back so a retry can persist it.
-    if (claimStore && claimToken) claimStore.releaseSummaryWrite(idempotencyKey, claimToken);
-    throw err;
-  }
-  if (claimStore && claimToken) claimStore.completeSummaryWrite(idempotencyKey, claimToken);
+    if (claimStore && claimToken) claimStore.completeSummaryWrite(idempotencyKey, claimToken);
 
-  console.log(`[cross-session-memory] summary written for session ${sessionId} (${summary.turnCount} turns)`);
-  return true;
+    console.log(`[cross-session-memory] summary written for session ${sessionId} (${summary.turnCount} turns)`);
+    return "wrote";
+  } catch (err) {
+    // The turn set was not summarized after all: give the claim back so a retry can persist it,
+    // and let the failure reach the caller so it does not end the session without continuity.
+    releaseClaim();
+    throw err;
+  } finally {
+    if (renewTimer) clearInterval(renewTimer);
+  }
 }
 
 /** Claim the write of one turn set's summary, treating a claim older than `claimStaleMs` as dead. */
@@ -290,6 +376,15 @@ async function waitForSummaryClaim(
  */
 export function sessionSummaryKey(sessionId: string, lastTurnId: number): string {
   return `session-summary-key:${sessionId}:${lastTurnId}`;
+}
+
+/**
+ * The key of the LightNap beam pass over the same turn set (#631). A separate key from the summary:
+ * the beams have their own completion state so a crash between the two side effects does not skip
+ * the beams forever.
+ */
+export function sessionBeamsKey(sessionId: string, lastTurnId: number): string {
+  return `session-beams-key:${sessionId}:${lastTurnId}`;
 }
 
 /**

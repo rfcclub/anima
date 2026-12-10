@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import type { AgentMemoryStore, AgentMemoryEntry } from "../../src/memory/contract";
 import type { TurnRecord } from "../../src/memory/session-store";
 import { parseBeamEntries } from "../../src/dream/light-nap";
-import { lightNapFromTurns, writeSessionSummary } from "../../src/session/cross-session-memory";
+import { buildSessionEndHandler, lightNapFromTurns, sessionSummaryKey, writeSessionSummary } from "../../src/session/cross-session-memory";
 import { SessionStore } from "../../src/memory/session-store";
 
 function makeTurn(overrides: Partial<TurnRecord> = {}): TurnRecord {
@@ -390,9 +390,19 @@ describe("cross-session-memory — end handler is exactly-once end to end", () =
       },
     } as any;
 
-    await writeSessionSummary(memoryStore, provider, session.id, turns, undefined, second, { claimWaitMs: 50 });
+    // The wait ran out with the owner still alive: the outcome must say "unresolved", not
+    // "already". A caller that reads it as success would end the session with no summary (#631
+    // review).
+    const outcome = await writeSessionSummary(memoryStore, provider, session.id, turns, undefined, second, { claimWaitMs: 50 });
+    expect(outcome).toBe("unresolved");
     expect(written).toHaveLength(0);
     expect(providerCalls).toBe(0);
+
+    // The end handler propagates that as "incomplete", so a rotation keeps the session open
+    // instead of closing a conversation whose summary never landed.
+    const handler = buildSessionEndHandler(memoryStore, provider, second, undefined, undefined, { claimWaitMs: 50 });
+    await expect(handler(session.id, "finn")).resolves.toBe("incomplete");
+    expect(written).toHaveLength(0);
     cleanup();
   });
 
@@ -422,6 +432,120 @@ describe("cross-session-memory — end handler is exactly-once end to end", () =
 
     expect(providerCalls).toBe(1);
     expect(written).toHaveLength(1);
+    cleanup();
+  });
+
+  test("the write claim stays live across a slow remember so the summary lands once", async () => {
+    const { first, second, session, written, memoryStore, cleanup } = setup();
+    const turns = first.getTurns(session.id);
+    let providerCalls = 0;
+    const gated = {
+      remember: async (entry: { tags?: string[] }) => {
+        // Slower than the stale window: without a live heartbeat a peer could take the claim over
+        // while this write is still in flight and persist the same summary a second time.
+        await new Promise((r) => setTimeout(r, 250));
+        written.push(entry);
+        return { id: String(written.length), createdAt: new Date().toISOString(), ...entry } as any;
+      },
+      recall: async () => [],
+      bootstrap: async () => [],
+    } as any;
+    const provider = {
+      name: "fake",
+      query: async () => {
+        providerCalls++;
+        return { message: { role: "assistant" as const, content: "summary" } };
+      },
+    } as any;
+
+    const owner = writeSessionSummary(gated, provider, session.id, turns, undefined, first, {
+      claimStaleMs: 90,
+      claimWaitMs: 5000,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    const other = writeSessionSummary(memoryStore, provider, session.id, turns, undefined, second, {
+      claimStaleMs: 90,
+      claimWaitMs: 5000,
+    });
+    const [owners, others] = await Promise.all([owner, other]);
+
+    expect(owners).toBe("wrote");
+    expect(others).toBe("already");
+    expect(providerCalls).toBe(1);
+    expect(written).toHaveLength(1);
+    cleanup();
+  });
+});
+
+// ── The beam pass has its own completion state, independent of the summary (#631) ─────────────
+//
+// LightNap used to run only on the handler that *wrote* the summary. A crash between the summary
+// write and the beams left the summary key `done`, so every later handler returned early and the
+// beams were skipped forever. The effect is now tracked under its own key.
+
+describe("cross-session-memory — the beam pass retries after a summary-only crash", () => {
+  function setup() {
+    const dbPath = join(tmpdir(), `test-summary-beams-${Date.now()}-${Math.random()}.db`);
+    const roomDir = mkdtempSync(join(tmpdir(), "anima-summary-beams-"));
+    const first = new SessionStore(dbPath);
+    const second = new SessionStore(dbPath);
+    const session = first.createSession("finn", "talk");
+    first.appendTurn(session.id, "user", "nothing notable here");
+    first.appendTurn(session.id, "assistant", "I realized the pacing lever is the harness.");
+    const written: Array<{ tags?: string[] }> = [];
+    const memoryStore = {
+      remember: async (entry: { tags?: string[] }) => {
+        written.push(entry);
+        return { id: String(written.length), createdAt: new Date().toISOString(), ...entry } as any;
+      },
+      recall: async () => [],
+      bootstrap: async () => [],
+    } as any;
+    const beams = () => {
+      const filePath = join(roomDir, "staging", "beams", `${first.getTurns(session.id)[0]!.ts.slice(0, 10)}.md`);
+      return existsSync(filePath) ? parseBeamEntries(readFileSync(filePath, "utf-8")) : [];
+    };
+    const cleanup = () => {
+      first.close();
+      second.close();
+      rmSync(dbPath, { force: true });
+      rmSync(roomDir, { recursive: true, force: true });
+    };
+    return { first, second, session, written, memoryStore, beams, roomDir, cleanup };
+  }
+
+  test("a handler after a summary-only crash still writes the beams", async () => {
+    const { first, session, written, memoryStore, beams, roomDir, cleanup } = setup();
+    const turns = first.getTurns(session.id);
+    const key = sessionSummaryKey(session.id, turns[turns.length - 1]!.id);
+    // A previous handler wrote the summary and then the process died before LightNap ran: its
+    // summary key is durable, its beam effect is not.
+    expect(first.claimSummaryWrite(key, session.id, turns[turns.length - 1]!.id, "dead", new Date(0).toISOString())).toBe("claimed");
+    expect(first.completeSummaryWrite(key, "dead")).toBe(true);
+
+    const provider = {
+      name: "fake",
+      query: async () => ({ message: { role: "assistant" as const, content: "summary" } }),
+    } as any;
+    const handler = buildSessionEndHandler(memoryStore, provider, first, undefined, roomDir);
+    await handler(session.id, "finn");
+
+    // The summary is not paid for again, but the beams the crashed handler never wrote are.
+    expect(written).toHaveLength(0);
+    expect(beams()).toHaveLength(1);
+    cleanup();
+  });
+
+  test("two handlers on one turn set write the beams once", async () => {
+    const { first, second, session, memoryStore, beams, roomDir, cleanup } = setup();
+    const provider = {
+      name: "fake",
+      query: async () => ({ message: { role: "assistant" as const, content: "summary" } }),
+    } as any;
+    const handlerA = buildSessionEndHandler(memoryStore, provider, first, undefined, roomDir);
+    const handlerB = buildSessionEndHandler(memoryStore, provider, second, undefined, roomDir);
+    await Promise.all([handlerA(session.id, "finn"), handlerB(session.id, "finn")]);
+    expect(beams()).toHaveLength(1);
     cleanup();
   });
 });

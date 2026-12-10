@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SessionRecord, SessionStore } from "../memory/session-store";
+import type { SessionEndResult } from "./cross-session-memory";
 
 /**
  * A talk session has a bounded life (#631). Every `anima talk` for an agent reuses one open
@@ -30,8 +31,12 @@ export interface RotateTalkSessionOptions {
   agent: string;
   maxAgeMs?: number;
   maxTurns?: number;
-  /** The same end handler `newSession` fires; runs once, while the rotation is claimed. */
-  onEnd?: (sessionId: string, agent: string) => Promise<void>;
+  /**
+   * The same end handler `newSession` fires; runs once, while the rotation is claimed. A handler
+   * that reports `"incomplete"` (its summary is still owned by a live peer) keeps the session open:
+   * closing it would drop a conversation whose continuity memory never landed.
+   */
+  onEnd?: (sessionId: string, agent: string) => Promise<SessionEndResult | void>;
   now?: () => number;
   /** How long to wait for another caller's rotation of the same session. Default 30s. */
   waitForPendingRotationMs?: number;
@@ -59,7 +64,7 @@ export interface TalkRotationResult {
 async function sweepOrphanedRotations(options: {
   store: SessionStore;
   agent: string;
-  onEnd?: (sessionId: string, agent: string) => Promise<void>;
+  onEnd?: (sessionId: string, agent: string) => Promise<SessionEndResult | void>;
   claimStaleMs: number;
   log?: RotateTalkSessionOptions["log"];
 }): Promise<void> {
@@ -77,14 +82,30 @@ async function sweepOrphanedRotations(options: {
     }
     try {
       if (onEnd) {
-        await withClaimRenewal(store, session.id, token, claimStaleMs, () => onEnd(session.id, agent), (lost) => {
+        let outcome: SessionEndResult | void;
+        await withClaimRenewal(store, session.id, token, claimStaleMs, async () => {
+          outcome = await onEnd(session.id, agent);
+        }, (lost) => {
           log?.("warn", "talk session rotation claim was taken over", { agent, sessionId: lost });
         });
+        if (outcome === "incomplete") {
+          // The summary still belongs to a live owner. Give the claim back rather than ending a
+          // session whose continuity memory was never written (#631 review).
+          store.releaseSessionRotation(session.id, token);
+          log?.("warn", "talk session summary still unfinished; keeping it open", {
+            agent, sessionId: session.id,
+          });
+          continue;
+        }
       }
     } catch (err) {
-      log?.("error", "talk session end handler failed; ending the session anyway", {
+      // The summary failed. Ending the session now would drop its continuity memory for good, so
+      // give the claim back and leave it open: the next talk retries the rotation (#631 review).
+      store.releaseSessionRotation(session.id, token);
+      log?.("error", "talk session end handler failed; keeping the session open", {
         agent, sessionId: session.id, error: err instanceof Error ? err.message : String(err),
       });
+      continue;
     }
     if (!store.endClaimedSession(session.id, token, activity.lastTurnId, activity.foregroundVersion)) {
       store.releaseSessionRotation(session.id, token);
@@ -185,17 +206,34 @@ export async function rotateTalkSession(options: RotateTalkSessionOptions): Prom
     // handler summarizes is the one the claim was fenced on, and it cannot grow while it runs.
     if (onEnd) {
       try {
-        await withClaimRenewal(store, open.id, token, claimStaleMs, () => onEnd(open.id, agent), (lost) => {
+        let outcome: SessionEndResult | void;
+        await withClaimRenewal(store, open.id, token, claimStaleMs, async () => {
+          outcome = await onEnd(open.id, agent);
+        }, (lost) => {
           // The handler kept running after the claim was taken over. Its summary write is fenced
           // at the write boundary (`claimSummaryWrite`), so the loss cannot duplicate the summary;
           // it only means this rotation no longer ends the session (endClaimedSession fails).
           log?.("warn", "talk session rotation claim was taken over", { agent, sessionId: lost });
         });
+        if (outcome === "incomplete") {
+          // The summary is still owned by a live peer: ending the session now would leave the
+          // conversation without continuity memory and no later rotation would revisit it (#631
+          // review). Give the claim back so the next talk retries the rotation.
+          store.releaseSessionRotation(open.id, token);
+          log?.("warn", "talk session summary still unfinished; reusing the session", {
+            agent, sessionId: open.id, reason,
+          });
+          return { session: store.getSession(open.id) ?? open, rotated: false };
+        }
       } catch (err) {
-        // The summary failed, but the bounded context is still what the next call wants.
-        log?.("error", "talk session end handler failed; rotating anyway", {
+        // The summary failed. The bounded context is not worth losing the conversation's
+        // continuity memory: give the claim back and reuse the session, so the next talk retries
+        // the rotation instead of closing a session whose summary was never written (#631 review).
+        store.releaseSessionRotation(open.id, token);
+        log?.("error", "talk session end handler failed; keeping the session open", {
           agent, sessionId: open.id, error: err instanceof Error ? err.message : String(err),
         });
+        return { session: store.getSession(open.id) ?? open, rotated: false };
       }
     }
     if (!store.endClaimedSession(open.id, token, lastTurnId, foregroundVersion)) {
