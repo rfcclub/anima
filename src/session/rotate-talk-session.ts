@@ -88,7 +88,7 @@ async function sweepOrphanedRotations(options: {
         }, (lost) => {
           log?.("warn", "talk session rotation claim was taken over", { agent, sessionId: lost });
         });
-        if (outcome === "incomplete" || outcome === undefined) {
+        if (outcome === "incomplete") {
           // The summary still belongs to a live owner. Give the claim back rather than ending a
           // session whose continuity memory was never written (#631 review).
           store.releaseSessionRotation(session.id, token);
@@ -217,7 +217,7 @@ export async function rotateTalkSession(options: RotateTalkSessionOptions): Prom
           // it only means this rotation no longer ends the session (endClaimedSession fails).
           log?.("warn", "talk session rotation claim was taken over", { agent, sessionId: lost });
         });
-        if (outcome === "incomplete" || outcome === undefined) {
+        if (outcome === "incomplete") {
           // The summary still belongs to a live owner. Give the claim back rather than ending a
           // session whose continuity memory was never written (#631 review).
           incomplete = true;
