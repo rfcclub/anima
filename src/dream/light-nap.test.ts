@@ -1,5 +1,5 @@
 import { test, expect, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { appendBeamEntries, parseBeamEntries, type BeamEntry } from "./light-nap";
@@ -86,4 +86,22 @@ test("concurrent appends to one date file do not lose each other's beams", async
 
   const parsed = parseBeamEntries(readFileSync(join(dir, "staging", "beams", "2026-09-13.md"), "utf-8"));
   expect(parsed.map((b) => b.session).sort()).toEqual(["a", "b"]);
+});
+
+test("a completed append leaves no lock file behind", async () => {
+  await appendBeamEntries(dir, [makeBeam()]);
+  expect(existsSync(join(dir, "staging", "beams", "2026-09-13.md.lock"))).toBe(false);
+});
+
+test("a stale lock file left by a dead process is broken instead of wedging the file", async () => {
+  const beamsDir = join(dir, "staging", "beams");
+  mkdirSync(beamsDir, { recursive: true });
+  const lockPath = join(beamsDir, "2026-09-13.md.lock");
+  writeFileSync(lockPath, "");
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  utimesSync(lockPath, old, old);
+
+  await appendBeamEntries(dir, [makeBeam()]);
+
+  expect(parseBeamEntries(readFileSync(join(beamsDir, "2026-09-13.md"), "utf-8"))).toHaveLength(1);
 });

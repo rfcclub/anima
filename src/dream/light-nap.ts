@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, open, readFile, unlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 const BEAM_KEYWORDS = ["insight", "learned", "discovered", "realized", "pattern"];
 
@@ -48,8 +48,8 @@ export async function appendBeamEntries(roomDir: string, beams: BeamEntry[]): Pr
     byDate.set(date, existing);
   }
   for (const [date, dateBeams] of byDate) {
-    await withBeamFileLock(join(roomDir, "staging", "beams", `${date}.md`), () =>
-      appendBeamsForDate(roomDir, date, dateBeams));
+    const filePath = join(roomDir, "staging", "beams", `${date}.md`);
+    await withBeamFileLock(filePath, () => withBeamFileLockFile(filePath, () => appendBeamsForDate(roomDir, date, dateBeams)));
   }
 }
 
@@ -60,14 +60,62 @@ export async function appendBeamEntries(roomDir: string, beams: BeamEntry[]): Pr
  */
 const beamFileLocks = new Map<string, Promise<unknown>>();
 
+/**
+ * Serialize one beam file's read-modify-write, in this process and across processes (#631).
+ *
+ * The in-process chain is not enough: `anima talk`, the pulse and the server can each end a
+ * session for the same agent at once, and two processes appending to one date file would drop one
+ * side's beams. So the whole append also holds an exclusive lock file next to the beam file; a
+ * holder that dies leaves the lock behind, and a lock older than {@link BEAM_LOCK_STALE_MS} is
+ * broken so a crash cannot wedge the file forever.
+ */
+const BEAM_LOCK_STALE_MS = 2 * 60 * 1000;
+const BEAM_LOCK_RETRY_MS = 25;
+const BEAM_LOCK_WAIT_MS = 30 * 1000;
+
 async function withBeamFileLock<T>(filePath: string, run: () => Promise<T>): Promise<T> {
   const previous = beamFileLocks.get(filePath) ?? Promise.resolve();
-  const current = previous.then(run, run);
-  beamFileLocks.set(filePath, current.catch(() => {}));
+  // The queued promise is what the map holds, so the delete below can find it again.
+  const queued = previous.then(run, run);
+  beamFileLocks.set(filePath, queued);
   try {
-    return await current;
+    return await queued;
   } finally {
-    if (beamFileLocks.get(filePath) === current) beamFileLocks.delete(filePath);
+    if (beamFileLocks.get(filePath) === queued) beamFileLocks.delete(filePath);
+  }
+}
+
+async function withBeamFileLockFile<T>(filePath: string, run: () => Promise<T>): Promise<T> {
+  await mkdir(dirname(filePath), { recursive: true });
+  const lockPath = `${filePath}.lock`;
+  const deadline = Date.now() + BEAM_LOCK_WAIT_MS;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  while (!handle) {
+    try {
+      handle = await open(lockPath, "wx");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      // A lock older than the stale window belongs to a process that died mid-append.
+      try {
+        const stat = await lstat(lockPath);
+        if (Date.now() - stat.mtimeMs > BEAM_LOCK_STALE_MS) {
+          await unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch {
+        continue; // released between the failed create and the stat
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`timed out waiting for beam file lock: ${lockPath}`);
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, BEAM_LOCK_RETRY_MS));
+    }
+  }
+  try {
+    return await run();
+  } finally {
+    await handle.close().catch(() => {});
+    await unlink(lockPath).catch(() => {});
   }
 }
 
@@ -132,10 +180,7 @@ export class LightNap {
    */
   async run(options: LightNapOptions): Promise<void> {
     try {
-      const { roomDir, agentName, sessionId, sessionEvents } = options;
-      const beams = this.classifyEvents(sessionEvents, agentName, sessionId);
-      if (beams.length === 0) return;
-      await appendBeamEntries(roomDir, beams);
+      await this.runChecked(options);
     } catch (err) {
       console.error(
         JSON.stringify({
@@ -146,6 +191,19 @@ export class LightNap {
         }),
       );
     }
+  }
+
+  /**
+   * Run the light nap and let a failed beam append throw (#631 review). A caller that tracks the
+   * beam pass as a durable effect must not record it as done when the write failed: the throw is
+   * what keeps the claim uncompleted so a later handler retries it. `run` remains the forgiving
+   * form used by the fire-and-forget lifecycle path.
+   */
+  async runChecked(options: LightNapOptions): Promise<void> {
+    const { roomDir, agentName, sessionId, sessionEvents } = options;
+    const beams = this.classifyEvents(sessionEvents, agentName, sessionId);
+    if (beams.length === 0) return;
+    await appendBeamEntries(roomDir, beams);
   }
 
   private classifyEvents(

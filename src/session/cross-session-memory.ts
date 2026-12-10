@@ -74,7 +74,17 @@ export function buildSessionEndHandler(
     // claimed at the beam write and `appendBeamEntries` dedupes by (session, timestamp, content)
     // as a second net.
     if (roomDir) {
-      await lightNapOnce(roomDir, agentName, sessionId, turns, sessionStore);
+      const beams = await lightNapOnce(
+        roomDir, agentName, sessionId, turns, sessionStore,
+        summaryOptions?.claimStaleMs, summaryOptions?.claimWaitMs, summaryOptions?.sleep,
+      );
+      if (beams === "incomplete") {
+        // The beam pass is not durable yet: either a live peer still owns it or this call could not
+        // append. Reporting complete here would let a rotation close the session and mark the
+        // effect done, so the beams would never land (#631 review).
+        console.log(`[cross-session-memory] beams for session ${sessionId} are not durable yet; not done`);
+        return "incomplete";
+      }
     }
     return "complete";
   };
@@ -95,31 +105,40 @@ async function lightNapOnce(
   claimStaleMs = DEFAULT_SUMMARY_CLAIM_STALE_MS,
   claimWaitMs = DEFAULT_SUMMARY_CLAIM_WAIT_MS,
   sleep: (ms: number) => Promise<void> = (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
-): Promise<void> {
+): Promise<SessionEndResult> {
   if (!claimStore) {
     await lightNapFromTurns(roomDir, agentName, sessionId, turns);
-    return;
+    return "complete";
   }
   const lastTurnId = turns[turns.length - 1]!.id;
   const effectKey = sessionBeamsKey(sessionId, lastTurnId);
   const token = randomUUID();
   const claim = claimWriteClaimed(claimStore, effectKey, sessionId, lastTurnId, token, claimStaleMs);
-  if (claim === "done") return;
+  if (claim === "done") return "complete";
   if (claim === "busy") {
     // A live handler owns the beams for this turn set. Wait for it; if it died, its claim goes
     // stale and this handler writes them instead of leaving the beams to nobody.
     const resolved = await waitForSummaryClaim(
       claimStore, effectKey, sessionId, lastTurnId, token, claimStaleMs, claimWaitMs, sleep,
     );
-    if (resolved !== "claimed") return;
+    if (resolved === "done") return "complete";
+    if (resolved !== "claimed") {
+      // The owner is still alive after the bounded wait. Its beams may or may not land; until they
+      // are durable the caller must not treat the end as complete (#631 review).
+      console.log(`[cross-session-memory] beams for session ${sessionId} are still being written elsewhere`);
+      return "incomplete";
+    }
   }
   try {
     await lightNapFromTurns(roomDir, agentName, sessionId, turns);
   } catch (err) {
+    // The append failed. Giving the claim back makes the beams retryable; reporting complete would
+    // mark the effect done and lose them (#631 review).
     claimStore.releaseSummaryWrite(effectKey, token);
     throw err;
   }
   claimStore.completeSummaryWrite(effectKey, token);
+  return "complete";
 }
 
 /**
@@ -134,7 +153,10 @@ export async function lightNapFromTurns(
   turns: TurnRecord[],
 ): Promise<void> {
   const lightNap = new LightNap();
-  await lightNap.run({
+  // {@link LightNap.run} swallows append failures; that is fine for the fire-and-forget
+  // lifecycle path, but a session-end handler must learn that its beams did not land so it can
+  // report the summary unfinished and a rotation keeps the session (#631 review).
+  await lightNap.runChecked({
     roomDir,
     agentName,
     sessionId,

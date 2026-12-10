@@ -1,11 +1,11 @@
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { AgentMemoryStore, AgentMemoryEntry } from "../../src/memory/contract";
 import type { TurnRecord } from "../../src/memory/session-store";
 import { parseBeamEntries } from "../../src/dream/light-nap";
-import { buildSessionEndHandler, lightNapFromTurns, sessionSummaryKey, writeSessionSummary } from "../../src/session/cross-session-memory";
+import { buildSessionEndHandler, lightNapFromTurns, sessionBeamsKey, sessionSummaryKey, writeSessionSummary } from "../../src/session/cross-session-memory";
 import { SessionStore } from "../../src/memory/session-store";
 
 function makeTurn(overrides: Partial<TurnRecord> = {}): TurnRecord {
@@ -546,6 +546,72 @@ describe("cross-session-memory — the beam pass retries after a summary-only cr
     const handlerB = buildSessionEndHandler(memoryStore, provider, second, undefined, roomDir);
     await Promise.all([handlerA(session.id, "finn"), handlerB(session.id, "finn")]);
     expect(beams()).toHaveLength(1);
+    cleanup();
+  });
+});
+
+// ── A failed or still-busy beam pass is reported, never recorded as done (#631 review) ─────────
+//
+// The handler returns "incomplete" (or throws) when its side effects are not durable. Reporting
+// "complete" would let a rotation close the session and mark the beam effect done, so the beams
+// would never land.
+
+describe("cross-session-memory — a beam pass that did not land is not reported complete", () => {
+  function setup() {
+    const dbPath = join(tmpdir(), `test-beams-incomplete-${Date.now()}-${Math.random()}.db`);
+    const roomDir = mkdtempSync(join(tmpdir(), "anima-beams-incomplete-"));
+    const store = new SessionStore(dbPath);
+    const session = store.createSession("finn", "talk");
+    store.appendTurn(session.id, "assistant", "I learned the harness is the pacing lever.");
+    const provider = {
+      name: "fake",
+      query: async () => ({ message: { role: "assistant" as const, content: "summary" } }),
+    } as any;
+    const memoryStore = {
+      remember: async (entry: any) => ({ id: "1", createdAt: new Date().toISOString(), ...entry }),
+      recall: async () => [],
+      bootstrap: async () => [],
+    } as any;
+    const cleanup = () => {
+      store.close();
+      rmSync(dbPath, { force: true });
+      rmSync(roomDir, { recursive: true, force: true });
+    };
+    return { store, session, provider, memoryStore, roomDir, cleanup };
+  }
+
+  test("a failed beam append gives the claim back so a later handler retries the beams", async () => {
+    const { store, session, provider, memoryStore, roomDir, cleanup } = setup();
+    const turns = store.getTurns(session.id);
+    const beamKey = sessionBeamsKey(session.id, turns[turns.length - 1]!.id);
+    // Make the beam write fail: `staging` exists as a regular file, so creating the beams dir cannot.
+    writeFileSync(join(roomDir, "staging"), "not a directory");
+
+    const handler = buildSessionEndHandler(memoryStore, provider, store, undefined, roomDir);
+    await expect(handler(session.id, "finn")).rejects.toThrow();
+
+    // The effect is not durable, so the claim must not be `done`: a retry still writes the beams.
+    expect(store.claimSummaryWrite(beamKey, session.id, turns[turns.length - 1]!.id, "retry", new Date(0).toISOString())).toBe("claimed");
+    cleanup();
+  });
+
+  test("a beam claim still owned by a live peer after the wait is reported incomplete", async () => {
+    const { store, session, provider, memoryStore, roomDir, cleanup } = setup();
+    const turns = store.getTurns(session.id);
+    const lastTurnId = turns[turns.length - 1]!.id;
+    // The summary already landed; only the beams are outstanding, and a live peer owns them.
+    const summaryKey = sessionSummaryKey(session.id, lastTurnId);
+    store.claimSummaryWrite(summaryKey, session.id, lastTurnId, "writer", new Date(0).toISOString());
+    store.completeSummaryWrite(summaryKey, "writer");
+    expect(store.claimSummaryWrite(sessionBeamsKey(session.id, lastTurnId), session.id, lastTurnId, "peer", new Date().toISOString())).toBe("claimed");
+
+    const handler = buildSessionEndHandler(memoryStore, provider, store, undefined, roomDir, {
+      claimWaitMs: 60,
+      sleep: () => new Promise((r) => setTimeout(r, 10)),
+    });
+    const outcome = await handler(session.id, "finn");
+
+    expect(outcome).toBe("incomplete");
     cleanup();
   });
 });
