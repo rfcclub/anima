@@ -1,0 +1,148 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { auditCommits, renderAllowedSigners, type AgentSigners, type CommitFacts } from "../../src/review-loop/agent-provenance";
+import { context, git, readCommits, releaseTrustedSigners, type Context } from "../../scripts/agent-provenance";
+
+const roots: string[] = [];
+const contexts: Context[] = [];
+afterEach(() => {
+  for (const ctx of [...contexts.splice(0), context]) releaseTrustedSigners(ctx);
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+/**
+ * One fixture repository whose committed allowed_signers lists every probe agent's key, the way the
+ * real file lists the whole colony. Verification therefore reports a "good" signature for any
+ * registered key, and the audit decides whose key it was.
+ */
+function fixture(agents: string[]) {
+  const root = mkdtempSync(join(tmpdir(), "agent-provenance-"));
+  roots.push(root);
+  const base = {
+    ...process.env,
+    HOME: root, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  };
+  const run = (args: string[], extra: Record<string, string> = {}) => {
+    const result = Bun.spawnSync(["git", ...args], { cwd: root, env: { ...base, ...extra } });
+    if (result.exitCode !== 0) throw new Error(`${args.join(" ")}: ${result.stderr.toString()}`);
+    return result.stdout.toString();
+  };
+  const keys = new Map<string, string>();
+  const signers: AgentSigners = { maintainers: ["maintainer"], agents: {} };
+  for (const agent of agents) {
+    const keyPath = join(root, `${agent}-key`);
+    const keygen = Bun.spawnSync(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", agent, "-f", keyPath]);
+    if (keygen.exitCode !== 0) throw new Error(keygen.stderr.toString());
+    keys.set(agent, keyPath);
+    signers.agents[agent] = {
+      principal: `${agent}@agents.anima.invalid`,
+      publicKey: readFileSync(`${keyPath}.pub`, "utf8").trim().split(" ").slice(0, 2).join(" "),
+      githubApp: null,
+    };
+  }
+  const signersPath = join(root, "allowed_signers");
+  writeFileSync(signersPath, renderAllowedSigners(signers));
+  run(["init", "-q", "-b", "master", "."]);
+  writeFileSync(join(root, "README.md"), "base\n");
+  run(["add", "-A"]);
+  run(["commit", "-q", "-m", "base"]);
+  run(["branch", "jade/fixture"]);
+  const ctx: Context = { root, registry: signers, signersPath };
+  contexts.push(ctx);
+
+  /** Commit on the checked-out branch; a signed commit always uses the named agent's key. */
+  const commit = (agent: string, message: string, sign: boolean) => {
+    writeFileSync(join(root, "file.txt"), `${message}\n`);
+    run(["add", "-A"]);
+    const env = sign ? {
+      GIT_CONFIG_COUNT: "2",
+      GIT_CONFIG_KEY_0: "gpg.format", GIT_CONFIG_VALUE_0: "ssh",
+      GIT_CONFIG_KEY_1: "user.signingkey", GIT_CONFIG_VALUE_1: keys.get(agent)!,
+    } : {};
+    run(sign ? ["commit", "-q", "-S", "-m", message] : ["commit", "-q", "-m", message], env);
+    return run(["rev-parse", "HEAD"]).trim();
+  };
+  run(["checkout", "-q", "jade/fixture"]);
+  return { root, ctx, signers, run, commit };
+}
+
+const audit = (ctx: Context, agent: string, range: string) =>
+  auditCommits(agent, ctx.registry.agents[agent]!.publicKey, readCommits(ctx, range));
+
+test("AP-5 a branch of signed commits with matching trailers passes", () => {
+  const f = fixture(["jade"]);
+  f.commit("jade", "fix the thing\n\nAgent: jade", true);
+  const facts = readCommits(f.ctx, "master..jade/fixture");
+  expect(facts).toHaveLength(1);
+  expect(facts[0]!.signature).toBe("good");
+  expect(facts[0]!.fingerprint).toMatch(/^SHA256:/);
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({ ok: true, problems: [] });
+});
+
+test("AP-5 an unsigned commit on the agent branch fails", () => {
+  const f = fixture(["jade"]);
+  f.commit("jade", "fix\n\nAgent: jade", false);
+  expect(audit(f.ctx, "jade", "master..jade/fixture").problems.map(p => p.reason)).toEqual(["unsigned"]);
+});
+
+test("AP-5 a valid signature from another agent's key fails", () => {
+  const f = fixture(["jade", "eli"]);
+  f.commit("eli", "fix\n\nAgent: jade", true);
+  const facts = readCommits(f.ctx, "master..jade/fixture");
+  expect(facts[0]!.signature).toBe("good");
+  expect(audit(f.ctx, "jade", "master..jade/fixture").problems).toEqual([
+    { sha: facts[0]!.sha, reason: "foreign_key" },
+  ]);
+});
+
+test("AP-5 a good signature under a wrong Agent trailer fails", () => {
+  const f = fixture(["jade", "eli"]);
+  f.commit("jade", "fix\n\nAgent: eli", true);
+  expect(audit(f.ctx, "jade", "master..jade/fixture").problems.map(p => p.reason))
+    .toEqual(["agent_trailer_mismatch"]);
+});
+
+test("AP-5 every commit in the range is checked, not just the head", () => {
+  const f = fixture(["jade"]);
+  f.commit("jade", "first\n\nAgent: jade", true);
+  f.commit("jade", "second\n\nAgent: jade", false);
+  expect(audit(f.ctx, "jade", "master..jade/fixture").problems.map(p => p.reason)).toEqual(["unsigned"]);
+});
+
+test("AP-5 an agent with no registered key can never pass", () => {
+  const f = fixture(["jade"]);
+  f.commit("jade", "fix\n\nAgent: jade", true);
+  const facts: CommitFacts[] = readCommits(f.ctx, "master..jade/fixture");
+  expect(auditCommits("jade", null, facts).problems.map(p => p.reason)).toEqual(["key_unregistered"]);
+});
+
+test("AP-5 the committed allowed_signers matches the committed registry", () => {
+  const repo = resolve(import.meta.dir, "../..");
+  expect(readFileSync(join(repo, "allowed_signers"), "utf8")).toBe(renderAllowedSigners(context.registry));
+  expect(git(context, ["rev-parse", "HEAD"]).trim()).toMatch(/^[a-f0-9]{40}$/);
+});
+
+test("AP-5 a tampered committed allowed_signers cannot vouch for a foreign key", () => {
+  const f = fixture(["jade", "eli"]);
+  // The pull request rewrites the committed signer file so eli's key is also jade's principal.
+  const eliKey = f.ctx.registry.agents.eli!.publicKey!;
+  writeFileSync(f.ctx.signersPath, renderAllowedSigners(f.ctx.registry) + `jade@agents.anima.invalid namespaces="git" ${eliKey}\n`);
+  f.commit("eli", "fix\n\nAgent: jade", true);
+  // Verification uses the registry render, so the extra committed entry is never trusted.
+  const facts = readCommits(f.ctx, "master..jade/fixture");
+  expect(facts[0]!.signature).toBe("good");
+  expect(audit(f.ctx, "jade", "master..jade/fixture").problems.map(p => p.reason)).toEqual(["foreign_key"]);
+});
+
+test("AP-5 a removed committed entry cannot hide a registered key", () => {
+  const f = fixture(["jade", "eli"]);
+  // An empty committed file would make git report no signature at all.
+  writeFileSync(f.ctx.signersPath, "# empty\n");
+  f.commit("jade", "fix\n\nAgent: jade", true);
+  // The registry render still lists jade's key, so the commit verifies and passes.
+  expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({ ok: true, problems: [] });
+});

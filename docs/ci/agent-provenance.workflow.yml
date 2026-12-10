@@ -1,0 +1,95 @@
+name: Agent provenance
+# Install as .github/workflows/agent-provenance.yml. Adding a workflow file needs a token with the
+# `workflows` permission, which the agent App does not have; a human maintainer copies it there.
+# Non-required check: it reports a verdict and never blocks a merge through branch protection.
+# The policy lives in src/review-loop/agent-provenance.ts; this workflow only supplies Git and GitHub facts.
+on:
+  pull_request:
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: agent-provenance-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  GIT_CONFIG_GLOBAL: /dev/null
+  GIT_CONFIG_NOSYSTEM: "1"
+jobs:
+  signers:
+    # A committed allowed_signers that differs from data/agent-signers.json is a failure.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: allowed_signers matches the registry
+        run: bun scripts/agent-provenance.ts signers
+  provenance:
+    # Every commit added by an `<agent>/*` branch must be signed by that agent's key and carry its Agent trailer.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Verify each commit's Agent trailer and signature
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: bun scripts/agent-provenance.ts commits "origin/$HEAD_REF" "origin/$BASE_REF" "origin/$HEAD_REF"
+  review:
+    # A PR from `<agent>/*` needs an approval from a different agent or a human maintainer;
+    # a protected path always needs a human maintainer.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Collect changed paths and the latest review per reviewer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/agent-provenance"
+          gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
+            --jq '.[] | .filename, (.previous_filename // empty)' \
+            | jq -R . | jq -s . > "$RUNNER_TEMP/agent-provenance/paths.json"
+          gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" \
+            --jq '[.[] | {login: .user.login, state, submitted_at}] | sort_by(.submitted_at) | group_by(.login) | map(.[-1])' \
+            > "$RUNNER_TEMP/agent-provenance/reviews.json"
+      - name: Require cross-agent or maintainer approval
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          bun scripts/agent-provenance.ts review "$HEAD_REF" \
+            "$RUNNER_TEMP/agent-provenance/paths.json" "$RUNNER_TEMP/agent-provenance/reviews.json"
+  secret-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Scan the commits this pull request publishes
+        # The repository's own guard is the single definition of a secret; --since bounds it to the PR's commits.
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: bun scripts/publish-guard.ts . --public --since "origin/$BASE_REF"
