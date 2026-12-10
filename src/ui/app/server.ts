@@ -1,11 +1,23 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { handleUIRequest } from "./router";
-import { guardConfig, type GuardConfig } from "./origin-guard";
+import { checkRequest, guardConfig, type GuardConfig } from "./origin-guard";
 import { json } from "../utils/http";
 import { ApiAuth, assertBindAllowed, resolveBind, withApiAuth } from "../../api-auth";
 import { UI_DIR } from "../services/session-store";
 import type { UIServerDeps } from "../types";
+
+/**
+ * The Web UI request path: Host/Origin guard first (it also bounds who may reach `/api/login`),
+ * then bearer-token auth for `/api/*`. Exported so the composition is testable without a listener.
+ */
+export function uiHandler(deps: UIServerDeps | undefined, auth: ApiAuth, config: GuardConfig) {
+  return async (req: Request): Promise<Response> => {
+    const refusal = checkRequest(req, config);
+    if (refusal) return refusal;
+    return withApiAuth((request) => handleUIRequest(request, { ...deps, guard: config, apiAuthRequired: auth.required }), auth)(req);
+  };
+}
 
 export function startUIServer(deps?: UIServerDeps): ReturnType<typeof Bun.serve> {
   const port = Number(Bun.env.ANIMA_UI_PORT ?? 3000);
@@ -34,11 +46,8 @@ export function startUIServer(deps?: UIServerDeps): ReturnType<typeof Bun.serve>
     maxRequestBodySize: 12 * 1024 * 1024,
     async fetch(req): Promise<Response> {
       try {
-        const guarded = withApiAuth(
-          (request) => handleUIRequest(request, { ...deps, guard: (guard ??= guardConfig(server.port ?? port, Bun.env)) }),
-          auth,
-        );
-        return await guarded(req);
+        guard ??= guardConfig(server.port ?? port, Bun.env);
+        return await uiHandler(deps, auth, guard)(req);
       } catch (error) {
         console.error("unhandled UI server error:", error);
         return json({ error: "internal_server_error" }, 500);

@@ -15,7 +15,13 @@ bun start:ui-only
 ANIMA_UI_ENABLED=true bun dev
 ```
 
-The UI is served at **`http://localhost:3000`** (configurable via `ANIMA_UI_PORT`).
+The UI is served at **`http://localhost:3000`** (configurable via `ANIMA_UI_PORT`)
+and binds to `127.0.0.1` by default (see `ANIMA_BIND` below).
+
+If the server runs with `ANIMA_API_TOKEN`, the UI asks for that token once and
+exchanges it at `POST /api/login` for an `HttpOnly; SameSite=Strict` session
+cookie. `EventSource` cannot send an `Authorization` header, so the cookie is
+what keeps the live streams working; `POST /api/logout` clears it.
 
 ## Interface Overview
 
@@ -143,5 +149,7 @@ data: [DONE]
 | Env Variable | Default | Description |
 |-------------|---------|-------------|
 | `ANIMA_UI_PORT` | `3000` | Web UI port |
+| `ANIMA_BIND` | `127.0.0.1` | Shared bind address; a non-loopback value requires `ANIMA_API_TOKEN` |
+| `ANIMA_API_TOKEN` | — | Bearer token for `/api/*`, exchanged by the UI login for a session cookie |
 | `ANIMA_UI_STATE_DIR` | `./.anima-ui-state` | UI state persistence |
 | `ANIMA_UI_ENABLED` | `false` | Must be `true` to start UI |

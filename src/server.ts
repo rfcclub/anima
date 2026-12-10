@@ -77,7 +77,7 @@ import { readExternalSharedRoom } from "./identity-runtime/shared-room-read";
 import { commitExternalSharedRoom } from "./identity-runtime/shared-room-commit";
 import type { AnimaContinuityServiceOptions } from "./identity-runtime/continuity-service";
 import { meterProvider } from "./cost/meter";
-import { coreGuardConfig, startCoreHttpServer, withCoreGuard } from "./core-http";
+import { coreHandler, startCoreHttpServer } from "./core-http";
 
 const port = Number(Bun.env.PORT ?? 3700);
 let activationMode: ReturnType<typeof parseActivationMode> | undefined;
@@ -611,7 +611,7 @@ async function handleMeshNotify(req: Request): Promise<Response> {
 }
 
 export async function handleRequest(req: Request): Promise<Response> {
-  return withCoreGuard(dispatchRequest, coreGuardConfig(port, Bun.env))(req);
+  return coreHandler(dispatchRequest, { port, env: Bun.env })(req);
 }
 
 async function dispatchRequest(req: Request): Promise<Response> {
@@ -658,6 +658,11 @@ async function dispatchRequest(req: Request): Promise<Response> {
       agents: statuses.map((agent) => agent.name),
       [PULSE_ANIMA_HEALTH_FIELD]: pulseAnimaHealthField(pulseAnimaScheduled),
     });
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/health") {
+    // Minimal, data-free probe, exempt from the bearer token (api-auth.ts).
+    return json({ status: "ok" });
   }
 
   if (req.method === "GET" && url.pathname === "/status") {

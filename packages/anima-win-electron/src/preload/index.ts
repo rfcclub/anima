@@ -8,6 +8,6 @@ export interface FetchResult {
 }
 
 contextBridge.exposeInMainWorld("anima", {
-  fetchJson: (url: string): Promise<FetchResult> =>
-    ipcRenderer.invoke("anima:fetch", url),
+  fetchJson: (url: string, headers?: Record<string, string>): Promise<FetchResult> =>
+    ipcRenderer.invoke("anima:fetch", url, headers),
 });

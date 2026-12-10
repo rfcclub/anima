@@ -64,4 +64,28 @@ describe("createSettingsStore", () => {
     store.setApiUrl("http://two.dev/");
     expect(seen).toEqual(["http://one.dev", "http://two.dev"]);
   });
+
+  test("stores the API token, empty by default", () => {
+    const backend = memoryBackend();
+    const store = createSettingsStore(backend);
+    expect(store.getApiToken()).toBe("");
+    store.setApiToken("  tok  ");
+    expect(store.getApiToken()).toBe("tok");
+    expect(createSettingsStore(backend).getApiToken()).toBe("tok");
+    store.setApiToken("");
+    expect(store.getApiToken()).toBe("");
+  });
+
+  test("stores the API token and notifies token subscribers only when it changes", () => {
+    const store = createSettingsStore(memoryBackend());
+    expect(store.getApiToken()).toBe("");
+    let seen = 0;
+    store.subscribeToken(() => seen++);
+    store.setApiToken("  tok-1  ");
+    expect(store.getApiToken()).toBe("tok-1");
+    expect(seen).toBe(1);
+    store.setApiToken("");
+    expect(store.getApiToken()).toBe("");
+    expect(seen).toBe(2);
+  });
 });

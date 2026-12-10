@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test";
-import { createApiClient, type HealthResponse, type ColonyResponse } from "./api";
+import { createApiClient, type HealthResponse, type ColonyResponse, type Transport } from "./api";
 
 const HEALTH: HealthResponse = {
   status: "ok",
@@ -73,5 +73,20 @@ describe("createApiClient", () => {
     const t = mockTransport({});
     const api = createApiClient(() => "http://x.dev", t.fetchJson);
     await expect(api.getHealth()).rejects.toThrow();
+  });
+
+  test("sends the configured token as a bearer header", async () => {
+    const seen: Array<{ url: string; headers?: Record<string, string> }> = [];
+    const transport: Transport = async (url, init) => {
+      seen.push({ url, headers: init?.headers });
+      return { ok: true, status: 200, json: HEALTH };
+    };
+    const withToken = createApiClient(() => "http://localhost:3700", transport, () => "tok");
+    await withToken.getColony();
+    expect(seen[0]!.headers).toEqual({ authorization: "Bearer tok" });
+
+    const without = createApiClient(() => "http://localhost:3700", transport, () => undefined);
+    await without.getColony();
+    expect(seen[1]!.headers).toBeUndefined();
   });
 });

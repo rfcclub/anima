@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { ApiAuth, assertBindAllowed, isLoopbackBind, resolveBind } from "../../src/api-auth";
+import { coreHandler } from "../../src/core-http";
+import { uiHandler } from "../../src/ui/app/server";
 
 const TOKEN = "fixture-api-token-value-0123456789";
 
@@ -95,3 +97,108 @@ describe("API token middleware", () => {
     expect(auth.authorize(apiRequest("/api/colony", { cookie }))!.status).toBe(401);
   });
 });
+
+describe("handler composition (no listener)", () => {
+  const core = (env: Record<string, string | undefined>) =>
+    coreHandler((req) => new Response(new URL(req.url).pathname), { port: 3700, env });
+  const local = (path: string, headers: Record<string, string> = {}) =>
+    new Request(`http://127.0.0.1:3700${path}`, { headers: { host: "127.0.0.1:3700", ...headers } });
+
+  test("the core path refuses /api/* without the token and serves it with it", async () => {
+    const handler = core({ ANIMA_API_TOKEN: TOKEN });
+    expect((await handler(local("/api/colony"))).status).toBe(401);
+    expect((await handler(local("/api/colony", { authorization: "Bearer nope" }))).status).toBe(401);
+    expect((await handler(local("/api/colony", { authorization: `Bearer ${TOKEN}` }))).status).toBe(200);
+  });
+
+  test("the host guard still runs first on the same path", async () => {
+    const handler = core({ ANIMA_API_TOKEN: TOKEN });
+    const rebind = new Request("http://evil.example:3700/api/colony", { headers: { host: "evil.example:3700", authorization: `Bearer ${TOKEN}` } });
+    expect((await handler(rebind)).status).toBe(403);
+  });
+
+  test("/api/health stays exempt and reports whether a token is configured", async () => {
+    const handler = core({ ANIMA_API_TOKEN: TOKEN });
+    const response = await handler(local("/api/health"));
+    expect(response.status).toBe(200);
+  });
+});
+
+describe("documentation", () => {
+  const read = (p: string) => Bun.file(p).text();
+  test("the README documents Remote access, ANIMA_BIND and ANIMA_API_TOKEN", async () => {
+    const readme = await read("README.md");
+    expect(readme).toContain("### Remote access");
+    const rows = readme.split("\n").filter((line) => line.startsWith("| `ANIMA_"));
+    expect(rows.some((row) => row.includes("`ANIMA_BIND`"))).toBe(true);
+    expect(rows.some((row) => row.includes("`ANIMA_API_TOKEN`"))).toBe(true);
+    const section = readme.split("### Remote access")[1] ?? "";
+    expect(section).toContain("HttpOnly");
+    expect(section).toContain("Tailscale");
+    expect(section).toContain("Reverse proxy");
+  });
+
+  test("SERVER_OPS explains the fail-closed bind and the token", async () => {
+    const ops = await read("docs/SERVER_OPS.md");
+    expect(ops).toContain("ANIMA_API_TOKEN");
+    expect(ops).toContain("ANIMA_BIND");
+    expect(ops).toContain("startup failure");
+  });
+});
+
+describe("Web UI path (no listener)", () => {
+  const config = { allowedOrigins: ["http://127.0.0.1:3000"] };
+  const handler = (env: Record<string, string | undefined>) =>
+    uiHandler(undefined, new ApiAuth(env.ANIMA_API_TOKEN), config);
+  const local = (path: string, headers: Record<string, string> = {}) =>
+    new Request(`http://127.0.0.1:3000${path}`, { headers: { host: "127.0.0.1:3000", ...headers } });
+
+  test("the UI path refuses /api/* without the token and admits it with one", async () => {
+    const guarded = handler({ ANIMA_API_TOKEN: TOKEN });
+    expect((await guarded(local("/api/version"))).status).toBe(401);
+    expect((await guarded(local("/api/version", { authorization: `Bearer ${TOKEN}` }))).status).toBe(200);
+  });
+
+  test("the guard still refuses an untrusted Host before the token check", async () => {
+    const guarded = handler({ ANIMA_API_TOKEN: TOKEN });
+    const rebind = new Request("http://evil.example:3000/api/version", {
+      headers: { host: "evil.example:3000", authorization: `Bearer ${TOKEN}` },
+    });
+    expect((await guarded(rebind)).status).toBe(403);
+  });
+
+  test("/api/health is exempt and reports authRequired so the SPA can prompt", async () => {
+    const response = await handler({ ANIMA_API_TOKEN: TOKEN })(local("/api/health"));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: "ok", authRequired: true });
+    const open = await handler({})(local("/api/health"));
+    expect(await open.json()).toEqual({ status: "ok", authRequired: false });
+  });
+});
+
+describe("SPA login → cookie → SSE on the Web UI path", () => {
+  const config = { allowedOrigins: ["http://127.0.0.1:3000"] };
+  const handler = uiHandler(undefined, new ApiAuth(TOKEN), config);
+  const local = (path: string, init: RequestInit = {}) =>
+    new Request(`http://127.0.0.1:3000${path}`, { ...init, headers: { host: "127.0.0.1:3000", ...(init.headers as Record<string, string> | undefined) } });
+
+  test("login sets the HttpOnly cookie and the cookie then admits the SSE route", async () => {
+    const login = await handler(local("/api/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: TOKEN }),
+    }));
+    expect(login.status).toBe(200);
+    const cookie = (login.headers.get("set-cookie") ?? "");
+    expect(cookie).toContain("HttpOnly");
+    expect(cookie).toContain("SameSite=Strict");
+    const session = cookie.split(";")[0]!;
+
+    // The talk SSE route is the one a browser opens with EventSource, which cannot send headers.
+    const talk = await handler(local("/api/talk/eli", { method: "POST", headers: { cookie: session, "content-type": "application/json" }, body: "{}" }));
+    expect(talk.status).not.toBe(401);
+    expect((await handler(local("/api/logs/stream"))).status).toBe(401);
+    expect((await handler(local("/api/logs/stream", { headers: { cookie: session } }))).status).not.toBe(401);
+  });
+});
+

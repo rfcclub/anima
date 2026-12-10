@@ -6,6 +6,7 @@
 export const DEFAULT_API_URL = "http://localhost:3000";
 
 const KEY = "anima.apiUrl";
+const TOKEN_KEY = "anima.apiToken";
 
 export interface StorageBackend {
   get(key: string): string | null;
@@ -29,11 +30,20 @@ export interface SettingsStore {
   getApiUrl(): string;
   /** Returns false (and keeps the old value) when the URL is invalid. */
   setApiUrl(raw: string): boolean;
+  /**
+   * The `ANIMA_API_TOKEN` of the server, when it was started with one. Empty
+   * when the operator did not configure a token. Sent as a bearer header.
+   */
+  getApiToken(): string;
+  setApiToken(raw: string): void;
   subscribe(fn: (url: string) => void): () => void;
+  /** Notified when the token changes, so the poller retries with the new one. */
+  subscribeToken(fn: () => void): () => void;
 }
 
 export function createSettingsStore(backend: StorageBackend): SettingsStore {
   const subscribers = new Set<(url: string) => void>();
+  const tokenSubscribers = new Set<() => void>();
 
   return {
     getApiUrl() {
@@ -49,9 +59,22 @@ export function createSettingsStore(backend: StorageBackend): SettingsStore {
       for (const fn of subscribers) fn(normalized);
       return true;
     },
+    getApiToken() {
+      return backend.get(TOKEN_KEY)?.trim() ?? "";
+    },
+    setApiToken(raw: string) {
+      const trimmed = raw.trim();
+      if (trimmed) backend.set(TOKEN_KEY, trimmed);
+      else backend.set(TOKEN_KEY, "");
+      for (const fn of tokenSubscribers) fn();
+    },
     subscribe(fn) {
       subscribers.add(fn);
       return () => subscribers.delete(fn);
+    },
+    subscribeToken(fn) {
+      tokenSubscribers.add(fn);
+      return () => tokenSubscribers.delete(fn);
     },
   };
 }

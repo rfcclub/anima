@@ -19,6 +19,12 @@ export interface ApiProfile {
   type: "api";
   baseUrl: string;
   chatUrl?: string;
+  /**
+   * The server's `ANIMA_API_TOKEN`, when it was started with one. Sent as a
+   * bearer header on health probes (and available to the views for the /api/login
+   * cookie exchange).
+   */
+  apiToken?: string;
 }
 
 export interface SshProfile {
@@ -87,6 +93,9 @@ export function validateProfile(profile: Profile): string[] {
     }
     if (profile.chatUrl !== undefined && !isHttpUrl(profile.chatUrl)) {
       errors.push("Chat URL must start with http:// or https://");
+    }
+    if (profile.apiToken !== undefined && profile.apiToken.trim() === "") {
+      errors.push("API token must not be blank when set");
     }
   } else {
     if (!profile.host || profile.host.trim() === "") {
