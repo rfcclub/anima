@@ -16,7 +16,7 @@ describe("closeOpenSessions", () => {
     const other = store.createSession("bruno", "talk");
 
     const ended: string[] = [];
-    const result = closeOpenSessions({
+    const result = await closeOpenSessions({
       store,
       agents: ["bruno", "eli", "jade"],
       channel: "ui",
@@ -32,7 +32,7 @@ describe("closeOpenSessions", () => {
     expect(ended.sort()).toEqual(["bruno", "eli"]);
   });
 
-  test("keeps closing the others when one agent's close throws", () => {
+  test("keeps closing the others when one agent's close throws", async () => {
     const store = makeStore();
     store.createSession("bruno", "ui");
     store.createSession("eli", "ui");
@@ -42,7 +42,7 @@ describe("closeOpenSessions", () => {
       realEnd(id);
     };
 
-    const result = closeOpenSessions({ store, agents: ["bruno", "eli"], channel: "ui" });
+    const result = await closeOpenSessions({ store, agents: ["bruno", "eli"], channel: "ui" });
 
     expect(result.closed).toEqual(["eli"]);
     expect(result.failed).toEqual([{ agent: "bruno", error: "boom" }]);
@@ -68,7 +68,7 @@ describe("closeOpenSessions end-handler behaviour", () => {
     let maxRunning = 0;
     const done: string[] = [];
 
-    closeOpenSessions({
+    await closeOpenSessions({
       store,
       agents: ["bruno", "eli", "jade"],
       channel: "ui",
@@ -90,7 +90,7 @@ describe("closeOpenSessions end-handler behaviour", () => {
     const store = makeStore();
     for (const a of ["bruno", "eli"]) store.createSession(a, "ui");
     const done: string[] = [];
-    closeOpenSessions({
+    await closeOpenSessions({
       store,
       agents: ["bruno", "eli"],
       channel: "ui",
@@ -103,11 +103,48 @@ describe("closeOpenSessions end-handler behaviour", () => {
     expect(done).toEqual(["eli"]);
   });
 
-  test("reports endHandlerMissing when no onEnd is given", () => {
+  test("reports endHandlerMissing when no onEnd is given", async () => {
     const store = makeStore();
     store.createSession("bruno", "ui");
-    expect(closeOpenSessions({ store, agents: ["bruno"], channel: "ui" }).endHandlerMissing).toBe(true);
+    expect((await closeOpenSessions({ store, agents: ["bruno"], channel: "ui" })).endHandlerMissing).toBe(true);
     store.createSession("eli", "ui");
-    expect(closeOpenSessions({ store, agents: ["eli"], channel: "ui", onEnd: async () => {} }).endHandlerMissing).toBe(false);
+    expect((await closeOpenSessions({ store, agents: ["eli"], channel: "ui", onEnd: async () => {} })).endHandlerMissing).toBe(false);
+  });
+
+  test("keeps a session open when its end handler reports an unfinished summary", async () => {
+    const store = makeStore();
+    const kept = store.createSession("bruno", "ui");
+    const done = store.createSession("eli", "ui");
+
+    const result = await closeOpenSessions({
+      store,
+      agents: ["bruno", "eli"],
+      channel: "ui",
+      onEnd: async (_id, agent) => (agent === "bruno" ? "incomplete" : "complete"),
+    });
+
+    // Ending bruno anyway would drop a conversation whose continuity summary is still owned by a
+    // live writer; eli's summary landed, so eli ends (#631 review).
+    expect(result.keptOpen).toEqual(["bruno"]);
+    expect(result.closed).toEqual(["eli"]);
+    expect(store.getSession(kept.id)?.ended).toBeFalsy();
+    expect(store.getSession(done.id)?.ended).toBeTruthy();
+  });
+
+  test("keeps a session open and reports it when its end handler throws", async () => {
+    const store = makeStore();
+    const session = store.createSession("bruno", "ui");
+
+    const result = await closeOpenSessions({
+      store,
+      agents: ["bruno"],
+      channel: "ui",
+      onEnd: async () => { throw new Error("model down"); },
+    });
+
+    expect(result.keptOpen).toEqual(["bruno"]);
+    expect(result.closed).toEqual([]);
+    expect(result.failed).toEqual([{ agent: "bruno", error: "model down" }]);
+    expect(store.getSession(session.id)?.ended).toBeFalsy();
   });
 });

@@ -1121,14 +1121,20 @@ if (import.meta.main) {
       try {
         if (!(await fireDailyIfDue(townSendHomeMarkerPath, 22))) return;
         const { agents: colonyAgents } = await loadColonyData();
-        const sent = closeOpenSessions({
+        // The end handler's outcome decides whether the session may end: passing a swallowing
+        // wrapper here would let the reset close a session whose summary never became durable
+        // (#631 review), so hand it the real handler and await the result.
+        const sent = await closeOpenSessions({
           store: getTownSessionStore(),
           agents: colonyAgents.map((a) => a.name),
           channel: "ui",
-          onEnd: voidSessionEndHandler,
+          onEnd: sessionEndHandler,
         });
         for (const f of sent.failed) {
           log("error", "town send-agents-home failed for agent", { agent: f.agent, error: f.error });
+        }
+        if (sent.keptOpen.length > 0) {
+          log("error", "send-agents-home kept sessions open: summary not durable", { agents: sent.keptOpen });
         }
         if (sent.endHandlerMissing) log("error", "send-agents-home closed sessions without an end handler (no summary written)", {});
         log("info", "town/castle send-agents-home completed", { closed: sent.closed.length });

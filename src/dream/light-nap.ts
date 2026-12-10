@@ -94,6 +94,12 @@ export interface BeamLockTiming {
    * fresh lock at the path and assert the release removes only its own inode (#631 review).
    */
   onReleaseOwned?: (lockPath: string) => Promise<void> | void;
+  /**
+   * Test seam: called once a waiter has read a break marker whose owner is provably dead, immediately
+   * before it clears it. A test uses it to publish a successor's live marker in that window and
+   * assert the clear leaves it alone (#631 review).
+   */
+  onStaleMarkerObserved?: (markerPath: string) => Promise<void> | void;
 }
 
 /** A held beam-file lock: `release` is owner-checked, so it can never remove a peer's lock. */
@@ -275,16 +281,21 @@ export async function acquireBeamFileLock(
   const deadline = Date.now() + waitMs;
   while (true) {
     // `link` publishes a fully written candidate atomically: a waiter can never read a half-written
-    // lock and mistake it for a dead owner.
+    // lock and mistake it for a dead owner. The candidate *name* is removed again in every case —
+    // once linked, the inode lives on at `lockPath`, so keeping the name would leak one hard link
+    // per acquisition (#631 review).
     const candidate = `${lockPath}.${token}`;
     await writeFile(candidate, payload, "utf-8");
+    let acquired = false;
     try {
       await link(candidate, lockPath);
-      break;
+      acquired = true;
     } catch (err) {
-      await unlink(candidate).catch(() => {});
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    } finally {
+      await unlinkQuietly(candidate);
     }
+    if (acquired) break;
     // Someone holds the lock. Reclaim it only if its owner is provably gone, not merely slow, and
     // reclaim *that* lock instance rather than whatever is at the path by the time we act: the
     // takeover moves the file aside and checks the token it moved, so a peer's fresh lock published
@@ -320,8 +331,14 @@ export async function acquireBeamFileLock(
       }
       // Another waiter is breaking it. If that waiter died in the section its marker is stale: its
       // pid can no longer touch the lock, so the marker may be cleared and the next round retries.
+      // Clearing is owner-checked and atomic, like a release: a read-then-unlink here could delete a
+      // successor's fresh marker when this waiter is delayed after reading the dead one, handing
+      // reclamation to two waiters at once (#631 review).
       const markerOwner = readBeamLockOwner(await readFile(markerPath, "utf-8").catch(() => ""));
-      if (markerOwner && !isProcessAlive(markerOwner.pid)) await unlinkQuietly(markerPath);
+      if (markerOwner && !isProcessAlive(markerOwner.pid)) {
+        await timing.onStaleMarkerObserved?.(markerPath);
+        await releaseIfOwner(markerPath, markerOwner.token);
+      }
     }
     if (Date.now() >= deadline) {
       throw new Error(`timed out waiting for beam file lock: ${lockPath}`);

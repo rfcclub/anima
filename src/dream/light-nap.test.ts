@@ -1,5 +1,5 @@
 import { test, expect, beforeEach, afterEach } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { acquireBeamFileLock, appendBeamEntries, parseBeamEntries, type BeamEntry } from "./light-nap";
@@ -269,4 +269,44 @@ test("breaking a stale lock leaves no break marker behind", async () => {
   const lock = await acquireBeamFileLock(lockPath, { staleMs: 1000, waitMs: 3000, retryMs: 10 });
   expect(existsSync(`${lockPath}.break`)).toBe(false);
   await lock.release();
+});
+
+test("acquiring the lock leaves no candidate hard link behind", async () => {
+  const lockPath = join(dir, "no-leak.lock");
+  const lock = await acquireBeamFileLock(lockPath);
+  // Only the lock itself may exist: the candidate name it was linked from must be gone, otherwise
+  // every acquisition leaks an inode-bearing path next to the lock (#631 review).
+  expect(readdirSync(dir)).toEqual(["no-leak.lock"]);
+  await lock.release();
+  expect(readdirSync(dir)).toEqual([]);
+});
+
+test("clearing a dead waiter's marker never deletes a successor's live marker", async () => {
+  const lockPath = join(dir, "marker-race.lock");
+  writeFileSync(lockPath, JSON.stringify({ token: "dead", pid: 2 ** 22 }));
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  utimesSync(lockPath, old, old);
+  // A waiter died in the break section; its marker is reclaimable. A different waiter reads that
+  // dead marker, and by the time it acts a successor has published its own live marker. Clearing
+  // must be owner-checked *and* atomic, or the successor's marker is deleted and two waiters end up
+  // reclaiming the lock at once (#631 review).
+  writeFileSync(`${lockPath}.break`, JSON.stringify({ token: "dead-breaker", pid: 2 ** 22 }));
+  let seamRan = false;
+
+  await expect(
+    acquireBeamFileLock(lockPath, {
+      staleMs: 1000,
+      waitMs: 300,
+      retryMs: 5,
+      onStaleMarkerObserved: (markerPath) => {
+        if (seamRan) return;
+        seamRan = true;
+        writeFileSync(markerPath, JSON.stringify({ token: "successor-live", pid: process.pid }));
+      },
+    }),
+  ).rejects.toThrow(/timed out waiting for beam file lock/);
+  expect(seamRan).toBe(true);
+
+  // The successor's live marker survives: it still fences reclamation for its owner.
+  expect(JSON.parse(readFileSync(`${lockPath}.break`, "utf-8")).token).toBe("successor-live");
 });
