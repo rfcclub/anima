@@ -1,4 +1,5 @@
 import { afterEach, describe, test, expect, mock, beforeAll } from "bun:test";
+import { version } from "../../package.json";
 import { resolveModel } from "./model-resolver";
 import { parseAnthropicRequest } from "./anthropic-inbound";
 import { parseOpenAIRequest } from "./openai-inbound";
@@ -136,15 +137,21 @@ describe("streamProxyRequest OpenCode Go session routing", () => {
   });
 
   test("adds the stable conversation header on an OpenAI streaming request", async () => {
-    let headers: Headers | undefined;
+    const captured: Headers[] = [];
     globalThis.fetch = (async (_input, init = {}) => {
-      headers = new Headers(init.headers);
+      captured.push(new Headers(init.headers));
       return new Response("data: [DONE]\\n\\n", { status: 200, headers: { "Content-Type": "text/event-stream" } });
     }) as typeof fetch;
 
-    await streamProxyRequest({ agent: "codex", sessionId: "conversation-123", mode: "auto", model: "test-model", messages: [] }, opencodeProvider("openai-completions"), "openai");
+    const request = { agent: "codex", sessionId: "conversation-123", mode: "auto" as const, model: "test-model", messages: [] };
+    await streamProxyRequest(request, opencodeProvider("openai-completions"), "openai");
+    await streamProxyRequest(request, opencodeProvider("openai-completions"), "openai");
 
-    expect(headers?.get("x-opencode-session")).toBe("conversation-123");
+    expect(captured).toHaveLength(2);
+    for (const headers of captured) {
+      expect(headers.get("x-opencode-session")).toBe("conversation-123");
+      expect(headers.get("user-agent")).toBe(`anima/${version} (codex)`);
+    }
   });
 
   test("adds a deterministic fallback header on an Anthropic streaming request", async () => {
@@ -157,22 +164,67 @@ describe("streamProxyRequest OpenCode Go session routing", () => {
     await streamProxyRequest({ agent: "proxy-gateway", mode: "auto", model: "test-model", messages: [] }, opencodeProvider("anthropic-messages"), "anthropic");
 
     expect(headers?.get("x-opencode-session")).toBe("anima:proxy-gateway");
+    expect(headers?.get("user-agent")).toBe(`anima/${version} (proxy-gateway)`);
   });
 
-  test("does not add the OpenCode header for other streaming providers", async () => {
+  test("replaces configured header aliases and keeps unrelated provider headers", async () => {
     let headers: Headers | undefined;
     globalThis.fetch = (async (_input, init = {}) => {
       headers = new Headers(init.headers);
       return new Response("data: [DONE]\\n\\n", { status: 200, headers: { "Content-Type": "text/event-stream" } });
     }) as typeof fetch;
 
+    const provider: ProviderDef = {
+      ...opencodeProvider("openai-completions"),
+      headers: {
+        "user-agent": "configured-agent/9.9",
+        "X-OpenCode-Session": "configured-session",
+        "x-custom-provider": "kept",
+      },
+    };
+
     await streamProxyRequest(
       { agent: "codex", sessionId: "conversation-123", mode: "auto", model: "test-model", messages: [] },
-      { id: "exampleprov", label: "Nahcrof", baseUrl: "https://exampleprov.example/v1", api: "openai-completions", apiKey: "test-key", models: [{ id: "test-model" }] },
+      provider,
       "openai",
     );
 
-    expect(headers?.get("x-opencode-session")).toBeNull();
+    expect(headers?.get("user-agent")).toBe(`anima/${version} (codex)`);
+    expect(headers?.get("x-opencode-session")).toBe("conversation-123");
+    expect(headers?.get("x-custom-provider")).toBe("kept");
+  });
+
+  // Identical request and protocol, provider is the only variable: OpenCode Go
+  // gets the session/user-agent pair, every other provider gets neither.
+  test("only adds the OpenCode header when the provider is OpenCode Go", async () => {
+    const request = { agent: "codex", sessionId: "conversation-123", mode: "auto" as const, model: "test-model", messages: [] };
+    const otherProvider: ProviderDef = {
+      id: "exampleprov",
+      label: "Nahcrof",
+      baseUrl: "https://exampleprov.example/v1",
+      api: "anthropic-messages",
+      endpoint: "/messages",
+      apiKey: "test-key",
+      models: [{ id: "test-model" }],
+    };
+
+    const captured: Headers[] = [];
+    globalThis.fetch = (async (_input, init = {}) => {
+      captured.push(new Headers(init.headers));
+      return new Response("event: message_stop\\ndata: {}\\n\\n", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    }) as typeof fetch;
+
+    await streamProxyRequest(request, opencodeProvider("anthropic-messages"), "anthropic");
+    await streamProxyRequest(request, otherProvider, "anthropic");
+
+    expect(captured).toHaveLength(2);
+    const [opencodeHeaders, otherHeaders] = captured;
+
+    expect(opencodeHeaders.get("x-opencode-session")).toBe("conversation-123");
+    expect(opencodeHeaders.get("user-agent")).toBe(`anima/${version} (codex)`);
+
+    expect(otherHeaders.get("x-opencode-session")).toBeNull();
+    expect(otherHeaders.get("user-agent")).toBeNull();
   });
 });
 
