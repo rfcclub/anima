@@ -28,6 +28,7 @@ _archive/
 *.tsbuildinfo
 *.bak*
 *.tar.gz
+*.tgz
 state/
 .qwen-review-output.json
 package-lock.json

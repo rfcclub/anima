@@ -7,10 +7,7 @@
   "types": "dist/index.d.ts",
   "files": ["dist"],
   "scripts": {
-    "build": "tsc",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "prepublishOnly": "bun run build"
+    "prepack": "bun -e \"const { existsSync } = require('node:fs'); if (!existsSync('dist/index.js')) { console.error('dist/ is missing: run bun run build in packages/openclaw-anima-adapter and copy its dist/ into this staging folder before packing or publishing'); process.exit(1); }\""
   },
   "dependencies": {
     "@anima/context-engine": "file:../context-engine"
