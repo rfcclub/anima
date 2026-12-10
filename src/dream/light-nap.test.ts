@@ -2,7 +2,7 @@ import { test, expect, beforeEach, afterEach } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { appendBeamEntries, parseBeamEntries, type BeamEntry } from "./light-nap";
+import { acquireBeamFileLock, appendBeamEntries, parseBeamEntries, type BeamEntry } from "./light-nap";
 
 let dir: string;
 
@@ -104,4 +104,62 @@ test("a stale lock file left by a dead process is broken instead of wedging the 
   await appendBeamEntries(dir, [makeBeam()]);
 
   expect(parseBeamEntries(readFileSync(join(beamsDir, "2026-09-13.md"), "utf-8"))).toHaveLength(1);
+});
+
+test("release is owner-checked: a holder whose lock was taken over never deletes the new owner's lock", async () => {
+  const lockPath = join(dir, "owner-check.lock");
+  const first = await acquireBeamFileLock(lockPath);
+  // Simulate a takeover: a peer rewrites the lock with its own owner token and pid.
+  writeFileSync(lockPath, JSON.stringify({ token: "peer-token", pid: process.pid }));
+
+  await first.release();
+
+  // The original holder must not unlink a lock it no longer owns.
+  expect(existsSync(lockPath)).toBe(true);
+});
+
+test("release deletes the lock it still owns", async () => {
+  const lockPath = join(dir, "owned.lock");
+  const lock = await acquireBeamFileLock(lockPath);
+  expect(existsSync(lockPath)).toBe(true);
+  await lock.release();
+  expect(existsSync(lockPath)).toBe(false);
+});
+
+test("a lock held by a live process is not reclaimed by a waiter even after the stale window", async () => {
+  const lockPath = join(dir, "live-holder.lock");
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, "..", "..", "__tests__", "dream", "fixtures", "beam-lock-holder.ts"), lockPath, "30000"], {
+    stdout: "pipe", stderr: "pipe",
+  });
+  try {
+    // Wait for the child to report it holds the lock.
+    const reader = child.stdout.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toContain("held");
+
+    // Age the lock file past the stale window. A pid-blind waiter would break it; this one must
+    // not, because the recorded owner process is still alive (#631 review).
+    const old = new Date(Date.now() - 10 * 60 * 1000);
+    utimesSync(lockPath, old, old);
+
+    await expect(
+      acquireBeamFileLock(lockPath, { staleMs: 1000, waitMs: 300, retryMs: 20 }),
+    ).rejects.toThrow(/timed out waiting for beam file lock/);
+  } finally {
+    child.kill();
+    await child.exited;
+  }
+});
+
+test("a lock left by a dead process is reclaimed, so a crash cannot wedge the file", async () => {
+  const lockPath = join(dir, "dead-holder.lock");
+  // A pid that is not running (a very high pid is not in use on the test host).
+  writeFileSync(lockPath, JSON.stringify({ token: "dead", pid: 2 ** 22 }));
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  utimesSync(lockPath, old, old);
+
+  const lock = await acquireBeamFileLock(lockPath, { staleMs: 1000, waitMs: 2000, retryMs: 20 });
+  expect(existsSync(lockPath)).toBe(true);
+  await lock.release();
+  expect(existsSync(lockPath)).toBe(false);
 });
