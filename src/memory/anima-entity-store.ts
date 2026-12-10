@@ -245,12 +245,18 @@ export class AnimaEntityStore {
   async rememberOnce(
     tag: string,
     entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
-  ): Promise<{ entry: AgentMemoryEntry; wrote: boolean }> {
+  ): Promise<{ entry: AgentMemoryEntry; wrote: boolean; refused?: boolean }> {
     return this.db.transaction(() => {
       const existing = this.findRowByTag(tag);
       if (existing) return { entry: this.toAgentMemoryEntry(existing), wrote: false };
-      const garbage = this.garbageEntry(entry);
-      if (garbage) return { entry: garbage, wrote: false };
+      // The garbage filter exists to keep auto-captured transcript noise and tool-call blobs out of
+      // the neuron table. A cross-session summary is generated text with its own source, not a
+      // transcript line, so it is never refused: refusing it would drop a conversation's
+      // continuity summary for good (#631 review).
+      const garbage = entry.source === "cross-session-memory" ? undefined : this.garbageEntry(entry);
+      // A refusal is not "already present": the content was never persisted, so the caller must
+      // not mark its work done (#631 review).
+      if (garbage) return { entry: garbage, wrote: false, refused: true };
       const tags = entry.tags?.includes(tag) ? entry.tags : [...(entry.tags ?? []), tag];
       return { entry: this.insertEntry({ ...entry, tags }), wrote: true };
     }).immediate();
