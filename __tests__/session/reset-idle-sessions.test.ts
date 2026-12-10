@@ -117,6 +117,53 @@ describe("resetIdleSessions", () => {
     store.close();
   });
 
+  test("an orphaned stale rotation claim does not keep an idle session open forever", async () => {
+    const store = makeStore();
+    const session = store.createSession("bruno", "talk");
+    store.appendTurn(session.id, "user", "old context");
+    const activity = store.sessionActivity(session.id);
+    // A rotator claimed this session and died mid-summary: the claim is recorded but nobody renews it.
+    expect(store.claimSessionRotation(session.id, activity.lastTurnId, activity.foregroundVersion, "dead-rotator", new Date(0).toISOString())).toBe(true);
+    // Past the stale window, the claim belongs to a rotator that is no longer alive.
+    await new Promise((r) => setTimeout(r, 30));
+
+    let summarized = false;
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno"],
+      now: LATER,
+      claimStaleMs: 10,
+      onEnd: async () => { summarized = true; },
+    });
+
+    expect(summarized).toBe(true);
+    expect(result.reset.map((entry) => entry.sessionId)).toEqual([session.id]);
+    expect(store.getSession(session.id)?.ended).toBeTruthy();
+    expect(store.sessionRotationClaim(session.id)).toBeNull();
+    store.close();
+  });
+
+  test("a live rotation claim still defers to the rotator", async () => {
+    const store = makeStore();
+    const session = store.createSession("bruno", "talk");
+    store.appendTurn(session.id, "user", "old context");
+    const activity = store.sessionActivity(session.id);
+    expect(store.claimSessionRotation(session.id, activity.lastTurnId, activity.foregroundVersion, "live-rotator", new Date().toISOString())).toBe(true);
+
+    let summarized = false;
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno"],
+      now: LATER,
+      onEnd: async () => { summarized = true; },
+    });
+
+    expect(summarized).toBe(false);
+    expect(result.reset).toEqual([]);
+    expect(store.sessionRotationClaim(session.id)).toBe("live-rotator");
+    store.close();
+  });
+
   test("one handoff covers every idle conversation of the same agent", async () => {
     const store = makeStore();
     const talk = store.createSession("bruno", "talk");

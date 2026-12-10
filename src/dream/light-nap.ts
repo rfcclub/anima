@@ -48,8 +48,37 @@ export async function appendBeamEntries(roomDir: string, beams: BeamEntry[]): Pr
     byDate.set(date, existing);
   }
   for (const [date, dateBeams] of byDate) {
-    await appendBeamsForDate(roomDir, date, dateBeams);
+    await withBeamFileLock(join(roomDir, "staging", "beams", `${date}.md`), () =>
+      appendBeamsForDate(roomDir, date, dateBeams));
   }
+}
+
+/**
+ * Serialize the whole-file read-modify-write of one beam file inside this process (#631). Two
+ * session-end handlers for the same agent can finish at the same instant; without this one of
+ * them reads the file before the other appended and overwrites the other's beams.
+ */
+const beamFileLocks = new Map<string, Promise<unknown>>();
+
+async function withBeamFileLock<T>(filePath: string, run: () => Promise<T>): Promise<T> {
+  const previous = beamFileLocks.get(filePath) ?? Promise.resolve();
+  const current = previous.then(run, run);
+  beamFileLocks.set(filePath, current.catch(() => {}));
+  try {
+    return await current;
+  } finally {
+    if (beamFileLocks.get(filePath) === current) beamFileLocks.delete(filePath);
+  }
+}
+
+/**
+ * A beam already present in the file, identified by the session event it came from: the same
+ * (session, timestamp, content) triple means the same turn was classified twice — for instance a
+ * second session-end handler that summarized the same turn set after a stale-claim takeover — not
+ * two distinct beams that happen to look alike (#631).
+ */
+function beamIdentity(beam: BeamEntry): string {
+  return `${beam.session}\u0000${beam.timestamp}\u0000${beam.content}`;
 }
 
 async function appendBeamsForDate(
@@ -67,13 +96,22 @@ async function appendBeamsForDate(
     existing = await readFile(filePath, "utf-8");
   }
 
+  const seen = new Set(parseBeamEntries(existing).map(beamIdentity));
+  const fresh = beams.filter((beam) => {
+    const identity = beamIdentity(beam);
+    if (seen.has(identity)) return false;
+    seen.add(identity);
+    return true;
+  });
+  if (fresh.length === 0) return;
+
   const lines: string[] = [];
   if (existing.length === 0) {
     lines.push(`# Beams — ${date}`);
     lines.push("");
   }
 
-  for (const beam of beams) {
+  for (const beam of fresh) {
     lines.push(`## Beam — ${beam.timestamp}`);
     lines.push(`- Agent: ${beam.agent}`);
     lines.push(`- Session: ${beam.session}`);

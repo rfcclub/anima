@@ -551,6 +551,64 @@ describe("rotateTalkSession", () => {
     rmSync(dbPath, { force: true });
   });
 
+  test("sweeps an orphaned stale claim on a non-latest session and ends it once", async () => {
+    const store = makeStore();
+    const old = store.createSession("finn", "talk");
+    store.appendTurn(old.id, "user", "old context");
+    // A rotator claimed the old session, then died mid-summary. A talk that gave up waiting got a
+    // fresh session, so the claimed one is no longer the latest and no rotation revisits it.
+    const activity = store.sessionActivity(old.id);
+    expect(store.claimSessionRotation(old.id, activity.lastTurnId, activity.foregroundVersion, "dead-rotator", new Date(0).toISOString())).toBe(true);
+    // The rotator died: its liveness stamp stopped moving a long time ago.
+    expect(store.renewSessionRotation(old.id, "dead-rotator", new Date(0).toISOString())).toBe(true);
+    const successor = store.beginForegroundTurn("finn", "talk");
+    expect(successor.session.id).not.toBe(old.id);
+    store.finishForegroundTurn(successor.token);
+    // Past the stale window, the claim belongs to a rotator that is no longer alive.
+    await new Promise((r) => setTimeout(r, 30));
+
+    const summaries: string[] = [];
+    const result = await rotateTalkSession({
+      store,
+      agent: "finn",
+      claimStaleMs: 50,
+      onEnd: async (sessionId) => { summaries.push(sessionId); },
+      log: () => {},
+    });
+
+    // The successor is young and small, so it is reused; the orphaned session is ended and
+    // summarized rather than left open forever.
+    expect(result.rotated).toBe(false);
+    expect(result.session?.id).toBe(successor.session.id);
+    expect(store.getSession(old.id)?.ended).toBeTruthy();
+    expect(summaries).toEqual([old.id]);
+    expect(store.sessionRotationClaim(old.id)).toBeNull();
+    store.close();
+  });
+
+  test("leaves a live rotation claim on a non-latest session to its owner", async () => {
+    const store = makeStore();
+    const old = store.createSession("finn", "talk");
+    store.appendTurn(old.id, "user", "old context");
+    const activity = store.sessionActivity(old.id);
+    expect(store.claimSessionRotation(old.id, activity.lastTurnId, activity.foregroundVersion, "live-rotator", new Date().toISOString())).toBe(true);
+    const successor = store.beginForegroundTurn("finn", "talk");
+    store.finishForegroundTurn(successor.token);
+
+    let summaries = 0;
+    await rotateTalkSession({
+      store,
+      agent: "finn",
+      onEnd: async () => { summaries++; },
+      log: () => {},
+    });
+
+    expect(summaries).toBe(0);
+    expect(store.getSession(old.id)?.ended).toBeNull();
+    expect(store.sessionRotationClaim(old.id)).toBe("live-rotator");
+    store.close();
+  });
+
   test("defaults bound the session to one day and a turn count", () => {
     expect(DEFAULT_TALK_ROTATE_AGE_MS).toBe(24 * 60 * 60 * 1000);
     expect(DEFAULT_TALK_ROTATE_TURNS).toBeGreaterThan(0);

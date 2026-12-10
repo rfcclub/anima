@@ -67,3 +67,23 @@ test("appendBeamEntries groups entries with different dates into separate files"
   expect(day1[0].agent).toBe("hana");
   expect(day2[0].agent).toBe("lena");
 });
+
+test("appendBeamEntries does not duplicate a beam already recorded for the same session event", async () => {
+  const beam = makeBeam({ session: "session-1" });
+  await appendBeamEntries(dir, [beam]);
+  // A second end handler summarizing the same turns must not append the same beams again.
+  await appendBeamEntries(dir, [beam]);
+
+  const parsed = parseBeamEntries(readFileSync(join(dir, "staging", "beams", "2026-09-13.md"), "utf-8"));
+  expect(parsed).toHaveLength(1);
+});
+
+test("concurrent appends to one date file do not lose each other's beams", async () => {
+  await Promise.all([
+    appendBeamEntries(dir, [makeBeam({ timestamp: "2026-09-13T18:00:00.000Z", session: "a" })]),
+    appendBeamEntries(dir, [makeBeam({ timestamp: "2026-09-13T21:00:00.000Z", session: "b" })]),
+  ]);
+
+  const parsed = parseBeamEntries(readFileSync(join(dir, "staging", "beams", "2026-09-13.md"), "utf-8"));
+  expect(parsed.map((b) => b.session).sort()).toEqual(["a", "b"]);
+});

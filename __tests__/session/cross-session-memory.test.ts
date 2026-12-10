@@ -268,3 +268,160 @@ describe("cross-session-memory — write claim fencing", () => {
     rmSync(dbPath, { force: true });
   });
 });
+
+// ── The whole end handler is fenced, not only the memory write (#631) ─────────
+//
+// LightNap is a second side effect of the same handler: it appends beam entries from the turns.
+// Two handlers on one turn set — a stale-claim takeover, or two processes ending the same session
+// — must leave one summary and one beam set. And a handler that finds the write claimed must wait
+// for the owner's outcome instead of dropping the summary when the owner dies before writing.
+
+describe("cross-session-memory — end handler is exactly-once end to end", () => {
+  function setup() {
+    const dbPath = join(tmpdir(), `test-summary-handler-${Date.now()}-${Math.random()}.db`);
+    const roomDir = mkdtempSync(join(tmpdir(), "anima-summary-handler-"));
+    const first = new SessionStore(dbPath);
+    const second = new SessionStore(dbPath);
+    const session = first.createSession("finn", "talk");
+    first.appendTurn(session.id, "user", "nothing notable here");
+    first.appendTurn(session.id, "assistant", "I realized the pacing lever is the harness.");
+    const written: Array<{ tags?: string[] }> = [];
+    const memoryStore = {
+      remember: async (entry: { tags?: string[] }) => {
+        written.push(entry);
+        return { id: String(written.length), createdAt: new Date().toISOString(), ...entry } as any;
+      },
+      recall: async () => [],
+      bootstrap: async () => [],
+    } as any;
+    const beams = () => {
+      const filePath = join(roomDir, "staging", "beams", `${first.getTurns(session.id)[0]!.ts.slice(0, 10)}.md`);
+      return existsSync(filePath) ? parseBeamEntries(readFileSync(filePath, "utf-8")) : [];
+    };
+    const cleanup = () => {
+      first.close();
+      second.close();
+      rmSync(dbPath, { force: true });
+      rmSync(roomDir, { recursive: true, force: true });
+    };
+    return { first, second, session, written, memoryStore, beams, roomDir, cleanup };
+  }
+
+  test("two concurrent handlers of one turn set write one summary and one beam set", async () => {
+    const { first, second, session, written, memoryStore, beams, roomDir, cleanup } = setup();
+    const turns = first.getTurns(session.id);
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => { openGate = resolve; });
+    const provider = {
+      name: "fake",
+      query: async () => {
+        await gate;
+        return { message: { role: "assistant" as const, content: "summary" } };
+      },
+    } as any;
+    const { buildSessionEndHandler } = await import("../../src/session/cross-session-memory");
+    const handlerA = buildSessionEndHandler(memoryStore, provider, first, undefined, roomDir);
+    const handlerB = buildSessionEndHandler(memoryStore, provider, second, undefined, roomDir);
+
+    const race = Promise.all([
+      handlerA(session.id, "finn"),
+      handlerB(session.id, "finn"),
+    ]);
+    await new Promise((r) => setTimeout(r, 50));
+    openGate();
+    await race;
+
+    expect(written).toHaveLength(1);
+    expect(beams()).toHaveLength(1);
+    cleanup();
+  });
+
+  test("the same handler run twice leaves one beam set", async () => {
+    const { first, session, written, memoryStore, beams, roomDir, cleanup } = setup();
+    const provider = {
+      name: "fake",
+      query: async () => ({ message: { role: "assistant" as const, content: "summary" } }),
+    } as any;
+    const { buildSessionEndHandler } = await import("../../src/session/cross-session-memory");
+    const handler = buildSessionEndHandler(memoryStore, provider, first, undefined, roomDir);
+    await handler(session.id, "finn");
+    await handler(session.id, "finn");
+    expect(written).toHaveLength(1);
+    expect(beams()).toHaveLength(1);
+    cleanup();
+  });
+
+  test("a busy handler waits for the owner's outcome and persists after the owner dies", async () => {
+    const { first, second, session, written, memoryStore, cleanup } = setup();
+    const turns = first.getTurns(session.id);
+    const key = (await import("../../src/session/cross-session-memory"))
+      .sessionSummaryKey(session.id, turns[turns.length - 1]!.id);
+    // A live handler claimed the write and then died before `remember`: the claim row stays
+    // "claiming" until it goes stale. The waiting handler must not drop the summary.
+    expect(first.claimSummaryWrite(key, session.id, turns[turns.length - 1]!.id, "dead-token", new Date(0).toISOString())).toBe("claimed");
+    const provider = {
+      name: "fake",
+      query: async () => ({ message: { role: "assistant" as const, content: "summary" } }),
+    } as any;
+
+    const waiting = writeSessionSummary(memoryStore, provider, session.id, turns, undefined, second, {
+      claimWaitMs: 2000,
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    // The dead owner's claim is given back (or goes stale); the waiter takes over and writes.
+    second.releaseSummaryWrite(key, "dead-token");
+    await waiting;
+    expect(written).toHaveLength(1);
+    cleanup();
+  });
+
+  test("a busy handler gives up after a bounded wait and leaves the claim to the owner", async () => {
+    const { first, second, session, written, memoryStore, cleanup } = setup();
+    const turns = first.getTurns(session.id);
+    const key = (await import("../../src/session/cross-session-memory"))
+      .sessionSummaryKey(session.id, turns[turns.length - 1]!.id);
+    expect(first.claimSummaryWrite(key, session.id, turns[turns.length - 1]!.id, "live-token", new Date(0).toISOString())).toBe("claimed");
+    let providerCalls = 0;
+    const provider = {
+      name: "fake",
+      query: async () => {
+        providerCalls++;
+        return { message: { role: "assistant" as const, content: "summary" } };
+      },
+    } as any;
+
+    await writeSessionSummary(memoryStore, provider, session.id, turns, undefined, second, { claimWaitMs: 50 });
+    expect(written).toHaveLength(0);
+    expect(providerCalls).toBe(0);
+    cleanup();
+  });
+
+  test("the write claim is renewed during a slow summarize so nobody pays for the summary twice", async () => {
+    const { first, second, session, written, memoryStore, cleanup } = setup();
+    const turns = first.getTurns(session.id);
+    let providerCalls = 0;
+    const provider = {
+      name: "fake",
+      query: async () => {
+        providerCalls++;
+        await new Promise((r) => setTimeout(r, 400));
+        return { message: { role: "assistant" as const, content: "summary" } };
+      },
+    } as any;
+
+    const owner = writeSessionSummary(memoryStore, provider, session.id, turns, undefined, first, {
+      claimStaleMs: 90,
+      claimWaitMs: 5000,
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const other = writeSessionSummary(memoryStore, provider, session.id, turns, undefined, second, {
+      claimStaleMs: 90,
+      claimWaitMs: 5000,
+    });
+    await Promise.all([owner, other]);
+
+    expect(providerCalls).toBe(1);
+    expect(written).toHaveLength(1);
+    cleanup();
+  });
+});
