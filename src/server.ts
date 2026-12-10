@@ -34,7 +34,7 @@ import type { LegioDescriptor, LegioType } from "./agora/types";
 import { SessionStore } from "./memory/session-store";
 import { acquireSharedWriterLock, type SharedWriterLock } from "./conversation/writer-lock";
 import { detectReboot } from "./session/boot-id";
-import { buildSessionEndHandler, lightNapFromTurns } from "./session/cross-session-memory";
+import { buildSessionEndHandler, lightNapFromTurns, type SessionEndResult } from "./session/cross-session-memory";
 import { MemoryHealthRegistry } from "./memory/health-registry";
 import type { ReflectionScheduler } from "./continuity/reflection-engine";
 import { PULSE_ANIMA_HEALTH_FIELD, pulseAnimaHealthField } from "./continuity/pulse-readiness";
@@ -877,7 +877,7 @@ function createDefaultAgoraClient(): AgoraClient {
 
 // Set where the session-end handler is built (a different function than the DeepDream cron);
 // the cron reads it when it fires.
-let postDreamSessionEnd: ((sessionId: string, agentName: string, sourceStore?: SessionStore) => Promise<void>) | undefined;
+let postDreamSessionEnd: ((sessionId: string, agentName: string, sourceStore?: SessionStore) => Promise<SessionEndResult | void>) | undefined;
 
 export async function startServer(gateway?: TelegramGateway, agoraClient?: AgoraClient): Promise<ReturnType<typeof Bun.serve>> {
   if (gateway) telegramGateway = gateway;
@@ -1050,19 +1050,28 @@ if (import.meta.main) {
     const activationMode = processActivationMode();
     if (isReboot) log("info", "system reboot detected", { bootId: currentBootId });
 
-    // Build session-end handler for cross-session memory persistence
-    const sessionEndHandler = async (sessionId: string, agentName: string, sourceStore?: SessionStore): Promise<void> => {
+    // Build session-end handler for cross-session memory persistence.
+    // Returns the end handler's outcome so a caller that decides whether to end the session (the
+    // idle reset) can keep it open when the summary is not durable yet (#631 review). A thrown
+    // summary write reaches the caller too, for the same reason. Callers that end the session
+    // regardless — `/new`, an agent switch, the channel gateways — use `voidSessionEndHandler`,
+    // which logs a failure and swallows it exactly as before.
+    const sessionEndHandler = async (sessionId: string, agentName: string, sourceStore?: SessionStore): Promise<SessionEndResult | undefined> => {
+      const memoryStore = MemoryHealthRegistry.getInstance().get(agentName);
+      if (!memoryStore) {
+        log("info", "onEnd: no memory store for agent", { agent: agentName });
+        return undefined;
+      }
+      const roomDir = join(roomsDir(), agentName);
+      const provider = await resolveAgentProvider(roomDir);
+      const handler = buildSessionEndHandler(memoryStore, provider, sourceStore ?? resolveSessionStore(sessionId, [sessionStore, getTownSessionStore()]) ?? sessionStore, undefined, roomDir);
+      return await handler(sessionId, agentName);
+    };
+    const voidSessionEndHandler = async (sessionId: string, agentName: string, sourceStore?: SessionStore): Promise<void> => {
       try {
-        const memoryStore = MemoryHealthRegistry.getInstance().get(agentName);
-        if (!memoryStore) {
-          log("info", "onEnd: no memory store for agent", { agent: agentName });
-          return;
-        }
-        const roomDir = join(roomsDir(), agentName);
-        const provider = await resolveAgentProvider(roomDir);
-        const handler = buildSessionEndHandler(memoryStore, provider, sourceStore ?? resolveSessionStore(sessionId, [sessionStore, getTownSessionStore()]) ?? sessionStore, undefined, roomDir);
-        await handler(sessionId, agentName);
+        await sessionEndHandler(sessionId, agentName, sourceStore);
       } catch (err) {
+        // A caller that ends the session regardless has no way to retry the summary; log it.
         log("error", "onEnd handler failed", { agent: agentName, error: String(err) });
       }
     };
@@ -1116,7 +1125,7 @@ if (import.meta.main) {
           store: getTownSessionStore(),
           agents: colonyAgents.map((a) => a.name),
           channel: "ui",
-          onEnd: sessionEndHandler,
+          onEnd: voidSessionEndHandler,
         });
         for (const f of sent.failed) {
           log("error", "town send-agents-home failed for agent", { agent: f.agent, error: f.error });
@@ -1130,7 +1139,7 @@ if (import.meta.main) {
 
     const threadDbPath = join(process.env.ANIMA_STATE_DIR ?? join(process.cwd(), "state"), "threads.db");
     const threadStore = new PersistentThreadStore(new Database(threadDbPath));
-    const gateway = createGatewayFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: sessionEndHandler });
+    const gateway = createGatewayFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: voidSessionEndHandler });
     const mainServer = startServer(gateway ?? undefined);
 
     if (gateway) {
@@ -1139,7 +1148,7 @@ if (import.meta.main) {
     }
 
     // Start per-agent gateways (ANIMA_TELEGRAM_BOT_TOKEN_<AGENT> env vars)
-    const agentGateways = createMultiAgentGatewaysFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: sessionEndHandler });
+    const agentGateways = createMultiAgentGatewaysFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: voidSessionEndHandler });
     for (const agentGateway of agentGateways) {
       await agentGateway.start();
     }
@@ -1185,7 +1194,7 @@ if (import.meta.main) {
             roomsDir: roomsDir(),
             sessionStore,
             threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore,
-            onEnd: sessionEndHandler,
+            onEnd: voidSessionEndHandler,
           }));
         }
         const meshActivation = activationMode === "gate" || activationMode === "enforce"
