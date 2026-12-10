@@ -58,11 +58,17 @@ const segmentRuns = (segment: string) => {
     .split(/\s+/)
     .map(token => token.replace(/^\(+/, "").replace(/\)+$/, ""))
     .filter(Boolean);
+  let sawWrapper = false;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]!;
     if (ASSIGNMENT.test(token)) continue;
-    if (FOREIGN_WRAPPERS.has(basename(token)) || token.startsWith("-")) continue;
-    return FOREIGN_MANAGERS.has(basename(token));
+    if (FOREIGN_WRAPPERS.has(basename(token))) {
+      sawWrapper = true;
+      continue;
+    }
+    if (token.startsWith("-")) continue;
+    if (FOREIGN_MANAGERS.has(basename(token))) return true;
+    if (!sawWrapper) return false;
   }
   return false;
 };
