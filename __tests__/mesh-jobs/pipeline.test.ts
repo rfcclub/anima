@@ -16,6 +16,7 @@ import {
   issueDigest,
   issueStillNeedsWork,
   loadPipelineConfig,
+  verifyAssigneeDispatch,
   type PipelineConfig,
 } from "../../src/mesh-jobs/pipeline";
 import { issueDigest12 } from "../../src/work/approval";
@@ -1802,5 +1803,355 @@ describe("issue claim lifecycle in pipeline (#833)", () => {
     } finally {
       store.close();
     }
+  });
+});
+
+describe("assignee dispatch mode (#686)", () => {
+  const ASSIGNEE_CONFIG: PipelineConfig = {
+    ...CONFIG,
+    dispatchMode: "assignee",
+    laneAssignee: "lane-bot",
+    allowedAssigners: ["owner-user", "orchestrator[bot]"],
+  };
+
+  function assigneeGraphQl(
+    kind: "issue" | "pullRequest",
+    options: {
+      assignees?: string[];
+      assigneesHasNextPage?: boolean;
+      events?: Array<{
+        __typename?: string;
+        createdAt?: string;
+        actor?: { __typename?: string; login?: string } | null;
+        assignee?: { __typename?: string; login?: string } | null;
+      }>;
+      errors?: unknown;
+    } = {},
+  ): string {
+    const assignees = options.assignees ?? ["lane-bot"];
+    const events = options.events ?? [
+      {
+        __typename: "AssignedEvent",
+        createdAt: "2026-11-02T00:00:00Z",
+        actor: { __typename: "User", login: "owner-user" },
+        assignee: { __typename: "User", login: "lane-bot" },
+      },
+    ];
+    return JSON.stringify({
+      ...(options.errors ? { errors: options.errors } : {}),
+      data: {
+        repository: {
+          [kind]: {
+            assignees: {
+              nodes: assignees.map((login) => ({ login })),
+              pageInfo: { hasNextPage: options.assigneesHasNextPage ?? false },
+            },
+            timelineItems: { nodes: events },
+          },
+        },
+      },
+    });
+  }
+
+  test("loadPipelineConfig validates dispatchMode, laneAssignee, and allowedAssigners", () => {
+    write({
+      repos: ["rfcclub/anima"],
+      notBefore: "2026-11-01T20:00:00Z",
+      dispatchMode: "assignee",
+      laneAssignee: "lane-bot",
+      allowedAssigners: ["owner-user", "orchestrator[bot]"],
+    });
+    const loaded = loadPipelineConfig(path)!;
+    expect(loaded.dispatchMode).toBe("assignee");
+    expect(loaded.laneAssignee).toBe("lane-bot");
+    expect(loaded.allowedAssigners).toEqual(["owner-user", "orchestrator[bot]"]);
+
+    // Label mode omits optional assignee fields when absent.
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z" });
+    const defaultCfg = loadPipelineConfig(path)!;
+    expect("dispatchMode" in defaultCfg).toBe(false);
+    expect("laneAssignee" in defaultCfg).toBe(false);
+    expect("allowedAssigners" in defaultCfg).toBe(false);
+
+    // Invalid configurations fail closed.
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", dispatchMode: "webhook" });
+    expect(errorOf(() => loadPipelineConfig(path))).toContain("dispatchMode");
+
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", dispatchMode: "assignee", allowedAssigners: ["owner-user"] });
+    expect(errorOf(() => loadPipelineConfig(path))).toContain("laneAssignee");
+
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", dispatchMode: "assignee", laneAssignee: "lane-bot" });
+    expect(errorOf(() => loadPipelineConfig(path))).toContain("allowedAssigners");
+
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", dispatchMode: "assignee", laneAssignee: "lane-bot", allowedAssigners: [] });
+    expect(errorOf(() => loadPipelineConfig(path))).toContain("allowedAssigners");
+
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", dispatchMode: "assignee", laneAssignee: "bad login!", allowedAssigners: ["owner-user"] });
+    expect(errorOf(() => loadPipelineConfig(path))).toContain("laneAssignee");
+
+    write({ repos: ["rfcclub/anima"], notBefore: "2026-11-01T20:00:00Z", dispatchMode: "assignee", laneAssignee: "lane-bot", allowedAssigners: ["owner-user", "OWNER-USER"] });
+    expect(errorOf(() => loadPipelineConfig(path))).toContain("duplicate allowedAssigner");
+  });
+
+  test("dispatches approved enhancement assigned by allowed User or Bot actor and comments once on fresh enqueue", async () => {
+    const calls: string[][] = [];
+    const comments: string[] = [];
+    const enqueued: Array<Record<string, any>> = [];
+    const listed = [
+      { ...issue(10, "enh by user", ["enhancement", "orca:approved"]), assignees: [{ login: "lane-bot" }] },
+      { ...issue(11, "enh by bot", ["enhancement", "orca:approved"]), assignees: [{ login: "lane-bot" }] },
+    ];
+    const gh = async (args: string[]): Promise<string> => {
+      calls.push(args);
+      if (args[0] === "issue" && args[1] === "list") return JSON.stringify(listed);
+      if (args[0] === "api" && args[1] === "graphql") {
+        const isIssue11 = args.includes("number=11");
+        return assigneeGraphQl("issue", {
+          events: [
+            {
+              __typename: "AssignedEvent",
+              createdAt: "2026-11-02T00:00:00Z",
+              actor: isIssue11
+                ? { __typename: "Bot", login: "orchestrator" }
+                : { __typename: "User", login: "owner-user" },
+              assignee: { __typename: "User", login: "lane-bot" },
+            },
+          ],
+        });
+      }
+      if (args[0] === "api" && args[1] === "-X" && args[2] === "POST" && args[3]?.endsWith("/comments")) {
+        comments.push(args[5] ?? "");
+        return "{}";
+      }
+      if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) {
+        return JSON.stringify(["enhancement", "orca:approved"]);
+      }
+      return "{}";
+    };
+
+    const count = await dispatchApprovedIssues({
+      config: ASSIGNEE_CONFIG,
+      work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (job) => { enqueued.push(job); return { id: `job-${enqueued.length}`, state: "queued", createdAt: 1_000 }; } },
+      gh,
+      log: () => {},
+      now: () => 1_000,
+    });
+
+    expect(count).toBe(2);
+    expect(enqueued).toHaveLength(2);
+    expect(calls[0]).toContain("--assignee");
+    expect(calls[0]).toContain("lane-bot");
+    expect(comments).toEqual([
+      "body=Dispatched start-work job `job-1` for assignee `lane-bot` (assigned by `owner-user`).",
+      "body=Dispatched start-work job `job-2` for assignee `lane-bot` (assigned by `orchestrator[bot]`).",
+    ]);
+
+    // Replay (stale createdAt -> not fresh) must not post a duplicate comment.
+    comments.length = 0;
+    const replayCount = await dispatchApprovedIssues({
+      config: ASSIGNEE_CONFIG,
+      work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async () => ({ id: "job-1", state: "queued", createdAt: 0 }) },
+      gh,
+      log: () => {},
+      now: () => 100_000,
+    });
+    expect(replayCount).toBe(0);
+    expect(comments).toHaveLength(0);
+  });
+
+  test("skips disallowed assigner and logs the actor; skips unapproved enhancement but dispatches bug without approval label", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const logs = logLines();
+    const listed = [
+      { ...issue(20, "bad actor", ["enhancement", "orca:approved"]), assignees: [{ login: "lane-bot" }] },
+      { ...issue(21, "unapproved enh", ["enhancement"]), assignees: [{ login: "lane-bot" }] },
+      { ...issue(22, "bug without approval", ["bug"]), assignees: [{ login: "lane-bot" }] },
+    ];
+    const gh = async (args: string[]): Promise<string> => {
+      if (args[0] === "issue" && args[1] === "list") return JSON.stringify(listed);
+      if (args[0] === "api" && args[1] === "graphql") {
+        const isIssue20 = args.includes("number=20");
+        return assigneeGraphQl("issue", {
+          events: [
+            {
+              __typename: "AssignedEvent",
+              createdAt: "2026-11-02T00:00:00Z",
+              actor: isIssue20
+                ? { __typename: "Bot", login: "finn-gotako" }
+                : { __typename: "User", login: "owner-user" },
+              assignee: { __typename: "User", login: "lane-bot" },
+            },
+          ],
+        });
+      }
+      if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) {
+        const num = Number(args[1]!.split("/").pop());
+        return JSON.stringify(num === 22 ? ["bug"] : ["enhancement", "orca:approved"]);
+      }
+      return "{}";
+    };
+
+    const count = await dispatchApprovedIssues({
+      config: ASSIGNEE_CONFIG,
+      work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (job) => { enqueued.push(job); return { id: "job-bug", state: "queued", createdAt: 1_000 }; } },
+      gh,
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.target.number).toBe(22);
+    const skipLog = logs.find((entry) => entry.message === "issue dispatch skipped: invalid or disallowed assignee");
+    expect(skipLog?.fields?.issue).toBe(20);
+    expect(skipLog?.fields?.actor).toBe("finn-gotako[bot]");
+  });
+
+  test("unassigning before poll or before GraphQL re-check prevents dispatch, and unreadable GraphQL fails closed", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const listed = [
+      { ...issue(30, "unassigned in list", ["enhancement", "orca:approved"]), assignees: [{ login: "someone-else" }] },
+      { ...issue(31, "unassigned before graphql", ["enhancement", "orca:approved"]), assignees: [{ login: "lane-bot" }] },
+      { ...issue(32, "graphql error", ["enhancement", "orca:approved"]), assignees: [{ login: "lane-bot" }] },
+    ];
+    const gh = async (args: string[]): Promise<string> => {
+      if (args[0] === "issue" && args[1] === "list") return JSON.stringify(listed);
+      if (args[0] === "api" && args[1] === "graphql") {
+        if (args.includes("number=31")) return assigneeGraphQl("issue", { assignees: [] });
+        return assigneeGraphQl("issue", { errors: [{ message: "boom" }] });
+      }
+      if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) {
+        return JSON.stringify(["enhancement", "orca:approved"]);
+      }
+      return "{}";
+    };
+
+    const count = await dispatchApprovedIssues({
+      config: ASSIGNEE_CONFIG,
+      work: WORK,
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (job) => { enqueued.push(job); return { id: "j", state: "queued", createdAt: 1_000 }; } },
+      gh,
+      log: () => {},
+      now: () => 1_000,
+    });
+
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+
+    // Direct verifyAssigneeDispatch check: latest assignment event overrides an older disallowed one.
+    const latestAllowed = await verifyAssigneeDispatch(
+      async () => assigneeGraphQl("issue", {
+        events: [
+          {
+            __typename: "AssignedEvent",
+            createdAt: "2026-11-01T00:00:00Z",
+            actor: { __typename: "User", login: "stranger" },
+            assignee: { __typename: "User", login: "lane-bot" },
+          },
+          {
+            __typename: "AssignedEvent",
+            createdAt: "2026-11-02T00:00:00Z",
+            actor: { __typename: "Bot", login: "orchestrator" },
+            assignee: { __typename: "User", login: "lane-bot" },
+          },
+        ],
+      }),
+      "rfcclub/anima", "issue", 33, "lane-bot", ["orchestrator[bot]"],
+    );
+    expect(latestAllowed).toEqual({ ok: true, actor: "orchestrator[bot]" });
+  });
+
+  test("dispatchPrReviews in assignee mode verifies assigner, excludes PR author, posts comment, and skips disallowed or unassigned PRs", async () => {
+    const calls: string[][] = [];
+    const comments: string[] = [];
+    const enqueued: Array<Record<string, any>> = [];
+    const logs = logLines();
+    const head1 = "a".repeat(40);
+    const head2 = "b".repeat(40);
+    const head3 = "c".repeat(40);
+    const prs = [
+      {
+        number: 50, headRefOid: head1, isDraft: false, createdAt: "2026-11-02T00:00:00Z",
+        author: { login: "cleo-gotako[bot]" }, labels: [], assignees: [{ login: "lane-bot" }],
+      },
+      {
+        number: 51, headRefOid: head2, isDraft: false, createdAt: "2026-11-02T00:00:00Z",
+        author: { login: "other-dev" }, labels: [], assignees: [{ login: "lane-bot" }],
+      },
+      {
+        number: 52, headRefOid: head3, isDraft: false, createdAt: "2026-11-02T00:00:00Z",
+        author: { login: "other-dev" }, labels: [], assignees: [{ login: "lane-bot" }],
+      },
+    ];
+
+    const gh = async (args: string[]): Promise<string> => {
+      calls.push(args);
+      if (args[0] === "pr" && args[1] === "list") return JSON.stringify(prs);
+      if (args[0] === "api" && args[1] === "graphql") {
+        if (args.includes("number=50")) {
+          return assigneeGraphQl("pullRequest", {
+            events: [{
+              __typename: "AssignedEvent",
+              createdAt: "2026-11-02T00:00:00Z",
+              actor: { __typename: "Bot", login: "orchestrator" },
+              assignee: { __typename: "User", login: "lane-bot" },
+            }],
+          });
+        }
+        if (args.includes("number=51")) {
+          return assigneeGraphQl("pullRequest", {
+            events: [{
+              __typename: "AssignedEvent",
+              createdAt: "2026-11-02T00:00:00Z",
+              actor: { __typename: "User", login: "stranger" },
+              assignee: { __typename: "User", login: "lane-bot" },
+            }],
+          });
+        }
+        return assigneeGraphQl("pullRequest", { assignees: [] });
+      }
+      if (args[0] === "api" && args[1] === "-X" && args[2] === "POST" && args[3]?.endsWith("/comments")) {
+        comments.push(args[5] ?? "");
+        return "{}";
+      }
+      return "{}";
+    };
+
+    const count = await dispatchPrReviews({
+      config: ASSIGNEE_CONFIG,
+      work: {
+        ...WORK,
+        reviewers: [
+          { agent: "cleo", meshId: "cleo-anima-cab0dbd4@host-1", login: "cleo-gotako[bot]" },
+          { agent: "jade", meshId: "jade-anima-cab0dbd4@host-1", login: "jade-gotako[bot]" },
+        ],
+      },
+      store: { listWorks: () => [] },
+      mesh: { enqueue: async (job) => { enqueued.push(job); return { id: "rev-50", state: "queued", createdAt: 1_000 }; } },
+      gh,
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+
+    expect(calls[0]).toContain("--assignee");
+    expect(calls[0]).toContain("lane-bot");
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.target).toEqual({ repo: "rfcclub/anima", kind: "pr", number: 50, headSha: head1 });
+    expect(enqueued[0]!.excluded).toContain("cleo-anima-cab0dbd4@host-1");
+    expect(comments).toEqual([
+      `body=Dispatched review job \`rev-50\` for head \`${head1.slice(0, 8)}\` (assigned by \`orchestrator[bot]\`).`,
+    ]);
+    const disallowedLog = logs.find((entry) => entry.message === "PR review dispatch skipped: invalid or disallowed assignee" && entry.fields?.pr === 51);
+    expect(disallowedLog?.fields?.actor).toBe("stranger");
+    const unassignedLog = logs.find((entry) => entry.message === "PR review dispatch skipped: invalid or disallowed assignee" && entry.fields?.pr === 52);
+    expect(unassignedLog?.fields?.reason).toBe("lane assignee not assigned");
   });
 });
