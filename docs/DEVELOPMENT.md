@@ -187,3 +187,17 @@ afterEach(() => {
 - Specs live in `openspec/specs/` (current truth) and `openspec/changes/` (in-progress)
 - Archived changes in `openspec/changes/archive/`
 - Commit messages: conventional, Co-Authored-By line included
+
+### Claiming an Approved Issue
+
+Both the automated work lane and outside agents use `claimed:<agent>` labels to avoid opening duplicate pull requests for the same approved issue.
+
+Before starting work on an `orca:approved` issue outside the work lane:
+
+1. **Check availability** — Verify the issue is open, carries `orca:approved`, has **no** `claimed:*` label, has **no** `orca:assigned` label, and has **no** open pull request referencing it. If another `claimed:<other>` label is already present, stop and pick another issue.
+2. **Apply your claim label** — Add `claimed:<agent>` to the issue. If the label does not exist on the repository yet, create it first with description:
+   `"An agent holds this approved issue and is working it; do not start another pull request for it."`
+3. **Post one short claim comment** — Leave a single comment recording who claimed it, when, and the intended branch:
+   `Claimed by <agent> at <ISO-8601 timestamp> (intended branch: <branch>).`
+4. **Never remove another agent's claim** — Only remove your own `claimed:<agent>` label. Remove it when your pull request merges or closes, or immediately if you give up before opening a pull request.
+5. **Stale claim release** — Claims left idle past the stale threshold (default `24h`, configurable via `staleClaimMs` in `pipeline.json`) with no open pull request and no recent pull request or commit activity may be automatically released by the dispatcher with an explanatory comment.

@@ -23,7 +23,8 @@ import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
-import { ASSIGNED_LABEL } from "../work/approval";
+import { ASSIGNED_LABEL, DEFAULT_STALE_CLAIM_MS, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, parseClaimedAgent } from "../work/approval";
+import { createGhIssueClaimPort, type IssueClaimPort } from "../work/issue-claims";
 
 const DAY_MS = 24 * 3_600_000;
 /**
@@ -60,6 +61,8 @@ export interface PipelineConfig {
   maxReviewPerPoll: number;
   /** How many times a start job that expired unclaimed is enqueued again for the same work (default 2). */
   maxStartRedispatch?: number;
+  /** How long an idle `claimed:<agent>` label with no open PR or recent PR/commit activity is held before release (default 24h). */
+  staleClaimMs?: number;
 }
 
 /** `ANIMA_PIPELINE_CONFIG` wins; otherwise the file beside the other secrets. */
@@ -80,7 +83,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
     throw new Error("pipeline config must contain valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("pipeline config must be an object");
-  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "laneLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch"]);
+  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "laneLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch", "staleClaimMs"]);
   for (const key of Object.keys(raw)) if (!known.has(key)) throw new Error(`pipeline config: unknown field ${key}`);
 
   if (!Array.isArray(raw.repos) || raw.repos.length === 0) throw new Error("pipeline config: repos must be a non-empty array");
@@ -137,9 +140,15 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
     throw new Error("pipeline config: maxStartRedispatch must be an integer between 0 and 10");
   }
 
+  if (raw.staleClaimMs !== undefined && (typeof raw.staleClaimMs !== "number" || !Number.isInteger(raw.staleClaimMs) || raw.staleClaimMs < 60_000)) {
+    throw new Error("pipeline config: staleClaimMs must be an integer >= 60000");
+  }
+  const staleClaimMs = raw.staleClaimMs as number | undefined;
+
   return {
     repos, reviewRepos, intervalMs, issueLabel, ...(laneLabel === undefined ? {} : { laneLabel }), intentLabel, notBefore,
     maxPerPoll, maxIntentPerPoll, maxReviewPerPoll, maxStartRedispatch,
+    ...(staleClaimMs === undefined ? {} : { staleClaimMs }),
   };
 }
 
@@ -234,9 +243,13 @@ export interface IssueDispatchDeps {
   gh: GhRunner;
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice outside the lane. */
   notify?: RereviewNotify;
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label writes and stale release. */
+  issueClaims?: IssueClaimPort;
   log: ConsumerLog;
   /** How long a revising work without progress holds reviseWaiting / a slot (default 2 hours). */
   reviseStallMs?: number;
+  /** Overrides `config.staleClaimMs` for stale `claimed:<agent>` release (default 24h). */
+  staleClaimMs?: number;
   now?: () => number;
   /** Refresh work states before deciding which author has a runnable revision. */
   beforeIssueDispatch?: () => Promise<void>;
@@ -290,6 +303,21 @@ function resolveAuthorMeshId(work: MeshJobsWorkConfig, agent: string): string | 
   return trimmed ? trimmed : null;
 }
 
+/** Best-effort removal of this work's own `claimed:<author>` label when abandoning or expiring a work. */
+async function releaseOwnClaimBestEffort(
+  deps: IssueDispatchDeps,
+  record: Pick<WorkRecord, "workId" | "repo" | "issue" | "author">,
+): Promise<void> {
+  if (!deps.issueClaims) return;
+  try {
+    await deps.issueClaims.releaseIssueClaim({ repo: record.repo, issue: record.issue, author: record.author });
+  } catch (error) {
+    deps.log("error", "could not release issue claim", {
+      repo: record.repo, issue: record.issue, workId: record.workId, author: record.author, error: errorText(error),
+    });
+  }
+}
+
 /**
  * A work that was created for a start job but never ran (`queued`, no session) is orphaned when that job expires
  * unclaimed: the work stays queued and every later poll skips the issue. Returns true when the issue is handled here
@@ -329,6 +357,7 @@ async function recoverQueuedWork(
     if (attempts >= max) {
       setState.call(store, record.workId, "blocked", `start job expired ${attempts + 1} times without running`);
       log("info", "work blocked: start job expired", { repo, issue, workId: record.workId, attempts: attempts + 1 });
+      await releaseOwnClaimBestEffort(deps, record);
       return false;
     }
     const next = await mesh.enqueue(buildStartWorkJob({ ...input, attempt: attempts + 1 }));
@@ -342,23 +371,29 @@ async function recoverQueuedWork(
   }
 }
 
-/** Whether the issue's current labels leave it to the lane: readable, and not given directly to an agent. */
-async function issueIsLaneEligible(gh: GhRunner, repo: string, issue: number): Promise<boolean> {
+/** Whether the issue's current labels leave it to the lane: readable, unassigned, and unclaimed. */
+async function issueIsLaneEligible(
+  gh: GhRunner, repo: string, issue: number,
+): Promise<{ ok: true } | { ok: false; claimed?: string[] }> {
   try {
     const raw = await gh(["api", `repos/${repo}/issues/${issue}`, "--jq", "[.labels[].name]"]);
     const names = JSON.parse(raw) as unknown;
-    return Array.isArray(names) && names.every((name) => typeof name === "string") && !names.includes(ASSIGNED_LABEL);
+    if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) return { ok: false };
+    if (names.includes(ASSIGNED_LABEL)) return { ok: false };
+    const claimed = findClaimedLabels(names);
+    if (claimed.length > 0) return { ok: false, claimed };
+    return { ok: true };
   } catch {
-    return false;
+    return { ok: false };
   }
 }
 
 /**
  * Confirm a blocked issue is still approved (and, when a lane label is configured, still in the lane), not parked,
- * and has no merged closing PR. Any incomplete response fails closed.
+ * not claimed by another agent, and has no merged closing PR. Any incomplete response fails closed.
  */
 export async function issueStillNeedsWork(
-  gh: GhRunner, repo: string, issue: number, digest: string, label: string, laneLabel?: string,
+  gh: GhRunner, repo: string, issue: number, digest: string, label: string, laneLabel?: string, ownClaimLabel?: string,
 ): Promise<boolean> {
   const [owner, name] = repo.split("/");
   const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){state body labels(first:100){nodes{name} pageInfo{hasNextPage}} closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
@@ -371,11 +406,16 @@ export async function issueStillNeedsWork(
     const current = parsed.data?.repository?.issue;
     const labels = current?.labels;
     const prs = current?.closedByPullRequestsReferences;
+    const labelNames = Array.isArray(labels?.nodes)
+      ? labels.nodes.map((entry) => (typeof entry?.name === "string" ? entry.name : "")).filter(Boolean)
+      : [];
+    const ownAgent = ownClaimLabel ? parseClaimedAgent(ownClaimLabel) : null;
     return !parsed.errors && current?.state === "OPEN" && typeof current.body === "string" && issueDigest(current.body) === digest &&
-      Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false && labels.nodes.some((entry) => entry.name === label) &&
-      (laneLabel === undefined || labels.nodes.some((entry) => entry.name === laneLabel)) &&
-      !labels.nodes.some((entry) => entry.name === PARKED_LABEL) &&
-      !labels.nodes.some((entry) => entry.name === ASSIGNED_LABEL) &&
+      Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false && labelNames.includes(label) &&
+      (laneLabel === undefined || labelNames.includes(laneLabel)) &&
+      !labelNames.includes(PARKED_LABEL) &&
+      !labelNames.includes(ASSIGNED_LABEL) &&
+      !hasForeignClaimLabel(labelNames, ownAgent) &&
       Array.isArray(prs?.nodes) && prs.pageInfo?.hasNextPage === false && prs.nodes.every((entry) => entry.merged === false);
   } catch {
     return false;
@@ -478,7 +518,7 @@ async function recoverCheckpointedWork(
       const current = await mesh.getJob(currentId);
       if (current.id !== currentId || !(await startJobIsDead(mesh, current, authorMeshId))) return false;
       // Every replacement enqueue rechecks the issue, including a retry after an allowance was already granted.
-      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.laneLabel))) return false;
+      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.laneLabel, claimLabelFor(record.author)))) return false;
       if (!unchanged(fresh())) return false;
       const competing = store.listWorks().some((candidate) => candidate.workId !== record.workId &&
         candidate.repo.toLowerCase() === repo.toLowerCase() && candidate.issue === issue && ACTIVE_STATES.has(candidate.state));
@@ -494,6 +534,7 @@ async function recoverCheckpointedWork(
       const attempts = events.filter((event) => event.kind === REDISPATCH_EVENT && event.seq > (reset?.seq ?? 0)).length;
       if (attempts >= (config.maxStartRedispatch ?? 2)) {
         store.setState(record.workId, "blocked", `start job expired ${attempts + 1} times without running`);
+        await releaseOwnClaimBestEffort(deps, record);
         return continued;
       }
       const next = await mesh.enqueue(buildStartWorkJob({ repo, issue, digest, authorMeshId,
@@ -581,6 +622,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       if (!store.setState) continue;
       store.setState(stale.workId, "blocked", "superseded: the approved issue text changed before the work started");
       log("info", "queued work superseded by a new approval", { repo, issue: issue.number, workId: stale.workId });
+      await releaseOwnClaimBestEffort(deps, stale);
       open = open.filter((r) => r.workId !== stale.workId);
     }
     if (open.length > 0) {
@@ -613,10 +655,41 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       log("info", "issue dispatch skipped: work already exists for this approval", { repo, issue: issue.number });
       continue;
     }
-    // The list above is a snapshot; the owner may have given the issue to an agent since it was read. Read the labels
-    // again right before the first enqueue and fail closed when they cannot be read.
-    if (!(await issueIsLaneEligible(deps.gh, repo, issue.number))) {
-      log("info", "issue dispatch skipped: assigned directly or labels unreadable", { repo, issue: issue.number });
+    // No own active or recoverable work exists for this approval: any `claimed:*` label on the snapshot belongs to
+    // another agent. Release it only when stale and idle; otherwise skip the issue so nobody duplicates work (#833).
+    const snapshotClaims = findClaimedLabels(issue.labels);
+    if (snapshotClaims.length > 0) {
+      const staleClaimMs = deps.staleClaimMs ?? config.staleClaimMs ?? DEFAULT_STALE_CLAIM_MS;
+      const stillClaimed: string[] = [];
+      for (const claimedLabel of snapshotClaims) {
+        if (!deps.issueClaims) {
+          stillClaimed.push(claimedLabel);
+          continue;
+        }
+        try {
+          const released = await deps.issueClaims.releaseStaleClaimIfIdle({
+            repo, issue: issue.number, claimedLabel, staleClaimMs, now: now(),
+          });
+          if (!released.released) stillClaimed.push(claimedLabel);
+        } catch (error) {
+          log("error", "stale claim check failed", { repo, issue: issue.number, claimedLabel, error: errorText(error) });
+          stillClaimed.push(claimedLabel);
+        }
+      }
+      if (stillClaimed.length > 0) {
+        log("info", "issue dispatch skipped: claimed by another agent", { repo, issue: issue.number, labels: stillClaimed });
+        continue;
+      }
+    }
+    // The list above is a snapshot; the owner or another agent may have taken the issue since it was read. Read the
+    // labels again right before the first enqueue and fail closed when they cannot be read.
+    const eligibility = await issueIsLaneEligible(deps.gh, repo, issue.number);
+    if (!eligibility.ok) {
+      if (eligibility.claimed && eligibility.claimed.length > 0) {
+        log("info", "issue dispatch skipped: claimed by another agent", { repo, issue: issue.number, labels: eligibility.claimed });
+      } else {
+        log("info", "issue dispatch skipped: assigned directly or labels unreadable", { repo, issue: issue.number });
+      }
       continue;
     }
     // Open pull requests come first per author (rfcclub/anima#712, #716, #781): defer only when every configured
@@ -967,8 +1040,12 @@ export interface StartPipelineOptions {
   log: ConsumerLog;
   gh?: GhRunner;
   store?: WorkStore;
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); defaults to the gh-backed port. */
+  issueClaims?: IssueClaimPort;
   /** How long a revising work without progress holds reviseWaiting / a slot (default 2 hours). */
   reviseStallMs?: number;
+  /** Overrides `config.staleClaimMs` for stale `claimed:<agent>` release (default 24h). */
+  staleClaimMs?: number;
   now?: () => number;
   beforeIssueDispatch?: () => Promise<void>;
 }
@@ -986,6 +1063,7 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
     const store = options.store ?? WorkStore.open();
     const mesh = new MeshJobsClient(gatewayUrl, () => presence.inbox(work.enqueuer)?.capability ?? null);
     const gh = options.gh ?? spawnGh();
+    const issueClaims = options.issueClaims ?? createGhIssueClaimPort(gh);
     // The same port the reconciler uses: a reviewer's mesh ID is the target and the text is the message. Without a
     // presence that can send, pull requests outside the lane get no re-review notice (rfcclub/anima#730).
     const notify = meshRereviewNotify({
@@ -1018,7 +1096,14 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
       if (running) return;
       running = true;
       try {
-        const deps = { config, work, store, mesh, gh, log, now: options.now, beforeIssueDispatch: options.beforeIssueDispatch, ...(notify ? { notify } : {}) };
+        const deps = {
+          config, work, store, mesh, gh, issueClaims, log,
+          now: options.now,
+          beforeIssueDispatch: options.beforeIssueDispatch,
+          ...(options.reviseStallMs !== undefined ? { reviseStallMs: options.reviseStallMs } : {}),
+          ...(options.staleClaimMs !== undefined ? { staleClaimMs: options.staleClaimMs } : {}),
+          ...(notify ? { notify } : {}),
+        };
         await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps)]);
         // Started, not awaited: the lane dispatch above is what a tick owes; the notice poll keeps its own cadence.
         void pollRereviews(deps);
