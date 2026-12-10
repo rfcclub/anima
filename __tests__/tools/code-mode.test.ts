@@ -7,6 +7,7 @@ import { executeTool } from "../../src/tools/executor";
 import { TurnRunner, type TurnContext, type TurnEvent } from "../../src/agents/turn-runner";
 import type { ToolPolicy } from "../../src/config/types";
 import type { ProviderRequest, ProviderResponse } from "../../src/providers/interface";
+import { MAX_PROGRAM_CHARS, runCodeMode } from "../../src/tools/code-mode";
 
 const call = (name: string, args: Record<string, unknown>) => ({ id: "t1", name, arguments: JSON.stringify(args) });
 
@@ -18,6 +19,8 @@ function fixture() {
   mkdirSync(outside);
   writeFileSync(join(allowed, "a.ts"), "export const alpha = 1;\nconst hidden = 2;\n");
   writeFileSync(join(allowed, "b.ts"), "export const beta = 3;\n");
+  writeFileSync(join(allowed, "big.txt"), "export const big = 1;\n".repeat(400));
+  writeFileSync(join(allowed, "c.ts"), "call (alpha) now\n");
   writeFileSync(join(outside, "secret.ts"), "export const secret = 4;\n");
   return { root, allowed, outside, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
@@ -80,7 +83,7 @@ describe("anima_exec code mode", () => {
       const cases: Array<Record<string, unknown>> = [
         { steps: [{ tool: "write", args: { path: "x.ts", content: "no" } }] },
         { steps: [{ tool: "bash", args: { command: "true" } }] },
-        { steps: [{ tool: "read", args: { path: "a.ts" } }, { pick: ["a"], where: "(" }] },
+        { steps: [{ tool: "read", args: { path: "a.ts" }, save: "a" }, { pick: ["a"], where: "x".repeat(300) }] },
         { steps: Array.from({ length: 33 }, () => ({ tool: "read", args: { path: "a.ts" } })) },
         { steps: [] },
         { notAStepsList: true },
@@ -161,6 +164,72 @@ describe("anima_exec code mode", () => {
       });
       expect(out).toContain("Error:");
       expect(out).toContain("aborted");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("[AC-5] bounds the advertised object form, the matcher and cumulative expansion", async () => {
+    const fx = fixture();
+    try {
+      const opts = { cwd: fx.allowed, agentName: "fixture", policy: policyWith("block", [fx.allowed]) };
+
+      // The published schema sends `steps` as an object, so the size bound must apply to that form too.
+      const big = await executeTool(call("anima_exec", {
+        steps: [{ tool: "read", args: { path: "a.ts" } }], filler: "x".repeat(20_000),
+      }), opts);
+      expect(big).toContain("Error:");
+      expect(big).toContain("longer than");
+      // And the object form is bounded by the interpreter itself, not only by the argument-text pre-check.
+      const direct = await runCodeMode({
+        steps: [{ tool: "read", args: { path: "a.ts" } }], filler: "x".repeat(MAX_PROGRAM_CHARS),
+      }, { cwd: fx.allowed, agentName: "fixture", policy: policyWith("block", [fx.allowed]) });
+      expect(direct).toContain("longer than");
+
+      // The matcher is a bounded literal language: an over-long pattern is refused before any scan.
+      const longWhere = await executeTool(call("anima_exec", {
+        steps: [{ tool: "read", args: { path: "a.ts" }, save: "a" }, { pick: ["a"], where: "x".repeat(300) }],
+      }), opts);
+      expect(longWhere).toContain("Error:");
+
+      // Matching is literal (a `(` is a character, not a regex), with `^` and `$` as the only anchors.
+      const anchored = await executeTool(call("anima_exec", {
+        steps: [{ tool: "read", args: { path: "a.ts" }, save: "a" }, { pick: ["a"], where: "^const" }],
+      }), opts);
+      expect((JSON.parse(anchored) as { result: string }).result).toBe("const hidden = 2;");
+      const literal = await executeTool(call("anima_exec", {
+        steps: [{ tool: "read", args: { path: "c.ts" }, save: "c" }, { pick: ["c"], where: "(" }],
+      }), opts);
+      expect((JSON.parse(literal) as { result: string }).result).toBe("call (alpha) now");
+
+      // Cumulative materialization is bounded: repeating a saved value past the budget fails closed
+      // instead of only truncating the returned value.
+      const repeated = await executeTool(call("anima_exec", {
+        steps: [
+          { tool: "read", args: { path: "big.txt" }, save: "a" },
+          { join: Array.from({ length: 80 }, () => "a"), sep: "", save: "j" },
+        ],
+      }), opts);
+      expect(repeated).toContain("Error:");
+      expect(repeated).toContain("expanded beyond");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("[AC-6] returns the saved value the program names, not always the last step", async () => {
+    const fx = fixture();
+    try {
+      const out = await executeTool(call("anima_exec", {
+        result: "first",
+        steps: [
+          { tool: "read", args: { path: "a.ts" }, save: "first" },
+          { tool: "read", args: { path: "b.ts" }, save: "second" },
+        ],
+      }), { cwd: fx.allowed, agentName: "fixture", policy: policyWith("block", [fx.allowed]) });
+      const parsed = JSON.parse(out) as { result: string };
+      expect(parsed.result).toContain("alpha");
+      expect(parsed.result).not.toContain("beta");
     } finally {
       fx.cleanup();
     }

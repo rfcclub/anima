@@ -17,7 +17,9 @@ existing tool surface, so no OS-level isolation is claimed or needed:
 ```
 
 - `tool` steps run `read`, `grep` or `glob`; `{{name}}` in a string argument is replaced from a saved value.
-- `pick` filters the saved values' lines by a regular expression and joins the matches.
+- `pick` keeps the saved values' lines containing a literal `where` string (a leading `^` or trailing `$`
+  anchors it) and joins the matches. No regular-expression engine runs over untrusted input, so matching is
+  linear and cannot outlast the turn's cancellation.
 - `join` joins saved values with a separator.
 - The returned result is the saved key named by `result`, or the last saved key.
 
@@ -26,13 +28,20 @@ program without giving the model an expression language to exploit.
 
 ## Runner (`src/tools/code-mode.ts`)
 
-- Validates shape first: `steps` array, at most `maxSteps` (32), program JSON at most 16,000 characters.
+- Validates shape first, whatever form the arguments arrive in: the serialized arguments (the published
+  schema sends `steps` as a parsed object) may be at most 16,000 characters, `steps` is a non-empty array of
+  at most 32, and `where` is at most 256 characters.
 - Tool steps go through `executeTool` with the caller's `agentName`, `cwd`, `sessionId`, `signal` and `policy`, so
   `checkPolicy`, `checkSecretsPath`, `checkBroadScan` and the violation logger behave exactly as for a direct call.
   The surface is also intersected with the agent's `allowedTools`, mirroring the auto guard.
-- Bounds: saved values are cut to 8,000 characters, the returned result to 20,000 characters.
-- Cancellation/timeout: the caller signal is checked before each step and passed to each step; a step deadline
-  stops the program before the next step starts.
+- Bounds: saved values are cut to 8,000 characters, the returned result to 20,000 characters, and a
+  cumulative materialization budget (500,000 characters) is charged before substitution builds an argument
+  and before a filter or join scans or concatenates. Truncating the returned value alone would not bound the
+  work, so exceeding the budget fails the program closed.
+- Cancellation/timeout: the caller signal is checked before each step and passed to each step, and the filter
+  loop rechecks it every 256 lines; a step deadline stops the program before the next step starts.
+- Result selection: the top-level `result` name is honoured (`args.program ?? args` preserves it), falling back
+  to the last step's saved value.
 
 ## Wiring
 

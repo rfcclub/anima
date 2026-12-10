@@ -118,7 +118,7 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
   anima_exec: {
     name: "anima_exec",
     description:
-      "Code Mode (opt-in): run a short, bounded program of read-only tool steps in one call, so a multi-step read/filter task costs one round trip instead of one per call. The program is data, not code: steps call read, grep and glob (only those also in your allowedTools), `{{name}}` in a string argument is replaced from a saved value, `pick` keeps saved lines matching `where` (a regex), and `join` joins saved values with `sep`. The returned JSON has `result` (the saved value named by `result`, else the last step's value) and `trace` (one entry per step: tool or op, allowed, chars, and the error of a refused step). Every step goes through the same policy checks as a direct call.",
+      "Code Mode (opt-in): run a short, bounded program of read-only tool steps in one call, so a multi-step read/filter task costs one round trip instead of one per call. The program is data, not code: steps call read, grep and glob (only those also in your allowedTools), `{{name}}` in a string argument is replaced from a saved value, `pick` keeps saved lines containing `where` (a literal string; a leading `^` or trailing `$` anchors it, no regex engine runs), and `join` joins saved values with `sep`. The returned JSON has `result` (the saved value named by `result`, else the last step's value) and `trace` (one entry per step: tool or op, allowed, chars, and the error of a refused step). Every step goes through the same policy checks as a direct call.",
     parameters: {
       type: "object",
       properties: {
@@ -132,7 +132,7 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
               tool: { type: "string", enum: ["read", "grep", "glob"], description: "Read-only tool to call" },
               args: { type: "object", description: "Tool arguments; `{{name}}` is replaced from a saved value" },
               pick: { type: "array", items: { type: "string" }, description: "Saved values whose lines are filtered by where" },
-              where: { type: "string", description: "pick: regular expression a line must match" },
+              where: { type: "string", description: "pick: literal text a line must contain (leading ^ / trailing $ anchor it)" },
               join: { type: "array", items: { type: "string" }, description: "Saved values to join" },
               sep: { type: "string", description: "join: separator (default newline)" },
               save: { type: "string", description: "Name to save this step's value under" },

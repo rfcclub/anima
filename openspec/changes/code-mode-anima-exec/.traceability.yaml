@@ -19,3 +19,11 @@ scenarios:
     test: __tests__/tools/code-mode.test.ts
     assertion: '[AC-4] off by default, and cancellation stops before the next step'
     status: passing
+  - scenario: bounded-declarative-program-with-a-read-only-tool-surface-cumulative-expansion-is-refused-not-truncated
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-5] bounds the advertised object form, the matcher and cumulative expansion'
+    status: passing
+  - scenario: structured-result-trace-and-attribution-the-requested-saved-value-is-returned
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-6] returns the saved value the program names, not always the last step'
+    status: passing
