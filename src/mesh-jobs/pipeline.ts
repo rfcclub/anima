@@ -473,9 +473,9 @@ export async function verifyAssigneeDispatch(
   const query = [
     "query($owner:String!,$name:String!,$number:Int!){",
     `repository(owner:$owner,name:$name){${field}(number:$number){`,
-    "assignees(first:100){nodes{login} pageInfo{hasNextPage}}",
+    "assignees(first:100){nodes{login} pageInfo{hasNextPage}} ",
     "timelineItems(last:100,itemTypes:[ASSIGNED_EVENT]){",
-    "nodes{__typename createdAt actor{__typename login} assignee{__typename ... on User{login} ... on Bot{login} ... on Mannequin{login}}}",
+    "nodes{__typename ... on AssignedEvent{createdAt actor{__typename login} assignee{__typename ... on User{login} ... on Bot{login} ... on Mannequin{login}}}}",
     "}}}}",
   ].join("");
 

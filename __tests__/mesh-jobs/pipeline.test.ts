@@ -2359,4 +2359,27 @@ describe("assignee dispatch mode (#686)", () => {
     expect(skipLog?.fields?.actor).toBe("stranger");
     expect(skipLog?.fields?.workId).toBe("w686que001");
   });
+
+  test("verifyAssigneeDispatch wraps AssignedEvent fields in an inline fragment for both issues and pull requests", async () => {
+    const queries: string[] = [];
+    const gh = async (args: string[]): Promise<string> => {
+      const queryArg = args.find((arg) => arg.startsWith("query=")) ?? "";
+      queries.push(queryArg.slice("query=".length));
+      const kind = queryArg.includes("pullRequest(") ? "pullRequest" : "issue";
+      return assigneeGraphQl(kind);
+    };
+
+    const issueRes = await verifyAssigneeDispatch(gh, "rfcclub/anima", "issue", 10, "lane-bot", ["owner-user"]);
+    const prRes = await verifyAssigneeDispatch(gh, "rfcclub/anima", "pr", 20, "lane-bot", ["owner-user"]);
+
+    expect(issueRes).toEqual({ ok: true, actor: "owner-user" });
+    expect(prRes).toEqual({ ok: true, actor: "owner-user" });
+    expect(queries).toHaveLength(2);
+    for (const q of queries) {
+      expect(q).toContain("nodes{__typename ... on AssignedEvent{createdAt actor{__typename login} assignee{");
+      expect(q).not.toMatch(/nodes\{[^}]*\bassignee\{/);
+    }
+    expect(queries[0]).toContain("issue(number:$number)");
+    expect(queries[1]).toContain("pullRequest(number:$number)");
+  });
 });
