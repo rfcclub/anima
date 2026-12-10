@@ -406,6 +406,24 @@ async function recoverQueuedWork(
       log("info", "start job recovery skipped: the work changed while the job was read", { repo, issue, workId: record.workId });
       return false;
     }
+    if (config.dispatchMode === "assignee") {
+      if (!config.laneAssignee || !config.allowedAssigners?.length) {
+        log("error", "start job recovery skipped: assignee mode requires laneAssignee and allowedAssigners", { repo, issue, workId: record.workId });
+        return false;
+      }
+      const verified = await verifyAssigneeDispatch(deps.gh, repo, "issue", issue, config.laneAssignee, config.allowedAssigners);
+      if (!verified.ok) {
+        log("info", "issue dispatch skipped: invalid or disallowed assignee", {
+          repo, issue, workId: record.workId, ...(verified.actor ? { actor: verified.actor } : {}), reason: verified.reason,
+        });
+        return false;
+      }
+      const afterVerify = store.listWorks().find((w) => w.workId === record.workId);
+      if (!afterVerify || afterVerify.state !== "queued" || afterVerify.sessionsUsed !== 0 || afterVerify.generation !== record.generation) {
+        log("info", "start job recovery skipped: the work changed while the job was read", { repo, issue, workId: record.workId });
+        return false;
+      }
+    }
     if (attempts >= max) {
       setState.call(store, record.workId, "blocked", `start job expired ${attempts + 1} times without running`);
       log("info", "work blocked: start job expired", { repo, issue, workId: record.workId, attempts: attempts + 1 });
@@ -709,6 +727,10 @@ async function recoverCheckpointedWork(
       const current = await mesh.getJob(currentId);
       if (current.id !== currentId || !(await startJobIsDead(mesh, current, authorMeshId))) return false;
       // Every replacement enqueue rechecks the issue, including a retry after an allowance was already granted.
+      if (config.dispatchMode === "assignee" && (!config.laneAssignee || !config.allowedAssigners?.length)) {
+        log("error", "checkpoint recovery skipped: assignee mode requires laneAssignee and allowedAssigners", { repo, issue, workId: record.workId });
+        return false;
+      }
       const assigneeOpt = config.dispatchMode === "assignee" && config.laneAssignee
         ? { assigneeMode: { laneAssignee: config.laneAssignee } }
         : undefined;
@@ -717,6 +739,16 @@ async function recoverCheckpointedWork(
       const competing = store.listWorks().some((candidate) => candidate.workId !== record.workId &&
         candidate.repo.toLowerCase() === repo.toLowerCase() && candidate.issue === issue && ACTIVE_STATES.has(candidate.state));
       if (competing) return false;
+      if (config.dispatchMode === "assignee") {
+        const verified = await verifyAssigneeDispatch(deps.gh, repo, "issue", issue, config.laneAssignee!, config.allowedAssigners!);
+        if (!verified.ok) {
+          log("info", "issue dispatch skipped: invalid or disallowed assignee", {
+            repo, issue, workId: record.workId, ...(verified.actor ? { actor: verified.actor } : {}), reason: verified.reason,
+          });
+          return false;
+        }
+        if (!unchanged(fresh())) return false;
+      }
       if (record.state === "blocked") {
         const resumed = store.continueAfterLimit!({ workId: record.workId, root: record.root, generation: record.generation,
           sessionId: session.sessionId, jobType: "start-work", state: "blocked" });

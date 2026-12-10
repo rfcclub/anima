@@ -2154,4 +2154,209 @@ describe("assignee dispatch mode (#686)", () => {
     const unassignedLog = logs.find((entry) => entry.message === "PR review dispatch skipped: invalid or disallowed assignee" && entry.fields?.pr === 52);
     expect(unassignedLog?.fields?.reason).toBe("lane assignee not assigned");
   });
+
+  test("issueStillNeedsWork honors assigneeMode for approved enhancements, bugs, unapproved issues, and unassignment", async () => {
+    const body = "check assignee mode";
+    const digest = issueDigest(body);
+    const makeStillNeedsResponse = (opts: { labels: string[]; assignees: string[] }) => JSON.stringify({
+      data: {
+        repository: {
+          issue: {
+            state: "OPEN",
+            body,
+            labels: { nodes: opts.labels.map((name) => ({ name })), pageInfo: { hasNextPage: false } },
+            assignees: { nodes: opts.assignees.map((login) => ({ login })), pageInfo: { hasNextPage: false } },
+            closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } },
+          },
+        },
+      },
+    });
+
+    expect(await issueStillNeedsWork(
+      async () => makeStillNeedsResponse({ labels: ["enhancement", "orca:approved"], assignees: ["lane-bot"] }),
+      "rfcclub/anima", 60, digest, "orca:approved", undefined, undefined, { assigneeMode: { laneAssignee: "lane-bot" } },
+    )).toBe(true);
+
+    expect(await issueStillNeedsWork(
+      async () => makeStillNeedsResponse({ labels: ["enhancement", "orca:approved"], assignees: [] }),
+      "rfcclub/anima", 60, digest, "orca:approved", undefined, undefined, { assigneeMode: { laneAssignee: "lane-bot" } },
+    )).toBe(false);
+
+    expect(await issueStillNeedsWork(
+      async () => makeStillNeedsResponse({ labels: ["bug"], assignees: ["lane-bot"] }),
+      "rfcclub/anima", 60, digest, "orca:approved", undefined, undefined, { assigneeMode: { laneAssignee: "lane-bot" } },
+    )).toBe(true);
+
+    expect(await issueStillNeedsWork(
+      async () => makeStillNeedsResponse({ labels: ["enhancement"], assignees: ["lane-bot"] }),
+      "rfcclub/anima", 60, digest, "orca:approved", undefined, undefined, { assigneeMode: { laneAssignee: "lane-bot" } },
+    )).toBe(false);
+  });
+
+  test("recoverCheckpointedWork revalidates allowed assigner before continueAfterLimit and replacement enqueue", async () => {
+    const workRoot = mkdtempSync(join(tmpdir(), "pipeline-assignee-rec-"));
+    try {
+      const body = "checkpointed assignee recovery";
+      const digest = issueDigest(body);
+      const runCase = async (actorLogin: string, actorType: "User" | "Bot", initialState: "checkpointed" | "blocked") => {
+        const record = workRecord({
+          workId: "w686rec001",
+          issue: 61,
+          approvedDigest: digest,
+          state: initialState,
+          blockedReason: initialState === "blocked" ? "execution time limit reached" : null,
+          sessionsUsed: 1,
+          prNumber: null,
+          root: workRoot,
+        });
+        const enqueued: Array<Record<string, any>> = [];
+        const logs = logLines();
+        let continueCalls = 0;
+
+        const gh = async (args: string[]): Promise<string> => {
+          if (args[0] === "issue" && args[1] === "list") {
+            return JSON.stringify([{
+              ...issue(61, body, ["enhancement", "orca:approved"], "2026-11-02T00:00:00Z"),
+              assignees: [{ login: "lane-bot" }],
+            }]);
+          }
+          if (args[0] === "api" && args[1] === "graphql") {
+            const queryArg = args.find((a) => a.startsWith("query=")) ?? "";
+            if (queryArg.includes("closedByPullRequestsReferences")) {
+              return JSON.stringify({
+                data: {
+                  repository: {
+                    issue: {
+                      state: "OPEN",
+                      body,
+                      labels: { nodes: [{ name: "enhancement" }, { name: "orca:approved" }], pageInfo: { hasNextPage: false } },
+                      assignees: { nodes: [{ login: "lane-bot" }], pageInfo: { hasNextPage: false } },
+                      closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } },
+                    },
+                  },
+                },
+              });
+            }
+            return assigneeGraphQl("issue", {
+              events: [{
+                __typename: "AssignedEvent",
+                createdAt: "2026-11-02T01:00:00Z",
+                actor: { __typename: actorType, login: actorLogin },
+                assignee: { __typename: "User", login: "lane-bot" },
+              }],
+            });
+          }
+          return "{}";
+        };
+
+        const count = await dispatchApprovedIssues({
+          config: ASSIGNEE_CONFIG,
+          work: WORK,
+          store: {
+            listWorks: () => [record],
+            listEvents: () => [],
+            appendEvent: () => 1,
+            setState: () => {},
+            latestEndedSession: () => ({
+              sessionId: "sess-1", workId: record.workId, no: 1, generation: 1, jobId: "job-old",
+              author: "finn", provider: "agnes", model: "agnes-3.0-flash", stopCause: "max_reached",
+              iterations: 1, execMs: 1_000, startedAt: "2026-11-02T00:00:00Z", endedAt: "2026-11-02T00:01:00Z",
+            }),
+            continueAfterLimit: () => {
+              continueCalls += 1;
+              record.state = "checkpointed";
+              record.blockedReason = null;
+              return true;
+            },
+          },
+          mesh: {
+            enqueue: async (job) => { enqueued.push(job); return { id: "job-new", state: "queued", createdAt: 1_000 }; },
+            getJob: async () => ({ id: "job-old", state: "expired", claims: [] }),
+          },
+          gh,
+          log: (level, message, fields) => logs.push({ level, message, fields }),
+          now: () => 1_000,
+        });
+        return { count, enqueued, logs, continueCalls, state: record.state };
+      };
+
+      const disallowed = await runCase("stranger", "User", "blocked");
+      expect(disallowed.count).toBe(0);
+      expect(disallowed.enqueued).toHaveLength(0);
+      expect(disallowed.continueCalls).toBe(0);
+      expect(disallowed.state).toBe("blocked");
+      const skipLog = disallowed.logs.find((entry) => entry.message === "issue dispatch skipped: invalid or disallowed assignee");
+      expect(skipLog?.fields?.actor).toBe("stranger");
+
+      const allowed = await runCase("orchestrator", "Bot", "checkpointed");
+      expect(allowed.count).toBe(1);
+      expect(allowed.enqueued).toHaveLength(1);
+      expect(allowed.enqueued[0]!.workRef).toBe(`w686rec001.${digest}`);
+    } finally {
+      rmSync(workRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("recoverQueuedWork in assignee mode refuses replacement enqueue when assignment was replaced by a disallowed actor", async () => {
+    const body = "queued orphan assignee recovery";
+    const digest = issueDigest(body);
+    const record = workRecord({
+      workId: "w686que001",
+      issue: 62,
+      approvedDigest: digest,
+      state: "queued",
+      sessionsUsed: 0,
+      prNumber: null,
+    });
+    const enqueued: Array<Record<string, any>> = [];
+    const logs = logLines();
+
+    const gh = async (args: string[]): Promise<string> => {
+      if (args[0] === "issue" && args[1] === "list") {
+        return JSON.stringify([{
+          ...issue(62, body, ["enhancement", "orca:approved"], "2026-11-02T00:00:00Z"),
+          assignees: [{ login: "lane-bot" }],
+        }]);
+      }
+      if (args[0] === "api" && args[1] === "graphql") {
+        return assigneeGraphQl("issue", {
+          events: [{
+            __typename: "AssignedEvent",
+            createdAt: "2026-11-02T01:00:00Z",
+            actor: { __typename: "User", login: "stranger" },
+            assignee: { __typename: "User", login: "lane-bot" },
+          }],
+        });
+      }
+      return "{}";
+    };
+
+    const count = await dispatchApprovedIssues({
+      config: ASSIGNEE_CONFIG,
+      work: WORK,
+      store: {
+        listWorks: () => [record],
+        listEvents: () => [],
+        appendEvent: () => 1,
+        setState: () => {},
+      },
+      mesh: {
+        enqueue: async (job) => {
+          enqueued.push(job);
+          return { id: enqueued.length === 1 ? "job-expired" : "job-replacement", state: enqueued.length === 1 ? "expired" : "queued", createdAt: 1_000 };
+        },
+        getJob: async () => ({ id: "job-expired", state: "expired", claims: [] }),
+      },
+      gh,
+      log: (level, message, fields) => logs.push({ level, message, fields }),
+      now: () => 1_000,
+    });
+
+    expect(count).toBe(0);
+    // Only the initial replay lookup for attempt 0 ran; no replacement attempt 1 was enqueued.
+    expect(enqueued).toHaveLength(1);
+    const skipLog = logs.find((entry) => entry.message === "issue dispatch skipped: invalid or disallowed assignee");
+    expect(skipLog?.fields?.actor).toBe("stranger");
+    expect(skipLog?.fields?.workId).toBe("w686que001");
+  });
 });
