@@ -3,7 +3,7 @@
 // the outside tree, in the window just before the document is opened.
 import { mock } from "bun:test";
 import * as fs from "node:fs";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 const [root, outside, index] = process.argv.slice(2);
 if (!root || !outside || !index || !isAbsolute(root) || !isAbsolute(outside) || !isAbsolute(index) ||
@@ -14,14 +14,15 @@ if (!root || !outside || !index || !isAbsolute(root) || !isAbsolute(outside) || 
 const realRoot = fs.realpathSync(root) as string;
 const realOutside = fs.realpathSync(outside) as string;
 const swappedSource = "notes";
+const swappedDirectory = join(realRoot, swappedSource);
 let swapped = false;
 
 // The writer's win: the checked directory becomes a link to the outside tree,
 // whose file carries the same name. Only the identity of the object that is
 // actually opened can tell them apart.
 function swap(): void {
-  fs.rmSync(join(realRoot, swappedSource), { recursive: true, force: true });
-  fs.symlinkSync(realOutside, join(realRoot, swappedSource));
+  fs.rmSync(swappedDirectory, { recursive: true, force: true });
+  fs.symlinkSync(realOutside, swappedDirectory);
   swapped = true;
 }
 
@@ -29,10 +30,22 @@ const realOpenSync = fs.openSync as (...args: unknown[]) => number;
 
 mock.module("node:fs", () => ({
   ...fs,
-  // Swap before the first document inside the tree is opened, so the open itself
-  // is the moment that follows a swapped path component.
+  // Swap before the first document inside the checked directory is opened, so
+  // the open itself is the moment that follows a swapped path component. The
+  // directory is identified by resolving the parent of the path being opened,
+  // not by matching a prefix: the temporary directory may itself be reached
+  // through a symlink (macOS `/tmp`, a symlinked `TMPDIR`), so the path handed
+  // to `openSync` need not start with the realpath of the root.
   openSync: (path: unknown, ...rest: unknown[]) => {
-    if (!swapped && typeof path === "string" && path.startsWith(`${realRoot}/${swappedSource}/`)) swap();
+    if (!swapped && typeof path === "string") {
+      let parent: string | null = null;
+      try {
+        parent = fs.realpathSync(dirname(resolve(path)));
+      } catch {
+        // The parent is already gone: nothing to swap, let the open fail.
+      }
+      if (parent === swappedDirectory) swap();
+    }
     return realOpenSync(path, ...rest);
   },
 }));
