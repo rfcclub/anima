@@ -1398,6 +1398,34 @@
       ]
     },
     {
+      "id": "telegram-webhook-secret-sha256-timingSafeEqual",
+      "category": "constant-time-comparison",
+      "algorithm": "SHA-256 of both the presented and the configured webhook secret to a fixed length, then compared in constant time",
+      "purpose": "Admit an inbound Telegram webhook request only when its secret-token header equals the configured secret. Both sides are hashed to a fixed length and the two digests are compared with timingSafeEqual; the constant-time claim covers that digest comparison only, not the hashing or the rest of the request path",
+      "keySource": "ANIMA_TELEGRAM_WEBHOOK_SECRET, read from the environment at start-up and registered with Telegram as the webhook secret token",
+      "lifetime": "until the secret is changed and the webhook is registered again",
+      "trustBoundary": "a public webhook listener: a caller that knows the secret can submit updates as Telegram",
+      "retention": "held in memory by the gateway; the value is never logged and only its digest is compared",
+      "externalConstraints": "Telegram sends the secret in the x-telegram-bot-api-secret-token header on every update; the secret must be set again at registration",
+      "rotation": "set a new ANIMA_TELEGRAM_WEBHOOK_SECRET and restart so the gateway registers it again",
+      "owner": "src/channels",
+      "impact": "high",
+      "urgency": "P3",
+      "unknowns": [
+        "whether the listener has a rate limit on rejected requests",
+        "how the secret is minted and whether its entropy is enforced"
+      ],
+      "file": "src/channels/telegram-gateway.ts",
+      "symbols": [
+        "TelegramGateway.validateSecret",
+        "TelegramGateway.validateSecret.digest"
+      ],
+      "apis": [
+        "createHash",
+        "timingSafeEqual"
+      ]
+    },
+    {
       "id": "issue-signature-ed25519-verify",
       "category": "signature-verification",
       "algorithm": "Ed25519 verification, plus SHA-256 over the envelope, the payload and the public key",
