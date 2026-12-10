@@ -45,8 +45,13 @@ export function buildSessionEndHandler(
       }
       // The session store is the write-boundary fence: it owns the claim that makes the summary
       // land exactly once even when two processes summarize the same turn set (#631).
-      await writeSessionSummary(memoryStore, provider, sessionId, turns, model, sessionStore);
-      if (roomDir) {
+      const wrote = await writeSessionSummary(memoryStore, provider, sessionId, turns, model, sessionStore);
+      // LightNap is the handler's other side effect, over the same turns. Gate it on this handler
+      // actually owning the write: a second handler for an already-summarized turn set (a
+      // stale-claim takeover, or the same session ended twice) must not append the beams again
+      // (#631). `appendBeamEntries` also dedupes by (session, timestamp, content) as a second net,
+      // since the beam files are shared across sessions.
+      if (roomDir && wrote) {
         await lightNapFromTurns(roomDir, agentName, sessionId, turns);
       }
     } catch (err) {
@@ -84,15 +89,35 @@ export async function lightNapFromTurns(
 export const DEFAULT_SUMMARY_CLAIM_STALE_MS = 10 * 60 * 1000;
 
 /**
- * Generate a continuity summary from session turns and persist it.
+ * How long a handler that found the write claimed waits for its owner's outcome (#631). Waiting —
+ * rather than returning — is what makes the summary exactly-once instead of at-most-once: if the
+ * owner dies before it writes, its claim goes stale and this waiter takes it over.
+ */
+export const DEFAULT_SUMMARY_CLAIM_WAIT_MS = 60 * 1000;
+
+export interface WriteSessionSummaryOptions {
+  /** A claim held longer than this is taken over. Default 10 minutes. */
+  claimStaleMs?: number;
+  /** How long to wait for another live handler's claim to resolve. Default 1 minute. */
+  claimWaitMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Generate a continuity summary from session turns and persist it, returning whether this call
+ * wrote it.
  *
  * At most one durable summary per (session, covered turns) (#631). Rotation claims the session
  * before it summarizes, but that claim is only a lease: a rotator paused past the stale window
  * loses it while its end handler keeps running. So the *write* is fenced too, in the session
  * database both handlers share: `claimStore.claimSummaryWrite` decides who may summarize the turn
  * set, and a handler whose claim was taken over while its provider call ran skips its write
- * instead of duplicating the summary. Without a claim store the handler falls back to the
- * memory store's tag lookup, which is best-effort.
+ * instead of duplicating the summary. Without a claim store the handler falls back to the memory
+ * store's tag lookup, which is best-effort.
+ *
+ * A handler that finds the write claimed by a live peer waits for that peer's outcome instead of
+ * dropping the summary: if the peer dies before writing, its claim goes stale, this caller takes
+ * it over, and the summary is not lost.
  */
 export async function writeSessionSummary(
   memoryStore: AgentMemoryStore,
@@ -101,8 +126,13 @@ export async function writeSessionSummary(
   turns: TurnRecord[],
   model?: string,
   claimStore?: SessionStore,
-): Promise<void> {
-  if (turns.length === 0) return;
+  options: WriteSessionSummaryOptions = {},
+): Promise<boolean> {
+  if (turns.length === 0) return false;
+
+  const claimStaleMs = options.claimStaleMs ?? DEFAULT_SUMMARY_CLAIM_STALE_MS;
+  const claimWaitMs = options.claimWaitMs ?? DEFAULT_SUMMARY_CLAIM_WAIT_MS;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
   const lastTurnId = turns[turns.length - 1]!.id;
   // The key covers the last turn id, not just the session: a turn that lands after a summary was
@@ -114,20 +144,29 @@ export async function writeSessionSummary(
   let claimToken: string | undefined;
   if (claimStore) {
     claimToken = randomUUID();
-    const staleBefore = new Date(Date.now() - DEFAULT_SUMMARY_CLAIM_STALE_MS).toISOString();
-    const claim = claimStore.claimSummaryWrite(idempotencyKey, sessionId, lastTurnId, claimToken, staleBefore);
+    const claim = claimWriteClaimed(claimStore, idempotencyKey, sessionId, lastTurnId, claimToken, claimStaleMs);
     if (claim === "done") {
       console.log(`[cross-session-memory] summary already written for session ${sessionId}`);
-      return;
+      return false;
     }
     if (claim === "busy") {
-      // Another live handler is summarizing this exact turn set; let it write.
-      console.log(`[cross-session-memory] summary for session ${sessionId} is being written elsewhere`);
-      return;
+      // A live handler owns this exact turn set. Wait for it rather than returning: at-most-once
+      // would lose the summary for good if that owner died before it wrote (#631).
+      const resolved = await waitForSummaryClaim(
+        claimStore, idempotencyKey, sessionId, lastTurnId, claimToken, claimStaleMs, claimWaitMs, sleep,
+      );
+      if (resolved === "done") {
+        console.log(`[cross-session-memory] summary already written elsewhere for session ${sessionId}`);
+        return false;
+      }
+      if (resolved !== "claimed") {
+        console.log(`[cross-session-memory] summary for session ${sessionId} is still being written elsewhere`);
+        return false;
+      }
     }
   } else if (await memoryStore.findByTag?.(idempotencyKey)) {
     console.log(`[cross-session-memory] summary already written for session ${sessionId}`);
-    return;
+    return false;
   }
 
   const sessionTurns: SessionTurn[] = turns.map((t) => ({
@@ -144,23 +183,41 @@ export async function writeSessionSummary(
     model,
   });
 
+  // The write claim is a lease too: a provider call slower than the stale window must not let a
+  // second handler take the claim and pay for the same summary again, so it is renewed while
+  // summarizing, exactly like the rotation lease.
+  let lostClaim = false;
+  const renewInterval = Math.max(10, Math.floor(claimStaleMs / 3));
+  const renewTimer = claimStore && claimToken
+    ? setInterval(() => {
+      if (lostClaim) return;
+      if (!claimStore.renewSummaryWrite(idempotencyKey, claimToken!)) {
+        lostClaim = true;
+        clearInterval(renewTimer);
+      }
+    }, renewInterval)
+    : undefined;
+
   let summary;
   try {
     summary = await compactor.summarize(sessionTurns);
   } catch (err) {
+    if (renewTimer) clearInterval(renewTimer);
     if (claimStore && claimToken) claimStore.releaseSummaryWrite(idempotencyKey, claimToken);
     throw err;
+  } finally {
+    if (renewTimer) clearInterval(renewTimer);
   }
   if (!summary) {
     if (claimStore && claimToken) claimStore.releaseSummaryWrite(idempotencyKey, claimToken);
-    return;
+    return false;
   }
 
   if (claimStore && claimToken && !claimStore.renewSummaryWrite(idempotencyKey, claimToken)) {
     // The claim went stale and another handler took it over while this one was summarizing. The
     // new owner writes the summary; writing it here too would duplicate it.
     console.log(`[cross-session-memory] summary claim for session ${sessionId} was taken over; skipping write`);
-    return;
+    return false;
   }
 
   const dateRange = summary.dateRange;
@@ -185,6 +242,46 @@ export async function writeSessionSummary(
   if (claimStore && claimToken) claimStore.completeSummaryWrite(idempotencyKey, claimToken);
 
   console.log(`[cross-session-memory] summary written for session ${sessionId} (${summary.turnCount} turns)`);
+  return true;
+}
+
+/** Claim the write of one turn set's summary, treating a claim older than `claimStaleMs` as dead. */
+function claimWriteClaimed(
+  claimStore: SessionStore,
+  summaryKey: string,
+  sessionId: string,
+  lastTurnId: number,
+  token: string,
+  claimStaleMs: number,
+): "claimed" | "done" | "busy" {
+  // Claim freshness is wall-clock liveness, not the session's age clock, so it uses Date.now().
+  const staleBefore = new Date(Date.now() - claimStaleMs).toISOString();
+  return claimStore.claimSummaryWrite(summaryKey, sessionId, lastTurnId, token, staleBefore);
+}
+
+/**
+ * Wait for a live peer's write claim to resolve (#631): `"done"` when it wrote the summary,
+ * `"claimed"` when it died or gave the claim back and this caller now owns it, `"busy"` when the
+ * bounded wait ran out and the peer is presumably still working.
+ */
+async function waitForSummaryClaim(
+  claimStore: SessionStore,
+  summaryKey: string,
+  sessionId: string,
+  lastTurnId: number,
+  token: string,
+  claimStaleMs: number,
+  claimWaitMs: number,
+  sleep: (ms: number) => Promise<void>,
+): Promise<"claimed" | "done" | "busy"> {
+  const deadline = Date.now() + claimWaitMs;
+  const pollMs = Math.min(250, Math.max(10, Math.floor(claimStaleMs / 3)));
+  while (Date.now() < deadline) {
+    await sleep(pollMs);
+    const claim = claimWriteClaimed(claimStore, summaryKey, sessionId, lastTurnId, token, claimStaleMs);
+    if (claim !== "busy") return claim;
+  }
+  return "busy";
 }
 
 /**

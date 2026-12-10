@@ -682,6 +682,19 @@ export class SessionStore {
   }
 
   /**
+   * The rotation claim on a session together with its liveness stamp (#631). A claim whose stamp
+   * is older than the stale window belongs to a rotator that died; callers other than the rotator
+   * (the idle reset, the next talk's sweep) use this to tell a live rotation from an orphaned one.
+   */
+  sessionRotationState(id: string): { token: string; at: string | null } | null {
+    const row = this.db
+      .query("SELECT rotation_claim, rotation_claim_at FROM sessions WHERE id = ?")
+      .get(id) as { rotation_claim: string | null; rotation_claim_at: string | null } | undefined;
+    if (!row?.rotation_claim) return null;
+    return { token: row.rotation_claim, at: row.rotation_claim_at };
+  }
+
+  /**
    * Push the claim's liveness stamp forward while its owner is still working (#631). The
    * rotation's end handler may take longer than the stale window (a slow summary provider), and a
    * live handler must not have its claim taken over: the summary's check-then-write is not atomic,

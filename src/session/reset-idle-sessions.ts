@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import type { SessionRecord, SessionStore } from "../memory/session-store";
 import type { HandoffTurn } from "./handoff-turn";
+import { DEFAULT_ROTATION_CLAIM_STALE_MS } from "./rotate-talk-session";
 
 /** Default idle threshold: a session whose newest turn is older than this is reset after the nightly dream. */
 export const DEFAULT_RESET_IDLE_MS = 30 * 60 * 1000;
@@ -22,6 +24,8 @@ export interface ResetIdleSessionsOptions {
   handoff?: HandoffTurn;
   /** The same end handler `newSession` fires: writes the session summary into memory. */
   onEnd?: (sessionId: string, agent: string, store?: SessionStore) => Promise<void>;
+  /** A rotation claim whose liveness stamp is older than this belongs to a dead rotator. Default 10 minutes. */
+  claimStaleMs?: number;
   now?: () => number;
   log?: (level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
@@ -58,6 +62,9 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
   const idleMs = options.idleMs ?? DEFAULT_RESET_IDLE_MS;
   const now = options.now ?? (() => Date.now());
   const log = options.log ?? (() => {});
+  const claimStaleMs = options.claimStaleMs ?? DEFAULT_ROTATION_CLAIM_STALE_MS;
+  // Claim freshness is wall-clock liveness, not the session's age clock, so it uses Date.now().
+  const claimStaleBefore = new Date(Date.now() - claimStaleMs).toISOString();
   const result: ResetIdleSessionsResult = { reset: [], skipped: [], failed: [], handoffMissing: [] };
   const stores: SessionStore[] = [];
   for (const candidate of [store, ...(options.additionalStores ?? [])]) {
@@ -79,10 +86,17 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
         try {
           const activity = currentStore.sessionActivity(session.id);
           // A rotation is summarizing this session right now (#631): leave it to the rotator so the
-          // conversation gets exactly one end summary.
-          if (currentStore.sessionRotationClaim(session.id) !== null) {
-            result.skipped.push({ agent, sessionId: session.id });
-            continue;
+          // conversation gets exactly one end summary. A claim that has gone stale belongs to a
+          // rotator that died mid-summary; leaving it alone would keep the session open forever and
+          // lose its summary, so this pass takes it over (the write fence keeps it to one summary).
+          const rotation = currentStore.sessionRotationState(session.id);
+          if (rotation) {
+            const claimedAt = rotation.at ? Date.parse(rotation.at) : 0;
+            if (claimedAt > Date.parse(claimStaleBefore)) {
+              result.skipped.push({ agent, sessionId: session.id });
+              continue;
+            }
+            log("warn", "taking over an orphaned rotation claim", { agent, sessionId: session.id, claimedAt: rotation.at });
           }
           if (activity.foregroundCount > 0) {
             const oldest = activity.oldestForegroundStartedAt;
@@ -120,6 +134,19 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
           result.skipped.push({ agent, sessionId: session.id });
           continue;
         }
+        // Take over an orphaned rotation claim before summarizing, so this pass — not the dead
+        // rotator — owns the end and the claim is released by the end itself.
+        const rotation = currentStore.sessionRotationState(session.id);
+        let claimToken: string | undefined;
+        if (rotation) {
+          const claimedAt = rotation.at ? Date.parse(rotation.at) : 0;
+          claimToken = randomUUID();
+          if (claimedAt > Date.parse(claimStaleBefore)
+            || !currentStore.claimSessionRotation(session.id, lastTurnId, foregroundVersion, claimToken, claimStaleBefore)) {
+            result.skipped.push({ agent, sessionId: session.id });
+            continue;
+          }
+        }
         if (onEnd) {
           try {
             await onEnd(session.id, agent, currentStore);
@@ -128,7 +155,11 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
             log("error", "session end handler failed; ending the session anyway", { agent, sessionId: session.id, error: errorMessage(err) });
           }
         }
-        if (!currentStore.endSessionIfUnchanged(session.id, lastTurnId, foregroundVersion)) {
+        const ended = claimToken
+          ? currentStore.endClaimedSession(session.id, claimToken, lastTurnId, foregroundVersion)
+          : currentStore.endSessionIfUnchanged(session.id, lastTurnId, foregroundVersion);
+        if (!ended) {
+          if (claimToken) currentStore.releaseSessionRotation(session.id, claimToken);
           result.skipped.push({ agent, sessionId: session.id });
           continue;
         }
