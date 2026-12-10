@@ -54,13 +54,18 @@ export interface TalkRotationResult {
 }
 
 /**
- * End the agent's talk sessions that another process claimed for rotation and then abandoned
- * (#631). The claim is a lease: a rotator that dies mid-summary stops renewing it, so once the
- * stamp is older than the stale window the session is nobody's to end. Left alone it stays open —
- * the rotation only ever looks at the latest talk session — and its conversation is never
- * summarized. This pass takes the claim over, runs the same end handler and ends the session.
+ * End the agent's open talk sessions that no talk will ever use again (#631): the ones another
+ * process claimed for rotation and then abandoned, and the ones left behind unclaimed when a
+ * rotation gave its claim back after a failed or unfinished end handler.
+ *
+ * Only the latest talk session is ever reused, so any other open talk session is stranded: nothing
+ * will extend it and no later rotation looks at it, so its conversation would never be summarized.
+ * The claim is a lease — a rotator that dies mid-summary stops renewing it, and one that fails
+ * releases it — so a stranded session is either claimed past its stale window or not claimed at
+ * all. Either way this pass claims it, runs the same end handler and ends it. A live claim on the
+ * latest session is left to its owner.
  */
-async function sweepOrphanedRotations(options: {
+async function sweepStrandedTalkSessions(options: {
   store: SessionStore;
   agent: string;
   onEnd?: (sessionId: string, agent: string) => Promise<SessionEndResult | void>;
@@ -69,11 +74,14 @@ async function sweepOrphanedRotations(options: {
 }): Promise<void> {
   const { store, agent, onEnd, claimStaleMs, log } = options;
   const staleBefore = new Date(Date.now() - claimStaleMs).toISOString();
-  for (const session of store.getOpenSessions(agent)) {
-    if (session.channel !== "talk") continue;
+  // `getOpenSessions` is newest first, so the first talk session is the one the rotation reuses.
+  const openTalks = store.getOpenSessions(agent).filter((session) => session.channel === "talk");
+  const latestTalkId = openTalks[0]?.id;
+  for (const session of openTalks) {
     const claim = store.sessionRotationState(session.id);
-    if (!claim) continue;
-    if (claim.at && claim.at > staleBefore) continue; // a live rotator owns it
+    if (claim && claim.at && claim.at > staleBefore) continue; // a live rotator owns it
+    // The latest talk session is rotated by age/turns, not swept, unless it was abandoned mid-end.
+    if (!claim && session.id === latestTalkId) continue;
     const activity = store.sessionActivity(session.id);
     const token = newClaimToken();
     if (!store.claimSessionRotation(session.id, activity.lastTurnId, activity.foregroundVersion, token, staleBefore)) {
@@ -99,7 +107,8 @@ async function sweepOrphanedRotations(options: {
       }
     } catch (err) {
       // The summary failed. Ending the session now would drop its continuity memory for good, so
-      // give the claim back and leave it open: the next talk retries the rotation (#631 review).
+      // give the claim back and leave it open: the next talk's sweep retries the end, even if a
+      // stopped-waiting talk already opened a successor for this one (#631 review).
       store.releaseSessionRotation(session.id, token);
       log?.("error", "talk session end handler failed; keeping the session open", {
         agent, sessionId: session.id, error: err instanceof Error ? err.message : String(err),
@@ -108,13 +117,13 @@ async function sweepOrphanedRotations(options: {
     }
     if (!store.endClaimedSession(session.id, token, activity.lastTurnId, activity.foregroundVersion)) {
       store.releaseSessionRotation(session.id, token);
-      log?.("warn", "talk session changed while sweeping an orphaned rotation", { agent, sessionId: session.id });
+      log?.("warn", "talk session changed while sweeping a stranded session", { agent, sessionId: session.id });
       continue;
     }
-    // No successor is opened here: the sweep only closes what a dead rotator left behind, and the
+    // No successor is opened here: the sweep only closes sessions no talk will reuse again, and the
     // call that triggered it goes on to open or reuse the agent's current talk session.
-    log?.("info", "talk session ended after an abandoned rotation", {
-      agent, reason: "stale-claim", sessionId: session.id,
+    log?.("info", "talk session ended after being stranded", {
+      agent, reason: claim ? "stale-claim" : "unclaimed", sessionId: session.id,
     });
   }
 }
@@ -158,11 +167,12 @@ export async function rotateTalkSession(options: RotateTalkSessionOptions): Prom
   const claimStaleMs = options.claimStaleMs ?? DEFAULT_ROTATION_CLAIM_STALE_MS;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
-  // A rotator that died mid-summary leaves its claim on a session that is no longer the latest
-  // (a talk that stopped waiting opened a successor), so no later rotation revisits it: it would
-  // stay open forever and lose its summary (review finding, #631). Sweep those first, while the
-  // claim is stale and before anything else touches the agent's talk sessions.
-  await sweepOrphanedRotations({ store, agent, onEnd, claimStaleMs, log });
+  // A rotator that died mid-summary, or one that gave its claim back after a failed/incomplete end
+  // handler, can leave behind a session that is no longer the latest (a talk that stopped waiting
+  // opened a successor). No later rotation revisits it, so it would stay open forever and lose its
+  // summary and beams (review finding, #631). Sweep those first, before anything else touches the
+  // agent's talk sessions.
+  await sweepStrandedTalkSessions({ store, agent, onEnd, claimStaleMs, log });
 
   const found = openTalkSession(store, agent);
   if (!found) return { session: createTalkSession(store, agent), rotated: false };
