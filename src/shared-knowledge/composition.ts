@@ -109,9 +109,10 @@ export function startSharedKnowledgeRefreshJob(options: {
 
 /**
  * The catalog a continuity recipient (the joining runtime of one of this
- * machine's own agents) receives. Local by default, because that recipient runs
- * on this machine; an owner whose joining runtimes live elsewhere withholds it
- * with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
+ * machine's own agents) receives. Fail closed: a continuity recipient carries no
+ * proof that it runs on this machine, so it receives nothing unless the owner
+ * sets `ANIMA_SHARED_KNOWLEDGE_SHARE=1`. An unset setting, `0` or any other
+ * value withholds it.
  */
 export function sharedKnowledgeCatalogForContinuityRecipient(
   env: Record<string, string | undefined> = Bun.env,
@@ -126,8 +127,9 @@ export function sharedKnowledgeCatalogForContinuityRecipient(
 
 /**
  * The shared-knowledge passages a continuity recall may return to the joining
- * runtime. Local by default, for the same reason as the catalog; the owner keeps
- * them on this machine with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
+ * runtime. Withheld by default, for the same reason as the catalog: the owner
+ * must set `ANIMA_SHARED_KNOWLEDGE_SHARE=1` explicitly for passages to cross to
+ * it; an unset setting, `0` or any other value keeps them on this machine.
  */
 export function sharedKnowledgeReaderForContinuityRecipient(
   env: Record<string, string | undefined> = Bun.env,

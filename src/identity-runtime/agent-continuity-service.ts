@@ -74,8 +74,8 @@ export async function createAgentContinuityService(
     },
     remember: idempotentRemember(rawStore),
     recall: async ({ query }, scopes) => rawStore.recall(query, { scopes: [...scopes] }),
-    // The joining runtime is this machine's own agent, so the passages are local
-    // by default; the owner withholds them with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
+    // Fail-closed: a joining runtime receives no shared-knowledge passages unless
+    // the owner explicitly shares them with `ANIMA_SHARED_KNOWLEDGE_SHARE=1`.
     directRecall: combineDirectRecall(
       storeDirectRecall(rawStore, `${agent.name}_memory`),
       sharedKnowledgeReaderForContinuityRecipient(),
