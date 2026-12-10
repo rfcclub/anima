@@ -1,0 +1,21 @@
+scenarios:
+  - scenario: bounded-declarative-program-with-a-read-only-tool-surface-program-runs-the-multi-step-task-in-one-round
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-1] a multi-step program runs in one tool round instead of one round per call'
+    status: passing
+  - scenario: bounded-declarative-program-with-a-read-only-tool-surface-explicit-tool-surface-and-bounds
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-2]'
+    status: passing
+  - scenario: policy-parity-for-every-call-inside-a-program-a-denied-path-is-denied-inside-a-program
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-3] a step is denied exactly as a direct call would be, and the trace shows it'
+    status: passing
+  - scenario: structured-result-trace-and-attribution-trace-names-every-call
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-3] a step is denied exactly as a direct call would be, and the trace shows it'
+    status: passing
+  - scenario: off-by-default-unchanged-loops-when-disabled-feature-off
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-4] off by default, and cancellation stops before the next step'
+    status: passing
