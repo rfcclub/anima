@@ -142,3 +142,20 @@ export function sharedKnowledgeReaderForContinuityRecipient(
   const composition = defaultSharedKnowledgeComposition();
   return (request) => composition.reader(request);
 }
+
+/**
+ * The `rag` dispatcher a *tenant* recall path may use. A tenant is served over
+ * the identity runtime's HTTP listener (bound to every interface by default), so
+ * its caller is a joining runtime, not this machine: the same fail-closed
+ * continuity boundary applies. Withheld unless the owner set
+ * `ANIMA_SHARED_KNOWLEDGE_SHARE=1`; the withheld dispatcher returns an empty
+ * result, which the recall policy drops rather than surfacing as memory.
+ */
+export function sharedKnowledgeDispatcherForContinuityRecipient(
+  env: Record<string, string | undefined> = Bun.env,
+): (request: KnowledgeQuery) => KnowledgeRecallResult {
+  if (!sharedKnowledgeMayReachContinuityRecipient(env)) {
+    return () => ({ source: "rag", content: "" });
+  }
+  return defaultSharedKnowledgeComposition().dispatcher;
+}

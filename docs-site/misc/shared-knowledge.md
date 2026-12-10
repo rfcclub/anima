@@ -90,6 +90,10 @@ The provider check fails closed on an unidentifiable destination: a scheme-less 
 
 A continuity recipient fails closed too. The `RemoteDirectRecallRequest` path exists precisely so a joining runtime can ask a host for passages, and a runtime may join over a network address: the request carries no proof that the recipient runs on this machine. Shared knowledge therefore reaches a continuity recipient (both its direct-recall passages and the catalog appended to its compiled projection) only when the owner sets `ANIMA_SHARED_KNOWLEDGE_SHARE=1`; an unset setting, `0` or any other value withholds it. An agent's own prompt path is separate and does not depend on this gate: its provider is judged by the same positive locality check as above, so a local model on this machine still receives the catalog.
 
+The tenant recall policy is a continuity recipient, not a local agent. A tenant is served by the identity runtime's HTTP listener (bound to every interface by default, with a permissive admission default), so whoever calls it is a joining client on the network. Bruno's `rag` dispatcher is therefore wired through `sharedKnowledgeDispatcherForContinuityRecipient()`: with the opt-in unset it returns an empty result, which the policy drops, so a joined client receives no indexed passages.
+
+The prompt builder itself (`src/agents/prompter.ts`) fails closed independently: it renders the catalog only for a recipient that positively declares itself local (`provider.localOnly === true`) or when the owner opted in. An omitted or unknown recipient gets nothing, so a caller that forgets to gate cannot leak source metadata. A path that pre-gates its own catalog (the continuity services, whose catalog function already fails closed) still passes the same gate: its catalog can only be non-empty when the owner set `ANIMA_SHARED_KNOWLEDGE_SHARE=1`, which this gate honours.
+
 ## Non-goals
 
 - No vector embeddings; they are added only if measuring this version shows missed results.

@@ -382,6 +382,26 @@ describe("a failed traversal never prunes the last known index", () => {
   });
 });
 
+describe("an excluded directory is never entered", () => {
+  test("an unreadable excluded directory neither breaks the walk nor prunes", () => {
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const now = new Date("2026-02-15T00:00:00.000Z");
+    const catalogBefore = knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 30 });
+    // `state/` is a machine category: nothing inside it can be a document, so the
+    // walk must not even list it. If it descended, this unreadable directory would
+    // make the walk incomplete and (worse) read a directory it must never read.
+    chmodSync(join(root, "state"), 0o000);
+    try {
+      const result = refreshKnowledgeIndex({ root, index: indexPath() });
+      expect(result).toMatchObject({ indexed: 0, updated: 0, removed: 0, unchanged: 3 });
+    } finally {
+      chmodSync(join(root, "state"), 0o755);
+    }
+    // The snapshot stayed complete, so the catalog is unchanged.
+    expect(knowledgeCatalog({ index: indexPath(), now, staleAfterDays: 30 })).toEqual(catalogBefore);
+  });
+});
+
 describe("freshness catalog", () => {
   test("lists each source with its newest document date and flags a stale source", () => {
     refreshKnowledgeIndex({ root, index: indexPath() });
