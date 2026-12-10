@@ -168,7 +168,7 @@ describe("rotateTalkSession", () => {
     store.close();
   });
 
-  test("a failing end handler is logged and the session is still rotated", async () => {
+  test("a failing end handler keeps the session open so no summary is lost", async () => {
     const store = makeStore();
     const session = store.createSession("finn", "talk");
     store.appendTurn(session.id, "user", "old context");
@@ -180,12 +180,61 @@ describe("rotateTalkSession", () => {
       onEnd: async () => { throw new Error("summary provider down"); },
       log: (_level, msg, fields) => { logged.push(`${msg}:${String(fields?.error)}`); },
     });
-    expect(result.rotated).toBe(true);
-    expect(store.getSession(session.id)?.ended).toBeTruthy();
+    // Rotating without continuity memory would lose the conversation for good (#631 review): the
+    // session stays open, unclaimed, and the next talk retries the summary.
+    expect(result.rotated).toBe(false);
+    expect(result.session?.id).toBe(session.id);
+    expect(store.getSession(session.id)?.ended).toBeNull();
+    expect(store.sessionRotationClaim(session.id)).toBeNull();
     expect(logged).toEqual([
-      "talk session end handler failed; rotating anyway:summary provider down",
-      expect.stringContaining("talk session rotated:"),
+      "talk session end handler failed; keeping the session open:summary provider down",
     ]);
+    store.close();
+  });
+
+  test("an incomplete end handler keeps the session open for its owner", async () => {
+    const store = makeStore();
+    const session = store.createSession("finn", "talk");
+    store.appendTurn(session.id, "user", "old context");
+    const logged: string[] = [];
+    const result = await rotateTalkSession({
+      store,
+      agent: "finn",
+      now: AFTER_ONE_DAY,
+      // A live peer still owns the summary: the rotation must not close the session under it.
+      onEnd: async () => "incomplete" as const,
+      log: (_level, msg, fields) => { logged.push(`${msg}:${String(fields?.sessionId)}`); },
+    });
+    expect(result.rotated).toBe(false);
+    expect(result.session?.id).toBe(session.id);
+    expect(store.getSession(session.id)?.ended).toBeNull();
+    expect(store.sessionRotationClaim(session.id)).toBeNull();
+    expect(logged).toEqual([`talk session summary still unfinished; reusing the session:${session.id}`]);
+    store.close();
+  });
+
+  test("an incomplete end handler leaves an orphaned rotation open for a retry", async () => {
+    const store = makeStore();
+    const old = store.createSession("finn", "talk");
+    store.appendTurn(old.id, "user", "old context");
+    const activity = store.sessionActivity(old.id);
+    expect(store.claimSessionRotation(old.id, activity.lastTurnId, activity.foregroundVersion, "dead-rotator", new Date(0).toISOString())).toBe(true);
+    expect(store.renewSessionRotation(old.id, "dead-rotator", new Date(0).toISOString())).toBe(true);
+    const successor = store.beginForegroundTurn("finn", "talk");
+    store.finishForegroundTurn(successor.token);
+    await new Promise((r) => setTimeout(r, 30));
+
+    await rotateTalkSession({
+      store,
+      agent: "finn",
+      claimStaleMs: 50,
+      onEnd: async () => "incomplete" as const,
+      log: () => {},
+    });
+
+    // The sweep gave the claim back instead of ending a session whose summary is still in flight.
+    expect(store.getSession(old.id)?.ended).toBeNull();
+    expect(store.sessionRotationClaim(old.id)).toBeNull();
     store.close();
   });
 
