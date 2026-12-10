@@ -21,6 +21,7 @@ import { defaultRoomsDir, defaultStateDir } from "../ui/services/session-store";
 import { createSessionExecutor } from "./executor";
 import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./adapter";
 import { createLowAdapter } from "./adapter-low";
+import { workAuthorIdentity } from "./author-identity";
 import { createContainerRunner } from "./container-runner";
 import { ghWorkGitHub } from "./gh-adapter";
 import { createPublisher, type Publisher } from "./publish";
@@ -246,7 +247,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     }),
     treeGit: gitInTree,
     log: (message) => log("info", message),
-    author: (work) => ({ name: work.author, email: `${work.author}@users.noreply.github.com` }),
+    author: (work) => workAuthorIdentity(work.author),
     buildTask: async (input) => {
       const issue = await github.issue(input.work.repo, input.work.issue);
       const feedback = input.kind === "revise" ? await reviewFeedback(workGithub, config, store)(input.work) : undefined;

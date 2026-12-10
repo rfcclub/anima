@@ -164,7 +164,7 @@ describe("commit identity", () => {
     expect(env.GIT_CONFIG_VALUE_0).toBe(WORK_COMMIT_IDENTITY.name);
     expect(env.GIT_CONFIG_KEY_1).toBe("user.email");
     expect(env.GIT_CONFIG_VALUE_1).toBe(WORK_COMMIT_IDENTITY.email);
-    expect(WORK_COMMIT_IDENTITY.email).toMatch(/@users\.noreply\.github\.com$/);
+    expect(WORK_COMMIT_IDENTITY.email).toMatch(/@anima\.invalid$/);
   });
 
   test("it is a default, not a lock: the author and committer variables are not set, so an explicit identity can still win", () => {
