@@ -1,8 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createGithubMcp, serveLines } from "../../src/tools/github-mcp";
 
 const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" }).toString();
@@ -14,7 +12,7 @@ interface Harness {
   gitCalls: string[][];
 }
 
-function harness(agent = "cleo", allowedRoots?: string[]): Harness {
+function harness(agent = "cleo", fetchOverride?: typeof fetch): Harness {
   const posts: string[] = [];
   const logs: Array<Record<string, unknown>> = [];
   const gitCalls: string[][] = [];
@@ -28,9 +26,8 @@ function harness(agent = "cleo", allowedRoots?: string[]): Harness {
   };
   const server = createGithubMcp({
     agent,
-    allowedRoots,
     deps: {
-      fetch: fetchFake as unknown as typeof fetch,
+      fetch: fetchOverride ?? (fetchFake as unknown as typeof fetch),
       readKeyPem: () => pem,
       now: () => Date.now(),
       appendLog: (line) => { logs.push(JSON.parse(line)); },
@@ -67,8 +64,10 @@ describe("github MCP server", () => {
     expect(tool.name).toBe("anima_github");
     expect(tool.inputSchema.type).toBe("object");
     expect(tool.inputSchema.properties.action.enum).toEqual(
-      ["issue_create", "issue_comment", "pr_create", "push", "review", "review_threads", "review_reply", "review_resolve", "approve_intent"],
+      ["issue_create", "issue_comment", "pr_create", "review", "review_threads", "review_reply", "review_resolve"],
     );
+    expect(tool.inputSchema.properties.comment.type).toBe("integer");
+    expect(tool.inputSchema.properties.dir).toBeUndefined();
     expect(tool.inputSchema.required).toEqual(["action"]);
   });
 
@@ -97,29 +96,32 @@ describe("github MCP server", () => {
     expect(h.logs.at(-1)).toMatchObject({ agent: "cleo" });
   });
 
-  test("push is refused when no allowed roots are set", async () => {
+  test("push is not available: refused before any Git or GitHub call", async () => {
     const h = harness("cleo");
     const res = await call(h, { action: "push", repo: "rfcclub/anima", branch: "aria/x", dir: tmpdir() });
     expect(res.result.isError).toBe(true);
-    expect(res.result.content[0].text).toContain("outside allowedRoots");
+    expect(res.result.content[0].text).toContain("not available through this server");
+    expect(h.gitCalls).toHaveLength(0);
+    expect(h.posts).toHaveLength(0);
+  });
+
+  test("an ordinary client cannot record an intent approval: refused, and no GitHub write happens", async () => {
+    const h = harness("cleo");
+    const res = await call(h, { action: "approve_intent", repo: "rfcclub/anima", issue: 7, body: "approved" });
+    expect(res.result.isError).toBe(true);
+    expect(res.result.content[0].text).toContain("not available through this server");
+    expect(h.posts).toHaveLength(0);
     expect(h.gitCalls).toHaveLength(0);
   });
 
-  test("push outside the allowed roots is refused and inside is allowed", async () => {
-    const root = mkdtempSync(join(tmpdir(), "mcp-root-"));
-    const other = mkdtempSync(join(tmpdir(), "mcp-other-"));
-    try {
-      const h = harness("cleo", [root]);
-      const refused = await call(h, { action: "push", repo: "rfcclub/anima", branch: "aria/x", dir: other });
-      expect(refused.result.isError).toBe(true);
-      expect(h.gitCalls).toHaveLength(0);
-      const ok = await call(h, { action: "push", repo: "rfcclub/anima", branch: "aria/x", dir: root });
-      expect(ok.result.isError).toBe(false);
-      expect(h.gitCalls).toHaveLength(1);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-      rmSync(other, { recursive: true, force: true });
-    }
+  test("a failing GitHub call comes back as an error result and the server keeps answering", async () => {
+    const boom = (async () => { throw new Error("network down"); }) as unknown as typeof fetch;
+    const h = harness("cleo", boom);
+    const res = await call(h, { action: "issue_comment", repo: "rfcclub/anima", issue: 7, body: "x" });
+    expect(res.result.isError).toBe(true);
+    expect(res.result.content[0].text.startsWith("Error:")).toBe(true);
+    const next = await rpc(h, { id: 9, method: "ping" });
+    expect(next.result).toEqual({});
   });
 
   test("protocol errors: unknown tool, unknown method, bad JSON", async () => {
