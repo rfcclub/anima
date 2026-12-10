@@ -36,10 +36,10 @@ describe("closeOpenSessions", () => {
     const store = makeStore();
     store.createSession("bruno", "ui");
     store.createSession("eli", "ui");
-    const realEnd = store.endSession.bind(store);
-    store.endSession = (id: string) => {
+    const realEnd = store.endSessionIfUnchanged.bind(store);
+    store.endSessionIfUnchanged = (id: string, lastTurnId: number, foregroundVersion: number) => {
       if (store.getSession(id)?.agent === "bruno") throw new Error("boom");
-      realEnd(id);
+      return realEnd(id, lastTurnId, foregroundVersion);
     };
 
     const result = await closeOpenSessions({ store, agents: ["bruno", "eli"], channel: "ui" });
@@ -145,6 +145,46 @@ describe("closeOpenSessions end-handler behaviour", () => {
     expect(result.keptOpen).toEqual(["bruno"]);
     expect(result.closed).toEqual([]);
     expect(result.failed).toEqual([{ agent: "bruno", error: "model down" }]);
+    expect(store.getSession(session.id)?.ended).toBeFalsy();
+  });
+});
+
+describe("closeOpenSessions activity fence", () => {
+  test("keeps the session open when a turn lands while the summary runs", async () => {
+    const store = makeStore();
+    const session = store.createSession("bruno", "ui");
+    store.ensureMainBranch(session.id);
+
+    const result = await closeOpenSessions({
+      store,
+      agents: ["bruno"],
+      channel: "ui",
+      onEnd: async (id) => {
+        // A turn admitted while the awaited summary runs belongs to this conversation, and the
+        // summary covers only the pre-handler turn set: ending now would drop it (#631 review).
+        store.appendTurn(id, "user", "late question");
+      },
+    });
+
+    expect(result.closed).toEqual([]);
+    expect(result.keptOpen).toEqual(["bruno"]);
+    expect(store.getSession(session.id)?.ended).toBeFalsy();
+  });
+
+  test("keeps the session open when a foreground turn is in flight before the summary", async () => {
+    const store = makeStore();
+    const session = store.createSession("bruno", "ui");
+    store.beginForegroundTurn("bruno", "ui");
+
+    const result = await closeOpenSessions({
+      store,
+      agents: ["bruno"],
+      channel: "ui",
+      onEnd: async () => {},
+    });
+
+    expect(result.closed).toEqual([]);
+    expect(result.keptOpen).toEqual(["bruno"]);
     expect(store.getSession(session.id)?.ended).toBeFalsy();
   });
 });

@@ -1134,7 +1134,7 @@ if (import.meta.main) {
           log("error", "town send-agents-home failed for agent", { agent: f.agent, error: f.error });
         }
         if (sent.keptOpen.length > 0) {
-          log("error", "send-agents-home kept sessions open: summary not durable", { agents: sent.keptOpen });
+          log("error", "send-agents-home kept sessions open: unfinished summary or a turn landed mid-summary", { agents: sent.keptOpen });
         }
         if (sent.endHandlerMissing) log("error", "send-agents-home closed sessions without an end handler (no summary written)", {});
         log("info", "town/castle send-agents-home completed", { closed: sent.closed.length });
