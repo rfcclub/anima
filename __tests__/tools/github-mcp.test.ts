@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { tmpdir } from "node:os";
-import { createGithubMcp, serveLines } from "../../src/tools/github-mcp";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { createGithubMcp, serveLines, type OptInAction } from "../../src/tools/github-mcp";
 
 const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" }).toString();
 
@@ -12,7 +14,7 @@ interface Harness {
   gitCalls: string[][];
 }
 
-function harness(agent = "cleo", fetchOverride?: typeof fetch): Harness {
+function harness(agent = "cleo", fetchOverride?: typeof fetch, extra: { allow?: OptInAction[]; allowedRoots?: string[] } = {}): Harness {
   const posts: string[] = [];
   const logs: Array<Record<string, unknown>> = [];
   const gitCalls: string[][] = [];
@@ -26,6 +28,7 @@ function harness(agent = "cleo", fetchOverride?: typeof fetch): Harness {
   };
   const server = createGithubMcp({
     agent,
+    ...extra,
     deps: {
       fetch: fetchOverride ?? (fetchFake as unknown as typeof fetch),
       readKeyPem: () => pem,
@@ -112,6 +115,42 @@ describe("github MCP server", () => {
     expect(res.result.content[0].text).toContain("not available through this server");
     expect(h.posts).toHaveLength(0);
     expect(h.gitCalls).toHaveLength(0);
+  });
+
+  test("opt-in: the operator can offer push and approve_intent, and tools/list then lists them", async () => {
+    const off = await rpc(harness(), { id: 2, method: "tools/list" });
+    expect(off.result.tools[0].inputSchema.properties.action.enum).not.toContain("push");
+    expect(off.result.tools[0].inputSchema.properties.action.enum).not.toContain("approve_intent");
+    const on = await rpc(harness("cleo", undefined, { allow: ["push", "approve_intent"], allowedRoots: [tmpdir()] }), { id: 2, method: "tools/list" });
+    expect(on.result.tools[0].inputSchema.properties.action.enum).toEqual(expect.arrayContaining(["push", "approve_intent"]));
+    expect(on.result.tools[0].inputSchema.properties.dir).toBeDefined();
+  });
+
+  test("opt-in push: still refused with no roots or outside them, allowed inside", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mcp-root-"));
+    const other = mkdtempSync(join(tmpdir(), "mcp-other-"));
+    try {
+      const noRoots = harness("cleo", undefined, { allow: ["push"] });
+      const a = await call(noRoots, { action: "push", repo: "rfcclub/anima", branch: "aria/x", dir: root });
+      expect(a.result.isError).toBe(true);
+      expect(noRoots.gitCalls).toHaveLength(0);
+      const h = harness("cleo", undefined, { allow: ["push"], allowedRoots: [root] });
+      const outside = await call(h, { action: "push", repo: "rfcclub/anima", branch: "aria/x", dir: other });
+      expect(outside.result.isError).toBe(true);
+      expect(h.gitCalls).toHaveLength(0);
+      const inside = await call(h, { action: "push", repo: "rfcclub/anima", branch: "aria/x", dir: root });
+      expect(inside.result.isError).toBe(false);
+      expect(h.gitCalls).toHaveLength(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  test("opt-in approve_intent: reaches the tool instead of being refused as unavailable", async () => {
+    const h = harness("cleo", undefined, { allow: ["approve_intent"] });
+    const res = await call(h, { action: "approve_intent", repo: "rfcclub/anima", issue: 7, body: "approved" });
+    expect(res.result.content[0].text).not.toContain("not available through this server");
   });
 
   test("a failing GitHub call comes back as an error result and the server keeps answering", async () => {
