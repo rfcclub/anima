@@ -28,6 +28,12 @@ export interface CloseOpenSessionsResult {
  * still owned by a live peer (`"incomplete"`) or a summary write that threw leaves the session open
  * rather than dropping a conversation whose continuity memory never landed (#631 review). Ending it
  * anyway — the old fire-and-forget `SessionManager.closeSession` — discarded exactly that signal.
+ *
+ * The end is also fenced on the pre-summary activity snapshot: the handler can call a model for
+ * minutes, and a turn admitted (or an in-flight foreground turn completing) meanwhile belongs to
+ * the conversation the summary just closed over. Ending the session then would drop that turn, so
+ * `endSessionIfUnchanged` decides and the agent is reported `keptOpen` instead (#631 review).
+ *
  * Handlers run one at a time: each can call a model, and a first run may close a dozen at once.
  */
 export async function closeOpenSessions(options: CloseOpenSessionsOptions): Promise<CloseOpenSessionsResult> {
@@ -37,6 +43,13 @@ export async function closeOpenSessions(options: CloseOpenSessionsOptions): Prom
     try {
       const session = store.getLatestSession(agent, channel);
       if (!session || session.ended) continue;
+      // Snapshot before the handler runs: everything it changes must be visible to the end fence.
+      const activity = store.sessionActivity(session.id);
+      if (activity.foregroundCount > 0) {
+        // A turn is already in flight; its provider call would land on a session ended under it.
+        result.keptOpen.push(agent);
+        continue;
+      }
       if (onEnd) {
         let outcome: SessionEndResult | void;
         try {
@@ -51,7 +64,10 @@ export async function closeOpenSessions(options: CloseOpenSessionsOptions): Prom
           continue;
         }
       }
-      store.endSession(session.id);
+      if (!store.endSessionIfUnchanged(session.id, activity.lastTurnId, activity.foregroundVersion)) {
+        result.keptOpen.push(agent);
+        continue;
+      }
       result.closed.push(agent);
     } catch (err) {
       result.failed.push({ agent, error: err instanceof Error ? err.message : String(err) });
