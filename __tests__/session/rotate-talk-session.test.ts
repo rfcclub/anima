@@ -658,6 +658,49 @@ describe("rotateTalkSession", () => {
     store.close();
   });
 
+  test("retries the summary of a session stranded unclaimed and non-latest by a failed rotation", async () => {
+    const store = makeStore();
+    const old = store.createSession("finn", "talk");
+    store.appendTurn(old.id, "user", "old context");
+    // A rotator claimed the old session, then a talk that stopped waiting opened a successor. The
+    // handler then failed and gave the claim back: the old session is open, unclaimed and no longer
+    // the latest, so nothing revisits it unless the sweep does (#631 review).
+    const activity = store.sessionActivity(old.id);
+    expect(store.claimSessionRotation(old.id, activity.lastTurnId, activity.foregroundVersion, "dead-rotator", new Date(0).toISOString())).toBe(true);
+    const successor = store.beginForegroundTurn("finn", "talk");
+    store.finishForegroundTurn(successor.token);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const summaries: string[] = [];
+    await rotateTalkSession({
+      store,
+      agent: "finn",
+      claimStaleMs: 10,
+      onEnd: async (sessionId) => {
+        summaries.push(sessionId);
+        throw new Error("summary provider down");
+      },
+      log: () => {},
+    });
+    expect(store.getSession(old.id)?.ended).toBeNull();
+    expect(store.sessionRotationClaim(old.id)).toBeNull();
+
+    // The next talk reuses the young successor, but must still retry the stranded session's end.
+    const result = await rotateTalkSession({
+      store,
+      agent: "finn",
+      claimStaleMs: 10,
+      onEnd: async (sessionId) => { summaries.push(sessionId); },
+      log: () => {},
+    });
+    expect(result.rotated).toBe(false);
+    expect(result.session?.id).toBe(successor.session.id);
+    expect(summaries).toEqual([old.id, old.id]);
+    expect(store.getSession(old.id)?.ended).toBeTruthy();
+    expect(store.sessionRotationClaim(old.id)).toBeNull();
+    store.close();
+  });
+
   test("defaults bound the session to one day and a turn count", () => {
     expect(DEFAULT_TALK_ROTATE_AGE_MS).toBe(24 * 60 * 60 * 1000);
     expect(DEFAULT_TALK_ROTATE_TURNS).toBeGreaterThan(0);
