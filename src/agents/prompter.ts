@@ -11,8 +11,11 @@ const CARTRIDGE_SCOPE_RANK: Record<string, number> = { shared: 0, agent: 1 };
 
 /**
  * The catalog text this recipient may receive, or "" to omit the section. The
- * boundary is the same one the composition applies: a local provider, or the
- * owner's explicit opt-in, or nothing.
+ * boundary is the only one that can be established here: a provider that
+ * positively declares itself local, or the owner's explicit opt-in. There is no
+ * "already gated upstream" shortcut: a path that pre-gates its catalog (a
+ * continuity recipient, for example) can only ever produce a non-empty catalog
+ * when that same opt-in is set, so it passes this gate too.
  */
 function gatedSharedKnowledgeCatalog(
   options: Pick<SystemPromptOptions, "sharedKnowledgeCatalog" | "provider">,
@@ -20,11 +23,8 @@ function gatedSharedKnowledgeCatalog(
 ): string {
   const catalog = options.sharedKnowledgeCatalog?.trim();
   if (!catalog) return "";
-  // An undeclared recipient is not evidence of a remote one: prompt paths whose
-  // catalog was already gated upstream (e.g. a continuity recipient) pass none.
-  // A recipient that declares itself non-local is always dropped, unless the
-  // owner opted in.
-  if (options.provider === undefined) return catalog;
+  // Fail closed: an omitted or unknown recipient is not evidence of a local one,
+  // so source metadata is withheld unless the recipient or the owner says so.
   if (!sharedKnowledgeMayReachProvider(options.provider, env)) return "";
   return catalog;
 }

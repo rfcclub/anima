@@ -207,12 +207,13 @@ function walkDocuments(root: string): WalkResult {
         continue;
       }
       if (entry.isDirectory()) {
+        // A directory that is itself a machine category (state/, backups/,
+        // node_modules/) is neither a source nor entered: nothing inside it can be
+        // a document, so it is never read at all, not even listed.
+        if (isExcludedKnowledgePath(`${relativePath}/`)) continue;
         // A top-level directory is a source whether or not it holds a document:
         // an empty or machine-only source must be visible in the catalog, not silent.
-        // A directory that is itself a machine category (state/, backups/) is not a source.
-        if (!relativePath.includes("/") && !isExcludedKnowledgePath(`${relativePath}/`)) {
-          sources.add(relativePath);
-        }
+        if (!relativePath.includes("/")) sources.add(relativePath);
         visit(absolute);
       } else if (entry.isFile() && isDocumentPath(relativePath)) {
         found.push(relativePath);

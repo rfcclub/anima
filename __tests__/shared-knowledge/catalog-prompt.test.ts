@@ -32,7 +32,10 @@ describe("shared-knowledge catalog in the prompt", () => {
       "The colony's shared directory is indexed locally.",
       "- notes: 2 documents, newest 2026-02-01",
     ].join("\n");
-    const withCatalog = buildSystemPrompt(agent(), { sharedKnowledgeCatalog: catalog });
+    const withCatalog = buildSystemPrompt(agent(), {
+      sharedKnowledgeCatalog: catalog,
+      provider: { localOnly: true },
+    });
     expect(withCatalog.full).toContain("## Shared Knowledge");
     expect(withCatalog.dynamicSuffix).toContain("## Shared Knowledge");
     // Cache stability: the catalog is volatile, so it never enters the static prefix.
@@ -43,7 +46,7 @@ describe("shared-knowledge catalog in the prompt", () => {
   });
 
   test("an empty catalog adds no section at all", () => {
-    const prompt = buildSystemPrompt(agent(), { sharedKnowledgeCatalog: "   " });
+    const prompt = buildSystemPrompt(agent(), { sharedKnowledgeCatalog: "   ", provider: { localOnly: true } });
     expect(prompt.full).not.toContain("## Shared Knowledge");
     expect(prompt.dynamicSuffix).not.toContain("Shared Knowledge");
   });
@@ -58,8 +61,23 @@ describe("the prompter's own boundary gate", () => {
     const remote = buildSystemPrompt(agent(), { sharedKnowledgeCatalog: catalog, provider: { localOnly: false } });
     expect(remote.full).not.toContain("Shared Knowledge");
     expect(remote.full).not.toContain("notes");
+    // An omitted recipient is not evidence of a local one: the builder cannot
+    // establish that a caller pre-gated the catalog, so it withholds it.
     const undeclared = buildSystemPrompt(agent(), { sharedKnowledgeCatalog: catalog, provider: undefined });
-    expect(undeclared.full).toContain("## Shared Knowledge");
+    expect(undeclared.full).not.toContain("Shared Knowledge");
+    expect(undeclared.full).not.toContain("notes");
+  });
+
+  test("the owner's explicit opt-in still delivers the catalog to an unidentifiable recipient", () => {
+    const prior = Bun.env.ANIMA_SHARED_KNOWLEDGE_SHARE;
+    Bun.env.ANIMA_SHARED_KNOWLEDGE_SHARE = "1";
+    try {
+      const prompt = buildSystemPrompt(agent(), { sharedKnowledgeCatalog: catalog });
+      expect(prompt.full).toContain("## Shared Knowledge");
+    } finally {
+      if (prior === undefined) delete Bun.env.ANIMA_SHARED_KNOWLEDGE_SHARE;
+      else Bun.env.ANIMA_SHARED_KNOWLEDGE_SHARE = prior;
+    }
   });
 
   test("a local recipient keeps the catalog", () => {
