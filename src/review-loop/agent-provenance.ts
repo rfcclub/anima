@@ -149,23 +149,28 @@ export function auditCommits(agent: string, publicKey: string | null, commits: C
  */
 export function auditAgentReview(facts: ReviewFacts): AgentReviewAudit {
   const agent = agentOfBranch(facts.branch);
-  if (!agent) return { ok: true, required: false, problems: [] };
   const problems = new Set<string>();
-  const owners = new Set(Object.entries(facts.apps)
-    .filter(([, name]) => name === agent).map(([login]) => login.toLowerCase()));
   const maintainers = new Set(facts.maintainers.filter(name => typeof name === "string").map(name => name.toLowerCase()));
   const approvers = facts.approvals
     .filter(approval => approval.state === "APPROVED")
-    .map(approval => approval.login.toLowerCase())
-    .filter(login => !owners.has(login));
+    .map(approval => approval.login.toLowerCase());
   const human = approvers.some(login => maintainers.has(login));
-  const peer = approvers.some(login => {
-    const reviewer = facts.apps[login];
-    return typeof reviewer === "string" && reviewer !== agent;
+  if (agent) {
+    const owners = new Set(Object.entries(facts.apps)
+      .filter(([, name]) => name === agent).map(([login]) => login.toLowerCase()));
+    const others = approvers.filter(login => !owners.has(login));
+    const peer = others.some(login => {
+      const reviewer = facts.apps[login];
+      return typeof reviewer === "string" && reviewer !== agent;
+    });
+    if (!human && !peer) problems.add("approval_missing");
+  }
+  // A protected path is classified from the paths alone, never from the branch name: a work-lane
+  // branch touching `.github/`, policy or secrets configuration also needs a human maintainer.
+  const protectedPath = facts.paths.some(path => {
+    const kind = classifyReviewPath(path);
+    return kind === "human" || kind === "invalid";
   });
-  if (!human && !peer) problems.add("approval_missing");
-  const protectedPath = facts.paths.some(path => classifyReviewPath(path) === "human"
-    || classifyReviewPath(path) === "invalid");
   if (protectedPath && !human) problems.add("human_approval_missing");
-  return { ok: problems.size === 0, required: true, problems: [...problems].sort() };
+  return { ok: problems.size === 0, required: Boolean(agent) || protectedPath, problems: [...problems].sort() };
 }

@@ -14,7 +14,10 @@ test("AP-6 the workflow is a template a maintainer installs under .github/workfl
 
 test("AP-6 every check is a separate, non-required pull_request job", () => {
   const value = workflow();
-  expect(value.on).toEqual({ pull_request: null });
+  expect(value.on).toEqual({
+    pull_request: { types: ["opened", "synchronize", "reopened"] },
+    pull_request_review: { types: ["submitted", "dismissed"] },
+  });
   expect(value.on.pull_request_target).toBeUndefined();
   expect(value.permissions).toEqual({ contents: "read", "pull-requests": "read" });
   // A required check lives in branch protection, not in the workflow: nothing here may fail the whole run
@@ -29,9 +32,9 @@ test("AP-6 actions are pinned and checkout keeps no credentials", () => {
   const value = workflow();
   for (const job of Object.values(value.jobs) as any[]) {
     for (const step of job.steps.filter((s: any) => s.uses)) expect(step.uses).toMatch(/@[a-f0-9]{40}$/);
-    const checkout = job.steps.find((s: any) => s.uses.startsWith("actions/checkout@"));
+    const checkout = job.steps.find((s: any) => s.uses?.startsWith("actions/checkout@"));
     expect(checkout.with["persist-credentials"]).toBe(false);
-    expect(job.steps.find((s: any) => s.uses.startsWith("oven-sh/setup-bun@")).with)
+    expect(job.steps.find((s: any) => s.uses?.startsWith("oven-sh/setup-bun@")).with)
       .toEqual({ "bun-version-file": ".bun-version" });
   }
   // The commit check needs the whole history; the authorization check fetches the PR head and base.
@@ -51,7 +54,40 @@ test("AP-6 the signer job fails when allowed_signers is stale", () => {
   expect(signers).toContain("bun scripts/agent-provenance.ts signers");
 });
 
-test("AP-6 the secret scan reuses the repository guard on the pull request's own commits", () => {
+test("AP-6 the secret scan reuses the repository guard from the trusted base on the pull request's commits", () => {
   const scan = workflow().jobs["secret-scan"].steps.map((s: any) => s.run ?? "").join("\n");
-  expect(scan).toContain('bun scripts/publish-guard.ts . --public --since "origin/$BASE_REF"');
+  expect(scan).toContain('bun scripts/publish-guard.ts candidate --public --since "$BASE_SHA"');
+});
+
+test("AP-6 every job runs the verifier from the trusted base and inspects the head as data", () => {
+  const value = workflow();
+  for (const [name, job] of Object.entries(value.jobs) as Array<[string, any]>) {
+    const checkout = job.steps.filter((s: any) => s.uses?.startsWith("actions/checkout@"));
+    expect(checkout[0]!.with.ref).toBe("${{ github.event.pull_request.base.sha }}");
+    // The candidate head is a second, separate checkout: never the workspace the verifier runs from.
+    if (name === "review") continue;
+    expect(checkout[1]!.with).toMatchObject({ ref: "${{ github.event.pull_request.head.sha }}", path: "candidate" });
+    expect(checkout[1]!.with.path).not.toBe(".");
+  }
+});
+
+test("AP-6 approvals count only on the exact head, aggregated across every page", () => {
+  const steps = workflow().jobs.review.steps;
+  const collect = steps.map((s: any) => s.run ?? "").join("\n");
+  const env = Object.assign({}, ...steps.map((s: any) => s.env ?? {}));
+  // One aggregated collection before grouping: `--slurp` + `add`, never a per-page group_by.
+  expect(collect).toContain("gh api --paginate --slurp \"repos/$REPO/pulls/$PR/reviews?per_page=100\"");
+  expect(collect).toContain("add");
+  expect(collect).toContain("commit_id == env.HEAD_SHA");
+  expect(collect).toContain("state == \"APPROVED\"");
+  expect(env.HEAD_SHA).toBe("${{ github.event.pull_request.head.sha }}");
+});
+
+test("AP-6 a review submission or dismissal re-evaluates the verdict without a push", () => {
+  const value = workflow();
+  expect(value.on.pull_request_review.types).toEqual(["submitted", "dismissed"]);
+  // Under pull_request_review `github.head_ref` is empty; the payload always carries the ref.
+  const review = JSON.stringify(value.jobs.review.steps);
+  expect(review).toContain("github.event.pull_request.head.ref");
+  expect(review).not.toContain("github.head_ref");
 });

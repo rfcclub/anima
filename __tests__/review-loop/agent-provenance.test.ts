@@ -134,6 +134,14 @@ describe("AP-4 cross-agent review", () => {
     expect(auditAgentReview({ branch: "work/36-w1", maintainers: signers.maintainers, apps, paths: [], approvals: [] }))
       .toEqual({ ok: true, required: false, problems: [] });
   });
+  test("protected paths on a work-lane branch still need a human maintainer", () => {
+    const base = { branch: "work/36-w1", maintainers: signers.maintainers, apps, paths: [".github/workflows/ci.yml"], approvals: [] };
+    expect(auditAgentReview(base)).toEqual({ ok: false, required: true, problems: ["human_approval_missing"] });
+    expect(auditAgentReview({ ...base, approvals: [{ login: "eli[bot]", state: "APPROVED" }] }))
+      .toEqual({ ok: false, required: true, problems: ["human_approval_missing"] });
+    expect(auditAgentReview({ ...base, approvals: [{ login: "maintainer", state: "APPROVED" }] }))
+      .toEqual({ ok: true, required: true, problems: [] });
+  });
   test("an unknown app login cannot approve", () => {
     expect(review({ approvals: [{ login: "stranger[bot]", state: "APPROVED" }] }).problems).toContain("approval_missing");
   });

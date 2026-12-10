@@ -3,38 +3,65 @@ name: Agent provenance
 # `workflows` permission, which the agent App does not have; a human maintainer copies it there.
 # Non-required check: it reports a verdict and never blocks a merge through branch protection.
 # The policy lives in src/review-loop/agent-provenance.ts; this workflow only supplies Git and GitHub facts.
+#
+# Trust root: every job first checks out the pull request's base revision into the workspace root and
+# runs the verifier, the policy, the signer registry and the secret guard from that checkout. The head
+# is checked out separately under `candidate/` and is only inspected data: its commits are read and its
+# allowed_signers is compared against the trusted registry. A pull request that edits its own registry,
+# policy or guard therefore cannot vouch for itself.
 on:
   pull_request:
+    types: [opened, synchronize, reopened]
+  # A new approval or a dismissal must re-evaluate the verdict without an unrelated push.
+  pull_request_review:
+    types: [submitted, dismissed]
 permissions:
   contents: read
   pull-requests: read
 concurrency:
-  group: agent-provenance-${{ github.workflow }}-${{ github.ref }}
+  group: agent-provenance-${{ github.workflow }}-${{ github.event.pull_request.head.sha }}
   cancel-in-progress: true
 env:
   GIT_CONFIG_GLOBAL: /dev/null
   GIT_CONFIG_NOSYSTEM: "1"
 jobs:
   signers:
-    # A committed allowed_signers that differs from data/agent-signers.json is a failure.
+    # A committed allowed_signers that differs from the trusted data/agent-signers.json is a failure.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check out the trusted base revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Check out the candidate head for inspection only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: .bun-version
-      - name: allowed_signers matches the registry
-        run: bun scripts/agent-provenance.ts signers
+      - name: allowed_signers matches the trusted registry
+        run: bun scripts/agent-provenance.ts signers candidate/allowed_signers
   provenance:
     # Every commit added by an `<agent>/*` branch must be signed by that agent's key and carry its Agent trailer.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check out the trusted base revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the candidate head for inspection only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
           fetch-depth: 0
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -42,38 +69,52 @@ jobs:
           bun-version-file: .bun-version
       - name: Verify each commit's Agent trailer and signature
         env:
-          HEAD_REF: ${{ github.head_ref }}
-          BASE_REF: ${{ github.base_ref }}
-        run: bun scripts/agent-provenance.ts commits "origin/$HEAD_REF" "origin/$BASE_REF" "origin/$HEAD_REF"
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # The inspected repository: the trusted registry and policy still come from this checkout.
+          AGENT_PROVENANCE_REPO: candidate
+        run: bun scripts/agent-provenance.ts commits "$HEAD_REF" "$BASE_SHA" "$HEAD_SHA"
   review:
     # A PR from `<agent>/*` needs an approval from a different agent or a human maintainer;
-    # a protected path always needs a human maintainer.
+    # a protected path always needs a human maintainer, on any branch.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check out the trusted base revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: .bun-version
-      - name: Collect changed paths and the latest review per reviewer
+      - name: Collect changed paths and the reviews of this exact head
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/agent-provenance"
           gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" \
             --jq '.[] | .filename, (.previous_filename // empty)' \
             | jq -R . | jq -s . > "$RUNNER_TEMP/agent-provenance/paths.json"
-          gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" \
-            --jq '[.[] | {login: .user.login, state, submitted_at}] | sort_by(.submitted_at) | group_by(.login) | map(.[-1])' \
+          # One aggregated collection for all pages, latest review per reviewer, and only an approval
+          # of this exact head counts: an approval of an earlier revision is not a verdict on this one.
+          gh api --paginate --slurp "repos/$REPO/pulls/$PR/reviews?per_page=100" \
+            --jq 'add
+              | sort_by(.submitted_at)
+              | group_by(.user.login)
+              | map(.[-1])
+              | map(select(.state == "APPROVED" and .commit_id == env.HEAD_SHA))
+              | map({login: .user.login, state})' \
             > "$RUNNER_TEMP/agent-provenance/reviews.json"
       - name: Require cross-agent or maintainer approval
         env:
-          HEAD_REF: ${{ github.head_ref }}
+          # `github.head_ref` is empty for pull_request_review events; the payload always carries it.
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
           bun scripts/agent-provenance.ts review "$HEAD_REF" \
             "$RUNNER_TEMP/agent-provenance/paths.json" "$RUNNER_TEMP/agent-provenance/reviews.json"
@@ -81,15 +122,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check out the trusted base revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Check out the candidate head for inspection only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
           fetch-depth: 0
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: .bun-version
       - name: Scan the commits this pull request publishes
-        # The repository's own guard is the single definition of a secret; --since bounds it to the PR's commits.
+        # The repository's own guard, run from the trusted base, is the single definition of a secret;
+        # --since bounds it to the pull request's commits.
         env:
-          BASE_REF: ${{ github.base_ref }}
-        run: bun scripts/publish-guard.ts . --public --since "origin/$BASE_REF"
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bun scripts/publish-guard.ts candidate --public --since "$BASE_SHA"

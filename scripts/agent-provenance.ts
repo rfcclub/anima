@@ -3,16 +3,19 @@
  * CI entry point for agent provenance and cross-agent review.
  *
  *   bun scripts/agent-provenance.ts generate        # rewrite allowed_signers from data/agent-signers.json
- *   bun scripts/agent-provenance.ts signers         # fail when the committed file is out of date
- *   bun scripts/agent-provenance.ts commits <branch> <base>[ <remote>]
+ *   bun scripts/agent-provenance.ts signers [<file>] # fail when a committed file is out of date
+ *   bun scripts/agent-provenance.ts commits <branch> <base>[ <head>]
  *   bun scripts/agent-provenance.ts review <branch> <paths-file> <approvals-json>
  *
- * The policy itself lives in src/review-loop/agent-provenance.ts. This file only reads Git and
- * GitHub-provided facts and prints findings; it never holds a key and never prints a secret.
+ * Run this from the trusted base revision, not from the pull request: the registry and the policy are
+ * read from the checkout this file lives in, and the pull request only supplies the commits, paths and
+ * reviews being inspected. The policy itself lives in src/review-loop/agent-provenance.ts. This file
+ * only reads Git and GitHub-provided facts and prints findings; it never holds a key and never prints a
+ * secret.
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { classifyReviewPath } from "../src/review-loop/eligibility";
 import {
   agentOfBranch, auditAgentReview, auditAllowedSigners, auditCommits, renderAllowedSigners,
@@ -21,11 +24,38 @@ import {
 
 export interface Context { root: string; registry: AgentSigners; signersPath: string }
 const ROOT = join(import.meta.dir, "..");
-export const context: Context = {
-  root: ROOT,
-  registry: JSON.parse(readFileSync(join(ROOT, "data/agent-signers.json"), "utf8")) as AgentSigners,
-  signersPath: join(ROOT, "allowed_signers"),
-};
+
+/**
+ * Load the trust root: the registry (`data/agent-signers.json`) of the checkout this script lives in.
+ * `root` is the repository Git facts are read from; CI points it at the candidate head while the script
+ * itself, the policy it imports and the registry stay in the trusted base checkout. A pull request is
+ * then only inspected data: its commits are fetched into that repository and read, never executed.
+ */
+export function loadContext(trustRoot: string, root = trustRoot): Context {
+  return {
+    root,
+    registry: JSON.parse(readFileSync(join(trustRoot, "data/agent-signers.json"), "utf8")) as AgentSigners,
+    signersPath: join(trustRoot, "allowed_signers"),
+  };
+}
+export const context: Context = loadContext(ROOT);
+
+/**
+ * A candidate checkout to inspect alongside the trusted context: the pull request's own repository and
+ * registry are never trusted, so only `root` moves. The registry and the policy stay the trusted ones.
+ */
+export function withCandidate(base: Context, root: string): Context {
+  return { ...base, root };
+}
+
+/**
+ * The repository the Git facts are read from: the trusted checkout by default. CI sets
+ * `AGENT_PROVENANCE_REPO` to the candidate head's checkout, which is then inspected as data only.
+ */
+export function inspectedContext(env: Record<string, string | undefined> = process.env): Context {
+  const root = env.AGENT_PROVENANCE_REPO;
+  return root ? withCandidate(context, resolve(ROOT, root)) : context;
+}
 
 /**
  * The signer file verification trusts: rendered from the registry this run loaded, never the copy the
@@ -89,10 +119,14 @@ function generate(): number {
   return 0;
 }
 
-/** The committed file must be exactly what the registry renders; a stale copy is a failure, never a rewrite. */
-function signers(): number {
+/**
+ * The committed file must be exactly what the registry renders; a stale copy is a failure, never a rewrite.
+ * The path defaults to this checkout's copy; CI passes the candidate head's copy so a pull request can be
+ * judged against the trusted registry rather than against its own file.
+ */
+function signers(path: string): number {
   let current = "";
-  try { current = readFileSync(context.signersPath, "utf8"); } catch { current = ""; }
+  try { current = readFileSync(path, "utf8"); } catch { current = ""; }
   const result = auditAllowedSigners(current, context.registry);
   if (!result.ok) console.error("allowed_signers is out of date; run: bun scripts/agent-provenance.ts generate");
   return report(result.problems);
@@ -103,12 +137,14 @@ export function branchName(ref: string): string {
   return ref.replace(/^refs\/remotes\//, "").replace(/^origin\//, "");
 }
 
-function commits(branch: string, base: string, head: string): number {
+function commits(branch: string, base: string, head = branch): number {
   const name = branchName(branch);
   const agent = agentOfBranch(name);
   if (!agent) { console.log(`agent-provenance: ${branch} is not an agent branch; nothing to check`); return 0; }
   const signer = context.registry.agents[agent];
-  const facts = readCommits(context, `${base}..${head}`);
+  // The commits come from the inspected checkout; the key that must have signed them comes from the
+  // trusted registry, so a pull request cannot register a key of its own.
+  const facts = readCommits(inspectedContext(), `${base}..${head}`);
   const result = auditCommits(agent, signer?.publicKey ?? null, facts);
   console.log(`agent-provenance: ${facts.length} commit(s) on ${branch} for ${agent}`);
   return report(result.problems);
@@ -125,7 +161,7 @@ function review(branch: string, pathsFile: string, approvalsFile: string): numbe
   }
   const approvals = JSON.parse(readFileSync(approvalsFile, "utf8")) as Array<{ login: string; state: string }>;
   const result = auditAgentReview({ branch: branchName(branch), maintainers: context.registry.maintainers, apps, paths, approvals });
-  if (!result.required) { console.log(`agent-review: ${branch} is not an agent branch; nothing to check`); return 0; }
+  if (!result.required) { console.log(`agent-review: ${branch} changes no protected path; nothing to check`); return 0; }
   return report(result.problems);
 }
 
@@ -139,8 +175,8 @@ if (import.meta.main) {
   try {
     const code =
       command === "generate" ? generate()
-      : command === "signers" ? signers()
-      : command === "commits" ? commits(arg(0), arg(1), rest[2])
+      : command === "signers" ? signers(rest[0] ?? context.signersPath)
+      : command === "commits" ? commits(arg(0), arg(1), rest[2] ?? arg(0))
       : command === "review" ? review(arg(0), arg(1), arg(2))
       : 2;
     if (code === 2) { console.error("usage: agent-provenance.ts generate|signers|commits|review"); }

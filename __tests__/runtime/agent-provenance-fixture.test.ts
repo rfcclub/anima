@@ -2,8 +2,12 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { auditCommits, renderAllowedSigners, type AgentSigners, type CommitFacts } from "../../src/review-loop/agent-provenance";
-import { context, git, readCommits, releaseTrustedSigners, type Context } from "../../scripts/agent-provenance";
+import {
+  auditAllowedSigners, auditCommits, renderAllowedSigners, type AgentSigners, type CommitFacts,
+} from "../../src/review-loop/agent-provenance";
+import {
+  context, git, inspectedContext, loadContext, readCommits, releaseTrustedSigners, withCandidate, type Context,
+} from "../../scripts/agent-provenance";
 
 const roots: string[] = [];
 const contexts: Context[] = [];
@@ -145,4 +149,49 @@ test("AP-5 a removed committed entry cannot hide a registered key", () => {
   f.commit("jade", "fix\n\nAgent: jade", true);
   // The registry render still lists jade's key, so the commit verifies and passes.
   expect(audit(f.ctx, "jade", "master..jade/fixture")).toEqual({ ok: true, problems: [] });
+});
+
+/** A trust root that holds only the registry a base revision would carry, never the candidate's copy. */
+function trustRoot(signers: AgentSigners): string {
+  const dir = mkdtempSync(join(tmpdir(), "agent-provenance-trust-"));
+  roots.push(dir);
+  Bun.spawnSync(["mkdir", "-p", join(dir, "data")]);
+  writeFileSync(join(dir, "data/agent-signers.json"), JSON.stringify(signers));
+  writeFileSync(join(dir, "allowed_signers"), renderAllowedSigners(signers));
+  return dir;
+}
+
+test("AP-5 a candidate that edits its own registry and policy still fails closed", () => {
+  const f = fixture(["jade", "eli"]);
+  // The pull request does everything a self-vouching change can: it rewrites data/agent-signers.json so
+  // jade's principal carries eli's key, and rewrites allowed_signers to match its own registry.
+  const eliKey = f.ctx.registry.agents.eli!.publicKey!;
+  const selfServing: AgentSigners = {
+    ...f.ctx.registry,
+    agents: { ...f.ctx.registry.agents, jade: { ...f.ctx.registry.agents.jade!, publicKey: eliKey } },
+  };
+  Bun.spawnSync(["mkdir", "-p", join(f.root, "data")]);
+  writeFileSync(join(f.root, "data/agent-signers.json"), JSON.stringify(selfServing));
+  writeFileSync(join(f.root, "allowed_signers"), renderAllowedSigners(selfServing));
+  f.commit("eli", "fix\n\nAgent: jade", true);
+
+  // The verifier, the policy and the registry come from the trusted checkout; only Git facts come from
+  // the candidate, so the candidate's registry and its allowed_signers are inert.
+  const trusted = loadContext(trustRoot(f.ctx.registry));
+  const candidate = withCandidate(trusted, f.root);
+  const facts = readCommits(candidate, "master..jade/fixture");
+  expect(facts[0]!.signature).toBe("good");
+  expect(trusted.registry.agents.jade!.publicKey).not.toBe(eliKey);
+  expect(auditCommits("jade", trusted.registry.agents.jade!.publicKey, facts).problems)
+    .toEqual([{ sha: facts[0]!.sha, reason: "foreign_key" }]);
+  // The candidate's committed allowed_signers is out of date against the trusted registry.
+  expect(auditAllowedSigners(readFileSync(join(f.root, "allowed_signers"), "utf8"), trusted.registry).ok).toBe(false);
+});
+
+test("AP-5 the inspected repository comes from the environment, the registry never does", () => {
+  const f = fixture(["jade"]);
+  const inspected = inspectedContext({ AGENT_PROVENANCE_REPO: f.root });
+  expect(inspected.root).toBe(f.root);
+  expect(inspected.registry).toBe(context.registry);
+  expect(inspectedContext({}).registry).toBe(context.registry);
 });

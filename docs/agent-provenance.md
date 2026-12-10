@@ -14,16 +14,29 @@ GitHub App deliberately does not have.
 |-----|------|
 | `signers` | The committed `allowed_signers` is exactly what `data/agent-signers.json` renders. A rotated, added, removed or malformed entry fails. |
 | `provenance` | Every commit a `<agent>/*` branch adds has the `Agent: <agent>` trailer of the branch's agent and a good signature from that agent's registered key. Verification trusts the registry render, never the `allowed_signers` copy the pull request carries. |
-| `review` | A pull request from `<agent>/*` is approved by a different agent or by a human maintainer. A protected path (`.github/`, policy, secrets configuration) always needs a human maintainer. |
+| `review` | A pull request from `<agent>/*` is approved by a different agent or by a human maintainer. A protected path (`.github/`, policy, secrets configuration) always needs a human maintainer, on any branch, including a `work/` lane. Only an `APPROVED` review of the exact head counts. |
 | `secret-scan` | The commits the pull request publishes pass the repository's own `scripts/publish-guard.ts`. |
 
 A branch is an agent branch when its first path segment is a lowercase name that
 is not one of the repository's own prefixes (`work`, `fix`, `feat`, `chore`,
 `docs`, `test`, `revert`, `merge`, `pr`, `port`). `work/36-…` and `fix/671-…`
-are therefore not agent branches, and the checks pass without findings for them.
+are therefore not agent branches and need no cross-agent approval. Protected
+paths are classified independently of the branch name, so a `work/` pull request
+that changes `.github/`, policy or secrets configuration still needs a human
+maintainer.
 
 The policy is pure code in `src/review-loop/agent-provenance.ts`; the workflow
 only supplies Git and GitHub facts through `scripts/agent-provenance.ts`.
+
+## Trust root
+
+Every job checks out the pull request **base** revision and runs the verifier, the
+policy, `data/agent-signers.json` and `scripts/publish-guard.ts` from there. The
+head is a second checkout under `candidate/`, inspected as data only: its commits
+are read and its `allowed_signers` is compared against the trusted registry. A
+pull request that edits its own registry, policy or guard therefore cannot vouch
+for itself, and the verdict is bound to that exact head. Installing the workflow
+from a trusted revision is what makes these checks enforcement rather than advice.
 
 ## Provisioning a key
 
