@@ -2264,4 +2264,46 @@ describe("issue claim lifecycle (#833)", () => {
     expect(store.getWork("wdef5678ab0")!.state).toBe("blocked");
     expect(released2).toEqual([]);
   });
+
+  test("releases Mesh claim without invoking executor when claimIssue fails or cannot confirm ownership", async () => {
+    const { port: throwingPort } = fakeClaims({
+      async claimIssue() {
+        throw new Error("HTTP 503 GitHub unavailable");
+      },
+    });
+    const { jobs, executor, consumer } = build({ issueClaims: throwingPort });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(0);
+    expect(jobs.released).toHaveLength(1);
+
+    const { port: unconfirmedPort } = fakeClaims({
+      async claimIssue() {
+        return { claimed: false, label: "claimed:finn" };
+      },
+    });
+    const { jobs: jobs2, executor: exec2, consumer: cons2 } = build({ issueClaims: unconfirmedPort });
+    jobs2.queued.push(workJob({ id: "job-unconfirmed" }));
+    await cons2.tick();
+    expect(exec2.inputs).toHaveLength(0);
+    expect(jobs2.released).toHaveLength(1);
+  });
+
+  test("proceeds with confirmed label ownership even when posting the claim comment fails", async () => {
+    const { port, released } = fakeClaims({
+      async claimIssue(input) {
+        return { claimed: true, label: `claimed:${input.author}`, commentError: "HTTP 503 comment error" };
+      },
+    });
+    const { jobs, executor, consumer } = build({
+      issueClaims: port,
+      evidence: async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/15" }),
+    });
+    executor.results.push({ stopCause: "done", iterations: 1, execMs: 1_000, cessation: "proven" });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(1);
+    expect(released).toHaveLength(0);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("in-review");
+  });
 });

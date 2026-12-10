@@ -28,6 +28,7 @@ export interface ClaimIssueResult {
   claimed: boolean;
   label: string;
   foreignClaim?: string;
+  commentError?: string;
 }
 
 export interface ReleaseIssueClaimInput {
@@ -57,8 +58,9 @@ export interface IssueClaimPort {
 }
 
 const ALREADY_EXISTS = /already_exists|already exists|HTTP 422|\b422\b/i;
-const NOT_FOUND = /HTTP 404|\b404\b|not found|label does not exist/i;
+const NOT_FOUND = /HTTP 404|\b404\b|not found|label does not exist|branch not found/i;
 const LABEL_COLOR = "ededed";
+const INTENDED_BRANCH_RE = /\(intended branch:\s*([^)\s]+)\)/gi;
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -144,6 +146,80 @@ const STALE_CLAIM_QUERY = [
 
 /** GitHub-backed issue claim lifecycle using the `gh` CLI. */
 export function createGhIssueClaimPort(gh: GhRunner): IssueClaimPort {
+  const issueLocks = new Map<string, Promise<void>>();
+
+  async function withIssueLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = issueLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => next);
+    issueLocks.set(key, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (issueLocks.get(key) === chained) issueLocks.delete(key);
+    }
+  }
+
+  async function readIssueLabels(repo: string, issue: number): Promise<string[]> {
+    const rawLabels = await gh(["api", `repos/${repo}/issues/${issue}`, "--jq", "[.labels[].name]"]);
+    const parsedLabels = JSON.parse(rawLabels) as unknown;
+    if (!Array.isArray(parsedLabels) || !parsedLabels.every((entry) => typeof entry === "string")) {
+      throw new Error(`issue labels unreadable: ${repo}#${issue}`);
+    }
+    return parsedLabels as string[];
+  }
+
+  async function resolveClaimWinner(repo: string, issue: number, activeClaims: string[]): Promise<string> {
+    const byLower = new Map<string, string>();
+    for (const claim of activeClaims) {
+      const lower = claim.toLowerCase();
+      if (!byLower.has(lower)) byLower.set(lower, claim);
+    }
+    const candidates = [...byLower.keys()];
+    const labeledAt = new Map<string, { timeMs: number; id: number }>();
+
+    try {
+      const rawEvents = await gh(["api", `repos/${repo}/issues/${issue}/events?per_page=100`]);
+      const parsed = JSON.parse(rawEvents) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item || typeof item !== "object") continue;
+          const ev = item as { event?: unknown; created_at?: unknown; id?: unknown; label?: { name?: unknown } };
+          if (ev.event !== "labeled" || typeof ev.label?.name !== "string") continue;
+          const lower = ev.label.name.toLowerCase();
+          if (!byLower.has(lower)) continue;
+          const timeMs = parseTimestamp(ev.created_at);
+          if (timeMs === null) continue;
+          const id = typeof ev.id === "number" && Number.isFinite(ev.id) ? ev.id : Number.MAX_SAFE_INTEGER;
+          const prev = labeledAt.get(lower);
+          // Use the latest labeled event for each currently-present claim (represents when the current hold began).
+          if (!prev || timeMs > prev.timeMs || (timeMs === prev.timeMs && id > prev.id)) {
+            labeledAt.set(lower, { timeMs, id });
+          }
+        }
+      }
+    } catch {
+      // Fall back to deterministic lexicographical tie-breaking when events cannot be read.
+    }
+
+    candidates.sort((a, b) => {
+      const ea = labeledAt.get(a);
+      const eb = labeledAt.get(b);
+      if (ea && eb) {
+        if (ea.timeMs !== eb.timeMs) return ea.timeMs - eb.timeMs;
+        if (ea.id !== eb.id) return ea.id - eb.id;
+      }
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+
+    return byLower.get(candidates[0]!)!;
+  }
+
   async function removeLabelIgnoreAbsent(repo: string, issue: number, label: string): Promise<void> {
     try {
       await gh(["api", "-X", "DELETE", `repos/${repo}/issues/${issue}/labels/${encodeURIComponent(label)}`]);
@@ -159,48 +235,61 @@ export function createGhIssueClaimPort(gh: GhRunner): IssueClaimPort {
 
   return {
     async claimIssue({ repo, issue, author, branch, now }): Promise<ClaimIssueResult> {
-      const label = claimLabelFor(author);
-      const rawLabels = await gh(["api", `repos/${repo}/issues/${issue}`, "--jq", "[.labels[].name]"]);
-      const parsedLabels = JSON.parse(rawLabels) as unknown;
-      if (!Array.isArray(parsedLabels) || !parsedLabels.every((entry) => typeof entry === "string")) {
-        throw new Error(`issue labels unreadable: ${repo}#${issue}`);
-      }
-      const labels = parsedLabels as string[];
-      if (hasForeignClaimLabel(labels, author)) {
-        const foreignClaim = findClaimedLabels(labels).find((entry) => parseClaimedAgent(entry) !== parseClaimedAgent(label));
-        return { claimed: false, label, ...(foreignClaim ? { foreignClaim } : {}) };
-      }
-
-      const alreadyLabeled = labels.some((entry) => entry.toLowerCase() === label.toLowerCase());
-      if (!alreadyLabeled) {
-        try {
-          await gh([
-            "api", "-X", "POST", `repos/${repo}/labels`,
-            "-f", `name=${label}`,
-            "-f", `description=${CLAIM_LABEL_DESCRIPTION}`,
-            "-f", `color=${LABEL_COLOR}`,
-          ]);
-        } catch (error) {
-          if (!ALREADY_EXISTS.test(errorText(error))) throw error;
+      return await withIssueLock(`${repo.toLowerCase()}#${issue}`, async () => {
+        const label = claimLabelFor(author);
+        const labels = await readIssueLabels(repo, issue);
+        if (hasForeignClaimLabel(labels, author)) {
+          const foreignClaim = findClaimedLabels(labels).find((entry) => parseClaimedAgent(entry) !== parseClaimedAgent(label));
+          return { claimed: false, label, ...(foreignClaim ? { foreignClaim } : {}) };
         }
-        await gh(["api", "-X", "POST", `repos/${repo}/issues/${issue}/labels`, "-f", `labels[]=${label}`]);
-      }
 
-      const rawComments = await gh([
-        "api", `repos/${repo}/issues/${issue}/comments?per_page=100`, "--paginate", "--jq", ".[] | {body: .body}",
-      ]);
-      const bodies = parseCommentBodies(rawComments);
-      const authorPrefix = `claimed by ${author.trim().toLowerCase()} at `;
-      const branchMarker = `(intended branch: ${branch})`;
-      const alreadyCommented = bodies.some((body) => {
-        const lower = body.toLowerCase();
-        return lower.includes(authorPrefix) && body.includes(branchMarker);
+        const alreadyLabeled = labels.some((entry) => entry.toLowerCase() === label.toLowerCase());
+        if (!alreadyLabeled) {
+          try {
+            await gh([
+              "api", "-X", "POST", `repos/${repo}/labels`,
+              "-f", `name=${label}`,
+              "-f", `description=${CLAIM_LABEL_DESCRIPTION}`,
+              "-f", `color=${LABEL_COLOR}`,
+            ]);
+          } catch (error) {
+            if (!ALREADY_EXISTS.test(errorText(error))) throw error;
+          }
+          await gh(["api", "-X", "POST", `repos/${repo}/issues/${issue}/labels`, "-f", `labels[]=${label}`]);
+
+          // Re-read live labels after writing to detect concurrent external claim races.
+          const confirmedLabels = await readIssueLabels(repo, issue);
+          if (hasForeignClaimLabel(confirmedLabels, author)) {
+            const activeClaims = findClaimedLabels(confirmedLabels);
+            const winner = await resolveClaimWinner(repo, issue, activeClaims);
+            if (parseClaimedAgent(winner) !== parseClaimedAgent(label)) {
+              await removeLabelIgnoreAbsent(repo, issue, label);
+              return { claimed: false, label, foreignClaim: winner };
+            }
+          }
+        }
+
+        // Label ownership is confirmed; keep claim-comment lookup/post isolated so comment errors do not undo ownership.
+        try {
+          const rawComments = await gh([
+            "api", `repos/${repo}/issues/${issue}/comments?per_page=100`, "--paginate", "--jq", ".[] | {body: .body}",
+          ]);
+          const bodies = parseCommentBodies(rawComments);
+          const authorPrefix = `claimed by ${author.trim().toLowerCase()} at `;
+          const branchMarker = `(intended branch: ${branch})`;
+          const alreadyCommented = bodies.some((body) => {
+            const lower = body.toLowerCase();
+            return lower.includes(authorPrefix) && body.includes(branchMarker);
+          });
+          if (!alreadyCommented) {
+            const iso = new Date(now ?? Date.now()).toISOString();
+            await postComment(repo, issue, `Claimed by ${author} at ${iso} (intended branch: ${branch}).`);
+          }
+          return { claimed: true, label };
+        } catch (error) {
+          return { claimed: true, label, commentError: errorText(error) };
+        }
       });
-      if (!alreadyCommented) {
-        const iso = new Date(now ?? Date.now()).toISOString();
-        await postComment(repo, issue, `Claimed by ${author} at ${iso} (intended branch: ${branch}).`);
-      }
-      return { claimed: true, label };
     },
 
     async releaseIssueClaim({ repo, issue, author, comment }): Promise<void> {
@@ -292,9 +381,16 @@ export function createGhIssueClaimPort(gh: GhRunner): IssueClaimPort {
       }
 
       const claimCommentMarker = `claimed by ${claimedAgent}`;
+      const intendedBranches = new Set<string>();
       for (const comment of current.comments?.nodes ?? []) {
         if (typeof comment?.body === "string" && comment.body.toLowerCase().includes(claimCommentMarker)) {
           recordClaimAt(parseTimestamp(comment.updatedAt) ?? parseTimestamp(comment.createdAt));
+          INTENDED_BRANCH_RE.lastIndex = 0;
+          let match: RegExpExecArray | null;
+          while ((match = INTENDED_BRANCH_RE.exec(comment.body)) !== null) {
+            const branchName = match[1]?.trim();
+            if (branchName) intendedBranches.add(branchName);
+          }
         }
       }
 
@@ -314,6 +410,34 @@ export function createGhIssueClaimPort(gh: GhRunner): IssueClaimPort {
         for (const commitNode of pr.commits?.nodes ?? []) {
           recordActivityAt(parseTimestamp(commitNode?.commit?.committedDate));
           recordActivityAt(parseTimestamp(commitNode?.commit?.authoredDate));
+        }
+      }
+
+      if (latestActivityAt !== null && nowMs - latestActivityAt < staleClaimMs) {
+        return { released: false, reason: "recent pull request or commit activity" };
+      }
+
+      for (const branchName of intendedBranches) {
+        try {
+          const rawBranch = await gh(["api", `repos/${repo}/branches/${encodeURIComponent(branchName)}`]);
+          const branchData = JSON.parse(rawBranch) as {
+            commit?: {
+              commit?: {
+                committer?: { date?: unknown };
+                author?: { date?: unknown };
+              };
+            };
+          };
+          const committerDate = parseTimestamp(branchData?.commit?.commit?.committer?.date);
+          const authorDate = parseTimestamp(branchData?.commit?.commit?.author?.date);
+          if (committerDate === null && authorDate === null) {
+            return { released: false, reason: "branch activity unreadable" };
+          }
+          recordActivityAt(committerDate);
+          recordActivityAt(authorDate);
+        } catch (error) {
+          if (NOT_FOUND.test(errorText(error))) continue;
+          return { released: false, reason: "branch activity unreadable" };
         }
       }
 

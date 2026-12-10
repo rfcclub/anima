@@ -439,16 +439,22 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             const claimed = await deps.issueClaims.claimIssue({
               repo: work.repo, issue: work.issue, author: work.author, branch: work.branch, now: deps.now?.(),
             });
-            if (!claimed.claimed && claimed.foreignClaim) {
-              log("info", "work not started: the issue was claimed by another agent", {
-                workId: work.workId, author: work.author, foreignClaim: claimed.foreignClaim,
+            if (!claimed.claimed) {
+              log("info", "work not started: issue claim ownership not confirmed", {
+                workId: work.workId, author: work.author, foreignClaim: claimed.foreignClaim ?? null,
               });
               return { kind: "release" };
             }
+            if (claimed.commentError) {
+              log("error", "claim label confirmed; claim comment failed", {
+                workId: work.workId, author: work.author, error: claimed.commentError,
+              });
+            }
           } catch (error) {
-            log("error", "could not apply issue claim label", {
+            log("error", "work not started: could not confirm issue claim label", {
               workId: work.workId, author: work.author, error: errorText(error),
             });
+            return { kind: "release" };
           }
         }
         return await runOne(work, claim, job, jobs, block);
