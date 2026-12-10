@@ -41,6 +41,11 @@ const MAX_DUPLICATE_PAGES = 5;
 const APPS = registry as Record<string, { appId: number; slug: string }>;
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
 
+/** True when the agent name has a registered GitHub App. */
+export function hasGithubApp(agent: string): boolean {
+  return Object.prototype.hasOwnProperty.call(APPS, agent);
+}
+
 export function _resetGithubTokenCache(): void {
   tokenCache.clear();
 }
