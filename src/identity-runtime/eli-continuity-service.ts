@@ -50,8 +50,10 @@ export async function createEliContinuityService(
     agent,
     cartridgeRegistry: new CartridgeRegistry({ projectRoot: options.projectRoot ?? resolve(options.roomsDir, "..") }),
     cartridgeLoader: new CartridgeLoader(),
-    // Every local agent is told that the colony's shared knowledge is queryable; the
-    // owner withholds it from this host's joining runtimes with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
+    // A continuity recipient carries no proof that it runs on this machine, so this
+    // gate is fail-closed: the catalog is empty unless the owner sets
+    // `ANIMA_SHARED_KNOWLEDGE_SHARE=1`. Local agents are told about shared
+    // knowledge through their own provider prompt (`sharedKnowledgeCatalogText`).
     sharedKnowledgeCatalog: () => sharedKnowledgeCatalogForContinuityRecipient(),
   });
 
@@ -74,8 +76,8 @@ export async function createEliContinuityService(
     },
     remember: idempotentRemember(rawStore),
     recall: async ({ query }, scopes) => rawStore.recall(query, { scopes: [...scopes] }),
-    // The joining runtime is this machine's own agent, so the passages are local
-    // by default; the owner withholds them with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
+    // Fail-closed: a joining runtime receives no shared-knowledge passages unless
+    // the owner explicitly shares them with `ANIMA_SHARED_KNOWLEDGE_SHARE=1`.
     directRecall: combineDirectRecall(
       storeDirectRecall(rawStore, "eli_memory"),
       sharedKnowledgeReaderForContinuityRecipient(),

@@ -118,8 +118,8 @@ describe("local-only content contract", () => {
     // The gated catalog and the gated reader are what a remote recipient boundary uses.
     expect(knowledge.catalog(undefined)).toBe("");
     expect(knowledge.catalog({ localOnly: false })).toBe("");
-    // A local recipient is served by default: only the owner's explicit
-    // `ANIMA_SHARED_KNOWLEDGE_SHARE=0` withholds it (see the continuity tests).
+    // A continuity recipient is local only by the owner's explicit say-so; by
+    // default it is treated like any other unidentifiable destination.
     expect(sharedKnowledgeReaderForContinuityRecipient({})).toEqual(expect.any(Function));
     expect(sharedKnowledgeReaderForContinuityRecipient({})({ query: "lantern protocol" })).toEqual([]);
     rmSync(shared.index, { force: true });
@@ -134,11 +134,13 @@ describe("local-only content contract", () => {
     rmSync(shared.index, { force: true });
   });
 
-  test("a local agent's continuity recipient receives shared knowledge without an opt-in", () => {
-    expect(sharedKnowledgeMayReachContinuityRecipient({})).toBe(true);
-    expect(sharedKnowledgeMayReachContinuityRecipient({ ANIMA_SHARED_KNOWLEDGE_SHARE: "1" })).toBe(true);
-    // The opt-out is the owner's way to keep a host's joining runtimes in the dark.
+  test("a continuity recipient receives shared knowledge only on an explicit opt-in", () => {
+    // A joining runtime is not identifiable as local from the request alone, so
+    // the boundary fails closed: an unset setting withholds shared knowledge.
+    expect(sharedKnowledgeMayReachContinuityRecipient({})).toBe(false);
     expect(sharedKnowledgeMayReachContinuityRecipient({ ANIMA_SHARED_KNOWLEDGE_SHARE: "0" })).toBe(false);
+    // The opt-in is the owner's deliberate decision to let it cross to a joining runtime.
+    expect(sharedKnowledgeMayReachContinuityRecipient({ ANIMA_SHARED_KNOWLEDGE_SHARE: "1" })).toBe(true);
     expect(sharedKnowledgeMayReachProvider({ localOnly: true }, {})).toBe(true);
     expect(sharedKnowledgeMayReachProvider(undefined, {})).toBe(false);
     expect(sharedKnowledgeMayReachProvider({ localOnly: false }, {})).toBe(false);
@@ -230,30 +232,47 @@ describe("local-only content contract", () => {
 });
 
 describe("the prompt boundary of a continuity recipient", () => {
-  test("a local agent's prompt carries the catalog, while an opted-out host's does not", () => {
+  test("a continuity recipient's prompt carries no catalog unless the owner shares it", () => {
     const shared = sharedTree();
     const knowledge = createSharedKnowledge({ root: shared.root, index: shared.index });
     knowledge.refresh();
 
-    // Local by default: the joining runtime of this machine's own agent still
-    // asks the real composition reader (which reads whatever index exists).
+    // A joining runtime cannot be proven local from the request alone, so the
+    // continuity boundary fails closed: an unset setting withholds both gates.
+    expect(sharedKnowledgeCatalogForContinuityRecipient({})).toBe("");
     expect(sharedKnowledgeReaderForContinuityRecipient({})).toEqual(expect.any(Function));
-    const localCatalog = knowledge.catalog({ localOnly: true });
-    expect(localCatalog).toContain("## Shared Knowledge");
-    const localPrompt = buildSystemPrompt(promptAgent(), { sharedKnowledgeCatalog: localCatalog });
-    expect(localPrompt.full).toContain("Shared Knowledge");
-
-    // Withheld on the owner's explicit opt-out (a host whose joining runtimes
-    // live elsewhere), and the prompt then carries nothing.
-    const remoteCatalog = sharedKnowledgeCatalogForContinuityRecipient({ ANIMA_SHARED_KNOWLEDGE_SHARE: "0" });
-    const remotePassages = sharedKnowledgeReaderForContinuityRecipient({ ANIMA_SHARED_KNOWLEDGE_SHARE: "0" })({ query: "lantern protocol" });
-    expect(remoteCatalog).toBe("");
-    expect(remotePassages).toEqual([]);
-    const prompt = buildSystemPrompt(promptAgent(), { sharedKnowledgeCatalog: remoteCatalog });
+    expect(sharedKnowledgeReaderForContinuityRecipient({})({ query: "lantern protocol" })).toEqual([]);
+    const prompt = buildSystemPrompt(promptAgent(), {
+      sharedKnowledgeCatalog: sharedKnowledgeCatalogForContinuityRecipient({}),
+    });
     expect(prompt.full).not.toContain("Shared Knowledge");
     expect(prompt.full).not.toContain("notes");
     expect(prompt.full).not.toContain("lantern");
+
+    // A prompt whose recipient is positively local (the agent's own provider)
+    // still carries the catalog: that is the path a local agent is told through.
+    const localPrompt = buildSystemPrompt(promptAgent(), {
+      sharedKnowledgeCatalog: knowledge.catalog({ localOnly: true }),
+      provider: { localOnly: true },
+    });
+    expect(localPrompt.full).toContain("Shared Knowledge");
     rmSync(shared.index, { force: true });
+  });
+
+  test("the owner's opt-in delivers the real catalog and passages to a continuity recipient", () => {
+    const shared = sharedTree();
+    createSharedKnowledge({ root: shared.root, index: shared.index }).refresh();
+    const prior = Bun.env.ANIMA_KNOWLEDGE_INDEX;
+    Bun.env.ANIMA_KNOWLEDGE_INDEX = shared.index;
+    try {
+      expect(sharedKnowledgeCatalogForContinuityRecipient({ ANIMA_SHARED_KNOWLEDGE_SHARE: "1" })).toContain("notes");
+      const passages = sharedKnowledgeReaderForContinuityRecipient({ ANIMA_SHARED_KNOWLEDGE_SHARE: "1" })({ query: "lantern protocol" });
+      expect(passages.map((passage) => passage.path)).toEqual(["notes/decision.md"]);
+    } finally {
+      if (prior === undefined) delete Bun.env.ANIMA_KNOWLEDGE_INDEX;
+      else Bun.env.ANIMA_KNOWLEDGE_INDEX = prior;
+      rmSync(shared.index, { force: true });
+    }
   });
 });
 

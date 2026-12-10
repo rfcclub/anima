@@ -86,8 +86,8 @@ export async function createBrunoContinuityService(
  */
 function appendSharedKnowledgeCatalog(projection: RuntimeProjection): RuntimeProjection {
   let catalog = "";
-  // The joining runtime is this machine's own agent: local by default, withheld
-  // only when the owner opts out with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
+  // Fail-closed: a joining runtime receives no catalog unless the owner
+  // explicitly shares it with `ANIMA_SHARED_KNOWLEDGE_SHARE=1`.
   try { catalog = sharedKnowledgeCatalogForContinuityRecipient(); } catch { catalog = ""; }
   if (!catalog.trim()) return projection;
   return { ...projection, prompt: `${projection.prompt}\n\n${catalog}` };
