@@ -24,6 +24,7 @@ import { fireDailyIfDue, fireWeeklyIfDue } from "./continuity/wall-clock-schedul
 import { CrossingManager } from "./continuity/crossing";
 import { AnimaEntityStore } from "./memory/anima-entity-store";
 import { createAgentMemoryStore } from "./memory";
+import { retainBankFor } from "./memory/hindsight-retain";
 import type { AgentMemoryStore } from "./memory/contract";
 import { TrustSystem } from "./evaluation/trust-system";
 import { TRUST_DOMAINS, type TrustDomain } from "./evaluation/trust-system";
@@ -259,6 +260,22 @@ async function resolveAgentMemoryStore(roomDir: string): Promise<AgentMemoryStor
   if (!existsSync(configPath)) return undefined;
   const config = loadRoomConfig(readFileSync(configPath, "utf-8"));
   return createAgentMemoryStore(config, roomDir);
+}
+
+/**
+ * The bank this agent's room consented to retain reflections to, read per agent (#664): the exact
+ * `anima-<agent>` bank, and only when `memory.hindsightRetain: true` opts in. An agent name comes
+ * from the room directory, so it is derived here rather than trusted from the config.
+ */
+async function resolveAgentHindsightBank(roomDir: string): Promise<string | undefined> {
+  const configPath = join(roomDir, "config.yaml");
+  if (!existsSync(configPath)) return undefined;
+  try {
+    const agent = roomDir.replace(/\/+$/, "").split("/").pop() ?? "";
+    return retainBankFor(agent, loadRoomConfig(readFileSync(configPath, "utf-8")).memory);
+  } catch {
+    return undefined;
+  }
 }
 
 async function createProviderForType(type: ProviderType): Promise<Provider> {
@@ -951,6 +968,9 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
         roomsDir: roomsDir(),
         resolveProvider: resolveDreamProvider,
         resolveMemoryStore: resolveAgentMemoryStore,
+        // A reflection lands in the agent's own Hindsight bank only when her room opted in (#664).
+        resolveHindsightBank: resolveAgentHindsightBank,
+        hindsight: { log: (level, msg, fields) => log(level, msg, fields) },
         prompt: LUCID_DREAM_SWEEP_PROMPT,
       });
       log("info", "lucid dream sweep completed", {});
@@ -1316,7 +1336,7 @@ if (import.meta.main) {
     // file exists; each worker works as its agent's mesh ID (rfcclub/anima#103). Never throws.
     const { startMeshJobConsumer } = await import("./mesh-jobs/start");
     const { defaultMeshJobsConfigPath } = await import("./mesh-jobs/config");
-    startMeshJobConsumer({ configPath: defaultMeshJobsConfigPath(), presence: meshJobsPresence, log });
+    startMeshJobConsumer({ configPath: defaultMeshJobsConfigPath(), presence: meshJobsPresence, roomsDir: roomsDir(), log });
   } catch (error) {
     log("error", "server failed to start", {
       stack: error instanceof Error ? error.stack : undefined,

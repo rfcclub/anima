@@ -135,6 +135,32 @@ memory:
     expect(config.memory?.hindsightBank).toBe("anima-cleo-pilot");
     expect(config.memory?.hindsightTimeoutMs).toBe(7000);
     expect(config.memory?.hindsightTopK).toBe(3);
+    // Recall alone is not outbound consent: hindsightRetain defaults to absent (no write).
+    expect(config.memory?.hindsightRetain).toBeUndefined();
+  });
+
+  test("hindsightRetain is parsed as its own opt-in, separate from the recall bank", async () => {
+    const { loadRoomConfig } = await import("../../src/config/types");
+    const yaml = `
+identity:
+  name: pilot-agent
+  label: Pilot Agent
+provider:
+  type: openai
+policy:
+  allowedRoots: ["/tmp"]
+session:
+  defaultMode: plan
+boot:
+  gene: /tmp/gene.md
+  sessionContext:
+    - path: /tmp/context.md
+memory:
+  type: shared
+  hindsightBank: anima-pilot-agent
+  hindsightRetain: true
+`;
+    expect(loadRoomConfig(yaml).memory?.hindsightRetain).toBe(true);
   });
 });
 
