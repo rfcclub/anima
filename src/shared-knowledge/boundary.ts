@@ -7,10 +7,10 @@
  * passages travel to the joining runtime). Both are gated here, and both fail
  * closed: an unknown recipient is treated as remote.
  *
- * The continuity boundary is local by default, because the joining runtime is
- * the same machine's own agent process. The owner can withhold shared knowledge
- * from it with `ANIMA_SHARED_KNOWLEDGE_SHARE=0` (a host whose joining runtimes
- * live elsewhere), and may deliberately allow a provider too with `=1`.
+ * The continuity boundary fails closed: a continuity recipient carries no proof
+ * that it runs on this machine, so it receives nothing unless the owner
+ * explicitly sets `ANIMA_SHARED_KNOWLEDGE_SHARE=1`. The same setting is the
+ * provider opt-in, for an owner who deliberately accepts a remote provider.
  */
 
 /** Loopback names. `0.0.0.0`/`[::]` are *not* here: they mean "all interfaces". */
@@ -106,13 +106,18 @@ export function sharedKnowledgeMayReachProvider(
 
 /**
  * May indexed content and its source metadata reach a continuity recipient (the
- * joining runtime of one of this machine's own agents)? Yes by default: that
- * recipient is local, and the intent requires local access without any opt-in.
- * An owner whose joining runtimes live on another host sets
- * `ANIMA_SHARED_KNOWLEDGE_SHARE=0` to withhold it.
+ * joining runtime that talks to the continuity port)? No by default. The request
+ * carries no proof that the recipient runs on this machine -- the runtime may
+ * join over a network address -- so the boundary fails closed and only the
+ * owner's explicit `ANIMA_SHARED_KNOWLEDGE_SHARE=1` lets shared knowledge cross
+ * to it. An unset, empty or any other value withholds it.
+ *
+ * The prompt path is separate and does not depend on this gate: an agent's own
+ * provider is judged by `sharedKnowledgeMayReachProvider`, which positively
+ * identifies a local endpoint.
  */
 export function sharedKnowledgeMayReachContinuityRecipient(
   env: Record<string, string | undefined> = Bun.env,
 ): boolean {
-  return env.ANIMA_SHARED_KNOWLEDGE_SHARE !== "0";
+  return sharedKnowledgeShareOptIn(env);
 }

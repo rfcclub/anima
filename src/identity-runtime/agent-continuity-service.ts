@@ -43,8 +43,10 @@ export async function createAgentContinuityService(
     agent,
     cartridgeRegistry: new CartridgeRegistry({ projectRoot: options.projectRoot ?? resolve(options.roomsDir, "..") }),
     cartridgeLoader: new CartridgeLoader(),
-    // Every local agent is told that the colony's shared knowledge is queryable; the
-    // owner withholds it from this host's joining runtimes with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
+    // A continuity recipient carries no proof that it runs on this machine, so this
+    // gate is fail-closed: the catalog is empty unless the owner sets
+    // `ANIMA_SHARED_KNOWLEDGE_SHARE=1`. Local agents are told about shared
+    // knowledge through their own provider prompt (`sharedKnowledgeCatalogText`).
     sharedKnowledgeCatalog: () => sharedKnowledgeCatalogForContinuityRecipient(),
   });
 

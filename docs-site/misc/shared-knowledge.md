@@ -81,13 +81,14 @@ A catalog of directory names, counts and dates is source metadata, and recalled 
 |-----------|-----------------------------|
 | A provider whose base URL is loopback (`127.0.0.0/8`, `localhost`, `[::1]`, `file:`, or a local executable/socket path) | yes |
 | Any other provider, or one that does not declare itself local (`Provider.localOnly`) | no |
-| A continuity recipient (the joining runtime of this machine's own agent) | yes (local by default) |
-| Any provider, when the owner sets `ANIMA_SHARED_KNOWLEDGE_SHARE=1` | yes (explicit opt-in) |
-| Any continuity recipient, when the owner sets `ANIMA_SHARED_KNOWLEDGE_SHARE=0` | no (explicit opt-out) |
+| A continuity recipient (the joining runtime that talks to the continuity port) | no (fails closed) |
+| Any provider or continuity recipient, when the owner sets `ANIMA_SHARED_KNOWLEDGE_SHARE=1` | yes (explicit opt-in) |
 
 `Provider.localOnly` is set by the OpenAI-compatible provider from its base URL; Anthropic is always remote. A host that runs a local model sees the catalog and the passages; a host pointed at a remote API does not, unless the owner deliberately opts in.
 
-The provider check fails closed on an unidentifiable destination: a scheme-less value that does not positively name this machine (`api.openai.com/v1`, `example.com`, a malformed string) is remote, and `0.0.0.0`/`[::]` — which mean "all interfaces", not loopback — are remote too. Continuity recipients are local by default because the joining runtime is this machine's own agent process; the owner withholds shared knowledge from one with `ANIMA_SHARED_KNOWLEDGE_SHARE=0`.
+The provider check fails closed on an unidentifiable destination: a scheme-less value that does not positively name this machine (`api.openai.com/v1`, `example.com`, a malformed string) is remote, and `0.0.0.0`/`[::]` — which mean "all interfaces", not loopback — are remote too.
+
+A continuity recipient fails closed too. The `RemoteDirectRecallRequest` path exists precisely so a joining runtime can ask a host for passages, and a runtime may join over a network address: the request carries no proof that the recipient runs on this machine. Shared knowledge therefore reaches a continuity recipient (both its direct-recall passages and the catalog appended to its compiled projection) only when the owner sets `ANIMA_SHARED_KNOWLEDGE_SHARE=1`; an unset setting, `0` or any other value withholds it. An agent's own prompt path is separate and does not depend on this gate: its provider is judged by the same positive locality check as above, so a local model on this machine still receives the catalog.
 
 ## Non-goals
 
