@@ -11,11 +11,14 @@ package one level up.
    bun run --cwd packages/openclaw-anima-adapter build
    ```
 
-2. Copy the built output next to each staging manifest:
+2. Copy the built output next to each staging manifest, deleting any previous
+   copy first so a re-run never nests a fresh `dist/dist` inside a stale build:
 
    ```sh
+   rm -rf packages/openclaw-anima-adapter/dist-publish/@anima/context-engine/dist
    cp -r packages/context-engine/dist \
      packages/openclaw-anima-adapter/dist-publish/@anima/context-engine/dist
+   rm -rf packages/openclaw-anima-adapter/dist-publish/@anima/openclaw-adapter/dist
    cp -r packages/openclaw-anima-adapter/dist \
      packages/openclaw-anima-adapter/dist-publish/@anima/openclaw-adapter/dist
    ```
