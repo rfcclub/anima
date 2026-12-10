@@ -11,7 +11,12 @@ mkdirSync(dirname(dbPath), { recursive: true });
 const mesh = new MeshBus(Bun.env.ELI_RUNTIME_MESH_DB);
 const runtime = new EliRuntime({
   dbPath,
-  continuity: new HttpAnimaContinuityClient(Bun.env.ANIMA_CONTINUITY_URL ?? "http://127.0.0.1:3700"),
+  continuity: new HttpAnimaContinuityClient(
+    Bun.env.ANIMA_CONTINUITY_URL ?? "http://127.0.0.1:3700",
+    fetch,
+    // Only needed when the core listener was started with ANIMA_API_TOKEN.
+    Bun.env.ANIMA_API_TOKEN,
+  ),
   mesh,
   platform: Bun.env.ELI_RUNTIME_PLATFORM ?? "macos",
 });

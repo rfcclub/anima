@@ -149,19 +149,60 @@ export class ApiAuth {
   }
 }
 
-/** Routes that never require a token: the login exchange, logout and a data-free health probe. */
-export function isAuthExempt(pathname: string): boolean {
-  return pathname === "/api/login" || pathname === "/api/logout" || pathname === "/api/health";
-}
+/**
+ * Public probes: liveness only, reachable without a token so deploys and load balancers can poll
+ * them. They carry no operational data.
+ */
+export const PUBLIC_PROBES: ReadonlySet<string> = new Set(["/health", "/api/health"]);
 
 /**
- * Gate every `/api/*` request (SSE included) with the bearer token or session cookie. The login
- * exchange and logout are served here so both listeners answer them identically.
+ * Routes that authenticate their own caller instead of using `ANIMA_API_TOKEN`. Telegram posts here
+ * with its own secret token header, which `handleWebhook` verifies in constant time.
  */
-export function withApiAuth(handler: (req: Request) => Response | Promise<Response>, auth: ApiAuth): (req: Request) => Promise<Response> {
+export const SELF_AUTHENTICATED_ROUTES: ReadonlySet<string> = new Set(["/webhook/telegram"]);
+
+/** The login exchange and logout must be reachable before a session cookie exists. */
+const SESSION_ROUTES: ReadonlySet<string> = new Set(["/api/login", "/api/logout"]);
+
+/** True when this pathname is answered without a bearer token or session cookie. */
+export function isAuthExempt(pathname: string): boolean {
+  return PUBLIC_PROBES.has(pathname) || SESSION_ROUTES.has(pathname);
+}
+
+/** How one route admits callers: no token at all, or the token/cookie unless none is configured. */
+export type RouteAccess = "public" | "token";
+export type AccessPolicy = (pathname: string) => RouteAccess;
+
+/**
+ * Core listener policy: deny by default. Only the public probes and the self-authenticated
+ * integration stay open when a token is configured — every other route the core dispatcher serves
+ * (`/api/*`, `/ai/v1/*`, `/internal/continuity/*`, `/dream`, `/reflection/tick`, …) and anything
+ * unknown needs the token. This is checked against the dispatcher in the tests so a newly added
+ * route cannot silently escape the gate.
+ */
+export const coreAccessPolicy: AccessPolicy = (pathname) =>
+  isAuthExempt(pathname) || SELF_AUTHENTICATED_ROUTES.has(pathname) ? "public" : "token";
+
+/**
+ * Web UI listener policy: only `/api/*` is data. The SPA shell, its assets and the docs it links to
+ * are static files and stay public; the login/logout exchanges and the health probe are exempt.
+ */
+export const uiAccessPolicy: AccessPolicy = (pathname) =>
+  pathname.startsWith("/api/") && !isAuthExempt(pathname) ? "token" : "public";
+
+/**
+ * Gate the routes chosen by `policy` with the bearer token or session cookie (SSE included). The
+ * login exchange and logout are served here so both listeners answer them identically, from the
+ * same `auth` instance — the sessions it mints must outlive the request that created them.
+ */
+export function withAuth(
+  handler: (req: Request) => Response | Promise<Response>,
+  auth: ApiAuth,
+  policy: AccessPolicy,
+): (req: Request) => Promise<Response> {
   return async (req) => {
     const { pathname } = new URL(req.url);
-    if (pathname.startsWith("/api/") && !isAuthExempt(pathname)) {
+    if (policy(pathname) === "token") {
       const refusal = auth.authorize(req);
       if (refusal) return refusal;
     }
@@ -169,4 +210,12 @@ export function withApiAuth(handler: (req: Request) => Response | Promise<Respon
     if (pathname === "/api/logout") return auth.logout(req);
     return handler(req);
   };
+}
+
+/** The `/api/*`-only gate used by the Web UI listener. */
+export function withApiAuth(
+  handler: (req: Request) => Response | Promise<Response>,
+  auth: ApiAuth,
+): (req: Request) => Promise<Response> {
+  return withAuth(handler, auth, uiAccessPolicy);
 }

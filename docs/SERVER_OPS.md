@@ -86,10 +86,16 @@ dispatch.
 
 A non-loopback bind without `ANIMA_API_TOKEN` is a startup failure, not a
 warning: the process exits non-zero with an explanatory message. With a token
-configured, every `/api/*` request needs `Authorization: Bearer
-$ANIMA_API_TOKEN` or the login cookie; `GET /api/health` is the only exempt
-route and returns no sensitive data. The token is compared through SHA-256
-digests with `timingSafeEqual`, so neither its content nor its length leaks.
+configured the core listener is **deny by default**: every route it serves
+(`/api/*`, `/ai/v1/*`, `/internal/continuity/*`, `/dream`, `/reflection/tick`,
+anything else) needs `Authorization: Bearer $ANIMA_API_TOKEN` or the Web UI
+login cookie. Only three exemptions exist: `GET /health` and `GET /api/health`
+(liveness probes that return no operational data) and `POST /webhook/telegram`
+(which authenticates the caller with Telegram's own secret token header). The
+Web UI listener keeps every `/api/*` route behind the token; its SPA shell and
+static assets stay public so the login page can load. The token is compared
+through SHA-256 digests with `timingSafeEqual`, so neither its content nor its
+length leaks.
 
 The Host/Origin guard is not client authentication and not bearer
 authentication; the token is. Keep both. Telegram polling needs no inbound

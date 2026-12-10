@@ -116,12 +116,40 @@ export function validateProfile(profile: Profile): string[] {
   return errors;
 }
 
+/**
+ * The credential is bound to the server it was entered for. When a profile's
+ * `baseUrl` changes origin, the old token is dropped instead of being sent to
+ * the new server: a credential for `https://a.ts.net` must never reach
+ * `https://b.ts.net` just because the same profile was edited.
+ */
+function withOriginBoundCredential(previous: ApiProfile | undefined, next: Profile): Profile {
+  if (next.type !== "api") return next;
+  const token = next.apiToken?.trim();
+  if (!token) return next;
+  // A brand-new profile, or the same origin, keeps the token as entered.
+  if (previous === undefined || originOf(previous.baseUrl) === originOf(next.baseUrl)) return next;
+  return { ...next, apiToken: undefined };
+}
+
+function originOf(url: string): string | null {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
 /** Add a profile or replace the existing one with the same name. Immutable. */
 export function upsertProfile(settings: Settings, profile: Profile): Settings {
-  const exists = settings.profiles.some((p) => p.name === profile.name);
+  const previous = settings.profiles.find((p) => p.name === profile.name);
+  const next = withOriginBoundCredential(
+    previous?.type === "api" ? previous : undefined,
+    profile,
+  );
+  const exists = previous !== undefined;
   const profiles = exists
-    ? settings.profiles.map((p) => (p.name === profile.name ? profile : p))
-    : [...settings.profiles, profile];
+    ? settings.profiles.map((p) => (p.name === next.name ? next : p))
+    : [...settings.profiles, next];
   return { ...settings, profiles };
 }
 

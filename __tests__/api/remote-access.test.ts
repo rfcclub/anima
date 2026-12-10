@@ -1,6 +1,16 @@
-import { describe, expect, test } from "bun:test";
-import { ApiAuth, assertBindAllowed, isLoopbackBind, resolveBind } from "../../src/api-auth";
+import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import {
+  ApiAuth,
+  assertBindAllowed,
+  coreAccessPolicy,
+  isAuthExempt,
+  isLoopbackBind,
+  resolveBind,
+  SELF_AUTHENTICATED_ROUTES,
+} from "../../src/api-auth";
 import { coreHandler } from "../../src/core-http";
+import { handleRequest } from "../../src/server";
 import { uiHandler } from "../../src/ui/app/server";
 
 const TOKEN = "fixture-api-token-value-0123456789";
@@ -204,3 +214,149 @@ describe("SPA login → cookie → SSE on the Web UI path", () => {
   });
 });
 
+describe("core listener policy covers the real dispatcher", () => {
+  /**
+   * Every route the core `dispatchRequest` in src/server.ts answers, plus one the dispatcher has
+   * never heard of. A hand-written `/api/*` fixture list could silently miss a route the dispatcher
+   * later adds, so the assertions below run through `handleRequest` — the real dispatcher — and
+   * require the refusal to happen before any route logic.
+   */
+  const DISPATCHER_ROUTES: Array<[method: string, path: string]> = [
+    ["GET", "/docs"],
+    ["POST", "/ai/v1/messages"],
+    ["POST", "/ai/v1/chat/completions"],
+    ["GET", "/status"],
+    ["POST", "/internal/continuity/eli/compile"],
+    ["POST", "/dream"],
+    ["POST", "/colony/reflect"],
+    ["POST", "/reflection/tick"],
+    ["POST", "/pulse-anima/force-tick"],
+    ["GET", "/api/colony"],
+    ["GET", "/api/colony/states"],
+    ["GET", "/api/cost/summary"],
+    ["GET", "/api/cost/by-model"],
+    ["GET", "/api/cost/by-agent"],
+    ["GET", "/api/cost/by-provider"],
+    ["POST", "/api/mesh/notify"],
+    ["GET", "/api/logs"],
+    ["GET", "/api/logs/stream"],
+    ["GET", "/api/agent/bruno"],
+    ["GET", "/cost"],
+    ["GET", "/colony"],
+    ["GET", "/not-a-route"],
+  ];
+
+  const PUBLIC_PROBES = ["/health", "/api/health"];
+
+  const previousToken = Bun.env.ANIMA_API_TOKEN;
+  const previousOrigins = Bun.env.ANIMA_CORE_ALLOWED_ORIGINS;
+  const setToken = (token: string | undefined) => {
+    if (token === undefined) delete Bun.env.ANIMA_API_TOKEN;
+    else Bun.env.ANIMA_API_TOKEN = token;
+  };
+  afterEach(() => {
+    if (previousToken === undefined) delete Bun.env.ANIMA_API_TOKEN;
+    else Bun.env.ANIMA_API_TOKEN = previousToken;
+    if (previousOrigins === undefined) delete Bun.env.ANIMA_CORE_ALLOWED_ORIGINS;
+    else Bun.env.ANIMA_CORE_ALLOWED_ORIGINS = previousOrigins;
+  });
+
+  const coreRequest = (method: string, path: string, headers: Record<string, string> = {}) =>
+    new Request(`http://127.0.0.1:3700${path}`, {
+      method,
+      headers: { host: "127.0.0.1:3700", ...headers },
+      ...(method === "POST" ? { body: "{}" } : {}),
+    });
+
+  test("with a token configured, every non-public dispatcher route is refused before dispatch", async () => {
+    setToken(TOKEN);
+    for (const [method, path] of DISPATCHER_ROUTES) {
+      const response = await handleRequest(coreRequest(method, path));
+      expect({ path, status: response.status }).toEqual({ path, status: 401 });
+      await response.body?.cancel();
+    }
+  });
+
+  test("legacy core routes outside /api are covered by the token, not just the /api prefix", async () => {
+    setToken(TOKEN);
+    expect(coreAccessPolicy("/dream")).toBe("token");
+    expect(coreAccessPolicy("/ai/v1/messages")).toBe("token");
+    expect(coreAccessPolicy("/internal/continuity/bruno/compile")).toBe("token");
+    expect(coreAccessPolicy("/reflection/tick")).toBe("token");
+    expect(coreAccessPolicy("/anything-new")).toBe("token");
+    for (const probe of PUBLIC_PROBES) expect(isAuthExempt(probe)).toBe(true);
+    expect(coreAccessPolicy("/webhook/telegram")).toBe("public");
+    expect(SELF_AUTHENTICATED_ROUTES.has("/webhook/telegram")).toBe(true);
+  });
+
+  test("public probes and the self-authenticated webhook stay reachable without the token", async () => {
+    setToken(TOKEN);
+    for (const probe of PUBLIC_PROBES) {
+      const response = await handleRequest(coreRequest("GET", probe));
+      expect({ probe, status: response.status }).toEqual({ probe, status: 200 });
+      await response.body?.cancel();
+    }
+    // The Telegram handler validates its own secret; without a gateway the route falls through to
+    // the dispatcher's 404, which proves the token gate did not answer first.
+    expect((await handleRequest(coreRequest("POST", "/webhook/telegram"))).status).toBe(404);
+  });
+
+  test("the token admits a dispatcher route and an unknown path stays 404", async () => {
+    setToken(TOKEN);
+    const authorized = await handleRequest(coreRequest("GET", "/status", { authorization: `Bearer ${TOKEN}` }));
+    expect(authorized.status).not.toBe(401);
+    await authorized.body?.cancel();
+    const unknown = await handleRequest(coreRequest("GET", "/not-a-route", { authorization: `Bearer ${TOKEN}` }));
+    expect(unknown.status).toBe(404);
+    await unknown.body?.cancel();
+  });
+
+  test("no configured token keeps the loopback dispatcher open for local callers", async () => {
+    setToken(undefined);
+    expect(coreAccessPolicy("/not-a-route")).toBe("token");
+    const withAuthDisabled = await handleRequest(coreRequest("GET", "/api/health"));
+    expect(withAuthDisabled.status).toBe(200);
+  });
+});
+
+describe("core login cookie survives across requests (one shared ApiAuth)", () => {
+  const previousToken = Bun.env.ANIMA_API_TOKEN;
+  afterEach(() => {
+    if (previousToken === undefined) delete Bun.env.ANIMA_API_TOKEN;
+    else Bun.env.ANIMA_API_TOKEN = previousToken;
+  });
+
+  const request = (path: string, init: RequestInit = {}) =>
+    new Request(`http://127.0.0.1:3700${path}`, {
+      ...init,
+      headers: { host: "127.0.0.1:3700", ...(init.headers as Record<string, string> | undefined) },
+    });
+
+  test("POST /api/login on the core listener yields a cookie that later requests accept", async () => {
+    Bun.env.ANIMA_API_TOKEN = TOKEN;
+
+    // A fresh process-lifetime auth: the login and the follow-up call are separate requests, so a
+    // per-request ApiAuth would lose the session here.
+    const login = await handleRequest(request("/api/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: TOKEN }),
+    }));
+    expect(login.status).toBe(200);
+    const cookie = login.headers.get("set-cookie") ?? "";
+    expect(cookie).toContain("HttpOnly");
+    const session = cookie.split(";")[0]!;
+
+    const denied = await handleRequest(request("/api/colony"));
+    expect(denied.status).toBe(401);
+    await denied.body?.cancel();
+
+    const admitted = await handleRequest(request("/api/colony", { headers: { cookie: session } }));
+    expect(admitted.status).not.toBe(401);
+    await admitted.body?.cancel();
+
+    const wrongCookie = await handleRequest(request("/api/colony", { headers: { cookie: "anima_api=forged" } }));
+    expect(wrongCookie.status).toBe(401);
+    await wrongCookie.body?.cancel();
+  });
+});

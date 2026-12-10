@@ -610,8 +610,20 @@ async function handleMeshNotify(req: Request): Promise<Response> {
   }
 }
 
+/** The token/guard settings the cached request path was built from. */
+let coreRequestKey: string | undefined;
+let coreRequest: ReturnType<typeof coreHandler> | undefined;
+
 export async function handleRequest(req: Request): Promise<Response> {
-  return coreHandler(dispatchRequest, { port, env: Bun.env })(req);
+  // One `ApiAuth` per configuration, never one per request: it holds the sessions minted by
+  // `POST /api/login`, so rebuilding it per request would 401 every cookie the SPA had just been
+  // given. Rebuilt only when the token or trusted origins change.
+  const key = `${Bun.env.ANIMA_API_TOKEN ?? ""}\u0000${Bun.env.ANIMA_CORE_ALLOWED_ORIGINS ?? ""}`;
+  if (!coreRequest || coreRequestKey !== key) {
+    coreRequest = coreHandler(dispatchRequest, { port, env: Bun.env });
+    coreRequestKey = key;
+  }
+  return coreRequest(req);
 }
 
 async function dispatchRequest(req: Request): Promise<Response> {

@@ -25,10 +25,17 @@ export type AnimaContinuityFetcher = (input: string, init?: RequestInit) => Prom
  * arbitrary request bodies after the runtime has been configured.
  */
 export class HttpAnimaTenantContinuityClient implements RemoteContinuityPort {
+  /**
+   * `apiToken` is the core server's `ANIMA_API_TOKEN`, present only when the
+   * operator configured one. The core listener refuses every non-public route
+   * (continuity included) without it, so a token-enabled deployment must pass
+   * it here; a loopback server without a token keeps working unchanged.
+   */
   constructor(
     private readonly origin: string,
     private readonly agentId: string,
     private readonly fetcher: AnimaContinuityFetcher = fetch,
+    private readonly apiToken?: string,
   ) {}
 
   compile(input: ActiveJoinIntent): Promise<RemoteCompileResult> {
@@ -63,7 +70,10 @@ export class HttpAnimaTenantContinuityClient implements RemoteContinuityPort {
       this.origin.replace(/\/$/, "") + "/internal/continuity/" + this.agentId + operation,
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(this.apiToken?.trim() ? { authorization: `Bearer ${this.apiToken.trim()}` } : {}),
+        },
         body: JSON.stringify(body),
         signal,
       },

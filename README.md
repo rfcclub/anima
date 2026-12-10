@@ -184,7 +184,7 @@ The `ModeRouter` resolves `type@model` references from room config `modeMap` ent
 | `ANIMA_SESSIONS_DB` | Override path to the sessions SQLite database |
 | `ANIMA_UI_ENABLED` | Set to `"true"` to start the Agent Town Web UI alongside the server |
 | `ANIMA_BIND` | Shared bind address for both servers (default `127.0.0.1`). `ANIMA_UI_HOST` / `ANIMA_CORE_HOST` override it; a non-loopback value requires `ANIMA_API_TOKEN` |
-| `ANIMA_API_TOKEN` | Bearer token required on every `/api/*` request (and the token the SPA login exchanges for an HttpOnly cookie). Required whenever either server binds to a non-loopback address |
+| `ANIMA_API_TOKEN` | Bearer token required on every core route except the health probes and the self-authenticated Telegram webhook, and on every Web UI `/api/*` route (it is also the token the SPA login exchanges for an HttpOnly cookie). Required whenever either server binds to a non-loopback address |
 | `ANIMA_UI_HOST` | Address the Web UI binds to (default `ANIMA_BIND` or `127.0.0.1`; a non-loopback value requires `ANIMA_API_TOKEN`) |
 | `ANIMA_UI_ALLOWED_ORIGINS` | Comma-separated origins (for example `http://host.example.com:3000`) that may call the Web UI API besides loopback; also the trusted `Host` names |
 | `ANIMA_CORE_HOST` | Address the core API binds to (default `ANIMA_BIND` or `127.0.0.1`; a non-loopback value requires `ANIMA_API_TOKEN`) |
@@ -261,10 +261,11 @@ headers and cross-origin browser mutations before dispatch.
 Set `ANIMA_CORE_HOST` to opt into another bind address and list trusted public
 origins in `ANIMA_CORE_ALLOWED_ORIGINS` (comma-separated, full scheme/host/port).
 These settings are independent of `ANIMA_UI_HOST` and `ANIMA_UI_ALLOWED_ORIGINS`.
-An exposed core server trusts that network: the Host/Origin check is **not bearer
-authentication** and cannot stop a non-browser caller that supplies trusted
-headers. Restrict remote access with a firewall or authenticated reverse proxy; keep the default loopback bind when
-remote access is unnecessary.
+A non-loopback core bind also requires `ANIMA_API_TOKEN`; with a token set the
+core listener is **deny by default**, so every route (`/api/*`, `/ai/v1/*`,
+`/internal/continuity/*`, `/dream`, anything else) needs the bearer token or
+session cookie. The Host/Origin check is still worth keeping: it is **not
+authentication**, and only the token is.
 
 Telegram polling needs no inbound exposure. Webhooks require a trusted proxy
 Host (configured above) and the existing Telegram secret token; neither guard
@@ -278,9 +279,10 @@ a local install: nothing on the LAN can reach the API or the Web UI.
 To reach ANIMA from another machine, set `ANIMA_BIND` (or `ANIMA_UI_HOST` /
 `ANIMA_CORE_HOST` individually) **and** `ANIMA_API_TOKEN`. Startup refuses a
 non-loopback address without a token, with an explanatory error, rather than
-serving an unauthenticated API. With a token configured, every `/api/*` request
-— SSE streams included — needs `Authorization: Bearer $ANIMA_API_TOKEN` or the
-SPA's session cookie:
+serving an unauthenticated API. With a token configured the core listener is
+deny by default: every route — `/api/*`, `/ai/v1/*`, `/internal/continuity/*`,
+`/dream`, `/reflection/tick`, SSE streams included — needs
+`Authorization: Bearer $ANIMA_API_TOKEN` or the SPA's session cookie:
 
 ```bash
 # Tailscale: bind the tailnet address only, never 0.0.0.0, and trust that hostname
@@ -310,9 +312,14 @@ Three supported shapes:
 | Tailscale | `ANIMA_BIND=<tailnet ip>` + `ANIMA_API_TOKEN` + the tailnet origins in `ANIMA_UI_ALLOWED_ORIGINS` / `ANIMA_CORE_ALLOWED_ORIGINS`; TLS is the tailnet's |
 | Reverse proxy | bind loopback, forward to it, terminate TLS at the proxy; add the public host to `ANIMA_UI_ALLOWED_ORIGINS` / `ANIMA_CORE_ALLOWED_ORIGINS` and send the bearer token from the proxy or the client |
 
-`GET /api/health` on either server is exempt and returns no sensitive data.
-Every other `/api/*` route requires the token. This is the same token for the
-CLI, the desktop wrappers and any script that calls the HTTP API.
+Only three route groups stay reachable without the token: `GET /health` and
+`GET /api/health` (liveness probes that return no operational data) and
+`POST /webhook/telegram` (which authenticates the caller with Telegram's own
+secret token header). Everything else needs the token. This is the same token
+for the CLI, the desktop wrappers, the eli/bruno/identity runtimes (they read
+`ANIMA_API_TOKEN` for their continuity calls) and any script that calls the
+HTTP API. The Web UI server keeps `/api/*` behind the token; its SPA shell and
+static assets stay public so the login page can load.
 
 
 ### Repository-local OpenSpec skills
