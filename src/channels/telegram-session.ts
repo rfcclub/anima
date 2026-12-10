@@ -13,6 +13,7 @@ import type { InlineKeyboard } from "./telegram-gateway";
 import {
   channelActionReceipt,
   classifyIngress,
+  frameIngress,
   type IngressContentOrigin,
   type IngressTrustDecision,
 } from "./ingress-trust";
@@ -136,9 +137,10 @@ export class TelegramMeetingSession {
     const mentioned = this.channel.parseMention(text);
 
     if (mentioned.isAll) {
-      // @all — observe for all participants, no agent responds
+      // @all — observe for all participants, no agent responds. The message names every
+      // participant, so each observer is an addressee of it.
       for (const name of this.participants) {
-        this.channel.observe(name, this.chatId, text);
+        this.observeIngress(name, text, userId, envelope, true);
       }
       return { reply: `_${[...this.participants].join(", ")} noted_`, observed: [...this.participants] };
     }
@@ -156,15 +158,16 @@ export class TelegramMeetingSession {
       const firstAgent = mentioned.agentNames[0];
       const others = mentioned.agentNames.slice(1);
 
-      // Other mentioned agents observe
+      // Other mentioned agents observe. They are named in the message, so it is
+      // addressed to them too, even though only the first mentioned agent responds.
       for (const name of others) {
-        this.channel.observe(name, this.chatId, text);
+        this.observeIngress(name, text, userId, envelope, true);
       }
 
-      // Unmentioned participants observe
+      // Unmentioned participants observe: the message does not address them.
       for (const name of this.participants) {
         if (!mentioned.agentNames.includes(name)) {
-          this.channel.observe(name, this.chatId, text);
+          this.observeIngress(name, text, userId, envelope, false);
         }
       }
 
@@ -201,7 +204,9 @@ export class TelegramMeetingSession {
       const addressedToThisAgent = this.participants.size === 1;
       const others = [...this.participants].slice(1);
       for (const name of others) {
-        this.channel.observe(name, this.chatId, text);
+        // Routing to the first participant is a fallback, not an addressee: the others
+        // are not addressed by the message.
+        this.observeIngress(name, text, userId, envelope, false);
       }
       try {
         const result = await this.channel.handleInbound(
@@ -247,6 +252,46 @@ export class TelegramMeetingSession {
   }
 
   /**
+   * The trust decision for one inbound message and one addressee. Undefined when trust
+   * mode is off, so the channel keeps its previous behaviour exactly.
+   */
+  private classify(
+    userId: string | undefined,
+    addressedTo: boolean,
+    envelope: IngressEnvelope = {},
+  ): IngressTrustDecision | undefined {
+    if (this.ownerSenderIds.length === 0) return undefined;
+    return classifyIngress({
+      channel: "telegram",
+      senderId: userId,
+      ownerSenderIds: this.ownerSenderIds,
+      addressedTo,
+      origin: envelope.origin,
+    });
+  }
+
+  /**
+   * Store a message for an agent that observes it without acting.
+   *
+   * An observer reads the same untrusted content as the agent that acts, so the same
+   * ingress decision applies: with trust mode on, a message from anyone other than the
+   * verified owner is stored with the untrusted frame, exactly as it would have been
+   * delivered. Addressed owner messages are stored as written.
+   */
+  private observeIngress(
+    agent: string,
+    text: string,
+    userId: string | undefined,
+    envelope: IngressEnvelope,
+    addressedTo: boolean,
+  ): void {
+    // Classify without logging: the acting turn already logs this message, and an
+    // observer is not a second inbound message.
+    const decision = this.classify(userId, addressedTo, envelope);
+    this.channel.observe(agent, this.chatId, decision === undefined ? text : frameIngress(text, decision));
+  }
+
+  /**
    * Trust mode is an owner-configured setting: with no owner allowlist the channel
    * keeps its previous behaviour and no message is relabelled. With trust mode on,
    * trust is decided by the authenticated sender id and by the addressee, never by
@@ -257,14 +302,8 @@ export class TelegramMeetingSession {
     addressedTo: boolean,
     envelope: IngressEnvelope = {},
   ): IngressTrustDecision | undefined {
-    if (this.ownerSenderIds.length === 0) return undefined;
-    const decision = classifyIngress({
-      channel: "telegram",
-      senderId: userId,
-      ownerSenderIds: this.ownerSenderIds,
-      addressedTo,
-      origin: envelope.origin,
-    });
+    const decision = this.classify(userId, addressedTo, envelope);
+    if (decision === undefined) return undefined;
     this.log("info", "channel ingress classified", {
       type: "channel_ingress",
       channel: "telegram",
