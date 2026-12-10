@@ -147,10 +147,22 @@ describe("github MCP server", () => {
     }
   });
 
-  test("opt-in approve_intent: reaches the tool instead of being refused as unavailable", async () => {
-    const h = harness("cleo", undefined, { allow: ["approve_intent"] });
-    const res = await call(h, { action: "approve_intent", repo: "rfcclub/anima", issue: 7, body: "approved" });
-    expect(res.result.content[0].text).not.toContain("not available through this server");
+  test("opt-in approve_intent: the call reaches the tool and ticks the Approve box", async () => {
+    const patched: string[] = [];
+    const fake = (async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.endsWith("/installation")) return new Response(JSON.stringify({ id: 1 }));
+      if (method === "POST" && url.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "t", expires_at: new Date(Date.now() + 3_600_000).toISOString() }));
+      if (method === "GET" && url.endsWith("/issues/7")) return new Response(JSON.stringify({ user: { login: "someone-else" } }));
+      if (method === "GET" && url.includes("/issues/7/comments")) return new Response(JSON.stringify([{ id: 5, body: "<!-- orca-approve -->\n- [ ] Approve" }]));
+      if (method === "PATCH" && url.endsWith("/issues/comments/5")) { patched.push(String(init?.body)); return new Response("{}", { status: 200 }); }
+      return new Response("{}", { status: 404 });
+    }) as unknown as typeof fetch;
+    const h = harness("cleo", fake, { allow: ["approve_intent"] });
+    const res = await call(h, { action: "approve_intent", repo: "rfcclub/anima", issue: 7 });
+    expect(res.result.isError).toBe(false);
+    expect(patched).toHaveLength(1);
+    expect(patched[0]).toContain("- [x] Approve");
   });
 
   test("a failing GitHub call comes back as an error result and the server keeps answering", async () => {
