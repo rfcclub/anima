@@ -50,6 +50,75 @@
       ]
     },
     {
+      "keySource": "no key material (no key is involved)",
+      "externalConstraints": "none",
+      "owner": "src/identity-runtime",
+      "impact": "low",
+      "urgency": "P3",
+      "file": "src/identity-runtime/agent-identity-store.ts",
+      "id": "agent-identity-store-content-hash",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256 of canonical JSON (sorted keys), full 64 hex characters",
+      "purpose": "Recognise the same enrol, revoke or recover operation again, so a repeated or interrupted operation is applied once",
+      "lifetime": "the operation record that carries it",
+      "trustBoundary": "local identity state; it detects a repeated operation, it does not authenticate a caller",
+      "retention": "stored with the operation record in the identity database",
+      "rotation": "not applicable: a fingerprint of the input, not a credential",
+      "unknowns": [],
+      "symbols": [
+        "hash"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "keySource": "no key material (no key is involved)",
+      "externalConstraints": "none",
+      "owner": "src/identity-runtime",
+      "impact": "low",
+      "urgency": "P3",
+      "file": "src/identity-runtime/agent-identity-store.ts",
+      "id": "agent-identity-store-attempt-token",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Mark which attempt owns an operation record, so a second attempt does not apply the same operation twice",
+      "lifetime": "one attempt at one operation",
+      "trustBoundary": "local only: a correlation value inside the identity database, never an authorization or an unguessable secret",
+      "retention": "stored with the operation record",
+      "rotation": "not applicable: an identifier, not a credential",
+      "unknowns": [],
+      "symbols": [
+        "AgentIdentityStore"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "keySource": "no key material (no key is involved)",
+      "externalConstraints": "none",
+      "owner": "src/identity-runtime",
+      "impact": "low",
+      "urgency": "P3",
+      "file": "src/identity-runtime/agent-identity-store.ts",
+      "id": "agent-identity-store-audit-id",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "The id of one audit event row",
+      "lifetime": "the audit row that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the audit row",
+      "rotation": "not applicable: an identifier, not a credential",
+      "unknowns": [],
+      "symbols": [
+        "AgentIdentityStore.appendAudit"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
       "id": "uuid-packages-continuity-core-src-promoter-ts",
       "category": "random-correlation",
       "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
