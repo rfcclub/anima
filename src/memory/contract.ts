@@ -105,9 +105,15 @@ export interface AgentMemoryStore {
    * `tag` is also added to the entry's tags when the entry is written, so a later `findByTag`
    * finds it. Stores that cannot make the write atomic omit this method; callers fall back to
    * `findByTag` + `remember`, which is best-effort.
+   *
+   * `refused: true` means the store deliberately declined to persist the content (for instance a
+   * garbage filter) and nothing was written: the entry is a no-op stand-in, not the caller's
+   * content. A caller that must know its content landed — the cross-session summary — must not
+   * treat a refusal as "already present", or it would mark the work done and never retry it
+   * (#631 review). `wrote: false` without `refused` still means "a peer already wrote it".
    */
   rememberOnce?(
     tag: string,
     entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
-  ): Promise<{ entry: AgentMemoryEntry; wrote: boolean }>;
+  ): Promise<{ entry: AgentMemoryEntry; wrote: boolean; refused?: boolean }>;
 }

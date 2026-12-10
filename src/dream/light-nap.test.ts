@@ -163,3 +163,32 @@ test("a lock left by a dead process is reclaimed, so a crash cannot wedge the fi
   await lock.release();
   expect(existsSync(lockPath)).toBe(false);
 });
+
+test("two waiters reclaiming one dead-owner lock never hold it at the same time", async () => {
+  const lockPath = join(dir, "contended.lock");
+  // One stale lock whose recorded owner is provably dead, and two waiters that both see it.
+  writeFileSync(lockPath, JSON.stringify({ token: "dead", pid: 2 ** 22 }));
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  utimesSync(lockPath, old, old);
+
+  let inside = 0;
+  let maxInside = 0;
+  const holders: string[] = [];
+  const waiter = async (name: string) => {
+    const lock = await acquireBeamFileLock(lockPath, { staleMs: 1000, waitMs: 5000, retryMs: 5 });
+    inside += 1;
+    maxInside = Math.max(maxInside, inside);
+    holders.push(name);
+    // Hold long enough for a second holder to overlap if exclusion were broken.
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    inside -= 1;
+    await lock.release();
+  };
+
+  await Promise.all([waiter("a"), waiter("b")]);
+
+  // Both got the lock, one after the other — never at the same time (#631 review).
+  expect(holders.sort()).toEqual(["a", "b"]);
+  expect(maxInside).toBe(1);
+  expect(existsSync(lockPath)).toBe(false);
+});

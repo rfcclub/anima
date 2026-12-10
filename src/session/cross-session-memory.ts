@@ -359,7 +359,17 @@ export async function writeSessionSummary(
     // that offers `rememberOnce` does the lookup and the insert in one transaction instead.
     let wrote = true;
     if (memoryStore.rememberOnce) {
-      wrote = (await memoryStore.rememberOnce(idempotencyKey, entry)).wrote;
+      const result = await memoryStore.rememberOnce(idempotencyKey, entry);
+      if (result.refused) {
+        // The store declined the content, so nothing was persisted. Completing the claim here would
+        // mark the turn set summarized and no later rotation would retry it: the conversation's
+        // continuity would be gone for good (#631 review). Hand the claim back and report the
+        // summary as unresolved, so the caller keeps the session open for a retry.
+        console.error(`[cross-session-memory] store refused the summary for session ${sessionId}; leaving it unsummarized`);
+        releaseClaim();
+        return "unresolved";
+      }
+      wrote = result.wrote;
       if (!wrote) console.log(`[cross-session-memory] summary already present for session ${sessionId}`);
     } else {
       // Best-effort fallback for stores with neither method: the claim lease is all the fencing

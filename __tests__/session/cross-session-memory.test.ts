@@ -224,6 +224,45 @@ describe("cross-session-memory — exactly-once summary writes", () => {
     second.close();
     rmSync(dbPath, { force: true });
   });
+
+  test("a refused summary write leaves the claim uncompleted so a retry still writes it", async () => {
+    const { dbPath, first, second } = makeSessionStorePair();
+    const session = first.createSession("finn", "talk");
+    first.appendTurn(session.id, "user", "old context");
+    const turns = first.getTurns(session.id);
+    const key = sessionSummaryKey(session.id, turns[turns.length - 1]!.id);
+
+    // A store that refuses the content: `rememberOnce` reports the refusal instead of a write. The
+    // claim must not be marked done, or no later rotation would ever retry this turn set and the
+    // conversation's continuity would be lost for good (#631 review).
+    let refusals = 0;
+    const refusingStore = {
+      rememberOnce: async (tag: string, entry: { tags?: string[] }) => {
+        refusals += 1;
+        return {
+          entry: { id: "skipped-garbage", createdAt: new Date().toISOString(), ...entry } as any,
+          wrote: false,
+          refused: true,
+        };
+      },
+      remember: async () => { throw new Error("must not be called"); },
+      recall: async () => [],
+      bootstrap: async () => [],
+    } as any;
+    const provider = {
+      name: "fake",
+      query: async () => ({ message: { role: "assistant" as const, content: "summary" } }),
+    } as any;
+
+    const outcome = await writeSessionSummary(refusingStore, provider, session.id, turns, undefined, first);
+    expect(outcome).toBe("unresolved");
+    expect(refusals).toBe(1);
+    // The claim is free again, so the next rotator retries instead of skipping the turn set.
+    expect(second.claimSummaryWrite(key, session.id, turns[turns.length - 1]!.id, "retry", new Date(0).toISOString())).toBe("claimed");
+    first.close();
+    second.close();
+    rmSync(dbPath, { force: true });
+  });
 });
 
 describe("cross-session-memory — write claim fencing", () => {
