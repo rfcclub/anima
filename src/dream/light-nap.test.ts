@@ -164,6 +164,56 @@ test("a lock left by a dead process is reclaimed, so a crash cannot wedge the fi
   expect(existsSync(lockPath)).toBe(false);
 });
 
+test("a reclaim never deletes a peer's fresh lock published after the stale inspection", async () => {
+  const lockPath = join(dir, "reclaim-window.lock");
+  writeFileSync(lockPath, JSON.stringify({ token: "dead", pid: 2 ** 22 }));
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  utimesSync(lockPath, old, old);
+
+  // A peer publishes a live lock in the window between our stale inspection and our reclaim, which
+  // is exactly the interleaving two waiters used to lose mutual exclusion on (#631 review). The
+  // waiter must leave the peer's lock alone and keep waiting rather than unlink it and enter the
+  // critical section alongside the peer.
+  let seamRan = false;
+  await expect(
+    acquireBeamFileLock(lockPath, {
+      staleMs: 1000,
+      waitMs: 300,
+      retryMs: 5,
+      onStaleObserved: (path) => {
+        if (seamRan) return;
+        seamRan = true;
+        writeFileSync(path, JSON.stringify({ token: "peer-live", pid: process.pid }));
+      },
+    }),
+  ).rejects.toThrow(/timed out waiting for beam file lock/);
+  expect(seamRan).toBe(true);
+
+  // The peer's lock is still there, untouched: its holder keeps exclusion.
+  expect(JSON.parse(readFileSync(lockPath, "utf-8")).token).toBe("peer-live");
+});
+
+test("release never deletes a lock a peer published at the path it was removing", async () => {
+  const lockPath = join(dir, "release-window.lock");
+  let seamRan = false;
+  const first = await acquireBeamFileLock(lockPath, {
+    onReleaseOwned: (path) => {
+      if (seamRan) return;
+      seamRan = true;
+      // The takeover lands in the window a read-then-unlink release could not close: the path now
+      // carries a peer's live lock while we are about to remove what we think is ours (#631 review).
+      writeFileSync(path, JSON.stringify({ token: "peer-live", pid: process.pid }));
+    },
+  });
+
+  await first.release();
+  expect(seamRan).toBe(true);
+
+  // Moving our own inode aside and removing *that* leaves the peer's lock in place.
+  expect(existsSync(lockPath)).toBe(true);
+  expect(JSON.parse(readFileSync(lockPath, "utf-8")).token).toBe("peer-live");
+});
+
 test("two waiters reclaiming one dead-owner lock never hold it at the same time", async () => {
   const lockPath = join(dir, "contended.lock");
   // One stale lock whose recorded owner is provably dead, and two waiters that both see it.
@@ -191,4 +241,32 @@ test("two waiters reclaiming one dead-owner lock never hold it at the same time"
   expect(holders.sort()).toEqual(["a", "b"]);
   expect(maxInside).toBe(1);
   expect(existsSync(lockPath)).toBe(false);
+});
+
+test("a break marker left behind by a dead waiter does not wedge reclamation", async () => {
+  const lockPath = join(dir, "dead-breaker.lock");
+  writeFileSync(lockPath, JSON.stringify({ token: "dead", pid: 2 ** 22 }));
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  utimesSync(lockPath, old, old);
+  // A waiter died inside the break section, leaving its marker behind. Reclamation is fenced on the
+  // marker, so the marker must itself be reclaimable or no waiter could ever break the lock again
+  // (#631 review).
+  writeFileSync(`${lockPath}.break`, JSON.stringify({ token: "dead-breaker", pid: 2 ** 22 }));
+
+  const lock = await acquireBeamFileLock(lockPath, { staleMs: 1000, waitMs: 3000, retryMs: 10 });
+  await lock.release();
+
+  expect(existsSync(lockPath)).toBe(false);
+  expect(existsSync(`${lockPath}.break`)).toBe(false);
+});
+
+test("breaking a stale lock leaves no break marker behind", async () => {
+  const lockPath = join(dir, "marker-cleanup.lock");
+  writeFileSync(lockPath, JSON.stringify({ token: "dead", pid: 2 ** 22 }));
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  utimesSync(lockPath, old, old);
+
+  const lock = await acquireBeamFileLock(lockPath, { staleMs: 1000, waitMs: 3000, retryMs: 10 });
+  expect(existsSync(`${lockPath}.break`)).toBe(false);
+  await lock.release();
 });
