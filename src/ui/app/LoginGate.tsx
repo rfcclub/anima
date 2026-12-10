@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 
 /**
  * Token login for a server started with `ANIMA_API_TOKEN`.
@@ -24,7 +24,7 @@ export function LoginGate({ children }: { children: ReactNode }) {
     return () => { live = false; };
   }, []);
 
-  async function submit(event: React.FormEvent): Promise<void> {
+  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     setBusy(true);
     setError(null);

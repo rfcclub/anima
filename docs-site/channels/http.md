@@ -63,6 +63,17 @@ There is **no chat endpoint** on this server. Chat goes through the [Web UI](./w
 
 The `/api/cost/*` routes accept `since`, `until` and `agentId` query parameters. Data comes from `ANIMA_COST_DB` (default `~/.anima/cost.db`).
 
+### Authentication
+
+Both HTTP servers bind to `127.0.0.1` by default. To reach them from another
+machine, set `ANIMA_BIND` (or `ANIMA_UI_HOST` / `ANIMA_CORE_HOST`) and
+`ANIMA_API_TOKEN`; a non-loopback bind without a token refuses to start. With a
+token configured, every `/api/*` route below (SSE included) needs
+`Authorization: Bearer $ANIMA_API_TOKEN`, except the data-free
+`GET /api/health`. The Web UI exchanges the token at `POST /api/login` for an
+`HttpOnly; SameSite=Strict` cookie so `EventSource` keeps working. See the
+README's *Remote access* section.
+
 ### Logs
 
 | Method | Path | Returns |
@@ -85,6 +96,12 @@ The `/api/cost/*` routes accept `since`, `until` and `agentId` query parameters.
 |--------|------|------|
 | any | `/internal/continuity/*` | Identity-runtime continuity API (`src/api/identity-runtime/handlers.ts`) |
 | GET | `/docs/*` | This documentation site, from `docs-site/.vitepress/dist` or `ANIMA_DOCS_DIR` |
+
+Every `/api/*` route except `GET /api/health` requires the operator's
+`ANIMA_API_TOKEN` as `Authorization: Bearer <token>` (or the Web UI session
+cookie from `POST /api/login`) whenever the server was started with one; a
+server bound to a non-loopback address refuses to start without a token. See
+the README's Remote access section.
 
 Anything else returns `404 { "error": "not_found" }`. An unhandled error returns `500 { "error": "internal_server_error" }`.
 

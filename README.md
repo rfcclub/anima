@@ -283,10 +283,19 @@ serving an unauthenticated API. With a token configured, every `/api/*` request
 SPA's session cookie:
 
 ```bash
-# Tailscale: bind the tailnet address only, never 0.0.0.0
-ANIMA_BIND="$(tailscale ip -4)" ANIMA_API_TOKEN="$(openssl rand -base64 32)" bun start
-curl -H "Authorization: Bearer $ANIMA_API_TOKEN" "http://$(tailscale ip -4):3700/api/colony"
+# Tailscale: bind the tailnet address only, never 0.0.0.0, and trust that hostname
+TAILNET="$(tailscale ip -4)"
+ANIMA_BIND="$TAILNET" \
+ANIMA_API_TOKEN="$(openssl rand -base64 32)" \
+ANIMA_UI_ALLOWED_ORIGINS="http://$TAILNET:3000" \
+ANIMA_CORE_ALLOWED_ORIGINS="http://$TAILNET:3700" \
+  bun start
+curl -H "Authorization: Bearer $ANIMA_API_TOKEN" "http://$TAILNET:3700/api/colony"
 ```
+
+The `*_ALLOWED_ORIGINS` entries are what make the Host/Origin guard trust the
+tailnet hostname; without them a browser page served from that address would be
+refused with 403 before the token is even checked.
 
 Browser clients: open the Web UI, which shows a token prompt and exchanges it at
 `POST /api/login` for an `HttpOnly; SameSite=Strict` session cookie (one hour,
@@ -298,7 +307,7 @@ Three supported shapes:
 | Shape | Configuration |
 |---|---|
 | Local only (default) | nothing; both servers on `127.0.0.1` |
-| Tailscale | `ANIMA_BIND=<tailnet ip>` + `ANIMA_API_TOKEN`; TLS is the tailnet's |
+| Tailscale | `ANIMA_BIND=<tailnet ip>` + `ANIMA_API_TOKEN` + the tailnet origins in `ANIMA_UI_ALLOWED_ORIGINS` / `ANIMA_CORE_ALLOWED_ORIGINS`; TLS is the tailnet's |
 | Reverse proxy | bind loopback, forward to it, terminate TLS at the proxy; add the public host to `ANIMA_UI_ALLOWED_ORIGINS` / `ANIMA_CORE_ALLOWED_ORIGINS` and send the bearer token from the proxy or the client |
 
 `GET /api/health` on either server is exempt and returns no sensitive data.

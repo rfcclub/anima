@@ -136,6 +136,8 @@ describe("documentation", () => {
     expect(section).toContain("HttpOnly");
     expect(section).toContain("Tailscale");
     expect(section).toContain("Reverse proxy");
+    // A tailnet Host is not loopback, so the origin guard must trust it explicitly.
+    expect(section).toContain("ANIMA_UI_ALLOWED_ORIGINS");
   });
 
   test("SERVER_OPS explains the fail-closed bind and the token", async () => {
