@@ -1,0 +1,11 @@
+name: zz-probe-bare
+# Temporary bisect probe for the startup_failure of "Dismiss stale change requests". Not meant to merge.
+on:
+  pull_request:
+    types: [opened, synchronize]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo probe ok

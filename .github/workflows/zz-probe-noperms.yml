@@ -1,0 +1,15 @@
+name: zz-probe-noperms
+# Temporary bisect probe for the startup_failure of "Dismiss stale change requests". Not meant to merge.
+on:
+  pull_request:
+    types: [opened, synchronize]
+concurrency:
+  group: probe-zz-probe-noperms-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  probe:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo probe ok

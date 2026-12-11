@@ -1,0 +1,16 @@
+name: zz-probe-noif
+# Temporary bisect probe for the startup_failure of "Dismiss stale change requests". Not meant to merge.
+on:
+  pull_request:
+    types: [opened, synchronize]
+permissions:
+  pull-requests: write
+concurrency:
+  group: probe-zz-probe-noif-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo probe ok
