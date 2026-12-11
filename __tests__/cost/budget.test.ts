@@ -104,6 +104,19 @@ describe("budget day", () => {
     expect(Date.parse(fall.until) - Date.parse(fall.since)).toBe(25 * 3600_000);
     expect(budgetDay(Date.parse("2026-12-11T03:00:00Z"), "UTC")).toEqual({ key: "2026-12-11", since: "2026-12-11T00:00:00.000Z", until: "2026-12-12T00:00:00.000Z" });
   });
+
+  test("when a DST change skips 00:00, the day starts at the first local instant of the date", () => {
+    // Santiago jumps from 00:00 to 01:00 on 2024-09-08, so Sep 7 keeps its last hour.
+    const SCL = "America/Santiago";
+    expect(budgetDay(Date.parse("2024-09-07T12:00:00Z"), SCL)).toEqual({ key: "2024-09-07", since: "2024-09-07T04:00:00.000Z", until: "2024-09-08T04:00:00.000Z" });
+    expect(budgetDay(Date.parse("2024-09-08T12:00:00Z"), SCL)).toEqual({ key: "2024-09-08", since: "2024-09-08T04:00:00.000Z", until: "2024-09-09T03:00:00.000Z" });
+    // The last real hour of Sep 7 belongs to Sep 7.
+    expect(budgetDay(Date.parse("2024-09-08T03:30:00Z"), SCL).key).toBe("2024-09-07");
+    expect(budgetDay(Date.parse("2026-03-08T12:00:00Z"), "America/Havana").since).toBe("2026-03-08T05:00:00.000Z");
+    // Falling back from 00:00 to 23:00 makes Apr 6 a 25-hour day that ends at the one local midnight.
+    const fall = budgetDay(Date.parse("2024-04-06T12:00:00Z"), SCL);
+    expect(fall).toEqual({ key: "2024-04-06", since: "2024-04-06T03:00:00.000Z", until: "2024-04-07T04:00:00.000Z" });
+  });
 });
 
 describe("BudgetGuard", () => {

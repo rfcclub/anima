@@ -128,12 +128,24 @@ function zoneOffsetMs(instantMs: number, timeZone: string): number {
   return asUtc - Math.floor(instantMs / 1000) * 1000;
 }
 
-/** The UTC instant of local midnight on a calendar date in the zone. Two passes settle a DST shift. */
+/** The local calendar date (YYYY-MM-DD) of an instant in the zone. */
+function localDateKey(instantMs: number, timeZone: string): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(instantMs));
+}
+
+/**
+ * The first instant of a calendar date in the zone: local midnight, or the moment the clock jumps
+ * into the date when a DST change skips 00:00 (as in America/Santiago or America/Havana). Each
+ * offset in force around the date gives a candidate; the earliest one that falls on the date wins.
+ */
 function localMidnightUtc(year: number, month: number, day: number, timeZone: string): number {
   const guess = Date.UTC(year, month - 1, day);
-  let instant = guess - zoneOffsetMs(guess, timeZone);
-  instant = guess - zoneOffsetMs(instant, timeZone);
-  return instant;
+  const key = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  const offsets = new Set([-86_400_000, 0, 86_400_000].map((shift) => zoneOffsetMs(guess + shift, timeZone)));
+  const onDate = [...offsets].map((offset) => guess - offset).filter((instant) => localDateKey(instant, timeZone) === key);
+  if (onDate.length > 0) return Math.min(...onDate);
+  const instant = guess - zoneOffsetMs(guess, timeZone);
+  return guess - zoneOffsetMs(instant, timeZone);
 }
 
 export interface BudgetDay {
