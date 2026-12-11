@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -231,7 +230,7 @@ export class HindsightRetainStateStore {
       }
       this.state = { retained: mergedRetained, failures: mergedFailures };
       mkdirSync(dirname(this.statePath), { recursive: true });
-      const tmp = `${this.statePath}.${process.pid}.${Date.now()}.${++this.saveSeq}.${randomBytes(4).toString("hex")}.tmp`;
+      const tmp = `${this.statePath}.${process.pid}.${Date.now()}.${++this.saveSeq}.${Math.random().toString(36).slice(2, 10)}.tmp`;
       writeFileSync(tmp, JSON.stringify(this.state, null, 2), "utf-8");
       renameSync(tmp, this.statePath);
       this.dirtyRetained.clear();
