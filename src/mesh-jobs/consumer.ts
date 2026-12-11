@@ -40,7 +40,7 @@ export interface IssueState { title: string; body: string; labels: string[]; aut
 /** Read-only GitHub access. GitHub is the evidence; the agent's own reply never is. */
 export interface GitHubReader {
   pullRequest(repo: string, n: number): Promise<{
-    headSha: string; state: "open" | "closed"; merged: boolean; title: string; body: string; author: string;
+    headSha: string; state: "open" | "closed"; merged: boolean; title: string; body: string; author: string; baseRef?: string;
   }>;
   diff(repo: string, n: number): Promise<string>;
   issue(repo: string, n: number): Promise<{ title: string; body: string; labels?: string[] }>;
@@ -110,7 +110,12 @@ export interface MeshJobConsumerOptions {
    * Prepares a read-only checkout of `repo` at `headSha` for one review turn (#725). Null means the turn gets no
    * tree and must review from the diff alone. The checkout is disposed by the consumer when the turn ends.
    */
-  prepareReviewTree?(input: { repo: string; headSha: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
+  prepareReviewTree?(input: { repo: string; headSha: string; baseRef?: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
+  /**
+   * Computes an optional untrusted code-map impact summary for a checked-out review tree (#278).
+   * Failure-soft: returning null or throwing omits impact from the prompt without failing the review.
+   */
+  reviewImpact?(input: { repo: string; pr: number; headSha: string; baseRef?: string; tree: string; signal?: AbortSignal }): Promise<string | null>;
   /**
    * Retains a completed review's verdict to Hindsight (#664). Optional: absent means nothing leaves the process.
    * It is failure-soft — a throw is logged without the review text and never changes the review's outcome — and it
@@ -464,7 +469,12 @@ export class MeshJobConsumer {
         }
         // The reviewer needs a readable copy of the code at exactly this head; without one it reviews the diff alone.
         try {
-          tree = (await this.options.prepareReviewTree?.({ repo, headSha, signal: lease.signal })) ?? null;
+          tree = (await this.options.prepareReviewTree?.({
+            repo,
+            headSha,
+            ...(pr.baseRef ? { baseRef: pr.baseRef } : {}),
+            signal: lease.signal,
+          })) ?? null;
           if (this.options.prepareReviewTree && !tree) {
             this.log("error", "mesh job review tree unavailable", { agent: worker.agent, claimId: claim.id, repo, error: "the checkout of the reviewed head could not be prepared" });
           }
@@ -482,11 +492,28 @@ export class MeshJobConsumer {
           this.log("info", "mesh job head is stale", { agent: worker.agent, claimId: claim.id, jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
           return failed("stale-head", { jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
         }
+        let impact: string | null = null;
+        if (tree && this.options.reviewImpact) {
+          try {
+            const baseRef = atDiff.baseRef ?? pr.baseRef;
+            impact = await untilAborted(lease.signal, this.options.reviewImpact({
+              repo,
+              pr: number,
+              headSha,
+              ...(baseRef ? { baseRef } : {}),
+              tree: tree.dir,
+              signal: lease.signal,
+            }));
+          } catch {
+            impact = null;
+          }
+        }
         const message = buildReviewMessage({
           agent: worker.agent, repo, pr: number, headSha, title: pr.title, author: pr.author,
           diff,
           intent: await untilAborted(lease.signal, this.linkedIntent(repo, pr.body)),
           readable: Boolean(tree),
+          ...(impact ? { impact } : {}),
         });
         // Ownership of the checkout passes to the helper, which removes it whichever way the turn ends; a tree left
         // unclaimed by an earlier return is removed by this block's own cleanup (#725).

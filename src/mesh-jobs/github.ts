@@ -7,17 +7,19 @@ export type GhRunner = (args: string[]) => Promise<string>;
 export function ghReader(run: GhRunner): GitHubReader {
   return {
     async pullRequest(repo, n) {
-      const pr = JSON.parse(await run(["pr", "view", String(n), "--repo", repo, "--json", "headRefOid,state,mergedAt,title,body,author"])) as {
-        headRefOid: string; state: unknown; mergedAt: unknown; title: string; body: string | null; author: { login: string };
+      const pr = JSON.parse(await run(["pr", "view", String(n), "--repo", repo, "--json", "headRefOid,baseRefName,state,mergedAt,title,body,author"])) as {
+        headRefOid: string; baseRefName?: unknown; state: unknown; mergedAt: unknown; title: string; body: string | null; author: { login: string };
       };
       if (!["OPEN", "CLOSED", "MERGED"].includes(String(pr.state)) ||
           !(pr.mergedAt === null || (typeof pr.mergedAt === "string" && pr.mergedAt.length > 0))) {
         throw new Error("GitHub pull request state or mergedAt is missing or invalid");
       }
+      const baseRef = typeof pr.baseRefName === "string" && pr.baseRefName.trim() ? pr.baseRefName.trim() : undefined;
       return {
         headSha: pr.headRefOid, state: pr.state === "OPEN" ? "open" : "closed",
         merged: pr.state === "MERGED" || pr.mergedAt !== null,
         title: pr.title, body: pr.body ?? "", author: pr.author.login,
+        ...(baseRef ? { baseRef } : {}),
       };
     },
     async diff(repo, n) {

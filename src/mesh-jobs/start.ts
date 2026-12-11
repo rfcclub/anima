@@ -4,7 +4,7 @@ import { loadMeshJobsConfig } from "./config";
 import { MeshJobConsumer, type ConsumerLog, type TurnRunner, type WorkJobHandler } from "./consumer";
 import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
-import { reviewPoster, reviewTreePreparer } from "./review-tree";
+import { createReviewerImpact, reviewPoster, reviewTreePreparer } from "./review-tree";
 import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
 import { reviewStdoutText } from "./review-text";
 import { reviewVerdictRetainer } from "./verdict-retain";
@@ -150,7 +150,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       log("error", "mesh job consumer needs mesh presence (ANIMA_MESH_PRESENCE=on) — off");
       return null;
     }
-    const makeConsumer = (work?: WorkJobHandler) => new MeshJobConsumer({
+    const makeConsumer = (work?: WorkJobHandler, denyReadRoots?: string[]) => new MeshJobConsumer({
       workers: config.workers.map((worker) => ({
         agent: worker.agent,
         // Read on every call: the credential changes when the agent rejoins.
@@ -162,6 +162,13 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       // A review reads the code at its head, and a review the agent wrote but never submitted is posted for it
       // through the agent's own App (#725). The body is passed through unchanged and never logged here.
       prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo)),
+      ...(config.work?.codeMap?.enabled ? {
+        reviewImpact: createReviewerImpact(config.work.codeMap, {
+          defaultBase: config.work.base,
+          ...(config.work.repoBases ? { repoBases: config.work.repoBases } : {}),
+          ...(denyReadRoots ? { denyReadRoots } : {}),
+        }),
+      } : {}),
       postReview: reviewPoster(),
       // A landed review's verdict also reaches her own Hindsight bank and the colony bank (#664), gated per agent
       // on `memory.hindsightBank`: a room that did not opt in makes no network call.
@@ -199,11 +206,13 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     void (async () => {
       let handler: WorkJobHandler | undefined;
       let reconcile: (() => Promise<void>) | undefined;
+      let denyReadRoots: string[] | undefined;
       // The consumer is built after the runtime (it needs the handler), but the reconciler needs the consumer's busy
       // set. The closure is only read on a reconcile tick, long after both exist, so the reference is safe.
       let consumerRef: MeshJobConsumer | null = null;
       try {
-        const { createProductionWorkRuntime } = await import("../work/production");
+        const { createProductionWorkRuntime, defaultDenyReadRoots } = await import("../work/production");
+        denyReadRoots = defaultDenyReadRoots();
         const runtime = await createProductionWorkRuntime({
           config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log,
           busyAgents: () => consumerRef?.busyAgents() ?? [],
@@ -220,7 +229,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       } catch {
         // The pipeline start below reports a bad config; the consumer keeps the default label.
       }
-      const consumer = makeConsumer(handler);
+      const consumer = makeConsumer(handler, denyReadRoots);
       consumerRef = consumer;
       timers.push(setInterval(() => { void consumer.tick(); }, config.intervalMs));
       if (reconcile) {

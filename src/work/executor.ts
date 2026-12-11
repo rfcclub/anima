@@ -22,6 +22,7 @@ import type { SessionExecutor, SessionResult, StopCause } from "./consumer";
 import { probeSandbox, probeWorkUnixSockets } from "./sandbox";
 import { createWorkTools } from "./tools";
 import type { WorkPluginsConfig } from "../plugins/runner";
+import type { FoveaConfig } from "./fovea";
 import { isDirty, prepareWorkspace, WorkspacePreparationStopped, type Workspace } from "./workspace";
 import type { WorkerAdapter, WorkerAdapterResult } from "./adapter";
 import type { WorkRecord, WorkStore } from "./store";
@@ -72,6 +73,8 @@ export interface ExecutorDeps {
   repairStore?: RepairStore;
   /** Optional opt-in sandboxed work plugins (rfcclub/anima#415). Off by default. */
   plugins?: WorkPluginsConfig;
+  /** Optional opt-in read-only code_map tool via configured fovea binary (rfcclub/anima#278). Off by default. */
+  codeMap?: FoveaConfig;
 }
 
 const PUBLISH_DEFINITION: ProviderToolDefinition = {
@@ -194,6 +197,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         root: ws.root, tree: ws.tree, tmp: ws.tmp, home: ws.home, denyReadRoots: deps.denyReadRoots ?? [],
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
         ...(deps.plugins ? { plugins: deps.plugins } : {}),
+        ...(deps.codeMap ? { codeMap: deps.codeMap } : {}),
       });
       const rawTools: RepairableHostTools = deps.publish
         ? {
@@ -242,7 +246,11 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         const agent = headlessAgent(identity, {
           identity,
           provider: { type: work.provider, model: work.model },
-          policy: { allowedRoots: [ws.root], readOnlyRoots: [], allowedTools: ["bash", "read", "write", "edit", "publish"] },
+          policy: {
+            allowedRoots: [ws.root],
+            readOnlyRoots: [],
+            allowedTools: ["bash", "read", "write", "edit", "publish", ...(deps.codeMap?.enabled ? ["code_map"] : [])],
+          },
           session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },
           boot: { gene: "", sessionContext: [] },
         }, ws.tree);

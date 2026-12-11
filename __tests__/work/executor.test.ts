@@ -782,4 +782,30 @@ sbx("loop handoff integration", () => {
     expect(JSON.stringify(p.requests[nextRequest]?.messages)).toContain(noteText);
     expect(JSON.stringify(p.requests[nextRequest]?.messages)).toMatch(/untrusted/i);
   });
+
+  test("codeMap on ExecutorDeps keeps code_map off by default and wires it when enabled (#278)", async () => {
+    const offProvider = provider([{ text: '<DONE reason="done" />' }]);
+    const { executor: offExec } = setup(offProvider);
+    await run(offExec);
+    expect(offProvider.requests[0]!.tools?.map((t) => t.name)).not.toContain("code_map");
+
+    const bin = join(dir, "fake-fovea-exec.sh");
+    writeFileSync(bin, "#!/bin/sh\nprintf 'EXEC_MAP:%s\\n' \"$*\"\n");
+    chmodSync(bin, 0o755);
+
+    work = store.createWork({ repo: "rfcclub/anima", issue: 99, approvedDigest: "e1e1e1e1e1e1", config: loadWorkConfig({}) }).work;
+    const onProvider = provider([
+      { text: "check map", tools: [call("cm-1", "code_map", { action: "sketch", tokens: 256 })] },
+      { text: '<DONE reason="mapped" />' },
+    ]);
+    const { executor: onExec } = setup(onProvider, {
+      codeMap: { enabled: true, binary: bin },
+    });
+    const res = await run(onExec);
+    expect(res.stopCause).toBe("done");
+    expect(onProvider.requests[0]!.tools?.map((t) => t.name)).toContain("code_map");
+    const toolReplies = JSON.stringify(onProvider.requests[1]!.messages);
+    expect(toolReplies).toContain("EXEC_MAP:sketch");
+    expect(toolReplies).toContain("[untrusted code-map output");
+  });
 });

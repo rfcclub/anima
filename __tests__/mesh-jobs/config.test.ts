@@ -327,4 +327,57 @@ describe("loadMeshJobsConfig", () => {
       expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.extraAuthors/);
     });
   });
+
+  describe("work.codeMap (#278)", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima",
+        enqueuer: "finn", base: "master",
+        reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }],
+        ...extra,
+      },
+    });
+
+    test("parses valid opt-in work.codeMap with ignorePaths and bounds", () => {
+      write(work({
+        codeMap: {
+          enabled: true,
+          binary: "/usr/local/bin/fovea",
+          timeoutMs: 8000,
+          maxMemoryMb: 256,
+          memoryPollMs: 50,
+          maxFilesHint: 4000,
+          maxOutputChars: 12000,
+          useDefaultIgnoreProfile: true,
+          ignorePaths: ["docs-site", "openspec/changes/"],
+        },
+      }));
+      const loaded = loadMeshJobsConfig(path)!.work!.codeMap!;
+      expect(loaded).toEqual({
+        enabled: true,
+        binary: "/usr/local/bin/fovea",
+        timeoutMs: 8000,
+        maxMemoryMb: 256,
+        memoryPollMs: 50,
+        maxFilesHint: 4000,
+        maxOutputChars: 12000,
+        useDefaultIgnoreProfile: true,
+        ignorePaths: ["docs-site", "openspec/changes"],
+      });
+    });
+
+    test.each([
+      ["missing enabled", { binary: "/usr/local/bin/fovea" }, /invalid work\.codeMap\.enabled/],
+      ["relative binary when enabled", { enabled: true, binary: "fovea" }, /invalid work\.codeMap\.binary/],
+      ["empty binary when enabled", { enabled: true, binary: "" }, /invalid work\.codeMap\.binary/],
+      ["unknown key", { enabled: false, bogus: 1 }, /invalid work\.codeMap\.bogus/],
+      ["out of bounds timeout", { enabled: false, timeoutMs: 10 }, /invalid work\.codeMap\.timeoutMs/],
+      ["unsafe ignorePath", { enabled: false, ignorePaths: ["../secret"] }, /invalid work\.codeMap\.ignorePaths/],
+      ["dotgit ignorePath", { enabled: false, ignorePaths: [".git/hooks"] }, /invalid work\.codeMap\.ignorePaths/],
+    ])("rejects %s", (_label, codeMap, pattern) => {
+      write(work({ codeMap }));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(pattern);
+    });
+  });
 });
