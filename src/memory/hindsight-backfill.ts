@@ -1,21 +1,22 @@
 import type { AgentMemoryEntry, AgentMemoryStore, MemoryScope } from "./contract";
 import type { HindsightLog } from "./hindsight-adapter";
-import { HindsightRetainStateStore, retainMemoryEntry } from "./hindsight-primary";
+import { HindsightRetainStateStore, MEMORY_SCOPES, retainMemoryEntry } from "./hindsight-primary";
 
 const PAGE_SIZE = 200;
 
 interface NeuronLike {
   id: string;
+  type?: string;
   content: string;
-  scope?: string;
-  tags?: string[];
-  confidence?: number;
-  source?: string;
+  scope?: string | null;
+  tags?: string[] | string | null;
+  confidence?: number | null;
+  source?: string | null;
   createdAt?: string;
   created_at?: string;
   updatedAt?: string;
   updated_at?: string;
-  metadata?: Record<string, unknown>;
+  metadata?: Record<string, unknown> | string | null;
 }
 
 interface ListableStore extends Partial<AgentMemoryStore> {
@@ -49,43 +50,90 @@ export interface BackfillHindsightReport {
   applied: boolean;
 }
 
+function parseTagsField(raw: NeuronLike["tags"]): string[] {
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.map(String);
+    } catch { /* ignore malformed tags JSON */ }
+  }
+  return [];
+}
+
+function parseMetadataField(raw: NeuronLike["metadata"]): Record<string, unknown> | undefined {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    } catch { /* ignore malformed metadata JSON */ }
+  }
+  return undefined;
+}
+
+function isHindsightSyncedRow(raw: NeuronLike, metadata?: Record<string, unknown>): boolean {
+  if (typeof raw.type === "string" && raw.type.toLowerCase() === "hindsight-sync") return true;
+  if (typeof raw.source === "string" && raw.source.toLowerCase().startsWith("hindsight")) return true;
+  if (typeof metadata?.hindsight_id === "string" && metadata.hindsight_id.length > 0) return true;
+  return false;
+}
+
+function resolveMemoryScope(raw: NeuronLike, metadata?: Record<string, unknown>): MemoryScope | null {
+  for (const candidate of [raw.scope, metadata?.scope, raw.type]) {
+    if (typeof candidate === "string" && MEMORY_SCOPES.has(candidate as MemoryScope)) {
+      return candidate as MemoryScope;
+    }
+  }
+  return null;
+}
+
 function normalizeEntry(raw: NeuronLike, fallbackAgent: string): AgentMemoryEntry | null {
   const id = typeof raw.id === "string" ? raw.id : String(raw.id ?? "");
   const content = typeof raw.content === "string" ? raw.content.trim() : "";
   if (!id || !content) return null;
+  const metadata = parseMetadataField(raw.metadata);
+  if (isHindsightSyncedRow(raw, metadata)) return null;
+  const scope = resolveMemoryScope(raw, metadata);
+  if (!scope) return null;
   const createdAt = raw.createdAt ?? raw.created_at ?? new Date().toISOString();
   const updatedAt = raw.updatedAt ?? raw.updated_at;
   return {
     id,
     content,
-    scope: (raw.scope ?? "fact") as MemoryScope,
-    tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
+    scope,
+    tags: parseTagsField(raw.tags),
     confidence: typeof raw.confidence === "number" && Number.isFinite(raw.confidence) ? raw.confidence : 0.8,
     source: typeof raw.source === "string" && raw.source ? raw.source : fallbackAgent,
     createdAt,
     ...(updatedAt ? { updatedAt } : {}),
-    ...(raw.metadata ? { metadata: raw.metadata } : {}),
+    ...(metadata ? { metadata } : {}),
   };
 }
 
 /**
- * Collects active memories from an agent's store (`AnimaEntityStore`, `DedicatedEpisodicStore`,
- * or any store exposing `listActiveEntries`).
+ * Collects active memory-bearing entries from an agent's store (`AnimaEntityStore`, `DedicatedEpisodicStore`,
+ * or any store exposing `listActiveEntries`), excluding `hindsight-sync`, hindsight-sourced, and non-memory neurons.
  */
 export async function collectActiveEntries(
   store: ListableStore,
   agent = "agent",
 ): Promise<AgentMemoryEntry[]> {
   if (typeof store.listActiveEntries === "function") {
-    return await store.listActiveEntries();
+    return (await store.listActiveEntries()).filter(
+      (entry) =>
+        Boolean(entry.id && entry.content.trim()) &&
+        !entry.source.toLowerCase().startsWith("hindsight") &&
+        MEMORY_SCOPES.has(entry.scope),
+    );
   }
 
   const out: AgentMemoryEntry[] = [];
   const seen = new Set<string>();
 
-  if (typeof store.listNeurons === "function") {
+  if (typeof store.listAll === "function") {
     for (let offset = 0; ; offset += PAGE_SIZE) {
-      const page = store.listNeurons(undefined, PAGE_SIZE, offset);
+      const page = store.listAll(undefined, PAGE_SIZE, offset) as NeuronLike[];
       for (const item of page) {
         const entry = normalizeEntry(item, agent);
         if (entry && !seen.has(entry.id)) {
@@ -98,9 +146,9 @@ export async function collectActiveEntries(
     return out;
   }
 
-  if (typeof store.listAll === "function") {
+  if (typeof store.listNeurons === "function") {
     for (let offset = 0; ; offset += PAGE_SIZE) {
-      const page = store.listAll(undefined, PAGE_SIZE, offset) as NeuronLike[];
+      const page = store.listNeurons(undefined, PAGE_SIZE, offset);
       for (const item of page) {
         const entry = normalizeEntry(item, agent);
         if (entry && !seen.has(entry.id)) {

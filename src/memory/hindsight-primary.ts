@@ -1,9 +1,30 @@
+import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { MemoryAdapter, MemoryEntry } from "./adapter";
-import type { AgentMemoryEntry, AgentMemoryStore, RecallOptions } from "./contract";
+import type { AgentMemoryEntry, AgentMemoryStore, MemoryScope, RecallOptions } from "./contract";
 import { HindsightRecallAdapter, type HindsightLog } from "./hindsight-adapter";
+
+export const MEMORY_SCOPES: ReadonlySet<MemoryScope> = new Set<MemoryScope>([
+  "episode",
+  "fact",
+  "observation",
+  "scent",
+  "preference",
+  "private",
+  "scar",
+  "decision",
+  "project",
+  "heartwood",
+  "growth_ring",
+  "canopy",
+  "identity",
+  "narrative",
+  "behavior",
+  "skill",
+  "relationship",
+]);
 
 const DEFAULT_CONFIG_PATH = join(homedir(), ".hindsight", "coding-agent.json");
 const DEFAULT_RETAIN_TIMEOUT_MS = 6_000;
@@ -125,6 +146,10 @@ function stateKey(bank: string, id: string): string {
  */
 export class HindsightRetainStateStore {
   private state: PersistedRetainState;
+  private saveSeq = 0;
+  private readonly dirtyRetained = new Map<string, { bank: string; retainedAt: string }>();
+  private readonly dirtyFailures = new Map<string, FailedRetainRecord>();
+  private readonly clearedFailures = new Set<string>();
 
   constructor(private readonly statePath?: string) {
     this.state = this.load();
@@ -136,8 +161,12 @@ export class HindsightRetainStateStore {
 
   markRetained(id: string, bank: string): void {
     const key = stateKey(bank, id);
-    this.state.retained[key] = { bank, retainedAt: new Date().toISOString() };
+    const entry = { bank, retainedAt: new Date().toISOString() };
+    this.state.retained[key] = entry;
     delete this.state.failures[key];
+    this.dirtyRetained.set(key, entry);
+    this.dirtyFailures.delete(key);
+    this.clearedFailures.add(key);
     this.save();
   }
 
@@ -153,6 +182,8 @@ export class HindsightRetainStateStore {
       entry,
     };
     this.state.failures[key] = record;
+    this.dirtyFailures.set(key, record);
+    this.clearedFailures.delete(key);
     this.save();
     return record;
   }
@@ -162,7 +193,10 @@ export class HindsightRetainStateStore {
   }
 
   clearFailure(id: string, bank: string): void {
-    delete this.state.failures[stateKey(bank, id)];
+    const key = stateKey(bank, id);
+    delete this.state.failures[key];
+    this.dirtyFailures.delete(key);
+    this.clearedFailures.add(key);
     this.save();
   }
 
@@ -182,10 +216,27 @@ export class HindsightRetainStateStore {
   private save(): void {
     if (!this.statePath) return;
     try {
+      const disk = this.load();
+      const mergedRetained: Record<string, { bank: string; retainedAt: string }> = {
+        ...disk.retained,
+        ...Object.fromEntries(this.dirtyRetained),
+      };
+      const mergedFailures: Record<string, FailedRetainRecord> = { ...disk.failures };
+      for (const key of this.clearedFailures) delete mergedFailures[key];
+      for (const key of Object.keys(mergedRetained)) delete mergedFailures[key];
+      for (const [key, record] of this.dirtyFailures) {
+        if (!Object.prototype.hasOwnProperty.call(mergedRetained, key)) {
+          mergedFailures[key] = record;
+        }
+      }
+      this.state = { retained: mergedRetained, failures: mergedFailures };
       mkdirSync(dirname(this.statePath), { recursive: true });
-      const tmp = `${this.statePath}.${process.pid}.${Date.now()}.tmp`;
+      const tmp = `${this.statePath}.${process.pid}.${Date.now()}.${++this.saveSeq}.${randomBytes(4).toString("hex")}.tmp`;
       writeFileSync(tmp, JSON.stringify(this.state, null, 2), "utf-8");
       renameSync(tmp, this.statePath);
+      this.dirtyRetained.clear();
+      this.dirtyFailures.clear();
+      this.clearedFailures.clear();
     } catch {
       // Persistence failure must never break a memory write or turn.
     }
@@ -254,10 +305,17 @@ export async function retainMemoryEntry(options: RetainMemoryOptions): Promise<R
           items: [
             {
               content,
-              context: "agent memory",
+              context: `agent memory:${options.entry.scope}`,
               document_id: memoryDocumentId(options.entry.id),
               timestamp: options.entry.createdAt,
               ...(options.entry.tags.length > 0 ? { tags: options.entry.tags } : {}),
+              metadata: {
+                ...(options.entry.metadata ?? {}),
+                memory_id: options.entry.id,
+                scope: options.entry.scope,
+                agent: options.agent,
+                source: options.entry.source,
+              },
             },
           ],
           mode: CONCLUSION_MODE,
@@ -299,15 +357,35 @@ export async function retainMemoryEntry(options: RetainMemoryOptions): Promise<R
   }
 }
 
+function resolveScopeFromEntry(entry: MemoryEntry): MemoryScope {
+  const meta = entry.metadata;
+  if (typeof meta?.scope === "string" && MEMORY_SCOPES.has(meta.scope as MemoryScope)) {
+    return meta.scope as MemoryScope;
+  }
+  if (typeof meta?.context === "string" && meta.context.startsWith("agent memory:")) {
+    const candidate = meta.context.slice("agent memory:".length).trim();
+    if (MEMORY_SCOPES.has(candidate as MemoryScope)) return candidate as MemoryScope;
+  }
+  if (typeof meta?.type === "string" && MEMORY_SCOPES.has(meta.type as MemoryScope)) {
+    return meta.type as MemoryScope;
+  }
+  if (MEMORY_SCOPES.has(entry.type as MemoryScope)) {
+    return entry.type as MemoryScope;
+  }
+  return "fact";
+}
+
 function toAgentMemoryEntry(entry: MemoryEntry, index: number): AgentMemoryEntry {
+  const tags = Array.isArray(entry.metadata?.tags) ? entry.metadata.tags.map(String) : [];
   return {
     id: entry.id ?? `hindsight-${index}`,
     content: entry.content,
-    scope: "fact",
-    tags: [],
+    scope: resolveScopeFromEntry(entry),
+    tags,
     confidence: 1,
     source: "hindsight",
     createdAt: entry.timestamp,
+    ...(entry.metadata ? { metadata: entry.metadata } : {}),
   };
 }
 
@@ -335,9 +413,18 @@ export function wrapStoreWithHindsightPrimary<T extends AgentMemoryStore>(
 
   const recall = async (query: string, recallOpts?: RecallOptions): Promise<AgentMemoryEntry[]> => {
     const topK = recallOpts?.topK ?? 5;
+    const requestedScopes = recallOpts?.scopes && recallOpts.scopes.length > 0 ? new Set(recallOpts.scopes) : undefined;
+    const fetchTopK = requestedScopes ? Math.max(topK * 2, 10) : topK;
     const hindsightLeg = recallAdapter
-      .recall(query, { topK })
-      .then((rows) => rows.map(toAgentMemoryEntry))
+      .recall(query, { topK: fetchTopK })
+      .then((rows) => {
+        let mapped = rows.map(toAgentMemoryEntry);
+        if (requestedScopes) mapped = mapped.filter((r) => requestedScopes.has(r.scope));
+        if (recallOpts?.minConfidence !== undefined && Number.isFinite(recallOpts.minConfidence)) {
+          mapped = mapped.filter((r) => r.confidence >= recallOpts.minConfidence!);
+        }
+        return mapped;
+      })
       .catch(() => [] as AgentMemoryEntry[]);
     const localRows = await inner.recall(query, recallOpts);
     const hindsightRows = await hindsightLeg;

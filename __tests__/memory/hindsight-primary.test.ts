@@ -576,4 +576,175 @@ memory:
     expect(wrapped.getNeuron(saved.id)?.content).toBe("Proxy check memory");
     expect(wrapped.listNeurons(undefined, 10, 0).some((n) => n.id === saved.id)).toBe(true);
   });
+
+  test("scoped recall filters Hindsight rows to requested scopes and preserves scope metadata on retain", async () => {
+    const dir = makeTempDir("anima-hp-scope-");
+    const configPath = writeHindsightConfig(dir);
+    const dbPath = join(dir, "dedicated.db");
+    const seed = new DedicatedEpisodicStore({ dbPath, agentName: "alpha" });
+    await seed.remember({ content: "Local decision about rollout", scope: "decision", tags: [], confidence: 0.9, source: "local" });
+    await seed.remember({ content: "Local fact about rollout", scope: "fact", tags: [], confidence: 0.9, source: "local" });
+    seed.close();
+
+    const retainBodies: Array<Record<string, unknown>> = [];
+    const fetchFn = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/memories/recall")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { id: "hs-fact", text: "Unscoped fact about rollout" },
+              { id: "hs-dec-meta", text: "Hindsight decision via metadata", metadata: { scope: "decision" } },
+              { id: "hs-dec-ctx", text: "Hindsight decision via context", context: "agent memory:decision" },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      retainBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(JSON.stringify({ success: true, items_count: 1, async: false }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const store = await createAgentMemoryStore(
+      makeRoomConfig({ agent: "alpha", dbPath, hindsightBank: "anima-alpha", hindsightPrimary: true }),
+      dir,
+      { configPath, statePath: join(dir, "scope-state.json"), fetchFn, log: () => {} },
+    );
+    cleanups.push(() => (store as unknown as DedicatedEpisodicStore).close());
+
+    // Scoped recall limited to "decision" must exclude the unscoped "fact" Hindsight row
+    const decisions = await store!.recall("rollout", { scopes: ["decision"], topK: 5 });
+    expect(decisions.map((r) => r.content)).toEqual([
+      "Hindsight decision via metadata",
+      "Hindsight decision via context",
+      "Local decision about rollout",
+    ]);
+    expect(decisions.every((r) => r.scope === "decision")).toBe(true);
+
+    // Retain preserves scope in metadata and context
+    const saved = await store!.remember({
+      content: "Architecture choice",
+      scope: "decision",
+      tags: ["arch"],
+      confidence: 0.9,
+      source: "agent-tool",
+    });
+    expect(retainBodies).toHaveLength(1);
+    const retainedItem = (retainBodies[0]!.items as Array<Record<string, unknown>>)[0]!;
+    expect(retainedItem.context).toBe("agent memory:decision");
+    expect((retainedItem.metadata as Record<string, unknown>).scope).toBe("decision");
+    expect((retainedItem.metadata as Record<string, unknown>).memory_id).toBe(saved.id);
+  });
+
+  test("backfill skips hindsight-sync, hindsight-sourced, and non-memory neurons in AnimaEntityStore", async () => {
+    const dir = makeTempDir("anima-hp-backfill-filter-");
+    const configPath = writeHindsightConfig(dir);
+    const entityStore = new AnimaEntityStore(join(dir, "entity.db"));
+    await entityStore.initialize();
+    cleanups.push(() => entityStore.close());
+
+    const activeFact = await entityStore.remember({ content: "Real active memory", scope: "fact", tags: ["keep"], confidence: 0.9, source: "agent-tool" });
+    entityStore.addNeuronRecord({
+      type: "hindsight-sync",
+      scope: "alpha",
+      content: "Synced from Hindsight bank",
+      tags: ["hindsight"],
+      source: 'hindsight-v2:["anima-alpha","hs-99"]',
+      confidence: 0.95,
+      metadata: { hindsight_id: "hs-99" },
+    });
+    entityStore.addNeuronRecord({
+      type: "fact",
+      scope: "fact",
+      content: "Legacy hindsight-sourced row",
+      tags: [],
+      source: "hindsight:legacy-1",
+      confidence: 0.9,
+      metadata: {},
+    });
+    entityStore.addNeuron("entity", "Non-memory entity node", { kind: "person" });
+    entityStore.addNeuron("scratch", "Scratchpad note", {});
+
+    const retainedDocIds: string[] = [];
+    const fetchFn = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { items?: Array<{ document_id?: string }> };
+      if (body.items?.[0]?.document_id) retainedDocIds.push(body.items[0].document_id);
+      return new Response(JSON.stringify({ success: true, items_count: 1, async: false }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const state = new HindsightRetainStateStore(join(dir, "filter-state.json"));
+    const report = await backfillHindsightMemories({
+      bank: "anima-alpha",
+      agent: "alpha",
+      store: entityStore,
+      stateStore: state,
+      apply: true,
+      configPath,
+      fetchFn,
+    });
+    expect(report.scanned).toBe(1);
+    expect(report.retained).toBe(1);
+    expect(retainedDocIds).toEqual([memoryDocumentId(activeFact.id)]);
+  });
+
+  test("HindsightRetainStateStore merges concurrent updates across two instances on the same file", () => {
+    const dir = makeTempDir("anima-hp-state-merge-");
+    const statePath = join(dir, "shared-retain-state.json");
+
+    const liveStore = new HindsightRetainStateStore(statePath);
+    const backfillStore = new HindsightRetainStateStore(statePath);
+
+    // Live agent records a failure, then backfill marks a different memory retained
+    const failedEntry: AgentMemoryEntry = {
+      id: "mem-live-fail",
+      content: "Live write during outage",
+      scope: "fact",
+      tags: [],
+      confidence: 0.9,
+      source: "agent-tool",
+      createdAt: "2026-12-11T00:00:00Z",
+    };
+    liveStore.recordFailure(failedEntry, "anima-alpha", "status-503");
+    backfillStore.markRetained("mem-backfill-1", "anima-alpha");
+
+    // A fresh reader sees BOTH the failure recorded by liveStore and the retained ID from backfillStore
+    const reloaded = new HindsightRetainStateStore(statePath);
+    expect(reloaded.isRetained("mem-backfill-1", "anima-alpha")).toBe(true);
+    const failures = reloaded.listFailures("anima-alpha");
+    expect(failures).toHaveLength(1);
+    expect(failures[0]!.id).toBe("mem-live-fail");
+    expect(failures[0]!.reason).toBe("status-503");
+  });
+
+  test("createAgentMemoryStore wraps shared/crossSessionBootstrap AnimaEntityStore when hindsightPrimary is true", async () => {
+    const dir = makeTempDir("anima-hp-colony-");
+    const configPath = writeHindsightConfig(dir);
+    const uniqueAgent = `alpha-test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let recallCalls = 0;
+    const fetchFn = (async (url: string | URL | Request) => {
+      if (String(url).endsWith("/memories/recall")) {
+        recallCalls++;
+        return new Response(
+          JSON.stringify({ results: [{ id: "hs-col-1", text: "Colony Hindsight hit" }] }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ success: true, items_count: 1, async: false }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const store = (await createAgentMemoryStore(
+      makeRoomConfig({ agent: uniqueAgent, hindsightBank: `anima-${uniqueAgent}`, hindsightPrimary: true }),
+      dir,
+      { configPath, statePath: join(dir, "colony-state.json"), fetchFn, log: () => {} },
+    )) as (AnimaEntityStore & HindsightPrimaryStoreExtras) | undefined;
+    expect(store).toBeDefined();
+    cleanups.push(() => {
+      store?.close();
+      rmSync(join(process.env.HOME ?? tmpdir(), ".anima", "agents", uniqueAgent), { recursive: true, force: true });
+    });
+
+    expect(store!.hindsightStateStore).toBeDefined();
+    const recalled = await store!.recall("colony", { topK: 2 });
+    expect(recallCalls).toBe(1);
+    expect(recalled[0]?.content).toBe("Colony Hindsight hit");
+  });
 });
