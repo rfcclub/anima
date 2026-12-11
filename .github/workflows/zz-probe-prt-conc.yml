@@ -1,0 +1,15 @@
+name: zz-probe-prt-conc
+# Temporary probe for the startup_failure of "Dismiss stale change requests". It only echoes; removed after the bisect.
+on:
+  pull_request_target:
+    types: [synchronize]
+concurrency:
+  group: probe-prt-conc-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Echo only
+        run: echo probe ok
