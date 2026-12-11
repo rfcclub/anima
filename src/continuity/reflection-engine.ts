@@ -23,6 +23,7 @@ import { getSharedNarrativeStore, type SharedNarrativeStore, type PlaceId } from
 import type { Provider, ProviderMessage, ProviderResponse } from "../providers/interface";
 import { ProviderRegistry } from "../providers/registry";
 import { ModeRouter } from "../providers/router";
+import type { BudgetGuard } from "../cost/budget";
 import type { ModeMap, ProviderConfig, ProviderDef } from "../config/types";
 import { JsonlGardenEventStore } from "../garden/event-store";
 import type { GardenEvent } from "../garden/events";
@@ -134,6 +135,11 @@ interface ReflectionEngineDeps {
    * grants remain here; only the speech storage/runner boundary moves. */
   sharedConversations?: Pick<SharedAutonomousConversationAdapter, "speakEncounter" | "speakMeeting">;
   /**
+   * Daily budget (anima #30): when the agent is over its cap with `onExceed: pause`, autonomous
+   * ticks are skipped. Direct chat does not go through the tick runner and keeps working.
+   */
+  budget?: { isPaused(agentId: string): boolean | Promise<boolean> };
+  /**
    * Broker-owned authority for an expensive reflection decision. In enforce
    * mode, raw inbox/knock state is observational only: it cannot start an LLM
    * call without this matching candidate and grant.
@@ -177,6 +183,8 @@ interface CreateReflectionProviderOptions {
   providersDir?: string;
   modeMap?: ModeMap;
   createProvider?: ReflectionProviderFactory;
+  /** Daily budget check read before each call (anima #30). */
+  budget?: { check: BudgetGuard["check"] };
 }
 
 // ── SoulCache ────────────────────────────────────────────────────────────────────
@@ -474,6 +482,10 @@ export class TickRunner {
     this.ticking = true;
     let claimedLeaseId: string | undefined;
     try {
+      if (this.deps.budget && await this.deps.budget.isPaused(this.agentId)) {
+        console.log(`[reflection] ${this.agentId}: tick skipped, daily budget cap reached (onExceed: pause)`);
+        return;
+      }
       const ctx = await this.orient();
 
       // castle-reflection-activation-wiring: in gate/enforce mode, claim this
@@ -1368,6 +1380,7 @@ export async function createReflectionProvider(
     providerConfig: agent.provider,
     createProvider: options.createProvider,
     meter: { path: "reflection" },
+    budget: options.budget,
   });
   const providerConfigs = [agent.provider, ...(agent.provider.fallback ?? [])];
   const sharedSafe = providerConfigs.every((config) => registry.get(config.type)?.sharedSafe === true);
@@ -1522,6 +1535,8 @@ export interface ReflectionSchedulerOptions {
    * each TickRunner claims its own executor="reflection" candidate per tick
    * instead of the previous permanently-empty static activation object.
    */
+  /** Daily budget guard (anima #30): pauses autonomous ticks and downgrades reflection calls per agent. */
+  budget?: BudgetGuard;
   activationLayer?: {
     store: { completeLease(leaseId: string, now: number): boolean };
     broker: {
@@ -1568,7 +1583,8 @@ export class ReflectionScheduler {
       if (!agent.reflectionEnabled) continue;
 
       const runner = new TickRunner(agent.name, agent, agentSessionConstructor, roomsDir, this.store, {
-        provider: createReflectionProvider(agent),
+        provider: createReflectionProvider(agent, { budget: options.budget }),
+        budget: options.budget,
         messenger,
         narrativeStore,
         eventStore,
@@ -1591,7 +1607,7 @@ export class ReflectionScheduler {
       resolveProvider: async (agentId) => {
         const agent = agentsByName.get(agentId);
         if (!agent) return null;
-        return createReflectionProvider(agent);
+        return createReflectionProvider(agent, { budget: options.budget });
       },
       store: narrativeStore,
       eventStore,

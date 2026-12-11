@@ -5,6 +5,8 @@ import { meterProvider, type MeterOptions } from "../cost/meter";
 import { OpenAIv1ChatProvider } from "./openai-v1-chat";
 import { OpenAIv1ResponseProvider } from "./openai-v1-response";
 import type { ProviderRegistry } from "./registry";
+import { cheapestCandidate, type BudgetDecision } from "../cost/budget";
+import type { ModelPrice } from "../cost/pricing";
 
 type ProviderFactory = (providerId: string, provider: ProviderDef) => Provider;
 
@@ -17,6 +19,13 @@ interface ModeRouterOptions {
   breaker?: CircuitBreaker;
   /** Where the leaf calls this router makes are recorded (injectable for testing). */
   meter?: MeterOptions;
+  /**
+   * Daily budget check (anima #30), read before each query that names an agent. When the agent is
+   * over its cap and its budget says `downgrade`, the query goes to the cheapest configured model.
+   */
+  budget?: { check(agentId: string): BudgetDecision | Promise<BudgetDecision> };
+  /** Price lookup used to rank models for a downgrade (injectable for testing). Default: the pricing table. */
+  priceOf?: (provider: string, model: string) => ModelPrice;
 }
 
 const FALLBACK_CODES = new Set(["RATE_LIMITED", "QUOTA_EXHAUSTED", "SERVER_ERROR", "TIMEOUT"]);
@@ -34,6 +43,8 @@ export class ModeRouter {
   private readonly breaker: CircuitBreaker;
   private readonly agentProviderConfig?: ProviderConfig;
   private readonly meterOptions?: MeterOptions;
+  private readonly budget?: ModeRouterOptions["budget"];
+  private readonly priceOf?: ModeRouterOptions["priceOf"];
 
   constructor(
     private readonly registry: ProviderRegistry,
@@ -45,6 +56,8 @@ export class ModeRouter {
     this.agentProviderConfig = options.providerConfig;
     this.breaker = options.breaker ?? new CircuitBreaker();
     this.meterOptions = options.meter;
+    this.budget = options.budget;
+    this.priceOf = options.priceOf;
   }
 
   resolve(mode: TaskMode): ModelRef[] {
@@ -77,12 +90,48 @@ export class ModeRouter {
     req.signal?.throwIfAborted();
     const chain = this.buildChain();
 
+    const downgrade = await this.budgetDowngrade(req, chain);
+    req.signal?.throwIfAborted();
+    if (downgrade) {
+      return this.queryModeMap(req, [downgrade]);
+    }
+
     // If agent has a fallback config, use that chain. Otherwise use modeMap resolution.
     if (chain.length > 0) {
       return this.queryChain(req, chain);
     }
 
-    return this.queryModeMap(req, mode);
+    return this.queryModeMap(req, this.resolve(mode));
+  }
+
+  /**
+   * The cheapest configured model when the requesting agent is over its daily cap with
+   * `onExceed: downgrade`; otherwise undefined and the query takes its usual route. Candidates are
+   * the agent's fallback chain and every model in the agent's and the colony's mode maps.
+   */
+  private async budgetDowngrade(req: ProviderRequest, chain: ChainEntry[]): Promise<ModelRef | undefined> {
+    if (!this.budget || !req.agent) return undefined;
+    const decision = await this.budget.check(req.agent);
+    if (decision.state !== "exceeded" || decision.action !== "downgrade") return undefined;
+
+    const refs = new Set<ModelRef>(chain.map((entry) => entry.ref));
+    for (const map of [this.agentModeMap, this.modeMap]) {
+      for (const list of Object.values(map ?? {})) for (const ref of list ?? []) refs.add(ref);
+    }
+    const candidates: Array<{ ref: ModelRef; provider: string; model: string }> = [];
+    for (const ref of refs) {
+      try {
+        const { provider, model } = this.registry.resolve(ref);
+        candidates.push({ ref, provider: provider.id, model: model.id });
+      } catch {
+        // A ref the registry cannot resolve is not a candidate.
+      }
+    }
+    const cheapest = cheapestCandidate(candidates, this.priceOf);
+    if (cheapest) {
+      console.log(`[budget] ${req.agent} is over its daily cap; routing to the cheapest model ${cheapest.ref}`);
+    }
+    return cheapest?.ref;
   }
 
   /** Query using the agent's fallback chain (retry + breaker). */
@@ -170,12 +219,12 @@ export class ModeRouter {
     throw new ProviderError(code, "router", `all providers exhausted. tried: ${trail}`);
   }
 
-  /** Existing modeMap-based query (backward compatible — agents without fallback). */
-  private async queryModeMap(req: ProviderRequest, mode: TaskMode): Promise<ProviderResponse> {
+  /** Existing modeMap-based query (backward compatible — agents without fallback), over the given refs. */
+  private async queryModeMap(req: ProviderRequest, refs: ModelRef[]): Promise<ProviderResponse> {
     const skippedProviders = new Set<string>();
     const providerErrors: { ref: string; code: string; message: string }[] = [];
 
-    for (const ref of this.resolve(mode)) {
+    for (const ref of refs) {
       req.signal?.throwIfAborted();
       const { provider, model } = this.registry.resolve(ref);
 

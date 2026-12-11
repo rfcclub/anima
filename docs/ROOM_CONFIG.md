@@ -207,6 +207,33 @@ cleared automatically. Town and CLI session databases are both checked when they
 
 ---
 
+## `budget` — Daily Spend Cap (optional)
+
+```yaml
+budget:
+  dailyUsd: 5           # cap for one operator-local day, in USD
+  warnAt: 0.8           # fraction of the cap that sends one notice per day (default 0.8)
+  onExceed: downgrade   # downgrade | pause (default pause)
+  timeZone: America/New_York   # whose midnight starts the day (default America/New_York)
+```
+
+Every field is optional in a room. A field the room leaves out comes from the colony default
+(see [Server Operations: Daily budget caps](SERVER_OPS.md#daily-budget-caps)); with no `dailyUsd`
+in either place the agent has no cap.
+
+- **`dailyUsd`** — The agent's estimated spend for the day is read from the cost ledger
+  (`~/.anima/cost.db`, priced with the same table as the `/cost` page) before each reflection and
+  expedition provider call.
+- **`warnAt`** — At this fraction of the cap the server logs a `budget warning` and sends one
+  notice for the agent per day.
+- **`onExceed`** — At the cap, `downgrade` routes the agent's reflection and expedition calls to
+  the cheapest model in its fallback chain and mode maps; `pause` skips the agent's autonomous reflection ticks while direct
+  chat with the owner keeps working.
+- **`timeZone`** — An IANA zone. The day runs from local midnight to the next local midnight, so a
+  daylight-saving day is 23 or 25 hours.
+
+---
+
 ## `boot` — Identity Files
 
 ```yaml

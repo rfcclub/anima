@@ -165,6 +165,29 @@ With direct output (development):
 bun start 2>&1 | tee anima.log
 ```
 
+## Daily budget caps
+
+Agents can have a daily spend cap (anima #30). The server reads the caps once at start, so a
+change needs a restart.
+
+- **Colony default:** `$ANIMA_HOME/budget.yaml` (default `~/.anima/budget.yaml`), or the file named
+  by `ANIMA_BUDGET_CONFIG`. It holds a `budget:` block with the same fields as a room's
+  [`budget` block](ROOM_CONFIG.md#budget--daily-spend-cap-optional); it applies to every agent
+  and a room's own block overrides it field by field.
+- **Per agent:** the `budget:` block in the room's `config.yaml`. An invalid block is logged as
+  `room budget ignored` and that agent falls back to the colony default.
+- **Notice:** at `warnAt`, and again at the cap if no notice was sent that day, the server sends
+  one Telegram message per agent per day to the chat in `ANIMA_BUDGET_NOTIFY_CHAT_ID` when a
+  Telegram gateway is running. Without it the warning is only logged.
+- **Actions at the cap:** `downgrade` sends the agent's reflection and expedition calls to its
+  cheapest configured model; `pause` skips its autonomous reflection ticks. Direct chat is not
+  paused.
+
+Log lines to watch: `budget guard enabled` at start, `budget state changed` on every change of an
+agent's state (`ok`, `warn`, `exceeded`) and on each new day, `budget warning`, and
+`[reflection] <agent>: tick skipped, daily budget cap reached`. If the ledger cannot be read the
+guard logs `budget spend could not be read` and treats the agent as within budget.
+
 ## Health Monitoring
 
 ### Health Endpoint

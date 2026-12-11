@@ -1,4 +1,5 @@
 import yaml from "js-yaml";
+import { BudgetConfigError, parseBudgetBlock, type BudgetOverrides } from "../cost/budget";
 
 export type ProviderType = string;
 export type PermissionMode = "plan" | "edit" | "auto";
@@ -199,6 +200,8 @@ export interface RoomConfig {
   reflection?: ReflectionConfig;
   continuity?: ContinuityConfig;
   cartridges?: CartridgesConfig;
+  /** Daily budget cap for this agent (anima #30); fields it leaves out come from the colony default. */
+  budget?: BudgetOverrides;
 }
 
 /** Phase 0 (`continuity-ports`): opt-in IncarnationPort.join() call site. Default off. */
@@ -316,6 +319,7 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
         }
       : undefined,
     mcp: isRecord(mcp) ? readMcpConfig(mcp, "mcp") : undefined,
+    budget: readBudget(parsed.budget),
     contextManagement: isRecord(parsed.contextManagement) ? readContextManagementConfig(parsed.contextManagement, "contextManagement") : undefined,
     reflection: isRecord(parsed.reflection)
       ? {
@@ -533,6 +537,15 @@ function requireStringArray(parent: Record<string, unknown>, path: string): stri
     throw new ConfigValidationError(`missing required field: ${path}`);
   }
   return value;
+}
+
+function readBudget(value: unknown): BudgetOverrides | undefined {
+  try {
+    return parseBudgetBlock(value, "budget");
+  } catch (error) {
+    if (error instanceof BudgetConfigError) throw new ConfigValidationError(error.message);
+    throw error;
+  }
 }
 
 function readEnforceMode(parent: Record<string, unknown>, path: string): PolicyEnforceMode {
