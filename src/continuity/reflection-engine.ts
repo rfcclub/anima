@@ -23,6 +23,8 @@ import { getSharedNarrativeStore, type SharedNarrativeStore, type PlaceId } from
 import type { Provider, ProviderMessage, ProviderResponse } from "../providers/interface";
 import { ProviderRegistry } from "../providers/registry";
 import { ModeRouter } from "../providers/router";
+import type { BudgetGuard } from "../cost/budget";
+import type { ModelPrice } from "../cost/pricing";
 import type { ModeMap, ProviderConfig, ProviderDef } from "../config/types";
 import { JsonlGardenEventStore } from "../garden/event-store";
 import type { GardenEvent } from "../garden/events";
@@ -134,6 +136,11 @@ interface ReflectionEngineDeps {
    * grants remain here; only the speech storage/runner boundary moves. */
   sharedConversations?: Pick<SharedAutonomousConversationAdapter, "speakEncounter" | "speakMeeting">;
   /**
+   * Daily budget (anima #30): when the agent is over its cap with `onExceed: request` or `pause`, autonomous
+   * ticks are skipped. Direct chat does not go through the tick runner and keeps working.
+   */
+  budget?: { isPaused(agentId: string): boolean | Promise<boolean> };
+  /**
    * Broker-owned authority for an expensive reflection decision. In enforce
    * mode, raw inbox/knock state is observational only: it cannot start an LLM
    * call without this matching candidate and grant.
@@ -173,10 +180,14 @@ type AuxiliaryExecutor = "encounter" | "meeting-utterance" | "meeting-summary";
 
 type ReflectionProviderFactory = (providerId: string, provider: ProviderDef) => Provider;
 
-interface CreateReflectionProviderOptions {
+export interface CreateReflectionProviderOptions {
   providersDir?: string;
   modeMap?: ModeMap;
   createProvider?: ReflectionProviderFactory;
+  /** Daily budget check read before each call (anima #30). */
+  budget?: { check: BudgetGuard["check"] };
+  /** Price lookup used to rank a budget downgrade (injectable for testing). Default: the pricing table. */
+  priceOf?: (provider: string, model: string) => ModelPrice;
 }
 
 // ── SoulCache ────────────────────────────────────────────────────────────────────
@@ -474,6 +485,10 @@ export class TickRunner {
     this.ticking = true;
     let claimedLeaseId: string | undefined;
     try {
+      if (this.deps.budget && await this.deps.budget.isPaused(this.agentId)) {
+        console.log(`[reflection] ${this.agentId}: tick skipped, daily budget cap reached`);
+        return;
+      }
       const ctx = await this.orient();
 
       // castle-reflection-activation-wiring: in gate/enforce mode, claim this
@@ -1368,6 +1383,8 @@ export async function createReflectionProvider(
     providerConfig: agent.provider,
     createProvider: options.createProvider,
     meter: { path: "reflection" },
+    budget: options.budget,
+    priceOf: options.priceOf,
   });
   const providerConfigs = [agent.provider, ...(agent.provider.fallback ?? [])];
   const sharedSafe = providerConfigs.every((config) => registry.get(config.type)?.sharedSafe === true);
@@ -1522,6 +1539,8 @@ export interface ReflectionSchedulerOptions {
    * each TickRunner claims its own executor="reflection" candidate per tick
    * instead of the previous permanently-empty static activation object.
    */
+  /** Daily budget guard (anima #30): stops autonomous model calls at an agent's cap unless it may downgrade. */
+  budget?: BudgetGuard;
   activationLayer?: {
     store: { completeLease(leaseId: string, now: number): boolean };
     broker: {
@@ -1562,13 +1581,14 @@ export class ReflectionScheduler {
     // same canonical DB and safe runner as UI speech, while the scheduler's
     // activation grants/cadence stay exactly where they were.
     const sharedConversations = Bun.env.ANIMA_SHARED_CONVERSATIONS === "1"
-      ? createSharedAutonomousAdapter(agents, narrativeStore, roomsDir)
+      ? createSharedAutonomousAdapter(agents, narrativeStore, roomsDir, options.budget)
       : undefined;
     for (const agent of agents) {
       if (!agent.reflectionEnabled) continue;
 
       const runner = new TickRunner(agent.name, agent, agentSessionConstructor, roomsDir, this.store, {
-        provider: createReflectionProvider(agent),
+        provider: createReflectionProvider(agent, { budget: options.budget }),
+        budget: options.budget,
         messenger,
         narrativeStore,
         eventStore,
@@ -1591,7 +1611,7 @@ export class ReflectionScheduler {
       resolveProvider: async (agentId) => {
         const agent = agentsByName.get(agentId);
         if (!agent) return null;
-        return createReflectionProvider(agent);
+        return createReflectionProvider(agent, { budget: options.budget });
       },
       store: narrativeStore,
       eventStore,
@@ -1705,10 +1725,23 @@ export class ReflectionScheduler {
   }
 }
 
+/**
+ * The per-agent providers the opt-in shared meeting/encounter path speaks through. They are built
+ * like the reflection providers, budget guard included, so a budget downgrade there stays inside the
+ * agent's own route and the route's shared-safe flag covers every model it can select.
+ */
+export function createSharedAutonomousProviders(
+  agents: Array<Pick<AgentConfig, "name" | "provider">>,
+  options: CreateReflectionProviderOptions = {},
+): Map<string, Promise<Provider | null>> {
+  return new Map(agents.map((agent) => [agent.name, createReflectionProvider(agent, options)]));
+}
+
 function createSharedAutonomousAdapter(
   agents: AgentConfig[],
   narrativeStore: SharedNarrativeStore,
   roomsDir: string,
+  budget?: BudgetGuard,
 ): SharedAutonomousConversationAdapter {
   const dbPath = process.env.ANIMA_SESSIONS_DB
     ?? join(Bun.env.ANIMA_UI_STATE_DIR ?? join(process.env.HOME ?? "~", ".anima"), "sessions.db");
@@ -1720,7 +1753,7 @@ function createSharedAutonomousAdapter(
     narrativeStore,
     listColonyAgentIds: () => knownAgentIds,
   });
-  const providers = new Map(agents.map((agent) => [agent.name, createReflectionProvider(agent)]));
+  const providers = createSharedAutonomousProviders(agents, { budget });
   return new SharedAutonomousAdapter({
     sessionStore,
     conversationService: service,
