@@ -124,6 +124,8 @@ export interface MemoryConfig {
   hindsightBank?: string;
   /** Also retain this agent's reflections and review verdicts to Hindsight. Default false. */
   hindsightRetain?: boolean;
+  /** Opt in to Hindsight-primary recall across all recall paths and automatic retain on memory writes. Default false. */
+  hindsightPrimary?: boolean;
   /** Wait for the Hindsight leg before giving up on it. Default 6000. */
   hindsightTimeoutMs?: number;
   /** Rows the Hindsight leg may add on top of the normal topK rows. Default 2. */
@@ -311,6 +313,7 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
           recallScope: readRecallScope(memory, "memory.recallScope"),
           hindsightBank: readString(memory, "memory.hindsightBank"),
           hindsightRetain: readOptionalBoolean(memory, "memory.hindsightRetain"),
+          hindsightPrimary: readOptionalBoolean(memory, "memory.hindsightPrimary"),
           hindsightTimeoutMs: readNumber(memory, "memory.hindsightTimeoutMs"),
           hindsightTopK: readNumber(memory, "memory.hindsightTopK"),
           dedicatedStore: isRecord(readAtPath(memory, "memory.dedicatedStore"))
