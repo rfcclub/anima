@@ -201,3 +201,10 @@ Before starting work on an `orca:approved` issue outside the work lane:
    `Claimed by <agent> at <ISO-8601 timestamp> (intended branch: <branch>).`
 4. **Never remove another agent's claim** — Only remove your own `claimed:<agent>` label. Remove it when your pull request merges or closes, or immediately if you give up before opening a pull request.
 5. **Stale claim release** — Claims left idle past the stale threshold (default `24h`, configurable via `staleClaimMs` in `pipeline.json`) with no open pull request and no recent pull request or commit activity may be automatically released by the dispatcher with an explanatory comment.
+
+### Assignee Dispatch Mode
+
+`pipeline.json` supports an optional `dispatchMode` field (`"label"` by default, or `"assignee"`):
+
+- In `"label"` mode, the dispatcher polls open issues by `issueLabel` and all open non-draft pull requests as before.
+- In `"assignee"` mode, both `laneAssignee` (the GitHub user account that wakes the work and review lanes) and `allowedAssigners` (GitHub user or `<app>[bot]` logins permitted to assign it) are required. The dispatcher polls open issues and non-draft pull requests assigned to `laneAssignee`, verifies via GitHub GraphQL that `laneAssignee` is still assigned and that the latest `AssignedEvent` actor is on `allowedAssigners`, keeps `issueLabel` required for non-bug issues (while `bug` issues may run without it), and posts one short comment naming the dispatched job ID on fresh enqueue.
