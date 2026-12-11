@@ -1,0 +1,26 @@
+name: zz-probe-env
+# Temporary bisect probe: keeps the env expressions and the run block of the real workflow.
+on:
+  pull_request:
+    types: [synchronize]
+permissions:
+  pull-requests: write
+concurrency:
+  group: probe-env-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  dismiss:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Same env block as the real workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Nothing is called here; only the expressions and the block scalar are exercised.
+          echo "$REPO $PR $HEAD_SHA $BASE_SHA"
