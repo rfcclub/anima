@@ -21,6 +21,7 @@ import { assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 import type { SessionExecutor, SessionResult, StopCause } from "./consumer";
 import { probeSandbox, probeWorkUnixSockets } from "./sandbox";
 import { createWorkTools } from "./tools";
+import { programConfigFromEnv, type ProgramConfig } from "../codemode/program";
 import { isDirty, prepareWorkspace, WorkspacePreparationStopped, type Workspace } from "./workspace";
 import type { WorkerAdapter, WorkerAdapterResult } from "./adapter";
 import type { WorkRecord, WorkStore } from "./store";
@@ -69,6 +70,8 @@ export interface ExecutorDeps {
   silentToolRepairs?: boolean;
   /** Optional repair store override (for tests or custom storage root). */
   repairStore?: RepairStore;
+  /** Optional opt-in program tool (anima #901): one model-written script on psychoscript, off unless enabled. */
+  program?: ProgramConfig;
 }
 
 const PUBLISH_DEFINITION: ProviderToolDefinition = {
@@ -190,6 +193,12 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
       const workTools = createWorkTools({
         root: ws.root, tree: ws.tree, tmp: ws.tmp, home: ws.home, denyReadRoots: deps.denyReadRoots ?? [],
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
+        ...(() => { const program = deps.program ?? programConfigFromEnv(deps.parentEnv ?? process.env); return program ? { program } : {}; })(),
+        logLine: (line) => deps.log?.("info", line, { workId: work.workId }),
+        programStep: (inner) => {
+          const step = deps.store.beginStep({ workId: work.workId, sessionId: session.sessionId, seq: 0, kind: "tool", toolName: inner.name });
+          return () => deps.store.endStep(step, "completed");
+        },
       });
       const rawTools: RepairableHostTools = deps.publish
         ? {
