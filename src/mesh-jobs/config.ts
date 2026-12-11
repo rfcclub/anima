@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { loadWorkConfig, type BudgetConfig, type WorkCaps } from "../work/config";
+import { normalizeSafeRelativePath, type FoveaConfig } from "../work/fovea";
 
 /** One ANIMA agent. It works as its mesh ID, with the credential of its current enrollment (rfcclub/anima#103). */
 export interface MeshJobsWorker {
@@ -34,6 +35,8 @@ export interface MeshJobsWorkConfig {
   hostPublish: boolean;
   /** Opt-in silent tool-argument repairs per work profile (rfcclub/anima#277). Off by default. */
   silentToolRepairs?: boolean;
+  /** Opt-in sandboxed fovea code-map configuration (rfcclub/anima#278). Off by default. */
+  codeMap?: FoveaConfig;
   /** Optional limits for new works; omitted limits use the work defaults. */
   caps?: Partial<WorkCaps>;
   /** The budget granted to each agent (rfcclub/anima#776); omitted values use the work defaults. */
@@ -174,7 +177,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "budget", "externalAdapter", "hostPublish", "silentToolRepairs", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "budget", "externalAdapter", "hostPublish", "silentToolRepairs", "codeMap", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -367,9 +370,10 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
 
   const silentToolRepairs = raw.silentToolRepairs === undefined ? false : raw.silentToolRepairs;
   if (typeof silentToolRepairs !== "boolean") fail("silentToolRepairs");
+  const codeMap = raw.codeMap === undefined ? undefined : parseCodeMap(raw.codeMap);
   const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}),
+    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}),
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl, staleChangeRequestMs,
     ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
     ...(budgetOwnerMeshId ? { budgetOwnerMeshId } : {}),
@@ -379,5 +383,58 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
     releaseBackoffMs: ms("releaseBackoffMs", 30_000, 5_000),
     reconcileIntervalMs: ms("reconcileIntervalMs", 60_000, 10_000),
     perToolCallMs: ms("perToolCallMs", 120_000, 1_000, 600_000),
+  };
+}
+
+const CODE_MAP_KEYS = new Set(["enabled", "binary", "timeoutMs", "maxMemoryMb", "memoryPollMs", "maxFilesHint", "maxOutputChars", "ignorePaths", "useDefaultIgnoreProfile"]);
+
+function parseCodeMap(value: unknown): FoveaConfig {
+  const fail = (sub?: string): never => {
+    throw new Error(sub ? `mesh jobs config: invalid work.codeMap.${sub}` : "mesh jobs config: invalid work.codeMap");
+  };
+  if (typeof value !== "object" || value === null || Array.isArray(value)) fail();
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw)) if (!CODE_MAP_KEYS.has(key)) fail(key);
+  if (typeof raw.enabled !== "boolean") fail("enabled");
+  const enabled = raw.enabled as boolean;
+  const rawBin = raw.binary === undefined ? "" : raw.binary;
+  if (typeof rawBin !== "string" || /[\0\r\n]/.test(rawBin)) fail("binary");
+  const binary = rawBin as string;
+  if (enabled && (!binary || !binary.startsWith("/"))) fail("binary");
+  if (!enabled && binary && !binary.startsWith("/")) fail("binary");
+
+  const intOpt = (field: string, min: number, max: number): number | undefined => {
+    if (raw[field] === undefined) return undefined;
+    const n = raw[field];
+    if (typeof n !== "number" || !Number.isInteger(n) || n < min || n > max) fail(field);
+    return n as number;
+  };
+  const timeoutMs = intOpt("timeoutMs", 100, 60_000);
+  const maxMemoryMb = intOpt("maxMemoryMb", 32, 4_096);
+  const memoryPollMs = intOpt("memoryPollMs", 25, 500);
+  const maxFilesHint = intOpt("maxFilesHint", 100, 50_000);
+  const maxOutputChars = intOpt("maxOutputChars", 256, 60_000);
+  if (raw.useDefaultIgnoreProfile !== undefined && typeof raw.useDefaultIgnoreProfile !== "boolean") {
+    fail("useDefaultIgnoreProfile");
+  }
+  const useDefaultIgnoreProfile = raw.useDefaultIgnoreProfile as boolean | undefined;
+  let ignorePaths: string[] | undefined;
+  if (raw.ignorePaths !== undefined) {
+    if (!Array.isArray(raw.ignorePaths) || raw.ignorePaths.length > 50) fail("ignorePaths");
+    ignorePaths = (raw.ignorePaths as unknown[]).map((entry) => {
+      const normalized = normalizeSafeRelativePath(entry);
+      return normalized ?? fail("ignorePaths");
+    });
+  }
+  return {
+    enabled,
+    binary,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(maxMemoryMb !== undefined ? { maxMemoryMb } : {}),
+    ...(memoryPollMs !== undefined ? { memoryPollMs } : {}),
+    ...(maxFilesHint !== undefined ? { maxFilesHint } : {}),
+    ...(maxOutputChars !== undefined ? { maxOutputChars } : {}),
+    ...(useDefaultIgnoreProfile !== undefined ? { useDefaultIgnoreProfile } : {}),
+    ...(ignorePaths !== undefined ? { ignorePaths } : {}),
   };
 }

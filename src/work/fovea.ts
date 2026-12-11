@@ -10,8 +10,8 @@
  * `FOVEA_MAX_FILES` is an advisory hint.
  */
 
-import { accessSync, constants, lstatSync, statSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import type { ProviderToolDefinition } from "../providers/interface";
 import { sandboxCommand, sanitizedEnv, SANDBOX_BINARY } from "./sandbox";
 import { spawnSession, type SessionHandle, type StopResult } from "./supervisor";
@@ -30,7 +30,18 @@ export interface FoveaConfig {
   /** Advisory `FOVEA_MAX_FILES` hint; honoured only if the binary reads it. */
   maxFilesHint?: number;
   maxOutputChars?: number;
+  /** Repo-relative paths omitted from a temporary symlink-mirror view for `sketch` and `focus`. */
+  ignorePaths?: string[];
+  /** When true, applies `DEFAULT_FOVEA_IGNORE_PATHS` (in addition to any configured `ignorePaths`). */
+  useDefaultIgnoreProfile?: boolean;
 }
+
+/** Default repository paths omitted when `useDefaultIgnoreProfile` is enabled (#278). */
+export const DEFAULT_FOVEA_IGNORE_PATHS: readonly string[] = [
+  "openspec/changes",
+  "node_modules",
+  ".harness",
+];
 
 export interface FoveaRequest {
   action: FoveaAction;
@@ -124,6 +135,77 @@ function validateTmpDir(tmp: string): string | null {
     return "Error: code_map tmp directory is unavailable";
   }
   return null;
+}
+
+function validateTreeDir(tree: string): string | null {
+  try {
+    if (!statSync(tree).isDirectory()) return "Error: code_map tree directory is unavailable";
+  } catch {
+    return "Error: code_map tree directory is unavailable";
+  }
+  return null;
+}
+
+/** Validate and normalize one repo-relative ignore path (returns null on unsafe/traversal/empty values). */
+export function normalizeSafeRelativePath(entry: unknown): string | null {
+  if (typeof entry !== "string" || /[\0\r\n]/.test(entry)) return null;
+  const normalized = entry.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!normalized || normalized.startsWith("/")) return null;
+  const parts = normalized.split("/");
+  if (parts.some((p) => !p || p === "." || p === "..") || parts[0] === ".git") return null;
+  return normalized;
+}
+
+function normalizeIgnorePaths(config: FoveaConfig): { paths: string[][] } | { error: string } {
+  const raw = [
+    ...(config.useDefaultIgnoreProfile ? DEFAULT_FOVEA_IGNORE_PATHS : []),
+    ...(config.ignorePaths ?? []),
+  ];
+  const seen = new Set<string>();
+  const parsed: string[][] = [];
+  for (const entry of raw) {
+    const normalized = normalizeSafeRelativePath(entry);
+    if (!normalized) {
+      return { error: "Error: code_map ignorePaths entries must be safe relative paths" };
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      parsed.push(normalized.split("/"));
+    }
+  }
+  return { paths: parsed };
+}
+
+function mirrorWithoutIgnored(srcDir: string, dstDir: string, prefix: string[], ignoreParts: string[][]): void {
+  const relevant = ignoreParts.filter(
+    (parts) => parts.length > prefix.length && prefix.every((seg, i) => parts[i] === seg),
+  );
+  const exactDrops = new Set(relevant.filter((parts) => parts.length === prefix.length + 1).map((parts) => parts[prefix.length]!));
+  const descendSet = new Set(relevant.filter((parts) => parts.length > prefix.length + 1).map((parts) => parts[prefix.length]!));
+
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    if (exactDrops.has(entry.name)) continue;
+    const srcPath = join(srcDir, entry.name);
+    const dstPath = join(dstDir, entry.name);
+    // Never traverse symlinks along ignore prefixes so mirror construction stays strictly inside `tree`.
+    if (descendSet.has(entry.name) && entry.isDirectory()) {
+      mkdirSync(dstPath, { mode: 0o700 });
+      mirrorWithoutIgnored(srcPath, dstPath, [...prefix, entry.name], relevant);
+    } else {
+      symlinkSync(srcPath, dstPath);
+    }
+  }
+}
+
+function createIgnoreMirror(tree: string, tmp: string, ignoreParts: string[][]): string {
+  const viewDir = mkdtempSync(join(tmp, "fovea-view-"));
+  try {
+    mirrorWithoutIgnored(tree, viewDir, [], ignoreParts);
+    return viewDir;
+  } catch (err) {
+    try { rmSync(viewDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 function buildCliArgv(binary: string, tree: string, req: FoveaRequest): { argv: string[]; tokens: number } | { error: string } {
@@ -267,8 +349,28 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
   if (binErr) return binErr;
   const tmpErr = validateTmpDir(opts.tmp);
   if (tmpErr) return tmpErr;
-  const built = buildCliArgv(opts.config.binary, opts.tree, req);
-  if ("error" in built) return built.error;
+  const treeErr = validateTreeDir(opts.tree);
+  if (treeErr) return treeErr;
+  const parsedIgnore = normalizeIgnorePaths(opts.config);
+  if ("error" in parsedIgnore) return parsedIgnore.error;
+
+  // Apply the symlink mirror only for directory-walking modes; `impact` runs git diff on the real worktree.
+  let viewDir: string | null = null;
+  if (parsedIgnore.paths.length > 0 && req.action !== "impact") {
+    try {
+      viewDir = createIgnoreMirror(opts.tree, opts.tmp, parsedIgnore.paths);
+    } catch (err) {
+      return `Error: code_map ignore view failed: ${sanitizeErrorReason(err)}`;
+    }
+  }
+  const targetTree = viewDir ?? opts.tree;
+  const built = buildCliArgv(opts.config.binary, targetTree, req);
+  if ("error" in built) {
+    if (viewDir) {
+      try { rmSync(viewDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    return built.error;
+  }
 
   const maxMemoryMb = clampInt(opts.config.maxMemoryMb, DEFAULT_MEMORY_MB, 32, 4_096);
   const memoryPollMs = clampInt(opts.config.memoryPollMs, DEFAULT_MEMORY_POLL_MS, 25, 500);
@@ -412,5 +514,8 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
     clearInterval(memTimer);
     opts.signal?.removeEventListener("abort", onAbort);
     if (!state.keepHandleActive) opts.onHandleDone?.(handle);
+    if (viewDir) {
+      try { rmSync(viewDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
   }
 }

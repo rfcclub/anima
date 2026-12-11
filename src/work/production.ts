@@ -287,6 +287,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     perToolCallMs: config.perToolCallMs,
     parentEnv: process.env,
     ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
+    ...(config.codeMap ? { codeMap: config.codeMap } : {}),
     ...(adapter ? { adapter: {
       kind: adapter.kind,
       run: async (input) => {
