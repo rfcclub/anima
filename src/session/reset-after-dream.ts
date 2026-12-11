@@ -34,6 +34,9 @@ export async function resetAfterDream(options: ResetAfterDreamOptions): Promise<
   const now = options.now ?? (() => Date.now());
   const total: ResetIdleSessionsResult = { reset: [], skipped: [], failed: [], handoffMissing: [] };
 
+  const enabledAgents = new Set<string>();
+  const idleMsByAgent = new Map<string, number>();
+
   for (const agent of agents) {
     let config: RoomConfig | undefined;
     try {
@@ -43,21 +46,29 @@ export async function resetAfterDream(options: ResetAfterDreamOptions): Promise<
       continue;
     }
     if (!config) continue;
-    const result = await resetIdleSessions({
-      store,
-      additionalStores: options.additionalStores,
-      agents: [agent],
-      idleMs: config.session.resetIdleMs ?? DEFAULT_RESET_IDLE_MS,
-      shouldReset: () => config!.session.resetAfterDream !== false,
-      handoff,
-      onEnd,
-      now,
-      log,
-    });
-    total.reset.push(...result.reset);
-    total.skipped.push(...result.skipped);
-    total.failed.push(...result.failed);
-    total.handoffMissing.push(...result.handoffMissing);
+    idleMsByAgent.set(agent, config.session.resetIdleMs ?? DEFAULT_RESET_IDLE_MS);
+    if (config.session.resetAfterDream !== false) {
+      enabledAgents.add(agent);
+    }
   }
+
+  if (enabledAgents.size === 0) return total;
+
+  const result = await resetIdleSessions({
+    store,
+    additionalStores: options.additionalStores,
+    agents,
+    idleMs: DEFAULT_RESET_IDLE_MS,
+    idleMsByAgent,
+    shouldReset: (agent) => enabledAgents.has(agent),
+    handoff,
+    onEnd,
+    now,
+    log,
+  });
+  total.reset.push(...result.reset);
+  total.skipped.push(...result.skipped);
+  total.failed.push(...result.failed);
+  total.handoffMissing.push(...result.handoffMissing);
   return total;
 }

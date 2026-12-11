@@ -1,10 +1,13 @@
 import type { MemoryConfig } from "../config/types";
 import type { MemoryAdapter, MemoryEntry, RecallOptions } from "./adapter";
 import { HindsightRecallAdapter, type HindsightLog } from "./hindsight-adapter";
+import { mergePrimaryFirst } from "./hindsight-primary";
 
 export interface HybridOptions {
-  /** Rows the extra leg may add on top of the base rows. Default 2. */
+  /** Rows the extra leg may add on top of the base rows in local-first mode. Default 2. */
   extraSlots?: number;
+  /** Recall ordering: "local-first" (default) or "extra-first" (Hindsight-primary). */
+  mode?: "local-first" | "extra-first";
   /** Called after each merge so a pilot can count what Hindsight actually contributed. */
   onMerge?: (info: { baseRows: number; extraRows: number; keptExtra: number }) => void;
 }
@@ -34,11 +37,20 @@ export class HybridMemoryAdapter implements MemoryAdapter {
   }
 
   async recall(query: string, opts?: RecallOptions): Promise<MemoryEntry[]> {
+    const topK = opts?.topK ?? 5;
+    if (this.options.mode === "extra-first") {
+      const extraLeg = this.extra.recall(query, { ...opts, topK }).catch(() => [] as MemoryEntry[]);
+      const baseRows = await this.base.recall(query, opts);
+      const extraRows = await extraLeg;
+      const { merged, keptPrimary } = mergePrimaryFirst(extraRows, baseRows, topK);
+      this.options.onMerge?.({ baseRows: baseRows.length, extraRows: extraRows.length, keptExtra: keptPrimary });
+      return merged;
+    }
+
     const extraLeg = this.extra.recall(query, { ...opts, topK: this.extraSlots }).catch(() => [] as MemoryEntry[]);
     const baseRows = await this.base.recall(query, opts);
     const extraRows = await extraLeg;
 
-    const topK = opts?.topK ?? 5;
     const seen = new Set<string>();
     const merged: MemoryEntry[] = [];
     for (const row of baseRows) {
@@ -80,6 +92,7 @@ export function withHindsight(
     }),
     {
       extraSlots: memory.hindsightTopK,
+      mode: memory.hindsightPrimary === true ? "extra-first" : "local-first",
       onMerge: (m) => log("info", "hindsight_recall_merged", { agent: agentName, bank: memory.hindsightBank, ...m }),
     },
   );

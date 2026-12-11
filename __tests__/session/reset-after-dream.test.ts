@@ -183,4 +183,76 @@ describe("resetAfterDream", () => {
     expect(result.failed).toEqual([{ agent: "bruno", error: "bad yaml" }]);
     expect(result.reset.map((entry) => entry.agent)).toEqual(["eli"]);
   });
+
+  test("shared ambient session skips when any participating agent opts out", async () => {
+    const store = makeStore();
+    const shared = store.createSharedConversation({
+      kind: "ambient",
+      placeId: "plaza",
+      visibility: "colony",
+      readerIds: ["bruno", "eli"],
+    });
+    store.appendSharedUtterance({
+      conversationId: shared.sessionId,
+      speakerId: "bruno",
+      role: "assistant",
+      content: "shared talk",
+      utteranceKey: "utt-dream-opt",
+      requestId: "req-dream-opt",
+      source: "ui",
+    });
+    const brunoUi = store.createSession("bruno", "ui");
+    store.appendTurn(brunoUi.id, "user", "private talk");
+
+    const result = await resetAfterDream({
+      store,
+      agents: ["bruno", "eli"],
+      readConfig: async (agent) => roomConfig(agent === "eli" ? "  resetAfterDream: false" : ""),
+      now: LATER,
+      onEnd: async () => {},
+    });
+
+    expect(result.reset).toEqual([{ agent: "bruno", sessionId: brunoUi.id }]);
+    expect(result.skipped).toContainEqual({ agent: "bruno", sessionId: shared.sessionId });
+    expect(store.getSession(brunoUi.id)?.ended).toBeTruthy();
+    expect(store.getSession(shared.sessionId)?.ended).toBeNull();
+    expect(store.getSharedConversation(shared.sessionId)?.closedAt).toBeNull();
+    store.close();
+  });
+
+  test("shared ambient session respects the longest participant resetIdleMs", async () => {
+    const store = makeStore();
+    const shared = store.createSharedConversation({
+      kind: "ambient",
+      placeId: "plaza",
+      visibility: "colony",
+      readerIds: ["bruno", "eli"],
+    });
+    store.appendSharedUtterance({
+      conversationId: shared.sessionId,
+      speakerId: "bruno",
+      role: "assistant",
+      content: "shared talk",
+      utteranceKey: "utt-dream-max",
+      requestId: "req-dream-max",
+      source: "ui",
+    });
+    const brunoUi = store.createSession("bruno", "ui");
+    store.appendTurn(brunoUi.id, "user", "private talk");
+
+    const result = await resetAfterDream({
+      store,
+      agents: ["bruno", "eli"],
+      readConfig: async (agent) =>
+        roomConfig(agent === "bruno" ? "  resetIdleMs: 1000" : "  resetIdleMs: 86400000"),
+      now: LATER,
+      onEnd: async () => {},
+    });
+
+    expect(result.reset).toEqual([{ agent: "bruno", sessionId: brunoUi.id }]);
+    expect(result.skipped).toContainEqual({ agent: "bruno", sessionId: shared.sessionId });
+    expect(store.getSession(brunoUi.id)?.ended).toBeTruthy();
+    expect(store.getSharedConversation(shared.sessionId)?.closedAt).toBeNull();
+    store.close();
+  });
 });
