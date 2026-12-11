@@ -987,9 +987,20 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
     const { AgentSession } = await import("./agents/session");
     const reflectionAgents = await loadReflectionAgents(roomsDir());
     const activationLayer = getOrCreateActivationLayer({ activationMode, roomsDir: roomsDir(), log }) ?? undefined;
+    // Daily budget caps (anima #30): read once at start; no `dailyUsd` anywhere means no guard.
+    const { createBudgetGuard } = await import("./cost/budget");
+    const budgetChatId = Bun.env.ANIMA_BUDGET_NOTIFY_CHAT_ID;
+    const budget = await createBudgetGuard({
+      roomsDir: roomsDir(),
+      log: (level, msg, fields) => log(level, msg, fields ?? {}),
+      notify: telegramGateway && budgetChatId
+        ? async (text) => { await telegramGateway?.sendMessage(budgetChatId, text); }
+        : undefined,
+    });
+    if (budget) log("info", "budget guard enabled", {});
     reflectionScheduler = new ReflectionScheduler();
     reflectionScheduler.start(reflectionAgents, AgentSession, roomsDir(), {
-      activationMode, activationLayer,
+      activationMode, activationLayer, budget,
       sendMessage: (fromAgent, targetAgent, content) => reflectionSend?.(fromAgent, targetAgent, content) ?? Promise.resolve(),
     });
     // start() installs the pulse-anima dispatcher and its interval timer
