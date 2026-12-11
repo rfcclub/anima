@@ -21,12 +21,22 @@ if [ -z "$stale" ]; then
   exit 0
 fi
 
+# The head was read before the reviews were listed, so a push in between would make a review on the new head look stale.
+# Read the head again right before each dismissal and stop if it moved: the CI run for the new head decides next.
 failed=0
 while read -r id login sha; do
   [ -n "$id" ] || continue
   if [ "${DRY_RUN:-}" = "1" ]; then
     echo "would dismiss review $id by $login (left on $sha)"
     continue
+  fi
+  if ! now=$(gh api "repos/${REPO}/pulls/${PR}" --jq .head.sha 2>&1); then
+    echo "could not re-read the head of ${REPO}#${PR}; not dismissing: $now" >&2
+    exit 1
+  fi
+  if [ "$now" != "$HEAD_SHA" ]; then
+    echo "the head of ${REPO}#${PR} moved from ${HEAD_SHA:0:9} to ${now:0:9} while reviews were selected; stopping so the run for the new head decides"
+    exit 0
   fi
   # One review failing must not skip the rest. A review someone already dismissed by hand answers 422: skip it, anything else fails the job at the end.
   if err=$(gh api -X PUT "repos/${REPO}/pulls/${PR}/reviews/${id}/dismissals" \
