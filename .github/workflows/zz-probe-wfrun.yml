@@ -1,0 +1,15 @@
+name: zz-probe-wfrun
+# Temporary probe: can a workflow_run workflow start in this repository? Echo only; removed after the check.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  pull-requests: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Echo only
+        run: echo probe ok
