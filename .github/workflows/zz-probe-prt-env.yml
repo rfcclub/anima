@@ -1,0 +1,18 @@
+name: zz-probe-prt-env
+# Temporary probe for the startup_failure of "Dismiss stale change requests". It only echoes; removed after the bisect.
+on:
+  pull_request_target:
+    types: [synchronize]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Echo only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: echo probe ok
