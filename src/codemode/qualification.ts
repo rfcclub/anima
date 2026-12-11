@@ -21,7 +21,11 @@ import { Host, Runtime } from "psychoscript";
 /** The version these results were measured on. Moving the pin means re-running the suite and updating this. */
 export const QUALIFIED_VERSION = "0.16.1";
 
-/** The Bun release psychoscript needs, and the one the repository pins. */
+/**
+ * The Bun release psychoscript needs. The repository's `.bun-version` (used by CI and the build server) is newer
+ * than this; `.tool-versions` and some docs still name 1.3.x, which cannot run these tests, so a developer on
+ * 1.3.x sees the toolchain test fail on purpose.
+ */
 export const MIN_BUN = [1, 4, 0] as const;
 
 export const GUEST_LIMITS = { timeoutMs: 1_500, maxOutputBytes: 10_000 } as const;

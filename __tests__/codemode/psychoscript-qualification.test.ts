@@ -193,7 +193,9 @@ describe("known limits (accepted, pinned so a change is noticed)", () => {
     // Measured: the host engine gives up on its own after about a second and answers false. The deadline does not
     // interrupt a single match, so this asserts a generous bound on the host's own cut-off, not on timeoutMs.
     expect(elapsed).toBeLessThan(10_000);
-    expect(result.ok === true || (result.ok === false && result.error.kind === "TimeoutExceeded")).toBe(true);
+    // Pin the measured outcome (the engine answers false), so a change in how the host ends this match is noticed
+    // rather than accepted as one of two outcomes.
+    expect(result).toMatchObject({ ok: true, value: false });
   });
 
   test("the result is cut at maxOutputBytes and console output is bounded", async () => {
