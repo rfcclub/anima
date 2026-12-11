@@ -453,6 +453,20 @@ export class SessionStore {
     return row ? this.mapSharedConversation(row) : null;
   }
 
+  /** List all open shared ambient conversations paired with their underlying session records. */
+  getOpenSharedAmbientSessions(): Array<{ session: SessionRecord; conversation: SharedConversationRecord }> {
+    const rows = this.db.query(`
+      SELECT s.*, sc.*
+      FROM shared_conversations sc JOIN sessions s ON s.id = sc.session_id
+      WHERE sc.kind = 'ambient' AND sc.closed_at IS NULL AND s.ended IS NULL
+      ORDER BY s.started DESC, s.rowid DESC
+    `).all() as Record<string, unknown>[];
+    return rows.map((row) => ({
+      session: this.mapSession(row),
+      conversation: this.mapSharedConversation(row),
+    }));
+  }
+
   appendSharedUtterance(input: AppendSharedUtteranceInput): SharedUtteranceRecord {
     if (!input.speakerId || !input.content || !input.utteranceKey || !input.requestId) throw new Error("shared utterance requires speaker, content, key and request");
     return this.transaction(() => {
@@ -592,15 +606,16 @@ export class SessionStore {
   }
 
   /** Snapshot the latest stored activity in one SQLite read. */
-  sessionActivity(id: string): { lastTurnId: number; lastVisibleTs: string | null; foregroundVersion: number; foregroundCount: number; oldestForegroundStartedAt: string | null } {
+  sessionActivity(id: string): { lastTurnId: number; lastVisibleTs: string | null; foregroundVersion: number; foregroundCount: number; oldestForegroundStartedAt: string | null; activeSharedCount: number } {
     const row = this.db.query(`
       SELECT (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = sessions.id) AS lastTurnId,
         (SELECT ts FROM turns WHERE session_id = sessions.id AND deleted = 0 ORDER BY id DESC LIMIT 1) AS lastVisibleTs,
         foreground_version AS foregroundVersion,
         (SELECT COUNT(*) FROM session_foreground_turns WHERE session_id = sessions.id) AS foregroundCount,
-        (SELECT MIN(started_at) FROM session_foreground_turns WHERE session_id = sessions.id) AS oldestForegroundStartedAt
+        (SELECT MIN(started_at) FROM session_foreground_turns WHERE session_id = sessions.id) AS oldestForegroundStartedAt,
+        (SELECT COUNT(*) FROM shared_requests WHERE conversation_id = sessions.id AND status = 'running') AS activeSharedCount
       FROM sessions WHERE id = ?
-    `).get(id) as { lastTurnId: number; lastVisibleTs: string | null; foregroundVersion: number; foregroundCount: number; oldestForegroundStartedAt: string | null } | undefined;
+    `).get(id) as { lastTurnId: number; lastVisibleTs: string | null; foregroundVersion: number; foregroundCount: number; oldestForegroundStartedAt: string | null; activeSharedCount: number } | undefined;
     if (!row) throw new Error("session not found");
     return row;
   }
@@ -615,6 +630,28 @@ export class SessionStore {
         AND NOT EXISTS (SELECT 1 FROM session_foreground_turns WHERE session_id = sessions.id)
     `, [new Date().toISOString(), id, lastTurnId, foregroundVersion]);
     return Number(result.changes) === 1;
+  }
+
+  /** Atomically close an ambient shared conversation only if idle and unchanged since the activity snapshot. */
+  closeSharedConversationIfUnchanged(id: string, lastTurnId: number, foregroundVersion: number): boolean {
+    return this.transaction(() => {
+      const now = new Date().toISOString();
+      const result = this.db.run(`
+        UPDATE sessions SET ended = ?
+        WHERE id = ? AND ended IS NULL
+          AND (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = sessions.id) = ?
+          AND foreground_version = ?
+          AND NOT EXISTS (SELECT 1 FROM session_foreground_turns WHERE session_id = sessions.id)
+          AND NOT EXISTS (SELECT 1 FROM shared_requests WHERE conversation_id = sessions.id AND status = 'running')
+          AND EXISTS (SELECT 1 FROM shared_conversations WHERE session_id = sessions.id AND kind = 'ambient' AND closed_at IS NULL)
+      `, [now, id, lastTurnId, foregroundVersion]);
+      if (Number(result.changes) !== 1) return false;
+      this.db.run(
+        "UPDATE shared_conversations SET closed_at = ? WHERE session_id = ? AND closed_at IS NULL",
+        [now, id],
+      );
+      return true;
+    });
   }
 
   appendTurn(sessionId: string, role: "user" | "assistant", content: string, branchId: number | null = null): TurnRecord {

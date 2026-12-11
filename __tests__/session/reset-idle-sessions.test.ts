@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionStore } from "../../src/memory/session-store";
 import { SessionManager } from "../../src/session/manager";
+import { ConversationService } from "../../src/conversation/service";
 import { resetIdleSessions, isResettableChannel, DEFAULT_RESET_IDLE_MS } from "../../src/session/reset-idle-sessions";
 
 function makeStore() {
@@ -269,9 +270,229 @@ describe("resetIdleSessions", () => {
   test("channel and threshold defaults", () => {
     expect(isResettableChannel("talk")).toBe(true);
     expect(isResettableChannel("ui")).toBe(true);
-    expect(isResettableChannel("ambient:plaza")).toBe(false);
+    expect(isResettableChannel("ambient:plaza")).toBe(true);
     expect(isResettableChannel("mesh")).toBe(false);
     expect(isResettableChannel("review")).toBe(false);
     expect(DEFAULT_RESET_IDLE_MS).toBe(30 * 60 * 1000);
+  });
+
+  test("resets idle private ambient:* sessions through handoff and onEnd", async () => {
+    const store = makeStore();
+    const ambient = store.createSession("bruno", "ambient:garden");
+    store.appendTurn(ambient.id, "user", "garden note");
+    const calls: string[] = [];
+
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno"],
+      now: LATER,
+      handoff: async (agent, session) => { calls.push(`handoff:${agent}:${session.id}`); return true; },
+      onEnd: async (id, agent) => { calls.push(`end:${agent}:${id}`); },
+    });
+
+    expect(calls).toEqual([`handoff:bruno:${ambient.id}`, `end:bruno:${ambient.id}`]);
+    expect(result.reset).toEqual([{ agent: "bruno", sessionId: ambient.id }]);
+    expect(store.getSession(ambient.id)?.ended).toBeTruthy();
+    store.close();
+  });
+
+  test("resets idle shared ambient:* sessions atomically and opens a fresh non-inherited epoch next", async () => {
+    const store = makeStore();
+    const service = new ConversationService({
+      store,
+      operatorId: "operator",
+      resolvePlace: (placeId) => ({ placeId, visibility: "colony", occupants: ["bruno", "eli"] }),
+      isKnownColonyPrincipal: (id) => id === "bruno" || id === "eli",
+      listKnownColonyPrincipals: () => ["bruno", "eli"],
+    });
+    const { conversation } = service.getOrCreateAmbientForSpeech("plaza");
+    store.appendSharedUtterance({
+      conversationId: conversation.sessionId,
+      speakerId: "bruno",
+      role: "assistant",
+      content: "shared plaza greeting",
+      utteranceKey: "utt-shared-1",
+      requestId: "req-shared-1",
+      source: "ui",
+    });
+    const privateUi = store.createSession("bruno", "ui");
+    store.appendTurn(privateUi.id, "user", "private hello");
+
+    const handoffBatches: Record<string, string[]> = {};
+    const endedCalls: string[] = [];
+
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno", "eli"],
+      now: LATER,
+      handoff: async (agent, session, batch) => {
+        handoffBatches[agent] = (batch?.sessions ?? [session]).map((item) => item.id).sort();
+        return true;
+      },
+      onEnd: async (id, agent) => {
+        endedCalls.push(`${agent}:${id}`);
+      },
+    });
+
+    expect(handoffBatches.bruno).toEqual([privateUi.id, conversation.sessionId].sort());
+    expect(handoffBatches.eli).toEqual([conversation.sessionId]);
+    expect(endedCalls.sort()).toEqual([
+      `bruno:${privateUi.id}`,
+      `bruno:${conversation.sessionId}`,
+      `eli:${conversation.sessionId}`,
+    ].sort());
+    expect(result.reset).toContainEqual({ agent: "bruno", sessionId: privateUi.id });
+    expect(result.reset).toContainEqual({ agent: "bruno", sessionId: conversation.sessionId });
+    expect(store.getSession(conversation.sessionId)?.ended).toBeTruthy();
+    expect(store.getSharedConversation(conversation.sessionId)?.closedAt).toBeTruthy();
+
+    const reopened = service.getOrCreateAmbientForSpeech("plaza");
+    expect(reopened.conversation.sessionId).not.toBe(conversation.sessionId);
+    expect(reopened.conversation.inheritedFromConversationId).toBeNull();
+    store.close();
+  });
+
+  test("running shared_requests blocks resetting a shared ambient session", async () => {
+    const store = makeStore();
+    const conv = store.createSharedConversation({
+      kind: "ambient",
+      placeId: "plaza",
+      visibility: "colony",
+      readerIds: ["bruno", "eli"],
+    });
+    store.appendSharedUtterance({
+      conversationId: conv.sessionId,
+      speakerId: "bruno",
+      role: "assistant",
+      content: "older turn",
+      utteranceKey: "utt-req-1",
+      requestId: "req-req-1",
+      source: "ui",
+    });
+    store.beginSharedRequest({
+      requestKey: "req-running",
+      conversationId: conv.sessionId,
+      inputHash: "hash-running",
+    });
+
+    let handoffRan = false;
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno", "eli"],
+      now: LATER,
+      handoff: async () => { handoffRan = true; return true; },
+      onEnd: async () => {},
+    });
+
+    expect(handoffRan).toBe(false);
+    expect(result.reset).toEqual([]);
+    expect(result.skipped).toContainEqual({ agent: "bruno", sessionId: conv.sessionId });
+    expect(store.getSession(conv.sessionId)?.ended).toBeNull();
+    expect(store.getSharedConversation(conv.sessionId)?.closedAt).toBeNull();
+    store.close();
+  });
+
+  test("concurrent shared utterance during handoff prevents closing the shared ambient session", async () => {
+    const store = makeStore();
+    const conv = store.createSharedConversation({
+      kind: "ambient",
+      placeId: "plaza",
+      visibility: "colony",
+      readerIds: ["bruno", "eli"],
+    });
+    store.appendSharedUtterance({
+      conversationId: conv.sessionId,
+      speakerId: "bruno",
+      role: "assistant",
+      content: "initial turn",
+      utteranceKey: "utt-race-1",
+      requestId: "req-race-1",
+      source: "ui",
+    });
+
+    let summarized = false;
+    let injected = false;
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno", "eli"],
+      now: LATER,
+      handoff: async () => {
+        if (!injected) {
+          injected = true;
+          store.appendSharedUtterance({
+            conversationId: conv.sessionId,
+            speakerId: "eli",
+            role: "assistant",
+            content: "new plaza speech",
+            utteranceKey: "utt-race-2",
+            requestId: "req-race-2",
+            source: "ui",
+          });
+        }
+        return true;
+      },
+      onEnd: async () => { summarized = true; },
+    });
+
+    expect(summarized).toBe(false);
+    expect(result.reset).toEqual([]);
+    expect(result.skipped).toContainEqual({ agent: "bruno", sessionId: conv.sessionId });
+    expect(store.getSession(conv.sessionId)?.ended).toBeNull();
+    expect(store.getSharedConversation(conv.sessionId)?.closedAt).toBeNull();
+    store.close();
+  });
+
+  test("shared ambient reset enforces participant opt-out and per-participant idle thresholds", async () => {
+    const store = makeStore();
+    const optedOut = store.createSharedConversation({
+      kind: "ambient",
+      placeId: "plaza",
+      visibility: "colony",
+      readerIds: ["bruno", "eli"],
+    });
+    store.appendSharedUtterance({
+      conversationId: optedOut.sessionId,
+      speakerId: "bruno",
+      role: "assistant",
+      content: "hello",
+      utteranceKey: "utt-opt-1",
+      requestId: "req-opt-1",
+      source: "ui",
+    });
+
+    const optOutResult = await resetIdleSessions({
+      store,
+      agents: ["bruno", "eli"],
+      now: LATER,
+      shouldReset: (agent) => agent !== "eli",
+      onEnd: async () => {},
+    });
+    expect(optOutResult.reset).toEqual([]);
+    expect(optOutResult.skipped).toContainEqual({ agent: "bruno", sessionId: optedOut.sessionId });
+    expect(store.getSharedConversation(optedOut.sessionId)?.closedAt).toBeNull();
+
+    // Longer participant threshold blocks premature reset.
+    const blockedByMax = await resetIdleSessions({
+      store,
+      agents: ["bruno", "eli"],
+      now: LATER,
+      idleMsByAgent: new Map([["bruno", 1000], ["eli", 24 * 60 * 60 * 1000]]),
+      onEnd: async () => {},
+    });
+    expect(blockedByMax.reset).toEqual([]);
+    expect(store.getSharedConversation(optedOut.sessionId)?.closedAt).toBeNull();
+
+    // Custom shorter thresholds on all participants are honored (not clamped to default idleMs).
+    const shortBoth = await resetIdleSessions({
+      store,
+      agents: ["bruno", "eli"],
+      now: () => Date.now() + 60_000,
+      idleMs: 24 * 60 * 60 * 1000,
+      idleMsByAgent: new Map([["bruno", 1000], ["eli", 1000]]),
+      onEnd: async () => {},
+    });
+    expect(shortBoth.reset).toEqual([{ agent: "bruno", sessionId: optedOut.sessionId }]);
+    expect(store.getSharedConversation(optedOut.sessionId)?.closedAt).toBeTruthy();
+    store.close();
   });
 });
