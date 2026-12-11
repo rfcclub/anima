@@ -4,7 +4,7 @@ import { loadMeshJobsConfig } from "./config";
 import { MeshJobConsumer, type ConsumerLog, type TurnRunner, type WorkJobHandler } from "./consumer";
 import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
-import { reviewPoster, reviewTreePreparer } from "./review-tree";
+import { createReviewerImpact, reviewPoster, reviewTreePreparer } from "./review-tree";
 import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
 import { reviewStdoutText } from "./review-text";
 import { reviewVerdictRetainer } from "./verdict-retain";
@@ -162,6 +162,12 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       // A review reads the code at its head, and a review the agent wrote but never submitted is posted for it
       // through the agent's own App (#725). The body is passed through unchanged and never logged here.
       prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo)),
+      ...(config.work?.codeMap?.enabled ? {
+        reviewImpact: createReviewerImpact(config.work.codeMap, {
+          defaultBase: config.work.base,
+          ...(config.work.repoBases ? { repoBases: config.work.repoBases } : {}),
+        }),
+      } : {}),
       postReview: reviewPoster(),
       // A landed review's verdict also reaches her own Hindsight bank and the colony bank (#664), gated per agent
       // on `memory.hindsightBank`: a room that did not opt in makes no network call.

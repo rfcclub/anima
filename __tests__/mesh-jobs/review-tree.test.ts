@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gitPrivileges, reviewPoster, reviewTreePreparer } from "../../src/mesh-jobs/review-tree";
+import { createReviewerImpact, gitPrivileges, reviewPoster, reviewTreePreparer } from "../../src/mesh-jobs/review-tree";
 
 let dir: string;
 let source: string;
@@ -92,4 +92,42 @@ describe("reviewPoster (#725)", () => {
     await expect(post({ agent: "jade", repo: "rfcclub/anima", pr: 719, headSha: head, event: "APPROVE", body: "Reviewer: jade\nAPPROVE" }))
       .rejects.toThrow("four-eyes");
   });
+});
+
+describe("createReviewerImpact (#278)", () => {
+  test("prepares baseRef, runs sandboxed fovea impact with origin/<baseRef>, and fails soft on errors", async () => {
+    const prepare = reviewTreePreparer(() => source);
+    const tree = await prepare({ repo: "rfcclub/anima", headSha: head, baseRef: "main" });
+    expect(tree).not.toBeNull();
+    const fxRoot = mkdtempSync(join(tmpdir(), "rev-impact-bin-"));
+    const bin = join(fxRoot, "fake-fovea.sh");
+    writeFileSync(bin, "#!/bin/sh\nprintf 'IMPACT:%s\\n' \"$*\"\n");
+    chmodSync(bin, 0o755);
+    const noSbx = join(fxRoot, "no-sbx.sh");
+    writeFileSync(noSbx, "#!/bin/sh\nshift 2\nexec \"$@\"\n");
+    chmodSync(noSbx, 0o755);
+    try {
+      expect(git(tree!.dir, ["rev-parse", "--verify", "origin/main"])).toBe(head);
+
+      const impact = createReviewerImpact(
+        { enabled: true, binary: bin },
+        { defaultBase: "master", sandboxBinary: noSbx, denyReadRoots: [] },
+      );
+      const out = await impact({ repo: "rfcclub/anima", pr: 719, headSha: head, baseRef: "main", tree: tree!.dir });
+      expect(out).toContain("[untrusted code-map output");
+      expect(out).toContain("--base origin/main");
+
+      const off = createReviewerImpact({ enabled: false, binary: bin }, { defaultBase: "main", sandboxBinary: noSbx });
+      expect(await off({ repo: "rfcclub/anima", pr: 719, headSha: head, tree: tree!.dir })).toBeNull();
+
+      const failing = createReviewerImpact(
+        { enabled: true, binary: "/nonexistent/fovea" },
+        { defaultBase: "main", sandboxBinary: noSbx, denyReadRoots: [] },
+      );
+      expect(await failing({ repo: "rfcclub/anima", pr: 719, headSha: head, tree: tree!.dir })).toBeNull();
+    } finally {
+      tree!.dispose();
+      rmSync(fxRoot, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

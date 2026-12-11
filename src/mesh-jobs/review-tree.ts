@@ -5,14 +5,17 @@
  * Both use only mechanisms the agent already has: git against the same clone source a work uses, and the review
  * action of the agent's own GitHub App, so authorship and the evidence check are unchanged.
  */
-import { chownSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chownSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleGithubTool } from "../tools/github-app";
+import { runFovea, type FoveaConfig } from "../work/fovea";
+import { defaultDenyReadRoots } from "../work/sandbox";
 import type { ReviewEvent } from "./consumer";
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const SAFE_BRANCH_REF = /^[A-Za-z0-9._/-]{1,128}$/;
 /** Stop a repository's own configuration from naming a program for Git to run, as the work workspace does. */
 const NEUTRAL = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"];
 
@@ -65,8 +68,8 @@ export interface ReviewTree {
  * The clone source is the work loop's `cloneUrl` (an https URL or a local path), so no new credential or network
  * path is introduced. The turn may only read it: the CLI adds it to `readOnlyRoots` and blocks writes.
  */
-export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: { repo: string; headSha: string; signal?: AbortSignal }) => Promise<ReviewTree | null> {
-  return async ({ repo, headSha, signal }) => {
+export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: { repo: string; headSha: string; baseRef?: string; signal?: AbortSignal }) => Promise<ReviewTree | null> {
+  return async ({ repo, headSha, baseRef, signal }) => {
     if (!REPO.test(repo) || !FULL_SHA.test(headSha)) return null;
     let root: string;
     try {
@@ -99,6 +102,10 @@ export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: 
       if (!(await git(dir, home, ["checkout", "-q", "--detach", headSha], signal)).ok) return giveUp();
       // The reviewer must read the reviewed revision or nothing: a tree at another commit would be worse than none.
       if ((await git(dir, home, ["rev-parse", "HEAD"], signal)).out !== headSha) return giveUp();
+      // Best-effort base ref fetch so code-map `impact` has a local comparison target when opted in (#278).
+      if (baseRef && SAFE_BRANCH_REF.test(baseRef) && !baseRef.includes("..") && !baseRef.startsWith("-") && !baseRef.startsWith("/") && !baseRef.endsWith(".")) {
+        await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, `+refs/heads/${baseRef}:refs/remotes/origin/${baseRef}`], signal).catch(() => {});
+      }
       return { dir, dispose };
     } catch {
       return giveUp();
@@ -137,5 +144,66 @@ export function reviewPoster(handle: typeof handleGithubTool = handleGithubTool)
       status = undefined;
     }
     if (status !== "ok") throw new Error(String(out).slice(0, 300));
+  };
+}
+
+export interface CreateReviewerImpactOptions {
+  defaultBase?: string;
+  repoBases?: Record<string, string>;
+  tokens?: number;
+  denyReadRoots?: string[];
+  parentEnv?: Record<string, string | undefined>;
+  sandboxBinary?: string;
+  run?: typeof runFovea;
+}
+
+/**
+ * Compute an untrusted code-map `impact` summary for a prepared PR review checkout (#278).
+ * Returns `null` when disabled, missing a valid base ref, or failing softly so reviews never abort.
+ */
+export function createReviewerImpact(
+  codeMap: FoveaConfig,
+  options: CreateReviewerImpactOptions = {},
+): (input: { repo: string; pr: number; headSha: string; baseRef?: string; tree: string; signal?: AbortSignal }) => Promise<string | null> {
+  const run = options.run ?? runFovea;
+  const denyReadRoots = options.denyReadRoots ?? defaultDenyReadRoots();
+  const parentEnv = options.parentEnv ?? process.env;
+  const tokens = options.tokens ?? 900;
+  return async ({ repo, baseRef, tree, signal }) => {
+    if (!codeMap.enabled) return null;
+    const rawBase = options.repoBases?.[repo.toLowerCase()] ?? baseRef ?? options.defaultBase;
+    if (!rawBase) return null;
+    const targetBase = !rawBase.includes("/") && !rawBase.startsWith("HEAD") && existsSync(join(tree, ".git", "refs", "remotes", "origin", rawBase))
+      ? `origin/${rawBase}`
+      : rawBase;
+    let workRoot: string | null = null;
+    try {
+      workRoot = realpathSync(mkdtempSync(join(tmpdir(), "anima-review-impact-")));
+      const tmp = join(workRoot, "tmp");
+      const home = join(workRoot, "home");
+      mkdirSync(tmp, { recursive: true, mode: 0o700 });
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      const out = await run(
+        { action: "impact", base: targetBase, tokens },
+        {
+          config: codeMap,
+          tree,
+          tmp,
+          home,
+          denyReadRoots,
+          parentEnv,
+          ...(signal ? { signal } : {}),
+          ...(options.sandboxBinary ? { sandboxBinary: options.sandboxBinary } : {}),
+        },
+      );
+      if (!out.trim() || out.startsWith("Error:")) return null;
+      return out;
+    } catch {
+      return null;
+    } finally {
+      if (workRoot) {
+        try { rmSync(workRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    }
   };
 }

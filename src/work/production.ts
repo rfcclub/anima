@@ -5,8 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AgentLoader } from "../agents/loader";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
@@ -35,6 +34,9 @@ import { meshRereviewNotify } from "./rereview-notify";
 import { buildWorkRuntime, reviewFeedback, type WorkRuntime } from "./runtime";
 import { WorkStore } from "./store";
 import { readRecoveryTreeGit, readTreeGit } from "./workspace";
+import { defaultDenyReadRoots } from "./sandbox";
+
+export { defaultDenyReadRoots };
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
 import { createWorkProvider } from "./provider-fallback";
@@ -56,16 +58,6 @@ export interface ProductionWorkInput {
 /** Construct the external adapter only when explicitly selected. */
 export function selectWorkAdapter(selection: "off" | "low" | undefined, create: () => WorkerAdapter): WorkerAdapter | undefined {
   return selection === "low" ? create() : undefined;
-}
-
-/** Credentials and state the model's tools must not be able to read, when they exist on this host. */
-export function defaultDenyReadRoots(home = homedir()): string[] {
-  const candidates = [
-    join(home, ".anima", "secrets"), join(home, ".anima", "auth"), join(home, ".anima", "providers.d"),
-    join(home, ".anima", "work.db"), join(home, ".ssh"), join(home, ".config", "gh"), join(home, ".aws"),
-    join(home, ".gnupg"), join(home, ".netrc"), join(home, "Library", "Keychains"),
-  ];
-  return candidates.filter((path) => existsSync(path));
 }
 
 /** Read-only git in a work tree, under the same sandbox as the author's own tools (see `readTreeGit`). */
@@ -287,6 +279,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     perToolCallMs: config.perToolCallMs,
     parentEnv: process.env,
     ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
+    ...(config.codeMap ? { codeMap: config.codeMap } : {}),
     ...(adapter ? { adapter: {
       kind: adapter.kind,
       run: async (input) => {

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sandboxCommand, type SandboxProfile } from "../../src/work/sandbox";
@@ -925,6 +925,55 @@ test("[AC-4] keeps code_map off by default in createWorkTools and wires it when 
   } finally {
     await offTools.stopAll();
     await onTools.stopAll();
+    fx.cleanup();
+  }
+}, REAL_PROC_TEST_TIMEOUT_MS);
+
+test("[Slice 1b] ignorePaths builds and cleans a symlink-mirror view for sketch/focus while keeping real tree for impact and failing closed on unsafe ignorePaths", async () => {
+  const mod = await loadFovea();
+  expect(mod).not.toBeNull();
+  const fx = makeFixture([
+    'ROOT="$2"',
+    'if [ "$1" = "impact" ]; then printf "IMPACT:%s\\n" "$ROOT"; exit 0; fi',
+    'SEEN=$(cd "$ROOT" && find -L . -maxdepth 3 -not -path "." | sort | tr "\\n" ",")',
+    'printf "ROOT=%s\\nSEEN=%s\\n" "$ROOT" "$SEEN"',
+  ].join("\n"));
+  try {
+    mkdirSync(join(fx.tree, "src"), { recursive: true });
+    writeFileSync(join(fx.tree, "src", "app.ts"), "export const ok = 1;\n");
+    mkdirSync(join(fx.tree, "openspec", "changes", "huge"), { recursive: true });
+    mkdirSync(join(fx.tree, "openspec", "specs"), { recursive: true });
+    writeFileSync(join(fx.tree, "openspec", "changes", "huge", "note.md"), "noise\n");
+    writeFileSync(join(fx.tree, "openspec", "specs", "keep.md"), "signal\n");
+
+    const baseOpts = {
+      config: { enabled: true, binary: fx.bin, useDefaultIgnoreProfile: true },
+      tree: fx.tree, tmp: fx.tmp, home: fx.home, denyReadRoots: [],
+      parentEnv: { PATH: process.env.PATH }, sandboxBinary: fx.shim, stopOuterMs: TEST_STOP_OUTER_MS,
+    };
+
+    const sketch = await mod.runFovea({ action: "sketch", tokens: 600 }, baseOpts);
+    expect(sketch).toContain("src/app.ts");
+    expect(sketch).toContain("openspec/specs/keep.md");
+    expect(sketch).not.toContain("openspec/changes");
+    expect(sketch).not.toContain(`ROOT=${fx.tree}\n`);
+    expect(readdirSync(fx.tmp).filter((name) => name.startsWith("fovea-view-"))).toEqual([]);
+
+    const focus = await mod.runFovea({ action: "focus", query: "ok", tokens: 600 }, baseOpts);
+    expect(focus).not.toContain("openspec/changes");
+    expect(focus).toContain("openspec/specs/keep.md");
+
+    const impact = await mod.runFovea({ action: "impact", base: "origin/master", tokens: 600 }, baseOpts);
+    expect(impact).toContain(`IMPACT:${fx.tree}`);
+
+    for (const bad of ["../secret", "/abs/path", "src/../../escape", ".git/config", "bad\npath", ""]) {
+      const rejected = await mod.runFovea(
+        { action: "sketch", tokens: 256 },
+        { ...baseOpts, config: { enabled: true, binary: fx.bin, ignorePaths: [bad] } },
+      );
+      expect(rejected).toBe("Error: code_map ignorePaths entries must be safe relative paths");
+    }
+  } finally {
     fx.cleanup();
   }
 }, REAL_PROC_TEST_TIMEOUT_MS);
