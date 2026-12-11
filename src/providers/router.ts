@@ -5,7 +5,7 @@ import { meterProvider, type MeterOptions } from "../cost/meter";
 import { OpenAIv1ChatProvider } from "./openai-v1-chat";
 import { OpenAIv1ResponseProvider } from "./openai-v1-response";
 import type { ProviderRegistry } from "./registry";
-import { cheapestCandidate, type BudgetDecision } from "../cost/budget";
+import { orderByCost, type BudgetDecision } from "../cost/budget";
 import type { ModelPrice } from "../cost/pricing";
 
 type ProviderFactory = (providerId: string, provider: ProviderDef) => Provider;
@@ -21,7 +21,8 @@ interface ModeRouterOptions {
   meter?: MeterOptions;
   /**
    * Daily budget check (anima #30), read before each query that names an agent. When the agent is
-   * over its cap and its budget says `downgrade`, the query goes to the cheapest configured model.
+   * over its cap and its budget says `downgrade`, the query tries the cheapest model in its own route
+   * first, with the rest of that route behind it.
    */
   budget?: { check(agentId: string): BudgetDecision | Promise<BudgetDecision> };
   /** Price lookup used to rank models for a downgrade (injectable for testing). Default: the pricing table. */
@@ -90,48 +91,47 @@ export class ModeRouter {
     req.signal?.throwIfAborted();
     const chain = this.buildChain();
 
-    const downgrade = await this.budgetDowngrade(req, chain);
+    const downgrade = await this.overBudget(req);
     req.signal?.throwIfAborted();
-    if (downgrade) {
-      return this.queryModeMap(req, [downgrade]);
-    }
 
     // If agent has a fallback config, use that chain. Otherwise use modeMap resolution.
     if (chain.length > 0) {
-      return this.queryChain(req, chain);
+      return this.queryChain(req, downgrade ? this.cheapestFirst(req, chain, (entry) => entry.ref) : chain);
     }
 
-    return this.queryModeMap(req, this.resolve(mode));
+    const refs = this.resolve(mode);
+    return this.queryModeMap(req, downgrade ? this.cheapestFirst(req, refs, (ref) => ref) : refs);
+  }
+
+  /** True when the requesting agent is over its daily cap and its budget says to downgrade. */
+  private async overBudget(req: ProviderRequest): Promise<boolean> {
+    if (!this.budget || !req.agent) return false;
+    const decision = await this.budget.check(req.agent);
+    return decision.state === "exceeded" && decision.action === "downgrade";
   }
 
   /**
-   * The cheapest configured model when the requesting agent is over its daily cap with
-   * `onExceed: downgrade`; otherwise undefined and the query takes its usual route. Candidates are
-   * the agent's fallback chain and every model in the agent's and the colony's mode maps.
+   * The request's own route reordered cheapest first, for an agent over its daily cap with
+   * `onExceed: downgrade`. Only the models this request could already use are candidates, so the
+   * downgrade never reaches a provider outside the route, and the rest of the route stays behind the
+   * cheapest as its fallback. A ref the registry cannot resolve keeps its place at the end.
    */
-  private async budgetDowngrade(req: ProviderRequest, chain: ChainEntry[]): Promise<ModelRef | undefined> {
-    if (!this.budget || !req.agent) return undefined;
-    const decision = await this.budget.check(req.agent);
-    if (decision.state !== "exceeded" || decision.action !== "downgrade") return undefined;
-
-    const refs = new Set<ModelRef>(chain.map((entry) => entry.ref));
-    for (const map of [this.agentModeMap, this.modeMap]) {
-      for (const list of Object.values(map ?? {})) for (const ref of list ?? []) refs.add(ref);
-    }
-    const candidates: Array<{ ref: ModelRef; provider: string; model: string }> = [];
-    for (const ref of refs) {
+  private cheapestFirst<T>(req: ProviderRequest, route: T[], refOf: (entry: T) => ModelRef): T[] {
+    const resolved: Array<{ entry: T; provider: string; model: string }> = [];
+    const unresolved: T[] = [];
+    for (const entry of route) {
       try {
-        const { provider, model } = this.registry.resolve(ref);
-        candidates.push({ ref, provider: provider.id, model: model.id });
+        const { provider, model } = this.registry.resolve(refOf(entry));
+        resolved.push({ entry, provider: provider.id, model: model.id });
       } catch {
-        // A ref the registry cannot resolve is not a candidate.
+        unresolved.push(entry);
       }
     }
-    const cheapest = cheapestCandidate(candidates, this.priceOf);
-    if (cheapest) {
-      console.log(`[budget] ${req.agent} is over its daily cap; routing to the cheapest model ${cheapest.ref}`);
+    const ordered = [...orderByCost(resolved, this.priceOf).map((c) => c.entry), ...unresolved];
+    if (ordered.length > 0) {
+      console.log(`[budget] ${req.agent} is over its daily cap; routing to the cheapest model ${refOf(ordered[0]!)} first`);
     }
-    return cheapest?.ref;
+    return ordered;
   }
 
   /** Query using the agent's fallback chain (retry + breaker). */

@@ -176,12 +176,13 @@ change needs a restart.
   and a room's own block overrides it field by field.
 - **Per agent:** the `budget:` block in the room's `config.yaml`. An invalid block is logged as
   `room budget ignored` and that agent falls back to the colony default.
-- **Notice:** at `warnAt`, and again at the cap if no notice was sent that day, the server sends
-  one Telegram message per agent per day to the chat in `ANIMA_BUDGET_NOTIFY_CHAT_ID` when a
-  Telegram gateway is running. Without it the warning is only logged.
-- **Actions at the cap:** `downgrade` sends the agent's reflection and expedition calls to its
-  cheapest configured model; `pause` skips its autonomous reflection ticks. Direct chat is not
-  paused.
+- **Notice:** at `warnAt` and again at the cap, the server sends a Telegram message to the chat in
+  `ANIMA_BUDGET_NOTIFY_CHAT_ID` when a Telegram gateway is running: at most one warning notice and
+  one cap notice per agent per day. Without it the notices are only logged.
+- **Actions at the cap:** `downgrade` makes the agent's reflection, expedition and shared
+  meeting/encounter calls try the cheapest model in their own route (primary plus fallback chain)
+  first, keeping the rest of the route as fallback; `pause` skips its autonomous reflection ticks.
+  Direct chat is not paused.
 
 Log lines to watch: `budget guard enabled` at start, `budget state changed` on every change of an
 agent's state (`ok`, `warn`, `exceeded`) and on each new day, `budget warning`, and

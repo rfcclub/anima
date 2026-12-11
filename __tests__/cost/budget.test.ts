@@ -14,6 +14,7 @@ import {
   BudgetGuard,
   budgetDay,
   cheapestCandidate,
+  orderByCost,
   createBudgetGuard,
   ledgerSpendReader,
   parseBudgetBlock,
@@ -25,10 +26,10 @@ import { TokenLedger } from "../../src/cost/ledger";
 import type { ModelPrice, PricingConfig } from "../../src/cost/pricing";
 import { ModeRouter } from "../../src/providers/router";
 import { CircuitBreaker } from "../../src/providers/circuit-breaker";
-import type { Provider, ProviderRequest, ProviderResponse } from "../../src/providers/interface";
+import { ProviderError, type Provider, type ProviderRequest, type ProviderResponse } from "../../src/providers/interface";
 import type { ModeMap } from "../../src/config/types";
 import { ConfigValidationError, loadRoomConfig } from "../../src/config/types";
-import { TickRunner, ObservationStore, type AgentConfig } from "../../src/continuity/reflection-engine";
+import { TickRunner, ObservationStore, createSharedAutonomousProviders, type AgentConfig } from "../../src/continuity/reflection-engine";
 
 const tmpDirs: string[] = [];
 function tmp(prefix: string): string {
@@ -129,6 +130,20 @@ describe("BudgetGuard", () => {
     clock.ms = Date.parse("2026-12-11T15:00:00Z");
     await guard.check("bruno");
     expect(notices).toHaveLength(2);
+  });
+
+  test("a warn notice does not hide the cap notice later the same day", async () => {
+    const spent = { usd: 4.2 };
+    const clock = { ms: Date.parse("2026-12-10T15:00:00Z") };
+    const { guard, notices } = guardWith(spent, clock, { dailyUsd: 5 });
+
+    expect((await guard.check("bruno")).state).toBe("warn");
+    spent.usd = 5.5;
+    expect((await guard.check("bruno")).state).toBe("exceeded");
+    await guard.check("bruno");
+    expect(notices).toHaveLength(2);
+    expect(notices[0]).toContain("84%");
+    expect(notices[1]).toContain("reached its daily cap");
   });
 
   test("below warnAt nothing is sent; at the cap the decision names the action", async () => {
@@ -273,25 +288,50 @@ describe("ModeRouter budget downgrade", () => {
   afterEach(() => {
     for (const p of breakerPaths.splice(0)) for (const f of [p, `${p}.tmp`]) if (existsSync(f)) unlinkSync(f);
   });
-  function router(decision: Partial<BudgetDecision>, calls: string[], checks: string[]) {
+  const registry = () => makeRegistry([{ id: "claude", models: ["big", "mid"] }, { id: "minimax", models: ["small"] }]) as any;
+  function router(decision: Partial<BudgetDecision>, calls: string[], checks: string[], opts: { chain?: boolean; failing?: string[] } = {}) {
     const breakerPath = join(tmpdir(), `anima-budget-breaker-${crypto.randomUUID()}.json`);
     breakerPaths.push(breakerPath);
-    return new ModeRouter(makeRegistry([{ id: "claude", models: ["big", "mid"] }, { id: "minimax", models: ["small"] }]) as any, { ...EMPTY, chatting: ["mid@claude"], creative: ["small@minimax"] }, {
-      providerConfig: { type: "claude", model: "big", retry: 1 },
+    const failing = new Set(opts.failing ?? []);
+    return new ModeRouter(registry(), { ...EMPTY, chatting: ["big@claude", "mid@claude"], creative: ["small@minimax"] }, {
+      ...(opts.chain === false ? {} : { providerConfig: { type: "claude", model: "big", retry: 1, fallback: [{ type: "claude", model: "mid", retry: 1 }] } }),
       breaker: new CircuitBreaker(breakerPath),
-      createProvider: recordingFactory(calls),
+      createProvider: (providerId: string): Provider => ({
+        name: providerId,
+        async query(req: ProviderRequest): Promise<ProviderResponse> {
+          const ref = `${req.model}@${providerId}`;
+          calls.push(ref);
+          if (failing.has(ref)) throw new ProviderError("SERVER_ERROR", providerId, "transient");
+          return { message: { role: "assistant", content: "ok" } };
+        },
+      }),
       meter: { ledger: { recordCall() {} } },
       priceOf,
       budget: { check: (agentId) => { checks.push(agentId); return { agentId, state: "ok", spentUsd: 0, ...decision } as BudgetDecision; } },
     });
   }
   const req = (): ProviderRequest => ({ messages: [{ role: "user", content: "hi" }], agent: "bruno", mode: "auto" });
+  const over = { state: "exceeded" as const, action: "downgrade" as const };
 
-  test("at 100% with downgrade the router picks the cheapest configured model", async () => {
+  test("at 100% with downgrade the router tries the cheapest model of the request's own route first", async () => {
     const calls: string[] = [], checks: string[] = [];
-    await router({ state: "exceeded", action: "downgrade" }, calls, checks).query(req(), "chatting");
-    expect(calls).toEqual(["small@minimax"]);
+    await router(over, calls, checks).query(req(), "chatting");
+    // small@minimax is cheaper but sits only in another mode's map, so it is never a candidate.
+    expect(calls).toEqual(["mid@claude"]);
     expect(checks).toEqual(["bruno"]);
+  });
+
+  test("the rest of the route stays behind the cheapest model as its fallback", async () => {
+    const calls: string[] = [], checks: string[] = [];
+    const res = await router(over, calls, checks, { failing: ["mid@claude"] }).query(req(), "chatting");
+    expect(res.message.content).toBe("ok");
+    expect(calls).toEqual(["mid@claude", "big@claude"]);
+  });
+
+  test("without a fallback chain the mode's own refs are reordered, not pooled with other modes", async () => {
+    const calls: string[] = [], checks: string[] = [];
+    await router(over, calls, checks, { chain: false }).query(req(), "chatting");
+    expect(calls).toEqual(["mid@claude"]);
   });
 
   test("within budget, or over it with pause, the usual route is kept", async () => {
@@ -304,15 +344,53 @@ describe("ModeRouter budget downgrade", () => {
 
   test("a request with no agent is not checked", async () => {
     const calls: string[] = [], checks: string[] = [];
-    await router({ state: "exceeded", action: "downgrade" }, calls, checks).query({ ...req(), agent: "" }, "chatting");
+    await router(over, calls, checks).query({ ...req(), agent: "" }, "chatting");
     expect(checks).toEqual([]);
     expect(calls).toEqual(["big@claude"]);
   });
 
-  test("the cheapest candidate treats free and plan models as zero and keeps the first of a tie", () => {
-    const prices: Record<string, ModelPrice> = { a: { input: 1, output: 1 }, b: { input: 9, output: 9, plan: true }, c: { input: 0, output: 0, free: true } };
-    const pick = cheapestCandidate([{ provider: "p", model: "a" }, { provider: "p", model: "b" }, { provider: "p", model: "c" }], (_p, m) => prices[m]!);
-    expect(pick?.model).toBe("b");
+  test("cost order treats free and plan models as zero and keeps ties in their original order", () => {
+    const prices: Record<string, ModelPrice> = { a: { input: 1, output: 1 }, b: { input: 9, output: 9, plan: true }, c: { input: 0, output: 0, free: true }, d: { input: 5, output: 5 } };
+    const list = ["d", "a", "b", "c"].map((model) => ({ provider: "p", model }));
+    expect(orderByCost(list, (_p, m) => prices[m]!).map((c) => c.model)).toEqual(["b", "c", "a", "d"]);
+    expect(cheapestCandidate(list, (_p, m) => prices[m]!)?.model).toBe("b");
+  });
+});
+
+describe("shared meeting/encounter providers", () => {
+  test("they carry the budget guard, and a downgrade stays inside the shared-safe route", async () => {
+    const providersDir = tmp("anima-budget-providers-");
+    const previousBreaker = process.env.ANIMA_BREAKER_FILE;
+    process.env.ANIMA_BREAKER_FILE = join(providersDir, "breaker.json");
+    const def = (id: string, models: string[], sharedSafe: boolean) =>
+      `id: ${id}\nlabel: ${id}\nbaseUrl: https://mock.local/v1\napi: openai-completions\napiKey: mock-key\nsharedSafe: ${sharedSafe}\nmodels:\n${models.map((m) => `  - id: ${m}`).join("\n")}\n`;
+    writeFileSync(join(providersDir, "claude.yaml"), def("claude", ["big", "mid"], true));
+    writeFileSync(join(providersDir, "minimax.yaml"), def("minimax", ["small"], false));
+
+    const calls: string[] = [], checks: string[] = [];
+    const agent = {
+      name: "bruno",
+      provider: {
+        type: "claude",
+        model: "big",
+        retry: 1,
+        fallback: [{ type: "claude", model: "mid", retry: 1 }],
+        modeMap: { chatting: ["small@minimax"] },
+      },
+    } as unknown as AgentConfig;
+    const providers = createSharedAutonomousProviders([agent], {
+      providersDir,
+      priceOf,
+      createProvider: recordingFactory(calls),
+      budget: { check: async (agentId) => { checks.push(agentId); return { agentId, state: "exceeded", action: "downgrade", spentUsd: 6, dailyUsd: 5 }; } },
+    });
+    const provider = await providers.get("bruno")!;
+    expect(provider?.sharedSafe).toBe(true);
+    await provider!.query({ messages: [{ role: "user", content: "hi" }], agent: "bruno" } as ProviderRequest);
+    expect(checks).toEqual(["bruno"]);
+    expect(calls).toEqual(["mid@claude"]);
+    if (previousBreaker === undefined) delete process.env.ANIMA_BREAKER_FILE;
+    else process.env.ANIMA_BREAKER_FILE = previousBreaker;
   });
 });
 

@@ -175,7 +175,7 @@ export class BudgetGuard {
   private readonly now: () => number;
   private readonly log: BudgetLog;
   private readonly lastState = new Map<string, string>();
-  private readonly warnedDay = new Map<string, string>();
+  private readonly noticeSent = new Map<string, string>();
 
   constructor(private readonly options: BudgetGuardOptions) {
     this.now = options.now ?? Date.now;
@@ -234,8 +234,10 @@ export class BudgetGuard {
   }
 
   private async warnOnce(decision: BudgetDecision, settings: BudgetSettings): Promise<void> {
-    if (this.warnedDay.get(decision.agentId) === decision.day) return;
-    this.warnedDay.set(decision.agentId, decision.day!);
+    // At most one warn notice and one cap notice per agent per day.
+    const key = `${decision.agentId}:${decision.state}`;
+    if (this.noticeSent.get(key) === decision.day) return;
+    this.noticeSent.set(key, decision.day!);
     const percent = Math.round((decision.spentUsd / settings.dailyUsd) * 100);
     const text = decision.state === "exceeded"
       ? `Budget: ${decision.agentId} reached its daily cap ($${round(decision.spentUsd)} of $${settings.dailyUsd}); action: ${settings.onExceed}.`
@@ -266,21 +268,23 @@ export function modelRank(price: ModelPrice): number {
   return price.input + price.output;
 }
 
+/** The candidates ordered cheapest first by the pricing table; ties keep their original order. */
+export function orderByCost<T extends { provider: string; model: string }>(
+  candidates: readonly T[],
+  priceOf: (provider: string, model: string) => ModelPrice = getPrice,
+): T[] {
+  return candidates
+    .map((c, index) => ({ c, index, rank: modelRank(priceOf(c.provider, c.model)) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map(({ c }) => c);
+}
+
 /** The cheapest of the given candidates by the pricing table; ties keep the earlier entry. */
 export function cheapestCandidate<T extends { provider: string; model: string }>(
   candidates: readonly T[],
   priceOf: (provider: string, model: string) => ModelPrice = getPrice,
 ): T | undefined {
-  let best: T | undefined;
-  let bestRank = Infinity;
-  for (const c of candidates) {
-    const rank = modelRank(priceOf(c.provider, c.model));
-    if (rank < bestRank) {
-      best = c;
-      bestRank = rank;
-    }
-  }
-  return best;
+  return orderByCost(candidates, priceOf)[0];
 }
 
 /** Where the colony default lives: ANIMA_BUDGET_CONFIG, else $ANIMA_HOME/budget.yaml (default ~/.anima). */

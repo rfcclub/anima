@@ -212,7 +212,7 @@ cleared automatically. Town and CLI session databases are both checked when they
 ```yaml
 budget:
   dailyUsd: 5           # cap for one operator-local day, in USD
-  warnAt: 0.8           # fraction of the cap that sends one notice per day (default 0.8)
+  warnAt: 0.8           # fraction of the cap that sends a warning notice (default 0.8)
   onExceed: downgrade   # downgrade | pause (default pause)
   timeZone: America/New_York   # whose midnight starts the day (default America/New_York)
 ```
@@ -224,11 +224,13 @@ in either place the agent has no cap.
 - **`dailyUsd`** — The agent's estimated spend for the day is read from the cost ledger
   (`~/.anima/cost.db`, priced with the same table as the `/cost` page) before each reflection and
   expedition provider call.
-- **`warnAt`** — At this fraction of the cap the server logs a `budget warning` and sends one
-  notice for the agent per day.
-- **`onExceed`** — At the cap, `downgrade` routes the agent's reflection and expedition calls to
-  the cheapest model in its fallback chain and mode maps; `pause` skips the agent's autonomous reflection ticks while direct
-  chat with the owner keeps working.
+- **`warnAt`** — At this fraction of the cap the server logs a `budget warning` and sends a
+  notice. The agent gets at most one warning notice and one cap notice per day.
+- **`onExceed`** — At the cap, `downgrade` makes the agent's reflection, expedition and shared
+  meeting/encounter calls try the cheapest model in their own route first (the primary model and
+  its fallback chain), with the rest of that route behind it as fallback. No other model is used,
+  so an agent whose route has one model keeps it. `pause` skips the agent's autonomous reflection
+  ticks, shared meetings and encounters included, while direct chat with the owner keeps working.
 - **`timeZone`** — An IANA zone. The day runs from local midnight to the next local midnight, so a
   daylight-saving day is 23 or 25 hours.
 
