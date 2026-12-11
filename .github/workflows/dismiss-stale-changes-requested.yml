@@ -24,16 +24,22 @@ jobs:
           REPO: ${{ github.repository }}
           PRS: ${{ join(github.event.workflow_run.pull_requests.*.number, ' ') }}
           DEFAULT_SHA: ${{ github.sha }}
+          TRIGGER_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           if [ -z "$PRS" ]; then
             echo "this CI run is not attached to a pull request; nothing to do"
             exit 0
           fi
           # The script comes from the default branch, never from the pull request.
-          if ! gh api "repos/$REPO/contents/.github/scripts/dismiss-stale-changes-requested.sh?ref=$DEFAULT_SHA" \
-              -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/dismiss.sh"; then
-            echo "the script is not on the default branch yet; nothing to do"
-            exit 0
+          # Only a 404 means "not there yet"; any other failure (permissions, rate limit, outage) must fail the job.
+          if ! err=$(gh api "repos/$REPO/contents/.github/scripts/dismiss-stale-changes-requested.sh?ref=$DEFAULT_SHA" \
+              -H "Accept: application/vnd.github.raw" 2>&1 > "$RUNNER_TEMP/dismiss.sh"); then
+            if printf '%s' "$err" | grep -q 'HTTP 404'; then
+              echo "the script is not on the default branch yet; nothing to do"
+              exit 0
+            fi
+            echo "could not fetch the dismissal script: $err" >&2
+            exit 1
           fi
           status=0
           for PR in $PRS; do
@@ -41,6 +47,12 @@ jobs:
             state=$(gh api "repos/$REPO/pulls/$PR" --jq '.state + " " + .head.sha')
             if [ "${state%% *}" != "open" ]; then
               echo "#$PR is not open; skipping"
+              continue
+            fi
+            # Fail closed: act only when this CI run is for the pull request's current head. An older run
+            # (for example one cancelled by a newer push) must not decide; the run for the new head will.
+            if [ "${state#* }" != "$TRIGGER_SHA" ]; then
+              echo "#$PR: this CI run is for ${TRIGGER_SHA:0:9}, the head is now ${state#* }; skipping"
               continue
             fi
             export REPO PR HEAD_SHA="${state#* }"
