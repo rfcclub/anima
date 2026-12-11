@@ -588,4 +588,50 @@ sbx("plugin runner and work-loop wiring (#415)", () => {
     expect(body.length).toBeLessThanOrEqual(512);
     expect((await tools.stopAll()).proven).toBe(true);
   });
+
+  test("reaps backgrounded descendants before returning on clean exit 0", async () => {
+    const pluginsDir = makeTempDir("anima-plug-bg-");
+    const ws = makeWorkspace();
+    const pidFile = join(ws.tmp, "bg-descendant.pid");
+
+    writePlugin(pluginsDir, "bg-plug", {
+      toolName: "bg_tool",
+      capabilities: ["workTreeRead", "tmpWrite"],
+      properties: {},
+      script: [
+        "#!/bin/sh",
+        "sleep 30 >/dev/null 2>&1 &",
+        `echo $! > "${pidFile}"`,
+        "echo clean-done",
+        "exit 0",
+        "",
+      ].join("\n"),
+    });
+
+    const tools = createWorkTools({
+      ...ws,
+      denyReadRoots: [],
+      perCallMs: 5_000,
+      parentEnv: { PATH: process.env.PATH },
+      plugins: {
+        pluginsDir,
+        enabled: ["bg-plug"],
+        grantedCapabilities: ["workTreeRead", "tmpWrite"],
+        logAudit: () => {},
+      },
+    });
+
+    const res = await tools.executeWithOutcome(toolCall("1", "bg_tool", {}));
+    expect(res.ok).toBe(true);
+    expect(res.text.trim()).toBe("clean-done");
+
+    expect(existsSync(pidFile)).toBe(true);
+    const descendantPid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(Number.isInteger(descendantPid) && descendantPid > 0).toBe(true);
+    expect(isPidAlive(descendantPid)).toBe(false);
+
+    const stop = await tools.stopAll();
+    expect(stop.proven).toBe(true);
+    expect(stop.survivors).toEqual([]);
+  });
 });

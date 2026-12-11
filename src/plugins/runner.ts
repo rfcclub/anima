@@ -183,16 +183,17 @@ export async function executePluginTool(
   try {
     const exit = await handle.exited;
     const out = await handle.output;
-    const stop = exit.timedOut || aborted || exit.code !== 0 ? await ensureStopped() : undefined;
-    if (stop && !stop.proven) keepHandleActive = true;
-    const ok = !exit.timedOut && !aborted && exit.code === 0;
+    const stop = await ensureStopped();
+    if (!stop.proven) keepHandleActive = true;
+    const ok = !exit.timedOut && !aborted && exit.code === 0 && stop.proven;
     audit(ok, exit.timedOut, aborted, exit.code);
-    if (exit.timedOut) return { text: `Error: plugin tool ${tool.name} timed out after ${Math.max(1, Math.round(deadlineMs / 1000))}s${stop?.proven ? " and stopped" : "; could not confirm the process stopped"}`, ok: false };
-    if (aborted) return { text: `Error: plugin tool ${tool.name} aborted${stop?.proven ? " and stopped" : "; could not confirm the process stopped"}`, ok: false };
+    if (exit.timedOut) return { text: `Error: plugin tool ${tool.name} timed out after ${Math.max(1, Math.round(deadlineMs / 1000))}s${stop.proven ? " and stopped" : "; could not confirm the process stopped"}`, ok: false };
+    if (aborted) return { text: `Error: plugin tool ${tool.name} aborted${stop.proven ? " and stopped" : "; could not confirm the process stopped"}`, ok: false };
     if (exit.code !== 0) {
       const detail = out.text.trim();
-      return { text: `Error: plugin tool ${tool.name} failed (exit code ${exit.code})${stop?.proven === false ? "; could not confirm the process stopped" : ""}${detail ? `\n${detail}` : ""}`, ok: false };
+      return { text: `Error: plugin tool ${tool.name} failed (exit code ${exit.code})${!stop.proven ? "; could not confirm the process stopped" : ""}${detail ? `\n${detail}` : ""}`, ok: false };
     }
+    if (!stop.proven) return { text: `Error: plugin tool ${tool.name} finished, but could not confirm all processes stopped`, ok: false };
     return { text: out.text + (out.truncated ? "\n…[output truncated]" : ""), ok: true };
   } catch (error) {
     let proven = false;
