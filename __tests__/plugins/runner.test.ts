@@ -555,4 +555,37 @@ sbx("plugin runner and work-loop wiring (#415)", () => {
     expect(stop.proven).toBe(true);
     expect(stop.survivors).toEqual([]);
   });
+
+  test("caps plugin maxOutputChars at the work-level maxOutput ceiling", async () => {
+    const pluginsDir = makeTempDir("anima-plug-outcap-");
+    const ws = makeWorkspace();
+    writePlugin(pluginsDir, "noisy-plug", {
+      toolName: "noisy_tool",
+      capabilities: ["workTreeRead"],
+      properties: {},
+      script: "#!/bin/sh\nyes A | head -c 4000\n",
+    });
+
+    const tools = createWorkTools({
+      ...ws,
+      denyReadRoots: [],
+      perCallMs: 5_000,
+      maxOutput: 512,
+      parentEnv: { PATH: process.env.PATH },
+      plugins: {
+        pluginsDir,
+        enabled: ["noisy-plug"],
+        grantedCapabilities: ["workTreeRead"],
+        maxOutputChars: 10_000_000,
+        logAudit: () => {},
+      },
+    });
+
+    const res = await tools.executeWithOutcome(toolCall("1", "noisy_tool", {}));
+    expect(res.ok).toBe(true);
+    expect(res.text).toContain("[output truncated]");
+    const body = res.text.replace(/\n…\[output truncated\]$/, "");
+    expect(body.length).toBeLessThanOrEqual(512);
+    expect((await tools.stopAll()).proven).toBe(true);
+  });
 });

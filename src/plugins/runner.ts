@@ -160,7 +160,10 @@ export async function executePluginTool(
   if (!verifyEntrypoint(entry)) { audit(false, false, false, null); return { text: `Error: plugin tool ${tool.name} entrypoint changed or unavailable`, ok: false }; }
 
   const deadlineMs = Math.max(50, Math.min(opts.config.perCallMs ?? opts.perCallMs, opts.perCallMs));
-  const captureChars = Math.max(256, opts.config.maxOutputChars ?? opts.maxOutput);
+  const requestedOutput = typeof opts.config.maxOutputChars === "number" && Number.isFinite(opts.config.maxOutputChars) && opts.config.maxOutputChars > 0
+    ? opts.config.maxOutputChars
+    : opts.maxOutput;
+  const captureChars = Math.max(256, Math.min(requestedOutput, opts.maxOutput));
   const argv = sandboxCommand(profile, [plugin.resolvedEntrypoint], opts.sandboxBinary ?? SANDBOX_BINARY);
   const env: Record<string, string> = {
     ...sanitizedEnv(opts.parentEnv, { home: opts.home, tmp: opts.tmp }),
