@@ -453,18 +453,21 @@ describe("cross-session-memory — end handler is exactly-once end to end", () =
       name: "fake",
       query: async () => {
         providerCalls++;
-        await new Promise((r) => setTimeout(r, 400));
+        // Several times the stale window, so a live claim has to be renewed to survive. The window
+        // is wide enough (renewal every 100 ms, 200 ms of slack) that a loaded CI machine delaying a
+        // timer does not look like a dead owner: that made this test flaky at a 90 ms window.
+        await new Promise((r) => setTimeout(r, 900));
         return { message: { role: "assistant" as const, content: "summary" } };
       },
     } as any;
 
     const owner = writeSessionSummary(memoryStore, provider, session.id, turns, undefined, first, {
-      claimStaleMs: 90,
+      claimStaleMs: 300,
       claimWaitMs: 5000,
     });
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 450));
     const other = writeSessionSummary(memoryStore, provider, session.id, turns, undefined, second, {
-      claimStaleMs: 90,
+      claimStaleMs: 300,
       claimWaitMs: 5000,
     });
     await Promise.all([owner, other]);
