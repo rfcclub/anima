@@ -29,7 +29,13 @@ interface HindsightResult {
   id?: string;
   text?: string;
   mentioned_at?: string;
+  type?: string;
+  context?: string;
+  metadata?: Record<string, unknown>;
+  tags?: string[];
 }
+
+const ENTRY_TYPES = new Set<MemoryEntry["type"]>(["message", "observation", "episode", "fact"]);
 
 /**
  * Recall-only view of one Hindsight bank. It never throws: any failure yields no rows,
@@ -96,13 +102,27 @@ export class HindsightRecallAdapter implements MemoryAdapter {
       const rows = (body.results ?? [])
         .filter((r): r is HindsightResult & { text: string } => typeof r.text === "string" && r.text.length > 0)
         .slice(0, topK)
-        .map((r) => ({
-          id: r.id,
-          namespace: this.namespace,
-          content: r.text,
-          type: "fact" as const,
-          timestamp: r.mentioned_at ?? new Date().toISOString(),
-        }));
+        .map((r): MemoryEntry => {
+          const entryType: MemoryEntry["type"] =
+            typeof r.type === "string" && ENTRY_TYPES.has(r.type as MemoryEntry["type"])
+              ? (r.type as MemoryEntry["type"])
+              : "fact";
+          const metadata: Record<string, unknown> = {};
+          if (r.metadata && typeof r.metadata === "object" && !Array.isArray(r.metadata)) {
+            Object.assign(metadata, r.metadata);
+          }
+          if (typeof r.type === "string" && metadata.type === undefined) metadata.type = r.type;
+          if (typeof r.context === "string" && metadata.context === undefined) metadata.context = r.context;
+          if (Array.isArray(r.tags) && metadata.tags === undefined) metadata.tags = r.tags.map(String);
+          return {
+            id: r.id,
+            namespace: this.namespace,
+            content: r.text,
+            type: entryType,
+            timestamp: r.mentioned_at ?? new Date().toISOString(),
+            ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+          };
+        });
       done("ok", { count: rows.length });
       return rows;
     } catch (err) {

@@ -5,6 +5,8 @@
  * Generalizes ~/.hermes/scripts/hindsight-to-memorydb-sync.py (ivan only).
  */
 
+import type { MemoryConfig } from "../config/types";
+
 export const MAX_ENTITY_GROUP = 12;
 const PAGE_SIZE = 100;
 const GENERIC_ENTITIES = new Set(["user", "assistant", "agent", "ai", "human", "the user"]);
@@ -47,6 +49,16 @@ export interface SyncOptions {
   apply: boolean;
   factType?: string;
   fetchFn?: typeof fetch;
+  /** Refuses sync when `bank` equals this retain target bank to prevent memory feedback loops. */
+  retainTargetBank?: string;
+  /** Agent room memory config; refuses sync when `bank` is configured as this agent's retain target. */
+  memoryConfig?: MemoryConfig;
+}
+
+/** True when `bank` is configured as an outbound retain target for an agent's memories or reflections. */
+export function isRetainTargetBank(bank: string, memory: MemoryConfig | undefined): boolean {
+  if (!bank || !memory?.hindsightBank || memory.hindsightBank !== bank) return false;
+  return memory.hindsightPrimary === true || memory.hindsightRetain === true;
 }
 
 export interface SyncReport {
@@ -180,6 +192,14 @@ async function fetchAll(opts: SyncOptions, factType: string): Promise<HindsightI
 }
 
 export async function syncHindsightBank(opts: SyncOptions): Promise<SyncReport> {
+  if (
+    (opts.retainTargetBank && opts.retainTargetBank === opts.bank) ||
+    isRetainTargetBank(opts.bank, opts.memoryConfig)
+  ) {
+    throw new HindsightSyncError(
+      `refusing sync: bank "${opts.bank}" is configured as a retain target for agent "${opts.agent}"`,
+    );
+  }
   const factType = opts.factType ?? "experience";
   // Fetch everything before writing anything: a failed page leaves memory.db untouched.
   const items = await fetchAll(opts, factType);

@@ -1,7 +1,7 @@
 import { test, expect, describe } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { entityPairs, hindsightSourcesForBank, syncHindsightBank, HindsightSyncError, type SyncSink } from "../../src/memory/hindsight-neuron-sync";
+import { entityPairs, hindsightSourcesForBank, isRetainTargetBank, syncHindsightBank, HindsightSyncError, type SyncSink } from "../../src/memory/hindsight-neuron-sync";
 
 const TOKEN = "SECRET-TOKEN-VALUE";
 
@@ -243,5 +243,73 @@ describe("AnimaEntityStore sync helpers", () => {
     ).toThrow("crash");
     expect(store.sourceIndex("hindsight:").size).toBe(0);
     store.close();
+  });
+});
+
+describe("syncHindsightBank retain-target loop guard (#764)", () => {
+  test("isRetainTargetBank matches only when bank is configured with hindsightPrimary or hindsightRetain", () => {
+    expect(isRetainTargetBank("anima-alpha", { hindsightBank: "anima-alpha", hindsightPrimary: true })).toBe(true);
+    expect(isRetainTargetBank("anima-alpha", { hindsightBank: "anima-alpha", hindsightRetain: true })).toBe(true);
+    expect(isRetainTargetBank("anima-alpha", { hindsightBank: "anima-alpha" })).toBe(false);
+    expect(isRetainTargetBank("other-bank", { hindsightBank: "anima-alpha", hindsightPrimary: true })).toBe(false);
+    expect(isRetainTargetBank("anima-alpha", undefined)).toBe(false);
+  });
+
+  test("refuses before calling fetchFn or sink when pointed at agent's retain target bank", async () => {
+    let fetchCalls = 0;
+    let sinkCalls = 0;
+    const sink: SyncSink = {
+      existing: () => { sinkCalls++; return new Map(); },
+      addNeuron: () => { sinkCalls++; return "n1"; },
+      addSynapse: () => { sinkCalls++; },
+    };
+    const fetchFn = (async () => {
+      fetchCalls++;
+      return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await expect(
+      syncHindsightBank({
+        bank: "anima-alpha",
+        agent: "alpha",
+        apiUrl: "http://127.0.0.1:8899",
+        apiToken: TOKEN,
+        sink,
+        apply: true,
+        fetchFn,
+        memoryConfig: { hindsightBank: "anima-alpha", hindsightPrimary: true },
+      }),
+    ).rejects.toThrow(HindsightSyncError);
+    expect(fetchCalls).toBe(0);
+    expect(sinkCalls).toBe(0);
+
+    await expect(
+      syncHindsightBank({
+        bank: "anima-alpha",
+        agent: "alpha",
+        apiUrl: "http://127.0.0.1:8899",
+        apiToken: TOKEN,
+        sink,
+        apply: true,
+        fetchFn,
+        retainTargetBank: "anima-alpha",
+      }),
+    ).rejects.toThrow(HindsightSyncError);
+    expect(fetchCalls).toBe(0);
+    expect(sinkCalls).toBe(0);
+
+    // Syncing from a different read-only bank is still allowed
+    const report = await syncHindsightBank({
+      bank: "shared-readonly",
+      agent: "alpha",
+      apiUrl: "http://127.0.0.1:8899",
+      apiToken: TOKEN,
+      sink,
+      apply: true,
+      fetchFn,
+      memoryConfig: { hindsightBank: "anima-alpha", hindsightPrimary: true },
+    });
+    expect(report.applied).toBe(true);
+    expect(fetchCalls).toBe(1);
   });
 });
