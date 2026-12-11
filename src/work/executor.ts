@@ -21,6 +21,7 @@ import { assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 import type { SessionExecutor, SessionResult, StopCause } from "./consumer";
 import { probeSandbox, probeWorkUnixSockets } from "./sandbox";
 import { createWorkTools } from "./tools";
+import type { WorkPluginsConfig } from "../plugins/runner";
 import { isDirty, prepareWorkspace, WorkspacePreparationStopped, type Workspace } from "./workspace";
 import type { WorkerAdapter, WorkerAdapterResult } from "./adapter";
 import type { WorkRecord, WorkStore } from "./store";
@@ -69,6 +70,8 @@ export interface ExecutorDeps {
   silentToolRepairs?: boolean;
   /** Optional repair store override (for tests or custom storage root). */
   repairStore?: RepairStore;
+  /** Optional opt-in sandboxed work plugins (rfcclub/anima#415). Off by default. */
+  plugins?: WorkPluginsConfig;
 }
 
 const PUBLISH_DEFINITION: ProviderToolDefinition = {
@@ -190,6 +193,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
       const workTools = createWorkTools({
         root: ws.root, tree: ws.tree, tmp: ws.tmp, home: ws.home, denyReadRoots: deps.denyReadRoots ?? [],
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
+        ...(deps.plugins ? { plugins: deps.plugins } : {}),
       });
       const rawTools: RepairableHostTools = deps.publish
         ? {
