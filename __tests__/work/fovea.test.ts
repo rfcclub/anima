@@ -973,6 +973,12 @@ test("[Slice 1b] ignorePaths builds and cleans a symlink-mirror view for sketch/
       );
       expect(rejected).toBe("Error: code_map ignorePaths entries must be safe relative paths");
     }
+
+    const missingTree = await mod.runFovea(
+      { action: "sketch", tokens: 256 },
+      { ...baseOpts, tree: join(fx.dir, "nonexistent-tree") },
+    );
+    expect(missingTree).toBe("Error: code_map tree directory is unavailable");
   } finally {
     fx.cleanup();
   }

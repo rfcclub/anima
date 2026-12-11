@@ -5,12 +5,11 @@
  * Both use only mechanisms the agent already has: git against the same clone source a work uses, and the review
  * action of the agent's own GitHub App, so authorship and the evidence check are unchanged.
  */
-import { chownSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { chownSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleGithubTool } from "../tools/github-app";
 import { runFovea, type FoveaConfig } from "../work/fovea";
-import { defaultDenyReadRoots } from "../work/sandbox";
 import type { ReviewEvent } from "./consumer";
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
@@ -157,6 +156,27 @@ export interface CreateReviewerImpactOptions {
   run?: typeof runFovea;
 }
 
+function verifyGitRef(cwd: string, ref: string): boolean {
+  const proc = Bun.spawnSync(["git", ...NEUTRAL, "rev-parse", "--verify", "--quiet", "--end-of-options", ref], {
+    cwd,
+    env: gitEnv(cwd),
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  return proc.exitCode === 0;
+}
+
+function resolveImpactBase(tree: string, rawBase: string): string {
+  const tryOriginFirst = !rawBase.startsWith("origin/")
+    && !rawBase.startsWith("refs/")
+    && !rawBase.startsWith("HEAD")
+    && !FULL_SHA.test(rawBase);
+  if (tryOriginFirst && verifyGitRef(tree, `origin/${rawBase}`)) return `origin/${rawBase}`;
+  if (verifyGitRef(tree, rawBase)) return rawBase;
+  return tryOriginFirst ? `origin/${rawBase}` : rawBase;
+}
+
 /**
  * Compute an untrusted code-map `impact` summary for a prepared PR review checkout (#278).
  * Returns `null` when disabled, missing a valid base ref, or failing softly so reviews never abort.
@@ -166,16 +186,15 @@ export function createReviewerImpact(
   options: CreateReviewerImpactOptions = {},
 ): (input: { repo: string; pr: number; headSha: string; baseRef?: string; tree: string; signal?: AbortSignal }) => Promise<string | null> {
   const run = options.run ?? runFovea;
-  const denyReadRoots = options.denyReadRoots ?? defaultDenyReadRoots();
+  const denyReadRoots = options.denyReadRoots ?? [];
   const parentEnv = options.parentEnv ?? process.env;
   const tokens = options.tokens ?? 900;
   return async ({ repo, baseRef, tree, signal }) => {
     if (!codeMap.enabled) return null;
-    const rawBase = options.repoBases?.[repo.toLowerCase()] ?? baseRef ?? options.defaultBase;
+    // Prefer the PR's actual base branch (fetched by reviewTreePreparer), then repoBases/defaultBase.
+    const rawBase = baseRef ?? options.repoBases?.[repo.toLowerCase()] ?? options.defaultBase;
     if (!rawBase) return null;
-    const targetBase = !rawBase.includes("/") && !rawBase.startsWith("HEAD") && existsSync(join(tree, ".git", "refs", "remotes", "origin", rawBase))
-      ? `origin/${rawBase}`
-      : rawBase;
+    const targetBase = resolveImpactBase(tree, rawBase);
     let workRoot: string | null = null;
     try {
       workRoot = realpathSync(mkdtempSync(join(tmpdir(), "anima-review-impact-")));

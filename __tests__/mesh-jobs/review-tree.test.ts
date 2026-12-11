@@ -130,4 +130,31 @@ describe("createReviewerImpact (#278)", () => {
       rmSync(fxRoot, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("resolves slash branch names, packed refs, and prefers PR baseRef over repoBases (#278)", async () => {
+    git(source, ["branch", "release/1.0", head]);
+    const prepare = reviewTreePreparer(() => source);
+    const tree = await prepare({ repo: "rfcclub/anima", headSha: head, baseRef: "release/1.0" });
+    expect(tree).not.toBeNull();
+    const fxRoot = mkdtempSync(join(tmpdir(), "rev-impact-slash-"));
+    const bin = join(fxRoot, "fake-fovea.sh");
+    writeFileSync(bin, "#!/bin/sh\nprintf 'IMPACT:%s\\n' \"$*\"\n");
+    chmodSync(bin, 0o755);
+    const noSbx = join(fxRoot, "no-sbx.sh");
+    writeFileSync(noSbx, "#!/bin/sh\nshift 2\nexec \"$@\"\n");
+    chmodSync(noSbx, 0o755);
+    try {
+      git(tree!.dir, ["pack-refs", "--all"]);
+      const impact = createReviewerImpact(
+        { enabled: true, binary: bin },
+        { defaultBase: "main", repoBases: { "rfcclub/anima": "other-base" }, sandboxBinary: noSbx, denyReadRoots: [] },
+      );
+      const out = await impact({ repo: "rfcclub/anima", pr: 720, headSha: head, baseRef: "release/1.0", tree: tree!.dir });
+      expect(out).toContain("--base origin/release/1.0");
+      expect(out).not.toContain("other-base");
+    } finally {
+      tree!.dispose();
+      rmSync(fxRoot, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

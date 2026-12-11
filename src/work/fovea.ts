@@ -137,6 +137,15 @@ function validateTmpDir(tmp: string): string | null {
   return null;
 }
 
+function validateTreeDir(tree: string): string | null {
+  try {
+    if (!statSync(tree).isDirectory()) return "Error: code_map tree directory is unavailable";
+  } catch {
+    return "Error: code_map tree directory is unavailable";
+  }
+  return null;
+}
+
 /** Validate and normalize one repo-relative ignore path (returns null on unsafe/traversal/empty values). */
 export function normalizeSafeRelativePath(entry: unknown): string | null {
   if (typeof entry !== "string" || /[\0\r\n]/.test(entry)) return null;
@@ -178,6 +187,7 @@ function mirrorWithoutIgnored(srcDir: string, dstDir: string, prefix: string[], 
     if (exactDrops.has(entry.name)) continue;
     const srcPath = join(srcDir, entry.name);
     const dstPath = join(dstDir, entry.name);
+    // Never traverse symlinks along ignore prefixes so mirror construction stays strictly inside `tree`.
     if (descendSet.has(entry.name) && entry.isDirectory()) {
       mkdirSync(dstPath, { mode: 0o700 });
       mirrorWithoutIgnored(srcPath, dstPath, [...prefix, entry.name], relevant);
@@ -339,14 +349,21 @@ export async function runFovea(req: FoveaRequest, opts: RunFoveaOptions): Promis
   if (binErr) return binErr;
   const tmpErr = validateTmpDir(opts.tmp);
   if (tmpErr) return tmpErr;
+  const treeErr = validateTreeDir(opts.tree);
+  if (treeErr) return treeErr;
   const parsedIgnore = normalizeIgnorePaths(opts.config);
   if ("error" in parsedIgnore) return parsedIgnore.error;
 
   // Apply the symlink mirror only for directory-walking modes; `impact` runs git diff on the real worktree.
   let viewDir: string | null = null;
-  const targetTree = parsedIgnore.paths.length > 0 && req.action !== "impact"
-    ? (viewDir = createIgnoreMirror(opts.tree, opts.tmp, parsedIgnore.paths))
-    : opts.tree;
+  if (parsedIgnore.paths.length > 0 && req.action !== "impact") {
+    try {
+      viewDir = createIgnoreMirror(opts.tree, opts.tmp, parsedIgnore.paths);
+    } catch (err) {
+      return `Error: code_map ignore view failed: ${sanitizeErrorReason(err)}`;
+    }
+  }
+  const targetTree = viewDir ?? opts.tree;
   const built = buildCliArgv(opts.config.binary, targetTree, req);
   if ("error" in built) {
     if (viewDir) {

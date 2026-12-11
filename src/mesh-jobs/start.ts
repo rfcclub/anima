@@ -150,7 +150,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       log("error", "mesh job consumer needs mesh presence (ANIMA_MESH_PRESENCE=on) — off");
       return null;
     }
-    const makeConsumer = (work?: WorkJobHandler) => new MeshJobConsumer({
+    const makeConsumer = (work?: WorkJobHandler, denyReadRoots?: string[]) => new MeshJobConsumer({
       workers: config.workers.map((worker) => ({
         agent: worker.agent,
         // Read on every call: the credential changes when the agent rejoins.
@@ -166,6 +166,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         reviewImpact: createReviewerImpact(config.work.codeMap, {
           defaultBase: config.work.base,
           ...(config.work.repoBases ? { repoBases: config.work.repoBases } : {}),
+          ...(denyReadRoots ? { denyReadRoots } : {}),
         }),
       } : {}),
       postReview: reviewPoster(),
@@ -205,11 +206,13 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     void (async () => {
       let handler: WorkJobHandler | undefined;
       let reconcile: (() => Promise<void>) | undefined;
+      let denyReadRoots: string[] | undefined;
       // The consumer is built after the runtime (it needs the handler), but the reconciler needs the consumer's busy
       // set. The closure is only read on a reconcile tick, long after both exist, so the reference is safe.
       let consumerRef: MeshJobConsumer | null = null;
       try {
-        const { createProductionWorkRuntime } = await import("../work/production");
+        const { createProductionWorkRuntime, defaultDenyReadRoots } = await import("../work/production");
+        denyReadRoots = defaultDenyReadRoots();
         const runtime = await createProductionWorkRuntime({
           config: work, gatewayUrl: config.gatewayUrl, heartbeatMs: config.heartbeatMs, presence, log,
           busyAgents: () => consumerRef?.busyAgents() ?? [],
@@ -226,7 +229,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       } catch {
         // The pipeline start below reports a bad config; the consumer keeps the default label.
       }
-      const consumer = makeConsumer(handler);
+      const consumer = makeConsumer(handler, denyReadRoots);
       consumerRef = consumer;
       timers.push(setInterval(() => { void consumer.tick(); }, config.intervalMs));
       if (reconcile) {
