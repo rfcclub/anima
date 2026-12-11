@@ -213,7 +213,9 @@ cleared automatically. Town and CLI session databases are both checked when they
 budget:
   dailyUsd: 5           # cap for one operator-local day, in USD
   warnAt: 0.8           # fraction of the cap that sends a warning notice (default 0.8)
-  onExceed: downgrade   # downgrade | pause (default pause)
+  onExceed: request     # request | pause | downgrade (default request)
+  downgradeTo:          # models you accept at the cap; used only by downgrade
+    - mid-model@provider
   timeZone: America/New_York   # whose midnight starts the day (default America/New_York)
 ```
 
@@ -222,15 +224,24 @@ Every field is optional in a room. A field the room leaves out comes from the co
 in either place the agent has no cap.
 
 - **`dailyUsd`** — The agent's estimated spend for the day is read from the cost ledger
-  (`~/.anima/cost.db`, priced with the same table as the `/cost` page) before each reflection and
-  expedition provider call.
+  (`~/.anima/cost.db`, priced with the same table as the `/cost` page) before each autonomous
+  provider call: reflection ticks, expeditions and shared meetings and encounters.
 - **`warnAt`** — At this fraction of the cap the server logs a `budget warning` and sends a
-  notice. The agent gets at most one warning notice and one cap notice per day.
-- **`onExceed`** — At the cap, `downgrade` makes the agent's reflection, expedition and shared
-  meeting/encounter calls try the cheapest model in their own route first (the primary model and
-  its fallback chain), with the rest of that route behind it as fallback. No other model is used,
-  so an agent whose route has one model keeps it. `pause` skips the agent's autonomous reflection
-  ticks, shared meetings and encounters included, while direct chat with the owner keeps working.
+  notice. The agent gets at most one warning notice and one cap notice per day, and one more cap
+  notice each time an approval raises the cap.
+- **`onExceed`** — What happens at the cap. In every case direct chat with the owner keeps working.
+  - `request` (default): the agent's autonomous model calls stop and the cap notice asks the owner
+    to approve more budget for the day with `anima budget approve <agent> <usd>`. The approval
+    raises that day's cap and the agent resumes on its next call, with no restart. The agent never
+    switches to a cheaper model on its own.
+  - `pause`: the agent's autonomous model calls stop until the next day. An approval still raises
+    the cap.
+  - `downgrade`: the agent keeps going only on the models listed in `downgradeTo`, so it never drops
+    to a model you have not vouched for. Only listed models in the call's own route (the primary
+    model and its fallback chain) are used, cheapest first, the other listed ones behind it as
+    fallback. If none of the route's models is listed, the call is refused. With no `downgradeTo`
+    list, `downgrade` acts as `request` and logs `budget downgrade has no downgradeTo list`.
+- **`downgradeTo`** — A list of `model@provider` refs, as in the provider config.
 - **`timeZone`** — An IANA zone. The day runs from local midnight to the next local midnight, so a
   daylight-saving day is 23 or 25 hours.
 

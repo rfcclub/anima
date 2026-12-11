@@ -168,7 +168,7 @@ bun start 2>&1 | tee anima.log
 ## Daily budget caps
 
 Agents can have a daily spend cap (anima #30). The server reads the caps once at start, so a
-change needs a restart.
+change to a cap needs a restart. Approvals of extra budget take effect without one.
 
 - **Colony default:** `$ANIMA_HOME/budget.yaml` (default `~/.anima/budget.yaml`), or the file named
   by `ANIMA_BUDGET_CONFIG`. It holds a `budget:` block with the same fields as a room's
@@ -178,16 +178,22 @@ change needs a restart.
   `room budget ignored` and that agent falls back to the colony default.
 - **Notice:** at `warnAt` and again at the cap, the server sends a Telegram message to the chat in
   `ANIMA_BUDGET_NOTIFY_CHAT_ID` when a Telegram gateway is running: at most one warning notice and
-  one cap notice per agent per day. Without it the notices are only logged.
-- **Actions at the cap:** `downgrade` makes the agent's reflection, expedition and shared
-  meeting/encounter calls try the cheapest model in their own route (primary plus fallback chain)
-  first, keeping the rest of the route as fallback; `pause` skips its autonomous reflection ticks.
-  Direct chat is not paused.
+  one cap notice per agent per day, plus one more cap notice after each approval is used up.
+  Without it the notices are only logged.
+- **At the cap:** by default (`onExceed: request`) the agent's autonomous model calls (reflection
+  ticks, expeditions, shared meetings and encounters) stop and the cap notice asks for more budget.
+  `pause` stops them until the next day. `downgrade` keeps them going only on the models listed in
+  `downgradeTo`. Direct chat is never stopped.
+- **Approving more budget:** `anima budget approve <agent> <usd>` adds that amount to the agent's
+  cap for its current day (in the agent's own time zone). Approvals are kept in
+  `$ANIMA_HOME/budget-approvals.json` (or the file named by `ANIMA_BUDGET_APPROVALS`) and read on
+  each check; approvals older than 31 days are dropped when a new one is written.
 
 Log lines to watch: `budget guard enabled` at start, `budget state changed` on every change of an
 agent's state (`ok`, `warn`, `exceeded`) and on each new day, `budget warning`, and
 `[reflection] <agent>: tick skipped, daily budget cap reached`. If the ledger cannot be read the
-guard logs `budget spend could not be read` and treats the agent as within budget.
+guard logs `budget spend could not be read` and treats the agent as within budget; an unreadable
+approvals file logs `budget approvals could not be read` and the configured cap applies.
 
 ## Health Monitoring
 

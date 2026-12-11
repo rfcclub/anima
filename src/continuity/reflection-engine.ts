@@ -136,7 +136,7 @@ interface ReflectionEngineDeps {
    * grants remain here; only the speech storage/runner boundary moves. */
   sharedConversations?: Pick<SharedAutonomousConversationAdapter, "speakEncounter" | "speakMeeting">;
   /**
-   * Daily budget (anima #30): when the agent is over its cap with `onExceed: pause`, autonomous
+   * Daily budget (anima #30): when the agent is over its cap with `onExceed: request` or `pause`, autonomous
    * ticks are skipped. Direct chat does not go through the tick runner and keeps working.
    */
   budget?: { isPaused(agentId: string): boolean | Promise<boolean> };
@@ -486,7 +486,7 @@ export class TickRunner {
     let claimedLeaseId: string | undefined;
     try {
       if (this.deps.budget && await this.deps.budget.isPaused(this.agentId)) {
-        console.log(`[reflection] ${this.agentId}: tick skipped, daily budget cap reached (onExceed: pause)`);
+        console.log(`[reflection] ${this.agentId}: tick skipped, daily budget cap reached`);
         return;
       }
       const ctx = await this.orient();
@@ -1539,7 +1539,7 @@ export interface ReflectionSchedulerOptions {
    * each TickRunner claims its own executor="reflection" candidate per tick
    * instead of the previous permanently-empty static activation object.
    */
-  /** Daily budget guard (anima #30): pauses autonomous ticks and downgrades reflection calls per agent. */
+  /** Daily budget guard (anima #30): stops autonomous model calls at an agent's cap unless it may downgrade. */
   budget?: BudgetGuard;
   activationLayer?: {
     store: { completeLease(leaseId: string, now: number): boolean };

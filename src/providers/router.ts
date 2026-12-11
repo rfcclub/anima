@@ -20,9 +20,9 @@ interface ModeRouterOptions {
   /** Where the leaf calls this router makes are recorded (injectable for testing). */
   meter?: MeterOptions;
   /**
-   * Daily budget check (anima #30), read before each query that names an agent. When the agent is
-   * over its cap and its budget says `downgrade`, the query tries the cheapest model in its own route
-   * first, with the rest of that route behind it.
+   * Daily budget check (anima #30), read before each query that names an agent. Over the cap the
+   * query runs only on the models the owner listed in `downgradeTo` (cheapest first, within its own
+   * route), or is refused until the owner approves more budget.
    */
   budget?: { check(agentId: string): BudgetDecision | Promise<BudgetDecision> };
   /** Price lookup used to rank models for a downgrade (injectable for testing). Default: the pricing table. */
@@ -91,46 +91,54 @@ export class ModeRouter {
     req.signal?.throwIfAborted();
     const chain = this.buildChain();
 
-    const downgrade = await this.overBudget(req);
+    const allowed = await this.budgetRoute(req);
     req.signal?.throwIfAborted();
 
     // If agent has a fallback config, use that chain. Otherwise use modeMap resolution.
     if (chain.length > 0) {
-      return this.queryChain(req, downgrade ? this.cheapestFirst(req, chain, (entry) => entry.ref) : chain);
+      return this.queryChain(req, allowed ? this.approvedCheapestFirst(req, chain, (entry) => entry.ref, allowed) : chain);
     }
 
     const refs = this.resolve(mode);
-    return this.queryModeMap(req, downgrade ? this.cheapestFirst(req, refs, (ref) => ref) : refs);
-  }
-
-  /** True when the requesting agent is over its daily cap and its budget says to downgrade. */
-  private async overBudget(req: ProviderRequest): Promise<boolean> {
-    if (!this.budget || !req.agent) return false;
-    const decision = await this.budget.check(req.agent);
-    return decision.state === "exceeded" && decision.action === "downgrade";
+    return this.queryModeMap(req, allowed ? this.approvedCheapestFirst(req, refs, (ref) => ref, allowed) : refs);
   }
 
   /**
-   * The request's own route reordered cheapest first, for an agent over its daily cap with
-   * `onExceed: downgrade`. Only the models this request could already use are candidates, so the
-   * downgrade never reaches a provider outside the route, and the rest of the route stays behind the
-   * cheapest as its fallback. A ref the registry cannot resolve keeps its place at the end.
+   * The daily budget check for the requesting agent. Undefined means the usual route. Over the cap
+   * with `downgrade`, the models the owner listed in `downgradeTo`; over the cap with `request` or
+   * `pause`, the call is refused, so the agent spends nothing more until the owner approves more
+   * budget or the day ends.
    */
-  private cheapestFirst<T>(req: ProviderRequest, route: T[], refOf: (entry: T) => ModelRef): T[] {
+  private async budgetRoute(req: ProviderRequest): Promise<Set<string> | undefined> {
+    if (!this.budget || !req.agent) return undefined;
+    const decision = await this.budget.check(req.agent);
+    if (decision.state !== "exceeded") return undefined;
+    if (decision.action === "downgrade" && decision.downgradeTo?.length) return new Set(decision.downgradeTo);
+    throw new ProviderError("QUOTA_EXHAUSTED", "router", `${req.agent} reached its daily budget cap; waiting for the owner to approve more`);
+  }
+
+  /**
+   * The request's own route cut to the models the owner approved for a downgrade, cheapest first,
+   * the rest of them behind it as fallback. Only models this request could already use are kept, so a
+   * downgrade never reaches a provider outside the route. When none of the route's models is
+   * approved, the call is refused rather than run on a model nobody vouched for.
+   */
+  private approvedCheapestFirst<T>(req: ProviderRequest, route: T[], refOf: (entry: T) => ModelRef, allowed: Set<string>): T[] {
     const resolved: Array<{ entry: T; provider: string; model: string }> = [];
-    const unresolved: T[] = [];
     for (const entry of route) {
+      if (!allowed.has(refOf(entry))) continue;
       try {
         const { provider, model } = this.registry.resolve(refOf(entry));
         resolved.push({ entry, provider: provider.id, model: model.id });
       } catch {
-        unresolved.push(entry);
+        // A ref the registry cannot resolve is not a candidate.
       }
     }
-    const ordered = [...orderByCost(resolved, this.priceOf).map((c) => c.entry), ...unresolved];
-    if (ordered.length > 0) {
-      console.log(`[budget] ${req.agent} is over its daily cap; routing to the cheapest model ${refOf(ordered[0]!)} first`);
+    const ordered = orderByCost(resolved, this.priceOf).map((c) => c.entry);
+    if (ordered.length === 0) {
+      throw new ProviderError("QUOTA_EXHAUSTED", "router", `${req.agent} reached its daily budget cap and no model in this route is listed in downgradeTo`);
     }
+    console.log(`[budget] ${req.agent} is over its daily cap; using the approved model ${refOf(ordered[0]!)} first`);
     return ordered;
   }
 

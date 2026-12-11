@@ -5,31 +5,36 @@
  *
  *   budget:
  *     dailyUsd: 5          # the cap for one operator-local day
- *     warnAt: 0.8          # fraction of the cap that sends one notice per day
- *     onExceed: downgrade  # downgrade | pause
+ *     warnAt: 0.8          # fraction of the cap that sends a warning notice
+ *     onExceed: request    # request | pause | downgrade
+ *     downgradeTo: []      # models the owner accepts at the cap (downgrade only)
  *     timeZone: America/New_York
  *
- * The ledger is read before each provider call. At `warnAt` the guard logs and
- * sends one notice per agent per day. At the cap, `downgrade` tells the
- * ModeRouter to use the cheapest configured model, and `pause` tells the
- * reflection scheduler to skip autonomous ticks; direct chat still runs.
- * Every change of an agent's budget state is logged.
+ * The ledger is read before each autonomous provider call. At `warnAt` the
+ * guard logs and sends a notice. At the cap the agent's autonomous model calls
+ * stop: `request` (the default) asks the owner to approve more budget for the
+ * day, `pause` waits for the next day, and `downgrade` keeps going only on the
+ * models listed in `downgradeTo`, so the agent never drops to a model the owner
+ * has not vouched for. An approval raises that day's cap and work resumes.
+ * Direct chat is never stopped. Every change of an agent's budget state is logged.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import yaml from "js-yaml";
 import type { Database } from "bun:sqlite";
 import { getPrice, type ModelPrice } from "./pricing";
 import { CostReporter, type ReporterOptions } from "./reporter";
 
-export type BudgetExceedAction = "downgrade" | "pause";
+export type BudgetExceedAction = "request" | "pause" | "downgrade";
 
 export interface BudgetSettings {
   dailyUsd: number;
   warnAt: number;
   onExceed: BudgetExceedAction;
+  /** Models (model@provider) the owner accepts once the cap is reached; used only by `downgrade`. */
+  downgradeTo: string[];
   /** IANA zone whose midnight starts a budget day. */
   timeZone: string;
 }
@@ -38,7 +43,7 @@ export interface BudgetSettings {
 export type BudgetOverrides = Partial<BudgetSettings>;
 
 export const DEFAULT_WARN_AT = 0.8;
-export const DEFAULT_ON_EXCEED: BudgetExceedAction = "pause";
+export const DEFAULT_ON_EXCEED: BudgetExceedAction = "request";
 export const DEFAULT_BUDGET_TIME_ZONE = "America/New_York";
 
 export class BudgetConfigError extends Error {
@@ -67,10 +72,17 @@ export function parseBudgetBlock(raw: unknown, path = "budget"): BudgetOverrides
     out.warnAt = block.warnAt;
   }
   if (block.onExceed !== undefined) {
-    if (block.onExceed !== "downgrade" && block.onExceed !== "pause") {
-      throw new BudgetConfigError(`invalid field: ${path}.onExceed (downgrade | pause)`);
+    if (block.onExceed !== "request" && block.onExceed !== "pause" && block.onExceed !== "downgrade") {
+      throw new BudgetConfigError(`invalid field: ${path}.onExceed (request | pause | downgrade)`);
     }
     out.onExceed = block.onExceed;
+  }
+  if (block.downgradeTo !== undefined) {
+    const list = block.downgradeTo;
+    if (!Array.isArray(list) || !list.every((ref) => typeof ref === "string" && /^[^@\s]+@[^@\s]+$/.test(ref))) {
+      throw new BudgetConfigError(`invalid field: ${path}.downgradeTo (a list of model@provider)`);
+    }
+    out.downgradeTo = list as string[];
   }
   if (block.timeZone !== undefined) {
     if (typeof block.timeZone !== "string" || !isValidTimeZone(block.timeZone)) {
@@ -89,6 +101,7 @@ export function resolveBudget(agent?: BudgetOverrides, colony?: BudgetOverrides)
     dailyUsd,
     warnAt: agent?.warnAt ?? colony?.warnAt ?? DEFAULT_WARN_AT,
     onExceed: agent?.onExceed ?? colony?.onExceed ?? DEFAULT_ON_EXCEED,
+    downgradeTo: agent?.downgradeTo ?? colony?.downgradeTo ?? [],
     timeZone: agent?.timeZone ?? colony?.timeZone ?? DEFAULT_BUDGET_TIME_ZONE,
   };
 }
@@ -150,11 +163,21 @@ export interface BudgetDecision {
   agentId: string;
   state: BudgetState;
   spentUsd: number;
+  /** The configured cap. */
   dailyUsd?: number;
+  /** Extra budget the owner approved for this day. */
+  approvedUsd?: number;
+  /** The cap in force: dailyUsd plus approvedUsd. */
+  capUsd?: number;
   day?: string;
   /** Set only when the state is `exceeded`. */
   action?: BudgetExceedAction;
+  /** With action `downgrade`: the only models the agent may use. */
+  downgradeTo?: string[];
 }
+
+/** Extra USD the owner approved for an agent on a budget day (YYYY-MM-DD). */
+export type ApprovalReader = (agentId: string, day: string) => number;
 
 /** Reads one agent's estimated spend in [since, until). */
 export type SpendReader = (agentId: string, since: string, until: string) => number | Promise<number>;
@@ -165,6 +188,8 @@ export interface BudgetGuardOptions {
   /** The agent's resolved budget, or undefined for no budget. */
   budgetFor: (agentId: string) => BudgetSettings | undefined;
   spend: SpendReader;
+  /** Approvals of extra budget; default none. */
+  approved?: ApprovalReader;
   now?: () => number;
   /** Sends the once-per-day warning (Telegram in production). Failures are logged, never thrown. */
   notify?: (text: string) => void | Promise<void>;
@@ -176,47 +201,67 @@ export class BudgetGuard {
   private readonly log: BudgetLog;
   private readonly lastState = new Map<string, string>();
   private readonly noticeSent = new Map<string, string>();
+  private readonly noDowngradeList = new Set<string>();
 
   constructor(private readonly options: BudgetGuardOptions) {
     this.now = options.now ?? Date.now;
     this.log = options.log ?? ((level, msg, fields) => (level === "error" ? console.error : console.log)(`[budget] ${msg}`, fields ?? {}));
   }
 
-  /** Reads the ledger for the agent's current day and says where it stands. A spend that cannot be read counts as within budget. */
+  /**
+   * Reads the ledger for the agent's current day and says where it stands. A spend that cannot be
+   * read counts as within budget. Approved extra budget for the day raises the cap.
+   */
   async check(agentId: string): Promise<BudgetDecision> {
     const settings = this.options.budgetFor(agentId);
     if (!settings) return { agentId, state: "unbudgeted", spentUsd: 0 };
 
     const day = budgetDay(this.now(), settings.timeZone);
+    let approvedUsd = 0;
+    try {
+      approvedUsd = this.options.approved?.(agentId, day.key) ?? 0;
+    } catch (error) {
+      this.log("error", "budget approvals could not be read; using the configured cap", { agent: agentId, error: String(error) });
+    }
+    const capUsd = settings.dailyUsd + approvedUsd;
+    const base = { agentId, dailyUsd: settings.dailyUsd, approvedUsd, capUsd, day: day.key };
+
     let spentUsd: number;
     try {
       spentUsd = await this.options.spend(agentId, day.since, day.until);
     } catch (error) {
       this.log("error", "budget spend could not be read; treating as within budget", { agent: agentId, error: String(error) });
-      return { agentId, state: "ok", spentUsd: 0, dailyUsd: settings.dailyUsd, day: day.key };
+      return { ...base, state: "ok", spentUsd: 0 };
     }
 
     let state: BudgetState = "ok";
-    if (spentUsd >= settings.dailyUsd) state = "exceeded";
-    else if (spentUsd >= settings.dailyUsd * settings.warnAt) state = "warn";
+    if (spentUsd >= capUsd) state = "exceeded";
+    else if (spentUsd >= capUsd * settings.warnAt) state = "warn";
 
-    const decision: BudgetDecision = {
-      agentId,
-      state,
-      spentUsd,
-      dailyUsd: settings.dailyUsd,
-      day: day.key,
-      ...(state === "exceeded" ? { action: settings.onExceed } : {}),
-    };
+    const decision: BudgetDecision = { ...base, state, spentUsd };
+    if (state === "exceeded") {
+      decision.action = this.actionFor(agentId, settings);
+      if (decision.action === "downgrade") decision.downgradeTo = settings.downgradeTo;
+    }
     this.recordChange(decision);
-    if (state === "warn" || state === "exceeded") await this.warnOnce(decision, settings);
+    if (state === "warn" || state === "exceeded") await this.warnOnce(decision);
     return decision;
   }
 
-  /** True when the agent is over its cap and its budget says to pause autonomous work. */
+  /** True when the agent is over its cap and may not keep going on approved cheaper models. */
   async isPaused(agentId: string): Promise<boolean> {
     const decision = await this.check(agentId);
-    return decision.state === "exceeded" && decision.action === "pause";
+    return decision.state === "exceeded" && decision.action !== "downgrade";
+  }
+
+  /** `downgrade` with no `downgradeTo` has no model the owner vouched for, so it asks for budget instead. */
+  private actionFor(agentId: string, settings: BudgetSettings): BudgetExceedAction {
+    if (settings.onExceed !== "downgrade" || settings.downgradeTo.length > 0) return settings.onExceed;
+    if (!this.noDowngradeList.has(agentId)) {
+      this.noDowngradeList.add(agentId);
+      this.log("error", "budget downgrade has no downgradeTo list; asking for more budget instead", { agent: agentId });
+    }
+    return "request";
   }
 
   private recordChange(decision: BudgetDecision): void {
@@ -228,21 +273,19 @@ export class BudgetGuard {
       day: decision.day,
       state: decision.state,
       spentUsd: round(decision.spentUsd),
-      dailyUsd: decision.dailyUsd,
+      capUsd: decision.capUsd,
       ...(decision.action ? { action: decision.action } : {}),
     });
   }
 
-  private async warnOnce(decision: BudgetDecision, settings: BudgetSettings): Promise<void> {
-    // At most one warn notice and one cap notice per agent per day.
+  private async warnOnce(decision: BudgetDecision): Promise<void> {
+    // One warning and one cap notice per agent per day, and again after an approval raises the cap.
     const key = `${decision.agentId}:${decision.state}`;
-    if (this.noticeSent.get(key) === decision.day) return;
-    this.noticeSent.set(key, decision.day!);
-    const percent = Math.round((decision.spentUsd / settings.dailyUsd) * 100);
-    const text = decision.state === "exceeded"
-      ? `Budget: ${decision.agentId} reached its daily cap ($${round(decision.spentUsd)} of $${settings.dailyUsd}); action: ${settings.onExceed}.`
-      : `Budget: ${decision.agentId} has used ${percent}% of its daily cap ($${round(decision.spentUsd)} of $${settings.dailyUsd}).`;
-    this.log("info", "budget warning", { agent: decision.agentId, day: decision.day, spentUsd: round(decision.spentUsd), dailyUsd: settings.dailyUsd, state: decision.state });
+    const sent = `${decision.day}:${decision.capUsd}`;
+    if (this.noticeSent.get(key) === sent) return;
+    this.noticeSent.set(key, sent);
+    const text = noticeText(decision);
+    this.log("info", "budget warning", { agent: decision.agentId, day: decision.day, spentUsd: round(decision.spentUsd), capUsd: decision.capUsd, state: decision.state });
     if (!this.options.notify) return;
     try {
       await this.options.notify(text);
@@ -254,6 +297,18 @@ export class BudgetGuard {
 
 function round(n: number): number {
   return Math.round(n * 10000) / 10000;
+}
+
+function noticeText(d: BudgetDecision): string {
+  const approved = d.approvedUsd ? `, including $${round(d.approvedUsd)} approved today` : "";
+  const usage = `$${round(d.spentUsd)} of $${round(d.capUsd ?? 0)}${approved}`;
+  if (d.state !== "exceeded") {
+    return `Budget: ${d.agentId} has used ${Math.round((d.spentUsd / (d.capUsd || 1)) * 100)}% of its daily cap (${usage}).`;
+  }
+  const head = `Budget: ${d.agentId} reached its daily cap (${usage}).`;
+  if (d.action === "downgrade") return `${head} It continues only on the approved models: ${(d.downgradeTo ?? []).join(", ")}.`;
+  if (d.action === "pause") return `${head} Its autonomous work is paused until tomorrow.`;
+  return `${head} Its autonomous work is paused. To allow more today, run: anima budget approve ${d.agentId} <usd>`;
 }
 
 /** A SpendReader over the cost ledger: the estimated USD of the agent's calls in the window. */
@@ -328,6 +383,8 @@ export interface CreateBudgetGuardOptions {
   colonyPath?: string;
   /** Spend source; default the process cost ledger. */
   spend?: SpendReader;
+  /** Approvals of extra budget; default the approvals file (resolveBudgetApprovalsPath()). */
+  approved?: ApprovalReader;
   notify?: BudgetGuardOptions["notify"];
   log?: BudgetLog;
   now?: () => number;
@@ -358,8 +415,80 @@ export async function createBudgetGuard(options: CreateBudgetGuardOptions): Prom
   return new BudgetGuard({
     budgetFor: (agentId) => resolveBudget(rooms.get(agentId), colony),
     spend,
+    approved: options.approved ?? fileApprovalReader(resolveBudgetApprovalsPath()),
     notify: options.notify,
     log: options.log,
     now: options.now,
   });
+}
+
+// --- Approvals of extra budget ---
+
+export interface BudgetApproval {
+  agent: string;
+  /** The agent's budget day, YYYY-MM-DD in its time zone. */
+  day: string;
+  usd: number;
+  /** ISO-8601 instant the approval was recorded. */
+  at: string;
+}
+
+/** Where approvals live: ANIMA_BUDGET_APPROVALS, else $ANIMA_HOME/budget-approvals.json (default ~/.anima). */
+export function resolveBudgetApprovalsPath(env: Record<string, string | undefined> = process.env): string {
+  if (env.ANIMA_BUDGET_APPROVALS) return env.ANIMA_BUDGET_APPROVALS;
+  return join(env.ANIMA_HOME ?? join(env.HOME ?? homedir(), ".anima"), "budget-approvals.json");
+}
+
+/** Every recorded approval. A missing file has none; a malformed one throws. */
+export function readBudgetApprovals(path: string): BudgetApproval[] {
+  if (!existsSync(path)) return [];
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as { approvals?: unknown };
+  if (!Array.isArray(parsed?.approvals)) throw new Error(`invalid budget approvals file: ${path}`);
+  return parsed.approvals.filter((a): a is BudgetApproval =>
+    typeof a === "object" && a !== null &&
+    typeof (a as BudgetApproval).agent === "string" &&
+    typeof (a as BudgetApproval).day === "string" &&
+    typeof (a as BudgetApproval).usd === "number" && Number.isFinite((a as BudgetApproval).usd) && (a as BudgetApproval).usd > 0);
+}
+
+/** Reads the approvals file on each check, so an approval takes effect without a restart. */
+export function fileApprovalReader(path: string): ApprovalReader {
+  return (agentId, day) => readBudgetApprovals(path)
+    .filter((a) => a.agent === agentId && a.day === day)
+    .reduce((sum, a) => sum + a.usd, 0);
+}
+
+/** Records an approval of extra budget, written atomically. Approvals older than 31 days are dropped. */
+export function recordBudgetApproval(path: string, approval: BudgetApproval, nowMs = Date.now()): void {
+  if (!(Number.isFinite(approval.usd) && approval.usd > 0)) throw new BudgetConfigError("an approval needs a USD amount > 0");
+  const keepAfter = new Date(nowMs - 31 * 86_400_000).toISOString().slice(0, 10);
+  const approvals = [...readBudgetApprovals(path).filter((a) => a.day >= keepAfter), approval];
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ approvals }, null, 2) + "\n");
+  renameSync(tmp, path);
+}
+
+/**
+ * `anima budget approve <agent> <usd>`: adds extra budget for the agent's current day (in its own
+ * time zone) and returns the new cap. The running server reads approvals on each check.
+ */
+export async function approveBudget(options: {
+  agent: string;
+  usd: number;
+  roomsDir: string;
+  colonyPath?: string;
+  approvalsPath?: string;
+  now?: number;
+}): Promise<{ day: string; dailyUsd: number; approvedUsd: number; capUsd: number }> {
+  const colonyPath = options.colonyPath ?? resolveColonyBudgetPath();
+  const rooms = await loadRoomBudgets(options.roomsDir);
+  const settings = resolveBudget(rooms.get(options.agent), loadColonyBudget(colonyPath));
+  if (!settings) throw new BudgetConfigError(`${options.agent} has no daily budget`);
+  const now = options.now ?? Date.now();
+  const day = budgetDay(now, settings.timeZone).key;
+  const approvalsPath = options.approvalsPath ?? resolveBudgetApprovalsPath();
+  recordBudgetApproval(approvalsPath, { agent: options.agent, day, usd: options.usd, at: new Date(now).toISOString() }, now);
+  const approvedUsd = fileApprovalReader(approvalsPath)(options.agent, day);
+  return { day, dailyUsd: settings.dailyUsd, approvedUsd, capUsd: settings.dailyUsd + approvedUsd };
 }

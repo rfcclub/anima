@@ -15,6 +15,10 @@ import {
   budgetDay,
   cheapestCandidate,
   orderByCost,
+  approveBudget,
+  fileApprovalReader,
+  readBudgetApprovals,
+  recordBudgetApproval,
   createBudgetGuard,
   ledgerSpendReader,
   parseBudgetBlock,
@@ -42,7 +46,7 @@ afterEach(() => {
 });
 
 const NY = "America/New_York";
-const settings = (over: Partial<BudgetSettings> = {}): BudgetSettings => ({ dailyUsd: 10, warnAt: 0.8, onExceed: "downgrade", timeZone: NY, ...over });
+const settings = (over: Partial<BudgetSettings> = {}): BudgetSettings => ({ dailyUsd: 10, warnAt: 0.8, onExceed: "request", downgradeTo: [], timeZone: NY, ...over });
 
 describe("budget config", () => {
   test("a block parses each field and rejects a wrong one with its path", () => {
@@ -51,13 +55,17 @@ describe("budget config", () => {
     expect(() => parseBudgetBlock({ dailyUsd: -1 })).toThrow(BudgetConfigError);
     expect(() => parseBudgetBlock({ warnAt: 1.5 })).toThrow("budget.warnAt");
     expect(() => parseBudgetBlock({ onExceed: "stop" })).toThrow("budget.onExceed");
+    expect(parseBudgetBlock({ onExceed: "downgrade", downgradeTo: ["mid@claude"] })).toEqual({ onExceed: "downgrade", downgradeTo: ["mid@claude"] });
+    expect(() => parseBudgetBlock({ downgradeTo: ["mid"] })).toThrow("budget.downgradeTo");
+    expect(() => parseBudgetBlock({ downgradeTo: "mid@claude" })).toThrow("budget.downgradeTo");
     expect(() => parseBudgetBlock({ timeZone: "Mars/Olympus" })).toThrow("budget.timeZone");
   });
 
   test("the agent's fields override the colony default one by one; no dailyUsd means no budget", () => {
     expect(resolveBudget(undefined, { warnAt: 0.5 })).toBeUndefined();
-    expect(resolveBudget({ onExceed: "downgrade" }, { dailyUsd: 3, warnAt: 0.5 })).toEqual({ dailyUsd: 3, warnAt: 0.5, onExceed: "downgrade", timeZone: NY });
-    expect(resolveBudget({ dailyUsd: 1 }, undefined)).toEqual({ dailyUsd: 1, warnAt: 0.8, onExceed: "pause", timeZone: NY });
+    expect(resolveBudget({ onExceed: "downgrade" }, { dailyUsd: 3, warnAt: 0.5, downgradeTo: ["mid@claude"] })).toEqual({ dailyUsd: 3, warnAt: 0.5, onExceed: "downgrade", downgradeTo: ["mid@claude"], timeZone: NY });
+    // The default at the cap is to ask the owner for more budget.
+    expect(resolveBudget({ dailyUsd: 1 }, undefined)).toEqual({ dailyUsd: 1, warnAt: 0.8, onExceed: "request", downgradeTo: [], timeZone: NY });
   });
 
   test("a room config carries its budget block, and an invalid one fails validation", () => {
@@ -160,6 +168,49 @@ describe("BudgetGuard", () => {
     expect(notices[0]).toContain("daily cap");
   });
 
+  test("at the cap the default asks for more budget, and an approval raises the cap for that day", async () => {
+    const spent = { usd: 10.5 };
+    const clock = { ms: Date.parse("2026-12-10T15:00:00Z") };
+    const approvals = new Map<string, number>();
+    const notices: string[] = [];
+    const guard = new BudgetGuard({
+      budgetFor: () => settings(),
+      spend: () => spent.usd,
+      approved: (agent, day) => approvals.get(`${agent}:${day}`) ?? 0,
+      now: () => clock.ms,
+      notify: (text) => { notices.push(text); },
+      log: () => {},
+    });
+
+    expect(await guard.check("bruno")).toMatchObject({ state: "exceeded", action: "request", capUsd: 10 });
+    expect(await guard.isPaused("bruno")).toBe(true);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain("anima budget approve bruno <usd>");
+
+    approvals.set("bruno:2026-12-10", 5);
+    expect(await guard.check("bruno")).toMatchObject({ state: "ok", approvedUsd: 5, capUsd: 15 });
+    expect(await guard.isPaused("bruno")).toBe(false);
+
+    // Spending through the raised cap asks again; the next day starts from the configured cap.
+    spent.usd = 15;
+    expect(await guard.check("bruno")).toMatchObject({ state: "exceeded", action: "request", capUsd: 15 });
+    expect(notices.filter((n) => n.includes("reached its daily cap"))).toHaveLength(2);
+    clock.ms = Date.parse("2026-12-11T15:00:00Z");
+    expect(await guard.check("bruno")).toMatchObject({ state: "exceeded", approvedUsd: 0, capUsd: 10 });
+  });
+
+  test("downgrade keeps going only on the listed models; with no list it asks for budget instead", async () => {
+    const logs: string[] = [];
+    const listed = new BudgetGuard({ budgetFor: () => settings({ onExceed: "downgrade", downgradeTo: ["mid@claude"] }), spend: () => 11, log: () => {} });
+    expect(await listed.check("bruno")).toMatchObject({ state: "exceeded", action: "downgrade", downgradeTo: ["mid@claude"] });
+    expect(await listed.isPaused("bruno")).toBe(false);
+
+    const unlisted = new BudgetGuard({ budgetFor: () => settings({ onExceed: "downgrade" }), spend: () => 11, log: (_l, msg) => { logs.push(msg); } });
+    expect(await unlisted.check("bruno")).toMatchObject({ state: "exceeded", action: "request" });
+    expect(await unlisted.isPaused("bruno")).toBe(true);
+    expect(logs.filter((m) => m.includes("no downgradeTo list"))).toHaveLength(1);
+  });
+
   test("every state change is logged once; an unbudgeted agent is never read", async () => {
     const spent = { usd: 1 };
     const clock = { ms: Date.parse("2026-12-10T15:00:00Z") };
@@ -219,6 +270,25 @@ describe("spend from the cost ledger", () => {
 });
 
 describe("createBudgetGuard", () => {
+  test("approve adds budget for the agent's own day in the approvals file, read on the next check", async () => {
+    const rooms = tmp("anima-budget-rooms-");
+    mkdirSync(join(rooms, "bruno"));
+    writeFileSync(join(rooms, "bruno", "config.yaml"), "budget:\n  dailyUsd: 2\n  timeZone: America/Los_Angeles\n");
+    const colonyPath = join(rooms, "budget.yaml");
+    const approvalsPath = join(rooms, "approvals", "budget-approvals.json");
+    // 06:00 UTC is still Dec 9 in Los Angeles.
+    const now = Date.parse("2026-12-10T06:00:00Z");
+    const first = await approveBudget({ agent: "bruno", usd: 3, roomsDir: rooms, colonyPath, approvalsPath, now });
+    expect(first).toEqual({ day: "2026-12-09", dailyUsd: 2, approvedUsd: 3, capUsd: 5 });
+    expect((await approveBudget({ agent: "bruno", usd: 1.5, roomsDir: rooms, colonyPath, approvalsPath, now })).capUsd).toBe(6.5);
+    expect(readBudgetApprovals(approvalsPath)).toHaveLength(2);
+
+    const guard = await createBudgetGuard({ roomsDir: rooms, colonyPath, spend: () => 4, approved: fileApprovalReader(approvalsPath), now: () => now, log: () => {} });
+    expect(await guard!.check("bruno")).toMatchObject({ state: "ok", capUsd: 6.5 });
+    await expect(approveBudget({ agent: "lena", usd: 1, roomsDir: rooms, colonyPath, approvalsPath, now })).rejects.toThrow("no daily budget");
+    expect(() => recordBudgetApproval(approvalsPath, { agent: "bruno", day: "2026-12-09", usd: 0, at: "" })).toThrow(BudgetConfigError);
+  });
+
   test("no dailyUsd anywhere means no guard", async () => {
     const rooms = tmp("anima-budget-rooms-");
     mkdirSync(join(rooms, "bruno"));
@@ -229,13 +299,13 @@ describe("createBudgetGuard", () => {
   test("a room block overrides the colony default; an invalid room block is ignored and logged", async () => {
     const rooms = tmp("anima-budget-rooms-");
     for (const agent of ["bruno", "lena", "mira"]) mkdirSync(join(rooms, agent));
-    writeFileSync(join(rooms, "bruno", "config.yaml"), "budget:\n  dailyUsd: 1\n  onExceed: downgrade\n");
+    writeFileSync(join(rooms, "bruno", "config.yaml"), "budget:\n  dailyUsd: 1\n  onExceed: downgrade\n  downgradeTo: [mid@claude]\n");
     writeFileSync(join(rooms, "lena", "config.yaml"), "identity:\n  name: lena\n");
     writeFileSync(join(rooms, "mira", "config.yaml"), "budget:\n  onExceed: stop\n");
     const colonyPath = join(rooms, "budget.yaml");
     writeFileSync(colonyPath, "budget:\n  dailyUsd: 5\n  onExceed: pause\n");
     const logs: string[] = [];
-    const guard = await createBudgetGuard({ roomsDir: rooms, colonyPath, spend: () => 2, log: (_l, msg) => { logs.push(msg); } });
+    const guard = await createBudgetGuard({ roomsDir: rooms, colonyPath, spend: () => 2, approved: () => 0, log: (_l, msg) => { logs.push(msg); } });
     expect(guard).toBeDefined();
     expect(await guard!.check("bruno")).toMatchObject({ state: "exceeded", action: "downgrade", dailyUsd: 1 });
     expect(await guard!.check("lena")).toMatchObject({ state: "ok", dailyUsd: 5 });
@@ -283,18 +353,18 @@ function recordingFactory(calls: string[]) {
 
 const EMPTY: ModeMap = { chatting: [], programming: [], image: [], private: [], philosophy: [], creative: [] };
 
-describe("ModeRouter budget downgrade", () => {
+describe("ModeRouter at the budget cap", () => {
   const breakerPaths: string[] = [];
   afterEach(() => {
     for (const p of breakerPaths.splice(0)) for (const f of [p, `${p}.tmp`]) if (existsSync(f)) unlinkSync(f);
   });
-  const registry = () => makeRegistry([{ id: "claude", models: ["big", "mid"] }, { id: "minimax", models: ["small"] }]) as any;
+  const registry = () => makeRegistry([{ id: "claude", models: ["big", "mid", "lite"] }, { id: "minimax", models: ["small"] }]) as any;
   function router(decision: Partial<BudgetDecision>, calls: string[], checks: string[], opts: { chain?: boolean; failing?: string[] } = {}) {
     const breakerPath = join(tmpdir(), `anima-budget-breaker-${crypto.randomUUID()}.json`);
     breakerPaths.push(breakerPath);
     const failing = new Set(opts.failing ?? []);
-    return new ModeRouter(registry(), { ...EMPTY, chatting: ["big@claude", "mid@claude"], creative: ["small@minimax"] }, {
-      ...(opts.chain === false ? {} : { providerConfig: { type: "claude", model: "big", retry: 1, fallback: [{ type: "claude", model: "mid", retry: 1 }] } }),
+    return new ModeRouter(registry(), { ...EMPTY, chatting: ["big@claude", "mid@claude", "lite@claude"], creative: ["small@minimax"] }, {
+      ...(opts.chain === false ? {} : { providerConfig: { type: "claude", model: "big", retry: 1, fallback: [{ type: "claude", model: "mid", retry: 1 }, { type: "claude", model: "lite", retry: 1 }] } }),
       breaker: new CircuitBreaker(breakerPath),
       createProvider: (providerId: string): Provider => ({
         name: providerId,
@@ -311,40 +381,56 @@ describe("ModeRouter budget downgrade", () => {
     });
   }
   const req = (): ProviderRequest => ({ messages: [{ role: "user", content: "hi" }], agent: "bruno", mode: "auto" });
-  const over = { state: "exceeded" as const, action: "downgrade" as const };
+  // lite@claude is cheapest in the route, but the owner only vouched for mid and big.
+  const downgrade = { state: "exceeded" as const, action: "downgrade" as const, downgradeTo: ["mid@claude", "big@claude", "small@minimax"] };
 
-  test("at 100% with downgrade the router tries the cheapest model of the request's own route first", async () => {
-    const calls: string[] = [], checks: string[] = [];
-    await router(over, calls, checks).query(req(), "chatting");
-    // small@minimax is cheaper but sits only in another mode's map, so it is never a candidate.
-    expect(calls).toEqual(["mid@claude"]);
-    expect(checks).toEqual(["bruno"]);
+  test("over the cap with request or pause, the call is refused and no model is used", async () => {
+    for (const action of ["request", "pause"] as const) {
+      const calls: string[] = [], checks: string[] = [];
+      const err = await router({ state: "exceeded", action }, calls, checks).query(req(), "chatting").catch((e) => e);
+      expect(err).toBeInstanceOf(ProviderError);
+      expect((err as ProviderError).code).toBe("QUOTA_EXHAUSTED");
+      expect(calls).toEqual([]);
+      expect(checks).toEqual(["bruno"]);
+    }
   });
 
-  test("the rest of the route stays behind the cheapest model as its fallback", async () => {
+  test("downgrade uses only the listed models of the request's own route, cheapest first", async () => {
     const calls: string[] = [], checks: string[] = [];
-    const res = await router(over, calls, checks, { failing: ["mid@claude"] }).query(req(), "chatting");
+    await router(downgrade, calls, checks).query(req(), "chatting");
+    // lite is cheaper but not listed; small is listed and cheaper but outside the route.
+    expect(calls).toEqual(["mid@claude"]);
+  });
+
+  test("the other listed models stay behind as fallback", async () => {
+    const calls: string[] = [], checks: string[] = [];
+    const res = await router(downgrade, calls, checks, { failing: ["mid@claude"] }).query(req(), "chatting");
     expect(res.message.content).toBe("ok");
     expect(calls).toEqual(["mid@claude", "big@claude"]);
   });
 
-  test("without a fallback chain the mode's own refs are reordered, not pooled with other modes", async () => {
+  test("without a fallback chain the mode's own refs are used, not other modes", async () => {
     const calls: string[] = [], checks: string[] = [];
-    await router(over, calls, checks, { chain: false }).query(req(), "chatting");
+    await router(downgrade, calls, checks, { chain: false }).query(req(), "chatting");
     expect(calls).toEqual(["mid@claude"]);
   });
 
-  test("within budget, or over it with pause, the usual route is kept", async () => {
-    for (const decision of [{ state: "warn" as const }, { state: "exceeded" as const, action: "pause" as const }]) {
-      const calls: string[] = [], checks: string[] = [];
-      await router(decision, calls, checks).query(req(), "chatting");
-      expect(calls).toEqual(["big@claude"]);
-    }
+  test("downgrade with no listed model in the route is refused", async () => {
+    const calls: string[] = [], checks: string[] = [];
+    const err = await router({ ...downgrade, downgradeTo: ["small@minimax"] }, calls, checks).query(req(), "chatting").catch((e) => e);
+    expect((err as ProviderError).code).toBe("QUOTA_EXHAUSTED");
+    expect(calls).toEqual([]);
+  });
+
+  test("within budget the usual route is kept", async () => {
+    const calls: string[] = [], checks: string[] = [];
+    await router({ state: "warn" }, calls, checks).query(req(), "chatting");
+    expect(calls).toEqual(["big@claude"]);
   });
 
   test("a request with no agent is not checked", async () => {
     const calls: string[] = [], checks: string[] = [];
-    await router(over, calls, checks).query({ ...req(), agent: "" }, "chatting");
+    await router({ state: "exceeded", action: "request" }, calls, checks).query({ ...req(), agent: "" }, "chatting");
     expect(checks).toEqual([]);
     expect(calls).toEqual(["big@claude"]);
   });
@@ -359,6 +445,7 @@ describe("ModeRouter budget downgrade", () => {
 
 describe("shared meeting/encounter providers", () => {
   test("they carry the budget guard, and a downgrade stays inside the shared-safe route", async () => {
+    // small@minimax is listed, cheaper and in the agent's mode map, but not in its shared-safe route.
     const providersDir = tmp("anima-budget-providers-");
     const previousBreaker = process.env.ANIMA_BREAKER_FILE;
     process.env.ANIMA_BREAKER_FILE = join(providersDir, "breaker.json");
@@ -382,7 +469,7 @@ describe("shared meeting/encounter providers", () => {
       providersDir,
       priceOf,
       createProvider: recordingFactory(calls),
-      budget: { check: async (agentId) => { checks.push(agentId); return { agentId, state: "exceeded", action: "downgrade", spentUsd: 6, dailyUsd: 5 }; } },
+      budget: { check: async (agentId) => { checks.push(agentId); return { agentId, state: "exceeded", action: "downgrade", downgradeTo: ["mid@claude", "big@claude", "small@minimax"], spentUsd: 6, dailyUsd: 5 }; } },
     });
     const provider = await providers.get("bruno")!;
     expect(provider?.sharedSafe).toBe(true);
