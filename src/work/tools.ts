@@ -14,6 +14,7 @@ import { sandboxCommand, sanitizedEnv, SANDBOX_BINARY } from "./sandbox";
 import { spawnSession, sweepRoot, type SessionHandle, type StopResult } from "./supervisor";
 import { CODE_MAP_DEFINITION, runFovea, type FoveaAction, type FoveaConfig } from "./fovea";
 import { formatInvalidPathForm, WORK_KEY_ERRORS } from "./tool-errors";
+import { PROGRAM_DEFINITION, programRuntimeProblem, runProgram, type ProgramCall, type ProgramConfig } from "../codemode/program";
 
 export interface WorkToolsInput {
   root: string;
@@ -36,6 +37,12 @@ export interface WorkToolsInput {
   logViolation?: (record: PolicyViolationRecord) => void;
   /** Optional opt-in read-only code_map tool via configured fovea binary. Off by default. */
   codeMap?: FoveaConfig;
+  /** Optional opt-in program tool (anima #901): one model-written script, each inner call through the tools above. */
+  program?: ProgramConfig;
+  /** Receives one log line when the program tool is configured but this runtime cannot host it. */
+  logLine?: (line: string) => void;
+  /** Opens a tool step for each inner call of a program; the returned callback closes it. */
+  programStep?: (call: ProgramCall) => (ok: boolean) => void;
 }
 
 export interface WorkToolOutcome {
@@ -91,6 +98,21 @@ const EDIT_SCRIPT = [
   "console.log('OK '+j.old.length)",
   "}catch(e){console.log('ERR '+(e&&e.message?e.message:String(e)));process.exit(3)}",
 ].join("");
+
+/**
+ * The offered tools. `program` is appended only when the operator enabled it and this runtime can host it; when it is
+ * enabled but the Bun release is too old, one log line says why and the list is unchanged.
+ */
+function definitionsFor(input: WorkToolsInput): ProviderToolDefinition[] {
+  const base = input.codeMap?.enabled ? [...DEFINITIONS, CODE_MAP_DEFINITION] : DEFINITIONS;
+  if (!input.program?.enabled) return base;
+  const problem = programRuntimeProblem();
+  if (problem !== null) {
+    input.logLine?.(`program tool is configured but not offered: ${problem}`);
+    return base;
+  }
+  return [...base, PROGRAM_DEFINITION];
+}
 
 export function createWorkTools(input: WorkToolsInput): WorkTools {
   const binary = input.binary ?? SANDBOX_BINARY;
@@ -227,6 +249,27 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
           );
           return { text, ok: !text.startsWith("Error:") };
         }
+        case "program": {
+          const script = str("script");
+          if (script === null) return { text: "Error: program needs a script string", ok: false };
+          if (!input.program?.enabled) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          const text = await runProgram({
+            script,
+            config: input.program,
+            root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+            denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, sandboxBinary: binary,
+            onHandle: (h) => active.add(h),
+            onHandleDone: (h) => active.delete(h),
+            callTool: async (inner) => {
+              const close = input.programStep?.(inner);
+              const outcome = await executeWithOutcome({ id: `${call.id}:${inner.name}`, name: inner.name, arguments: JSON.stringify(inner.args) }, signal);
+              close?.(outcome.ok);
+              return outcome;
+            },
+            ...(signal ? { signal } : {}),
+          });
+          return { text, ok: !text.startsWith("Error:") };
+        }
         default:
           return { text: `Error: unknown tool ${call.name}`, ok: false };
       }
@@ -239,7 +282,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
     (await executeWithOutcome(call, signal)).text;
 
   return {
-    definitions: input.codeMap?.enabled ? [...DEFINITIONS, CODE_MAP_DEFINITION] : DEFINITIONS,
+    definitions: definitionsFor(input),
     execute,
     executeWithOutcome,
     async stopAll(): Promise<StopResult> {
