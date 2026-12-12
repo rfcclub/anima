@@ -70,6 +70,64 @@ session:
   compactThreshold: 60000   # tokens; lower = more frequent compaction
 ```
 
+## Retention and expiry
+
+Memory has an operation, not just features: `bun scripts/memory-retention.ts` applies the
+retention policy and is a dry run unless given `--apply`. It sweeps every session database and
+every per-agent `memory.db` under `ANIMA_HOME` (default `~/.anima`), so run it from a cron/timer
+beside `rotate-sessions.ts`, not from the server process.
+
+| Rule | Default | Override |
+|------|---------|----------|
+| Purge soft-deleted turns older than `deletedTurnDays` | 30 days | `ANIMA_MEMORY_DELETED_TURN_DAYS` |
+| Expire neurons not updated for `neuronDays` | 180 days | `ANIMA_MEMORY_NEURON_DAYS` |
+
+A soft-deleted turn is already invisible to every read path, so purging it changes nothing a
+reader can see; it only stops the table growing. A turn still referenced by a shared utterance or
+by a branch fork point is kept, and a purged turn's narrative choices go with it.
+
+The clock starts at the tombstone (`turns.deleted_at`), not at the turn's creation (`ts`). Every
+soft-delete path — compaction, branch deletion, windowed deletion — records `deleted_at`, so a turn
+written a year ago and compacted today still has the full 30 days to be recovered. Rows tombstoned
+before `deleted_at` existed are backfilled with the migration time and therefore also wait out a
+full grace period; a row whose tombstone date is unknown is never purged until it is set.
+
+Expiring a neuron deletes its synapses and its embedding through the existing foreign keys.
+
+`--apply` is the only mode that writes. Without it the script opens every database read-only (no
+WAL switch, no schema creation, no migration) and reports the same candidate counts the apply path
+would remove, using the same predicates. One busy or unreadable database does not stop the sweep:
+each store is attempted, every failure is listed in `failures`, and the process exits nonzero when
+any store failed.
+
+## What may leave the machine
+
+Neurons in the `identity`, `private` and `heartwood` scopes are never sent to an embedding
+provider. That decision lives in one place (`src/memory/embedding-policy.ts`), and it is the same
+set that cartridges cannot write and retention never expires: content an agent cannot rebuild is
+also content that cannot be re-derived once disclosed. Every other scope may be embedded.
+
+A stored row is classified by one resolver, `effectiveScope` in
+`src/memory/embedding-policy.ts`, so every path — `recall`, `diagnose`, `exportAll`, `listAll` and
+the retention sweep — reads the same scope for the same row. It reads `metadata.scope`, then the
+`scope` column, then the legacy `type` column, and a locked marker wins wherever it sits, so a
+restored legacy record with `scope IS NULL` and `metadata.scope = "private"` is treated as locked
+and never exported or counted as the `fact` its `type` names. A row whose metadata cannot be
+parsed is unclassified: it is held (never disclosed, never expired) and reported as `unknown`
+rather than silently as its `type`. `updateNeuron` decides the hold from the row as stored, before
+it writes, and leaves an unreadable blob byte-for-byte, so an update cannot erase the hold and
+re-embed content that was never disclosed.
+
+Write-time is not enough on its own: `purgeDisallowedEmbeddings` removes embeddings already stored
+for a held scope, so a row embedded by an older build or by a caller that bypassed the check does
+not stay behind.
+
+**Limits of this guard.** It covers neuron *writes* (`remember`, `addNeuron`, `addNeuronRecord`,
+`updateNeuron`) and the retention sweep. It does not wrap the remote helpers themselves:
+`search()` sends a caller-supplied query, and `generateEmbedding`/`generateEmbeddings` embed whatever
+they are handed. A caller that pipes stored neuron content into those helpers bypasses the policy —
+resolve the row with `isHeldScope` first, or do not send it.
+
 ## Context Branching
 
 Branches allow forking a session's context at a specific turn — useful for exploring alternatives or isolating experimental work without losing the main thread.
