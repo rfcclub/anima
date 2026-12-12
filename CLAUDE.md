@@ -85,6 +85,20 @@ bun run build        # build server.js + cli.js only
 - **Styling:** Tailwind + CSS, no CSS-in-JS. No hard-coded hex colors: repeated colors are Tailwind v4 `@theme` tokens in `src/ui/styles/tailwind.css`.
 - **Data fetching:** fetch from `/api/*` in service modules or hooks, not inline in render.
 
+## Repository-local generated files
+
+Generated code graphs (`graphify-out/`), runtime `state/`, build metadata (`*.tsbuildinfo`),
+backup files (`*.bak*`), package tarballs (`*.tar.gz`), review output (`.qwen-review-output.json`)
+and `_archive/` copies are ignored and must not be committed; git history retains the old blobs.
+Regenerate the local code graph with `graphify extract . --code-only --no-cluster`, then refresh it
+with `graphify update .`. The optional `graphify-out/GRAPH_REPORT.md` is the only graph file
+that may be committed; everything else under `graphify-out/` stays local.
+
+The four OpenSpec skills live once in `skills/openspec-*`. `bun install` runs `bun run skills:sync`
+to copy them into each agent skill directory; `bun run skills:check` verifies they match.
+Bun is the only package manager: only `bun.lock` files are tracked, never `package-lock.json`,
+`pnpm-lock.yaml` or `yarn.lock`.
+
 ## Security and publication rules
 
 This repository is public. Everything committed, and every issue, pull request and comment, is public and permanent.

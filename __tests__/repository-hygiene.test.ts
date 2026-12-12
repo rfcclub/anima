@@ -1,17 +1,18 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
 const tracked = () => execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" }).split("\0").filter(Boolean);
 test("RH-1 regression: generated and runtime artifacts are absent from index", () => {
   const artifacts = tracked().filter(p => (p.startsWith("graphify-out/") && p !== "graphify-out/GRAPH_REPORT.md") ||
-    p.startsWith("_archive/") || p.startsWith("state/") || /\.tsbuildinfo$|\.bak|\.tar\.gz$/.test(p) || p === ".qwen-review-output.json");
+    p.startsWith("_archive/") || p.startsWith("state/") || /\.tsbuildinfo$|\.bak|\.tar\.gz$|\.tgz$/.test(p) || p === ".qwen-review-output.json");
   expect(artifacts).toEqual([]);
 });
 test("RH-2: ignore rules cover artifacts and generated skills but preserve graph report", () => {
-  const samples = ["graphify-out/graph.json", "_archive/anything.txt", "state/new.json", "pkg/test.tsbuildinfo", "src/file.bak-1", "pkg/dist.tar.gz", ".qwen-review-output.json", "packages/context-engine/package-lock.json", "packages/openclaw-anima-adapter/pnpm-lock.yaml",
+  const samples = ["graphify-out/graph.json", "_archive/anything.txt", "state/new.json", "pkg/test.tsbuildinfo", "src/file.bak-1", "pkg/dist.tar.gz", "pkg/anima-adapter-0.1.0.tgz", ".qwen-review-output.json", "packages/context-engine/package-lock.json", "packages/openclaw-anima-adapter/pnpm-lock.yaml",
     ...[".agent", ".claude", ".codex", ".factory", ".gemini", ".qwen"].flatMap(a => [`${a}/skills/openspec-explore/SKILL.md`, `${a}/skills/.openspec-sync.json`])];
   const ignored = execFileSync("git", ["check-ignore", "--no-index", "--stdin"], { cwd: root, input: samples.join("\n") + "\n", encoding: "utf8" }).trim().split("\n");
   expect(ignored).toEqual(samples);
@@ -35,4 +36,163 @@ test("RH-5: deleted generated artifacts use bounded binary diffs while source st
   expect(output.trim().split("\n")).toEqual([
     "graphify-out/graph.json: diff: unset", "_archive/example.ts: diff: unset", "state/example.json: diff: unset", "scripts/sync-skills.ts: diff: unspecified"
   ]);
+});
+test("RH-6: CLAUDE.md documents local graph regeneration and ignored graph output", () => {
+  const guide = readFileSync(resolve(root, "CLAUDE.md"), "utf8");
+  expect(guide).toMatch(/graphify extract/);
+  expect(guide).toMatch(/graphify update/);
+  expect(guide).toMatch(/graphify-out\//);
+});
+// RH-7 matcher: split a script on shell separators (&&, ||, ;, |, newline) and
+// ask whether any segment *executes* a foreign package manager. Leading
+// wrappers that still run their argument, and `VAR=value` assignments, are
+// peeled off first: `(npm run build)`, `env CI=1 pnpm build`, `exec yarn build`
+// and `NODE_ENV=production npm run build` all run npm/pnpm/yarn, while
+// `echo npm pnpm yarn` and `bunx npm-viewer` do not.
+const FOREIGN_MANAGERS = new Set(["npm", "pnpm", "yarn"]);
+const FOREIGN_WRAPPERS = new Set(["env", "exec", "command", "sudo", "nohup", "time"]);
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const basename = (token: string) => token.slice(token.lastIndexOf("/") + 1);
+const segmentRuns = (segment: string) => {
+  const tokens = segment
+    .split(/\s+/)
+    .map(token => token.replace(/^\(+/, "").replace(/\)+$/, ""))
+    .filter(Boolean);
+  let sawWrapper = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (ASSIGNMENT.test(token)) continue;
+    if (FOREIGN_WRAPPERS.has(basename(token))) {
+      sawWrapper = true;
+      continue;
+    }
+    if (token.startsWith("-")) continue;
+    if (FOREIGN_MANAGERS.has(basename(token))) return true;
+    if (!sawWrapper) return false;
+  }
+  return false;
+};
+const FOREIGN_COMMAND = /&&|\|\||[;|\n\r]/;
+const foreignScripts = (scripts: Record<string, string>) =>
+  Object.entries(scripts)
+    .filter(([, command]) => command.split(FOREIGN_COMMAND).some(segmentRuns))
+    .map(([name]) => name);
+
+test("RH-7: only Bun remains the package manager of record", () => {
+  const paths = tracked();
+  expect(paths.filter(p => /(?:^|\/)pnpm-workspace\.ya?ml$/.test(p))).toEqual([]);
+  const manifests = paths.filter(p => /(?:^|\/)package\.json$/.test(p));
+  const foreign = manifests.flatMap(p => {
+    const scripts: Record<string, string> = JSON.parse(readFileSync(resolve(root, p), "utf8")).scripts ?? {};
+    return foreignScripts(scripts).map(name => `${p}:${name}`);
+  });
+  expect(foreign).toEqual([]);
+});
+
+test("RH-8: the foreign-manager matcher catches chained and bare commands", () => {
+  const foreign = {
+    "chained-and": "bun run prepare && npm run build",
+    "chained-or": "bun run prepare || yarn build",
+    "chained-semicolon": "bun run prepare; pnpm build",
+    "piped": "bun run prepare | npm run build",
+    "bare": "npm",
+    "leading": "npm run build",
+    "newline": "bun run prepare\nnpm run build",
+    // blame: a subshell or a launcher prefix still runs the foreign manager.
+    "subshell": "bun run prepare && (npm run build)",
+    "subshell-spaced": "bun run prepare && ( npm run build )",
+    "env-prefix": "bun run prepare && env npm run build",
+    "env-assignment": "bun test; env CI=1 pnpm run build",
+    "exec-prefix": "bun run prepare || exec yarn build",
+    "variable-prefix": "bun test && NODE_ENV=production npm run build",
+  };
+  expect(foreignScripts(foreign)).toEqual(Object.keys(foreign));
+  const bunOnly = {
+    "bun": "bun run build && bun test",
+    "bun-newline": "bun run build\nbun test",
+    "names-only": "echo npm pnpm yarn",
+    "similar-name": "bunx npm-viewer check",
+    "assignment-value": "NPM_CONFIG=1 bun run build && REVIEW=pnpm bun test",
+  };
+  expect(foreignScripts(bunOnly)).toEqual([]);
+});
+test("RH-9: the staging payload packs through its Bun lifecycle without a registry upload", () => {
+  const staging = resolve(root, "packages/openclaw-anima-adapter/dist-publish/@anima/openclaw-adapter");
+  const pack = (withDist: boolean) => {
+    const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hygiene-pack-"));
+    cpSync(staging, dir, { recursive: true });
+    if (withDist) {
+      mkdirSync(join(dir, "dist"), { recursive: true });
+      writeFileSync(join(dir, "dist/index.js"), "export {};\n");
+    }
+    const packed = Bun.spawnSync(["bun", "pm", "pack"], { cwd: dir, env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(dir, ".cache") } });
+    const output = packed.stdout.toString() + packed.stderr.toString();
+    const archive = existsSync(join(dir, "anima-openclaw-adapter-0.1.0.tgz"));
+    rmSync(dir, { recursive: true, force: true });
+    return { exitCode: packed.exitCode, output, archive };
+  };
+  // blame: a pre-built dist/ copied into the staging folder is what makes the payload publishable.
+  const built = pack(true);
+  expect(built.exitCode).toBe(0);
+  expect(built.archive).toBe(true);
+  expect(built.output).toContain("dist/index.js");
+  // blame: the same lifecycle refuses to pack a staging folder without the built dist/.
+  const unbuilt = pack(false);
+  expect(unbuilt.exitCode).not.toBe(0);
+  expect(unbuilt.archive).toBe(false);
+  expect(unbuilt.output).toContain('script "prepack" exited with code 1');
+});
+test("RH-11: the documented staging copy is repeatable and leaves no stale or nested dist", () => {
+  const doc = readFileSync(resolve(root, "packages/openclaw-anima-adapter/dist-publish/README.md"), "utf8");
+  const block = doc.split("```sh").slice(1).map(part => part.split("```")[0]!).find(part => part.includes("cp -r"));
+  expect(block).toBeDefined();
+  // Join backslash continuations so each copy is one shell command, then run
+  // every documented step in order (the clean-up before each copy included).
+  const commands = block!.replace(/\\\n\s*/g, " ").split("\n").map(line => line.trim())
+    .filter(line => line.startsWith("cp -r") || line.startsWith("rm -rf"));
+  expect(commands.filter(line => line.startsWith("rm -rf"))).toHaveLength(2);
+  expect(commands.filter(line => line.startsWith("cp -r"))).toHaveLength(2);
+  const scratch = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hygiene-staging-copy-"));
+  try {
+    const pairs = [
+      ["packages/context-engine/dist", "packages/openclaw-anima-adapter/dist-publish/@anima/context-engine/dist"],
+      ["packages/openclaw-anima-adapter/dist", "packages/openclaw-anima-adapter/dist-publish/@anima/openclaw-adapter/dist"],
+    ];
+    for (const [source, target] of pairs) {
+      mkdirSync(join(scratch, source), { recursive: true });
+      mkdirSync(dirname(join(scratch, target)), { recursive: true });
+      writeFileSync(join(scratch, source, "index.js"), "export {};\n");
+      writeFileSync(join(scratch, source, "stale.js"), "// stale\n");
+    }
+    const copy = () => commands.forEach(command => execFileSync("bash", ["-c", command], { cwd: scratch, stdio: "pipe" }));
+    copy();
+    // Second run after the build drops a file the first run had copied: a clean
+    // copy must not keep the stale module nor nest a dist/dist directory.
+    for (const [source] of pairs) {
+      rmSync(join(scratch, source, "stale.js"));
+      writeFileSync(join(scratch, source, "fresh.js"), "// fresh\n");
+    }
+    copy();
+    for (const [source, target] of pairs) {
+      expect(readFileSync(join(scratch, target, "index.js"), "utf8")).toBe("export {};\n");
+      expect(existsSync(join(scratch, target, "fresh.js"))).toBe(true);
+      expect(existsSync(join(scratch, target, "stale.js"))).toBe(false);
+      expect(existsSync(join(scratch, target, "dist"))).toBe(false);
+      expect(dirname(join(scratch, target, "index.js"))).toBe(join(scratch, target));
+      expect(existsSync(join(scratch, source, "index.js"))).toBe(true);
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+test("RH-10: the staging folder documents its pre-built release prerequisite", () => {
+  const dir = "packages/openclaw-anima-adapter/dist-publish";
+  const doc = readFileSync(resolve(root, dir, "README.md"), "utf8");
+  expect(doc).toMatch(/bun run --cwd packages\/openclaw-anima-adapter build/);
+  expect(doc).toMatch(/bun publish/);
+  expect(doc).toMatch(/dry run/);
+  const manifest = JSON.parse(readFileSync(resolve(root, dir, "@anima/openclaw-adapter/package.json"), "utf8"));
+  expect(manifest.private).toBeUndefined();
+  expect(manifest.scripts.build).toBeUndefined();
+  expect(manifest.scripts.prepack).toContain("dist/index.js");
 });
