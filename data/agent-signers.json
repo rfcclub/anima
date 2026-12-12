@@ -1,0 +1,101 @@
+{
+  "_meta": {
+    "description": "Agent git signing registry. principal/publicKey identify the key each agent signs commits with; githubApp is the App whose bot login authors its pull requests.",
+    "provisioning": "Set publicKey to the agent's ssh-ed25519 public key, then run `bun scripts/agent-provenance.ts generate` and commit the regenerated allowed_signers."
+  },
+  "maintainers": [
+    "rfcclub"
+  ],
+  "agents": {
+    "bruno": {
+      "principal": "bruno@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "bruno-gotako"
+    },
+    "eli": {
+      "principal": "eli@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "eli-agora-bot"
+    },
+    "abel": {
+      "principal": "abel@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "abel-gotako"
+    },
+    "finn": {
+      "principal": "finn@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "finn-gotako"
+    },
+    "cleo": {
+      "principal": "cleo@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "cleo-gotako"
+    },
+    "rhea": {
+      "principal": "rhea@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "rhea-gotako"
+    },
+    "ivan": {
+      "principal": "ivan@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "ivan-gotako"
+    },
+    "milo": {
+      "principal": "milo@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "milo-gotako"
+    },
+    "hana": {
+      "principal": "hana@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "hana-gotako"
+    },
+    "gus": {
+      "principal": "gus@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "gus-gotako"
+    },
+    "sam": {
+      "principal": "sam@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "sam-gotako"
+    },
+    "lena": {
+      "principal": "lena@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "lena-gotako"
+    },
+    "pia": {
+      "principal": "pia@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "pia-gotako"
+    },
+    "nora": {
+      "principal": "nora@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "nora-gotako"
+    },
+    "dana": {
+      "principal": "dana@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "dana-gotako"
+    },
+    "kai": {
+      "principal": "kai@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": "kai-gotako"
+    },
+    "jade": {
+      "principal": "jade@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": null
+    },
+    "mira": {
+      "principal": "mira@agents.anima.invalid",
+      "publicKey": null,
+      "githubApp": null
+    }
+  }
+}
