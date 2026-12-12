@@ -39,6 +39,8 @@ export interface OpenPrCandidate {
   repo: string;
   number: number;
   headSha: string;
+  headRefName?: string;
+  closingIssues?: number[];
   authorLogin: string;
   state: "open" | "closed";
   merged: boolean;
@@ -74,6 +76,8 @@ export interface ScanWorkOrdersDeps {
   defaultPriority?: number;
   /** Optional custom assignee resolver for approved issues without explicit assignee. */
   resolveIssueAssignee?: (issue: ApprovedIssueCandidate) => string | null;
+  /** Skip creating an `implement` order when the legacy `works` table still owns `(repo, issue)`. */
+  hasLiveLegacyWork?: (repo: string, issue: number) => boolean;
   /** Reclaim claimed orders inactive past this duration (first timeout requeues; second drops). */
   staleClaimTimeoutMs?: number;
   now?: () => number;
@@ -82,6 +86,7 @@ export interface ScanWorkOrdersDeps {
 export interface ScanWorkOrdersResult {
   created: WorkOrder[];
   skippedDuplicates: number;
+  skippedLegacy: number;
   dropped: WorkOrder[];
   requeued: WorkOrder[];
   errors: string[];
@@ -129,6 +134,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   const requeued: WorkOrder[] = [];
   const errors: string[] = [];
   let skippedDuplicates = 0;
+  let skippedLegacy = 0;
 
   // Fail closed when roster could not be loaded (empty knownAgents): never wipe active orders.
   // When populated, drop unstarted open orders for removed assignees and hand off claimed ones.
@@ -188,9 +194,14 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
 
     if (approvedIssues !== null) {
       const openIssueSet = new Set<number>();
+      const liveLegacyCheck = deps.hasLiveLegacyWork ?? ((r: string, n: number) => deps.queue.hasLiveLegacyWork(r, n));
       for (const issue of approvedIssues) {
         openIssueSet.add(issue.number);
         if (issue.hasOpenPr) continue;
+        if (liveLegacyCheck(repo, issue.number)) {
+          skippedLegacy += 1;
+          continue;
+        }
         if (deps.queue.hasActiveOrder({ kind: "implement", repo, issue: issue.number })) {
           skippedDuplicates += 1;
           continue;
@@ -294,6 +305,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   return {
     created: created.filter((order) => !droppedIds.has(order.orderId)),
     skippedDuplicates,
+    skippedLegacy,
     dropped,
     requeued,
     errors,
@@ -323,12 +335,13 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
       try {
         const res = await scanWorkOrders(options);
         if (stopped) return;
-        if (res.created.length > 0 || res.dropped.length > 0 || res.requeued.length > 0) {
+        if (res.created.length > 0 || res.dropped.length > 0 || res.requeued.length > 0 || res.skippedLegacy > 0) {
           options.log?.("info", "work order scan completed", {
             created: res.created.length,
             dropped: res.dropped.length,
             requeued: res.requeued.length,
             skippedDuplicates: res.skippedDuplicates,
+            skippedLegacy: res.skippedLegacy,
           });
         }
         if (res.errors.length > 0) {

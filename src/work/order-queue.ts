@@ -84,6 +84,14 @@ export interface ListWorkOrdersFilter {
   repo?: string;
 }
 
+export interface WorkOrderStats {
+  total: number;
+  counts: Record<WorkOrderState, number>;
+  reclaimsTotal: number;
+  maxHandoffDepth: number;
+  oldestActiveAt: string | null;
+}
+
 const VALID_KINDS = new Set<WorkOrderKind>(["implement", "resolve-review", "review"]);
 const VALID_STATES = new Set<WorkOrderState>(["open", "claimed", "done", "dropped"]);
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -690,5 +698,69 @@ export class WorkOrderQueue {
       );
       return { ok: true, order: this.get(orderId)! };
     }).immediate();
+  }
+
+  /**
+   * Returns true when the legacy `works` table in the same database still holds a live
+   * (non-accepted, non-blocked) work for `(repo, issue)`, ensuring dual-lane scans never
+   * create a second owner (#917).
+   */
+  hasLiveLegacyWork(repo: string, issue: number): boolean {
+    if (typeof repo !== "string" || !REPO_RE.test(repo) || !Number.isSafeInteger(issue) || issue < 1) {
+      return false;
+    }
+    const hasWorksTable = this.db
+      .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'works' LIMIT 1")
+      .get();
+    if (!hasWorksTable) return false;
+    const row = this.db
+      .query(
+        `SELECT 1 FROM works
+         WHERE lower(repo) = lower(?) AND issue = ? AND state NOT IN ('accepted', 'blocked')
+         LIMIT 1`,
+      )
+      .get(repo, issue);
+    return row !== null;
+  }
+
+  /** Summarizes queue state counts, stale-claim reclaims, and deepest active handoff chain. */
+  stats(): WorkOrderStats {
+    const rows = this.db
+      .query("SELECT state, COUNT(*) AS n, COALESCE(SUM(claim_reclaims), 0) AS reclaims FROM work_orders GROUP BY state")
+      .all() as Array<{ state: WorkOrderState; n: number; reclaims: number }>;
+    const counts: Record<WorkOrderState, number> = { open: 0, claimed: 0, done: 0, dropped: 0 };
+    let total = 0;
+    let reclaimsTotal = 0;
+    for (const r of rows) {
+      if (r.state in counts) counts[r.state] = r.n;
+      total += r.n;
+      reclaimsTotal += r.reclaims ?? 0;
+    }
+    const oldest = this.db
+      .query("SELECT MIN(created_at) AS ts FROM work_orders WHERE state IN ('open', 'claimed')")
+      .get() as { ts: string | null } | null;
+    const depthRow = this.db
+      .query(
+        `WITH RECURSIVE active_chain(order_id, parent_order_id, depth, path) AS (
+           SELECT order_id, parent_order_id, 0, ',' || order_id || ','
+           FROM work_orders
+           WHERE state IN ('open', 'claimed') AND parent_order_id IS NOT NULL
+           UNION ALL
+           SELECT ac.order_id, p.parent_order_id, ac.depth + 1, ac.path || p.order_id || ','
+           FROM active_chain ac
+           JOIN work_orders p ON p.order_id = ac.parent_order_id
+           WHERE ac.parent_order_id IS NOT NULL
+             AND instr(ac.path, ',' || p.order_id || ',') = 0
+         )
+         SELECT COALESCE(MAX(depth), 0) AS max_depth FROM active_chain`,
+      )
+      .get() as { max_depth: number } | null;
+    return {
+      total,
+      counts,
+      reclaimsTotal,
+      maxHandoffDepth: depthRow?.max_depth ?? 0,
+      oldestActiveAt: oldest?.ts ?? null,
+    };
   }
 }

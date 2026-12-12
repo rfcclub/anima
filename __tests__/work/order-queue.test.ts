@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_MAX_HANDOFF_DEPTH, WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
 import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-cli";
+import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
 
 const HEAD1 = "a".repeat(40);
@@ -317,5 +318,66 @@ describe("WorkOrderQueue (#917)", () => {
       expect(second.order.state).toBe("dropped");
       expect(second.order.handoffNote).toContain("dropped:");
     }
+  });
+
+  test("stats and hasLiveLegacyWork report queue health and dual-lane legacy ownership", () => {
+    const store = WorkStore.open(dbPath);
+    const workCfg = loadWorkConfig({ author: "finn" });
+    try {
+      store.createWork({
+        repo: "org/repo",
+        issue: 80,
+        approvedDigest: "111111111111",
+        config: workCfg,
+      });
+      expect(queue.hasLiveLegacyWork("org/repo", 80)).toBe(true);
+      expect(queue.hasLiveLegacyWork("org/repo", 81)).toBe(false);
+
+      const accepted = store.createWork({
+        repo: "org/repo",
+        issue: 82,
+        approvedDigest: "222222222222",
+        config: workCfg,
+      });
+      store.setState(accepted.work.workId, "accepted");
+      expect(queue.hasLiveLegacyWork("org/repo", 82)).toBe(false);
+    } finally {
+      store.close();
+    }
+
+    const o1 = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 90, assignee: "finn" }).order;
+    const o2 = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 91, assignee: "finn" }).order;
+    queue.claim(o1.orderId, "finn");
+    const h1 = queue.handoff(o1.orderId, "finn", "step 1");
+    if (!h1.ok) throw new Error("expected h1");
+    queue.claim(o2.orderId, "finn");
+    queue.releaseStaleClaim(o2.orderId, "timeout");
+
+    // Also add a completed 2-hop handoff chain; active depth must count open/claimed chains only (depth = 1).
+    const o3 = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 92, assignee: "finn" }).order;
+    queue.claim(o3.orderId, "finn");
+    const c1 = queue.handoff(o3.orderId, "finn", "c1");
+    if (!c1.ok) throw new Error("expected c1");
+    queue.claim(c1.next.orderId, "finn");
+    const c2 = queue.handoff(c1.next.orderId, "finn", "c2");
+    if (!c2.ok) throw new Error("expected c2");
+    queue.claim(c2.next.orderId, "finn");
+    queue.complete(c2.next.orderId, "finn", { prNumber: 92, prHead: HEAD1 });
+
+    const stats = queue.stats();
+    expect(stats.total).toBe(6);
+    expect(stats.counts.open).toBe(2);
+    expect(stats.counts.done).toBe(1);
+    expect(stats.counts.dropped).toBe(3);
+    expect(stats.reclaimsTotal).toBe(1);
+    expect(stats.maxHandoffDepth).toBe(1);
+    expect(stats.oldestActiveAt).not.toBeNull();
+
+    const cliStats = JSON.parse(
+      runWorkOrdersCommand(queue, parseWorkOrdersArgs(["orders", "stats", "--json"])),
+    ) as { total: number; counts: { open: number }; maxHandoffDepth: number };
+    expect(cliStats.total).toBe(6);
+    expect(cliStats.counts.open).toBe(2);
+    expect(cliStats.maxHandoffDepth).toBe(1);
   });
 });
