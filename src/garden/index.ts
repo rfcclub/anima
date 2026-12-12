@@ -1,6 +1,7 @@
 export * from "./autonomy-ladder";
 export * from "./autonomy-seed";
 export * from "./brief";
+export * from "./decision-record";
 export * from "./events";
 export * from "./event-store";
 export * from "./hub";
