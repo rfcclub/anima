@@ -268,3 +268,61 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     errors,
   };
 }
+
+export interface StartWorkOrderScannerOptions extends ScanWorkOrdersDeps {
+  intervalMs?: number;
+  log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
+  /** Runs an initial scan immediately on start when true (default true). */
+  runOnStart?: boolean;
+}
+
+/**
+ * Starts the non-overlapping periodic work order scanner (`ORDER_SCAN_INTERVAL_MS` = 5 min default).
+ * Returns an async stop callback that clears the timer and waits for any in-flight scan to settle
+ * before callers close the underlying `WorkOrderQueue`.
+ */
+export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): () => Promise<void> {
+  const intervalMs = Math.max(100, options.intervalMs ?? ORDER_SCAN_INTERVAL_MS);
+  let inFlight: Promise<void> | null = null;
+  let stopped = false;
+
+  const runOnce = (): Promise<void> => {
+    if (inFlight || stopped) return inFlight ?? Promise.resolve();
+    const task = (async () => {
+      try {
+        const res = await scanWorkOrders(options);
+        if (stopped) return;
+        if (res.created.length > 0 || res.dropped.length > 0) {
+          options.log?.("info", "work order scan completed", {
+            created: res.created.length,
+            dropped: res.dropped.length,
+            skippedDuplicates: res.skippedDuplicates,
+          });
+        }
+        if (res.errors.length > 0) {
+          options.log?.("error", "work order scan encountered errors", {
+            errors: res.errors,
+          });
+        }
+      } catch (error) {
+        if (!stopped) {
+          options.log?.("error", "work order scan failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        inFlight = null;
+      }
+    })();
+    inFlight = task;
+    return task;
+  };
+
+  if (options.runOnStart !== false) void runOnce();
+  const timer = setInterval(() => { void runOnce(); }, intervalMs);
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    if (inFlight) await inFlight;
+  };
+}

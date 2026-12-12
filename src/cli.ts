@@ -105,12 +105,28 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       return;
     case "work": {
       if (rest[0] === "orders") {
-        const { parseWorkOrdersArgs, runWorkOrdersCommand } = await import("./work/order-cli");
+        const { parseWorkOrdersArgs, runWorkOrdersCommand, runWorkOrdersMigrateCommand } = await import("./work/order-cli");
         const { WorkOrderQueue } = await import("./work/order-queue");
         const cmd = parseWorkOrdersArgs(rest);
         const queue = WorkOrderQueue.open();
         try {
-          process.stdout.write(runWorkOrdersCommand(queue, cmd));
+          if (cmd.sub === "migrate") {
+            const { WorkStore } = await import("./work/store");
+            const { spawnGh } = await import("./mesh-jobs/github");
+            const { ghOrderScannerGitHub } = await import("./work/gh-adapter");
+            const store = WorkStore.open();
+            try {
+              process.stdout.write(await runWorkOrdersMigrateCommand({
+                store,
+                queue,
+                github: ghOrderScannerGitHub(spawnGh()),
+              }, cmd));
+            } finally {
+              store.close();
+            }
+          } else {
+            process.stdout.write(runWorkOrdersCommand(queue, cmd));
+          }
         } finally {
           queue.close();
         }
@@ -1137,7 +1153,7 @@ function usage(): never {
     '  anima work budget list [--agent <agent>]',
     '  Budget decisions use /work-budget in the authenticated Mesh work-loop inbox.',
     '  anima work retry-revise <workId> --job <failed-job-id> --head <full-sha> [--reviewer <login> ...]',
-    '  anima work orders <list|pull|claim|complete|handoff|drop> [options]',
+    '  anima work orders <list|pull|claim|complete|handoff|drop|cleanup|migrate> [options]',
     '  anima seed <agent> <path>',
     '  anima restart [--dev-only]',
   ].join("\n") + "\n");

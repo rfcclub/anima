@@ -223,9 +223,12 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         log("error", "work loop could not start — reviews only, work jobs handed back", { error: error instanceof Error ? error.message : String(error) });
       }
       if (stopped) return;
+      let pipelineConfig: ReturnType<typeof import("./pipeline").loadPipelineConfig> | null = null;
+      let stopOrderScanner: (() => void) | null = null;
       try {
         const { defaultPipelineConfigPath, loadPipelineConfig } = await import("./pipeline");
-        approvalLabel = loadPipelineConfig(defaultPipelineConfigPath())?.issueLabel ?? approvalLabel;
+        pipelineConfig = loadPipelineConfig(defaultPipelineConfigPath());
+        approvalLabel = pipelineConfig?.issueLabel ?? approvalLabel;
       } catch {
         // The pipeline start below reports a bad config; the consumer keeps the default label.
       }
@@ -240,6 +243,45 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           void reconcile!().catch((error) => log("error", "work reconcile failed", { error: error instanceof Error ? error.message : String(error) })).finally(() => { running = false; });
         }, work.reconcileIntervalMs));
       }
+      if (pipelineConfig) {
+        try {
+          const { WorkOrderQueue } = await import("../work/order-queue");
+          const { ghOrderScannerGitHub } = await import("../work/gh-adapter");
+          const { startWorkOrderScanner } = await import("../work/order-scanner");
+          const { authorActorsByAgent } = await import("../work/evidence");
+          const orderQueue = WorkOrderQueue.open();
+          const actors = authorActorsByAgent(work);
+          const actorToAgent: Record<string, string> = {};
+          for (const [agent, login] of Object.entries(actors)) {
+            actorToAgent[login.toLowerCase()] = agent;
+          }
+          const knownAgents = new Set<string>([
+            work.author,
+            ...(work.extraAuthors ?? []).map((extra) => extra.agent),
+          ]);
+          const stopScan = startWorkOrderScanner({
+            queue: orderQueue,
+            github: ghOrderScannerGitHub(spawnGh(), {
+              approvalLabel,
+              reviewerLogins: [
+                ...work.reviewers.map((r) => r.login),
+                ...work.externalReviewers,
+              ],
+            }),
+            repos: pipelineConfig.repos,
+            knownAgents,
+            actorToAgent,
+            log,
+          });
+          stopOrderScanner = () => {
+            void stopScan().finally(() => {
+              orderQueue.close();
+            });
+          };
+        } catch (error) {
+          log("error", "work order scanner failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
       if (handler) {
         try {
           const { defaultPipelineConfigPath, startPipeline } = await import("./pipeline");
@@ -251,7 +293,18 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           log("error", "issue dispatch failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });
         }
       }
+      if (stopped) {
+        stopOrderScanner?.();
+        return;
+      }
       log("info", "mesh job consumer started", { workers: describeWorkers(), intervalMs: config.intervalMs, work: handler ? "on" : "unavailable" });
+      if (stopOrderScanner) {
+        const prevStopPipeline = stopPipeline;
+        stopPipeline = () => {
+          stopOrderScanner?.();
+          prevStopPipeline?.();
+        };
+      }
     })();
     return () => { stopped = true; for (const timer of timers) clearInterval(timer); stopPipeline?.(); };
   } catch (error) {
