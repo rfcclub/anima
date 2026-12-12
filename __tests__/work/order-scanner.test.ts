@@ -323,18 +323,66 @@ describe("scanWorkOrders (#917)", () => {
     expect(calls.length).toBeGreaterThanOrEqual(5);
   });
 
-  test("startWorkOrderScanner runs initial scan and stops cleanly", async () => {
-    gh.issues.set("org/anima", [{ repo: "org/anima", number: 88, labels: ["orca:approved"] }]);
-    gh.prs.set("org/anima", []);
+  test("ghOrderScannerGitHub uses closingIssuesReferences + branch prefix only and fails closed on truncated lists", async () => {
+    const adapter = ghOrderScannerGitHub(async (args) => {
+      if (args[0] === "issue" && args[1] === "list") {
+        return JSON.stringify([
+          { number: 5, title: "Target", labels: [{ name: "orca:approved" }] },
+        ]);
+      }
+      if (args[0] === "pr" && args[1] === "list") {
+        // Mentions "src/work/5" in body only — must NOT falsely mark issue #5 as having an open PR.
+        return JSON.stringify([
+          { number: 99, headRefName: "finn/other", body: "touched src/work/5", closingIssuesReferences: [] },
+        ]);
+      }
+      throw new Error(`unexpected args: ${args.join(" ")}`);
+    });
+    const issues = await adapter.listApprovedIssues("org/anima");
+    expect(issues).toHaveLength(1);
+    expect(issues[0]!.hasOpenPr).toBe(false);
+
+    // 500 items hits the limit and must throw (fail closed) rather than silently truncating.
+    const fullAdapter = ghOrderScannerGitHub(async (args) => {
+      if (args[0] === "issue" && args[1] === "list") {
+        return JSON.stringify(Array.from({ length: 500 }, (_, i) => ({
+          number: i + 1,
+          labels: [{ name: "orca:approved" }],
+        })));
+      }
+      if (args[0] === "pr" && args[1] === "list") return JSON.stringify([]);
+      throw new Error(`unexpected args: ${args.join(" ")}`);
+    });
+    await expect(fullAdapter.listApprovedIssues("org/anima")).rejects.toThrow(/truncated/i);
+  });
+
+  test("startWorkOrderScanner runs initial scan and stop() awaits in-flight scan before closing queue", async () => {
+    let releaseRead!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
+    const gatedGh: OrderScannerGitHub = {
+      async listApprovedIssues() {
+        await gate;
+        return [{ repo: "org/anima", number: 88, labels: ["orca:approved"] }];
+      },
+      async listOpenPrs() { return []; },
+      async readPrFeedback() { throw new Error("unused"); },
+    };
+
     const stop = startWorkOrderScanner({
       queue,
-      github: gh,
+      github: gatedGh,
       repos: ["org/anima"],
       knownAgents: new Set(["finn"]),
       intervalMs: 60_000,
     });
-    await new Promise((r) => setTimeout(r, 30));
-    stop();
-    expect(queue.list({ state: "open" })).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 15));
+    let stopResolved = false;
+    const stopPromise = stop().then(() => { stopResolved = true; });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(stopResolved).toBe(false);
+
+    releaseRead();
+    await stopPromise;
+    expect(stopResolved).toBe(true);
   });
 });

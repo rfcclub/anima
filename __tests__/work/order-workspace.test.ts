@@ -137,4 +137,62 @@ describe("order-workspace & Backops cleanup (#917)", () => {
     expect(existsSync(wsOpen.tree)).toBe(true);
     expect(existsSync(wsClaimed.tree)).toBe(true);
   });
+
+  test("preserves existing PR branch commits for resolve-review, rejects mismatched reuse, and guards dirty dropped trees", () => {
+    // Push an existing PR branch commit onto originDir without advancing master.
+    const prSeed = join(dir, "pr-seed");
+    gitIn(dir, ["clone", originDir, prSeed]);
+    gitIn(prSeed, ["checkout", "-b", "feat/pr-branch"]);
+    writeFileSync(join(prSeed, "PR_FILE.txt"), "pr commit\n", "utf-8");
+    gitIn(prSeed, ["add", "PR_FILE.txt"]);
+    gitIn(prSeed, ["commit", "-m", "pr commit"]);
+    const prSha = gitIn(prSeed, ["rev-parse", "HEAD"]);
+    gitIn(prSeed, ["push", "origin", "feat/pr-branch"]);
+
+    const revOrd = queue.enqueue({
+      kind: "resolve-review",
+      repo: "org/anima",
+      prNumber: 77,
+      prHead: prSha,
+      assignee: "finn",
+    }).order;
+    const ws = prepareOrderWorkspace({
+      workRootBase,
+      orderId: revOrd.orderId,
+      repo: "org/anima",
+      source: originDir,
+      branch: "feat/pr-branch",
+      resumeBranch: true,
+    });
+    expect(gitIn(ws.tree, ["rev-parse", "HEAD"])).toBe(prSha);
+    expect(existsSync(join(ws.tree, "PR_FILE.txt"))).toBe(true);
+
+    // Reusing the same tree when someone switched its branch must fail closed.
+    gitIn(ws.tree, ["checkout", "-b", "wrong-branch"]);
+    expect(() =>
+      prepareOrderWorkspace({
+        workRootBase,
+        orderId: revOrd.orderId,
+        repo: "org/anima",
+        source: originDir,
+        branch: "feat/pr-branch",
+        resumeBranch: true,
+      }),
+    ).toThrow(/expected "feat\/pr-branch"/);
+
+    // Restoring branch then marking dropped with uncommitted edits refuses deletion unless force=true.
+    gitIn(ws.tree, ["checkout", "feat/pr-branch"]);
+    writeFileSync(join(ws.tree, "DIRTY.txt"), "uncommitted progress\n", "utf-8");
+    queue.drop(revOrd.orderId, "handoff dirty");
+
+    const blockedClean = cleanupFinishedOrderWorktrees({ queue, workRootBase });
+    expect(blockedClean.removed).toEqual([]);
+    expect(blockedClean.errors.some((e) => e.includes(revOrd.orderId) && e.includes("uncommitted"))).toBe(true);
+    expect(existsSync(ws.tree)).toBe(true);
+
+    const forcedClean = cleanupFinishedOrderWorktrees({ queue, workRootBase, force: true });
+    expect(forcedClean.errors).toEqual([]);
+    expect(forcedClean.removed).toEqual([revOrd.orderId]);
+    expect(existsSync(ws.root)).toBe(false);
+  });
 });

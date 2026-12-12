@@ -33,6 +33,11 @@ export interface PrepareOrderWorkspaceInput {
   source: string;
   branch: string;
   base?: string;
+  /**
+   * When true, require `origin/<branch>` to exist and start from it (used by `resolve-review`).
+   * When omitted, still prefers `origin/<branch>` when present so existing PR commits are preserved.
+   */
+  resumeBranch?: boolean;
   /** Optional existing node_modules directory to symlink into the new worktree. */
   sharedNodeModulesDir?: string;
 }
@@ -177,15 +182,57 @@ export function prepareOrderWorkspace(input: PrepareOrderWorkspaceInput): OrderW
   const sharedPackageStore = sharedPackageStorePath(workRootBase);
   mkdirSync(sharedPackageStore, { recursive: true, mode: 0o700 });
 
-  if (!existsSync(tree)) {
-    const startPoint = runGit(sharedObjectStore, home, ["rev-parse", "--verify", `refs/remotes/origin/${base}^{commit}`]).ok
-      ? `refs/remotes/origin/${base}`
-      : base;
-    const added = runGit(sharedObjectStore, home, [
-      "worktree", "add", "-B", input.branch, tree, startPoint,
-    ]);
-    if (!added.ok) {
-      throw new Error(`failed to create worktree for ${input.orderId}: ${added.err || added.out}`);
+  if (existsSync(tree)) {
+    const headBranch = runGit(tree, home, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    if (!headBranch.ok || headBranch.out !== input.branch) {
+      throw new Error(
+        `existing worktree ${tree} is on "${headBranch.out || "unknown"}", expected "${input.branch}"`,
+      );
+    }
+    const headCommit = runGit(tree, home, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    if (!headCommit.ok) {
+      throw new Error(`existing worktree ${tree} has an unreadable HEAD commit`);
+    }
+  } else {
+    const remoteBranchRef = `refs/remotes/origin/${input.branch}`;
+    const hasRemoteBranch = runGit(sharedObjectStore, home, ["rev-parse", "--verify", `${remoteBranchRef}^{commit}`]).ok;
+    if (input.resumeBranch && !hasRemoteBranch) {
+      throw new Error(`remote branch origin/${input.branch} not found in shared object store for ${input.repo}`);
+    }
+
+    const startPoint = hasRemoteBranch
+      ? remoteBranchRef
+      : runGit(sharedObjectStore, home, ["rev-parse", "--verify", `refs/remotes/origin/${base}^{commit}`]).ok
+        ? `refs/remotes/origin/${base}`
+        : base;
+
+    const hasLocalBranch = runGit(sharedObjectStore, home, ["rev-parse", "--verify", `refs/heads/${input.branch}^{commit}`]).ok;
+    if (hasLocalBranch) {
+      const targetTip = runGit(sharedObjectStore, home, ["rev-parse", "--verify", `${startPoint}^{commit}`]);
+      const localTip = runGit(sharedObjectStore, home, ["rev-parse", "--verify", `refs/heads/${input.branch}^{commit}`]);
+      if (targetTip.ok && localTip.ok && targetTip.out !== localTip.out) {
+        const fastForward = runGit(sharedObjectStore, home, ["merge-base", "--is-ancestor", localTip.out, targetTip.out]);
+        if (!fastForward.ok) {
+          throw new Error(`local branch ${input.branch} diverged from ${startPoint}; refusing to reset`);
+        }
+      }
+      const checkedOut = runGit(sharedObjectStore, home, ["worktree", "add", "--checkout", tree, input.branch]);
+      if (!checkedOut.ok) {
+        throw new Error(`failed to attach worktree for ${input.orderId}: ${checkedOut.err || checkedOut.out}`);
+      }
+      if (targetTip.ok && localTip.ok && targetTip.out !== localTip.out) {
+        const updated = runGit(tree, home, ["merge", "--ff-only", startPoint]);
+        if (!updated.ok) {
+          throw new Error(`failed to fast-forward ${input.branch} to ${startPoint}: ${updated.err || updated.out}`);
+        }
+      }
+    } else {
+      const added = runGit(sharedObjectStore, home, [
+        "worktree", "add", "-b", input.branch, tree, startPoint,
+      ]);
+      if (!added.ok) {
+        throw new Error(`failed to create worktree for ${input.orderId}: ${added.err || added.out}`);
+      }
     }
   }
 
@@ -239,6 +286,8 @@ export function cleanupFinishedOrderWorktrees(deps: {
   queue: WorkOrderQueue;
   workRootBase: string;
   dryRun?: boolean;
+  /** Required to delete a `dropped` worktree that still holds uncommitted edits. */
+  force?: boolean;
 }): CleanupWorktreesResult {
   const workRootBase = resolve(deps.workRootBase);
   const ordersDir = join(workRootBase, "orders");
@@ -265,6 +314,19 @@ export function cleanupFinishedOrderWorktrees(deps: {
     }
 
     const orderDir = join(ordersDir, orderId);
+    const tree = join(orderDir, "tree");
+    if (order.state === "dropped" && !deps.force && existsSync(tree)) {
+      const status = runGit(tree, sharedHome, ["status", "--porcelain"]);
+      if (!status.ok) {
+        errors.push(`${orderId}: cannot inspect worktree status: ${status.err || status.out}`);
+        continue;
+      }
+      if (status.out.length > 0) {
+        errors.push(`${orderId}: dropped worktree has uncommitted changes; pass force to delete`);
+        continue;
+      }
+    }
+
     if (deps.dryRun) {
       removed.push(orderId);
       continue;
@@ -272,10 +334,16 @@ export function cleanupFinishedOrderWorktrees(deps: {
 
     try {
       const storePath = sharedObjectStorePath(workRootBase, order.repo);
-      const tree = join(orderDir, "tree");
       if (existsSync(join(storePath, "HEAD"))) {
         if (existsSync(tree)) {
-          runGit(storePath, sharedHome, ["worktree", "remove", "--force", tree]);
+          const removeArgs = deps.force
+            ? ["worktree", "remove", "--force", tree]
+            : ["worktree", "remove", tree];
+          const detach = runGit(storePath, sharedHome, removeArgs);
+          if (!detach.ok) {
+            errors.push(`${orderId}: git worktree remove failed: ${detach.err || detach.out}`);
+            continue;
+          }
         }
         touchedStores.add(storePath);
       }

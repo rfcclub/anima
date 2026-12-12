@@ -165,19 +165,20 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
   };
 }
 
+const BRANCH_ISSUE_RE = /^[a-z0-9][a-z0-9._-]*\/(\d+)(?:-|$)/i;
+const GH_LIST_LIMIT = 500;
+
 function collectIssueNumbersFromPr(pr: {
   headRefName?: string;
-  title?: string;
-  body?: string | null;
   closingIssuesReferences?: Array<{ number?: number }>;
 }): number[] {
   const numbers = new Set<number>();
   for (const ref of pr.closingIssuesReferences ?? []) {
     if (Number.isSafeInteger(ref?.number) && ref.number! >= 1) numbers.add(ref.number!);
   }
-  const text = `${pr.headRefName ?? ""} ${pr.title ?? ""} ${pr.body ?? ""}`;
-  for (const match of text.matchAll(/(?:Closes|Fixes|Resolves)\s+#(\d+)|\b(?:work|aura|aria|coda|rina|erza|mira|miriam|carin|samus|europa|lila|luna|vesta|iris|lyra|eve|maria)\/(\d+)(?:-|\b)/gi)) {
-    const n = Number(match[1] ?? match[2]);
+  const branchMatch = BRANCH_ISSUE_RE.exec((pr.headRefName ?? "").trim());
+  if (branchMatch) {
+    const n = Number(branchMatch[1]);
     if (Number.isSafeInteger(n) && n >= 1) numbers.add(n);
   }
   return [...numbers];
@@ -259,20 +260,26 @@ export function ghOrderScannerGitHub(
       const [rawIssues, rawPrs] = await Promise.all([
         run([
           "issue", "list", "--repo", repo, "--state", "open", "--label", approvalLabel,
-          "--json", "number,title,labels", "--limit", "100",
+          "--json", "number,title,labels", "--limit", String(GH_LIST_LIMIT),
         ]),
         run([
           "pr", "list", "--repo", repo, "--state", "open",
-          "--json", "number,headRefName,title,body,closingIssuesReferences", "--limit", "100",
+          "--json", "number,headRefName,closingIssuesReferences", "--limit", String(GH_LIST_LIMIT),
         ]),
       ]);
       const issues = JSON.parse(rawIssues) as Array<{ number: number; title?: string; labels?: Array<{ name?: string }> }>;
       const prs = JSON.parse(rawPrs) as Array<{
-        number: number; headRefName?: string; title?: string; body?: string | null;
+        number: number; headRefName?: string;
         closingIssuesReferences?: Array<{ number?: number }>;
       }>;
       if (!Array.isArray(issues) || !Array.isArray(prs)) {
         throw new Error(`unexpected GitHub list response for ${repo}`);
+      }
+      if (issues.length >= GH_LIST_LIMIT) {
+        throw new Error(`approved issue list truncated at limit ${GH_LIST_LIMIT} for ${repo}`);
+      }
+      if (prs.length >= GH_LIST_LIMIT) {
+        throw new Error(`open pull request list truncated at limit ${GH_LIST_LIMIT} for ${repo}`);
       }
       const issuesWithPr = new Set<number>();
       for (const pr of prs) {
@@ -298,13 +305,16 @@ export function ghOrderScannerGitHub(
       checkRepo(repo);
       const raw = await run([
         "pr", "list", "--repo", repo, "--state", "open",
-        "--json", "number,headRefOid,author,isDraft,labels", "--limit", "100",
+        "--json", "number,headRefOid,author,isDraft,labels", "--limit", String(GH_LIST_LIMIT),
       ]);
       const prs = JSON.parse(raw) as Array<{
         number: number; headRefOid?: string; author?: { login?: string }; isDraft?: boolean;
         labels?: Array<{ name?: string }>;
       }>;
       if (!Array.isArray(prs)) throw new Error(`unexpected PR list response for ${repo}`);
+      if (prs.length >= GH_LIST_LIMIT) {
+        throw new Error(`open pull request list truncated at limit ${GH_LIST_LIMIT} for ${repo}`);
+      }
       return prs
         .filter((p) => !p.isDraft && typeof p.headRefOid === "string" && p.headRefOid.length > 0)
         .map((p) => ({

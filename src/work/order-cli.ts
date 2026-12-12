@@ -17,7 +17,7 @@ export type WorkOrdersCommand =
   | { sub: "complete"; orderId: string; agent: string; prNumber?: number; prHead?: string; json: boolean }
   | { sub: "handoff"; orderId: string; agent: string; note: string; json: boolean }
   | { sub: "drop"; orderId: string; note?: string; json: boolean }
-  | { sub: "cleanup"; root?: string; apply: boolean; json: boolean }
+  | { sub: "cleanup"; root?: string; apply: boolean; force: boolean; json: boolean }
   | { sub: "migrate"; apply: boolean; json: boolean };
 
 const USAGE = [
@@ -28,7 +28,7 @@ const USAGE = [
   "  complete <orderId> --agent <id> [--pr <number>] [--head <sha>] [--json]",
   "  handoff <orderId> --agent <id> --note <text> [--json]",
   "  drop <orderId> [--note <text>] [--json]",
-  "  cleanup [--root <dir>] [--apply] [--json]",
+  "  cleanup [--root <dir>] [--apply] [--force] [--json]",
   "  migrate [--apply] [--json]",
 ].join("\n");
 
@@ -54,6 +54,7 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
   let note: string | undefined;
   let root: string | undefined;
   let apply = false;
+  let force = false;
   const positional: string[] = [];
 
   for (let i = 2; i < args.length; i++) {
@@ -62,6 +63,8 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
       json = true;
     } else if (token === "--apply") {
       apply = true;
+    } else if (token === "--force") {
+      force = true;
     } else if (token === "--root") {
       root = takeValue(args, i, token);
       i += 1;
@@ -120,8 +123,8 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
       if (positional.length !== 1) throw new Error("usage: anima work orders drop <orderId> [--note <text>] [--json]");
       return { sub, orderId: positional[0]!, note, json };
     case "cleanup":
-      if (positional.length > 0) throw new Error("usage: anima work orders cleanup [--root <dir>] [--apply] [--json]");
-      return { sub, root, apply, json };
+      if (positional.length > 0) throw new Error("usage: anima work orders cleanup [--root <dir>] [--apply] [--force] [--json]");
+      return { sub, root, apply, force, json };
     case "migrate":
       if (positional.length > 0) throw new Error("usage: anima work orders migrate [--apply] [--json]");
       return { sub, apply, json };
@@ -179,8 +182,8 @@ export function runWorkOrdersCommand(queue: WorkOrderQueue, cmd: WorkOrdersComma
     }
     case "cleanup": {
       const workRootBase = cmd.root ?? process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
-      const res = cleanupFinishedOrderWorktrees({ queue, workRootBase, dryRun: !cmd.apply });
-      if (cmd.json) return JSON.stringify({ dryRun: !cmd.apply, ...res }, null, 2) + "\n";
+      const res = cleanupFinishedOrderWorktrees({ queue, workRootBase, dryRun: !cmd.apply, force: cmd.force });
+      if (cmd.json) return JSON.stringify({ dryRun: !cmd.apply, force: cmd.force, ...res }, null, 2) + "\n";
       return `cleanup (${cmd.apply ? "applied" : "dry-run"}): removed=${res.removed.length} skipped=${res.skipped.length} errors=${res.errors.length}\n`;
     }
     case "migrate":

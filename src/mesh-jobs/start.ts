@@ -274,8 +274,9 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             log,
           });
           stopOrderScanner = () => {
-            stopScan();
-            orderQueue.close();
+            void stopScan().finally(() => {
+              orderQueue.close();
+            });
           };
         } catch (error) {
           log("error", "work order scanner failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });

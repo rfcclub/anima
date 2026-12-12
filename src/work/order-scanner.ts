@@ -278,43 +278,51 @@ export interface StartWorkOrderScannerOptions extends ScanWorkOrdersDeps {
 
 /**
  * Starts the non-overlapping periodic work order scanner (`ORDER_SCAN_INTERVAL_MS` = 5 min default).
- * Returns a stop callback that clears the timer cleanly.
+ * Returns an async stop callback that clears the timer and waits for any in-flight scan to settle
+ * before callers close the underlying `WorkOrderQueue`.
  */
-export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): () => void {
+export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): () => Promise<void> {
   const intervalMs = Math.max(100, options.intervalMs ?? ORDER_SCAN_INTERVAL_MS);
-  let running = false;
+  let inFlight: Promise<void> | null = null;
   let stopped = false;
 
-  const runOnce = async (): Promise<void> => {
-    if (running || stopped) return;
-    running = true;
-    try {
-      const res = await scanWorkOrders(options);
-      if (res.created.length > 0 || res.dropped.length > 0) {
-        options.log?.("info", "work order scan completed", {
-          created: res.created.length,
-          dropped: res.dropped.length,
-          skippedDuplicates: res.skippedDuplicates,
-        });
+  const runOnce = (): Promise<void> => {
+    if (inFlight || stopped) return inFlight ?? Promise.resolve();
+    const task = (async () => {
+      try {
+        const res = await scanWorkOrders(options);
+        if (stopped) return;
+        if (res.created.length > 0 || res.dropped.length > 0) {
+          options.log?.("info", "work order scan completed", {
+            created: res.created.length,
+            dropped: res.dropped.length,
+            skippedDuplicates: res.skippedDuplicates,
+          });
+        }
+        if (res.errors.length > 0) {
+          options.log?.("error", "work order scan encountered errors", {
+            errors: res.errors,
+          });
+        }
+      } catch (error) {
+        if (!stopped) {
+          options.log?.("error", "work order scan failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        inFlight = null;
       }
-      if (res.errors.length > 0) {
-        options.log?.("error", "work order scan encountered errors", {
-          errors: res.errors,
-        });
-      }
-    } catch (error) {
-      options.log?.("error", "work order scan failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      running = false;
-    }
+    })();
+    inFlight = task;
+    return task;
   };
 
   if (options.runOnStart !== false) void runOnce();
   const timer = setInterval(() => { void runOnce(); }, intervalMs);
-  return () => {
+  return async () => {
     stopped = true;
     clearInterval(timer);
+    if (inFlight) await inFlight;
   };
 }
