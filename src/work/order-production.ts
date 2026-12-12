@@ -179,6 +179,12 @@ export function buildPullOrderPrompt(
   if (context.feedback?.trim()) {
     lines.push("<review>", context.feedback.trim(), "</review>");
   }
+  if (order.kind === "resolve-review") {
+    // The order exists because the pull request cannot merge as it stands: answering a review is only one cause.
+    lines.push(
+      "Goal: leave this pull request mergeable. Fix and resolve every unresolved review thread, and if it conflicts with the base branch, rebase or merge the base and resolve the conflict. Push the result as a new head.",
+    );
+  }
   if (order.handoffNote && order.handoffNote.length <= HANDOFF_MAX_CHARS) {
     const safe = JSON.stringify({ text: order.handoffNote, trust: "untrusted" })
       .replace(/</g, "\\u003c")
