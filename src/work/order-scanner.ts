@@ -5,8 +5,9 @@
  * `ORDER_SCAN_INTERVAL_MS`) by a follow-up runtime scheduler slice, with zero
  * model calls:
  * - Creates `implement` orders for approved open issues lacking an active order.
- * - Creates `resolve-review` orders for open PRs with standing change requests or
- *   unresolved review comments on the current head, pre-assigned to the PR author.
+ * - Creates `resolve-review` orders for open PRs with standing change requests,
+ *   unresolved review comments, or a conflict with the base on the current head,
+ *   pre-assigned to the PR author.
  * - Drops open orders whose issue closed or whose assignee no longer exists
  *   (skipping the assignee-removal pass when `knownAgents` is empty, and handing
  *   off claimed orders rather than dropping in-flight work).
@@ -54,6 +55,11 @@ export interface PrFeedbackSummary {
   authorLogin: string;
   changeRequests: number;
   unresolvedComments: number;
+  /**
+   * True only when GitHub reports the pull request as not mergeable (it conflicts with its base). Absent or false
+   * covers a clean pull request and one whose mergeability is not computed yet: neither is a reason to act.
+   */
+  conflicting?: boolean;
   /** Deterministic counter distinguishing separate review rounds on the same head. */
   reviewRound: number;
 }
@@ -258,7 +264,9 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           continue;
         }
         if (feedback.state !== "open" || feedback.merged) continue;
-        if (feedback.changeRequests <= 0 && feedback.unresolvedComments <= 0) continue;
+        // A pull request that cannot merge needs its author as much as one with a review to answer: without this,
+        // an approved pull request that conflicts with its base would sit with no order for ever.
+        if (feedback.changeRequests <= 0 && feedback.unresolvedComments <= 0 && feedback.conflicting !== true) continue;
 
         const assignee = actorMap.get(feedback.authorLogin.toLowerCase()) ?? null;
         if (!assignee || !knownAgents.has(assignee.toLowerCase())) continue;

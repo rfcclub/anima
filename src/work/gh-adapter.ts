@@ -242,7 +242,9 @@ export function ghOrderScannerGitHub(
     const changesOnHead = reviews.filter(
       (r) => r.commitId.toLowerCase() === headLower && r.state === "CHANGES_REQUESTED",
     ).length;
-    const reviewRound = changesOnHead > 0 ? changesOnHead : unresolvedComments > 0 ? 1 : 0;
+    // Only an explicit `false` is a conflict: `null` means GitHub has not computed it yet.
+    const conflicting = pr.mergeable === false;
+    const reviewRound = changesOnHead > 0 ? changesOnHead : unresolvedComments > 0 || conflicting ? 1 : 0;
     return {
       headSha: pr.headSha,
       state: pr.state,
@@ -250,6 +252,7 @@ export function ghOrderScannerGitHub(
       authorLogin: pr.authorLogin,
       changeRequests,
       unresolvedComments,
+      ...(conflicting ? { conflicting: true } : {}),
       reviewRound,
     };
   }
