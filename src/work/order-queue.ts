@@ -510,17 +510,42 @@ export class WorkOrderQueue {
     }).immediate();
   }
 
-  /** Counts ancestor handoffs via `parent_order_id` (`0` for root orders). */
-  handoffDepth(orderId: string): number {
+  private walkChainToRoot(orderId: string): { root: WorkOrder | null; depth: number } {
     const visited = new Set<string>();
     let current = this.get(orderId);
+    if (!current) return { root: null, depth: 0 };
     let depth = 0;
-    while (current?.parentOrderId && !visited.has(current.orderId)) {
+    while (current.parentOrderId && !visited.has(current.orderId)) {
       visited.add(current.orderId);
+      const parent = this.get(current.parentOrderId);
+      if (!parent) break;
       depth += 1;
-      current = this.get(current.parentOrderId);
+      current = parent;
     }
-    return depth;
+    return { root: current, depth };
+  }
+
+  /** Returns the root ancestor order of a handoff chain (or the order itself if unparented). */
+  rootOrder(orderId: string): WorkOrder | null {
+    return this.walkChainToRoot(orderId).root;
+  }
+
+  /** Counts ancestor handoffs via `parent_order_id` (`0` for root orders). */
+  handoffDepth(orderId: string): number {
+    return this.walkChainToRoot(orderId).depth;
+  }
+
+  /** Refreshes `claimed_at` while an agent actively works a claimed order so scans do not reclaim it mid-session. */
+  renewClaim(orderId: string, agent: string): boolean {
+    const actor = normalizeRequiredAgent(agent);
+    const ts = this.stamp();
+    const res = this.db.run(
+      `UPDATE work_orders
+       SET claimed_at = ?, updated_at = ?
+       WHERE order_id = ? AND state = 'claimed' AND lower(assignee) = lower(?)`,
+      [ts, ts, orderId, actor],
+    );
+    return res.changes > 0;
   }
 
   /**

@@ -75,16 +75,27 @@ export interface RunNextWorkOrderDeps {
   cleanupOnFinish?: boolean;
   archiveUnpushed?: boolean;
   forceCleanupOnDrop?: boolean;
+  /** Interval for refreshing `claimed_at` while a session runs (defaults to 30s; <= 0 disables). */
+  claimHeartbeatMs?: number;
   log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
 
-/** Resolves the feature branch name for an order, preferring an explicit PR branch for review work. */
-export function resolveOrderBranch(order: WorkOrder, explicitBranch?: string): string {
+/**
+ * Resolves the feature branch name for an order.
+ * For `implement` handoff chains, derives the branch from the chain's root order so continuations
+ * check out the parent's branch automatically even without explicit context overrides.
+ */
+export function resolveOrderBranch(
+  order: WorkOrder,
+  explicitBranch?: string,
+  queue?: Pick<WorkOrderQueue, "rootOrder">,
+): string {
   const custom = explicitBranch?.trim();
   if (custom) return custom;
   if (order.kind === "implement") {
-    const cleanAgent = (order.assignee ?? "work").toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
-    return `${cleanAgent}/${order.issue}-${order.orderId}`;
+    const root = queue?.rootOrder(order.orderId) ?? order;
+    const cleanAgent = (root.assignee ?? order.assignee ?? "work").toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+    return `${cleanAgent}/${root.issue ?? order.issue}-${root.orderId}`;
   }
   throw new Error(`${order.kind} order ${order.orderId} requires an explicit PR branch in execution context`);
 }
@@ -145,7 +156,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
   let context: OrderExecutionContext = {};
   try {
     context = deps.resolveContext ? await deps.resolveContext(order) : {};
-    const branch = resolveOrderBranch(order, context.branch);
+    const branch = resolveOrderBranch(order, context.branch, deps.queue);
     workspace = prepareOrderWorkspace({
       workRootBase: deps.workRootBase,
       orderId: order.orderId,
@@ -156,6 +167,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       resumeBranch: order.kind === "resolve-review",
       sharedNodeModulesDir: deps.sharedNodeModulesDir,
     });
+    deps.queue.renewClaim(order.orderId, deps.agent);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     const dropped = deps.queue.drop(order.orderId, `dropped: workspace preparation failed: ${reason}`);
@@ -175,104 +187,118 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     };
   }
 
-  let outcome: OrderSessionOutcome;
-  try {
-    outcome = await deps.runSession({ order, workspace, context });
-  } catch (error) {
-    outcome = { status: "error", reason: error instanceof Error ? error.message : String(error) };
-  }
-
-  if (outcome.status === "done") {
-    let prNumber = outcome.prNumber;
-    let prHead = outcome.prHead;
-    if (deps.verifyDone) {
-      try {
-        const verified = await deps.verifyDone({ order, workspace, outcome });
-        if (!verified.ok) {
-          outcome = { status: "limit", reason: `done verification failed: ${verified.reason}` };
-        } else {
-          prNumber = verified.prNumber ?? prNumber;
-          prHead = verified.prHead ?? prHead;
+  const heartbeatMs = deps.claimHeartbeatMs === undefined ? 30_000 : deps.claimHeartbeatMs;
+  const heartbeatTimer = heartbeatMs > 0
+    ? setInterval(() => {
+        try {
+          deps.queue.renewClaim(order.orderId, deps.agent);
+        } catch {
+          // Best-effort heartbeat; runner still settles cleanly if queue closed.
         }
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        outcome = { status: "limit", reason: `done verification threw: ${msg}` };
+      }, heartbeatMs)
+    : null;
+  try {
+    let outcome: OrderSessionOutcome;
+    try {
+      outcome = await deps.runSession({ order, workspace, context });
+    } catch (error) {
+      outcome = { status: "error", reason: error instanceof Error ? error.message : String(error) };
+    }
+
+    if (outcome.status === "done") {
+      let prNumber = outcome.prNumber;
+      let prHead = outcome.prHead;
+      if (deps.verifyDone) {
+        try {
+          const verified = await deps.verifyDone({ order, workspace, outcome });
+          if (!verified.ok) {
+            outcome = { status: "limit", reason: `done verification failed: ${verified.reason}` };
+          } else {
+            prNumber = verified.prNumber ?? prNumber;
+            prHead = verified.prHead ?? prHead;
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          outcome = { status: "limit", reason: `done verification threw: ${msg}` };
+        }
+      }
+      if (outcome.status === "done") {
+        const doneRes = deps.queue.complete(order.orderId, deps.agent, { prNumber, prHead });
+        const cleanup = deps.cleanupOnFinish !== false ? runOrderCleanup(deps, false) : undefined;
+        if (!doneRes.ok) {
+          return {
+            status: "dropped",
+            order: doneRes.order ?? order,
+            reason: `complete refused (${doneRes.reason})`,
+            ...(cleanup ? { cleanup } : {}),
+          };
+        }
+        deps.log?.("info", "work order completed", { orderId: order.orderId, agent: deps.agent, prNumber, prHead });
+        return { status: "completed", order: doneRes.order, ...(cleanup ? { cleanup } : {}) };
       }
     }
-    if (outcome.status === "done") {
-      const doneRes = deps.queue.complete(order.orderId, deps.agent, { prNumber, prHead });
-      const cleanup = deps.cleanupOnFinish !== false ? runOrderCleanup(deps, false) : undefined;
-      if (!doneRes.ok) {
+
+    if (outcome.status === "limit") {
+      let checkpoint: OrderCheckpointResult = { committed: false };
+      let checkpointError: string | undefined;
+      if (deps.checkpointCommit) {
+        try {
+          checkpoint = await deps.checkpointCommit({ order, workspace });
+        } catch (error) {
+          checkpointError = error instanceof Error ? error.message : String(error);
+        }
+      }
+      const reasonParts = [outcome.reason?.trim() || "session limit reached"];
+      if (checkpointError) reasonParts.push(`checkpoint error: ${checkpointError}`);
+      const note = buildOrderHandoffNote({
+        reason: reasonParts.join("; "),
+        agentNote: outcome.agentNote,
+        headSha: checkpoint.sha,
+        changedFiles: checkpoint.changedFiles,
+      });
+      const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
+        maxDepth: deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH,
+      });
+      const cleanup =
+        deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+      if (!handed.ok) {
+        deps.log?.("error", "work order handoff stopped", {
+          orderId: order.orderId,
+          reason: handed.reason,
+          agent: deps.agent,
+        });
         return {
           status: "dropped",
-          order: doneRes.order ?? order,
-          reason: `complete refused (${doneRes.reason})`,
+          order: handed.order ?? order,
+          reason: handed.reason,
+          capReached: handed.reason === "depth-cap-reached",
           ...(cleanup ? { cleanup } : {}),
         };
       }
-      deps.log?.("info", "work order completed", { orderId: order.orderId, agent: deps.agent, prNumber, prHead });
-      return { status: "completed", order: doneRes.order, ...(cleanup ? { cleanup } : {}) };
-    }
-  }
-
-  if (outcome.status === "limit") {
-    let checkpoint: OrderCheckpointResult = { committed: false };
-    let checkpointError: string | undefined;
-    if (deps.checkpointCommit) {
-      try {
-        checkpoint = await deps.checkpointCommit({ order, workspace });
-      } catch (error) {
-        checkpointError = error instanceof Error ? error.message : String(error);
-      }
-    }
-    const reasonParts = [outcome.reason?.trim() || "session limit reached"];
-    if (checkpointError) reasonParts.push(`checkpoint error: ${checkpointError}`);
-    const note = buildOrderHandoffNote({
-      reason: reasonParts.join("; "),
-      agentNote: outcome.agentNote,
-      headSha: checkpoint.sha,
-      changedFiles: checkpoint.changedFiles,
-    });
-    const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
-      maxDepth: deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH,
-    });
-    const cleanup =
-      deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
-    if (!handed.ok) {
-      deps.log?.("error", "work order handoff stopped", {
-        orderId: order.orderId,
-        reason: handed.reason,
+      deps.log?.("info", "work order handed off", {
+        previousOrderId: handed.previous.orderId,
+        nextOrderId: handed.next.orderId,
         agent: deps.agent,
       });
       return {
-        status: "dropped",
-        order: handed.order ?? order,
-        reason: handed.reason,
-        capReached: handed.reason === "depth-cap-reached",
+        status: "handed-off",
+        previous: handed.previous,
+        next: handed.next,
         ...(cleanup ? { cleanup } : {}),
       };
     }
-    deps.log?.("info", "work order handed off", {
-      previousOrderId: handed.previous.orderId,
-      nextOrderId: handed.next.orderId,
-      agent: deps.agent,
-    });
+
+    const dropped = deps.queue.drop(order.orderId, `dropped: ${outcome.reason}`);
+    const cleanup =
+      deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+    deps.log?.("error", "work order dropped on failure", { orderId: order.orderId, reason: outcome.reason });
     return {
-      status: "handed-off",
-      previous: handed.previous,
-      next: handed.next,
+      status: "dropped",
+      order: dropped.ok ? (dropped.order ?? order) : order,
+      reason: outcome.reason,
       ...(cleanup ? { cleanup } : {}),
     };
+  } finally {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
   }
-
-  const dropped = deps.queue.drop(order.orderId, `dropped: ${outcome.reason}`);
-  const cleanup =
-    deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
-  deps.log?.("error", "work order dropped on failure", { orderId: order.orderId, reason: outcome.reason });
-  return {
-    status: "dropped",
-    order: dropped.ok ? (dropped.order ?? order) : order,
-    reason: outcome.reason,
-    ...(cleanup ? { cleanup } : {}),
-  };
 }

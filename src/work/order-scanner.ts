@@ -16,6 +16,13 @@ import type { WorkOrder, WorkOrderQueue } from "./order-queue";
 
 /** Target cadence (5 minutes) for runtime scheduler wiring in a follow-up slice (#917). */
 export const ORDER_SCAN_INTERVAL_MS = 5 * 60_000;
+/** Extra buffer above session wall time (covers handoff grace, workspace prep, and host verification). */
+export const STALE_CLAIM_GRACE_MS = 25 * 60_000;
+
+/** Computes a stale-claim timeout clearly above `sessionWallMs` + host grace overhead. */
+export function computeStaleClaimTimeoutMs(sessionWallMs: number): number {
+  return Math.max(sessionWallMs, 0) + STALE_CLAIM_GRACE_MS;
+}
 
 export interface ApprovedIssueCandidate {
   repo: string;

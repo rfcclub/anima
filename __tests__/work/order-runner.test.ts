@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkOrderQueue } from "../../src/work/order-queue";
-import { buildOrderHandoffNote, runNextWorkOrder } from "../../src/work/order-runner";
+import { buildOrderHandoffNote, resolveOrderBranch, runNextWorkOrder } from "../../src/work/order-runner";
 
 let dir: string;
 let originDir: string;
@@ -122,27 +122,70 @@ describe("order-runner (#917)", () => {
     expect(attempt1.cleanup?.archived).toEqual([`${first.orderId}->archive/order-${first.orderId}`]);
     expect(existsSync(join(workRootBase, "orders", first.orderId))).toBe(false);
 
-    // Continuation run reads prior handoff note and hits depth cap if it limits again.
+    // Continuation run OMITS resolveContext completely, yet still resolves root order's branch
+    // and checks out the checkpoint commit before hitting depth cap.
     let seenHandoff: string | null = null;
+    let childBranch = "";
+    let childHadPart1 = false;
     const attempt2 = await runNextWorkOrder({
       agent: "finn",
       queue,
       workRootBase,
       resolveRepoSource: () => originDir,
       maxHandoffDepth: 1,
-      resolveContext: () => ({ branch: firstBranch }),
-      runSession: async ({ order }) => {
+      runSession: async ({ order, workspace }) => {
         seenHandoff = order.handoffNote;
+        childBranch = workspace.branch;
+        childHadPart1 = existsSync(join(workspace.tree, "PART1.txt"));
         return { status: "limit", agentNote: "Still hit deadline", reason: "deadline" };
       },
     });
     expect(seenHandoff).toContain("Implemented part 1");
+    expect(childBranch).toBe(firstBranch);
+    expect(childHadPart1).toBe(true);
     expect(attempt2.status).toBe("dropped");
     if (attempt2.status === "dropped") {
       expect(attempt2.capReached).toBe(true);
       expect(attempt2.order.state).toBe("dropped");
     }
     expect(queue.pullAndClaim("finn")).toBeNull();
+  });
+
+  test("resolveOrderBranch keeps multi-hop handoff chains on the root branch and claim heartbeat refreshes claimedAt", async () => {
+    const r0 = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 55, assignee: "finn" }).order;
+    queue.claim(r0.orderId, "finn");
+    const h1 = queue.handoff(r0.orderId, "finn", "step 1");
+    if (!h1.ok) throw new Error("expected h1");
+    queue.claim(h1.next.orderId, "finn");
+    const h2 = queue.handoff(h1.next.orderId, "finn", "step 2");
+    if (!h2.ok) throw new Error("expected h2");
+
+    expect(resolveOrderBranch(h2.next, undefined, queue)).toBe(`finn/55-${r0.orderId}`);
+
+    let tick = 1_700_000_000_000;
+    const hbQueue = WorkOrderQueue.open(join(dir, "hb-work.db"), { now: () => (tick += 100) });
+    try {
+      const ord = hbQueue.enqueue({ kind: "implement", repo: "org/anima", issue: 56, assignee: "finn" }).order;
+      let initialClaimedAt: string | null = null;
+      const done = await runNextWorkOrder({
+        agent: "finn",
+        queue: hbQueue,
+        workRootBase,
+        resolveRepoSource: () => originDir,
+        claimHeartbeatMs: 10,
+        runSession: async ({ order }) => {
+          initialClaimedAt = hbQueue.get(order.orderId)?.claimedAt ?? null;
+          await new Promise((r) => setTimeout(r, 35));
+          return { status: "done", prNumber: 905, prHead: "d".repeat(40) };
+        },
+      });
+      expect(done.status).toBe("completed");
+      const finished = hbQueue.get(ord.orderId)!;
+      expect(initialClaimedAt).not.toBeNull();
+      expect(finished.claimedAt).not.toBe(initialClaimedAt);
+    } finally {
+      hbQueue.close();
+    }
   });
 
   test("resumes existing PR branch for resolve-review and keeps unverified done outcomes in handoff", async () => {

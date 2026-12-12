@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { ghOrderScannerGitHub } from "../../src/work/gh-adapter";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
+  computeStaleClaimTimeoutMs,
   scanWorkOrders,
+  STALE_CLAIM_GRACE_MS,
   startWorkOrderScanner,
   type ApprovedIssueCandidate,
   type OpenPrCandidate,
@@ -407,6 +409,24 @@ describe("scanWorkOrders (#917)", () => {
       });
       expect(beforeTimeout.requeued).toEqual([]);
       expect(timedQueue.get(ord.orderId)?.state).toBe("claimed");
+
+      // Claim heartbeat renewal keeps an active session alive even across wall intervals.
+      nowMs += 500_000;
+      expect(timedQueue.renewClaim(ord.orderId, "finn")).toBe(true);
+      nowMs += 100_000;
+      const renewedScan = await scanWorkOrders({
+        queue: timedQueue,
+        github: gh,
+        repos: ["org/anima"],
+        knownAgents: new Set(["finn"]),
+        staleClaimTimeoutMs: 600_000,
+        now: () => nowMs,
+      });
+      expect(renewedScan.requeued).toEqual([]);
+      expect(timedQueue.get(ord.orderId)?.state).toBe("claimed");
+
+      // Threshold helper adds STALE_CLAIM_GRACE_MS cleanly above sessionWallMs.
+      expect(computeStaleClaimTimeoutMs(600_000)).toBe(600_000 + STALE_CLAIM_GRACE_MS);
 
       // Past timeout (1st time): requeued back to open for same assignee.
       nowMs += 600_000;

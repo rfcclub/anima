@@ -248,7 +248,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         try {
           const { WorkOrderQueue } = await import("../work/order-queue");
           const { ghOrderScannerGitHub } = await import("../work/gh-adapter");
-          const { startWorkOrderScanner } = await import("../work/order-scanner");
+          const { computeStaleClaimTimeoutMs, startWorkOrderScanner } = await import("../work/order-scanner");
           const { startWorkOrderBackops } = await import("../work/order-workspace");
           const { authorActorsByAgent } = await import("../work/evidence");
           const { DEFAULT_CAPS } = await import("../work/config");
@@ -275,7 +275,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             repos: pipelineConfig.repos,
             knownAgents,
             actorToAgent,
-            staleClaimTimeoutMs: work.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs,
+            staleClaimTimeoutMs: computeStaleClaimTimeoutMs(work.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs),
             log,
           });
           const stopBackops = startWorkOrderBackops({
