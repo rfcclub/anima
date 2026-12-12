@@ -739,19 +739,27 @@ export class WorkOrderQueue {
     const oldest = this.db
       .query("SELECT MIN(created_at) AS ts FROM work_orders WHERE state IN ('open', 'claimed')")
       .get() as { ts: string | null } | null;
-    let maxHandoffDepth = 0;
-    const active = this.db
-      .query("SELECT order_id FROM work_orders WHERE parent_order_id IS NOT NULL")
-      .all() as Array<{ order_id: string }>;
-    for (const row of active) {
-      const depth = this.handoffDepth(row.order_id);
-      if (depth > maxHandoffDepth) maxHandoffDepth = depth;
-    }
+    const depthRow = this.db
+      .query(
+        `WITH RECURSIVE active_chain(order_id, parent_order_id, depth, path) AS (
+           SELECT order_id, parent_order_id, 0, ',' || order_id || ','
+           FROM work_orders
+           WHERE state IN ('open', 'claimed') AND parent_order_id IS NOT NULL
+           UNION ALL
+           SELECT ac.order_id, p.parent_order_id, ac.depth + 1, ac.path || p.order_id || ','
+           FROM active_chain ac
+           JOIN work_orders p ON p.order_id = ac.parent_order_id
+           WHERE ac.parent_order_id IS NOT NULL
+             AND instr(ac.path, ',' || p.order_id || ',') = 0
+         )
+         SELECT COALESCE(MAX(depth), 0) AS max_depth FROM active_chain`,
+      )
+      .get() as { max_depth: number } | null;
     return {
       total,
       counts,
       reclaimsTotal,
-      maxHandoffDepth,
+      maxHandoffDepth: depthRow?.max_depth ?? 0,
       oldestActiveAt: oldest?.ts ?? null,
     };
   }

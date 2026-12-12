@@ -81,13 +81,15 @@ export interface WorkRuntime {
 }
 
 export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDeps): WorkRuntime {
-  if (!deps.skipLegacyRecovery) {
-    // A process that died mid-session leaves it open. Charge it in full before anything new can start.
-    const recovered = deps.store.recoverOpenSessions();
-    if (recovered.length > 0) deps.log("info", "work sessions left open by a restart were charged in full", { sessions: recovered.length });
-    if (deps.treeRead) {
-      const interrupted = recordInterruptedStops(deps.store);
-      if (interrupted.length > 0) deps.log("info", "interrupted sessions recorded after a restart", { sessions: interrupted.length });
+  // Always settle any open crashed legacy sessions once on startup so stale `running` rows
+  // do not remain wedged across cutover (#917); only skip in-place limit-checkpoint adoption
+  // when pull-based orderMode is active.
+  const recovered = deps.store.recoverOpenSessions();
+  if (recovered.length > 0) deps.log("info", "work sessions left open by a restart were charged in full", { sessions: recovered.length });
+  if (deps.treeRead) {
+    const interrupted = recordInterruptedStops(deps.store);
+    if (interrupted.length > 0) deps.log("info", "interrupted sessions recorded after a restart", { sessions: interrupted.length });
+    if (!deps.skipLegacyRecovery) {
       // A host that died between the checkpoint commit and its record left a moved tree: finish or refuse it now.
       const reconciled = reconcileLimitCheckpoints(deps.store, deps.treeRead);
       if (reconciled.adopted.length + reconciled.refused.length > 0) {

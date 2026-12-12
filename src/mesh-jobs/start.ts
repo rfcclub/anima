@@ -250,6 +250,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           const { ghOrderScannerGitHub } = await import("../work/gh-adapter");
           const { computeStaleClaimTimeoutMs, startWorkOrderScanner } = await import("../work/order-scanner");
           const { startWorkOrderBackops } = await import("../work/order-workspace");
+          const { createProductionOrderWorker } = await import("../work/production");
           const { authorActorsByAgent } = await import("../work/evidence");
           const { DEFAULT_CAPS } = await import("../work/config");
           const orderQueue = WorkOrderQueue.open();
@@ -285,8 +286,11 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             runOnStart: false,
             log,
           });
+          const stopWorker = work.orderMode === "active"
+            ? await createProductionOrderWorker({ config: work, queue: orderQueue, workRootBase, log })
+            : null;
           stopOrderScanner = () => {
-            void Promise.all([stopScan(), stopBackops()]).finally(() => {
+            void Promise.all([stopScan(), stopBackops(), ...(stopWorker ? [stopWorker()] : [])]).finally(() => {
               orderQueue.close();
             });
           };

@@ -473,5 +473,6 @@ describe("scanWorkOrders (#917)", () => {
       hasLiveLegacyWork: (_repo, issue) => issue === 401,
     });
     expect(res.created.map((o) => o.issue)).toEqual([402]);
+    expect(res.skippedLegacy).toBe(1);
   });
 });

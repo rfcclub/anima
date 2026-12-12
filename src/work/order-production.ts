@@ -96,23 +96,45 @@ export function createOrderGitCheckpointCommit(
 
 /**
  * Verifies completion against GitHub state before marking an order `done`:
- * - `implement`: confirms a matching open PR exists (when `outcome.prNumber` matches or any open PR matches author/head).
- * - `resolve-review`: confirms the PR head moved beyond `order.prHead`.
+ * - `implement`: confirms a matching open PR exists AND belongs to this order (author login,
+ *   workspace branch or referenced issue number). Never accepts an unrelated PR number.
+ * - `resolve-review`: confirms PR author (if mapped) and that the head moved beyond `order.prHead`.
  */
 export function createOrderDoneVerifier(deps: {
   listOpenPrs: (repo: string) => Promise<OpenPrCandidate[]>;
   readPrFeedback: (repo: string, number: number) => Promise<PrFeedbackSummary>;
+  authorActorByAgent?: Readonly<Record<string, string>>;
 }): NonNullable<RunNextWorkOrderDeps["verifyDone"]> {
-  return async ({ order, outcome }) => {
+  const expectedActorFor = (agent: string | null): string | null => {
+    if (!agent || !deps.authorActorByAgent) return null;
+    const direct = deps.authorActorByAgent[agent];
+    if (direct) return direct.toLowerCase();
+    const key = Object.keys(deps.authorActorByAgent).find((k) => k.toLowerCase() === agent.toLowerCase());
+    return key ? deps.authorActorByAgent[key]!.toLowerCase() : null;
+  };
+
+  return async ({ order, workspace, outcome }) => {
+    const expectedActor = expectedActorFor(order.assignee);
     if (order.kind === "implement") {
       const prs = await deps.listOpenPrs(order.repo);
+      const matchesTarget = (p: OpenPrCandidate): boolean => {
+        if (p.state !== "open" || p.merged) return false;
+        if (expectedActor && p.authorLogin.toLowerCase() !== expectedActor) return false;
+        const branchOk = Boolean(p.headRefName && p.headRefName === workspace.branch);
+        const issueOk = order.issue !== null && Boolean(p.closingIssues?.includes(order.issue));
+        return branchOk || issueOk;
+      };
+      const candidates = prs.filter(matchesTarget);
       const match = outcome.prNumber !== undefined
-        ? prs.find((p) => p.number === outcome.prNumber && p.state === "open" && !p.merged)
+        ? candidates.find((p) => p.number === outcome.prNumber)
         : outcome.prHead
-          ? prs.find((p) => p.headSha.toLowerCase() === outcome.prHead!.toLowerCase() && p.state === "open" && !p.merged)
-          : undefined;
+          ? candidates.find((p) => p.headSha.toLowerCase() === outcome.prHead!.toLowerCase()) ?? candidates[0]
+          : candidates[0];
       if (!match) {
-        return { ok: false, reason: `no verified open PR found for ${order.repo}#${order.issue}` };
+        return {
+          ok: false,
+          reason: `no verified open PR matching ${order.repo}#${order.issue} on branch ${workspace.branch}`,
+        };
       }
       return { ok: true, prNumber: match.number, prHead: match.headSha };
     }
@@ -121,6 +143,9 @@ export function createOrderDoneVerifier(deps: {
       const fb = await deps.readPrFeedback(order.repo, order.prNumber);
       if (fb.state !== "open" || fb.merged) {
         return { ok: false, reason: `PR #${order.prNumber} is no longer open` };
+      }
+      if (expectedActor && fb.authorLogin.toLowerCase() !== expectedActor) {
+        return { ok: false, reason: `PR #${order.prNumber} author "${fb.authorLogin}" does not match order assignee` };
       }
       if (order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };

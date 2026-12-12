@@ -113,16 +113,18 @@ describe("order-production & cutover config (#917)", () => {
     expect(dirtyRes.sha).not.toBe(cleanRes.sha);
   });
 
-  test("createOrderDoneVerifier verifies open PRs for implement and moved head for resolve-review", async () => {
+  test("createOrderDoneVerifier verifies matching author/branch/issue for implement and moved head for resolve-review", async () => {
     const verify = createOrderDoneVerifier({
+      authorActorByAgent: { finn: "finn-bot" },
       listOpenPrs: async () => [
-        { repo: "org/anima", number: 55, headSha: "a".repeat(40), authorLogin: "finn-bot", state: "open", merged: false },
+        { repo: "org/anima", number: 7, headSha: "9".repeat(40), headRefName: "other/999-pr", closingIssues: [999], authorLogin: "other-bot", state: "open", merged: false },
+        { repo: "org/anima", number: 55, headSha: "a".repeat(40), headRefName: "b1", closingIssues: [10], authorLogin: "finn-bot", state: "open", merged: false },
       ],
       readPrFeedback: async (_repo, num) => ({
         headSha: num === 66 ? "b".repeat(40) : "a".repeat(40),
         state: "open",
         merged: false,
-        authorLogin: "finn-bot",
+        authorLogin: num === 67 ? "other-bot" : "finn-bot",
         changeRequests: 0,
         unresolvedComments: 0,
         reviewRound: 1,
@@ -131,6 +133,10 @@ describe("order-production & cutover config (#917)", () => {
 
     const impl = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 10, assignee: "finn" }).order;
     const ws = prepareOrderWorkspace({ workRootBase, orderId: impl.orderId, repo: "org/anima", source: originDir, branch: "b1" });
+
+    // An unrelated open PR (#7 by another author on another branch/issue) must be rejected even when named by outcome.
+    const unrelatedPr = await verify({ order: impl, workspace: ws, outcome: { status: "done", prNumber: 7 } });
+    expect(unrelatedPr.ok).toBe(false);
 
     expect(await verify({ order: impl, workspace: ws, outcome: { status: "done", prNumber: 55 } })).toEqual({
       ok: true,
@@ -143,6 +149,9 @@ describe("order-production & cutover config (#917)", () => {
     const rrSame = queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 65, prHead: "a".repeat(40), assignee: "finn" }).order;
     const unchanged = await verify({ order: rrSame, workspace: ws, outcome: { status: "done" } });
     expect(unchanged.ok).toBe(false);
+
+    const rrWrongAuthor = queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 67, prHead: "a".repeat(40), assignee: "finn" }).order;
+    expect((await verify({ order: rrWrongAuthor, workspace: ws, outcome: { status: "done" } })).ok).toBe(false);
 
     const rrMoved = queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 66, prHead: "a".repeat(40), assignee: "finn" }).order;
     const moved = await verify({ order: rrMoved, workspace: ws, outcome: { status: "done" } });
@@ -178,7 +187,7 @@ describe("order-production & cutover config (#917)", () => {
     expect(queue.get(ord.orderId)?.state).toBe("done");
   });
 
-  test("buildWorkRuntime skips legacy open-session recovery when skipLegacyRecovery is true", () => {
+  test("buildWorkRuntime closes crashed open legacy sessions once at cutover while skipping checkpoint adoption", () => {
     const store = WorkStore.open(join(dir, "runtime.db"));
     try {
       const created = store.createWork({
@@ -204,6 +213,7 @@ describe("order-production & cutover config (#917)", () => {
         perToolCallMs: 120_000,
         cloneUrl: "https://github.com/{repo}.git",
       };
+      let treeReadCalled = false;
       buildWorkRuntime(workCfg, {
         store,
         executor: { ready: () => ({ ok: true }), runSession: async () => ({ stopCause: "done", iterations: 1, execMs: 10, cessation: "proven" }) },
@@ -211,12 +221,15 @@ describe("order-production & cutover config (#917)", () => {
         workGithub: { listApprovedIssues: async () => [], listOpenPullRequests: async () => [], findPullRequest: async () => null, listReviews: async () => [], unresolvedThreads: async () => 0 } as never,
         enqueuer: { enqueue: async () => ({ jobId: "j1" }), getJob: async () => null } as never,
         heartbeatMs: 30_000,
+        treeRead: () => { treeReadCalled = true; return ""; },
         skipLegacyRecovery: true,
         log: () => {},
       });
-      // Legacy open session stays untouched (not marked unknown/recovered) under skipLegacyRecovery.
+      // Crashed open session is settled cleanly (demoted off `running`) without triggering limit-checkpoint adoption.
       const latest = store.listSessions(created.work.workId)[0]!;
-      expect(latest.stopCause).toBeNull();
+      expect(latest.stopCause).toBe("unknown");
+      expect(store.getWork(created.work.workId)?.state).toBe("checkpointed");
+      expect(treeReadCalled).toBe(false);
     } finally {
       store.close();
     }
