@@ -305,11 +305,11 @@ export function ghOrderScannerGitHub(
       checkRepo(repo);
       const raw = await run([
         "pr", "list", "--repo", repo, "--state", "open",
-        "--json", "number,headRefOid,author,isDraft,labels", "--limit", String(GH_LIST_LIMIT),
+        "--json", "number,headRefOid,headRefName,author,isDraft,labels,closingIssuesReferences", "--limit", String(GH_LIST_LIMIT),
       ]);
       const prs = JSON.parse(raw) as Array<{
-        number: number; headRefOid?: string; author?: { login?: string }; isDraft?: boolean;
-        labels?: Array<{ name?: string }>;
+        number: number; headRefOid?: string; headRefName?: string; author?: { login?: string }; isDraft?: boolean;
+        labels?: Array<{ name?: string }>; closingIssuesReferences?: Array<{ number?: number }>;
       }>;
       if (!Array.isArray(prs)) throw new Error(`unexpected PR list response for ${repo}`);
       if (prs.length >= GH_LIST_LIMIT) {
@@ -321,6 +321,8 @@ export function ghOrderScannerGitHub(
           repo,
           number: p.number,
           headSha: String(p.headRefOid),
+          ...(typeof p.headRefName === "string" && p.headRefName.trim() ? { headRefName: p.headRefName.trim() } : {}),
+          closingIssues: collectIssueNumbersFromPr(p),
           authorLogin: String(p.author?.login ?? ""),
           state: "open" as const,
           merged: false,
