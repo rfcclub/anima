@@ -44,6 +44,16 @@ Transitions: `open -> claimed` (atomic, by the assignee), `claimed -> done`, `op
 
 The scan finds PRs by lane authors that have a change request or unresolved review comment on the current head. For each it creates one `resolve-review` order keyed by (PR, head, review round), assigned to the PR author, with the review text summarised into the handoff field. The author's next `next()` returns it. When the author pushes, the order is `done`. A PR is finished only when CI is green, approvals are present and it is merged; that is checked by the scan, not by the agent.
 
+## 4b. Review lane
+
+The review side uses the same table. A review-cr order is keyed by (repo, PR, head, reviewer), so a new head makes a new order and the same head never makes two (the old per-PR keying produced thousands of repeated jobs).
+
+- Priority: review-cr first (oldest first), then reviews nobody has started, then idle. Idle is a normal state; the scan never invents work.
+- Claim window: the holder of the change request gets a short window to claim (proposed 2 minutes; reviewers pull continuously and a review session takes about two minutes at the median, under ten at the 90th percentile, measured over a week of review sessions). After it, any free reviewer may claim, still at top priority. The PR author never gets the order.
+- Completion deadline after a claim (proposed 10 minutes, just above the p90): past it, or when the claimant stops, the order returns to the queue (the stale-claim recovery of slice 3).
+- Done when a review exists on the head named by the order; superseded when the head changes.
+- The existing rereview_jobs path is replaced by these orders in the migration phase; until then both run and the order wins.
+
 ## 5. Scan (the scheduler)
 
 A deterministic function, run by the server every 5 minutes (same pattern as the pulse-anima dispatcher: an interval in the server, a claimed slot name so two ticks cannot overlap, no model call). It does four things:

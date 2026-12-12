@@ -32,3 +32,15 @@ WHEN the branch is already on the remote or has no commits ahead of the base THE
 
 ### Requirement: migration is previewable
 WHEN the migration script runs without the apply flag THEN it prints the orders it would create and the records it would archive, and changes nothing.
+
+### Requirement: a new head after a change request creates a review-CR order
+WHEN a PR gets a new head and a reviewer holds a change request on an earlier head THEN the scan creates exactly one review-cr order for that PR, head and reviewer, assigned to that reviewer, in the review lane at the highest priority.
+WHEN the scan runs again on the same head THEN it creates no second order for the same PR, head and reviewer.
+WHEN the head changes again before the order is claimed THEN the old order is superseded and one order exists for the new head.
+
+### Requirement: the review lane pulls by priority and never blocks
+WHEN a reviewer asks for the next review order THEN review-cr orders come first, oldest first, then reviews nobody has started, and when none exist the lane is idle and no order is created to fill it.
+WHEN the assigned reviewer has not claimed a review-cr order within the claim window THEN any free reviewer may claim it, still at the highest priority, and the author of the PR never receives it.
+WHEN a claimed review order is not finished within the completion deadline, or its claimant stops, THEN it returns to the queue.
+WHEN a review is posted on the head named by the order THEN the order is done.
+
