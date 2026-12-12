@@ -1,20 +1,38 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { handleUIRequest } from "./router";
-import { guardConfig, type GuardConfig } from "./origin-guard";
+import { checkRequest, guardConfig, type GuardConfig } from "./origin-guard";
 import { json } from "../utils/http";
+import { ApiAuth, assertBindAllowed, resolveBind, withApiAuth } from "../../api-auth";
 import { UI_DIR } from "../services/session-store";
 import type { UIServerDeps } from "../types";
 
+/**
+ * The Web UI request path: Host/Origin guard first (it also bounds who may reach `/api/login`),
+ * then bearer-token auth for `/api/*`. Exported so the composition is testable without a listener.
+ */
+export function uiHandler(deps: UIServerDeps | undefined, auth: ApiAuth, config: GuardConfig) {
+  return async (req: Request): Promise<Response> => {
+    const refusal = checkRequest(req, config);
+    if (refusal) return refusal;
+    return withApiAuth((request) => handleUIRequest(request, { ...deps, guard: config, apiAuthRequired: auth.required }), auth)(req);
+  };
+}
+
 export function startUIServer(deps?: UIServerDeps): ReturnType<typeof Bun.serve> {
   const port = Number(Bun.env.ANIMA_UI_PORT ?? 3000);
+
+  // Loopback unless ANIMA_UI_HOST (or the shared ANIMA_BIND) opts in to more; a
+  // non-loopback bind requires ANIMA_API_TOKEN, and /api/* then needs that token.
+  const hostname = resolveBind(Bun.env.ANIMA_UI_HOST, Bun.env.ANIMA_BIND);
+  assertBindAllowed(hostname, Bun.env);
+  const auth = new ApiAuth(Bun.env.ANIMA_API_TOKEN);
 
   // Built on the first request, once the bound port is known.
   let guard: GuardConfig | undefined;
   const server: ReturnType<typeof Bun.serve> = Bun.serve({
     port,
-    // Loopback unless ANIMA_UI_HOST opts in to more.
-    hostname: Bun.env.ANIMA_UI_HOST ?? "127.0.0.1",
+    hostname,
     // Bun's default idleTimeout is 10s. Agent replies stream over SSE and can
     // legitimately go quiet for longer than that between tool calls / while
     // waiting on a slow provider — the default kills the connection mid-reply
@@ -28,7 +46,8 @@ export function startUIServer(deps?: UIServerDeps): ReturnType<typeof Bun.serve>
     maxRequestBodySize: 12 * 1024 * 1024,
     async fetch(req): Promise<Response> {
       try {
-        return await handleUIRequest(req, { ...deps, guard: (guard ??= guardConfig(server.port ?? port, Bun.env)) });
+        guard ??= guardConfig(server.port ?? port, Bun.env);
+        return await uiHandler(deps, auth, guard)(req);
       } catch (error) {
         console.error("unhandled UI server error:", error);
         return json({ error: "internal_server_error" }, 500);

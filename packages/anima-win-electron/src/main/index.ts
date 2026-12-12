@@ -5,14 +5,14 @@ import { join } from "path";
  * IPC fetch proxy: the renderer asks the main process to perform HTTP
  * requests, so API calls are never subject to browser CORS rules.
  */
-ipcMain.handle("anima:fetch", async (_event, url: string) => {
+ipcMain.handle("anima:fetch", async (_event, url: string, headers?: Record<string, string>) => {
   try {
     if (!/^https?:\/\//.test(url)) {
       return { ok: false, status: 0, error: "invalid url" };
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(url, { signal: controller.signal });
+    const res = await fetch(url, { headers, signal: controller.signal });
     clearTimeout(timer);
     const text = await res.text();
     let json: unknown = null;

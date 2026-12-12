@@ -15,7 +15,12 @@ const runtime = new BrunoRuntime({
   // (server.ts, /internal/continuity/bruno/*); this process is the
   // Incarnation authority only — leases, admission, outbox. Same split as
   // eli-runtime, same env var name.
-  continuity: new HttpBrunoContinuityClient(Bun.env.ANIMA_CONTINUITY_URL ?? "http://127.0.0.1:3700"),
+  continuity: new HttpBrunoContinuityClient(
+    Bun.env.ANIMA_CONTINUITY_URL ?? "http://127.0.0.1:3700",
+    fetch,
+    // Only needed when the core listener was started with ANIMA_API_TOKEN.
+    Bun.env.ANIMA_API_TOKEN,
+  ),
   mesh,
   platform: Bun.env.BRUNO_RUNTIME_PLATFORM ?? "macos",
 });

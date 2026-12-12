@@ -37,6 +37,10 @@ export async function handleUIRequest(req: Request, deps?: UIServerDeps): Promis
   const { pathname } = url;
 
   try {
+    if (pathname === "/api/health" && req.method === "GET") {
+      // Minimal, data-free probe. It also tells the SPA whether it must show the token login.
+      return json({ status: "ok", authRequired: deps?.apiAuthRequired ?? Boolean(Bun.env.ANIMA_API_TOKEN?.trim()) });
+    }
     if (pathname === "/api/version" && req.method === "GET") {
       const v = readBuildVersion();
       return json(v);

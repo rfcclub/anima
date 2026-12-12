@@ -70,3 +70,19 @@ describe("HttpAnimaTenantContinuityClient", () => {
     expect(error).not.toBeInstanceOf(RememberRejectedError);
   });
 });
+
+describe("core token", () => {
+  test("sends the bearer only when a token is configured", async () => {
+    const seen: Array<RequestInit | undefined> = [];
+    const fetcher = async (_url: string, init?: RequestInit) => {
+      seen.push(init);
+      return Response.json({ ok: true });
+    };
+    await new HttpAnimaTenantContinuityClient("http://anima", "abel", fetcher).compile({ identity: "abel", surfaceId: "s", message: "m" });
+    await new HttpAnimaTenantContinuityClient("http://anima", "abel", fetcher, "  core-token  ")
+      .compile({ identity: "abel", surfaceId: "s", message: "m" });
+
+    expect(seen[0]?.headers).toEqual({ "content-type": "application/json" });
+    expect(seen[1]?.headers).toEqual({ "content-type": "application/json", authorization: "Bearer core-token" });
+  });
+});

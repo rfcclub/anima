@@ -14,8 +14,12 @@ import {
 export class HttpAnimaContinuityClient implements RemoteContinuityPort {
   private readonly client: HttpAnimaTenantContinuityClient;
 
-  constructor(origin: string, fetcher: AnimaContinuityFetcher = fetch) {
-    this.client = new HttpAnimaTenantContinuityClient(origin, "eli", fetcher);
+  /**
+   * `apiToken` is ANIMA's `ANIMA_API_TOKEN` when the core listener requires one.
+   * Omitted for a loopback server without a token.
+   */
+  constructor(origin: string, fetcher: AnimaContinuityFetcher = fetch, apiToken?: string) {
+    this.client = new HttpAnimaTenantContinuityClient(origin, "eli", fetcher, apiToken);
   }
 
   compile(input: ActiveJoinIntent): Promise<RemoteCompileResult> {

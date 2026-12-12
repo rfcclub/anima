@@ -376,11 +376,11 @@ launchctl start com.anima.server
 curl http://localhost:3700/health
 # → {"status":"ok"}
 
-# Colony status
-curl http://localhost:3700/api/colony | jq .
+# Colony status — /api/* needs ANIMA_API_TOKEN when the server has one configured
+curl -H "Authorization: Bearer $ANIMA_API_TOKEN" http://localhost:3700/api/colony | jq .
 
 # Single agent
-curl http://localhost:3700/api/agent/bruno | jq .
+curl -H "Authorization: Bearer $ANIMA_API_TOKEN" http://localhost:3700/api/agent/bruno | jq .
 ```
 
 ### Logs

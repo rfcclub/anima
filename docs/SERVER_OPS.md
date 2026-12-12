@@ -68,21 +68,39 @@ ANIMA_TELEGRAM_WEBHOOK_URL=https://example.trycloudflare.com
 
 ### Core HTTP binding and trusted hosts
 
-The core server (port `3700`) binds to `127.0.0.1` by default. Local callers —
-deploy health checks, the CLI and identity-runtime — keep working with no
-configuration because they send no `Origin`. Every route is refused for an
-untrusted `Host` and for a cross-origin browser mutation before dispatch.
+The core server (port `3700`) and the Web UI server (port `3000`) bind to
+`127.0.0.1` by default. Local callers — deploy health checks, the CLI and
+identity-runtime — keep working with no configuration because they send no
+`Origin` and no token is required on a loopback listener. Every route is
+refused for an untrusted `Host` and for a cross-origin browser mutation before
+dispatch.
 
 | Variable | Purpose |
 |----------|---------|
-| `ANIMA_CORE_HOST` | Address the core API binds to (default `127.0.0.1`; any other value exposes it to the network) |
+| `ANIMA_BIND` | Shared bind address for both servers (default `127.0.0.1`); the per-server variables override it |
+| `ANIMA_API_TOKEN` | Bearer token for `/api/*` on both servers, and the token the SPA login exchanges for an HttpOnly cookie. Required whenever a listener binds to a non-loopback address |
+| `ANIMA_CORE_HOST` | Address the core API binds to (default `ANIMA_BIND` or `127.0.0.1`) |
 | `ANIMA_CORE_ALLOWED_ORIGINS` | Comma-separated origins (for example `https://core.example.com`) that may call the core API besides loopback; also the trusted `Host` names for a reverse proxy or tunnel |
+| `ANIMA_UI_HOST` | Address the Web UI binds to (default `ANIMA_BIND` or `127.0.0.1`) |
+| `ANIMA_UI_ALLOWED_ORIGINS` | Comma-separated origins that may call the Web UI API besides loopback, plus their trusted `Host` names |
 
-Exposing the core server trusts that network. A trusted `Host` only proves the
-request arrived through an address you configured; the Host/Origin guard is
-not client authentication and not bearer authentication. Restrict remote access
-with a firewall or an authenticated reverse proxy. Telegram polling needs no
-inbound path.
+A non-loopback bind without `ANIMA_API_TOKEN` is a startup failure, not a
+warning: the process exits non-zero with an explanatory message. With a token
+configured the core listener is **deny by default**: every route it serves
+(`/api/*`, `/ai/v1/*`, `/internal/continuity/*`, `/dream`, `/reflection/tick`,
+anything else) needs `Authorization: Bearer $ANIMA_API_TOKEN` or the Web UI
+login cookie. Only three exemptions exist: `GET /health` and `GET /api/health`
+(liveness probes that return no operational data) and `POST /webhook/telegram`
+(which authenticates the caller with Telegram's own secret token header). The
+Web UI listener keeps every `/api/*` route behind the token; its SPA shell and
+static assets stay public so the login page can load. The token is compared
+through SHA-256 digests with `timingSafeEqual`, so neither its content nor its
+length leaks.
+
+The Host/Origin guard is not client authentication and not bearer
+authentication; the token is. Keep both. Telegram polling needs no inbound
+path. Remote access shapes (local, Tailscale, reverse proxy) are described in
+[the README's Remote access section](../README.md#remote-access).
 
 Telegram webhook mode stays supported, but a public tunnel must not expose the
 whole core API. Only `POST /webhook/telegram` may be forwarded from the public

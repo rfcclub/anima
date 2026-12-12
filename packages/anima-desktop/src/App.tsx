@@ -78,6 +78,10 @@ export default function App() {
           try {
             const res = await fetch(healthUrl(eps.api), {
               signal: AbortSignal.timeout(5000),
+              // A server started with ANIMA_API_TOKEN refuses an unauthenticated /api/*.
+              ...(profile.apiToken?.trim()
+                ? { headers: { authorization: `Bearer ${profile.apiToken.trim()}` } }
+                : {}),
             });
             return res.ok;
           } catch {

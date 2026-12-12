@@ -77,7 +77,7 @@ import { readExternalSharedRoom } from "./identity-runtime/shared-room-read";
 import { commitExternalSharedRoom } from "./identity-runtime/shared-room-commit";
 import type { AnimaContinuityServiceOptions } from "./identity-runtime/continuity-service";
 import { meterProvider } from "./cost/meter";
-import { coreGuardConfig, startCoreHttpServer, withCoreGuard } from "./core-http";
+import { coreHandler, startCoreHttpServer } from "./core-http";
 
 const port = Number(Bun.env.PORT ?? 3700);
 let activationMode: ReturnType<typeof parseActivationMode> | undefined;
@@ -610,8 +610,20 @@ async function handleMeshNotify(req: Request): Promise<Response> {
   }
 }
 
+/** The token/guard settings the cached request path was built from. */
+let coreRequestKey: string | undefined;
+let coreRequest: ReturnType<typeof coreHandler> | undefined;
+
 export async function handleRequest(req: Request): Promise<Response> {
-  return withCoreGuard(dispatchRequest, coreGuardConfig(port, Bun.env))(req);
+  // One `ApiAuth` per configuration, never one per request: it holds the sessions minted by
+  // `POST /api/login`, so rebuilding it per request would 401 every cookie the SPA had just been
+  // given. Rebuilt only when the token or trusted origins change.
+  const key = `${Bun.env.ANIMA_API_TOKEN ?? ""}\u0000${Bun.env.ANIMA_CORE_ALLOWED_ORIGINS ?? ""}`;
+  if (!coreRequest || coreRequestKey !== key) {
+    coreRequest = coreHandler(dispatchRequest, { port, env: Bun.env });
+    coreRequestKey = key;
+  }
+  return coreRequest(req);
 }
 
 async function dispatchRequest(req: Request): Promise<Response> {
@@ -658,6 +670,11 @@ async function dispatchRequest(req: Request): Promise<Response> {
       agents: statuses.map((agent) => agent.name),
       [PULSE_ANIMA_HEALTH_FIELD]: pulseAnimaHealthField(pulseAnimaScheduled),
     });
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/health") {
+    // Minimal, data-free probe, exempt from the bearer token (api-auth.ts).
+    return json({ status: "ok" });
   }
 
   if (req.method === "GET" && url.pathname === "/status") {

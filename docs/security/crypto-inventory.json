@@ -2423,6 +2423,81 @@
       "apis": [
         "randomBytes"
       ]
+    },
+    {
+      "id": "api-token-digest-sha256",
+      "category": "random-credential",
+      "algorithm": "SHA-256 digest of the presented token, compared with timingSafeEqual so neither content nor length leaks",
+      "purpose": "Hash a presented token or session id so the comparison is length-independent",
+      "keySource": "ANIMA_API_TOKEN from the operator environment; the session cookie holds only an unguessable in-memory session id",
+      "lifetime": "the process, plus the 1 h lifetime of a login session",
+      "trustBoundary": "the core and Web UI `/api/*` surfaces; a valid token speaks for the whole colony",
+      "retention": "no token or session id is persisted or logged",
+      "externalConstraints": "the token is a bearer capability shared by the SPA login, the CLI and remote clients; TLS is the proxy's or the tailnet's job",
+      "rotation": "restart the server with a new ANIMA_API_TOKEN; every session cookie dies with the process",
+      "owner": "src/api-auth",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "token entropy is set by whoever configures ANIMA_API_TOKEN; the constant-time comparison does not make a weak token safe"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "digest"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "api-token-timingSafeEqual",
+      "category": "random-credential",
+      "algorithm": "SHA-256 digest of the presented token, compared with timingSafeEqual so neither content nor length leaks",
+      "purpose": "Constant-time comparison of a presented token or session id against its digest",
+      "keySource": "ANIMA_API_TOKEN from the operator environment; the session cookie holds only an unguessable in-memory session id",
+      "lifetime": "the process, plus the 1 h lifetime of a login session",
+      "trustBoundary": "the core and Web UI `/api/*` surfaces; a valid token speaks for the whole colony",
+      "retention": "no token or session id is persisted or logged",
+      "externalConstraints": "the token is a bearer capability shared by the SPA login, the CLI and remote clients; TLS is the proxy's or the tailnet's job",
+      "rotation": "restart the server with a new ANIMA_API_TOKEN; every session cookie dies with the process",
+      "owner": "src/api-auth",
+      "impact": "high",
+      "urgency": "P2",
+      "unknowns": [
+        "token entropy is set by whoever configures ANIMA_API_TOKEN; the constant-time comparison does not make a weak token safe"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "sameSecret"
+      ],
+      "apis": [
+        "timingSafeEqual"
+      ]
+    },
+    {
+      "id": "api-session-cookie-randomBytes",
+      "category": "random-credential",
+      "algorithm": "32 random bytes from the platform CSPRNG, base64url",
+      "purpose": "The unguessable SPA session id set by POST /api/login as an HttpOnly; SameSite=Strict cookie so EventSource keeps working",
+      "keySource": "generated in memory per login; nothing is derived from ANIMA_API_TOKEN",
+      "lifetime": "1 hour, at most 16 concurrent sessions",
+      "trustBoundary": "a same-origin browser session; the cookie alone admits /api/* requests, so it is a bearer capability",
+      "retention": "in-memory map only; no cookie value is logged",
+      "externalConstraints": "the cookie is not Secure because the default transport is plain HTTP on loopback; TLS is a proxy's or tailnet's job",
+      "rotation": "log in again; POST /api/logout drops the session, and a restart drops all of them",
+      "owner": "src/api-auth",
+      "impact": "moderate",
+      "urgency": "P2",
+      "unknowns": [
+        "a remote deployment over plain HTTP would expose the cookie on the wire; terminate TLS at a proxy or Tailscale"
+      ],
+      "file": "src/api-auth.ts",
+      "symbols": [
+        "ApiAuth.login"
+      ],
+      "apis": [
+        "randomBytes"
+      ]
     }
   ]
 }

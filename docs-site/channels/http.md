@@ -2,8 +2,13 @@
 
 `src/server.ts` runs the API server with `Bun.serve`. Requests go through `handleRequest()`. Every route on this page appears there.
 
-::: danger No authentication
-None of these routes checks a token. Keep the server on localhost. See [Security Status](../guide/security.md).
+::: warning Authentication
+The server binds to `127.0.0.1` by default. Every route on this page except
+`GET /health`, `GET /api/health` and the self-authenticating
+`POST /webhook/telegram` requires `ANIMA_API_TOKEN` as
+`Authorization: Bearer <token>` (or the Web UI session cookie) whenever the
+operator configured one, and a non-loopback bind refuses to start without a
+token. See [Authentication](#authentication) below.
 :::
 
 ## Starting it
@@ -63,6 +68,30 @@ There is **no chat endpoint** on this server. Chat goes through the [Web UI](./w
 
 The `/api/cost/*` routes accept `since`, `until` and `agentId` query parameters. Data comes from `ANIMA_COST_DB` (default `~/.anima/cost.db`).
 
+### Authentication
+
+Both HTTP servers bind to `127.0.0.1` by default. To reach them from another
+machine, set `ANIMA_BIND` (or `ANIMA_UI_HOST` / `ANIMA_CORE_HOST`) and
+`ANIMA_API_TOKEN`; a non-loopback bind without a token refuses to start.
+
+With a token configured the core listener is **deny by default**: every route
+on this page — `/api/*`, `/ai/v1/*`, `/internal/continuity/*`, `/dream`,
+`/reflection/tick` and anything else — needs
+`Authorization: Bearer $ANIMA_API_TOKEN` or the Web UI session cookie. Only
+three exemptions exist:
+
+| Route | Why it is open |
+|-------|----------------|
+| `GET /health`, `GET /api/health` | Liveness probes; they return no operational data |
+| `POST /webhook/telegram` | Authenticates itself with Telegram's secret token header (`X-Telegram-Bot-Api-Secret-Token`, constant-time compared) |
+
+Without a token (the loopback default) the gate is off and local callers keep
+working unchanged. The Web UI exchanges the token at `POST /api/login` for an
+`HttpOnly; SameSite=Strict` cookie so `EventSource` keeps working. In-repo
+clients send the header themselves: the desktop apps store a per-origin token,
+and the identity/eli/bruno runtimes pass `ANIMA_API_TOKEN` to their continuity
+client. See the README's *Remote access* section.
+
 ### Logs
 
 | Method | Path | Returns |
@@ -86,6 +115,13 @@ The `/api/cost/*` routes accept `since`, `until` and `agentId` query parameters.
 | any | `/internal/continuity/*` | Identity-runtime continuity API (`src/api/identity-runtime/handlers.ts`) |
 | GET | `/docs/*` | This documentation site, from `docs-site/.vitepress/dist` or `ANIMA_DOCS_DIR` |
 
+With `ANIMA_API_TOKEN` configured, every route in the tables above except
+`GET /health`, `GET /api/health` and `POST /webhook/telegram` requires
+`Authorization: Bearer <token>` (or the Web UI session cookie from
+`POST /api/login`); a server bound to a non-loopback address refuses to start
+without a token. See [Authentication](#authentication) and the README's Remote
+access section.
+
 Anything else returns `404 { "error": "not_found" }`. An unhandled error returns `500 { "error": "internal_server_error" }`.
 
 ## Examples
@@ -97,6 +133,9 @@ curl -X POST http://localhost:3700/dream \
   -H 'content-type: application/json' \
   -d '{"agent":"myagent","prompt":"Reflect on today."}'
 curl 'http://localhost:3700/api/cost/by-agent?since=2026-10-01'
+
+# With ANIMA_API_TOKEN set, add the bearer to every non-probe route:
+curl -H "Authorization: Bearer $ANIMA_API_TOKEN" http://localhost:3700/status
 ```
 
 ## What else the server starts

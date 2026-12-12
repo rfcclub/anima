@@ -176,3 +176,47 @@ describe("parse / serialize round-trip", () => {
     expect(s.theme).toBe("light");
   });
 });
+
+describe("credentials are bound to the profile origin", () => {
+  const apiProfile = (name: string, baseUrl: string, apiToken?: string): Profile => ({
+    name,
+    type: "api",
+    baseUrl,
+    ...(apiToken === undefined ? {} : { apiToken }),
+  });
+
+  const tokenOf = (s: Settings, name: string): string | undefined => {
+    const found = s.profiles.find((p) => p.name === name);
+    return found?.type === "api" ? found.apiToken : undefined;
+  };
+
+  test("editing a profile's baseUrl to another origin drops its token", () => {
+    // The bundled `default` profile already points at DEFAULT_SERVER_URL, so editing it to
+    // a.ts.net is itself an origin change; start from a profile whose token was entered for a.ts.net.
+    const original = upsertProfile(defaultSettings(), apiProfile("default", DEFAULT_SERVER_URL, "token-for-default"));
+    const rehomed = upsertProfile(original, apiProfile("default", "https://a.ts.net", "token-for-a"));
+    expect(tokenOf(rehomed, "default")).toBeUndefined();
+
+    const withToken = upsertProfile(rehomed, apiProfile("default", "https://a.ts.net", "token-for-a"));
+    expect(tokenOf(withToken, "default")).toBe("token-for-a");
+
+    const moved = upsertProfile(withToken, apiProfile("default", "https://b.ts.net", "token-for-a"));
+    expect(moved.profiles.find((p) => p.name === "default")?.type).toBe("api");
+    expect(tokenOf(moved, "default")).toBeUndefined();
+  });
+
+  test("editing only the path or scheme-preserving host keeps the token", () => {
+    const s = upsertProfile(defaultSettings(), apiProfile("default", "https://a.ts.net", "tok"));
+    expect(tokenOf(upsertProfile(s, apiProfile("default", "https://a.ts.net/anima", "tok")), "default")).toBe("tok");
+  });
+
+  test("a new profile may carry its own token", () => {
+    const s = upsertProfile(defaultSettings(), apiProfile("other", "https://b.ts.net", "tok-b"));
+    expect(tokenOf(s, "other")).toBe("tok-b");
+  });
+
+  test("clearing the token stays cleared", () => {
+    const s = upsertProfile(defaultSettings(), apiProfile("default", "https://a.ts.net", "tok"));
+    expect(tokenOf(upsertProfile(s, apiProfile("default", "https://a.ts.net")), "default")).toBeUndefined();
+  });
+});

@@ -1,5 +1,6 @@
 import { Routes, Route, useParams } from "react-router-dom";
 import { lazy, Suspense, createElement } from "react";
+import { LoginGate } from "./LoginGate";
 
 const TownPage = lazy(() => import("../features/town/pages/TownPage").then((m) => ({ default: m.TownPage })));
 const PublicRoomPage = lazy(() => import("../features/town/pages/PublicRoomPage").then((m) => ({ default: m.PublicRoomPage })));
@@ -30,27 +31,29 @@ function RoomRoute() {
 
 export function App() {
   return (
-    <Suspense fallback={<Loading />}>
-      <Routes>
-        <Route path="/" element={<TownPage />} />
-        <Route path="/hall" element={<PublicRoomPage />} />
-        <Route path="/library" element={<PublicRoomPage />} />
-        <Route path="/observatory" element={<PublicRoomPage />} />
-        <Route path="/forge" element={<PublicRoomPage />} />
-        <Route path="/bodega" element={<PublicRoomPage />} />
-        <Route path="/bridge" element={<PublicRoomPage />} />
-        <Route path="/castle" element={<MainScreen />} />
-        <Route path="/westwing" element={<WestWingScreen />} />
-        <Route path="/eastwing" element={<EastWingScreen />} />
-        <Route path="/rooms/:agent" element={<RoomRoute />} />
-        <Route path="/cost" element={<CostPage />} />
-        <Route path="/work" element={<WorkPage />} />
-        <Route path="/vn-assets" element={<VnAssetsPage />} />
-        <Route path="/narrative" element={<NarrativePage />} />
-        <Route path="/logs" element={<LogsPage />} />
-        <Route path="/projects" element={<StatusDashboardPage />} />
-        <Route path="*" element={<div className="p-4">Not found</div>} />
-      </Routes>
-    </Suspense>
+    <LoginGate>
+      <Suspense fallback={<Loading />}>
+        <Routes>
+          <Route path="/" element={<TownPage />} />
+          <Route path="/hall" element={<PublicRoomPage />} />
+          <Route path="/library" element={<PublicRoomPage />} />
+          <Route path="/observatory" element={<PublicRoomPage />} />
+          <Route path="/forge" element={<PublicRoomPage />} />
+          <Route path="/bodega" element={<PublicRoomPage />} />
+          <Route path="/bridge" element={<PublicRoomPage />} />
+          <Route path="/castle" element={<MainScreen />} />
+          <Route path="/westwing" element={<WestWingScreen />} />
+          <Route path="/eastwing" element={<EastWingScreen />} />
+          <Route path="/rooms/:agent" element={<RoomRoute />} />
+          <Route path="/cost" element={<CostPage />} />
+          <Route path="/work" element={<WorkPage />} />
+          <Route path="/vn-assets" element={<VnAssetsPage />} />
+          <Route path="/narrative" element={<NarrativePage />} />
+          <Route path="/logs" element={<LogsPage />} />
+          <Route path="/projects" element={<StatusDashboardPage />} />
+          <Route path="*" element={<div className="p-4">Not found</div>} />
+        </Routes>
+      </Suspense>
+    </LoginGate>
   );
 }
