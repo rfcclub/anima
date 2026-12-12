@@ -49,8 +49,8 @@ The scan finds PRs by lane authors that have a change request or unresolved revi
 The review side uses the same table. A review-cr order is keyed by (repo, PR, head, reviewer), so a new head makes a new order and the same head never makes two (the old per-PR keying produced thousands of repeated jobs).
 
 - Priority: review-cr first (oldest first), then reviews nobody has started, then idle. Idle is a normal state; the scan never invents work.
-- Claim window: the holder of the change request gets a short window to claim (proposed 2 minutes; reviewers pull continuously and a review session takes about two minutes at the median, under ten at the 90th percentile, measured over a week of review sessions). After it, any free reviewer may claim, still at top priority. The PR author never gets the order.
-- Completion deadline after a claim (proposed 10 minutes, just above the p90): past it, or when the claimant stops, the order returns to the queue (the stale-claim recovery of slice 3).
+- Claim window: the holder of the change request gets a short window to claim (2 minutes, accepted by the owner; reviewers pull continuously and a review session takes about two minutes at the median, under ten at the 90th percentile, measured over a week of review sessions). After it, any free reviewer may claim, still at top priority. The PR author never gets the order.
+- Completion deadline after a claim (10 minutes, accepted by the owner; just above the p90): past it, or when the claimant stops, the order returns to the queue (the stale-claim recovery of slice 3).
 - Done when a review exists on the head named by the order; superseded when the head changes.
 - The existing rereview_jobs path is replaced by these orders in the migration phase; until then both run and the order wins.
 
