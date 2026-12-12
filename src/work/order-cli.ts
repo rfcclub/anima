@@ -18,6 +18,7 @@ export type WorkOrdersCommand =
   | { sub: "handoff"; orderId: string; agent: string; note: string; maxDepth?: number; json: boolean }
   | { sub: "drop"; orderId: string; note?: string; json: boolean }
   | { sub: "cleanup"; root?: string; apply: boolean; force: boolean; archive: boolean; json: boolean }
+  | { sub: "stats"; json: boolean }
   | { sub: "migrate"; apply: boolean; json: boolean };
 
 const USAGE = [
@@ -29,6 +30,7 @@ const USAGE = [
   "  handoff <orderId> --agent <id> --note <text> [--max-depth <n>] [--json]",
   "  drop <orderId> [--note <text>] [--json]",
   "  cleanup [--root <dir>] [--apply] [--force] [--no-archive] [--json]",
+  "  stats [--json]",
   "  migrate [--apply] [--json]",
 ].join("\n");
 
@@ -134,6 +136,9 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
     case "cleanup":
       if (positional.length > 0) throw new Error("usage: anima work orders cleanup [--root <dir>] [--apply] [--force] [--no-archive] [--json]");
       return { sub, root, apply, force, archive, json };
+    case "stats":
+      if (positional.length > 0) throw new Error("usage: anima work orders stats [--json]");
+      return { sub, json };
     case "migrate":
       if (positional.length > 0) throw new Error("usage: anima work orders migrate [--apply] [--json]");
       return { sub, apply, json };
@@ -209,6 +214,11 @@ export function runWorkOrdersCommand(queue: WorkOrderQueue, cmd: WorkOrdersComma
       });
       if (cmd.json) return JSON.stringify({ dryRun: !cmd.apply, force: cmd.force, archive: cmd.archive, ...res }, null, 2) + "\n";
       return `cleanup (${cmd.apply ? "applied" : "dry-run"}): removed=${res.removed.length} archived=${res.archived.length} skipped=${res.skipped.length} errors=${res.errors.length}\n`;
+    }
+    case "stats": {
+      const s = queue.stats();
+      if (cmd.json) return JSON.stringify(s, null, 2) + "\n";
+      return `orders: total=${s.total} open=${s.counts.open} claimed=${s.counts.claimed} done=${s.counts.done} dropped=${s.counts.dropped} reclaims=${s.reclaimsTotal} maxDepth=${s.maxHandoffDepth} oldestActive=${s.oldestActiveAt ?? "none"}\n`;
     }
     case "migrate":
       throw new Error("migrate requires async execution via runWorkOrdersMigrateCommand");

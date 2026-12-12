@@ -74,6 +74,8 @@ export interface ScanWorkOrdersDeps {
   defaultPriority?: number;
   /** Optional custom assignee resolver for approved issues without explicit assignee. */
   resolveIssueAssignee?: (issue: ApprovedIssueCandidate) => string | null;
+  /** Skip creating an `implement` order when the legacy `works` table still owns `(repo, issue)`. */
+  hasLiveLegacyWork?: (repo: string, issue: number) => boolean;
   /** Reclaim claimed orders inactive past this duration (first timeout requeues; second drops). */
   staleClaimTimeoutMs?: number;
   now?: () => number;
@@ -188,9 +190,11 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
 
     if (approvedIssues !== null) {
       const openIssueSet = new Set<number>();
+      const liveLegacyCheck = deps.hasLiveLegacyWork ?? ((r: string, n: number) => deps.queue.hasLiveLegacyWork(r, n));
       for (const issue of approvedIssues) {
         openIssueSet.add(issue.number);
         if (issue.hasOpenPr) continue;
+        if (liveLegacyCheck(repo, issue.number)) continue;
         if (deps.queue.hasActiveOrder({ kind: "implement", repo, issue: issue.number })) {
           skippedDuplicates += 1;
           continue;

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_MAX_HANDOFF_DEPTH, WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
 import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-cli";
+import { loadWorkConfig } from "../../src/work/config";
 import { WorkStore } from "../../src/work/store";
 
 const HEAD1 = "a".repeat(40);
@@ -317,5 +318,53 @@ describe("WorkOrderQueue (#917)", () => {
       expect(second.order.state).toBe("dropped");
       expect(second.order.handoffNote).toContain("dropped:");
     }
+  });
+
+  test("stats and hasLiveLegacyWork report queue health and dual-lane legacy ownership", () => {
+    const store = WorkStore.open(dbPath);
+    const workCfg = loadWorkConfig({ author: "finn" });
+    try {
+      store.createWork({
+        repo: "org/repo",
+        issue: 80,
+        approvedDigest: "111111111111",
+        config: workCfg,
+      });
+      expect(queue.hasLiveLegacyWork("org/repo", 80)).toBe(true);
+      expect(queue.hasLiveLegacyWork("org/repo", 81)).toBe(false);
+
+      const accepted = store.createWork({
+        repo: "org/repo",
+        issue: 82,
+        approvedDigest: "222222222222",
+        config: workCfg,
+      });
+      store.setState(accepted.work.workId, "accepted");
+      expect(queue.hasLiveLegacyWork("org/repo", 82)).toBe(false);
+    } finally {
+      store.close();
+    }
+
+    const o1 = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 90, assignee: "finn" }).order;
+    const o2 = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 91, assignee: "finn" }).order;
+    queue.claim(o1.orderId, "finn");
+    queue.handoff(o1.orderId, "finn", "step 1");
+    queue.claim(o2.orderId, "finn");
+    queue.releaseStaleClaim(o2.orderId, "timeout");
+
+    const stats = queue.stats();
+    expect(stats.total).toBe(3);
+    expect(stats.counts.open).toBe(2);
+    expect(stats.counts.dropped).toBe(1);
+    expect(stats.reclaimsTotal).toBe(1);
+    expect(stats.maxHandoffDepth).toBe(1);
+    expect(stats.oldestActiveAt).not.toBeNull();
+
+    const cliStats = JSON.parse(
+      runWorkOrdersCommand(queue, parseWorkOrdersArgs(["orders", "stats", "--json"])),
+    ) as { total: number; counts: { open: number }; maxHandoffDepth: number };
+    expect(cliStats.total).toBe(3);
+    expect(cliStats.counts.open).toBe(2);
+    expect(cliStats.maxHandoffDepth).toBe(1);
   });
 });

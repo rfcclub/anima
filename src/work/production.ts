@@ -325,10 +325,11 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     presence: input.presence, reviewers: [], ownerMeshId: config.budgetOwnerMeshId, from: config.enqueuer,
   }) : undefined;
 
-  log("info", "work loop enabled", { author: config.author, base: config.base, ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
+  log("info", "work loop enabled", { author: config.author, base: config.base, orderMode: config.orderMode ?? "shadow", ...(config.repoBases ? { repoBases: config.repoBases } : {}), reviewers: config.reviewers.map((r) => r.agent) });
   return buildWorkRuntime(config, {
     store, executor, github, workGithub, enqueuer, heartbeatMs: input.heartbeatMs, log,
     issueClaims,
+    ...(config.orderMode === "active" ? { skipLegacyRecovery: true } : {}),
     // The evidence a refused session's budget request carries: the handoff note and the head its agent stopped on.
     budgetEvidence: (work) => budgetEvidenceFromHandoff(store, work),
     ...(input.busyAgents ? { busyAgents: input.busyAgents } : {}),

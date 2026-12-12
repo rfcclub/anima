@@ -459,4 +459,19 @@ describe("scanWorkOrders (#917)", () => {
       timedQueue.close();
     }
   });
+
+  test("skips creating implement orders for issues still owned by a live legacy work", async () => {
+    gh.issues.set("org/anima", [
+      { repo: "org/anima", number: 401, labels: ["orca:approved"] },
+      { repo: "org/anima", number: 402, labels: ["orca:approved"] },
+    ]);
+    const res = await scanWorkOrders({
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+      hasLiveLegacyWork: (_repo, issue) => issue === 401,
+    });
+    expect(res.created.map((o) => o.issue)).toEqual([402]);
+  });
 });
