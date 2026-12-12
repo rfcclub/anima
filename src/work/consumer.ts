@@ -175,6 +175,13 @@ function dirtyBeyondGenerated(stop: StopRecord | null): boolean {
   return !cleanExceptExcluded(stop.status);
 }
 
+/**
+ * The block a revise writes when it stopped `done` over a dirty tree whose edits never reached the pull request
+ * (rfcclub/anima#841). Unlike a missing evidence check this is honest about what happened: the session made edits and
+ * left them uncommitted, so the tree — not the pull request — is what an operator has to look at.
+ */
+const DIRTY_DONE_BLOCK_REASON = "dirty tree at done: the revise session left uncommitted edits and published no new head";
+
 /** The checkpoint sha this session already recorded, when the host wrote the event itself inside the adoption. */
 function checkpointedBy(store: WorkStore, workId: string, sessionId: string): string | undefined {
   const detail = store.listEvents(workId).filter((event) => event.kind === LIMIT_CHECKPOINT).at(-1)?.detail as
@@ -717,6 +724,10 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     const dirtyLimitStop = job.type === "start-work" && result.cessation === "proven" &&
       (result.stopCause === "deadline" || result.stopCause === "max_reached") &&
       dirtyBeyondGenerated(store.getStop(reserved.session.sessionId));
+    // A revise that stopped `done` over a dirty tree (rfcclub/anima#841): the edits are uncommitted, so the round did
+    // not finish. The host publish is offered them above; when it did not publish, the `done` branch blocks honestly.
+    const dirtyDoneStop = result.cessation === "proven" && result.stopCause === "done" &&
+      dirtyBeyondGenerated(store.getStop(reserved.session.sessionId));
     const continueInput = {
       workId: work.workId, root: work.root, generation: reserved.session.generation,
       sessionId: reserved.session.sessionId, jobType: job.type === "revise" ? "revise" as const : "start-work" as const,
@@ -953,7 +964,14 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           await settledGuard();
           const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });
           await settledGuard(); // the answer may have come after the lease or generation went
-          if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
+          if (!evidence.ok) {
+            // A revise that stopped `done` over a dirty tree left edits it never committed or published, so the round
+            // is not a finished one (rfcclub/anima#841). The host publish above is offered them first; when it refused
+            // (or is not configured) the block names the dirty tree instead of presenting the pull request as merely
+            // missing a new head, which hides the uncommitted work an operator would have to look at.
+            if (isRevise && dirtyDoneStop) return blockWork(work.workId, DIRTY_DONE_BLOCK_REASON);
+            return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
+          }
           store.setState(work.workId, "in-review");
           store.appendEvent(work.workId, "job-reported", { jobId: job.id, type: job.type });
           if (job.type === "start-work") store.setStartJob(work.workId, job.id);

@@ -1161,6 +1161,38 @@ describe("host publish fallback", () => {
     expect(store.getWork(created.workId)?.state).not.toBe("blocked");
   });
 
+  test("a revise that says done over a dirty tree the host cannot publish is blocked with that reason (#841)", async () => {
+    // The session edited the pull request branch and then stopped as done without committing or publishing. The host
+    // publish declares the tree unclean, and this lane has no host publish at all: the round must not be reported done
+    // and must not read as "no verified pull request" (the pull request exists; its head simply did not move).
+    const HEAD = "a".repeat(40);
+    const url = "https://github.com/rfcclub/anima/pull/12";
+    const created = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
+      config: loadWorkConfig({}) }).work;
+    store.recordPullRequest(created.workId, { number: 12, head: HEAD, url });
+    store.setState(created.workId, "revising");
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "done", iterations: 3, execMs: 90_000, cessation: "proven" });
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? HEAD : " M src/example.ts\n" });
+    const { jobs, consumer } = build({
+      executor, recordStop,
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }),
+      evidence: async () => ({ ok: false, reason: "no new commit since the review that asked for changes" }),
+    });
+    const reviseJob = workJob({ type: "revise", target: { repo: created.repo, kind: "pr", number: 12, headSha: HEAD } });
+    store.appendEvent(created.workId, "revise-dispatched", { jobId: reviseJob.id, head: HEAD, number: 12 });
+    jobs.queued.push(reviseJob);
+    await consumer.tick();
+
+    // A block is reported to Mesh as failed, never as done: the round did not finish.
+    expect(jobs.reports.map(({ report }) => report.outcome)).toEqual(["failed"]);
+    const work = store.getWork(created.workId)!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("dirty tree at done");
+    expect(work.blockedReason).not.toContain("no verified pull request");
+    expect(work.blockedReason).not.toContain("no new commit since the review");
+  });
+
   test("SC-026 max_reached sets limitTerminal only when a cap is exhausted", async () => {
     const inputs: Array<{ limitTerminal?: boolean }> = [];
     const { jobs, consumer } = build({ publishFallback: async (input) => {
