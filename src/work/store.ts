@@ -343,6 +343,9 @@ function toOutbox(r: Row): OutboxEntry {
 
 const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "revising"]);
 
+/** The tool names the store accepts from a provider: anything else is recorded as `unknown`. */
+const KNOWN_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "record_plan"]);
+
 /**
  * A block written when a work reached a lane limit; only such a block may be continued.
  *
@@ -2054,8 +2057,7 @@ export class WorkStore {
     );
     if (step.kind === "tool") {
       // Never persist a provider-supplied tool name unless it is one of the host's known tools.
-      const tool = step.toolName === "bash" || step.toolName === "read" || step.toolName === "write" ||
-        step.toolName === "edit" || step.toolName === "publish" || step.toolName === "record_plan" ? step.toolName : "unknown";
+      const tool = step.toolName !== undefined && KNOWN_TOOLS.has(step.toolName) ? step.toolName : "unknown";
       this.db.transaction(() => {
         insert();
         this.writeEvent(step.workId, "tool-started", {
@@ -2067,6 +2069,22 @@ export class WorkStore {
       insert();
     }
     return stepId;
+  }
+
+  /**
+   * Records the result of one tool call (rfcclub/anima#883): its outcome and duration, never its arguments or output.
+   * A session whose calls keep returning nothing is then visible from the work store alone.
+   */
+  recordToolResult(input: {
+    workId: string; toolName: string; outcome: "ok" | "error" | "empty"; durationMs: number;
+    stepId?: string; conversationSessionId?: string; workSessionId?: string;
+  }): void {
+    const tool = KNOWN_TOOLS.has(input.toolName) ? input.toolName : "unknown";
+    this.writeEvent(input.workId, "tool-result", {
+      stepId: input.stepId ?? null, conversationSessionId: input.conversationSessionId ?? null,
+      workSessionId: input.workSessionId ?? null,
+      tool, outcome: input.outcome, durationMs: Math.max(0, Math.round(input.durationMs)),
+    });
   }
 
   /** `completed` closes the step for good; `unknown` keeps it open until `resolveSteps`. A finished step never reopens. */

@@ -275,6 +275,12 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
       onFallback: (error) => log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code }),
       onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
     }),
+    // A session that follows a classified provider/tool fault runs on the configured fallback (rfcclub/anima#883).
+    ...(config.fallback ? { fallbackProvider: async () => ({
+      provider: await createProviderForType({ type: config.fallback!.provider, model: config.fallback!.model } as never),
+      model: config.fallback!.model,
+      type: config.fallback!.provider,
+    }) } : {}),
     loadIdentity: (name) => loader.loadIdentity(name),
     issue: (work) => github.issue(work.repo, work.issue),
     reviewFeedback: reviewFeedback(workGithub, config, store),

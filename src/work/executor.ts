@@ -76,6 +76,13 @@ export interface ExecutorDeps {
   plugins?: WorkPluginsConfig;
   /** Optional opt-in read-only code_map tool via configured fovea binary (rfcclub/anima#278). Off by default. */
   codeMap?: FoveaConfig;
+  /**
+   * The configured fallback provider, built only when a tool fault makes the next session run on it (rfcclub/anima#883).
+   * Absent: a tool fault blocks the work, as before.
+   */
+  fallbackProvider?: (work: WorkRecord) => Promise<{ provider: Provider; model: string; type: string }>;
+  /** Builds the session's tools. Defaults to the sandboxed work tools; an override is for tests and keeps the boundary. */
+  createTools?: typeof createWorkTools;
 }
 
 const PUBLISH_DEFINITION: ProviderToolDefinition = {
@@ -125,6 +132,31 @@ export function buildWorkGoal(input: { work: WorkRecord; issue: WorkIssue; kind:
 }
 
 const MODEL_UNAVAILABLE = /model.{0,40}(not found|unavailable|does not exist|not supported|deprecated|no longer)|unknown model|no such model|\b404\b.{0,60}model/i;
+
+/**
+ * Whether this session must run on the configured fallback provider (rfcclub/anima#883): the previous session of the
+ * work stopped on a provider/tool fault, the work has not been on the fallback since, and one is configured. Only the
+ * classified fault counts, never the worker's say-so alone.
+ */
+export function useFallbackProvider(
+  deps: { fallbackProvider?: unknown; store: Pick<WorkStore, "listEvents"> }, work: { workId: string },
+): boolean {
+  if (!deps.fallbackProvider) return false;
+  const events = deps.store.listEvents(work.workId);
+  const fault = events.filter((event) => event.kind === "tool-fault-retry").at(-1);
+  if (!fault) return false;
+  // One fallback session per fault: once a session ran on the fallback after that fault, it is not owed again.
+  return !events.some((event) => event.kind === "tool-fault-fallback-session" && event.seq > fault.seq);
+}
+
+/**
+ * What a session that stopped as `tool_fault` owes next (rfcclub/anima#883): `fallback` when the model faulted on the
+ * pinned provider and a configured fallback has not answered yet, `none` when the fallback already had its session (or
+ * none is configured), which is when the work is blocked. Never infinite: a fallback session's own fault is final.
+ */
+export function toolFaultNextProvider(input: { hasFallback: boolean; ranOnFallback: boolean }): "fallback" | "none" {
+  return input.hasFallback && !input.ranOnFallback ? "fallback" : "none";
+}
 
 export function createSessionExecutor(deps: ExecutorDeps): SessionExecutor {
   const now = deps.now ?? Date.now;
@@ -197,7 +229,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
       let deadlineReminderSent = false;
       let iterationReminderSent = false;
 
-      const workTools = createWorkTools({
+      const workTools = (deps.createTools ?? createWorkTools)({
         root: ws.root, tree: ws.tree, tmp: ws.tmp, home: ws.home, denyReadRoots: deps.denyReadRoots ?? [],
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
         ...(deps.plugins ? { plugins: deps.plugins } : {}),
@@ -242,6 +274,8 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
 
       let lastError = "";
       let conversationSessionId: string | undefined;
+      /** The fallback provider this session ran on, when a tool fault sent it there (rfcclub/anima#883). */
+      let fallbackTurn: { provider: Provider; model: string; type: string } | undefined;
       let result: Awaited<ReturnType<typeof runLoopMode>>;
       let stop: Awaited<ReturnType<typeof workTools.stopAll>>;
       const hasPrewalk = Boolean(work.walkerProvider && work.walkerModel);
@@ -262,10 +296,23 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         if (hasPrewalk && initialPhase === "executor" && input.kind === "revise") {
           deps.store.appendEvent(work.workId, "prewalk-revise-executor", { provider: work.provider, model: work.model });
         }
-        const initialProvider = initialPhase === "walker"
-          ? await deps.createProvider({ ...work, provider: work.walkerProvider!, model: work.walkerModel! })
-          : await deps.createProvider(work);
-        const initialModel = initialPhase === "walker" ? work.walkerModel! : work.model;
+        // A previous session of this work stopped on a provider/tool fault: this one runs on the configured fallback
+        // (rfcclub/anima#883), so a broken model is retried elsewhere before the work is ever blocked.
+        fallbackTurn = useFallbackProvider(deps, work) ? await deps.fallbackProvider!(work) : undefined;
+        if (fallbackTurn) {
+          deps.store.appendEvent(work.workId, "tool-fault-fallback-session", {
+            sessionId: session.sessionId, from: { provider: work.provider, model: work.model },
+            to: { provider: fallbackTurn.type, model: fallbackTurn.model },
+          });
+        }
+        const initialProvider = fallbackTurn
+          ? fallbackTurn.provider
+          : initialPhase === "walker"
+            ? await deps.createProvider({ ...work, provider: work.walkerProvider!, model: work.walkerModel! })
+            : await deps.createProvider(work);
+        const initialModel = fallbackTurn
+          ? fallbackTurn.model
+          : initialPhase === "walker" ? work.walkerModel! : work.model;
         const identity = await deps.loadIdentity(work.author);
         const agent = headlessAgent(identity, {
           identity,
@@ -456,12 +503,17 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         }
       }
 
+      const stopCause = classify(result, lastError);
       return {
-        stopCause: classify(result, lastError),
+        stopCause,
         iterations: result.iterations,
         cessation: stop.proven ? "proven" : "unproven",
         ...(result.interruptionSource ? { interruptionSource: result.interruptionSource } : {}),
         ...(result.exitReason === "blocked" ? { blockedReason: result.checkpoint?.remaining ?? "unspecified blocker" } : {}),
+        // A provider/tool fault is retried once on the configured fallback before the work is blocked (rfcclub/anima#883).
+        ...(stopCause === "tool_fault"
+          ? { toolFault: { nextProvider: toolFaultNextProvider({ hasFallback: Boolean(deps.fallbackProvider), ranOnFallback: fallbackTurn !== undefined }) } }
+          : {}),
       };
     },
   };
@@ -509,6 +561,7 @@ function classify(result: { exitReason: string; checkpoint?: { stopReason: strin
   switch (result.exitReason) {
     case "done": return "done";
     case "blocked": return "blocked";
+    case "tool_fault": return "tool_fault";
     case "max_reached": return "max_reached";
     case "deadline": return "deadline";
     case "interrupted": return "interrupted";

@@ -100,6 +100,59 @@ describe("work tool observability", () => {
     expect(JSON.stringify(events)).not.toContain("secret-result-sentinel");
   });
 
+  test("a result event is recorded per call with its outcome and duration", async () => {
+    const tools: LoopHostTools = { definitions: [], async execute(call) {
+      if (call.name === "bash") throw new Error("boom");
+      return call.name === "read" ? "" : "some output";
+    } };
+    await runLoopMode(agent(), "goal", provider([call("bash"), call("read"), call("write")]), manager, sessions, { host: host(tools), maxIterations: 2 });
+    const results = workStore.listEvents(workId).filter((e) => e.kind === "tool-result").map((e) => e.detail as {
+      tool: string; outcome: string; durationMs: number; stepId: string; workSessionId: string;
+    });
+    expect(results.map((r) => [r.tool, r.outcome])).toEqual([["bash", "error"], ["read", "empty"], ["write", "ok"]]);
+    expect(results.every((r) => typeof r.durationMs === "number" && r.durationMs >= 0)).toBe(true);
+    expect(results.every((r) => r.workSessionId === workSessionId)).toBe(true);
+    const started = toolEvents().map((e) => (e.detail as { stepId: string }).stepId);
+    expect(results.map((r) => r.stepId)).toEqual(started);
+    expect(JSON.stringify(results)).not.toContain("secret-result-sentinel");
+  });
+
+  test("several consecutive empty tool results across tools stop the session as tool_fault, not blocked", async () => {
+    const tools: LoopHostTools = { definitions: [], async execute() { return ""; } };
+    const steps: ProviderToolCall[][] = Array.from({ length: 6 }, (_, i) => [call("bash"), call("read"), call("edit")].map((c, j) => ({ ...c, id: `c${i}-${j}` })));
+    let n = 0;
+    const emptyProvider = { name: "fake", async query() {
+      return { message: { role: "assistant", content: '<DONE reason="blocked: tools return empty results" />' }, tool_calls: steps[n++] ?? [] };
+    } } as Provider;
+    const result = await runLoopMode(agent(), "goal", emptyProvider, manager, sessions, { host: host(tools), maxIterations: 10 });
+    expect(result.exitReason).toBe("tool_fault");
+    // It stops as soon as the streak is proven instead of running the whole session out.
+    expect(result.iterations).toBeLessThan(10);
+    expect(n).toBe(2);
+  });
+
+  test("a worker reporting that its tools return nothing is a tool fault, not a blocked task", async () => {
+    const tools: LoopHostTools = { definitions: [], async execute() { return "ok"; } };
+    const reporter = { name: "fake", async query() {
+      return { message: { role: "assistant", content: '<DONE reason="blocked: the bash and read tools return empty results" />' } };
+    } } as Provider;
+    const result = await runLoopMode(agent(), "goal", reporter, manager, sessions, {
+      host: host(tools), maxIterations: 2, cleanWorkPrompt: { full: "prompt", staticPrefix: "p", staticHash: "h" },
+    });
+    expect(result.exitReason).toBe("tool_fault");
+  });
+
+  test("a genuine blocker is still reported as blocked", async () => {
+    const tools: LoopHostTools = { definitions: [], async execute() { return "ok"; } };
+    const blocked = { name: "fake", async query() {
+      return { message: { role: "assistant", content: '<DONE reason="blocked: the fixture the test needs does not exist" />' } };
+    } } as Provider;
+    const result = await runLoopMode(agent(), "goal", blocked, manager, sessions, {
+      host: host(tools), maxIterations: 2, cleanWorkPrompt: { full: "prompt", staticPrefix: "p", staticHash: "h" },
+    });
+    expect(result.exitReason).toBe("blocked");
+  });
+
   test("an event write failure rolls back its marker and does not invoke the tool", async () => {
     const db = new Database(dbPath);
     db.run("CREATE TRIGGER fail_tool_event BEFORE INSERT ON work_events WHEN NEW.kind = 'tool-started' BEGIN SELECT RAISE(ABORT, 'event unavailable'); END");

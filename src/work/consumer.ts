@@ -26,7 +26,7 @@ class HeartbeatUnanswered extends Error {
   constructor() { super("heartbeat unanswered"); }
 }
 
-export type StopCause = "done" | "max_reached" | "interrupted" | "quota" | "provider_error" | "model_unavailable" | "deadline" | "workspace_timeout" | "blocked" | "unverified" | "question" | "worker_error";
+export type StopCause = "done" | "max_reached" | "interrupted" | "quota" | "provider_error" | "model_unavailable" | "deadline" | "workspace_timeout" | "blocked" | "unverified" | "question" | "worker_error" | "tool_fault";
 
 export interface SessionResult {
   stopCause: StopCause;
@@ -39,6 +39,12 @@ export interface SessionResult {
   cessationCheck?: string;
   /** The worker's bounded, untrusted description of why it cannot proceed. */
   blockedReason?: string;
+  /**
+   * Present when the session stopped as `tool_fault` (rfcclub/anima#883): a provider/tool fault was classified, not a
+   * blocked task. `fallback` means a session on the configured fallback provider is still owed before any block;
+   * `none` means the fallback was already tried (or none is configured), so blocking is the next step.
+   */
+  toolFault?: { nextProvider: "fallback" | "none" };
 }
 
 export interface SessionExecutor {
@@ -966,6 +972,22 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       }
       case "model_unavailable":
         return blockWork(work.workId, "pinned model unavailable: no other model is tried");
+      case "tool_fault": {
+        // The model's tools returned nothing for several calls in a row, or the worker said they do: that is a
+        // provider/tool fault, not a blocked task (rfcclub/anima#883). The tree is kept (the work stays checkpointed)
+        // and the next session runs on the configured fallback provider; only after that one fails too is it blocked.
+        if (result.toolFault?.nextProvider === "fallback") {
+          try {
+            await settledGuard();
+            store.appendEvent(work.workId, "tool-fault-retry", { sessionId: reserved.session.sessionId, next: "fallback" });
+            log("info", "work tool fault: the next session runs on the fallback provider", { workId: work.workId });
+            return { kind: "release" };
+          } catch (error) {
+            return fenced(error) ?? failed;
+          }
+        }
+        return blockWork(work.workId, "worker tools returned empty results and no other model answered");
+      }
       case "blocked":
         try {
           await settledGuard();
