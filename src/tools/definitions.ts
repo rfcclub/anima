@@ -115,6 +115,34 @@ const TOOL_DEFS: Record<string, ProviderToolDefinition> = {
       required: ["action"],
     },
   },
+  anima_exec: {
+    name: "anima_exec",
+    description:
+      "Code Mode (opt-in): run a short, bounded program of read-only tool steps in one call, so a multi-step read/filter task costs one round trip instead of one per call. The program is data, not code: steps call read, grep and glob (only those also in your allowedTools), `{{name}}` in a string argument is replaced from a saved value, `pick` keeps saved lines containing `where` (a literal string; a leading `^` or trailing `$` anchors it, no regex engine runs), and `join` joins saved values with `sep`. The returned JSON has `result` (the saved value named by `result`, else the last step's value) and `trace` (one entry per step: tool or op, allowed, chars, and the error of a refused step). Every step goes through the same policy checks as a direct call.",
+    parameters: {
+      type: "object",
+      properties: {
+        result: { type: "string", description: "Name of the saved value to return (default: the last step's value)" },
+        steps: {
+          type: "array",
+          description: "Program steps, at most 32",
+          items: {
+            type: "object",
+            properties: {
+              tool: { type: "string", enum: ["read", "grep", "glob"], description: "Read-only tool to call" },
+              args: { type: "object", description: "Tool arguments; `{{name}}` is replaced from a saved value" },
+              pick: { type: "array", items: { type: "string" }, description: "Saved values whose lines are filtered by where" },
+              where: { type: "string", description: "pick: literal text a line must contain (leading ^ / trailing $ anchor it)" },
+              join: { type: "array", items: { type: "string" }, description: "Saved values to join" },
+              sep: { type: "string", description: "join: separator (default newline)" },
+              save: { type: "string", description: "Name to save this step's value under" },
+            },
+          },
+        },
+      },
+      required: ["steps"],
+    },
+  },
   mesh_send: {
     name: "mesh_send",
     description: "Send a message to another agent on Colony Mesh, by its mesh ID (agent-harness-id@machine). Use mesh_agents to find mesh IDs. You are the sender; a reply arrives in your inbox.",
