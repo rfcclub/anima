@@ -2,12 +2,14 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { MeshBus } from "colony-mesh";
-import { createDefaultTenantDefinitions } from "./default-tenants.ts";
+import { createDefaultTenantDefinitions, parseServiceTenants } from "./default-tenants.ts";
 import { loadEnvKeys } from "./load-env-keys.ts";
 import { loadMeshEnrollmentConfig } from "./mesh-enrollment.ts";
 import { installRuntimeShutdown } from "./lifecycle.ts";
 import { readRosterAgentIds, resolveColonyPath } from "./roster.ts";
 import { startTenantIdentityRuntimeHttp } from "./tenant-http.ts";
+import { defaultListenerHost, listenerScheme, resolveListenerTls } from "./listener-transport.ts";
+import { parseServicePrincipals, servicePrincipalTenantSecurity } from "./tenant-security.ts";
 import { TenantIdentityRuntime } from "./tenant-runtime.ts";
 
 // Bruno's recall classifier (Jev via TypeSafe) needs this key; a service manager
@@ -27,14 +29,21 @@ const rosterAgentIds = colonyPath ? readRosterAgentIds(colonyPath) : [];
 console.log(`identity-runtime roster: ${rosterAgentIds.length} agents from ${colonyPath ?? "(no colony.json found; only eli, bruno, abel)"}`);
 
 /**
- * Non-model service tenants, comma-separated. Absent means none, so deploying
- * this code admits no service installation until an operator names it explicitly.
+ * Non-model service tenants as a JSON array of explicit admissions:
+ * `[{"agentId":"...","clientId":"...","installation":{"harness":"...","cwd":"...","machine":"..."}}]`.
+ * Absent means none, so deploying this code admits no service installation until an operator names
+ * one with its client and installation. A bare name is refused: a name alone proves nothing.
  */
-const serviceTenantIds = (Bun.env.IDENTITY_RUNTIME_SERVICE_TENANTS ?? "")
-  .split(",")
-  .map((value) => value.trim())
-  .filter(Boolean);
-console.log(`identity-runtime service tenants: ${serviceTenantIds.length ? serviceTenantIds.join(", ") : "none"}`);
+const serviceTenants = parseServiceTenants(Bun.env.IDENTITY_RUNTIME_SERVICE_TENANTS);
+console.log(`identity-runtime service tenants: ${serviceTenants.length ? serviceTenants.map((service) => service.agentId).join(", ") : "none"}`);
+
+/**
+ * Service principals and their credentials, separate from the tenants they may join. A service
+ * tenant is only reachable from the principal configured for it; a service with no principal here
+ * cannot join at all. Tokens stay in memory and are never logged.
+ */
+const servicePrincipals = parseServicePrincipals(Bun.env.IDENTITY_RUNTIME_SERVICE_PRINCIPALS);
+console.log(`identity-runtime service principals: ${servicePrincipals.size ? [...servicePrincipals.keys()].join(", ") : "none"}`);
 
 const mesh = new MeshBus(Bun.env.IDENTITY_RUNTIME_MESH_DB);
 // Colony Mesh admission is off unless IDENTITY_RUNTIME_MESH_URL, _KEY_FILE and _KID are all set.
@@ -50,13 +59,24 @@ const runtime = new TenantIdentityRuntime({
     brunoPlatform: Bun.env.IDENTITY_RUNTIME_BRUNO_PLATFORM ?? Bun.env.BRUNO_RUNTIME_PLATFORM ?? "macos",
     agentIds: rosterAgentIds,
     agentPlatform: Bun.env.IDENTITY_RUNTIME_AGENT_PLATFORM ?? "macos",
-    serviceTenants: serviceTenantIds.map((agentId) => ({ agentId })),
+    serviceTenants,
   }),
 });
+const serviceSecurity = servicePrincipalTenantSecurity(servicePrincipals, {
+  requiredPrincipals: serviceTenants.map((service) => ({ principalId: service.principalId })),
+});
+/** TLS material is operator configuration; absent means plaintext. */
+const listenerTls = resolveListenerTls(Bun.env);
 const server = startTenantIdentityRuntimeHttp(
   runtime,
-  Bun.env.IDENTITY_RUNTIME_HOST ?? "0.0.0.0",
+  Bun.env.IDENTITY_RUNTIME_HOST ?? defaultListenerHost(serviceSecurity),
   Number(Bun.env.IDENTITY_RUNTIME_PORT ?? "13541"),
+  // With no configured principal this boundary authenticates nobody, which is correct: a service
+  // join is then refused instead of being admitted on request-supplied metadata alone.
+  serviceSecurity,
+  listenerTls,
 );
 installRuntimeShutdown({ runtime, server, closeResources: () => mesh.close() });
-console.log("identity-runtime listening on http://" + server.hostname + ":" + server.port);
+console.log(
+  "identity-runtime listening on " + listenerScheme(listenerTls) + "://" + server.hostname + ":" + server.port,
+);
