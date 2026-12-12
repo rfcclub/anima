@@ -87,6 +87,49 @@ describe("AnimaEntityStore — AgentMemoryStore implementation", () => {
     store.close();
   });
 
+  test("rememberOnce reports a garbage refusal instead of 'already present' (#631 review)", async () => {
+    const { AnimaEntityStore } = await import("../../src/memory/anima-entity-store");
+    const store = new AnimaEntityStore(tmpDbPath());
+    await store.initialize();
+
+    const result = await store.rememberOnce("summary-key", {
+      content: "[auto] user: hi",
+      scope: "observation",
+      tags: ["session-summary"],
+      confidence: 0.8,
+      source: "session-transcript",
+    });
+
+    // Nothing was written, so a caller must not treat this as "a peer already wrote it".
+    expect(result.wrote).toBe(false);
+    expect(result.refused).toBe(true);
+    expect(await store.findByTag?.("summary-key")).toBeUndefined();
+
+    store.close();
+  });
+
+  test("rememberOnce never refuses a cross-session summary, so continuity is not dropped (#631 review)", async () => {
+    const { AnimaEntityStore } = await import("../../src/memory/anima-entity-store");
+    const store = new AnimaEntityStore(tmpDbPath());
+    await store.initialize();
+
+    // The garbage filter targets auto-captured transcript lines; a generated summary that happens
+    // to echo such a prefix is still the conversation's continuity and must be persisted.
+    const result = await store.rememberOnce("summary-key", {
+      content: "[auto] user: hi — the session continued about pacing",
+      scope: "observation",
+      tags: ["session-summary"],
+      confidence: 0.8,
+      source: "cross-session-memory",
+    });
+
+    expect(result.refused).toBeUndefined();
+    expect(result.wrote).toBe(true);
+    expect((await store.findByTag?.("summary-key"))?.content).toContain("pacing");
+
+    store.close();
+  });
+
   test("RED: bootstrap() returns recent and high-confidence entries", async () => {
     const { AnimaEntityStore } = await import("../../src/memory/anima-entity-store");
     const store = new AnimaEntityStore(tmpDbPath());

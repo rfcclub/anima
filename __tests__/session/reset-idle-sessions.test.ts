@@ -118,6 +118,53 @@ describe("resetIdleSessions", () => {
     store.close();
   });
 
+  test("an orphaned stale rotation claim does not keep an idle session open forever", async () => {
+    const store = makeStore();
+    const session = store.createSession("bruno", "talk");
+    store.appendTurn(session.id, "user", "old context");
+    const activity = store.sessionActivity(session.id);
+    // A rotator claimed this session and died mid-summary: the claim is recorded but nobody renews it.
+    expect(store.claimSessionRotation(session.id, activity.lastTurnId, activity.foregroundVersion, "dead-rotator", new Date(0).toISOString())).toBe(true);
+    // Past the stale window, the claim belongs to a rotator that is no longer alive.
+    await new Promise((r) => setTimeout(r, 30));
+
+    let summarized = false;
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno"],
+      now: LATER,
+      claimStaleMs: 10,
+      onEnd: async () => { summarized = true; },
+    });
+
+    expect(summarized).toBe(true);
+    expect(result.reset.map((entry) => entry.sessionId)).toEqual([session.id]);
+    expect(store.getSession(session.id)?.ended).toBeTruthy();
+    expect(store.sessionRotationClaim(session.id)).toBeNull();
+    store.close();
+  });
+
+  test("a live rotation claim still defers to the rotator", async () => {
+    const store = makeStore();
+    const session = store.createSession("bruno", "talk");
+    store.appendTurn(session.id, "user", "old context");
+    const activity = store.sessionActivity(session.id);
+    expect(store.claimSessionRotation(session.id, activity.lastTurnId, activity.foregroundVersion, "live-rotator", new Date().toISOString())).toBe(true);
+
+    let summarized = false;
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno"],
+      now: LATER,
+      onEnd: async () => { summarized = true; },
+    });
+
+    expect(summarized).toBe(false);
+    expect(result.reset).toEqual([]);
+    expect(store.sessionRotationClaim(session.id)).toBe("live-rotator");
+    store.close();
+  });
+
   test("one handoff covers every idle conversation of the same agent", async () => {
     const store = makeStore();
     const talk = store.createSession("bruno", "talk");
@@ -219,7 +266,7 @@ describe("resetIdleSessions", () => {
     expect(store.getSession(session.id)?.ended).toBeFalsy();
   });
 
-  test("an onEnd failure does not block ending the session or the remaining ones", async () => {
+  test("an onEnd failure keeps that session open but does not block the remaining ones", async () => {
     const store = makeStore();
     const bruno = store.createSession("bruno", "ui");
     const eli = store.createSession("eli", "talk");
@@ -238,9 +285,52 @@ describe("resetIdleSessions", () => {
     });
 
     expect(ended).toEqual(["eli"]);
-    expect(result.reset.map((entry) => entry.agent).sort()).toEqual(["bruno", "eli"]);
-    expect(store.getSession(bruno.id)?.ended).toBeTruthy();
+    // The failed handler's summary never landed, so its session stays open for a later retry;
+    // ending it here would drop the conversation's continuity memory for good (#631 review).
+    expect(result.reset.map((entry) => entry.agent)).toEqual(["eli"]);
+    expect(result.failed.map((entry) => entry.agent)).toEqual(["bruno"]);
+    expect(store.getSession(bruno.id)?.ended).toBeFalsy();
     expect(store.getSession(eli.id)?.ended).toBeTruthy();
+  });
+
+  test("an onEnd that reports incomplete keeps the session open for a later retry", async () => {
+    const store = makeStore();
+    const session = store.createSession("bruno", "talk");
+    store.appendTurn(session.id, "user", "hello");
+
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno"],
+      now: LATER,
+      onEnd: async () => "incomplete",
+    });
+
+    // A live peer still owns the summary; the reset must not end the session under it.
+    expect(result.reset).toEqual([]);
+    expect(result.skipped.map((entry) => entry.agent)).toEqual(["bruno"]);
+    expect(store.getSession(session.id)?.ended).toBeFalsy();
+  });
+
+  test("an orphaned rotation claim is released when its end handler reports incomplete", async () => {
+    const store = makeStore();
+    const session = store.createSession("bruno", "talk");
+    store.appendTurn(session.id, "user", "hello");
+    // Seed an orphaned rotation claim (stamp far in the past) so the reset takes it over.
+    const activity = store.sessionActivity(session.id);
+    store.claimSessionRotation(session.id, activity.lastTurnId, activity.foregroundVersion, "dead-rotator", new Date(Date.now() + 1).toISOString());
+    store.renewSessionRotation(session.id, "dead-rotator", new Date(Date.now() - 60 * 60 * 1000).toISOString());
+
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno"],
+      now: LATER,
+      onEnd: async () => "incomplete",
+    });
+
+    expect(result.reset).toEqual([]);
+    expect(store.getSession(session.id)?.ended).toBeFalsy();
+    // The claim the reset took over is given back, not left pointing at a finished handler.
+    expect(store.sessionRotationState(session.id)).toBeNull();
   });
 
   test("only conversational channels are reset", async () => {

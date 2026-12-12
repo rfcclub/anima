@@ -206,6 +206,26 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
   async remember(
     entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
   ): Promise<AgentMemoryEntry> {
+    return this.insertEntry(entry);
+  }
+
+  /**
+   * Atomic idempotent write (#631 review): the tag lookup and the insert run in one immediate
+   * transaction, so two writers that both saw the tag missing cannot both persist.
+   */
+  async rememberOnce(
+    tag: string,
+    entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
+  ): Promise<{ entry: AgentMemoryEntry; wrote: boolean }> {
+    return this.db.transaction(() => {
+      const existing = this.findRowByTag(tag);
+      if (existing) return { entry: this.rowToEntry(existing), wrote: false };
+      const tags = entry.tags?.includes(tag) ? entry.tags : [...(entry.tags ?? []), tag];
+      return { entry: this.insertEntry({ ...entry, tags }), wrote: true };
+    }).immediate();
+  }
+
+  private insertEntry(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): AgentMemoryEntry {
     const now = new Date().toISOString();
     const confidence = entry.confidence ?? 0.8;
     const tagsJson = JSON.stringify(entry.tags ?? []);
@@ -285,6 +305,12 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
 
   /** Exact tag match — backs idempotent remember(). */
   async findByTag(tag: string): Promise<AgentMemoryEntry | undefined> {
+    const row = this.findRowByTag(tag);
+    return row ? this.rowToEntry(row) : undefined;
+  }
+
+  /** The raw active row carrying an exact tag, or undefined. Backs findByTag/rememberOnce. */
+  private findRowByTag(tag: string): MemoryRow | undefined {
     const row = this.db
       .prepare(
         `SELECT * FROM memories
@@ -297,7 +323,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
          ORDER BY created_at DESC LIMIT 1`,
       )
       .get(tag, JSON.stringify(tag), JSON.stringify(tag), JSON.stringify(tag)) as MemoryRow | null;
-    return row ? this.rowToEntry(row) : undefined;
+    return row ?? undefined;
   }
 
   // ── Tool-surface extras (anima_stats/diagnose/export/import) ─────────────

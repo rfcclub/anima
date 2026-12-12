@@ -233,6 +233,39 @@ export class AnimaEntityStore {
   /* ------------------------------------------------------------------ */
 
   async remember(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): Promise<AgentMemoryEntry> {
+    const garbage = this.garbageEntry(entry);
+    if (garbage) return garbage;
+    return this.insertEntry(entry);
+  }
+
+  /**
+   * Atomic idempotent write (#631 review): the tag lookup and the insert run in one immediate
+   * transaction, so two writers that both saw the tag missing cannot both persist.
+   */
+  async rememberOnce(
+    tag: string,
+    entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
+  ): Promise<{ entry: AgentMemoryEntry; wrote: boolean; refused?: boolean }> {
+    return this.db.transaction(() => {
+      const existing = this.findRowByTag(tag);
+      if (existing) return { entry: this.toAgentMemoryEntry(existing), wrote: false };
+      // The garbage filter exists to keep auto-captured transcript noise and tool-call blobs out of
+      // the neuron table. A cross-session summary is generated text with its own source, not a
+      // transcript line, so it is never refused: refusing it would drop a conversation's
+      // continuity summary for good (#631 review).
+      const garbage = entry.source === "cross-session-memory" ? undefined : this.garbageEntry(entry);
+      // A refusal is not "already present": the content was never persisted, so the caller must
+      // not mark its work done (#631 review).
+      if (garbage) return { entry: garbage, wrote: false, refused: true };
+      const tags = entry.tags?.includes(tag) ? entry.tags : [...(entry.tags ?? []), tag];
+      return { entry: this.insertEntry({ ...entry, tags }), wrote: true };
+    }).immediate();
+  }
+
+  /** The no-op entry for content the store refuses to persist, or undefined for real content. */
+  private garbageEntry(
+    entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
+  ): AgentMemoryEntry | undefined {
     const content = entry.content ?? "";
     const stripped = content.trimStart();
     if (
@@ -243,7 +276,11 @@ export class AnimaEntityStore {
       const now = new Date().toISOString();
       return { id: "skipped-garbage", content, scope: entry.scope, tags: entry.tags ?? [], confidence: 0, source: entry.source, createdAt: now, metadata: {} };
     }
+    return undefined;
+  }
 
+  /** Insert one entry and start its embedding/provenance side effects. Synchronous by design. */
+  private insertEntry(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): AgentMemoryEntry {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const tagsJson = JSON.stringify(entry.tags ?? []);
@@ -352,6 +389,29 @@ export class AnimaEntityStore {
   /** Remove an entry by id. No-op if id does not exist. */
   async forget(id: string): Promise<void> {
     this.deleteNeuron(id);
+  }
+
+  /**
+   * Exact tag match — backs idempotent remember() (#631 review).
+   *
+   * The tags are a JSON array on the neuron row, so the match runs through `json_each` rather than
+   * a `LIKE` over the serialized array: a substring match would make `idem:a` hit `idem:ab` and
+   * dedupe the wrong write. Without this method every caller of the contract's dedupe path — the
+   * cross-session summary write included — had to assume "cannot dedupe" and always wrote.
+   */
+  async findByTag(tag: string): Promise<AgentMemoryEntry | undefined> {
+    const row = this.findRowByTag(tag);
+    return row ? this.toAgentMemoryEntry(row) : undefined;
+  }
+
+  /** The raw neuron row carrying an exact tag, or undefined. Backs findByTag/rememberOnce. */
+  private findRowByTag(tag: string): Row | undefined {
+    const row = this.stmt(
+      `SELECT * FROM neurons
+       WHERE EXISTS (SELECT 1 FROM json_each(neurons.tags) WHERE json_each.value = ?)
+       ORDER BY created_at DESC LIMIT 1`,
+    ).get(tag) as Row | null;
+    return row ?? undefined;
   }
 
   close(): void {
