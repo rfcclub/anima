@@ -13,6 +13,7 @@ import * as castle from "../features/castle/routes";
 import * as cost from "../features/cost/routes";
 import * as status from "../features/status/routes";
 import * as work from "../features/work/routes";
+import * as agents from "../features/agents/routes";
 import { checkRequest, guardConfig } from "./origin-guard";
 import type { UIServerDeps } from "../types";
 
@@ -51,7 +52,7 @@ export async function handleUIRequest(req: Request, deps?: UIServerDeps): Promis
       return createLogStream(req, DEFAULT_LOG_PATH);
     }
 
-    for (const feature of [town, vnAssets, castle, cost, status, work]) {
+    for (const feature of [town, vnAssets, castle, cost, status, work, agents]) {
       const result = await feature.routes(req, pathname, deps);
       if (result) return result;
     }
