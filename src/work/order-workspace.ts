@@ -56,9 +56,13 @@ export interface OrderWorkspace {
 
 export interface CleanupWorktreesResult {
   removed: string[];
+  archived: string[];
   skipped: string[];
   errors: string[];
 }
+
+/** Default cadence (1 hour) for the periodic Backops workspace cleanup job (#917). */
+export const ORDER_BACKOPS_INTERVAL_MS = 60 * 60_000;
 
 function runGit(cwd: string, home: string, args: string[]): { ok: boolean; out: string; err: string } {
   const proc = Bun.spawnSync(["git", ...NEUTRAL_GIT, ...args], {
@@ -210,9 +214,13 @@ export function prepareOrderWorkspace(input: PrepareOrderWorkspaceInput): OrderW
     if (hasLocalBranch) {
       const targetTip = runGit(sharedObjectStore, home, ["rev-parse", "--verify", `${startPoint}^{commit}`]);
       const localTip = runGit(sharedObjectStore, home, ["rev-parse", "--verify", `refs/heads/${input.branch}^{commit}`]);
+      let needsFastForward = false;
       if (targetTip.ok && localTip.ok && targetTip.out !== localTip.out) {
-        const fastForward = runGit(sharedObjectStore, home, ["merge-base", "--is-ancestor", localTip.out, targetTip.out]);
-        if (!fastForward.ok) {
+        const localBehind = runGit(sharedObjectStore, home, ["merge-base", "--is-ancestor", localTip.out, targetTip.out]);
+        const localAhead = runGit(sharedObjectStore, home, ["merge-base", "--is-ancestor", targetTip.out, localTip.out]);
+        if (localBehind.ok) {
+          needsFastForward = true;
+        } else if (!localAhead.ok) {
           throw new Error(`local branch ${input.branch} diverged from ${startPoint}; refusing to reset`);
         }
       }
@@ -220,7 +228,7 @@ export function prepareOrderWorkspace(input: PrepareOrderWorkspaceInput): OrderW
       if (!checkedOut.ok) {
         throw new Error(`failed to attach worktree for ${input.orderId}: ${checkedOut.err || checkedOut.out}`);
       }
-      if (targetTip.ok && localTip.ok && targetTip.out !== localTip.out) {
+      if (needsFastForward) {
         const updated = runGit(tree, home, ["merge", "--ff-only", startPoint]);
         if (!updated.ok) {
           throw new Error(`failed to fast-forward ${input.branch} to ${startPoint}: ${updated.err || updated.out}`);
@@ -277,9 +285,57 @@ function lstatSafeExists(path: string): boolean {
   }
 }
 
+function checkRefCommit(cwd: string, home: string, ref: string): boolean {
+  return runGit(cwd, home, ["rev-parse", "--verify", `${ref}^{commit}`]).ok;
+}
+
+function archiveUnpushedIfNeeded(input: {
+  orderId: string;
+  tree: string;
+  home: string;
+  baseBranch: string;
+  dryRun: boolean;
+}): { ok: true; archiveRef?: string } | { ok: false; reason: string } {
+  const head = runGit(input.tree, input.home, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (!head.ok) return { ok: true };
+
+  const branchRes = runGit(input.tree, input.home, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const currentBranch = branchRes.ok ? branchRes.out : "HEAD";
+
+  let baselineRef: string | null = null;
+  if (currentBranch !== "HEAD" && checkRefCommit(input.tree, input.home, `refs/remotes/origin/${currentBranch}`)) {
+    baselineRef = `refs/remotes/origin/${currentBranch}`;
+  } else if (checkRefCommit(input.tree, input.home, `refs/remotes/origin/${input.baseBranch}`)) {
+    baselineRef = `refs/remotes/origin/${input.baseBranch}`;
+  } else if (checkRefCommit(input.tree, input.home, input.baseBranch)) {
+    baselineRef = input.baseBranch;
+  }
+
+  const rangeArg = baselineRef ? `${baselineRef}..HEAD` : "HEAD";
+  const countRes = runGit(input.tree, input.home, ["rev-list", "--count", rangeArg]);
+  if (!countRes.ok) {
+    return { ok: false, reason: `cannot count unpushed commits (${rangeArg}): ${countRes.err || countRes.out}` };
+  }
+  const ahead = Number(countRes.out);
+  if (!Number.isSafeInteger(ahead) || ahead <= 0) {
+    return { ok: true };
+  }
+
+  const archiveRef = `archive/order-${input.orderId}`;
+  if (input.dryRun) {
+    return { ok: true, archiveRef };
+  }
+  const pushed = runGit(input.tree, input.home, ["push", "origin", `HEAD:refs/heads/${archiveRef}`]);
+  if (!pushed.ok) {
+    return { ok: false, reason: `failed to push archive branch ${archiveRef}: ${pushed.err || pushed.out}` };
+  }
+  return { ok: true, archiveRef };
+}
+
 /**
  * Backops cleanup (#917): removes worktree directories whose order state is `done` or `dropped`,
  * detaching each worktree cleanly from its repo's shared bare object store.
+ * Archives unpushed commits to `origin/archive/order-<id>` before removal when `archiveUnpushed` is enabled.
  * Active (`open` / `claimed`) orders and unrecognized directories are left untouched.
  */
 export function cleanupFinishedOrderWorktrees(deps: {
@@ -288,14 +344,21 @@ export function cleanupFinishedOrderWorktrees(deps: {
   dryRun?: boolean;
   /** Required to delete a `dropped` worktree that still holds uncommitted edits. */
   force?: boolean;
+  /** Push local commits that do not exist on origin/<branch> or base to archive/order-<id> before removal (default true). */
+  archiveUnpushed?: boolean;
+  baseBranch?: string;
 }): CleanupWorktreesResult {
   const workRootBase = resolve(deps.workRootBase);
   const ordersDir = join(workRootBase, "orders");
   const removed: string[] = [];
+  const archived: string[] = [];
   const skipped: string[] = [];
   const errors: string[] = [];
-  if (!existsSync(ordersDir)) return { removed, skipped, errors };
+  if (!existsSync(ordersDir)) return { removed, archived, skipped, errors };
 
+  const baseBranch = deps.baseBranch ?? "master";
+  validateBranch(baseBranch);
+  const archiveUnpushed = deps.archiveUnpushed !== false;
   const sharedHome = join(workRootBase, "_shared", "home");
   mkdirSync(sharedHome, { recursive: true, mode: 0o700 });
   const touchedStores = new Set<string>();
@@ -324,6 +387,24 @@ export function cleanupFinishedOrderWorktrees(deps: {
       if (status.out.length > 0) {
         errors.push(`${orderId}: dropped worktree has uncommitted changes; pass force to delete`);
         continue;
+      }
+    }
+
+    if (archiveUnpushed && existsSync(tree)) {
+      const storePath = sharedObjectStorePath(workRootBase, order.repo);
+      if (existsSync(join(storePath, "HEAD"))) {
+        const arc = archiveUnpushedIfNeeded({
+          orderId,
+          tree,
+          home: sharedHome,
+          baseBranch,
+          dryRun: Boolean(deps.dryRun),
+        });
+        if (!arc.ok) {
+          errors.push(`${orderId}: ${arc.reason}`);
+          continue;
+        }
+        if (arc.archiveRef) archived.push(`${orderId}->${arc.archiveRef}`);
       }
     }
 
@@ -358,5 +439,70 @@ export function cleanupFinishedOrderWorktrees(deps: {
     runGit(storePath, sharedHome, ["worktree", "prune"]);
   }
 
-  return { removed, skipped, errors };
+  return { removed, archived, skipped, errors };
+}
+
+export interface StartWorkOrderBackopsOptions {
+  queue: WorkOrderQueue;
+  workRootBase: string;
+  baseBranch?: string;
+  force?: boolean;
+  archiveUnpushed?: boolean;
+  intervalMs?: number;
+  runOnStart?: boolean;
+  log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
+}
+
+/**
+ * Starts the periodic hourly Backops cleanup job (`ORDER_BACKOPS_INTERVAL_MS` default)
+ * without overlapping ticks and waits for in-flight cleanup on shutdown.
+ */
+export function startWorkOrderBackops(options: StartWorkOrderBackopsOptions): () => Promise<void> {
+  const intervalMs = Math.max(100, options.intervalMs ?? ORDER_BACKOPS_INTERVAL_MS);
+  let inFlight: Promise<void> | null = null;
+  let stopped = false;
+
+  const runOnce = (): Promise<void> => {
+    if (inFlight || stopped) return inFlight ?? Promise.resolve();
+    const task = Promise.resolve().then(() => {
+      try {
+        const res = cleanupFinishedOrderWorktrees({
+          queue: options.queue,
+          workRootBase: options.workRootBase,
+          ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
+          ...(options.force !== undefined ? { force: options.force } : {}),
+          ...(options.archiveUnpushed !== undefined ? { archiveUnpushed: options.archiveUnpushed } : {}),
+        });
+        if (stopped) return;
+        if (res.removed.length > 0 || res.archived.length > 0) {
+          options.log?.("info", "work order backops cleanup completed", {
+            removed: res.removed.length,
+            archived: res.archived.length,
+            skipped: res.skipped.length,
+          });
+        }
+        if (res.errors.length > 0) {
+          options.log?.("error", "work order backops cleanup encountered errors", { errors: res.errors });
+        }
+      } catch (error) {
+        if (!stopped) {
+          options.log?.("error", "work order backops cleanup failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        inFlight = null;
+      }
+    });
+    inFlight = task;
+    return task;
+  };
+
+  if (options.runOnStart) void runOnce();
+  const timer = setInterval(() => { void runOnce(); }, intervalMs);
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    if (inFlight) await inFlight;
+  };
 }

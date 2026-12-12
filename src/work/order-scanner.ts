@@ -16,6 +16,13 @@ import type { WorkOrder, WorkOrderQueue } from "./order-queue";
 
 /** Target cadence (5 minutes) for runtime scheduler wiring in a follow-up slice (#917). */
 export const ORDER_SCAN_INTERVAL_MS = 5 * 60_000;
+/** Extra buffer above session wall time (covers handoff grace, workspace prep, and host verification). */
+export const STALE_CLAIM_GRACE_MS = 25 * 60_000;
+
+/** Computes a stale-claim timeout clearly above `sessionWallMs` + host grace overhead. */
+export function computeStaleClaimTimeoutMs(sessionWallMs: number): number {
+  return Math.max(sessionWallMs, 0) + STALE_CLAIM_GRACE_MS;
+}
 
 export interface ApprovedIssueCandidate {
   repo: string;
@@ -67,12 +74,16 @@ export interface ScanWorkOrdersDeps {
   defaultPriority?: number;
   /** Optional custom assignee resolver for approved issues without explicit assignee. */
   resolveIssueAssignee?: (issue: ApprovedIssueCandidate) => string | null;
+  /** Reclaim claimed orders inactive past this duration (first timeout requeues; second drops). */
+  staleClaimTimeoutMs?: number;
+  now?: () => number;
 }
 
 export interface ScanWorkOrdersResult {
   created: WorkOrder[];
   skippedDuplicates: number;
   dropped: WorkOrder[];
+  requeued: WorkOrder[];
   errors: string[];
 }
 
@@ -115,6 +126,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
 
   const created: WorkOrder[] = [];
   const dropped: WorkOrder[] = [];
+  const requeued: WorkOrder[] = [];
   const errors: string[] = [];
   let skippedDuplicates = 0;
 
@@ -130,7 +142,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           order.orderId,
           order.assignee,
           `handoff: assignee "${order.assignee}" no longer in roster`,
-          { nextAssignee: null },
+          { nextAssignee: null, maxDepth: Infinity },
         );
         if (handed.ok) {
           dropped.push(handed.previous);
@@ -143,6 +155,24 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           dropped.push(res.order);
           droppedIds.add(order.orderId);
         }
+      }
+    }
+  }
+
+  // Reclaim stale claims older than staleClaimTimeoutMs: first timeout requeues once, second drops.
+  if (deps.staleClaimTimeoutMs !== undefined && deps.staleClaimTimeoutMs > 0) {
+    const nowMs = (deps.now ?? Date.now)();
+    for (const order of deps.queue.list({ state: "claimed" })) {
+      if (droppedIds.has(order.orderId)) continue;
+      const anchor = Date.parse(order.claimedAt ?? order.updatedAt);
+      if (!Number.isFinite(anchor) || nowMs - anchor < deps.staleClaimTimeoutMs) continue;
+      const released = deps.queue.releaseStaleClaim(order.orderId, "stale claim timed out without completion");
+      if (!released.ok) continue;
+      if (released.action === "requeued") {
+        requeued.push(released.order);
+      } else {
+        dropped.push(released.order);
+        droppedIds.add(order.orderId);
       }
     }
   }
@@ -265,6 +295,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     created: created.filter((order) => !droppedIds.has(order.orderId)),
     skippedDuplicates,
     dropped,
+    requeued,
     errors,
   };
 }
@@ -292,10 +323,11 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
       try {
         const res = await scanWorkOrders(options);
         if (stopped) return;
-        if (res.created.length > 0 || res.dropped.length > 0) {
+        if (res.created.length > 0 || res.dropped.length > 0 || res.requeued.length > 0) {
           options.log?.("info", "work order scan completed", {
             created: res.created.length,
             dropped: res.dropped.length,
+            requeued: res.requeued.length,
             skippedDuplicates: res.skippedDuplicates,
           });
         }

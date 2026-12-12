@@ -1,8 +1,9 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
+import { DEFAULT_MAX_HANDOFF_DEPTH, WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
 import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-cli";
 import { WorkStore } from "../../src/work/store";
 
@@ -220,5 +221,101 @@ describe("WorkOrderQueue (#917)", () => {
       parseWorkOrdersArgs(["orders", "complete", handed.next.orderId, "--agent", "finn", "--pr", "99", "--head", HEAD1, "--json"]),
     );
     expect((JSON.parse(doneOut) as { order: { state: string } }).order.state).toBe("done");
+  });
+
+  test("enforces handoff chain depth cap, tracks parentOrderId, and supports legacy schema upgrades", () => {
+    let cur = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 44, assignee: "finn" }).order;
+    expect(cur.parentOrderId).toBeNull();
+    expect(queue.handoffDepth(cur.orderId)).toBe(0);
+
+    for (let step = 1; step <= DEFAULT_MAX_HANDOFF_DEPTH; step++) {
+      const claimed = queue.pullAndClaim("finn");
+      expect(claimed?.orderId).toBe(cur.orderId);
+      expect(claimed?.claimedAt).not.toBeNull();
+      const res = queue.handoff(cur.orderId, "finn", `step ${step}`);
+      expect(res.ok).toBe(true);
+      if (!res.ok) throw new Error("expected ok");
+      expect(res.next.parentOrderId).toBe(cur.orderId);
+      expect(queue.handoffDepth(res.next.orderId)).toBe(step);
+      cur = res.next;
+    }
+
+    // Attempt past DEFAULT_MAX_HANDOFF_DEPTH must drop the order and refuse to spawn another child.
+    queue.claim(cur.orderId, "finn");
+    const capped = queue.handoff(cur.orderId, "finn", "still unfinished");
+    expect(capped.ok).toBe(false);
+    if (!capped.ok) {
+      expect(capped.reason).toBe("depth-cap-reached");
+      expect(capped.order?.state).toBe("dropped");
+      expect(capped.order?.handoffNote).toContain("depth cap");
+    }
+    expect(queue.pullAndClaim("finn")).toBeNull();
+
+    // CLI honors --max-depth and exits cleanly with depth-cap JSON output.
+    const root2 = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 45, assignee: "finn" }).order;
+    queue.claim(root2.orderId, "finn");
+    const firstOut = JSON.parse(runWorkOrdersCommand(
+      queue,
+      parseWorkOrdersArgs(["orders", "handoff", root2.orderId, "--agent", "finn", "--note", "p1", "--max-depth", "1", "--json"]),
+    )) as { next: { orderId: string } };
+    queue.claim(firstOut.next.orderId, "finn");
+    const capOut = JSON.parse(runWorkOrdersCommand(
+      queue,
+      parseWorkOrdersArgs(["orders", "handoff", firstOut.next.orderId, "--agent", "finn", "--note", "p2", "--max-depth", "1", "--json"]),
+    )) as { capReached: boolean; order: { state: string } };
+    expect(capOut.capReached).toBe(true);
+    expect(capOut.order.state).toBe("dropped");
+
+    // Existing Slice 1/2 work_orders table missing Slice 3 columns upgrades cleanly.
+    const legacyDb = new Database(":memory:");
+    legacyDb.run(`
+      CREATE TABLE work_orders (
+        order_id TEXT PRIMARY KEY,
+        unique_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        issue INTEGER,
+        pr_number INTEGER,
+        pr_head TEXT,
+        review_round INTEGER NOT NULL DEFAULT 0,
+        assignee TEXT,
+        priority INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL,
+        handoff_note TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    const upgraded = WorkOrderQueue.fromDatabase(legacyDb);
+    const created = upgraded.enqueue({ kind: "implement", repo: "org/repo", issue: 46, assignee: "finn" }).order;
+    expect(created.claimReclaims).toBe(0);
+    expect(created.parentOrderId).toBeNull();
+    legacyDb.close();
+  });
+
+  test("releaseStaleClaim requeues once on first timeout and drops on second timeout", () => {
+    const ord = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 50, assignee: "finn" }).order;
+    const claimed = queue.pullAndClaim("finn")!;
+    expect(claimed.claimedAt).not.toBeNull();
+
+    const first = queue.releaseStaleClaim(ord.orderId, "session limit expired");
+    expect(first.ok).toBe(true);
+    if (first.ok) {
+      expect(first.action).toBe("requeued");
+      expect(first.order.state).toBe("open");
+      expect(first.order.assignee).toBe("finn");
+      expect(first.order.claimedAt).toBeNull();
+      expect(first.order.claimReclaims).toBe(1);
+    }
+
+    const reclaimed = queue.pullAndClaim("finn")!;
+    expect(reclaimed.orderId).toBe(ord.orderId);
+    const second = queue.releaseStaleClaim(ord.orderId, "session limit expired again");
+    expect(second.ok).toBe(true);
+    if (second.ok) {
+      expect(second.action).toBe("dropped");
+      expect(second.order.state).toBe("dropped");
+      expect(second.order.handoffNote).toContain("dropped:");
+    }
   });
 });

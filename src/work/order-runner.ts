@@ -1,0 +1,304 @@
+/**
+ * Pull-based work order execution runner for ANIMA (#917).
+ *
+ * Implements the agent order loop without in-place resumption or supervisor state machines:
+ * 1. Pull and atomically claim the next open order (`queue.pullAndClaim(agent)`).
+ * 2. Provision a lightweight shared-store worktree (`prepareOrderWorkspace`).
+ * 3. Run one bounded session in that worktree.
+ * 4. Apply deterministic host settlement:
+ *    - Completed + verified -> cleanup workspace and mark `done`.
+ *    - Unfinished/limit -> run optional host checkpoint commit, compose bounded handoff note,
+ *      atomically drop the claimed order and enqueue a child continuation order (stopping at
+ *      `maxHandoffDepth`), and clean/archive the finished worktree.
+ *    - Hard failure -> drop the order with failure context and clean/archive safely.
+ */
+
+import { rmSync } from "node:fs";
+import { DEFAULT_MAX_HANDOFF_DEPTH, type WorkOrder, type WorkOrderQueue } from "./order-queue";
+import {
+  cleanupFinishedOrderWorktrees,
+  orderWorktreeRoot,
+  prepareOrderWorkspace,
+  type CleanupWorktreesResult,
+  type OrderWorkspace,
+} from "./order-workspace";
+import { HANDOFF_MAX_CHARS } from "./work-order";
+
+export interface OrderExecutionContext {
+  title?: string;
+  body?: string;
+  feedback?: string;
+  branch?: string;
+  base?: string;
+}
+
+export type OrderSessionOutcome =
+  | { status: "done"; prNumber?: number; prHead?: string }
+  | { status: "limit"; agentNote?: string; reason?: string }
+  | { status: "error"; reason: string };
+
+export interface OrderCheckpointResult {
+  committed: boolean;
+  sha?: string;
+  changedFiles?: string[];
+}
+
+export type RunNextWorkOrderResult =
+  | { status: "empty" }
+  | { status: "completed"; order: WorkOrder; cleanup?: CleanupWorktreesResult }
+  | { status: "handed-off"; previous: WorkOrder; next: WorkOrder; cleanup?: CleanupWorktreesResult }
+  | { status: "dropped"; order: WorkOrder; reason: string; capReached?: boolean; cleanup?: CleanupWorktreesResult };
+
+export interface RunNextWorkOrderDeps {
+  agent: string;
+  queue: WorkOrderQueue;
+  workRootBase: string;
+  resolveRepoSource: (repo: string) => string;
+  baseBranch?: string;
+  sharedNodeModulesDir?: string;
+  maxHandoffDepth?: number;
+  resolveContext?: (order: WorkOrder) => Promise<OrderExecutionContext> | OrderExecutionContext;
+  runSession: (input: {
+    order: WorkOrder;
+    workspace: OrderWorkspace;
+    context: OrderExecutionContext;
+  }) => Promise<OrderSessionOutcome>;
+  verifyDone?: (input: {
+    order: WorkOrder;
+    workspace: OrderWorkspace;
+    outcome: Extract<OrderSessionOutcome, { status: "done" }>;
+  }) => Promise<{ ok: true; prNumber?: number; prHead?: string } | { ok: false; reason: string }>;
+  checkpointCommit?: (input: {
+    order: WorkOrder;
+    workspace: OrderWorkspace;
+  }) => Promise<OrderCheckpointResult>;
+  cleanupOnFinish?: boolean;
+  archiveUnpushed?: boolean;
+  forceCleanupOnDrop?: boolean;
+  /** Interval for refreshing `claimed_at` while a session runs (defaults to 30s; <= 0 disables). */
+  claimHeartbeatMs?: number;
+  log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
+}
+
+/**
+ * Resolves the feature branch name for an order.
+ * For `implement` handoff chains, derives the branch from the chain's root order so continuations
+ * check out the parent's branch automatically even without explicit context overrides.
+ */
+export function resolveOrderBranch(
+  order: WorkOrder,
+  explicitBranch?: string,
+  queue?: Pick<WorkOrderQueue, "rootOrder">,
+): string {
+  const custom = explicitBranch?.trim();
+  if (custom) return custom;
+  if (order.kind === "implement") {
+    const root = queue?.rootOrder(order.orderId) ?? order;
+    const cleanAgent = (root.assignee ?? order.assignee ?? "work").toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+    return `${cleanAgent}/${root.issue ?? order.issue}-${root.orderId}`;
+  }
+  throw new Error(`${order.kind} order ${order.orderId} requires an explicit PR branch in execution context`);
+}
+
+/**
+ * Builds a bounded handoff note combining host-verified facts (`reason`, `headSha`,
+ * `changedFiles`) with any trailing summary emitted by the agent.
+ */
+export function buildOrderHandoffNote(input: {
+  reason: string;
+  agentNote?: string | null;
+  headSha?: string | null;
+  changedFiles?: readonly string[];
+  maxChars?: number;
+}): string {
+  const cap = Math.max(128, Math.min(HANDOFF_MAX_CHARS, input.maxChars ?? HANDOFF_MAX_CHARS));
+  const facts: string[] = [`stop=${input.reason.trim() || "limit"}`];
+  if (input.headSha) facts.push(`head=${input.headSha.trim()}`);
+  if (input.changedFiles && input.changedFiles.length > 0) {
+    const sample = input.changedFiles.slice(0, 8).join(", ");
+    const suffix = input.changedFiles.length > 8 ? ` (+${input.changedFiles.length - 8} more)` : "";
+    facts.push(`files=[${sample}${suffix}]`);
+  }
+  const header = `[host] ${facts.join(" ")}`;
+  const rawAgentNote = input.agentNote?.trim() ?? "";
+  if (!rawAgentNote) return header.slice(0, cap);
+
+  const separator = "\n";
+  const remaining = cap - header.length - separator.length;
+  if (remaining <= 0) return header.slice(0, cap);
+  const clippedAgent =
+    rawAgentNote.length > remaining ? `${rawAgentNote.slice(0, Math.max(0, remaining - 3))}...` : rawAgentNote;
+  return `${header}${separator}${clippedAgent}`;
+}
+
+function runOrderCleanup(
+  deps: Pick<RunNextWorkOrderDeps, "queue" | "workRootBase" | "baseBranch" | "archiveUnpushed">,
+  force = false,
+): CleanupWorktreesResult {
+  return cleanupFinishedOrderWorktrees({
+    queue: deps.queue,
+    workRootBase: deps.workRootBase,
+    baseBranch: deps.baseBranch,
+    archiveUnpushed: deps.archiveUnpushed !== false,
+    force,
+  });
+}
+
+/**
+ * Pulls, claims, and executes at most one open work order assigned to or available for `deps.agent`.
+ * Unfinished attempts never resume in place: they become fresh child orders carrying a handoff note.
+ */
+export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextWorkOrderResult> {
+  const order = deps.queue.pullAndClaim(deps.agent);
+  if (!order) return { status: "empty" };
+
+  let workspace: OrderWorkspace | null = null;
+  let context: OrderExecutionContext = {};
+  try {
+    context = deps.resolveContext ? await deps.resolveContext(order) : {};
+    const branch = resolveOrderBranch(order, context.branch, deps.queue);
+    workspace = prepareOrderWorkspace({
+      workRootBase: deps.workRootBase,
+      orderId: order.orderId,
+      repo: order.repo,
+      source: deps.resolveRepoSource(order.repo),
+      branch,
+      base: context.base ?? deps.baseBranch,
+      resumeBranch: order.kind === "resolve-review",
+      sharedNodeModulesDir: deps.sharedNodeModulesDir,
+    });
+    deps.queue.renewClaim(order.orderId, deps.agent);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const dropped = deps.queue.drop(order.orderId, `dropped: workspace preparation failed: ${reason}`);
+    const cleanup =
+      deps.cleanupOnFinish !== false
+        ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop))
+        : undefined;
+    if (deps.cleanupOnFinish !== false) {
+      rmSync(orderWorktreeRoot(deps.workRootBase, order.orderId), { recursive: true, force: true });
+    }
+    deps.log?.("error", "work order preparation failed", { orderId: order.orderId, error: reason });
+    return {
+      status: "dropped",
+      order: dropped.ok ? (dropped.order ?? order) : order,
+      reason,
+      ...(cleanup ? { cleanup } : {}),
+    };
+  }
+
+  const heartbeatMs = deps.claimHeartbeatMs === undefined ? 30_000 : deps.claimHeartbeatMs;
+  const heartbeatTimer = heartbeatMs > 0
+    ? setInterval(() => {
+        try {
+          deps.queue.renewClaim(order.orderId, deps.agent);
+        } catch {
+          // Best-effort heartbeat; runner still settles cleanly if queue closed.
+        }
+      }, heartbeatMs)
+    : null;
+  try {
+    let outcome: OrderSessionOutcome;
+    try {
+      outcome = await deps.runSession({ order, workspace, context });
+    } catch (error) {
+      outcome = { status: "error", reason: error instanceof Error ? error.message : String(error) };
+    }
+
+    if (outcome.status === "done") {
+      let prNumber = outcome.prNumber;
+      let prHead = outcome.prHead;
+      if (deps.verifyDone) {
+        try {
+          const verified = await deps.verifyDone({ order, workspace, outcome });
+          if (!verified.ok) {
+            outcome = { status: "limit", reason: `done verification failed: ${verified.reason}` };
+          } else {
+            prNumber = verified.prNumber ?? prNumber;
+            prHead = verified.prHead ?? prHead;
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          outcome = { status: "limit", reason: `done verification threw: ${msg}` };
+        }
+      }
+      if (outcome.status === "done") {
+        const doneRes = deps.queue.complete(order.orderId, deps.agent, { prNumber, prHead });
+        const cleanup = deps.cleanupOnFinish !== false ? runOrderCleanup(deps, false) : undefined;
+        if (!doneRes.ok) {
+          return {
+            status: "dropped",
+            order: doneRes.order ?? order,
+            reason: `complete refused (${doneRes.reason})`,
+            ...(cleanup ? { cleanup } : {}),
+          };
+        }
+        deps.log?.("info", "work order completed", { orderId: order.orderId, agent: deps.agent, prNumber, prHead });
+        return { status: "completed", order: doneRes.order, ...(cleanup ? { cleanup } : {}) };
+      }
+    }
+
+    if (outcome.status === "limit") {
+      let checkpoint: OrderCheckpointResult = { committed: false };
+      let checkpointError: string | undefined;
+      if (deps.checkpointCommit) {
+        try {
+          checkpoint = await deps.checkpointCommit({ order, workspace });
+        } catch (error) {
+          checkpointError = error instanceof Error ? error.message : String(error);
+        }
+      }
+      const reasonParts = [outcome.reason?.trim() || "session limit reached"];
+      if (checkpointError) reasonParts.push(`checkpoint error: ${checkpointError}`);
+      const note = buildOrderHandoffNote({
+        reason: reasonParts.join("; "),
+        agentNote: outcome.agentNote,
+        headSha: checkpoint.sha,
+        changedFiles: checkpoint.changedFiles,
+      });
+      const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
+        maxDepth: deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH,
+      });
+      const cleanup =
+        deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+      if (!handed.ok) {
+        deps.log?.("error", "work order handoff stopped", {
+          orderId: order.orderId,
+          reason: handed.reason,
+          agent: deps.agent,
+        });
+        return {
+          status: "dropped",
+          order: handed.order ?? order,
+          reason: handed.reason,
+          capReached: handed.reason === "depth-cap-reached",
+          ...(cleanup ? { cleanup } : {}),
+        };
+      }
+      deps.log?.("info", "work order handed off", {
+        previousOrderId: handed.previous.orderId,
+        nextOrderId: handed.next.orderId,
+        agent: deps.agent,
+      });
+      return {
+        status: "handed-off",
+        previous: handed.previous,
+        next: handed.next,
+        ...(cleanup ? { cleanup } : {}),
+      };
+    }
+
+    const dropped = deps.queue.drop(order.orderId, `dropped: ${outcome.reason}`);
+    const cleanup =
+      deps.cleanupOnFinish !== false ? runOrderCleanup(deps, Boolean(deps.forceCleanupOnDrop)) : undefined;
+    deps.log?.("error", "work order dropped on failure", { orderId: order.orderId, reason: outcome.reason });
+    return {
+      status: "dropped",
+      order: dropped.ok ? (dropped.order ?? order) : order,
+      reason: outcome.reason,
+      ...(cleanup ? { cleanup } : {}),
+    };
+  } finally {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+  }
+}
