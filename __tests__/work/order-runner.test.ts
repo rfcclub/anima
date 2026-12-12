@@ -1,0 +1,225 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WorkOrderQueue } from "../../src/work/order-queue";
+import { buildOrderHandoffNote, runNextWorkOrder } from "../../src/work/order-runner";
+
+let dir: string;
+let originDir: string;
+let workRootBase: string;
+let queue: WorkOrderQueue;
+
+function gitIn(cwd: string, args: string[]): string {
+  const proc = Bun.spawnSync(["git", ...args], {
+    cwd,
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: dir,
+      GIT_AUTHOR_NAME: "Test Author",
+      GIT_AUTHOR_EMAIL: "test@example.invalid",
+      GIT_COMMITTER_NAME: "Test Author",
+      GIT_COMMITTER_EMAIL: "test@example.invalid",
+    },
+  });
+  if (proc.exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString()}`);
+  }
+  return proc.stdout.toString().trim();
+}
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "anima-order-runner-"));
+  originDir = join(dir, "origin.git");
+  const seedDir = join(dir, "seed");
+  workRootBase = join(dir, "work-root");
+  mkdirSync(seedDir, { recursive: true });
+  mkdirSync(workRootBase, { recursive: true });
+
+  gitIn(seedDir, ["init", "-b", "master"]);
+  writeFileSync(join(seedDir, "README.md"), "# Seed\n", "utf-8");
+  gitIn(seedDir, ["add", "README.md"]);
+  gitIn(seedDir, ["commit", "-m", "initial"]);
+  gitIn(dir, ["clone", "--bare", seedDir, originDir]);
+
+  queue = WorkOrderQueue.open(join(dir, "work.db"));
+});
+
+afterEach(() => {
+  queue.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("order-runner (#917)", () => {
+  test("returns empty when no pullable orders exist", async () => {
+    const res = await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runSession: async () => ({ status: "done" }),
+    });
+    expect(res).toEqual({ status: "empty" });
+  });
+
+  test("executes an implement order, verifies PR completion, marks done, and cleans worktree", async () => {
+    const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 11, assignee: "finn" }).order;
+    const res = await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runSession: async ({ workspace }) => {
+        writeFileSync(join(workspace.tree, "FEATURE.txt"), "done\n", "utf-8");
+        gitIn(workspace.tree, ["add", "FEATURE.txt"]);
+        gitIn(workspace.tree, ["commit", "-m", "feat: add feature"]);
+        gitIn(workspace.tree, ["push", "origin", workspace.branch]);
+        const head = gitIn(workspace.tree, ["rev-parse", "HEAD"]);
+        return { status: "done", prNumber: 901, prHead: head };
+      },
+      verifyDone: async ({ outcome }) => ({ ok: true, prNumber: outcome.prNumber, prHead: outcome.prHead }),
+    });
+
+    expect(res.status).toBe("completed");
+    if (res.status === "completed") {
+      expect(res.order.orderId).toBe(ord.orderId);
+      expect(res.order.state).toBe("done");
+      expect(res.order.doneAt).not.toBeNull();
+      expect(res.order.prNumber).toBe(901);
+      expect(res.cleanup?.removed).toEqual([ord.orderId]);
+      expect(existsSync(join(workRootBase, "orders", ord.orderId))).toBe(false);
+    }
+  });
+
+  test("turns limit stop into child handoff order with bounded host note, archives commits, and respects depth cap", async () => {
+    const first = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 22, assignee: "finn" }).order;
+    let firstBranch = "";
+
+    const attempt1 = await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      maxHandoffDepth: 1,
+      runSession: async ({ workspace }) => {
+        firstBranch = workspace.branch;
+        writeFileSync(join(workspace.tree, "PART1.txt"), "step 1\n", "utf-8");
+        gitIn(workspace.tree, ["add", "PART1.txt"]);
+        return { status: "limit", agentNote: "Implemented part 1; remaining: wire part 2", reason: "max_reached" };
+      },
+      checkpointCommit: async ({ workspace }) => {
+        gitIn(workspace.tree, ["commit", "-m", "wip: part 1"]);
+        return { committed: true, sha: gitIn(workspace.tree, ["rev-parse", "HEAD"]), changedFiles: ["PART1.txt"] };
+      },
+    });
+
+    expect(attempt1.status).toBe("handed-off");
+    if (attempt1.status !== "handed-off") throw new Error("expected handed-off");
+    expect(attempt1.previous.state).toBe("dropped");
+    expect(attempt1.next.parentOrderId).toBe(first.orderId);
+    expect(attempt1.next.handoffNote).toContain("[host] stop=max_reached");
+    expect(attempt1.next.handoffNote).toContain("files=[PART1.txt]");
+    expect(attempt1.cleanup?.archived).toEqual([`${first.orderId}->archive/order-${first.orderId}`]);
+    expect(existsSync(join(workRootBase, "orders", first.orderId))).toBe(false);
+
+    // Continuation run reads prior handoff note and hits depth cap if it limits again.
+    let seenHandoff: string | null = null;
+    const attempt2 = await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      maxHandoffDepth: 1,
+      resolveContext: () => ({ branch: firstBranch }),
+      runSession: async ({ order }) => {
+        seenHandoff = order.handoffNote;
+        return { status: "limit", agentNote: "Still hit deadline", reason: "deadline" };
+      },
+    });
+    expect(seenHandoff).toContain("Implemented part 1");
+    expect(attempt2.status).toBe("dropped");
+    if (attempt2.status === "dropped") {
+      expect(attempt2.capReached).toBe(true);
+      expect(attempt2.order.state).toBe("dropped");
+    }
+    expect(queue.pullAndClaim("finn")).toBeNull();
+  });
+
+  test("resumes existing PR branch for resolve-review and keeps unverified done outcomes in handoff", async () => {
+    const seedClone = join(dir, "pr-seed");
+    gitIn(dir, ["clone", originDir, seedClone]);
+    gitIn(seedClone, ["checkout", "-b", "finn/pr-77"]);
+    writeFileSync(join(seedClone, "CODE.ts"), "export const v = 1;\n", "utf-8");
+    gitIn(seedClone, ["add", "CODE.ts"]);
+    gitIn(seedClone, ["commit", "-m", "initial pr"]);
+    gitIn(seedClone, ["push", "origin", "finn/pr-77"]);
+    const prHead = gitIn(seedClone, ["rev-parse", "HEAD"]);
+
+    queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 77, prHead, assignee: "finn" });
+
+    // Done with failing verification must fall back to handoff instead of marking done falsely.
+    const unverified = await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      resolveContext: () => ({ branch: "finn/pr-77" }),
+      runSession: async () => ({ status: "done" }),
+      verifyDone: async () => ({ ok: false, reason: "no new head pushed" }),
+    });
+    expect(unverified.status).toBe("handed-off");
+
+    // Second attempt actually edits CODE.ts and pushes new head -> completes cleanly.
+    const completed = await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      resolveContext: () => ({ branch: "finn/pr-77" }),
+      runSession: async ({ workspace }) => {
+        expect(readFileSync(join(workspace.tree, "CODE.ts"), "utf-8")).toContain("v = 1");
+        writeFileSync(join(workspace.tree, "CODE.ts"), "export const v = 2;\n", "utf-8");
+        gitIn(workspace.tree, ["add", "CODE.ts"]);
+        gitIn(workspace.tree, ["commit", "-m", "fix: bump v = 2"]);
+        gitIn(workspace.tree, ["push", "origin", "finn/pr-77"]);
+        return { status: "done", prNumber: 77, prHead: gitIn(workspace.tree, ["rev-parse", "HEAD"]) };
+      },
+      verifyDone: async ({ outcome }) => ({ ok: true, prNumber: outcome.prNumber, prHead: outcome.prHead }),
+    });
+    expect(completed.status).toBe("completed");
+  });
+
+  test("buildOrderHandoffNote bounds oversized notes safely within HANDOFF_MAX_CHARS", () => {
+    const big = "x".repeat(500);
+    const note = buildOrderHandoffNote({
+      reason: "deadline",
+      headSha: "c".repeat(40),
+      changedFiles: ["a.ts", "b.ts"],
+      agentNote: big,
+      maxChars: 160,
+    });
+    expect(note.length).toBeLessThanOrEqual(160);
+    expect(note).toContain("[host] stop=deadline");
+    expect(note.endsWith("...")).toBe(true);
+  });
+
+  test("hard session error drops order cleanly and leaves no stale workspace behind", async () => {
+    const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 33, assignee: "finn" }).order;
+    const res = await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runSession: async () => {
+        throw new Error("provider returned 503");
+      },
+    });
+    expect(res.status).toBe("dropped");
+    if (res.status === "dropped") {
+      expect(res.order.orderId).toBe(ord.orderId);
+      expect(res.order.state).toBe("dropped");
+      expect(res.reason).toContain("503");
+      expect(existsSync(join(workRootBase, "orders", ord.orderId))).toBe(false);
+    }
+  });
+});

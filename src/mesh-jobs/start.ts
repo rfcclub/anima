@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { MeshJobsClient } from "./client";
 import { loadMeshJobsConfig } from "./config";
@@ -248,7 +249,9 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           const { WorkOrderQueue } = await import("../work/order-queue");
           const { ghOrderScannerGitHub } = await import("../work/gh-adapter");
           const { startWorkOrderScanner } = await import("../work/order-scanner");
+          const { startWorkOrderBackops } = await import("../work/order-workspace");
           const { authorActorsByAgent } = await import("../work/evidence");
+          const { DEFAULT_CAPS } = await import("../work/config");
           const orderQueue = WorkOrderQueue.open();
           const actors = authorActorsByAgent(work);
           const actorToAgent: Record<string, string> = {};
@@ -259,6 +262,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             work.author,
             ...(work.extraAuthors ?? []).map((extra) => extra.agent),
           ]);
+          const workRootBase = process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
           const stopScan = startWorkOrderScanner({
             queue: orderQueue,
             github: ghOrderScannerGitHub(spawnGh(), {
@@ -271,10 +275,18 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             repos: pipelineConfig.repos,
             knownAgents,
             actorToAgent,
+            staleClaimTimeoutMs: work.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs,
+            log,
+          });
+          const stopBackops = startWorkOrderBackops({
+            queue: orderQueue,
+            workRootBase,
+            baseBranch: work.base,
+            runOnStart: false,
             log,
           });
           stopOrderScanner = () => {
-            void stopScan().finally(() => {
+            void Promise.all([stopScan(), stopBackops()]).finally(() => {
               orderQueue.close();
             });
           };

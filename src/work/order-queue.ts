@@ -16,6 +16,9 @@ import { HANDOFF_MAX_CHARS } from "./work-order";
 export type WorkOrderKind = "implement" | "resolve-review" | "review";
 export type WorkOrderState = "open" | "claimed" | "done" | "dropped";
 
+/** Default maximum handoff chain length before an unfinished order stops churning (#917). */
+export const DEFAULT_MAX_HANDOFF_DEPTH = 5;
+
 export interface WorkOrder {
   orderId: string;
   uniqueKey: string;
@@ -29,6 +32,10 @@ export interface WorkOrder {
   priority: number;
   state: WorkOrderState;
   handoffNote: string | null;
+  parentOrderId: string | null;
+  claimedAt: string | null;
+  doneAt: string | null;
+  claimReclaims: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -60,7 +67,11 @@ export type CompleteWorkOrderResult =
 
 export type HandoffWorkOrderResult =
   | { ok: true; previous: WorkOrder; next: WorkOrder }
-  | { ok: false; reason: "not-found" | "not-claimed" | "wrong-assignee"; order?: WorkOrder };
+  | { ok: false; reason: "not-found" | "not-claimed" | "wrong-assignee" | "depth-cap-reached"; order?: WorkOrder };
+
+export type ReleaseStaleClaimResult =
+  | { ok: true; action: "requeued" | "dropped"; order: WorkOrder }
+  | { ok: false; reason: "not-found" | "not-claimed"; order?: WorkOrder };
 
 export type DropWorkOrderResult =
   | { ok: true; order: WorkOrder }
@@ -224,6 +235,10 @@ function toWorkOrder(r: Row): WorkOrder {
     priority: r.priority as number,
     state: r.state as WorkOrderState,
     handoffNote: (r.handoff_note as string | null) ?? null,
+    parentOrderId: (r.parent_order_id as string | null) ?? null,
+    claimedAt: (r.claimed_at as string | null) ?? null,
+    doneAt: (r.done_at as string | null) ?? null,
+    claimReclaims: (r.claim_reclaims as number | undefined) ?? 0,
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string,
   };
@@ -245,10 +260,22 @@ export function ensureWorkOrdersSchema(db: Database): void {
       priority INTEGER NOT NULL DEFAULT 0,
       state TEXT NOT NULL,
       handoff_note TEXT,
+      parent_order_id TEXT,
+      claimed_at TEXT,
+      done_at TEXT,
+      claim_reclaims INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )
   `);
+  // Idempotently evolve existing Slice 1/2 work_orders tables with Slice 3 columns.
+  const cols = new Set(
+    (db.query("PRAGMA table_info(work_orders)").all() as Array<{ name: string }>).map((c) => c.name),
+  );
+  if (!cols.has("parent_order_id")) db.run("ALTER TABLE work_orders ADD COLUMN parent_order_id TEXT");
+  if (!cols.has("claimed_at")) db.run("ALTER TABLE work_orders ADD COLUMN claimed_at TEXT");
+  if (!cols.has("done_at")) db.run("ALTER TABLE work_orders ADD COLUMN done_at TEXT");
+  if (!cols.has("claim_reclaims")) db.run("ALTER TABLE work_orders ADD COLUMN claim_reclaims INTEGER NOT NULL DEFAULT 0");
   // Enforce uniqueness only on active ('open' | 'claimed') orders so dropped/done orders
   // do not permanently wedge re-creation when an issue or PR later still needs work.
   db.run(
@@ -402,11 +429,12 @@ export class WorkOrderQueue {
       if (existing.assignee !== null && existing.assignee.toLowerCase() !== claimant.toLowerCase()) {
         return { ok: false, reason: "assigned-to-other", order: existing };
       }
+      const ts = this.stamp();
       const res = this.db.run(
         `UPDATE work_orders
-         SET state = 'claimed', assignee = ?, updated_at = ?
+         SET state = 'claimed', assignee = ?, claimed_at = ?, updated_at = ?
          WHERE order_id = ? AND state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?))`,
-        [claimant, this.stamp(), orderId, claimant],
+        [claimant, ts, ts, orderId, claimant],
       );
       if (res.changes === 0) {
         const latest = this.get(orderId);
@@ -440,11 +468,12 @@ export class WorkOrderQueue {
         .get(claimant, claimant) as Row | null;
       if (!candidate) return null;
       const orderId = candidate.order_id as string;
+      const pullTs = this.stamp();
       const res = this.db.run(
         `UPDATE work_orders
-         SET state = 'claimed', assignee = ?, updated_at = ?
+         SET state = 'claimed', assignee = ?, claimed_at = ?, updated_at = ?
          WHERE order_id = ? AND state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?))`,
-        [claimant, this.stamp(), orderId, claimant],
+        [claimant, pullTs, pullTs, orderId, claimant],
       );
       return res.changes > 0 ? this.get(orderId) : null;
     }).immediate();
@@ -466,32 +495,52 @@ export class WorkOrderQueue {
       if (!existing.assignee || existing.assignee.toLowerCase() !== actor.toLowerCase()) {
         return { ok: false, reason: "wrong-assignee", order: existing };
       }
+      const ts = this.stamp();
       this.db.run(
         `UPDATE work_orders
          SET state = 'done',
              pr_number = COALESCE(?, pr_number),
              pr_head = COALESCE(?, pr_head),
+             done_at = ?,
              updated_at = ?
          WHERE order_id = ? AND state = 'claimed'`,
-        [prNumber ?? null, prHead ?? null, this.stamp(), orderId],
+        [prNumber ?? null, prHead ?? null, ts, ts, orderId],
       );
       return { ok: true, order: this.get(orderId)! };
     }).immediate();
   }
 
+  /** Counts ancestor handoffs via `parent_order_id` (`0` for root orders). */
+  handoffDepth(orderId: string): number {
+    const visited = new Set<string>();
+    let current = this.get(orderId);
+    let depth = 0;
+    while (current?.parentOrderId && !visited.has(current.orderId)) {
+      visited.add(current.orderId);
+      depth += 1;
+      current = this.get(current.parentOrderId);
+    }
+    return depth;
+  }
+
   /**
    * Drop an unfinished claimed order and atomically create a fresh `open` continuation order
    * carrying the handoff note (#917: stopped attempts never resume in place).
-   * Defaults `nextAssignee` to the handing-off agent; passing `null` releases to unassigned.
+   * Defaults `nextAssignee` to the handing-off agent and caps handoff chains at `maxDepth`
+   * (`DEFAULT_MAX_HANDOFF_DEPTH = 5`), dropping without a continuation order once the cap is reached.
    */
   handoff(
     orderId: string,
     agent: string,
     note: string,
-    opts: { nextAssignee?: string | null } = {},
+    opts: { nextAssignee?: string | null; maxDepth?: number } = {},
   ): HandoffWorkOrderResult {
     const actor = normalizeRequiredAgent(agent);
     const nextAssignee = opts.nextAssignee === undefined ? actor : normalizeOptionalAssignee(opts.nextAssignee);
+    const maxDepth = opts.maxDepth ?? DEFAULT_MAX_HANDOFF_DEPTH;
+    if (maxDepth !== Infinity && (!Number.isSafeInteger(maxDepth) || maxDepth < 1)) {
+      throw new RangeError("maxDepth must be a positive integer or Infinity");
+    }
     const cleanNote = normalizeOptionalHandoff(note);
     if (!cleanNote) throw new RangeError("handoff note must be non-empty");
     return this.db.transaction((): HandoffWorkOrderResult => {
@@ -502,6 +551,17 @@ export class WorkOrderQueue {
         return { ok: false, reason: "wrong-assignee", order: existing };
       }
       const ts = this.stamp();
+      if (this.handoffDepth(existing.orderId) >= maxDepth) {
+        const cappedNote =
+          normalizeOptionalHandoff(`dropped: handoff depth cap (${maxDepth}) reached: ${cleanNote}`) ?? cleanNote;
+        this.db.run(
+          `UPDATE work_orders
+           SET state = 'dropped', handoff_note = ?, updated_at = ?
+           WHERE order_id = ? AND state = 'claimed'`,
+          [cappedNote, ts, orderId],
+        );
+        return { ok: false, reason: "depth-cap-reached", order: this.get(orderId)! };
+      }
       this.db.run(
         `UPDATE work_orders
          SET state = 'dropped', handoff_note = ?, updated_at = ?
@@ -538,14 +598,51 @@ export class WorkOrderQueue {
       this.db.run(
         `INSERT INTO work_orders (
           order_id, unique_key, kind, repo, issue, pr_number, pr_head,
-          review_round, assignee, priority, state, handoff_note, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
+          review_round, assignee, priority, state, handoff_note, parent_order_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
         [
           nextId, nextKey, existing.kind, existing.repo, existing.issue, existing.prNumber,
-          existing.prHead, nextRound, nextAssignee, existing.priority, cleanNote, ts, ts,
+          existing.prHead, nextRound, nextAssignee, existing.priority, cleanNote, existing.orderId, ts, ts,
         ],
       );
       return { ok: true, previous: this.get(orderId)!, next: this.get(nextId)! };
+    }).immediate();
+  }
+
+  /**
+   * Release a stale claimed order back to `open` (preserving assignee) on its first timeout,
+   * or drop it if it has already timed out once (#917).
+   */
+  releaseStaleClaim(orderId: string, reason = "stale claim timed out"): ReleaseStaleClaimResult {
+    const cleanReason = normalizeOptionalHandoff(reason) ?? "stale claim timed out";
+    return this.db.transaction((): ReleaseStaleClaimResult => {
+      const existing = this.get(orderId);
+      if (!existing) return { ok: false, reason: "not-found" };
+      if (existing.state !== "claimed") return { ok: false, reason: "not-claimed", order: existing };
+      const ts = this.stamp();
+      if (existing.claimReclaims === 0) {
+        this.db.run(
+          `UPDATE work_orders
+           SET state = 'open',
+               claimed_at = NULL,
+               claim_reclaims = claim_reclaims + 1,
+               handoff_note = COALESCE(handoff_note, ?),
+               updated_at = ?
+           WHERE order_id = ? AND state = 'claimed'`,
+          [cleanReason, ts, orderId],
+        );
+        return { ok: true, action: "requeued", order: this.get(orderId)! };
+      }
+      const dropNote = normalizeOptionalHandoff(`dropped: ${cleanReason}`) ?? cleanReason;
+      this.db.run(
+        `UPDATE work_orders
+         SET state = 'dropped',
+             handoff_note = ?,
+             updated_at = ?
+         WHERE order_id = ? AND state = 'claimed'`,
+        [dropNote, ts, orderId],
+      );
+      return { ok: true, action: "dropped", order: this.get(orderId)! };
     }).immediate();
   }
 
