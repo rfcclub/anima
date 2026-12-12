@@ -1,0 +1,180 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WorkOrderQueue, orderUniqueKey } from "../../src/work/order-queue";
+import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-cli";
+import { WorkStore } from "../../src/work/store";
+
+const HEAD1 = "a".repeat(40);
+const HEAD2 = "b".repeat(40);
+
+let dir: string;
+let dbPath: string;
+let clock: number;
+let queue: WorkOrderQueue;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "anima-order-queue-"));
+  dbPath = join(dir, "work.db");
+  clock = 1_700_000_000_000;
+  queue = WorkOrderQueue.open(dbPath, { now: () => ++clock });
+});
+
+afterEach(() => {
+  queue.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("WorkOrderQueue (#917)", () => {
+  test("WorkStore.migrate() creates work_orders table cleanly in the ANIMA work DB", () => {
+    const storePath = join(dir, "store-work.db");
+    const store = WorkStore.open(storePath);
+    store.close();
+    const reopened = WorkOrderQueue.open(storePath);
+    const res = reopened.enqueue({ kind: "implement", repo: "org/repo", issue: 42, assignee: "finn" });
+    expect(res.created).toBe(true);
+    expect(reopened.list({ assignee: "finn" })).toHaveLength(1);
+    reopened.close();
+  });
+
+  test("orderUniqueKey enforces unique key per (kind, issue/PR, head, round) and prevents duplicates", () => {
+    const k1 = orderUniqueKey({ kind: "implement", repo: "Org/Repo", issue: 7 });
+    const k2 = orderUniqueKey({ kind: "implement", repo: "org/repo", issue: 7, reviewRound: 0 });
+    expect(k1).toBe(k2);
+
+    const first = queue.enqueue({ kind: "implement", repo: "Org/Repo", issue: 7, assignee: "finn", priority: 5 });
+    const dup = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 7, assignee: "cleo", priority: 99 });
+    expect(first.created).toBe(true);
+    expect(dup.created).toBe(false);
+    expect(dup.order.orderId).toBe(first.order.orderId);
+    expect(dup.order.assignee).toBe("finn");
+
+    const rev1 = queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 12, prHead: HEAD1, reviewRound: 1, assignee: "finn" });
+    const rev1Dup = queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 12, prHead: HEAD1.toUpperCase(), reviewRound: 1, assignee: "finn" });
+    const rev2 = queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 12, prHead: HEAD1, reviewRound: 2, assignee: "finn" });
+    expect(rev1.created).toBe(true);
+    expect(rev1Dup.created).toBe(false);
+    expect(rev2.created).toBe(true);
+  });
+
+  test("pullAndClaim queries assignee orders highest-priority first, FIFO on ties, and claims atomically", () => {
+    queue.enqueue({ kind: "implement", repo: "org/repo", issue: 1, assignee: "finn", priority: 10 });
+    queue.enqueue({ kind: "implement", repo: "org/repo", issue: 2, assignee: "finn", priority: 50 });
+    queue.enqueue({ kind: "implement", repo: "org/repo", issue: 3, assignee: "finn", priority: 50 });
+    queue.enqueue({ kind: "implement", repo: "org/repo", issue: 4, assignee: "cleo", priority: 100 });
+
+    const first = queue.pullAndClaim("finn");
+    expect(first?.issue).toBe(2);
+    expect(first?.state).toBe("claimed");
+
+    // Second worker reading the same order sees not-open and gets the next available one.
+    const second = queue.pullAndClaim("finn");
+    expect(second?.issue).toBe(3);
+
+    const third = queue.pullAndClaim("finn");
+    expect(third?.issue).toBe(1);
+
+    expect(queue.pullAndClaim("finn")).toBeNull();
+  });
+
+  test("claim refuses orders assigned to another agent and enforces single claimant", () => {
+    const assigned = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 9, assignee: "cleo" }).order;
+    const unassigned = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 10, assignee: null }).order;
+
+    const stolen = queue.claim(assigned.orderId, "finn");
+    expect(stolen.ok).toBe(false);
+    if (!stolen.ok) expect(stolen.reason).toBe("assigned-to-other");
+
+    // Racing claimants on an unassigned order: exactly one wins.
+    const q2 = WorkOrderQueue.open(dbPath, { now: () => ++clock });
+    try {
+      const r1 = queue.claim(unassigned.orderId, "finn");
+      const r2 = q2.claim(unassigned.orderId, "lena");
+      expect(r1.ok).toBe(true);
+      expect(r2.ok).toBe(false);
+      if (!r2.ok) expect(r2.reason).toBe("not-open");
+    } finally {
+      q2.close();
+    }
+  });
+
+  test("complete marks claimed implement/resolve-review orders done with PR metadata", () => {
+    const impl = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 15, assignee: "finn" }).order;
+    expect(queue.complete(impl.orderId, "finn").ok).toBe(false); // must be claimed first
+
+    queue.claim(impl.orderId, "finn");
+    const wrongActor = queue.complete(impl.orderId, "cleo", { prNumber: 88, prHead: HEAD1 });
+    expect(wrongActor.ok).toBe(false);
+    if (!wrongActor.ok) expect(wrongActor.reason).toBe("wrong-assignee");
+
+    const done = queue.complete(impl.orderId, "finn", { prNumber: 88, prHead: HEAD1 });
+    expect(done.ok).toBe(true);
+    if (done.ok) {
+      expect(done.order.state).toBe("done");
+      expect(done.order.prNumber).toBe(88);
+      expect(done.order.prHead).toBe(HEAD1);
+    }
+  });
+
+  test("handoff drops the unfinished order and atomically opens a continuation order carrying the note", () => {
+    const ord = queue.enqueue({
+      kind: "implement",
+      repo: "org/repo",
+      issue: 21,
+      assignee: "finn",
+      priority: 75,
+    }).order;
+    queue.claim(ord.orderId, "finn");
+
+    const handed = queue.handoff(ord.orderId, "finn", "Parsed config schema; left CLI flags for next attempt.");
+    expect(handed.ok).toBe(true);
+    if (handed.ok) {
+      expect(handed.previous.state).toBe("dropped");
+      expect(handed.previous.handoffNote).toBe("Parsed config schema; left CLI flags for next attempt.");
+      expect(handed.next.state).toBe("open");
+      expect(handed.next.assignee).toBe("finn");
+      expect(handed.next.priority).toBe(75);
+      expect(handed.next.reviewRound).toBe(1);
+      expect(handed.next.handoffNote).toBe("Parsed config schema; left CLI flags for next attempt.");
+      expect(handed.next.uniqueKey).not.toBe(handed.previous.uniqueKey);
+    }
+
+    // Continuation order can be pulled and handed off again safely.
+    const nextClaimed = queue.pullAndClaim("finn");
+    expect(nextClaimed?.orderId).toBe(handed.ok ? handed.next.orderId : "");
+    const secondHandoff = queue.handoff(nextClaimed!.orderId, "finn", "CLI flags done; run final test matrix.");
+    expect(secondHandoff.ok).toBe(true);
+    if (secondHandoff.ok) expect(secondHandoff.next.reviewRound).toBe(2);
+  });
+
+  test("validates inputs fail-closed", () => {
+    expect(() => queue.enqueue({ kind: "implement", repo: "bad-repo", issue: 1 })).toThrow();
+    expect(() => queue.enqueue({ kind: "implement", repo: "org/repo" })).toThrow();
+    expect(() => queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 5 })).toThrow();
+    expect(() => queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 5, prHead: HEAD2, assignee: "bad id!" })).toThrow();
+  });
+
+  test("order-cli parses and executes work orders subcommands", () => {
+    queue.enqueue({ kind: "implement", repo: "org/repo", issue: 31, assignee: "finn", priority: 20 });
+
+    const pulledOut = runWorkOrdersCommand(queue, parseWorkOrdersArgs(["orders", "pull", "--agent", "finn", "--json"]));
+    const pulled = JSON.parse(pulledOut) as { order: { orderId: string; state: string } };
+    expect(pulled.order.state).toBe("claimed");
+
+    const handoffOut = runWorkOrdersCommand(
+      queue,
+      parseWorkOrdersArgs(["orders", "handoff", pulled.order.orderId, "--agent", "finn", "--note", "Added parser", "--json"]),
+    );
+    const handed = JSON.parse(handoffOut) as { previous: { state: string }; next: { orderId: string; state: string } };
+    expect(handed.previous.state).toBe("dropped");
+    expect(handed.next.state).toBe("open");
+
+    runWorkOrdersCommand(queue, parseWorkOrdersArgs(["orders", "claim", handed.next.orderId, "--agent", "finn"]));
+    const doneOut = runWorkOrdersCommand(
+      queue,
+      parseWorkOrdersArgs(["orders", "complete", handed.next.orderId, "--agent", "finn", "--pr", "99", "--head", HEAD1, "--json"]),
+    );
+    expect((JSON.parse(doneOut) as { order: { state: string } }).order.state).toBe("done");
+  });
+});
