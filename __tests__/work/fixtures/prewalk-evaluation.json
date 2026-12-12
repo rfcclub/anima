@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "description": "Fixed fake-provider evaluation fixture for prewalk SC-4 paired comparison (baseline vs prewalk under identical limits).",
+  "tasks": [
+    {
+      "id": "explore-plan-write",
+      "kind": "start-work",
+      "issue": 27610,
+      "goal": "Read src/greet.ts, record an execution plan, and add src/farewell.ts exporting bye().",
+      "seed": {
+        "README.md": "app\n",
+        "src/greet.ts": "export const hi = () => \"hi\";\n"
+      },
+      "limits": {
+        "maxIterations": 8,
+        "deadlineMs": 30000
+      },
+      "expected": {
+        "files": {
+          "src/greet.ts": "export const hi = () => \"hi\";\n",
+          "src/farewell.ts": "export const bye = () => \"bye\";\n"
+        },
+        "prewalkEvents": ["prewalk-plan", "prewalk-swap", "prewalk-spend"],
+        "swapCount": 1
+      }
+    },
+    {
+      "id": "failed-mutation-recovery",
+      "kind": "start-work",
+      "issue": 27611,
+      "goal": "Update src/counter.ts so n equals 2; recover cleanly if an edit target mismatches.",
+      "seed": {
+        "src/counter.ts": "export const n = 1;\n"
+      },
+      "limits": {
+        "maxIterations": 8,
+        "deadlineMs": 30000
+      },
+      "expected": {
+        "files": {
+          "src/counter.ts": "export const n = 2;\n"
+        },
+        "prewalkEvents": ["prewalk-plan", "prewalk-swap", "prewalk-spend"],
+        "swapCount": 1
+      }
+    },
+    {
+      "id": "revise-on-executor",
+      "kind": "revise",
+      "issue": 27612,
+      "goal": "Revise src/check.ts according to review feedback.",
+      "feedback": "Handle null cleanly in src/check.ts.",
+      "seed": {
+        "src/check.ts": "export const ok = (x: unknown) => Boolean(x);\n"
+      },
+      "limits": {
+        "maxIterations": 6,
+        "deadlineMs": 30000
+      },
+      "expected": {
+        "files": {
+          "src/check.ts": "export const ok = (x: unknown) => x !== null && Boolean(x);\n"
+        },
+        "prewalkEvents": ["prewalk-revise-executor", "prewalk-spend"],
+        "swapCount": 0
+      }
+    }
+  ]
+}
