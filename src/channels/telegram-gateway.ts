@@ -2,7 +2,15 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { MemoryAdapter } from "../memory/adapter";
 import type { SessionStore } from "../memory/session-store";
 import type { ThreadStore } from "../memory/thread-store";
-import { TelegramSessionStore, type TelegramSessionOptions } from "./telegram-session";
+import { TelegramSessionStore, type TelegramSessionChannel, type TelegramSessionOptions } from "./telegram-session";
+import {
+  channelActionReceipt,
+  classifyIngress,
+  parseOwnerSenderIds,
+  type IngressContentOrigin,
+  type IngressTrustDecision,
+} from "./ingress-trust";
+import type { IngressEnvelope } from "./telegram-session";
 
 const TELEGRAM_API = "https://api.telegram.org";
 
@@ -25,6 +33,19 @@ export interface TelegramGatewayOptions {
   defaultAgent?: string;
   /** If non-empty, only process messages from these chat IDs. */
   allowedChatIds?: string[];
+  /**
+   * Owner allowlist of authenticated sender ids (trust mode). Defaults to
+   * ANIMA_TELEGRAM_OWNER_SENDER_IDS. Empty disables trust mode: every sender
+   * keeps the untrusted frame.
+   */
+  ownerSenderIds?: string[];
+  /**
+   * Test seam: the channel a meeting session talks to. Production leaves this unset and
+   * the session builds the real TelegramChannel.
+   */
+  sessionChannel?: TelegramSessionChannel;
+  /** Test seam: extra session options (lifecycle, channel). Production leaves this unset. */
+  sessionOptions?: Partial<TelegramSessionOptions>;
 }
 
 export type InlineKeyboard = Array<Array<{ text: string; callback_data: string }>>;
@@ -36,14 +57,33 @@ interface TelegramApiResponse {
   result?: { message_id?: number };
 }
 
+interface TelegramForwardOrigin {
+  type: "user" | "hidden_user" | "chat" | "channel";
+  sender_user?: { id: number };
+  sender_user_name?: string;
+  sender_chat?: { id: number };
+  chat?: { id: number };
+  title?: string;
+}
+
+interface TelegramMessage {
+  message_id: number;
+  from?: { id: number; first_name: string; username?: string };
+  chat: { id: number; type: string };
+  text?: string;
+  /** Bot API 7.0+: where forwarded content came from. */
+  forward_origin?: TelegramForwardOrigin;
+  /** Legacy forward fields still sent by older clients. */
+  forward_from?: { id: number };
+  forward_from_chat?: { id: number };
+  forward_sender_name?: string;
+  /** Bot API 7.0+: text the sender quoted in a reply. */
+  quote?: { text: string };
+}
+
 interface TelegramUpdate {
   update_id: number;
-  message?: {
-    message_id: number;
-    from?: { id: number; first_name: string; username?: string };
-    chat: { id: number; type: string };
-    text?: string;
-  };
+  message?: TelegramMessage;
   callback_query?: {
     id: string;
     from: { id: number; first_name: string; username?: string };
@@ -63,7 +103,7 @@ export class TelegramGateway {
   private readonly allowedChatIds: Set<string>;
   private readonly processedUpdateIds = new Set<number>();
   /** Per-chat message queue + active processor so users can send continuous messages while an agent thinks. */
-  private readonly chatQueues = new Map<string, Array<{ text: string; userId: string; replyTo?: number }>>();
+  private readonly chatQueues = new Map<string, Array<{ text: string; userId: string; replyTo?: number } & IngressEnvelope>>();
   private readonly chatProcessors = new Map<string, Promise<void>>();
   private pollingAbort?: AbortController;
   private lastUpdateId = 0;
@@ -83,6 +123,9 @@ export class TelegramGateway {
       log: this.log,
       onEnd: options.onEnd,
       defaultAgent: options.defaultAgent ?? Bun.env.ANIMA_DEFAULT_AGENT ?? "bruno",
+      ownerSenderIds: options.ownerSenderIds ?? parseOwnerSenderIds(Bun.env.ANIMA_TELEGRAM_OWNER_SENDER_IDS),
+      ...(options.sessionChannel ? { channel: options.sessionChannel } : {}),
+      ...options.sessionOptions,
     };
     this.sessionStore = new TelegramSessionStore(this.log);
   }
@@ -182,18 +225,30 @@ export class TelegramGateway {
     const text = msg.text;
     const messageId = msg.message_id;
 
-    // Return 200 immediately so Telegram doesn't retry — queue and process async
-    this.enqueueMessage(chatId, text, userId, messageId);
+    // Return 200 immediately so Telegram doesn't retry — queue and process async.
+    // Structured provenance (forward/quote) and the update id travel with the message
+    // so trust is decided from channel metadata, never from the body.
+    this.enqueueMessage(chatId, text, userId, messageId, {
+      messageId: String(messageId),
+      origin: telegramContentOrigin(msg),
+      updateId: body.update_id,
+    });
 
     return new Response("ok");
   }
 
   /** Enqueue a message for a chat and start a drainer if none is running. */
-  private enqueueMessage(chatId: string, text: string, userId: string, replyTo?: number): void {
+  private enqueueMessage(
+    chatId: string,
+    text: string,
+    userId: string,
+    replyTo?: number,
+    envelope: IngressEnvelope = {},
+  ): void {
     if (!this.chatQueues.has(chatId)) {
       this.chatQueues.set(chatId, []);
     }
-    this.chatQueues.get(chatId)!.push({ text, userId, replyTo });
+    this.chatQueues.get(chatId)!.push({ text, userId, replyTo, ...envelope });
 
     if (this.chatProcessors.has(chatId)) {
       return; // drainer already running, it will pick up the new item
@@ -214,7 +269,11 @@ export class TelegramGateway {
       const item = queue.shift()!;
       try {
         const session = this.sessionStore.getOrCreate(chatId, this.sessionOptions);
-        const result = await session.process(item.text, item.userId);
+        const result = await session.process(item.text, item.userId, {
+          messageId: item.messageId,
+          updateId: item.updateId,
+          origin: item.origin,
+        });
         if (result.reply) {
           await this.sendMessage(chatId, result.reply, { replyTo: item.replyTo, inlineKeyboard: result.inlineKeyboard });
         }
@@ -276,7 +335,11 @@ export class TelegramGateway {
               const replyTo = msg.message_id;
               // Queue message per chat so the poll loop is never blocked by a slow agent.
               // Messages in the same chat are processed sequentially to preserve order.
-              this.enqueueMessage(chatId, msg.text, userId, replyTo);
+              this.enqueueMessage(chatId, msg.text, userId, replyTo, {
+                messageId: String(msg.message_id),
+                origin: telegramContentOrigin(msg),
+                updateId: update.update_id,
+              });
             }
           }
         } catch (err) {
@@ -378,6 +441,72 @@ export class TelegramGateway {
     }
   }
 
+  /**
+   * A callback query is the presser's own action: its sender is `cq.from`, never the
+   * message the keyboard sits on. A forwarded message underneath does not make the press
+   * forwarded, and only an allowlisted presser may act while trust mode is on. The trust
+   * decision travels back to the caller so a performed press can be receipted against the
+   * presser and the message the keyboard sits on.
+   */
+  private callbackGate(cq: NonNullable<TelegramUpdate["callback_query"]>): {
+    refusal?: string;
+    decision?: IngressTrustDecision;
+    senderId: string;
+    messageId: string;
+    callbackId: string;
+    /** The message id a receipt may name: absent when the press carries no message. */
+    receiptMessageId?: string;
+  } {
+    const senderId = String(cq.from?.id ?? "");
+    const messageId = cq.message?.message_id === undefined ? "(none)" : String(cq.message.message_id);
+    const receiptMessageId = cq.message?.message_id === undefined ? undefined : messageId;
+    const callbackId = cq.id;
+    const ownerSenderIds = this.sessionOptions.ownerSenderIds ?? [];
+    if (ownerSenderIds.length === 0) return { senderId, messageId, callbackId, receiptMessageId };
+    const decision = classifyIngress({
+      channel: "telegram",
+      senderId,
+      ownerSenderIds,
+      addressedTo: true,
+    });
+    if (decision.trust === "owner") return { decision, senderId, messageId, callbackId, receiptMessageId };
+    this.log("info", "channel callback refused for untrusted sender", {
+      type: "channel_callback_refused",
+      channel: "telegram",
+      chatId: String(cq.message?.chat.id ?? ""),
+      messageId,
+      senderId: senderId || "(none)",
+      reason: decision.reason,
+    });
+    return {
+      decision,
+      senderId,
+      messageId,
+      callbackId,
+      receiptMessageId,
+      refusal: "This sender is not on the owner allowlist, so channel buttons are not available.",
+    };
+  }
+
+  /**
+   * Receipt of a performed callback action: which message, from which authenticated sender,
+   * authorized it. Written only after the action ran and only for an owner decision with a
+   * message id, so the receipt never vouches for an action nothing can be pointed at.
+   */
+  private logActionReceipt(
+    action: string,
+    gate: { decision?: IngressTrustDecision; receiptMessageId?: string; callbackId?: string },
+    chatId: string,
+  ): void {
+    const receipt = channelActionReceipt("telegram", action, {
+      decision: gate.decision,
+      messageId: gate.receiptMessageId,
+      callbackId: gate.callbackId,
+    });
+    if (receipt === undefined) return;
+    this.log("info", "channel action receipt", { ...receipt, chatId });
+  }
+
   /** Handle an incoming callback_query (inline keyboard button press). */
   private async handleCallbackQuery(cq: NonNullable<TelegramUpdate["callback_query"]>): Promise<void> {
     const chatId = String(cq.message?.chat.id ?? "");
@@ -388,11 +517,22 @@ export class TelegramGateway {
       return;
     }
 
+    const gate = this.callbackGate(cq);
+    if (gate.refusal !== undefined) {
+      await this.answerCallbackQuery(cq.id, gate.refusal);
+      return;
+    }
+
     try {
       const result = await this.sessionStore.handleCallback(chatId, data, messageId, cq.id);
       if (!result) {
         await this.answerCallbackQuery(cq.id);
         return;
+      }
+      // Only a press that performed an action writes a receipt: paging a keyboard changes
+      // nothing, and refused presses and trust mode off never reach here.
+      if (result.action !== undefined) {
+        this.logActionReceipt(result.action, gate, chatId);
       }
       await this.answerCallbackQuery(cq.id, result.answerText);
       if (result.editKeyboard !== undefined && messageId) {
@@ -451,6 +591,7 @@ export function createGatewayFromEnv(opts: {
     webhookUrl,
     polling,
     allowedChatIds,
+    ownerSenderIds: parseOwnerSenderIds(Bun.env.ANIMA_TELEGRAM_OWNER_SENDER_IDS),
     ...opts,
   });
 }
@@ -489,12 +630,44 @@ export function createMultiAgentGatewaysFromEnv(opts: {
         polling,
         defaultAgent: agentName,
         allowedChatIds,
+        ownerSenderIds: parseOwnerSenderIds(Bun.env.ANIMA_TELEGRAM_OWNER_SENDER_IDS),
         ...opts,
       }),
     );
   }
 
   return gateways;
+}
+
+/**
+ * Structured provenance from Telegram's own metadata: forwarded content and quoted
+ * reply text. Both are authored elsewhere, so they are never treated as the sender's
+ * own instruction. Nothing here is parsed out of the message body.
+ */
+export function telegramContentOrigin(msg: TelegramMessage): IngressContentOrigin | undefined {
+  const origin: IngressContentOrigin = {};
+  const forwarded = msg.forward_origin;
+  if (forwarded) {
+    const from = forwarded.type === "user" && forwarded.sender_user
+      ? `user ${forwarded.sender_user.id}`
+      : forwarded.type === "hidden_user"
+        ? `hidden user ${forwarded.sender_user_name ?? "unknown"}`
+        : forwarded.type === "chat" && forwarded.sender_chat
+          ? `chat ${forwarded.sender_chat.id}`
+          : forwarded.type === "channel" && forwarded.chat
+            ? `channel ${forwarded.chat.id}`
+            : "unknown";
+    origin.forwardedFrom = from;
+  } else if (msg.forward_from) {
+    origin.forwardedFrom = `user ${msg.forward_from.id}`;
+  } else if (msg.forward_from_chat) {
+    origin.forwardedFrom = `chat ${msg.forward_from_chat.id}`;
+  } else if (msg.forward_sender_name) {
+    origin.forwardedFrom = `hidden user ${msg.forward_sender_name}`;
+  }
+  const quote = msg.quote?.text;
+  if (typeof quote === "string" && quote.trim().length > 0) origin.quote = quote;
+  return origin.forwardedFrom === undefined && origin.quote === undefined ? undefined : origin;
 }
 
 function sleep(ms: number): Promise<void> {
