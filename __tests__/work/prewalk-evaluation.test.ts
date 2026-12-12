@@ -70,6 +70,7 @@ interface EvaluationRecord {
     estimateComplete: boolean;
   };
   estimatedCost: number;
+  sawFailedToolResult: boolean;
 }
 
 interface PairedTaskDiff {
@@ -518,6 +519,11 @@ sbx("prewalk SC-4 paired evaluation harness (fake providers)", () => {
     const walkerTurns = profile === "prewalk" ? (spendEvent?.walkerTurns ?? 0) : 0;
     const executorTurns = profile === "prewalk" ? (spendEvent?.executorTurns ?? 0) : execLeaf.requests.length;
 
+    const allRequests = [...walkerLeaf.requests, ...execLeaf.requests];
+    const sawFailedToolResult = allRequests.some((req) =>
+      req.messages.some((m) => /Error: old_string not found/i.test(m.content)),
+    );
+
     return {
       taskId: task.id,
       profile,
@@ -541,6 +547,7 @@ sbx("prewalk SC-4 paired evaluation harness (fake providers)", () => {
         estimateComplete: receipt.estimateComplete,
       },
       estimatedCost: receipt.estimatedCost,
+      sawFailedToolResult,
     };
   }
 
@@ -600,6 +607,24 @@ sbx("prewalk SC-4 paired evaluation harness (fake providers)", () => {
       expect(rec.tokens.output).toBeGreaterThan(0);
       expect(rec.estimatedCost).toBeGreaterThan(0);
     }
+
+    // Verify exact phase-attributed pricing and cache-read accounting on explore-plan-write:
+    // baseline (exec-mini): 4400*0.5 + 510*2.0 + 1000*0.05 = 3270 / 1e6 => 0.0033
+    // prewalk (walk-strong 2800/380/300 + exec-mini+compactor 1300/210/500): (23650 + 1095) / 1e6 => 0.0247
+    const epwBaseline = baselineRecords.find((r) => r.taskId === "explore-plan-write")!;
+    const epwPrewalk = prewalkRecords.find((r) => r.taskId === "explore-plan-write")!;
+    const epwDiff = pairedDiffs.find((d) => d.taskId === "explore-plan-write")!;
+    expect(epwBaseline.tokens).toMatchObject({ input: 4400, output: 510, cacheRead: 1000, cacheWrite: 0 });
+    expect(epwBaseline.estimatedCost).toBe(0.0033);
+    expect(epwPrewalk.tokens).toMatchObject({ input: 4100, output: 590, cacheRead: 800, cacheWrite: 0 });
+    expect(epwPrewalk.estimatedCost).toBe(0.0247);
+    expect(epwDiff.costDelta).toBe(0.0214);
+
+    // Verify failed-mutation-recovery actually observed a failed edit tool result before succeeding.
+    const recoveryBaseline = baselineRecords.find((r) => r.taskId === "failed-mutation-recovery")!;
+    const recoveryPrewalk = prewalkRecords.find((r) => r.taskId === "failed-mutation-recovery")!;
+    expect(recoveryBaseline.sawFailedToolResult).toBe(true);
+    expect(recoveryPrewalk.sawFailedToolResult).toBe(true);
 
     // Verify phase split invariants across prewalk tasks.
     const prewalkStartWork = prewalkRecords.filter((r) => r.kind === "start-work");

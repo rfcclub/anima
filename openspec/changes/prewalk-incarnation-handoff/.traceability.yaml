@@ -3,27 +3,34 @@ scenarios:
     test: __tests__/work/prewalk.test.ts
     assertion: 'plan-required, failed-mutation non-swap, atomic same-conversation swap, and compaction-on-return'
     status: passing
+    runner: macos-sandbox-exec
   - scenario: SC-2
     test: __tests__/work/prewalk.test.ts
     assertion: 'plan-required, failed-mutation non-swap, atomic same-conversation swap, and compaction-on-return'
     status: passing
+    runner: macos-sandbox-exec
   - scenario: SC-3
     test: __tests__/work/prewalk.test.ts
     assertion: 'swap-failure continues on walker without stalling and records reason'
     status: passing
+    runner: macos-sandbox-exec
   - scenario: SC-4
     test: __tests__/work/prewalk-evaluation.test.ts
     assertion: 'runs fixed task set across baseline and prewalk under identical limits and emits paired report'
     status: passing
+    runner: macos-sandbox-exec
   - scenario: SC-4-guardrails
     test: __tests__/work/prewalk-evaluation.test.ts
     assertion: 'rejects any live provider backend before constructing a provider or making a query'
     status: passing
+    runner: any
   - scenario: SC-4-unknown-usage
     test: __tests__/work/prewalk-evaluation.test.ts
     assertion: 'records unreported ProviderUsage as unknownCalls and SQL NULL rather than zero-filling'
     status: passing
+    runner: any
   - scenario: SC-5
     test: __tests__/work/prewalk.test.ts
     assertion: 'revise starts on executor unless feedback explicitly asks for a new plan'
     status: passing
+    runner: macos-sandbox-exec
