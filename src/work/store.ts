@@ -232,6 +232,8 @@ function redact(value: unknown): unknown {
 }
 
 const id = (prefix: string) => prefix + randomBytes(5).toString("hex");
+/** Generates an opaque non-credential correlation ID reusing the store's ID helper. */
+export const createWorkOpaqueId = (prefix: string): string => id(prefix);
 
 type Row = Record<string, unknown>;
 

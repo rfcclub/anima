@@ -58,6 +58,50 @@ describe("WorkOrderQueue (#917)", () => {
     expect(rev2.created).toBe(true);
   });
 
+  test("pullAndClaim pulls unassigned orders and prefers orders explicitly assigned to the agent", () => {
+    const unassignedLow = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 1, priority: 10 }).order;
+    const unassignedHigh = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 2, priority: 90 }).order;
+    const assigned = queue.enqueue({ kind: "resolve-review", repo: "org/repo", prNumber: 5, prHead: HEAD1, assignee: "finn", priority: 20 }).order;
+    queue.enqueue({ kind: "implement", repo: "org/repo", issue: 3, assignee: "cleo", priority: 100 });
+
+    // Assigned order for finn wins over unassigned orders first.
+    const first = queue.pullAndClaim("finn");
+    expect(first?.orderId).toBe(assigned.orderId);
+    expect(first?.state).toBe("claimed");
+
+    // Next pull gets highest-priority unassigned order and binds assignee to finn.
+    const second = queue.pullAndClaim("finn");
+    expect(second?.orderId).toBe(unassignedHigh.orderId);
+    expect(second?.state).toBe("claimed");
+    expect(second?.assignee).toBe("finn");
+
+    const third = queue.pullAndClaim("finn");
+    expect(third?.orderId).toBe(unassignedLow.orderId);
+    expect(third?.assignee).toBe("finn");
+
+    // Cleo's assigned order cannot be pulled by finn.
+    expect(queue.pullAndClaim("finn")).toBeNull();
+  });
+
+  test("partial unique index allows re-enqueueing after drop or done while preventing duplicate active orders", () => {
+    const first = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 77 });
+    expect(first.created).toBe(true);
+    const activeDup = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 77 });
+    expect(activeDup.created).toBe(false);
+
+    // After drop -> new open order can be created cleanly.
+    queue.drop(first.order.orderId, "dropped in test");
+    const recreatedAfterDrop = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 77 });
+    expect(recreatedAfterDrop.created).toBe(true);
+    expect(recreatedAfterDrop.order.orderId).not.toBe(first.order.orderId);
+
+    // After done -> new open order can be created if PR closed unmerged and issue still needs work.
+    queue.claim(recreatedAfterDrop.order.orderId, "finn");
+    queue.complete(recreatedAfterDrop.order.orderId, "finn");
+    const recreatedAfterDone = queue.enqueue({ kind: "implement", repo: "org/repo", issue: 77 });
+    expect(recreatedAfterDone.created).toBe(true);
+  });
+
   test("pullAndClaim queries assignee orders highest-priority first, FIFO on ties, and claims atomically", () => {
     queue.enqueue({ kind: "implement", repo: "org/repo", issue: 1, assignee: "finn", priority: 10 });
     queue.enqueue({ kind: "implement", repo: "org/repo", issue: 2, assignee: "finn", priority: 50 });

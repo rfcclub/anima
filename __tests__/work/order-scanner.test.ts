@@ -200,4 +200,74 @@ describe("scanWorkOrders (#917)", () => {
     expect(errRes.errors).toHaveLength(1);
     expect(queue.get(kept.orderId)?.state).toBe("open");
   });
+
+  test("empty knownAgents skips assignee-removal pass and claimed missing assignee is handed off instead of dropped", async () => {
+    const openOrder = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 61, assignee: "finn" }).order;
+    const claimedOrder = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 62, assignee: "departed" }).order;
+    queue.claim(claimedOrder.orderId, "departed");
+
+    gh.issues.set("org/anima", [
+      { repo: "org/anima", number: 61, labels: ["orca:approved"] },
+      { repo: "org/anima", number: 62, labels: ["orca:approved"] },
+    ]);
+    gh.prs.set("org/anima", []);
+
+    // Empty roster (e.g. roster read failure) must drop zero orders even if GitHub fails too.
+    gh.failIssuesRepo = "org/anima";
+    gh.failPrsRepo = "org/anima";
+    const emptyRosterRes = await scanWorkOrders({
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(),
+    });
+    expect(emptyRosterRes.dropped).toHaveLength(0);
+    expect(queue.get(openOrder.orderId)?.state).toBe("open");
+    expect(queue.get(claimedOrder.orderId)?.state).toBe("claimed");
+
+    // Non-empty roster without "departed": claimed order is handed off to unassigned open order, not lost.
+    gh.failIssuesRepo = null;
+    gh.failPrsRepo = null;
+    const activeRes = await scanWorkOrders({
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+    });
+    expect(queue.get(claimedOrder.orderId)?.state).toBe("dropped");
+    const handoffOrder = activeRes.created.find((o) => o.issue === 62);
+    expect(handoffOrder).toBeDefined();
+    expect(handoffOrder?.state).toBe("open");
+    expect(handoffOrder?.assignee).toBeNull();
+    expect(handoffOrder?.handoffNote).toContain("departed");
+  });
+
+  test("recreates implement order on next scan when prior order was dropped or completed without merging", async () => {
+    gh.issues.set("org/anima", [{ repo: "org/anima", number: 70, labels: ["orca:approved"] }]);
+    gh.prs.set("org/anima", []);
+
+    const scan1 = await scanWorkOrders({
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+    });
+    expect(scan1.created).toHaveLength(1);
+    const firstOrder = scan1.created[0]!;
+
+    // Dropping the order allows the next scan to recreate an open order while issue stays approved.
+    queue.drop(firstOrder.orderId, "manual drop");
+    const scan2 = await scanWorkOrders({
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+    });
+    expect(scan2.created).toHaveLength(1);
+    expect(scan2.created[0]!.orderId).not.toBe(firstOrder.orderId);
+
+    // An unassigned scanned order is immediately pullable via pullAndClaim.
+    const pulled = queue.pullAndClaim("finn");
+    expect(pulled?.orderId).toBe(scan2.created[0]!.orderId);
+  });
 });

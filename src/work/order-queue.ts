@@ -8,10 +8,9 @@
  */
 
 import { Database } from "bun:sqlite";
-import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { resolveWorkDbPath } from "./store";
+import { createWorkOpaqueId, resolveWorkDbPath } from "./store";
 import { HANDOFF_MAX_CHARS } from "./work-order";
 
 export type WorkOrderKind = "implement" | "resolve-review" | "review";
@@ -235,7 +234,7 @@ export function ensureWorkOrdersSchema(db: Database): void {
   db.run(`
     CREATE TABLE IF NOT EXISTS work_orders (
       order_id TEXT PRIMARY KEY,
-      unique_key TEXT NOT NULL UNIQUE,
+      unique_key TEXT NOT NULL,
       kind TEXT NOT NULL,
       repo TEXT NOT NULL,
       issue INTEGER,
@@ -250,6 +249,11 @@ export function ensureWorkOrdersSchema(db: Database): void {
       updated_at TEXT NOT NULL
     )
   `);
+  // Enforce uniqueness only on active ('open' | 'claimed') orders so dropped/done orders
+  // do not permanently wedge re-creation when an issue or PR later still needs work.
+  db.run(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_orders_active_key ON work_orders(unique_key) WHERE state IN ('open', 'claimed')",
+  );
   db.run(
     "CREATE INDEX IF NOT EXISTS idx_work_orders_queue ON work_orders(state, assignee, priority DESC, created_at ASC)",
   );
@@ -286,8 +290,10 @@ export class WorkOrderQueue {
     return new Date(this.now()).toISOString();
   }
 
-  private getByKey(uniqueKey: string): WorkOrder | null {
-    const row = this.db.query("SELECT * FROM work_orders WHERE unique_key = ?").get(uniqueKey) as Row | null;
+  private getActiveByKey(uniqueKey: string): WorkOrder | null {
+    const row = this.db
+      .query("SELECT * FROM work_orders WHERE unique_key = ? AND state IN ('open', 'claimed') LIMIT 1")
+      .get(uniqueKey) as Row | null;
     return row ? toWorkOrder(row) : null;
   }
 
@@ -364,13 +370,13 @@ export class WorkOrderQueue {
     return rows.map(toWorkOrder);
   }
 
-  /** Idempotently enqueue a work order keyed by `(kind, issue/PR, prHead, reviewRound)`. */
+  /** Idempotently enqueue an active work order keyed by `(kind, issue/PR, prHead, reviewRound)`. */
   enqueue(input: EnqueueWorkOrderInput): EnqueueWorkOrderResult {
     const norm = normalizeOrderInput(input);
     return this.db.transaction((): EnqueueWorkOrderResult => {
-      const existing = this.getByKey(norm.uniqueKey);
+      const existing = this.getActiveByKey(norm.uniqueKey);
       if (existing) return { created: false, order: existing };
-      const orderId = `ord_${randomBytes(6).toString("hex")}`;
+      const orderId = createWorkOpaqueId("ord_");
       const ts = this.stamp();
       this.db.run(
         `INSERT INTO work_orders (
@@ -413,8 +419,9 @@ export class WorkOrderQueue {
   }
 
   /**
-   * Atomically claim the highest-priority open order assigned to `agent`
-   * (ordered by `priority DESC, created_at ASC, rowid ASC`).
+   * Atomically claim the next open order pullable by `agent`, preferring orders already
+   * assigned to `agent` over unassigned (`assignee IS NULL`) orders, then by
+   * `priority DESC, created_at ASC, rowid ASC`.
    */
   pullAndClaim(agent: string): WorkOrder | null {
     const claimant = normalizeRequiredAgent(agent);
@@ -422,18 +429,22 @@ export class WorkOrderQueue {
       const candidate = this.db
         .query(
           `SELECT * FROM work_orders
-           WHERE state = 'open' AND lower(assignee) = lower(?)
-           ORDER BY priority DESC, created_at ASC, rowid ASC
+           WHERE state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?))
+           ORDER BY
+             CASE WHEN lower(assignee) = lower(?) THEN 0 ELSE 1 END ASC,
+             priority DESC,
+             created_at ASC,
+             rowid ASC
            LIMIT 1`,
         )
-        .get(claimant) as Row | null;
+        .get(claimant, claimant) as Row | null;
       if (!candidate) return null;
       const orderId = candidate.order_id as string;
       const res = this.db.run(
         `UPDATE work_orders
-         SET state = 'claimed', updated_at = ?
-         WHERE order_id = ? AND state = 'open' AND lower(assignee) = lower(?)`,
-        [this.stamp(), orderId, claimant],
+         SET state = 'claimed', assignee = ?, updated_at = ?
+         WHERE order_id = ? AND state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?))`,
+        [claimant, this.stamp(), orderId, claimant],
       );
       return res.changes > 0 ? this.get(orderId) : null;
     }).immediate();
@@ -470,10 +481,17 @@ export class WorkOrderQueue {
 
   /**
    * Drop an unfinished claimed order and atomically create a fresh `open` continuation order
-   * assigned to the same agent carrying the handoff note (#917: stopped attempts never resume in place).
+   * carrying the handoff note (#917: stopped attempts never resume in place).
+   * Defaults `nextAssignee` to the handing-off agent; passing `null` releases to unassigned.
    */
-  handoff(orderId: string, agent: string, note: string): HandoffWorkOrderResult {
+  handoff(
+    orderId: string,
+    agent: string,
+    note: string,
+    opts: { nextAssignee?: string | null } = {},
+  ): HandoffWorkOrderResult {
     const actor = normalizeRequiredAgent(agent);
+    const nextAssignee = opts.nextAssignee === undefined ? actor : normalizeOptionalAssignee(opts.nextAssignee);
     const cleanNote = normalizeOptionalHandoff(note);
     if (!cleanNote) throw new RangeError("handoff note must be non-empty");
     return this.db.transaction((): HandoffWorkOrderResult => {
@@ -516,7 +534,7 @@ export class WorkOrderQueue {
         prHead: existing.prHead,
         reviewRound: nextRound,
       });
-      const nextId = `ord_${randomBytes(6).toString("hex")}`;
+      const nextId = createWorkOpaqueId("ord_");
       this.db.run(
         `INSERT INTO work_orders (
           order_id, unique_key, kind, repo, issue, pr_number, pr_head,
@@ -524,7 +542,7 @@ export class WorkOrderQueue {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
         [
           nextId, nextKey, existing.kind, existing.repo, existing.issue, existing.prNumber,
-          existing.prHead, nextRound, actor, existing.priority, cleanNote, ts, ts,
+          existing.prHead, nextRound, nextAssignee, existing.priority, cleanNote, ts, ts,
         ],
       );
       return { ok: true, previous: this.get(orderId)!, next: this.get(nextId)! };

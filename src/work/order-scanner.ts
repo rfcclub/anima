@@ -1,15 +1,20 @@
 /**
  * Deterministic work order scanner for ANIMA's pull-based work lane (#917).
  *
- * Designed to run periodically (every 5 minutes) with zero model calls:
+ * Designed as the pure scan pass to be invoked periodically (every 5 minutes,
+ * `ORDER_SCAN_INTERVAL_MS`) by a follow-up runtime scheduler slice, with zero
+ * model calls:
  * - Creates `implement` orders for approved open issues lacking an active order.
  * - Creates `resolve-review` orders for open PRs with standing change requests or
  *   unresolved review comments on the current head, pre-assigned to the PR author.
- * - Drops active orders whose issue closed or whose assignee no longer exists.
+ * - Drops open orders whose issue closed or whose assignee no longer exists
+ *   (skipping the assignee-removal pass when `knownAgents` is empty, and handing
+ *   off claimed orders rather than dropping in-flight work).
  */
 
 import type { WorkOrder, WorkOrderQueue } from "./order-queue";
 
+/** Target cadence (5 minutes) for runtime scheduler wiring in a follow-up slice (#917). */
 export const ORDER_SCAN_INTERVAL_MS = 5 * 60_000;
 
 export interface ApprovedIssueCandidate {
@@ -113,15 +118,31 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   const errors: string[] = [];
   let skippedDuplicates = 0;
 
-  // Drop orders whose assignee no longer exists before scanning new work.
-  const activeOrders = deps.queue.list({ state: ["open", "claimed"] });
+  // Fail closed when roster could not be loaded (empty knownAgents): never wipe active orders.
+  // When populated, drop unstarted open orders for removed assignees and hand off claimed ones.
   const droppedIds = new Set<string>();
-  for (const order of activeOrders) {
-    if (order.assignee !== null && !knownAgents.has(order.assignee.toLowerCase())) {
-      const res = deps.queue.drop(order.orderId, `dropped: assignee "${order.assignee}" no longer exists`);
-      if (res.ok) {
-        dropped.push(res.order);
-        droppedIds.add(order.orderId);
+  if (knownAgents.size > 0) {
+    const activeOrders = deps.queue.list({ state: ["open", "claimed"] });
+    for (const order of activeOrders) {
+      if (order.assignee === null || knownAgents.has(order.assignee.toLowerCase())) continue;
+      if (order.state === "claimed") {
+        const handed = deps.queue.handoff(
+          order.orderId,
+          order.assignee,
+          `handoff: assignee "${order.assignee}" no longer in roster`,
+          { nextAssignee: null },
+        );
+        if (handed.ok) {
+          dropped.push(handed.previous);
+          created.push(handed.next);
+          droppedIds.add(order.orderId);
+        }
+      } else {
+        const res = deps.queue.drop(order.orderId, `dropped: assignee "${order.assignee}" no longer exists`);
+        if (res.ok) {
+          dropped.push(res.order);
+          droppedIds.add(order.orderId);
+        }
       }
     }
   }
@@ -240,5 +261,10 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     }
   }
 
-  return { created, skippedDuplicates, dropped, errors };
+  return {
+    created: created.filter((order) => !droppedIds.has(order.orderId)),
+    skippedDuplicates,
+    dropped,
+    errors,
+  };
 }
