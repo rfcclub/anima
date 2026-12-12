@@ -130,6 +130,7 @@ export interface LoopRunOptions {
     afterToolCall?(call: ProviderToolCall, phase: "walker" | "executor", text: string, ok: boolean): boolean;
     swapToExecutor(): Promise<{ provider: Provider; model: string; steering?: string } | null>;
     compactOnSettle?: boolean;
+    onSettleCompactionError?(error: unknown): void;
   };
 }
 
@@ -275,6 +276,7 @@ export async function runLoopMode(
   let activeModel = options.model ?? agent.config.provider.model;
   let activePhase = options.prewalk?.initialPhase;
   let pendingSwap = false;
+  let swappedToExecutor = false;
   let pendingSteering: string | undefined;
   for (let i = first; ; i++) {
     if (handoffFrom === undefined) {
@@ -444,7 +446,7 @@ export async function runLoopMode(
         remaining = blocker;
         return finish("blocked", i, { reason: "blocked", outcome: "completed" });
       }
-      if (options.prewalk?.compactOnSettle && activePhase === "executor") {
+      if (options.prewalk?.compactOnSettle && activePhase === "executor" && swappedToExecutor) {
         const settleTurns = sessionManager.getTurns(sessionId);
         if (settleTurns.length > 0) {
           const settleStep = options.host?.beginStep({ seq: i, kind: "compaction", sessionId });
@@ -460,10 +462,11 @@ export async function runLoopMode(
             await settleCompactor.summarize(turnsToSessionTurns(settleTurns));
             if (settleStep) options.host!.endStep(settleStep, "completed");
             await sessionManager.compact(sessionId, "hard");
-          } catch {
+          } catch (err) {
             if (settleStep) {
               try { options.host!.endStep(settleStep, "unknown"); } catch { /* left open */ }
             }
+            try { options.prewalk?.onSettleCompactionError?.(err); } catch { /* error logging must not fail done */ }
           }
         }
       }
@@ -478,6 +481,7 @@ export async function runLoopMode(
           activeProvider = swapped.provider;
           activeModel = swapped.model;
           activePhase = "executor";
+          swappedToExecutor = true;
           pendingSteering = swapped.steering;
         }
       } catch {

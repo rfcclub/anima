@@ -68,29 +68,46 @@ export function parseRecordedPlan(rawArgs: string): { ok: true; plan: PrewalkPla
 }
 
 const READ_ONLY_SIMPLE_CMDS = new Set([
-  "ls", "pwd", "cat", "head", "tail", "grep", "rg", "wc", "stat", "file", "which", "dirname", "basename",
+  "ls", "pwd", "cat", "head", "tail", "grep", "wc", "stat", "file", "which", "dirname", "basename",
 ]);
 const READ_ONLY_GIT_SUBCMDS = new Set([
   "status", "diff", "log", "show", "rev-parse", "ls-files",
 ]);
-const MUTATING_FIND_FLAGS = new Set(["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fls"]);
-const MUTATING_GIT_BRANCH_FLAGS = new Set(["-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"]);
+const READ_ONLY_GIT_BRANCH_FLAGS = new Set([
+  "--list", "-l", "--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-q", "--quiet", "--no-color",
+]);
+
+function normalizeShellToken(token: string): string {
+  return token.replace(/['"\\]/g, "");
+}
 
 /** Fail-closed check: true only when `command` is unambiguously a single read-only exploration command. */
 export function isReadOnlyShellCommand(command: string): boolean {
   const trimmed = command.trim();
   if (!trimmed || /[\0\r\n;|&><`]|\$\(/.test(trimmed)) return false;
-  const tokens = trimmed.split(/\s+/);
+  const tokens = trimmed.split(/\s+/).map(normalizeShellToken);
   const cmd = tokens[0] ?? "";
   if (READ_ONLY_SIMPLE_CMDS.has(cmd)) return true;
+  if (cmd === "rg") {
+    return !tokens.slice(1).some((tok) =>
+      tok === "--pre" || tok.startsWith("--pre=") || tok === "--pre-glob" || tok.startsWith("--pre-glob="),
+    );
+  }
   if (cmd === "find") {
-    return !tokens.some((tok) => MUTATING_FIND_FLAGS.has(tok));
+    return !tokens.slice(1).some((tok) =>
+      tok === "-delete" || tok.startsWith("-exec") || tok.startsWith("-ok") || tok.startsWith("-f"),
+    );
   }
   if (cmd === "git") {
     const sub = tokens[1] ?? "";
-    if (READ_ONLY_GIT_SUBCMDS.has(sub)) return true;
+    const args = tokens.slice(2);
+    if (READ_ONLY_GIT_SUBCMDS.has(sub)) {
+      return !args.some((tok) =>
+        tok === "--output" || tok.startsWith("--output=") || tok === "--ext-diff" || tok.startsWith("--ext-diff="),
+      );
+    }
     if (sub === "branch") {
-      return !tokens.slice(2).some((tok) => MUTATING_GIT_BRANCH_FLAGS.has(tok));
+      return args.every((tok) => READ_ONLY_GIT_BRANCH_FLAGS.has(tok));
     }
     return false;
   }

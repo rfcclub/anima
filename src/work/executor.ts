@@ -295,7 +295,14 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
           ? {
               initialPhase,
               walkerTools: initialPhase === "walker" ? [RECORD_PLAN_DEFINITION] : [],
-              compactOnSettle: true,
+              compactOnSettle: initialPhase === "walker",
+              onSettleCompactionError(err: unknown) {
+                deps.store.appendEvent(work.workId, "prewalk-compact-failed", {
+                  sessionId: session.sessionId,
+                  model: work.model,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              },
               beforeToolCall(call: ProviderToolCall, phase: "walker" | "executor") {
                 if (call.name === "record_plan") {
                   const parsed = parseRecordedPlan(call.arguments);

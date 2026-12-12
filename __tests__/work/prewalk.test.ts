@@ -139,12 +139,54 @@ describe("prewalk helpers & config", () => {
   });
 
   test("distinguishes read-only exploration from mutations fail-closed", () => {
-    expect(isReadOnlyShellCommand("git status")).toBe(true);
-    expect(isReadOnlyShellCommand("git log -n 5")).toBe(true);
-    expect(isReadOnlyShellCommand("rg foo src")).toBe(true);
-    expect(isReadOnlyShellCommand("echo hi > file.txt")).toBe(false);
-    expect(isReadOnlyShellCommand("bun test")).toBe(false);
-    expect(isReadOnlyShellCommand("git status && touch x")).toBe(false);
+    for (const allowed of [
+      "git status",
+      "git diff --stat",
+      "git log -n 5",
+      "git show HEAD",
+      "git rev-parse HEAD",
+      "git ls-files",
+      "git branch",
+      "git branch -a",
+      "git branch --list --verbose --no-color",
+      "git branch --show-current",
+      "find src -name '*.ts'",
+      "rg foo src",
+      'rg "foo bar" src',
+    ]) {
+      expect(isReadOnlyShellCommand(allowed)).toBe(true);
+    }
+
+    for (const blocked of [
+      "echo hi > file.txt",
+      "bun test",
+      "git status && touch x",
+      "find . -fprintf out.txt x",
+      "find . -fprint0 out",
+      "find . -fprint out",
+      "find . -fls out",
+      'find . "-fprintf" out.txt x',
+      "find . -exec sh {} \\;",
+      "find . -delete",
+      "git diff --output=x.txt",
+      "git diff --output x.txt",
+      'git diff "--output=x.txt"',
+      "git diff --ext-diff",
+      'git diff "--ext-diff"',
+      "git log --output=x",
+      "git show --output=x HEAD",
+      "git branch newbranch",
+      "git branch -f main HEAD",
+      "git branch -l newbranch",
+      "git branch -d old",
+      "rg --pre ./script x",
+      "rg --pre=./script x",
+      'rg "--pre=./script" x',
+      "rg --pre-glob '*.sh' x",
+      "rg --pre-glob='*.sh' x",
+    ]) {
+      expect(isReadOnlyShellCommand(blocked)).toBe(false);
+    }
 
     expect(isMutationToolCall(call("1", "read", { path: "README.md" }))).toBe(false);
     expect(isMutationToolCall(call("2", "record_plan", {}))).toBe(false);
@@ -290,7 +332,8 @@ sbx("native prewalk integration (#276)", () => {
       feedback: "Fix null check on line 10.",
     });
     expect(r1.stopCause).toBe("done");
-    expect(executorOnly.requests.length).toBeGreaterThanOrEqual(1);
+    // No walker->executor swap occurred, so settle compaction must not fire an extra compactor call.
+    expect(executorOnly.requests).toHaveLength(1);
     expect(executorOnly.requests[0]!.tools?.map((t) => t.name)).not.toContain("record_plan");
     expect(walkerRevise.requests).toHaveLength(0);
     expect(store.listEvents(work.workId).some((e) => e.kind === "prewalk-revise-executor")).toBe(true);
@@ -303,5 +346,35 @@ sbx("native prewalk integration (#276)", () => {
     expect(r2.stopCause).toBe("done");
     expect(walkerRevise.requests).toHaveLength(1);
     expect(walkerRevise.requests[0]!.tools?.map((t) => t.name)).toContain("record_plan");
+  });
+
+  test("settle compaction failure records prewalk-compact-failed without failing done", async () => {
+    const work = prewalkWork(2765);
+    const walker = fakeProvider("strong-walk", [
+      {
+        text: '<LOOP reason="plan + edit" />',
+        tools: [
+          call("p1", "record_plan", { outcome: "Write note", steps: ["Write c.txt"], verification: "Read c.txt" }),
+          call("w1", "write", { path: "c.txt", content: "ok\n" }),
+        ],
+      },
+    ]);
+    const failingCompactorExec: Provider & { requests: ProviderRequest[] } = {
+      name: "cheap-exec",
+      requests: [],
+      async query(req: ProviderRequest): Promise<ProviderResponse> {
+        this.requests.push(req);
+        if (req.agent === "compactor") throw new Error("compactor down");
+        return { message: { role: "assistant", content: '<DONE reason="finished" />' } };
+      },
+    };
+
+    const res = await runSession(work, async (w) => (w.model === "walk-opus" ? walker : failingCompactorExec));
+    expect(res.stopCause).toBe("done");
+    expect(failingCompactorExec.requests).toHaveLength(2);
+    expect(failingCompactorExec.requests[1]!.agent).toBe("compactor");
+    const compactFailed = store.listEvents(work.workId).find((e) => e.kind === "prewalk-compact-failed");
+    expect(compactFailed).toBeDefined();
+    expect(JSON.stringify(compactFailed!.detail)).toContain("compactor down");
   });
 });
