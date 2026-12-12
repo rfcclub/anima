@@ -9,7 +9,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSessionExecutor, type ExecutorDeps } from "../../src/work/executor";
@@ -141,9 +141,10 @@ describe("prewalk helpers & config", () => {
   test("distinguishes read-only exploration from mutations fail-closed", () => {
     for (const allowed of [
       "git status",
-      "git diff --no-textconv --stat",
-      "git log --no-textconv -n 5",
-      "git show --no-textconv HEAD",
+      "git diff --no-textconv --no-ext-diff --stat",
+      "git diff --no-ext-diff --no-textconv",
+      "git log --no-textconv --no-ext-diff -n 5",
+      "git show --no-textconv --no-ext-diff HEAD",
       "git rev-parse HEAD",
       "git ls-files",
       "git branch",
@@ -200,15 +201,23 @@ describe("prewalk helpers & config", () => {
       'git diff "--ext-diff"',
       "git diff",
       "git diff --stat",
+      "git diff --no-textconv",
+      "git diff --no-ext-diff",
       "git diff --textconv",
       'git diff "--textconv"',
       "git diff --no-textconv --textconv",
+      "git diff --no-textconv --no-ext-diff --ext-diff",
+      "git diff --no-textconv --no-ext-diff --textconv",
+      "git diff -p --src-prefix --no-textconv --no-ext-diff",
       "git diff -- --no-textconv",
       "git log -n 5",
       "git log -p",
+      "git log --no-textconv -n 5",
+      "git log -p --grep --no-textconv --no-ext-diff",
       "git log --textconv -n 1",
       "git log --output=x",
       "git show HEAD",
+      "git show --no-textconv HEAD",
       "git show --textconv HEAD",
       "git show --output=x HEAD",
       "git branch newbranch",
@@ -236,6 +245,38 @@ describe("prewalk helpers & config", () => {
     expect(isMutationToolCall(call("4", "write", { path: "a.txt", content: "x" }))).toBe(true);
     expect(isMutationToolCall(call("5", "edit", { path: "a.txt", old_string: "x", new_string: "y" }))).toBe(true);
     expect(isMutationToolCall(call("6", "bash", { command: "touch a.txt" }))).toBe(true);
+  });
+
+  test("git diff with diff.external configured fails closed without --no-ext-diff and suppresses driver with both flags", () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "prewalk-extdiff-"));
+    try {
+      const marker = join(repoDir, "extdiff-ran.txt");
+      const driver = join(repoDir, "driver.sh");
+      writeFileSync(driver, `#!/bin/sh\necho ran > "${marker}"\n`);
+      chmodSync(driver, 0o755);
+
+      const git = (...args: string[]) => Bun.spawnSync(["git", ...args], { cwd: repoDir });
+      expect(git("init", "-q").exitCode).toBe(0);
+      expect(git("config", "user.name", "test").exitCode).toBe(0);
+      expect(git("config", "user.email", "test@example.com").exitCode).toBe(0);
+      expect(git("config", "diff.external", driver).exitCode).toBe(0);
+
+      writeFileSync(join(repoDir, "file.txt"), "v1\n");
+      expect(git("add", "file.txt").exitCode).toBe(0);
+      expect(git("commit", "-qm", "init").exitCode).toBe(0);
+      writeFileSync(join(repoDir, "file.txt"), "v2\n");
+
+      expect(isReadOnlyShellCommand("git diff --no-textconv")).toBe(false);
+      expect(isReadOnlyShellCommand("git diff --no-textconv --no-ext-diff")).toBe(true);
+
+      expect(git("diff", "--no-textconv", "--no-ext-diff").exitCode).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+
+      expect(git("diff", "--no-textconv").exitCode).toBe(0);
+      expect(existsSync(marker)).toBe(true);
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 
   test("WorkStore persists and reloads walkerProvider and walkerModel", () => {

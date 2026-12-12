@@ -203,8 +203,6 @@ function isAllowedGitArgs(sub: string, args: string[]): boolean {
     return args.every((tok) => READ_ONLY_GIT_BRANCH_FLAGS.has(tok));
   }
   if (!READ_ONLY_GIT_SUBCMDS.has(sub)) return false;
-  let endOfOpts = false;
-  let hasNoTextconv = false;
   for (const tok of args) {
     if (
       tok === "--output" || tok.startsWith("--output=")
@@ -213,12 +211,11 @@ function isAllowedGitArgs(sub: string, args: string[]): boolean {
     ) {
       return false;
     }
-    if (!endOfOpts) {
-      if (tok === "--") endOfOpts = true;
-      else if (tok === "--no-textconv") hasNoTextconv = true;
-    }
   }
-  if (GIT_TEXTCONV_SUBCMDS.has(sub) && !hasNoTextconv) return false;
+  if (GIT_TEXTCONV_SUBCMDS.has(sub)) {
+    const firstTwo = new Set([args[0], args[1]]);
+    if (!firstTwo.has("--no-textconv") || !firstTwo.has("--no-ext-diff")) return false;
+  }
   return true;
 }
 
