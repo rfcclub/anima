@@ -253,12 +253,24 @@ describe("publishCommittedWork: host publish of an uncommitted tree", () => {
     expect(h.calls).toEqual([{ stopCause: "deadline", issueTitle: "Intent", guard: true }]);
   });
 
-  test("a revise that is neither at a deadline nor at max_reached does not use the host publish", async () => {
+  test("a start-work that says done with a dirty tree is not host-published", async () => {
     const h = host({ published: true, sha: "c".repeat(40), prOutput: "", checks: [] });
     const { deps: d } = deps({ hostPublish: h.hostPublish, git: (_c, args) => dirty(args) ?? "" });
-    expect(await publishCommittedWork(d, { ...hostInput, kind: "revise", stopCause: "done", work: work({ prNumber: 12, prHead: OLD }) }))
+    expect(await publishCommittedWork(d, { ...hostInput, stopCause: "done" }))
       .toEqual({ published: false, reason: "working tree is not clean" });
     expect(h.calls).toHaveLength(0);
+  });
+
+  test("a revise that says done with a dirty tree hands its edits to the host publish (#841)", async () => {
+    // A revise edits the pull request the reviewers asked about. Saying done over a dirty tree must not end the
+    // round with nothing pushed: the host commits and pushes onto the open pull request, as at a limit.
+    const h = host({ published: true, sha: "c".repeat(40), prOutput: "", checks: ["tests"] });
+    const { deps: d } = deps({ hostPublish: h.hostPublish, git: (_c, args) => dirty(args) ?? "" });
+    const result = await publishCommittedWork(d, {
+      ...hostInput, kind: "revise", stopCause: "done", work: work({ prNumber: 12, prHead: OLD }),
+    });
+    expect(result).toEqual({ published: true, pushedSha: "c".repeat(40), host: { sha: "c".repeat(40), prOutput: "", checks: ["tests"] } });
+    expect(h.calls).toEqual([{ stopCause: "done", issueTitle: "Intent", guard: true }]);
   });
 
   test("a revise without a recorded pull request head is declined, never handed to a host publish that would throw", async () => {
