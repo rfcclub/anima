@@ -17,6 +17,7 @@ import type { MeshJobDetails } from "../../src/mesh-jobs/client";
 
 const HEAD1 = "a".repeat(40);
 const HEAD2 = "b".repeat(40);
+const HEAD3 = "c".repeat(40);
 const url = "https://github.com/rfcclub/anima/pull/12";
 
 let store: WorkStore;
@@ -632,8 +633,49 @@ describe("a blocked work with a recorded pull request", () => {
     expect(mesh.jobs("revise")).toEqual([]);
     const refused = store.listEvents(workId).find((event) => event.kind === "re-arm-refused");
     expect(refused?.detail).toMatchObject({ reason: expect.stringContaining("head differs") });
-    // Once per tick, not once per check: the block is still the one written for the old allowance.
     expect(store.getWork(workId)!.blockedReason).toBe("sessions exhausted (2 of 2 used)");
+  });
+
+  test("a failing tree is reported once per head and reason when the block is lifted, not every tick (#800)", async () => {
+    // The lift path appends the same `re-arm-refused` event the re-arm path does, so it must dedupe the same way:
+    // an unchanged refusal on an unchanged head is final until the tree or the head moves.
+    blockedWork();
+    const work = store.getWork(workId)!;
+    const { reconciler } = make(treeRead(HEAD2, work.branch));
+    await reconciler.tick();
+    await reconciler.tick();
+    await reconciler.tick();
+    const refusals = store.listEvents(workId).filter((event) => event.kind === "re-arm-refused");
+    expect(refusals).toHaveLength(1);
+    expect(store.getWork(workId)!.state).toBe("blocked");
+
+    // A tree that now fails for another reason is new information and is recorded.
+    const { reconciler: other } = make((_tree, args) => {
+      if (args[0] === "rev-parse" && args.length === 2) return `${HEAD1}\n`;
+      throw new Error("branch cannot be read");
+    });
+    await other.tick();
+    await other.tick();
+    expect(store.listEvents(workId).filter((event) => event.kind === "re-arm-refused")).toHaveLength(2);
+  });
+
+  test("a refusal after a head change is recorded again (#800)", async () => {
+    // The head is part of the triple: a new head nobody proved is new information even when the reason reads the same.
+    blockedWork();
+    const work = store.getWork(workId)!;
+    const { reconciler } = make(treeRead(HEAD2, work.branch));
+    await reconciler.tick();
+    await reconciler.tick();
+    // The author pushed HEAD3 and the tree is still HEAD2: the recorded pull request head moves, the tree does not.
+    store.recordPullRequest(workId, { number: 12, head: HEAD3, url });
+    store.setState(workId, "blocked", "sessions exhausted (2 of 2 used)");
+    const { github, reconciler: after } = make(treeRead(HEAD2, work.branch));
+    github.current = pr({ headSha: HEAD3 });
+    await after.tick();
+    await after.tick();
+    const refusals = store.listEvents(workId).filter((event) => event.kind === "re-arm-refused");
+    expect(refusals).toHaveLength(2);
+    expect(refusals.map((event) => (event.detail as { head: string }).head)).toEqual([HEAD1, HEAD3]);
   });
 
   test("is not re-armed for a block that is not a session or time limit", async () => {
