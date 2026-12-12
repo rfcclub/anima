@@ -10,6 +10,7 @@ import { createAnimaProjectionCompiler } from "./anima-projection-compiler";
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
 import { storeDirectRecall } from "./direct-recall";
 import { idempotentRemember } from "./idempotent-remember";
+import { AgentSourceReloader } from "./agent-source-reload";
 import { ProjectionGrantStore } from "./projection-grant-store";
 
 export interface CreateAgentContinuityServiceOptions {
@@ -38,10 +39,27 @@ export async function createAgentContinuityService(
   const dbPath = options.continuityDbPath ?? defaultContinuityDbPath(agent.name);
   const grantStore = new ProjectionGrantStore(dbPath);
   const events = new RuntimeEventStore(dbPath);
-  const compiler = createAnimaProjectionCompiler({
-    agent,
-    cartridgeRegistry: new CartridgeRegistry({ projectRoot: options.projectRoot ?? resolve(options.roomsDir, "..") }),
-    cartridgeLoader: new CartridgeLoader(),
+  const cartridgeRegistry = new CartridgeRegistry({ projectRoot: options.projectRoot ?? resolve(options.roomsDir, "..") });
+  const cartridgeLoader = new CartridgeLoader();
+  // rfcclub/anima#829: the loader reads the identity sources once, so a projection compiled from
+  // that snapshot ignored every later edit until the whole server restarted. The reloader re-stats
+  // the sources on each join and re-reads them only when one changed, for this agent alone.
+  const sources = new AgentSourceReloader({
+    initial: { agent, sourceFiles: agent.sourceFiles ?? [] },
+    load: async (previous) => {
+      const reloaded = await new AgentLoader({ roomsDir: options.roomsDir })
+        .load(options.agentId, { reuseFrom: previous });
+      return { agent: reloaded, sourceFiles: reloaded.sourceFiles ?? [] };
+    },
+    compilerFor: (loaded) => createAnimaProjectionCompiler({
+      agent: loaded,
+      cartridgeRegistry,
+      cartridgeLoader,
+    }),
+    // Names only: a reload line says which identity files were re-read, not where they live.
+    log: (level, msg, fields) => console.error(JSON.stringify({
+      level, ts: new Date().toISOString(), msg, agent: options.agentId, ...fields,
+    })),
   });
 
   const stateHash = () => hash(`${agent.name}:${events.revision(agent.name)}`);
@@ -50,14 +68,17 @@ export async function createAgentContinuityService(
     readRoom: options.readRoom,
     commitRoom: options.commitRoom,
     grantStore,
-    compileProjection: (intent) => compiler.compile({
-      identity: agent.name,
-      surfaceId: intent.surfaceId,
-      mode: "plan",
-      message: intent.message,
-      cartridgeOverride: intent.cartridgeOverride,
-      hostContext: intent.hostContext,
-    }),
+    compileProjection: async (intent) => {
+      const { agent: current, compiler } = await sources.current();
+      return compiler.compile({
+        identity: current.name,
+        surfaceId: intent.surfaceId,
+        mode: "plan",
+        message: intent.message,
+        cartridgeOverride: intent.cartridgeOverride,
+        hostContext: intent.hostContext,
+      });
+    },
     canonicalStateHash: stateHash,
     claimCurrentState: (candidate) => {
       const revision = events.revision(agent.name);
