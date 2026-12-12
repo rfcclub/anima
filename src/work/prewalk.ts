@@ -103,6 +103,7 @@ const READ_ONLY_FIND_FLAGS = new Set([
 const READ_ONLY_GIT_SUBCMDS = new Set([
   "status", "diff", "log", "show", "rev-parse", "ls-files",
 ]);
+const GIT_TEXTCONV_SUBCMDS = new Set(["diff", "log", "show"]);
 const READ_ONLY_GIT_BRANCH_FLAGS = new Set([
   "--list", "-l", "--show-current", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-q", "--quiet", "--no-color",
 ]);
@@ -197,6 +198,30 @@ function isAllowedRgArgs(args: string[]): boolean {
   return true;
 }
 
+function isAllowedGitArgs(sub: string, args: string[]): boolean {
+  if (sub === "branch") {
+    return args.every((tok) => READ_ONLY_GIT_BRANCH_FLAGS.has(tok));
+  }
+  if (!READ_ONLY_GIT_SUBCMDS.has(sub)) return false;
+  let endOfOpts = false;
+  let hasNoTextconv = false;
+  for (const tok of args) {
+    if (
+      tok === "--output" || tok.startsWith("--output=")
+      || tok === "--ext-diff" || tok.startsWith("--ext-diff=")
+      || tok === "--textconv" || tok.startsWith("--textconv=")
+    ) {
+      return false;
+    }
+    if (!endOfOpts) {
+      if (tok === "--") endOfOpts = true;
+      else if (tok === "--no-textconv") hasNoTextconv = true;
+    }
+  }
+  if (GIT_TEXTCONV_SUBCMDS.has(sub) && !hasNoTextconv) return false;
+  return true;
+}
+
 /** Fail-closed check: true only when `command` is unambiguously a single read-only exploration command. */
 export function isReadOnlyShellCommand(command: string): boolean {
   const trimmed = command.trim();
@@ -212,17 +237,7 @@ export function isReadOnlyShellCommand(command: string): boolean {
     return rest.every((tok) => !tok.startsWith("-") || READ_ONLY_FIND_FLAGS.has(tok));
   }
   if (cmd === "git") {
-    const sub = tokens[1] ?? "";
-    const args = tokens.slice(2);
-    if (READ_ONLY_GIT_SUBCMDS.has(sub)) {
-      return !args.some((tok) =>
-        tok === "--output" || tok.startsWith("--output=") || tok === "--ext-diff" || tok.startsWith("--ext-diff="),
-      );
-    }
-    if (sub === "branch") {
-      return args.every((tok) => READ_ONLY_GIT_BRANCH_FLAGS.has(tok));
-    }
-    return false;
+    return isAllowedGitArgs(tokens[1] ?? "", tokens.slice(2));
   }
   return false;
 }
