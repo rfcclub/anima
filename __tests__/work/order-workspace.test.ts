@@ -1,0 +1,198 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseWorkOrdersArgs, runWorkOrdersCommand } from "../../src/work/order-cli";
+import { WorkOrderQueue } from "../../src/work/order-queue";
+import {
+  cleanupFinishedOrderWorktrees,
+  prepareOrderWorkspace,
+  sharedObjectStorePath,
+  sharedPackageStorePath,
+} from "../../src/work/order-workspace";
+
+let dir: string;
+let originDir: string;
+let workRootBase: string;
+let queue: WorkOrderQueue;
+
+function gitIn(cwd: string, args: string[]): string {
+  const proc = Bun.spawnSync(["git", ...args], {
+    cwd,
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: dir,
+      GIT_AUTHOR_NAME: "Test Author",
+      GIT_AUTHOR_EMAIL: "test@example.invalid",
+      GIT_COMMITTER_NAME: "Test Author",
+      GIT_COMMITTER_EMAIL: "test@example.invalid",
+    },
+  });
+  if (proc.exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString()}`);
+  }
+  return proc.stdout.toString().trim();
+}
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "anima-order-ws-"));
+  originDir = join(dir, "origin.git");
+  const seedDir = join(dir, "seed");
+  workRootBase = join(dir, "work-root");
+  mkdirSync(seedDir, { recursive: true });
+  mkdirSync(workRootBase, { recursive: true });
+
+  gitIn(seedDir, ["init", "-b", "master"]);
+  writeFileSync(join(seedDir, "README.md"), "# Seed\n", "utf-8");
+  gitIn(seedDir, ["add", "README.md"]);
+  gitIn(seedDir, ["commit", "-m", "initial"]);
+  gitIn(dir, ["clone", "--bare", seedDir, originDir]);
+
+  queue = WorkOrderQueue.open(join(dir, "work.db"));
+});
+
+afterEach(() => {
+  queue.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("order-workspace & Backops cleanup (#917)", () => {
+  test("creates lightweight git worktrees sharing one bare object store and package store", () => {
+    const sharedMods = join(dir, "shared-mods");
+    mkdirSync(sharedMods, { recursive: true });
+    writeFileSync(join(sharedMods, "marker.txt"), "ok\n", "utf-8");
+
+    const o1 = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 11, assignee: "finn" }).order;
+    const o2 = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 12, assignee: "cleo" }).order;
+
+    const ws1 = prepareOrderWorkspace({
+      workRootBase,
+      orderId: o1.orderId,
+      repo: "org/anima",
+      source: originDir,
+      branch: `aura/11-${o1.orderId}`,
+      base: "master",
+      sharedNodeModulesDir: sharedMods,
+    });
+    const ws2 = prepareOrderWorkspace({
+      workRootBase,
+      orderId: o2.orderId,
+      repo: "org/anima",
+      source: originDir,
+      branch: `aura/12-${o2.orderId}`,
+      base: "master",
+      sharedNodeModulesDir: sharedMods,
+    });
+
+    const expectedStore = sharedObjectStorePath(workRootBase, "org/anima");
+    expect(ws1.sharedObjectStore).toBe(expectedStore);
+    expect(ws2.sharedObjectStore).toBe(expectedStore);
+    expect(ws1.sharedPackageStore).toBe(sharedPackageStorePath(workRootBase));
+    expect(ws1.env.PNPM_STORE_DIR).toContain("pkg-store");
+    expect(ws1.env.BUN_INSTALL_CACHE_DIR).toContain("pkg-store");
+
+    // Both trees use a `.git` file pointing back to the shared bare store's worktrees dir (not full clones).
+    const gitPointer1 = readFileSync(join(ws1.tree, ".git"), "utf-8");
+    const gitPointer2 = readFileSync(join(ws2.tree, ".git"), "utf-8");
+    expect(gitPointer1).toContain("gitdir:");
+    expect(gitPointer1).toContain("worktrees");
+    expect(gitPointer2).toContain("worktrees");
+    expect(lstatSync(join(ws1.tree, "node_modules")).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(ws2.tree, "node_modules")).isSymbolicLink()).toBe(true);
+  });
+
+  test("cleanupFinishedOrderWorktrees removes done/dropped worktrees and preserves open/claimed ones", () => {
+    const openOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 1, assignee: "finn" }).order;
+    const claimedOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 2, assignee: "finn" }).order;
+    const doneOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 3, assignee: "finn" }).order;
+    const droppedOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 4, assignee: "finn" }).order;
+
+    queue.claim(claimedOrd.orderId, "finn");
+    queue.claim(doneOrd.orderId, "finn");
+    queue.complete(doneOrd.orderId, "finn", { prNumber: 55, prHead: "a".repeat(40) });
+    queue.drop(droppedOrd.orderId, "closed issue");
+
+    const wsOpen = prepareOrderWorkspace({ workRootBase, orderId: openOrd.orderId, repo: "org/anima", source: originDir, branch: "b1" });
+    const wsClaimed = prepareOrderWorkspace({ workRootBase, orderId: claimedOrd.orderId, repo: "org/anima", source: originDir, branch: "b2" });
+    const wsDone = prepareOrderWorkspace({ workRootBase, orderId: doneOrd.orderId, repo: "org/anima", source: originDir, branch: "b3" });
+    const wsDropped = prepareOrderWorkspace({ workRootBase, orderId: droppedOrd.orderId, repo: "org/anima", source: originDir, branch: "b4" });
+
+    // Dry-run reports candidates without deleting them.
+    const dryOut = JSON.parse(runWorkOrdersCommand(
+      queue,
+      parseWorkOrdersArgs(["orders", "cleanup", "--root", workRootBase, "--json"]),
+    )) as { dryRun: boolean; removed: string[]; skipped: string[] };
+    expect(dryOut.dryRun).toBe(true);
+    expect(dryOut.removed.sort()).toEqual([doneOrd.orderId, droppedOrd.orderId].sort());
+    expect(existsSync(wsDone.root)).toBe(true);
+
+    // Actual cleanup deletes done + dropped order directories and prunes shared store worktree metadata.
+    const clean = cleanupFinishedOrderWorktrees({ queue, workRootBase });
+    expect(clean.errors).toEqual([]);
+    expect(clean.removed.sort()).toEqual([doneOrd.orderId, droppedOrd.orderId].sort());
+    expect(clean.skipped.sort()).toEqual([openOrd.orderId, claimedOrd.orderId].sort());
+
+    expect(existsSync(wsDone.root)).toBe(false);
+    expect(existsSync(wsDropped.root)).toBe(false);
+    expect(existsSync(wsOpen.tree)).toBe(true);
+    expect(existsSync(wsClaimed.tree)).toBe(true);
+  });
+
+  test("preserves existing PR branch commits for resolve-review, rejects mismatched reuse, and guards dirty dropped trees", () => {
+    // Push an existing PR branch commit onto originDir without advancing master.
+    const prSeed = join(dir, "pr-seed");
+    gitIn(dir, ["clone", originDir, prSeed]);
+    gitIn(prSeed, ["checkout", "-b", "feat/pr-branch"]);
+    writeFileSync(join(prSeed, "PR_FILE.txt"), "pr commit\n", "utf-8");
+    gitIn(prSeed, ["add", "PR_FILE.txt"]);
+    gitIn(prSeed, ["commit", "-m", "pr commit"]);
+    const prSha = gitIn(prSeed, ["rev-parse", "HEAD"]);
+    gitIn(prSeed, ["push", "origin", "feat/pr-branch"]);
+
+    const revOrd = queue.enqueue({
+      kind: "resolve-review",
+      repo: "org/anima",
+      prNumber: 77,
+      prHead: prSha,
+      assignee: "finn",
+    }).order;
+    const ws = prepareOrderWorkspace({
+      workRootBase,
+      orderId: revOrd.orderId,
+      repo: "org/anima",
+      source: originDir,
+      branch: "feat/pr-branch",
+      resumeBranch: true,
+    });
+    expect(gitIn(ws.tree, ["rev-parse", "HEAD"])).toBe(prSha);
+    expect(existsSync(join(ws.tree, "PR_FILE.txt"))).toBe(true);
+
+    // Reusing the same tree when someone switched its branch must fail closed.
+    gitIn(ws.tree, ["checkout", "-b", "wrong-branch"]);
+    expect(() =>
+      prepareOrderWorkspace({
+        workRootBase,
+        orderId: revOrd.orderId,
+        repo: "org/anima",
+        source: originDir,
+        branch: "feat/pr-branch",
+        resumeBranch: true,
+      }),
+    ).toThrow(/expected "feat\/pr-branch"/);
+
+    // Restoring branch then marking dropped with uncommitted edits refuses deletion unless force=true.
+    gitIn(ws.tree, ["checkout", "feat/pr-branch"]);
+    writeFileSync(join(ws.tree, "DIRTY.txt"), "uncommitted progress\n", "utf-8");
+    queue.drop(revOrd.orderId, "handoff dirty");
+
+    const blockedClean = cleanupFinishedOrderWorktrees({ queue, workRootBase });
+    expect(blockedClean.removed).toEqual([]);
+    expect(blockedClean.errors.some((e) => e.includes(revOrd.orderId) && e.includes("uncommitted"))).toBe(true);
+    expect(existsSync(ws.tree)).toBe(true);
+
+    const forcedClean = cleanupFinishedOrderWorktrees({ queue, workRootBase, force: true });
+    expect(forcedClean.errors).toEqual([]);
+    expect(forcedClean.removed).toEqual([revOrd.orderId]);
+    expect(existsSync(ws.root)).toBe(false);
+  });
+});
