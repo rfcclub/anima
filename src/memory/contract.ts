@@ -61,6 +61,24 @@ export interface BootstrapOptions {
 }
 
 /**
+ * A bounded read of recent records.
+ *
+ * `bootstrap()` is a startup heuristic: it returns a small sample across the
+ * whole store, so filtering that sample afterwards can miss the newest records
+ * of a kind that is rare in the store. Callers that need "the N most recent
+ * records whose scope is X" pass the filter here so the store applies it
+ * before limiting.
+ */
+export interface RecentFilterOptions {
+  /** Record scopes to include; every scope when omitted. */
+  scopes?: MemoryScope[];
+  /** Only records created at or after this instant (ISO 8601). */
+  since?: string;
+  /** Maximum number of records to return. */
+  limit: number;
+}
+
+/**
  * Hook points for agents to inject custom behavior into the boot sequence.
  * All methods are optional — agents implement what they need.
  */
@@ -83,6 +101,16 @@ export interface AgentMemoryStore {
   remember(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): Promise<AgentMemoryEntry>;
   recall(query: string, options?: RecallOptions): Promise<AgentMemoryEntry[]>;
   bootstrap(options?: BootstrapOptions): Promise<AgentMemoryEntry[]>;
+  /**
+   * Bounded read of the most recent records matching a filter, newest first.
+   *
+   * Unlike `bootstrap()`, the filter is applied before the limit, so a caller
+   * asking for "the 5 newest decisions" gets them even when the store is full
+   * of newer observation records. Results are newest first. Optional: a caller
+   * whose store omits it must fall back to `bootstrap()` and say that its own
+   * selection may be incomplete.
+   */
+  recent?(options: RecentFilterOptions): Promise<AgentMemoryEntry[]>;
   /** Remove an entry by id. Returns silently if id does not exist. */
   forget(id: string): Promise<void>;
   /**

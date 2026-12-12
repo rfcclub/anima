@@ -20,6 +20,7 @@ import type {
   MemoryScope,
   RecallOptions,
   BootstrapOptions,
+  RecentFilterOptions,
 } from "./contract";
 import { MemoryWriteError } from "./errors";
 
@@ -272,6 +273,34 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
          ORDER BY confidence DESC, updated_at DESC LIMIT ?`,
       )
       .all(maxEntries) as MemoryRow[];
+    return rows.map((row) => this.rowToEntry(row));
+  }
+
+  /**
+   * Most recent records matching a filter, newest first, limited after the
+   * filter. `bootstrap()` ranks the whole store by confidence, so a caller that
+   * needs the newest records of one kind cannot filter its result without
+   * losing records.
+   */
+  async recent(options: RecentFilterOptions): Promise<AgentMemoryEntry[]> {
+    const where = ["is_active = 1"];
+    const params: Array<string | number> = [];
+    if (options.scopes && options.scopes.length > 0) {
+      const scopeFilter = scopeFilterSql(options.scopes);
+      where.push(scopeFilter.sql);
+      params.push(...scopeFilter.params);
+    }
+    if (options.since !== undefined) {
+      where.push("created_at >= ?");
+      params.push(options.since);
+    }
+    params.push(options.limit);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memories WHERE ${where.join(" AND ")}
+         ORDER BY created_at DESC, id DESC LIMIT ?`,
+      )
+      .all(...params) as MemoryRow[];
     return rows.map((row) => this.rowToEntry(row));
   }
 

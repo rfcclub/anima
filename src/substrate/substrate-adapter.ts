@@ -1,11 +1,46 @@
+import type { MemoryScope } from "../memory/contract";
+
 export type TrustLevel = "low" | "medium" | "high";
 
-export interface SubstrateSource {
-  type: "paths" | "soul"; // v1 only; reserved: sqlite, graph, mcp, harness_jsonl
+/** A source backed by files under the map root. */
+export interface PathsSubstrateSource {
+  type: "paths" | "soul"; // reserved: sqlite, graph, mcp, harness_jsonl
   paths: string[];
   trust: TrustLevel;
   weight: number; // 0.0–1.0
   evidenceRequired: boolean;
+}
+
+/**
+ * A source backed by the agent's own memory store. It has no file path: the
+ * adapter reads recent records through the store interface at retrieval time.
+ * Bounded by a hard record cap and a character budget, ordered newest first.
+ */
+export interface MemorySubstrateSource {
+  type: "memory";
+  /** Record kinds (memory scopes) to include; all kinds when omitted. */
+  kinds?: MemoryScope[];
+  /** Recency window in days; unbounded when omitted. */
+  maxAgeDays?: number;
+  /** Hard cap on rendered records; defaults to 12. */
+  limit?: number;
+  /** Character budget for the rendered block; defaults to 4000. */
+  maxChars?: number;
+  trust: TrustLevel;
+  weight: number; // 0.0–1.0
+  /** Keep only records that carry a source reference. */
+  evidenceRequired: boolean;
+}
+
+export type SubstrateSource = PathsSubstrateSource | MemorySubstrateSource;
+
+/** Where one rendered memory line came from. */
+export interface MemoryRecordProvenance {
+  id: string;
+  kind: string;
+  date: string;
+  /** The record's provenance reference, when it carries one. */
+  reference?: string;
 }
 
 export interface ScopeDefinition {
@@ -59,6 +94,8 @@ export interface RetrievalResult {
   weight: number;
   score?: number;
   evidence?: EvidenceMetadata;
+  /** Provenance of each rendered memory line, in render order. */
+  memoryProvenance?: MemoryRecordProvenance[];
   status: RetrievalStatus;
 }
 
