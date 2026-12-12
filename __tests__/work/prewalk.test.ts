@@ -153,6 +153,8 @@ describe("prewalk helpers & config", () => {
       "find src -name '*.ts'",
       "rg foo src",
       'rg "foo bar" src',
+      "rg -ni foo src",
+      "file -b package.json",
     ]) {
       expect(isReadOnlyShellCommand(allowed)).toBe(true);
     }
@@ -166,11 +168,16 @@ describe("prewalk helpers & config", () => {
       "find . -fprint out",
       "find . -fls out",
       'find . "-fprintf" out.txt x',
+      "find . -cpio out.cpio",
+      "find . -ncpio out.cpio",
+      "find . ${IFS}-delete",
+      "find . $'-delete'",
       "find . -exec sh {} \\;",
       "find . -delete",
       "git diff --output=x.txt",
       "git diff --output x.txt",
       'git diff "--output=x.txt"',
+      "git diff --output${IFS}x",
       "git diff --ext-diff",
       'git diff "--ext-diff"',
       "git log --output=x",
@@ -182,8 +189,14 @@ describe("prewalk helpers & config", () => {
       "rg --pre ./script x",
       "rg --pre=./script x",
       'rg "--pre=./script" x',
+      "rg --pre${IFS}./x",
       "rg --pre-glob '*.sh' x",
       "rg --pre-glob='*.sh' x",
+      "rg --hostname-bin=./script x",
+      "rg --hostname-bin ./script x",
+      "file -C -m magic",
+      "file -Cm magic",
+      'rg "unclosed',
     ]) {
       expect(isReadOnlyShellCommand(blocked)).toBe(false);
     }
