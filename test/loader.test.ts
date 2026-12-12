@@ -225,3 +225,38 @@ test("an extra action that prints far more than the cap is truncated before it r
   expect(flood!.stdout).toContain("[output truncated: ");
   expect(small!.stdout.trim()).toBe("hello");
 });
+
+test("load records the identity source files it read", async () => {
+  await createRoom("cleo", { gene: "AGENTS.md", soul: "SOUL.md", additional: ["banter.md"] });
+  const loader = new AgentLoader({ roomsDir });
+
+  const loaded = await loader.load("cleo");
+
+  const sources = loaded.sourceFiles ?? [];
+  expect(sources).toContain(join(roomsDir, "cleo", "config.yaml"));
+  expect(sources).toContain(join(roomsDir, "cleo", "AGENTS.md"));
+  expect(sources).toContain(join(roomsDir, "cleo", "SOUL.md"));
+  expect(sources).toContain(join(roomsDir, "cleo", "banter.md"));
+  // Included even before it exists, so a handoff written later also marks the projection stale.
+  expect(sources).toContain(join(roomsDir, "cleo", "HANDOFF.md"));
+});
+
+test("a reload re-reads an edited boot file and keeps the live stores of the agent it reuses", async () => {
+  await createRoom("cleo", { gene: "AGENTS.md", soul: "SOUL.md" });
+  const loader = new AgentLoader({ roomsDir });
+  const first = await loader.load("cleo");
+  expect(first.geneContent).toContain("Session instructions live here.");
+  expect(first.soulContent).toContain("primary boot");
+
+  await writeFile(join(roomsDir, "cleo", "SOUL.md"), "I am the edited boot file.", "utf-8");
+  await writeFile(join(roomsDir, "cleo", "AGENTS.md"), "Edited session instructions.", "utf-8");
+
+  const reloaded = await loader.load("cleo", { reuseFrom: first });
+
+  expect(reloaded.soulContent).toContain("I am the edited boot file.");
+  expect(reloaded.soulContent).not.toContain("primary boot");
+  expect(reloaded.geneContent).toContain("Edited session instructions.");
+  // Identity material is re-read; the running agent's memory wiring is not rebuilt.
+  expect(reloaded.memoryAdapter).toBe(first.memoryAdapter);
+  expect(reloaded.memoryStore).toBe(first.memoryStore);
+});
