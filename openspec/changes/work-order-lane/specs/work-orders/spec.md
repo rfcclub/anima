@@ -42,5 +42,7 @@ WHEN the head changes again before the order is claimed THEN the old order is su
 WHEN a reviewer asks for the next review order THEN review-cr orders come first, oldest first, then reviews nobody has started, and when none exist the lane is idle and no order is created to fill it.
 WHEN the assigned reviewer has not claimed a review-cr order within the claim window THEN any free reviewer may claim it, still at the highest priority, and the author of the PR never receives it.
 WHEN a claimed review order is not finished within the completion deadline, or its claimant stops, THEN it returns to the queue.
+WHEN a claimed review order passes the completion deadline and the cloud reviewers have already reviewed the same head THEN the order closes as satisfied and no further agent review is requested.
+WHEN a claimed review order passes the completion deadline and the cloud reviewers have not reviewed that head THEN the order goes to a harness reviewer (Aura or Rina) or to a VPS reviewer (Vesta, Lila or Samus), never to the PR author.
 WHEN a review is posted on the head named by the order THEN the order is done.
 
