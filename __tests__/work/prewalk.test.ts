@@ -382,8 +382,14 @@ sbx("native prewalk integration (#276)", () => {
       {
         text: '<LOOP reason="plan + edit" />',
         tools: [
-          call("p1", "record_plan", { outcome: "Edit", steps: ["Write note"], verification: "Read note" }),
+          call("p1", "record_plan", { outcome: "Edit", steps: ["Write note", "Write follow-up note"], verification: "Read notes" }),
           call("w1", "write", { path: "fallback.txt", content: "ok\n" }),
+        ],
+      },
+      {
+        text: '<LOOP reason="second mutation on walker after swap failure" />',
+        tools: [
+          call("w2", "write", { path: "fallback2.txt", content: "ok2\n" }),
         ],
       },
       { text: '<DONE reason="finished on walker after swap failure" />' },
@@ -398,11 +404,12 @@ sbx("native prewalk integration (#276)", () => {
 
     expect(res.stopCause).toBe("done");
     expect(calls).toBe(2);
-    expect(walker.requests).toHaveLength(2);
+    expect(walker.requests).toHaveLength(3);
     expect(readFileSync(join(work.root, "tree", "fallback.txt"), "utf-8")).toBe("ok\n");
-    const failedSwap = store.listEvents(work.workId).find((e) => e.kind === "prewalk-swap-failed");
-    expect(failedSwap).toBeDefined();
-    expect(JSON.stringify(failedSwap!.detail)).toContain("executor quota exhausted");
+    expect(readFileSync(join(work.root, "tree", "fallback2.txt"), "utf-8")).toBe("ok2\n");
+    const failedSwaps = store.listEvents(work.workId).filter((e) => e.kind === "prewalk-swap-failed");
+    expect(failedSwaps).toHaveLength(1);
+    expect(JSON.stringify(failedSwaps[0]!.detail)).toContain("executor quota exhausted");
   });
 
   test("revise starts on executor unless feedback explicitly asks for a new plan", async () => {

@@ -9,25 +9,25 @@ then GREEN, then focused test + `bun run typecheck && bun run build`.
 
 ## Slice 2 — SC-4 reproducible evaluation harness (fake providers)
 
-- [ ] RED. Add `__tests__/work/fixtures/prewalk-evaluation.json` (fixed task set: seed tree, goal,
+- [x] RED. Add `__tests__/work/fixtures/prewalk-evaluation.json` (fixed task set: seed tree, goal,
   pass predicate; tasks cover explore→plan→write, failed-first-mutation recovery,
   revise-on-executor) and `__tests__/work/prewalk-evaluation.test.ts` asserting the paired-report
   shape (same tasks + same limits for both profiles; per-task cost/tokens/wall-time/pass-rate
   fields). Run `bun test __tests__/work/prewalk-evaluation.test.ts`; confirm failure for the
   intended reason (harness/report absent).
-- [ ] GREEN. Build the harness in the test (no new production module unless a seam is missing):
+- [x] GREEN. Build the harness in the test (no new production module unless a seam is missing):
   run each fixture task twice — single-model baseline profile and prewalk profile (walker+executor
   pins) — through the real `createSessionExecutor` path with scripted fake providers; collect
   `prewalk-spend` phase turns + `ProviderUsage` (unknown counts recorded as unknown, never
   zero-filled) + wall time + pass predicate over the final tree. Emit the paired report record.
-- [ ] Assert CI discipline: fake providers only — the test must fail if a live provider factory is
+- [x] Assert CI discipline: fake providers only — the test must fail if a live provider factory is
   constructed; keep `__tests__/work/no-live-calls.test.ts` green (no API hosts/fetch/`gh`).
-- [ ] Run `bun test __tests__/work/prewalk-evaluation.test.ts __tests__/work/prewalk.test.ts`,
+- [x] Run `bun test __tests__/work/prewalk-evaluation.test.ts __tests__/work/prewalk.test.ts`,
   then `bun run typecheck && bun run build`.
 
 ## Test-hardening option (SC-3 count assert)
 
-- [ ] Optional, same slice: add an explicit count assertion on `prewalk-swap-failed` events in
+- [x] Optional, same slice: add an explicit count assertion on `prewalk-swap-failed` events in
   prewalk.test.ts:379's scenario (currently "recorded once" is structural via `swapAttempted`,
   executor.ts:322/326–327 — see design.md D4). If added, update design.md's SC-3 row from
   "structural" to "asserted"; do not claim it until it exists.

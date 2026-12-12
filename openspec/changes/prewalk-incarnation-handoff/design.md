@@ -32,14 +32,14 @@ Events: `prewalk-plan` (executor.ts:311), `prewalk-mutation-blocked` (:315), `pr
 | S5 — plan-gated mutations before dispatch, plan-required result | Shipped | `beforeToolCall` (executor.ts:306–320): invalid plan → handled `Error:` (:309); unplanned mutation → blocked with "record an execution plan first…" (:317); loop surfaces it as tool error without dispatch (loop.ts:385–386). Test: prewalk.test.ts:297–354 |
 | S6 — switch model at next query, same session/transcript, hold later same-batch writes, lookup failure keeps walker + one failure event | Shipped, **one sub-clause dropped** (D2) | `pendingSwap` consumed after the turn's tool batch (loop.ts:476–490); swap once via `swapAttempted` set before try (executor.ts:326–327); same sessionId asserted (:360), exactly one `prewalk-swap` (:373). Lookup failure: walker continues, reason recorded (prewalk.test.ts:379–406). Dropped: same-batch fencing — the loop finishes the current batch before swapping |
 | S7 — executor wiring + revise role + settle compaction in same budget | Shipped | Revise starts on executor unless `needsRewalkFromFeedback` (executor.ts:257–263; test :408–432); settle compaction after executor finishes (loop.ts:449–472), failure → `prewalk-compact-failed` without failing done (test :434–462); phase tracked via `req.work.phase` |
-| S8 — reproducible evaluation, fake pair, paired metrics | **Not shipped — this is Slice 2** | No `prewalk-evaluation` test/fixture on master (grep: 0 hits). See SC-4 definition below + tasks.md |
+| S8 — reproducible evaluation, fake pair, paired metrics | **Shipped (Slice 2)** | Fixed fixture `__tests__/work/fixtures/prewalk-evaluation.json` + paired harness `__tests__/work/prewalk-evaluation.test.ts` (`meterProvider` -> `TokenLedger` -> `CostReporter`, fake providers only, live-provider guard) |
 
 ### SC mapping (many-to-one where the shipped tests combine criteria)
 
 - **SC-1** (one confirmed mutation → one switch; same session/trajectory; phase event names the plan receipt): covered **jointly with SC-2** by prewalk.test.ts:297 ("plan-required, failed-mutation non-swap, atomic same-conversation swap, and compaction-on-return") — withheld write never lands (:343), "record an execution plan first" (:354), same sessionId on executor (:360), exactly one `prewalk-swap` (:373). Table entry is **many-to-one**, not 1:1. Plan receipt = `prewalk-plan` event + plan embedded in the swap event (executor.ts:334), not a store receipt (D3).
 - **SC-2** (walker without plan: edit/write withheld before dispatch, plan-required message): same test :297 (see SC-1 note). Asserted at :343/:354.
-- **SC-3** (executor lookup rejected: same walker continues under original caps, failure recorded once): prewalk.test.ts:379 — walker continues (2 requests, :401), failed detail "executor quota exhausted" (:403–405). "Recorded once" is **structural, not a count assertion on failed events**: `swapAttempted` is set before the try (executor.ts:322 guard, :326–327 set), so a second mutation cannot re-attempt within the session. The table/test record this honestly; adding an explicit count assert on `prewalk-swap-failed` is listed in tasks.md as a Slice-2 test-hardening option, not claimed as shipped.
-- **SC-4** (paired evaluation, fake in CI, live separately approved): **Slice 2 delivers the harness/task-set definition** (below). Not yet shipped.
+- **SC-3** (executor lookup rejected: same walker continues under original caps, failure recorded once): prewalk.test.ts:379 — walker continues through a second post-failure mutation (`fallback2.txt`, 3 requests, `calls === 2`), failed detail `"executor quota exhausted"` recorded, and `prewalk-swap-failed` event count is **asserted** (`toHaveLength(1)`).
+- **SC-4** (paired evaluation, fake in CI, live separately approved): **Shipped (Slice 2)** in `__tests__/work/fixtures/prewalk-evaluation.json` + `__tests__/work/prewalk-evaluation.test.ts` (fixed 3-task set, identical limits across single-model baseline and prewalk profiles, paired cost/tokens/wall-time/turns/pass-rate report with exact pricing/cache-read and failed-edit assertions, unknown-usage `NULL` discipline, live-provider rejection guard). The non-sandboxed guardrails, fixture validation, and unknown-usage checks run on every platform (including Linux CI), while the sandboxed `sbx` paired execution runs on sandbox-capable macOS runners (`/usr/bin/sandbox-exec`). Fake numbers = plumbing proof only; live run separately approved.
 - **SC-5** (fake pair exercises plan-required, successful swap, failed swap, revise-on-executor, compaction): shipped as the four integration tests prewalk.test.ts:297/:379/:408/:434 (plus helper/config tests :130–294).
 
 ### Renumbering (explicit)
@@ -72,10 +72,7 @@ at production.ts:180 is an unrelated handoff-line parser, not a prewalk TODO.
   receipt table with lease/generation fencing. Plan durability is the `prewalk-plan` work event
   plus re-derivation on resume (executor.ts:254–260); swap names the plan in its event detail.
   Accepted-as-shipped.
-- **D4 (recorded-once assertions): structural, not counted.** SC-3's "recorded once" and old
-  S2's transition-once rest on `swapAttempted` + event appends, not on failed-event count
-  asserts. Slice 2 may add the count assert for SC-3 (tasks.md) — until then the table says
-  structural. Not silently upgraded to asserted.
+- **D4 (recorded-once assertions): SC-3 asserted in Slice 2.** SC-3's `prewalk-swap-failed` recorded-once behavior is now explicitly **asserted** (`toHaveLength(1)` after a second post-failure mutation in `prewalk.test.ts:379`), while old S2's store transition-once remains structural via `swapAttempted` + event appends.
 
 ## Architecture (as shipped, for the record)
 
