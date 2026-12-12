@@ -3,7 +3,12 @@
  * Kept separate from `cli.ts` so argument parsing and formatting are directly testable.
  */
 
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { WorkOrder, WorkOrderQueue, WorkOrderState } from "./order-queue";
+import { migrateBlockedWorksToOrders, type MigrateBlockedWorksResult, type OrderMigrationGitHub } from "./order-migration";
+import { cleanupFinishedOrderWorktrees } from "./order-workspace";
+import type { WorkStore } from "./store";
 
 export type WorkOrdersCommand =
   | { sub: "list"; agent?: string; state?: WorkOrderState; repo?: string; json: boolean }
@@ -11,7 +16,9 @@ export type WorkOrdersCommand =
   | { sub: "claim"; orderId: string; agent: string; json: boolean }
   | { sub: "complete"; orderId: string; agent: string; prNumber?: number; prHead?: string; json: boolean }
   | { sub: "handoff"; orderId: string; agent: string; note: string; json: boolean }
-  | { sub: "drop"; orderId: string; note?: string; json: boolean };
+  | { sub: "drop"; orderId: string; note?: string; json: boolean }
+  | { sub: "cleanup"; root?: string; apply: boolean; json: boolean }
+  | { sub: "migrate"; apply: boolean; json: boolean };
 
 const USAGE = [
   "usage: anima work orders <subcommand> [options]",
@@ -21,6 +28,8 @@ const USAGE = [
   "  complete <orderId> --agent <id> [--pr <number>] [--head <sha>] [--json]",
   "  handoff <orderId> --agent <id> --note <text> [--json]",
   "  drop <orderId> [--note <text>] [--json]",
+  "  cleanup [--root <dir>] [--apply] [--json]",
+  "  migrate [--apply] [--json]",
 ].join("\n");
 
 function takeValue(args: readonly string[], index: number, flag: string): string {
@@ -43,12 +52,19 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
   let prNumber: number | undefined;
   let prHead: string | undefined;
   let note: string | undefined;
+  let root: string | undefined;
+  let apply = false;
   const positional: string[] = [];
 
   for (let i = 2; i < args.length; i++) {
     const token = args[i]!;
     if (token === "--json") {
       json = true;
+    } else if (token === "--apply") {
+      apply = true;
+    } else if (token === "--root") {
+      root = takeValue(args, i, token);
+      i += 1;
     } else if (token === "--agent") {
       agent = takeValue(args, i, token);
       i += 1;
@@ -103,6 +119,12 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
     case "drop":
       if (positional.length !== 1) throw new Error("usage: anima work orders drop <orderId> [--note <text>] [--json]");
       return { sub, orderId: positional[0]!, note, json };
+    case "cleanup":
+      if (positional.length > 0) throw new Error("usage: anima work orders cleanup [--root <dir>] [--apply] [--json]");
+      return { sub, root, apply, json };
+    case "migrate":
+      if (positional.length > 0) throw new Error("usage: anima work orders migrate [--apply] [--json]");
+      return { sub, apply, json };
     default:
       throw new Error(USAGE);
   }
@@ -155,5 +177,27 @@ export function runWorkOrdersCommand(queue: WorkOrderQueue, cmd: WorkOrdersComma
       if (!res.ok) throw new Error(`drop refused (${res.reason}): ${cmd.orderId}`);
       return cmd.json ? JSON.stringify(res, null, 2) + "\n" : `${formatOrder(res.order)}\n`;
     }
+    case "cleanup": {
+      const workRootBase = cmd.root ?? process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
+      const res = cleanupFinishedOrderWorktrees({ queue, workRootBase, dryRun: !cmd.apply });
+      if (cmd.json) return JSON.stringify({ dryRun: !cmd.apply, ...res }, null, 2) + "\n";
+      return `cleanup (${cmd.apply ? "applied" : "dry-run"}): removed=${res.removed.length} skipped=${res.skipped.length} errors=${res.errors.length}\n`;
+    }
+    case "migrate":
+      throw new Error("migrate requires async execution via runWorkOrdersMigrateCommand");
   }
+}
+
+export async function runWorkOrdersMigrateCommand(
+  deps: { store: WorkStore; queue: WorkOrderQueue; github: OrderMigrationGitHub },
+  cmd: Extract<WorkOrdersCommand, { sub: "migrate" }>,
+): Promise<string> {
+  const res: MigrateBlockedWorksResult = await migrateBlockedWorksToOrders({
+    store: deps.store,
+    queue: deps.queue,
+    github: deps.github,
+    apply: cmd.apply,
+  });
+  if (cmd.json) return JSON.stringify(res, null, 2) + "\n";
+  return `migrate (${res.dryRun ? "dry-run" : "applied"}): inspected=${res.inspected} created=${res.createdOrders.length} archived=${res.archived} skipped=${res.skipped} errors=${res.errors.length}\n`;
 }

@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ghOrderScannerGitHub } from "../../src/work/gh-adapter";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
   scanWorkOrders,
+  startWorkOrderScanner,
   type ApprovedIssueCandidate,
   type OpenPrCandidate,
   type OrderScannerGitHub,
@@ -269,5 +271,70 @@ describe("scanWorkOrders (#917)", () => {
     // An unassigned scanned order is immediately pullable via pullAndClaim.
     const pulled = queue.pullAndClaim("finn");
     expect(pulled?.orderId).toBe(scan2.created[0]!.orderId);
+  });
+
+  test("ghOrderScannerGitHub parses issues, skips backlog, marks open-PR issues, and reads PR feedback", async () => {
+    const calls: string[][] = [];
+    const adapter = ghOrderScannerGitHub(async (args) => {
+      calls.push(args);
+      if (args[0] === "issue" && args[1] === "list") {
+        return JSON.stringify([
+          { number: 1, title: "Ready issue", labels: [{ name: "orca:approved" }, { name: "assigned:finn" }] },
+          { number: 2, title: "Has open PR", labels: [{ name: "orca:approved" }] },
+          { number: 3, title: "Backlog draft", labels: [{ name: "orca:approved" }, { name: "orca:backlog" }] },
+        ]);
+      }
+      if (args[0] === "pr" && args[1] === "list") {
+        return JSON.stringify([
+          { number: 10, headRefName: "finn/2-fix", headRefOid: HEAD1, title: "fix", body: "Closes #2", author: { login: "finn-bot" }, isDraft: false, labels: [] },
+        ]);
+      }
+      if (args[0] === "issue" && args[1] === "view") {
+        return JSON.stringify({ state: "OPEN", labels: [{ name: "orca:approved" }] });
+      }
+      if (args[1] === "repos/org/anima/pulls/10") {
+        return JSON.stringify({
+          number: 10, state: "open", html_url: "https://example.invalid/10",
+          head: { sha: HEAD1, ref: "finn/2-fix" }, base: { ref: "master", repo: { full_name: "org/anima" } },
+          body: "Closes #2", user: { login: "finn-bot" },
+        });
+      }
+      if (args[1]?.startsWith("repos/org/anima/pulls/10/reviews")) {
+        return JSON.stringify([
+          { id: 1, state: "CHANGES_REQUESTED", commit_id: HEAD1, submitted_at: "2026-12-12T10:00:00Z", user: { login: "cleo-bot", type: "Bot" }, html_url: "" },
+        ]);
+      }
+      if (args[0] === "api" && args[1] === "graphql") {
+        return JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: false }] } } } } });
+      }
+      throw new Error(`unexpected gh args: ${args.join(" ")}`);
+    }, { reviewerLogins: ["cleo-bot"] });
+
+    const issues = await adapter.listApprovedIssues("org/anima");
+    expect(issues.map((i) => ({ number: i.number, hasOpenPr: i.hasOpenPr }))).toEqual([
+      { number: 1, hasOpenPr: false },
+      { number: 2, hasOpenPr: true },
+    ]);
+    const feedback = await adapter.readPrFeedback("org/anima", 10);
+    expect(feedback.changeRequests).toBe(1);
+    expect(feedback.unresolvedComments).toBe(1);
+    expect(feedback.reviewRound).toBe(1);
+    expect(await adapter.isIssueOpenAndApproved("org/anima", 1)).toEqual({ open: true, approved: true });
+    expect(calls.length).toBeGreaterThanOrEqual(5);
+  });
+
+  test("startWorkOrderScanner runs initial scan and stops cleanly", async () => {
+    gh.issues.set("org/anima", [{ repo: "org/anima", number: 88, labels: ["orca:approved"] }]);
+    gh.prs.set("org/anima", []);
+    const stop = startWorkOrderScanner({
+      queue,
+      github: gh,
+      repos: ["org/anima"],
+      knownAgents: new Set(["finn"]),
+      intervalMs: 60_000,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    stop();
+    expect(queue.list({ state: "open" })).toHaveLength(1);
   });
 });

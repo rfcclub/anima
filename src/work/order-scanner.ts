@@ -268,3 +268,53 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     errors,
   };
 }
+
+export interface StartWorkOrderScannerOptions extends ScanWorkOrdersDeps {
+  intervalMs?: number;
+  log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
+  /** Runs an initial scan immediately on start when true (default true). */
+  runOnStart?: boolean;
+}
+
+/**
+ * Starts the non-overlapping periodic work order scanner (`ORDER_SCAN_INTERVAL_MS` = 5 min default).
+ * Returns a stop callback that clears the timer cleanly.
+ */
+export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): () => void {
+  const intervalMs = Math.max(100, options.intervalMs ?? ORDER_SCAN_INTERVAL_MS);
+  let running = false;
+  let stopped = false;
+
+  const runOnce = async (): Promise<void> => {
+    if (running || stopped) return;
+    running = true;
+    try {
+      const res = await scanWorkOrders(options);
+      if (res.created.length > 0 || res.dropped.length > 0) {
+        options.log?.("info", "work order scan completed", {
+          created: res.created.length,
+          dropped: res.dropped.length,
+          skippedDuplicates: res.skippedDuplicates,
+        });
+      }
+      if (res.errors.length > 0) {
+        options.log?.("error", "work order scan encountered errors", {
+          errors: res.errors,
+        });
+      }
+    } catch (error) {
+      options.log?.("error", "work order scan failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      running = false;
+    }
+  };
+
+  if (options.runOnStart !== false) void runOnce();
+  const timer = setInterval(() => { void runOnce(); }, intervalMs);
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}

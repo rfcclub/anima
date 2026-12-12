@@ -5,7 +5,9 @@
  */
 
 import type { GhRunner } from "../mesh-jobs/github";
-import type { PullRequestInfo, ReviewCommentInfo, ReviewInfo, WorkGitHub } from "./evidence";
+import { readReviews, type PullRequestInfo, type ReviewCommentInfo, type ReviewInfo, type WorkGitHub } from "./evidence";
+import type { OrderMigrationGitHub } from "./order-migration";
+import type { ApprovedIssueCandidate, OpenPrCandidate, OrderScannerGitHub, PrFeedbackSummary } from "./order-scanner";
 
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -159,6 +161,177 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
         : null;
       if (!method) throw new Error(`${repo} allows no merge strategy`);
       await run(["pr", "merge", String(number), "--repo", repo, method, "--match-head-commit", head]);
+    },
+  };
+}
+
+function collectIssueNumbersFromPr(pr: {
+  headRefName?: string;
+  title?: string;
+  body?: string | null;
+  closingIssuesReferences?: Array<{ number?: number }>;
+}): number[] {
+  const numbers = new Set<number>();
+  for (const ref of pr.closingIssuesReferences ?? []) {
+    if (Number.isSafeInteger(ref?.number) && ref.number! >= 1) numbers.add(ref.number!);
+  }
+  const text = `${pr.headRefName ?? ""} ${pr.title ?? ""} ${pr.body ?? ""}`;
+  for (const match of text.matchAll(/(?:Closes|Fixes|Resolves)\s+#(\d+)|\b(?:work|aura|aria|coda|rina|erza|mira|miriam|carin|samus|europa|lila|luna|vesta|iris|lyra|eve|maria)\/(\d+)(?:-|\b)/gi)) {
+    const n = Number(match[1] ?? match[2]);
+    if (Number.isSafeInteger(n) && n >= 1) numbers.add(n);
+  }
+  return [...numbers];
+}
+
+function countIndependentStandingChanges(
+  reviews: readonly ReviewInfo[],
+  headSha: string,
+  authorLogin: string,
+  configuredLogins?: readonly string[],
+): number {
+  const headLower = headSha.toLowerCase();
+  const authorLower = authorLogin.toLowerCase();
+  if (configuredLogins && configuredLogins.length > 0) {
+    return readReviews([...reviews], {
+      head: headSha,
+      authorActor: authorLogin,
+      reviewerLogins: [...configuredLogins],
+    }).standingChanges.length;
+  }
+  const latestByReviewer = new Map<string, ReviewInfo>();
+  for (const review of reviews) {
+    if (review.commitId.toLowerCase() !== headLower) continue;
+    const login = review.authorLogin.toLowerCase();
+    if (!login || login === authorLower) continue;
+    if (review.state === "COMMENTED" || review.state === "PENDING") continue;
+    const prev = latestByReviewer.get(login);
+    if (!prev || review.submittedAt >= prev.submittedAt) {
+      latestByReviewer.set(login, review);
+    }
+  }
+  return [...latestByReviewer.values()].filter((r) => r.state === "CHANGES_REQUESTED").length;
+}
+
+/**
+ * GitHub adapter for `scanWorkOrders` and `migrateBlockedWorksToOrders` (#917),
+ * backed by the caller's `GhRunner` and sharing `ghWorkGitHub` fail-closed parsing.
+ */
+export function ghOrderScannerGitHub(
+  run: GhRunner,
+  options: { approvalLabel?: string; reviewerLogins?: readonly string[] } = {},
+): OrderScannerGitHub & OrderMigrationGitHub {
+  const approvalLabel = options.approvalLabel ?? "orca:approved";
+  const workGh = ghWorkGitHub(run);
+
+  async function readPrFeedback(repo: string, number: number): Promise<PrFeedbackSummary> {
+    checkRepo(repo);
+    if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
+    const [pr, reviews, unresolvedComments] = await Promise.all([
+      workGh.pullRequest(repo, number),
+      workGh.reviews(repo, number),
+      workGh.unresolvedThreads!(repo, number),
+    ]);
+    const headLower = pr.headSha.toLowerCase();
+    const changeRequests = countIndependentStandingChanges(
+      reviews,
+      pr.headSha,
+      pr.authorLogin,
+      options.reviewerLogins,
+    );
+    const changesOnHead = reviews.filter(
+      (r) => r.commitId.toLowerCase() === headLower && r.state === "CHANGES_REQUESTED",
+    ).length;
+    const reviewRound = changesOnHead > 0 ? changesOnHead : unresolvedComments > 0 ? 1 : 0;
+    return {
+      headSha: pr.headSha,
+      state: pr.state,
+      merged: pr.merged,
+      authorLogin: pr.authorLogin,
+      changeRequests,
+      unresolvedComments,
+      reviewRound,
+    };
+  }
+
+  return {
+    async listApprovedIssues(repo: string): Promise<ApprovedIssueCandidate[]> {
+      checkRepo(repo);
+      const [rawIssues, rawPrs] = await Promise.all([
+        run([
+          "issue", "list", "--repo", repo, "--state", "open", "--label", approvalLabel,
+          "--json", "number,title,labels", "--limit", "100",
+        ]),
+        run([
+          "pr", "list", "--repo", repo, "--state", "open",
+          "--json", "number,headRefName,title,body,closingIssuesReferences", "--limit", "100",
+        ]),
+      ]);
+      const issues = JSON.parse(rawIssues) as Array<{ number: number; title?: string; labels?: Array<{ name?: string }> }>;
+      const prs = JSON.parse(rawPrs) as Array<{
+        number: number; headRefName?: string; title?: string; body?: string | null;
+        closingIssuesReferences?: Array<{ number?: number }>;
+      }>;
+      if (!Array.isArray(issues) || !Array.isArray(prs)) {
+        throw new Error(`unexpected GitHub list response for ${repo}`);
+      }
+      const issuesWithPr = new Set<number>();
+      for (const pr of prs) {
+        for (const num of collectIssueNumbersFromPr(pr)) issuesWithPr.add(num);
+      }
+      const out: ApprovedIssueCandidate[] = [];
+      for (const item of issues) {
+        if (!Array.isArray(item.labels)) throw new Error(`issue labels unreadable: ${repo}#${item.number}`);
+        const labels = item.labels.map((l) => String(l?.name ?? "")).filter(Boolean);
+        if (labels.some((l) => l.toLowerCase() === "orca:backlog")) continue;
+        out.push({
+          repo,
+          number: item.number,
+          title: item.title,
+          labels,
+          hasOpenPr: issuesWithPr.has(item.number),
+        });
+      }
+      return out;
+    },
+
+    async listOpenPrs(repo: string): Promise<OpenPrCandidate[]> {
+      checkRepo(repo);
+      const raw = await run([
+        "pr", "list", "--repo", repo, "--state", "open",
+        "--json", "number,headRefOid,author,isDraft,labels", "--limit", "100",
+      ]);
+      const prs = JSON.parse(raw) as Array<{
+        number: number; headRefOid?: string; author?: { login?: string }; isDraft?: boolean;
+        labels?: Array<{ name?: string }>;
+      }>;
+      if (!Array.isArray(prs)) throw new Error(`unexpected PR list response for ${repo}`);
+      return prs
+        .filter((p) => !p.isDraft && typeof p.headRefOid === "string" && p.headRefOid.length > 0)
+        .map((p) => ({
+          repo,
+          number: p.number,
+          headSha: String(p.headRefOid),
+          authorLogin: String(p.author?.login ?? ""),
+          state: "open" as const,
+          merged: false,
+          labels: Array.isArray(p.labels) ? p.labels.map((l) => String(l?.name ?? "")).filter(Boolean) : [],
+        }));
+    },
+
+    readPrFeedback,
+
+    async isIssueOpenAndApproved(repo: string, number: number): Promise<{ open: boolean; approved: boolean }> {
+      checkRepo(repo);
+      if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not an issue number: ${number}`);
+      const parsed = JSON.parse(await run([
+        "issue", "view", String(number), "--repo", repo, "--json", "state,labels",
+      ])) as { state?: string; labels?: Array<{ name?: string }> };
+      if (!Array.isArray(parsed.labels)) throw new Error(`issue labels unreadable: ${repo}#${number}`);
+      const labels = parsed.labels.map((l) => String(l?.name ?? "").toLowerCase()).filter(Boolean);
+      return {
+        open: String(parsed.state ?? "").toUpperCase() === "OPEN",
+        approved: labels.includes(approvalLabel.toLowerCase()) && !labels.includes("orca:backlog"),
+      };
     },
   };
 }
