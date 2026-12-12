@@ -1,0 +1,28 @@
+fix(experiments): per-mode measurement, tiered verdict and provider-pinned ML-DSA encoding (#771)
+
+Address the review findings on the post-quantum readiness experiment.
+
+- envelope: only the schemes a policy actually requires must exist and be
+  performable, so a valid classical-only envelope verifies on a runtime without
+  ML-DSA instead of being refused as unsupported_algorithm.
+- readiness: one row per mode with a status (measured / unavailable / failed) and
+  the missing scheme named, so classical-only is measured on Bun while pq-only and
+  hybrid-required report unavailable and the overall verdict stays INCONCLUSIVE.
+- readiness: capability probes are memoized and run before every timing loop, so
+  the per-operation numbers contain no repeated key generation; the RSS figure is
+  renamed to an endpoint delta and no longer described as an upper bound.
+- readiness: every check runs through a wrapper that turns provider and fixture
+  errors into reported failures; fixture key derivation is a checked step; PASS now
+  requires the platform adapter (isPlatformScheme) whose id is a FIPS 204 parameter
+  set, so an injected look-alike stays mechanics-only.
+- readiness: RFC 8032 vectors are reported as two independent claims, verifying the
+  published signature and reproducing the public key and signature bytes, because
+  they can fail separately.
+- schemes/tests: pin the ML-DSA PKCS#8 seed tail (04228020) against the provider's
+  own export and assert that 04220420 is rejected by the decoder; the measured SPKI
+  sizes (1334/1974/2614) are pinned by the existing parameter-set tests.
+- docs: ADR methodology, three-run ranges and the per-mode availability table.
+
+Measured: Bun 1.3.14 -> INCONCLUSIVE (classical-only 430 B measured; pq-only and
+hybrid-required unavailable, ml-dsa-65 missing). Node 26.5.0 / OpenSSL 3.6.3 ->
+PASS with all three modes measured.
