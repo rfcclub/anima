@@ -58,6 +58,7 @@ export interface LoopHostStep { id: string; seq: number; kind: string }
 export interface LoopHostTools {
   definitions: ProviderToolDefinition[];
   execute(call: ProviderToolCall, signal?: AbortSignal): Promise<string>;
+  executeWithOutcome?(call: ProviderToolCall, signal?: AbortSignal): Promise<{ text: string; ok: boolean }>;
 }
 
 const TOOL_RESULT_CAP = 8_000;
@@ -120,6 +121,15 @@ export interface LoopRunOptions {
     prompt: string;
     tools: LoopHostTools;
     check: () => string | null;
+  };
+  /** Native two-model prewalk lifecycle (rfcclub/anima#276): walker reads/plans, executor edits. */
+  prewalk?: {
+    initialPhase: "walker" | "executor";
+    walkerTools?: ProviderToolDefinition[];
+    beforeToolCall?(call: ProviderToolCall, phase: "walker" | "executor"): { blockReason?: string; handleText?: string; ok?: boolean } | void;
+    afterToolCall?(call: ProviderToolCall, phase: "walker" | "executor", text: string, ok: boolean): boolean;
+    swapToExecutor(): Promise<{ provider: Provider; model: string; steering?: string } | null>;
+    compactOnSettle?: boolean;
   };
 }
 
@@ -261,6 +271,11 @@ export async function runLoopMode(
   let handoffFrom: number | undefined;
   let handoffLast = 0;
   let handoffCause: "deadline" | "max_reached" = "deadline";
+  let activeProvider = provider;
+  let activeModel = options.model ?? agent.config.provider.model;
+  let activePhase = options.prewalk?.initialPhase;
+  let pendingSwap = false;
+  let pendingSteering: string | undefined;
   for (let i = first; ; i++) {
     if (handoffFrom === undefined) {
       const overLimit = i > last;
@@ -276,7 +291,10 @@ export async function runLoopMode(
       return finish(handoffCause, i - 1, { reason: handoffCause, outcome: "completed" });
     }
     const inHandoff = handoffFrom !== undefined;
-    const turnTools = inHandoff ? options.handoff!.tools : options.host?.tools;
+    const baseTools = inHandoff ? options.handoff!.tools : options.host?.tools;
+    const turnTools = !inHandoff && baseTools && activePhase === "walker" && options.prewalk?.walkerTools?.length
+      ? { ...baseTools, definitions: [...baseTools.definitions, ...options.prewalk.walkerTools] }
+      : baseTools;
     const turns = sessionManager.getTurns(sessionId);
 
     let output: string;
@@ -290,20 +308,23 @@ export async function runLoopMode(
           loop: true,
         });
       if (options.host) stepId = options.host.beginStep({ seq: i, kind: "provider", sessionId });
-      const result = await provider.query({
+      const callLink = options.host?.link
+        ? { ...options.host.link, ...(activePhase ? { phase: activePhase } : {}) }
+        : undefined;
+      const result = await activeProvider.query({
         agent: agent.name,
         sessionId,
         ...(options.signal ? { signal: options.signal } : {}),
-        ...(options.host?.link ? { work: options.host.link } : {}),
+        ...(callLink ? { work: callLink } : {}),
         mode: (options.permissionMode as never) ?? agent.config.session.defaultMode,
         cwd: agent.roomDir,
         ...(turnTools ? { tools: turnTools.definitions } : {}),
-        model: options.model ?? agent.config.provider.model,
+        model: activeModel,
         system: sys,
         cachePrefix: staticPrefix,
         staticHash,
         ...(options.cleanWorkPrompt !== undefined
-          ? { promptCacheKey: headlessCacheKey(staticPrefix, options.host?.tools?.definitions ?? []) } : {}),
+          ? { promptCacheKey: headlessCacheKey(staticPrefix, turnTools?.definitions ?? []) } : {}),
         messages: buildSessionMessagesFromTurns(turns, currentMessage, options.mailContext),
       });
 
@@ -344,14 +365,45 @@ export async function runLoopMode(
         }
         let toolStep: string | undefined;
         let text: string;
-        try {
-          toolStep = options.host!.beginStep({ seq: i, kind: "tool", sessionId, toolName: toolCall.name });
-          text = capToolResult(await hostTools.execute(toolCall, options.signal));
-          options.host!.endStep(toolStep, "completed");
-        } catch (error) {
-          text = `Error: ${error instanceof Error ? error.message : String(error)}`;
-          if (toolStep) {
-            try { options.host!.endStep(toolStep, "unknown"); } catch { /* left open */ }
+        const preDecision = !inHandoff && activePhase ? options.prewalk?.beforeToolCall?.(toolCall, activePhase) : undefined;
+        if (preDecision?.handleText !== undefined) {
+          try {
+            toolStep = options.host!.beginStep({ seq: i, kind: "tool", sessionId, toolName: toolCall.name });
+            text = capToolResult(preDecision.handleText);
+            options.host!.endStep(toolStep, "completed");
+            if (preDecision.ok !== false && activePhase && options.prewalk?.afterToolCall?.(toolCall, activePhase, text, true)) {
+              pendingSwap = true;
+            }
+          } catch (error) {
+            text = `Error: ${error instanceof Error ? error.message : String(error)}`;
+            if (toolStep) {
+              try { options.host!.endStep(toolStep, "unknown"); } catch { /* left open */ }
+            }
+          }
+        } else if (preDecision?.blockReason) {
+          text = `Error: ${preDecision.blockReason}`;
+        } else {
+          try {
+            toolStep = options.host!.beginStep({ seq: i, kind: "tool", sessionId, toolName: toolCall.name });
+            let ok = true;
+            if (hostTools.executeWithOutcome) {
+              const outcome = await hostTools.executeWithOutcome(toolCall, options.signal);
+              text = capToolResult(outcome.text);
+              ok = outcome.ok;
+            } else {
+              text = capToolResult(await hostTools.execute(toolCall, options.signal));
+              const trimmed = text.trim();
+              ok = !/^Error:/i.test(trimmed) && !/(?:^|\n)(?:\[exit code [1-9]\d*\]|\[timed out after \d+s and stopped\]|\[aborted:[^\n]*\])$/.test(trimmed);
+            }
+            options.host!.endStep(toolStep, "completed");
+            if (!inHandoff && activePhase && options.prewalk?.afterToolCall?.(toolCall, activePhase, text, ok)) {
+              pendingSwap = true;
+            }
+          } catch (error) {
+            text = `Error: ${error instanceof Error ? error.message : String(error)}`;
+            if (toolStep) {
+              try { options.host!.endStep(toolStep, "unknown"); } catch { /* left open */ }
+            }
           }
         }
         sections.push(`#${toolCall.id} ${toolCall.name} ${toolCall.arguments.slice(0, 300)}\n${text}`);
@@ -392,19 +444,60 @@ export async function runLoopMode(
         remaining = blocker;
         return finish("blocked", i, { reason: "blocked", outcome: "completed" });
       }
+      if (options.prewalk?.compactOnSettle && activePhase === "executor") {
+        const settleTurns = sessionManager.getTurns(sessionId);
+        if (settleTurns.length > 0) {
+          const settleStep = options.host?.beginStep({ seq: i, kind: "compaction", sessionId });
+          try {
+            const settleLink = options.host?.link ? { ...options.host.link, phase: activePhase } : undefined;
+            const settleCompactor = new Compactor({
+              provider: activeProvider,
+              store,
+              sessionId,
+              model: activeModel,
+              ...(settleLink ? { work: settleLink } : {}),
+            });
+            await settleCompactor.summarize(turnsToSessionTurns(settleTurns));
+            if (settleStep) options.host!.endStep(settleStep, "completed");
+            await sessionManager.compact(sessionId, "hard");
+          } catch {
+            if (settleStep) {
+              try { options.host!.endStep(settleStep, "unknown"); } catch { /* left open */ }
+            }
+          }
+        }
+      }
       return finish("done", i);
+    }
+
+    if (pendingSwap && activePhase === "walker" && options.prewalk) {
+      pendingSwap = false;
+      try {
+        const swapped = await options.prewalk.swapToExecutor();
+        if (swapped) {
+          activeProvider = swapped.provider;
+          activeModel = swapped.model;
+          activePhase = "executor";
+          pendingSteering = swapped.steering;
+        }
+      } catch {
+        // Swap failure keeps walker active cleanly; caller persists prewalk-swap-failed event.
+      }
     }
 
     // Compact if needed
     const compaction = sessionManager.checkCompaction(sessionId);
     if (compaction.needed) {
       const currentTurns = sessionManager.getTurns(sessionId);
+      const compactLink = options.host?.link
+        ? { ...options.host.link, ...(activePhase ? { phase: activePhase } : {}) }
+        : undefined;
       const compactor = new Compactor({
-        provider,
+        provider: activeProvider,
         store,
         sessionId,
-        model: options.model ?? agent.config.provider.model,
-        ...(options.host?.link ? { work: options.host.link } : {}),
+        model: activeModel,
+        ...(compactLink ? { work: compactLink } : {}),
       });
       const compactionStep = options.host?.beginStep({ seq: i, kind: "compaction", sessionId });
       try {
@@ -426,6 +519,10 @@ export async function runLoopMode(
     currentMessage = toolResults
       ? `[loop:${i}/${last}] Tool results:\n${toolResults}\n\nContinue. Previous step: ${reason}`
       : `[loop:${i}/${last}] Continue. Previous step: ${reason}`;
+    if (pendingSteering) {
+      currentMessage += `\n\n${pendingSteering}`;
+      pendingSteering = undefined;
+    }
     const hint = options.windDown?.(i, last);
     if (hint) currentMessage += `\n\n${hint}`;
   }

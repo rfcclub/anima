@@ -32,6 +32,9 @@ export interface WorkRecord {
   author: string;
   provider: string;
   model: string;
+  /** Optional stronger exploration model pinned for prewalk (#276). */
+  walkerProvider?: string;
+  walkerModel?: string;
   state: WorkState;
   generation: number;
   branch: string;
@@ -240,6 +243,9 @@ function toWork(r: Row): WorkRecord {
     author: r.author as string,
     provider: r.provider as string,
     model: r.model as string,
+    ...(r.walker_provider && r.walker_model
+      ? { walkerProvider: r.walker_provider as string, walkerModel: r.walker_model as string }
+      : {}),
     state: r.state as WorkState,
     generation: r.generation as number,
     branch: r.branch as string,
@@ -481,7 +487,7 @@ export class WorkStore {
     this.db.run("CREATE INDEX IF NOT EXISTS idx_work_events_work ON work_events(work_id, seq)");
     // Columns added after the first schema: nullable, added on open when missing.
     const workColumns = (this.db.query("PRAGMA table_info(works)").all() as Array<{ name: string }>).map((c) => c.name);
-    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT"]) {
+    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT", "walker_provider TEXT", "walker_model TEXT"]) {
       if (!workColumns.includes(column.split(" ")[0]!)) this.db.run(`ALTER TABLE works ADD COLUMN ${column}`);
     }
     // Operations that reach outside (enqueue a review, enqueue a revise, confirm a job). The key makes each one
@@ -695,11 +701,12 @@ export class WorkStore {
       }
       const at = this.stamp();
       this.db.run(
-        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, state, branch, root, caps_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
+        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, walker_provider, walker_model, state, branch, root, caps_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
         [
           workId, input.repo, input.issue, input.approvedDigest.toLowerCase(),
           input.config.author, input.config.provider, input.config.model,
+          input.config.walker?.provider ?? null, input.config.walker?.model ?? null,
           `work/${input.issue}-${workId}`, join(this.rootBase, input.repo, workId),
           JSON.stringify(input.config.caps), at, at,
         ],
@@ -2048,7 +2055,7 @@ export class WorkStore {
     if (step.kind === "tool") {
       // Never persist a provider-supplied tool name unless it is one of the host's known tools.
       const tool = step.toolName === "bash" || step.toolName === "read" || step.toolName === "write" ||
-        step.toolName === "edit" || step.toolName === "publish" ? step.toolName : "unknown";
+        step.toolName === "edit" || step.toolName === "publish" || step.toolName === "record_plan" ? step.toolName : "unknown";
       this.db.transaction(() => {
         insert();
         this.writeEvent(step.workId, "tool-started", {

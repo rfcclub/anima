@@ -29,6 +29,7 @@ import type { WorkRecord, WorkStore } from "./store";
 import { HANDOFF_MAX_CHARS } from "./work-order";
 import { handoffFileName, inspectHandoffNote } from "./handoff-note";
 import { FileRepairStore, repairBaseDirForWork, wrapToolsWithArgRepairs, type RepairableHostTools, type RepairStore, type RepairToolsResult } from "./arg-repairs";
+import { formatPlanSteering, isMutationToolCall, needsRewalkFromFeedback, parseRecordedPlan, RECORD_PLAN_DEFINITION, type PrewalkPlan } from "./prewalk";
 
 export interface WorkIssue { title: string; body: string }
 
@@ -92,7 +93,7 @@ const PUBLISH_DEFINITION: ProviderToolDefinition = {
 };
 
 /** What the model is asked to do in a session. The issue text is untrusted data, so it is quoted, not obeyed as instructions about tools. */
-export function buildWorkGoal(input: { work: WorkRecord; issue: WorkIssue; kind: "start-work" | "revise"; feedback?: string; handoff?: { text: string; covered: true } }): string {
+export function buildWorkGoal(input: { work: WorkRecord; issue: WorkIssue; kind: "start-work" | "revise"; feedback?: string; handoff?: { text: string; covered: true }; prewalk?: boolean }): string {
   const { work, issue } = input;
   const lines = [
     `You are ${work.author}, working on ${work.repo} issue #${work.issue}: ${issue.title}`,
@@ -104,6 +105,9 @@ export function buildWorkGoal(input: { work: WorkRecord; issue: WorkIssue; kind:
     "",
     `Your working tree is the current directory, on branch ${work.branch}. You can run shell commands, read, write and edit files here; writes outside the work directory are refused. TCP and other external network access are denied; Unix sockets are confined to the work temporary directory.`,
     "Make the smallest change that satisfies the intent, with a test that fails first. Commit with `git add` and `git commit`.",
+    ...(input.prewalk ? [
+      "Prewalk is active: start by exploring read-only, then call record_plan (outcome, steps, verification) before any edit or mutating command; once your plan is recorded and the first successful mutation lands, execution swaps to the executor model in this same conversation.",
+    ] : []),
     ...(input.kind === "start-work" ? [
       `When the change is committed, call the publish tool EXACTLY: action 'push', then action 'open_pr' with a title and a body that contains "Closes #${work.issue}". If either call fails, report the error and keep working; never claim a pull request exists before the tool returns success. You cannot merge or approve anything.`,
     ] : []),
@@ -240,8 +244,28 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
       let conversationSessionId: string | undefined;
       let result: Awaited<ReturnType<typeof runLoopMode>>;
       let stop: Awaited<ReturnType<typeof workTools.stopAll>>;
+      const hasPrewalk = Boolean(work.walkerProvider && work.walkerModel);
+      let walkerTurns = 0;
+      let executorTurns = 0;
+      let currentPhase: "walker" | "executor" | undefined;
       try {
-        const provider = await deps.createProvider(work);
+        const issue = await deps.issue(work);
+        const feedback = input.kind === "revise" ? await deps.reviewFeedback?.(work) : undefined;
+        const priorEvents = hasPrewalk ? deps.store.listEvents(work.workId) : [];
+        const priorSwap = priorEvents.some((e) => e.kind === "prewalk-swap");
+        const priorPlan = [...priorEvents].reverse().find((e) => e.kind === "prewalk-plan")?.detail as PrewalkPlan | undefined;
+        const rewalkRequested = input.kind === "revise" && needsRewalkFromFeedback(feedback);
+        const initialPhase: "walker" | "executor" | undefined = hasPrewalk
+          ? (input.kind === "revise" ? (rewalkRequested ? "walker" : "executor") : (priorSwap ? "executor" : "walker"))
+          : undefined;
+        currentPhase = initialPhase;
+        if (hasPrewalk && initialPhase === "executor" && input.kind === "revise") {
+          deps.store.appendEvent(work.workId, "prewalk-revise-executor", { provider: work.provider, model: work.model });
+        }
+        const initialProvider = initialPhase === "walker"
+          ? await deps.createProvider({ ...work, provider: work.walkerProvider!, model: work.walkerModel! })
+          : await deps.createProvider(work);
+        const initialModel = initialPhase === "walker" ? work.walkerModel! : work.model;
         const identity = await deps.loadIdentity(work.author);
         const agent = headlessAgent(identity, {
           identity,
@@ -249,16 +273,75 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
           policy: {
             allowedRoots: [ws.root],
             readOnlyRoots: [],
-            allowedTools: ["bash", "read", "write", "edit", "publish", ...(deps.codeMap?.enabled ? ["code_map"] : [])],
+            allowedTools: [
+              "bash", "read", "write", "edit", "publish",
+              ...(deps.codeMap?.enabled ? ["code_map"] : []),
+              ...(initialPhase === "walker" ? ["record_plan"] : []),
+            ],
           },
           session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },
           boot: { gene: "", sessionContext: [] },
         }, ws.tree);
-        const issue = await deps.issue(work);
-        const feedback = input.kind === "revise" ? await deps.reviewFeedback?.(work) : undefined;
         const handoff = !signal.aborted && deps.store.getWork(work.workId)?.generation === session.generation
           ? deps.readHandoff?.(work) : undefined;
-        const goal = buildWorkGoal({ work, issue, kind: input.kind, feedback, handoff });
+        const goal = buildWorkGoal({
+          work, issue, kind: input.kind, feedback, handoff,
+          ...(initialPhase === "walker" ? { prewalk: true } : {}),
+        });
+
+        let recordedPlan: PrewalkPlan | undefined = rewalkRequested ? undefined : priorPlan;
+        let swapAttempted = false;
+        const prewalkOptions = initialPhase
+          ? {
+              initialPhase,
+              walkerTools: initialPhase === "walker" ? [RECORD_PLAN_DEFINITION] : [],
+              compactOnSettle: true,
+              beforeToolCall(call: ProviderToolCall, phase: "walker" | "executor") {
+                if (call.name === "record_plan") {
+                  const parsed = parseRecordedPlan(call.arguments);
+                  if (!parsed.ok) return { handleText: `Error: ${parsed.error}`, ok: false };
+                  recordedPlan = parsed.plan;
+                  deps.store.appendEvent(work.workId, "prewalk-plan", parsed.plan);
+                  return { handleText: "Plan recorded. You may now proceed with edits and verification.", ok: true };
+                }
+                if (phase === "walker" && !recordedPlan && isMutationToolCall(call)) {
+                  deps.store.appendEvent(work.workId, "prewalk-mutation-blocked", { tool: call.name });
+                  return {
+                    blockReason: "record an execution plan first using record_plan (outcome, steps, verification) before mutating files or running mutating shell commands",
+                  };
+                }
+              },
+              afterToolCall(call: ProviderToolCall, phase: "walker" | "executor", _text: string, ok: boolean): boolean {
+                if (phase !== "walker" || swapAttempted || !recordedPlan) return false;
+                return ok && isMutationToolCall(call);
+              },
+              async swapToExecutor() {
+                if (swapAttempted) return null;
+                swapAttempted = true;
+                try {
+                  const executorProvider = await deps.createProvider(work);
+                  currentPhase = "executor";
+                  deps.store.appendEvent(work.workId, "prewalk-swap", {
+                    from: { provider: work.walkerProvider, model: work.walkerModel },
+                    to: { provider: work.provider, model: work.model },
+                    plan: recordedPlan ?? null,
+                  });
+                  return {
+                    provider: executorProvider,
+                    model: work.model,
+                    ...(recordedPlan ? { steering: formatPlanSteering(recordedPlan) } : {}),
+                  };
+                } catch (err) {
+                  deps.store.appendEvent(work.workId, "prewalk-swap-failed", {
+                    from: { provider: work.walkerProvider, model: work.walkerModel },
+                    to: { provider: work.provider, model: work.model },
+                    error: err instanceof Error ? err.message : String(err),
+                  });
+                  return null;
+                }
+              },
+            }
+          : undefined;
 
         const reconcile: Reconciler = async (steps, ctx) => {
           const dirty = safeDirty(ws.tree, deps.denyReadRoots);
@@ -276,9 +359,11 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         };
         const profile = input.kind === "revise" ? "work-revise" : "work-engineer";
         const cleanWorkPrompt = buildHeadlessPromptParts({ ...identity, repo: work.repo, profile: input.kind === "revise" ? "revise" : "work" });
-        result = await runLoopMode(agent, goal, provider, deps.sessionManager, deps.sessionStore, {
+        result = await runLoopMode(agent, goal, initialProvider, deps.sessionManager, deps.sessionStore, {
           maxIterations: input.maxIterations, signal, checkpoints: true, resume: true, host, now,
+          model: initialModel,
           cleanWorkPrompt,
+          ...(prewalkOptions ? { prewalk: prewalkOptions } : {}),
           windDown: (iteration, last) => {
             const elapsed = Math.max(0, now() - startedAt);
             const deadlineNotice = !deadlineReminderSent && elapsed >= input.deadlineMs * WIND_DOWN_FRACTION;
@@ -329,9 +414,28 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
               // Observability must not change the work session's result.
             }
           },
-          onTurn: (_i, output, loopSignal) => { if (loopSignal.type === "none" && loopSignal.reason === output) lastError = output; },
+          onTurn: (_i, output, loopSignal) => {
+            if (currentPhase === "walker") walkerTurns += 1;
+            else if (currentPhase === "executor") executorTurns += 1;
+            if (loopSignal.type === "none" && loopSignal.reason === output) lastError = output;
+          },
         });
       } finally {
+        if (hasPrewalk) {
+          try {
+            deps.store.appendEvent(work.workId, "prewalk-spend", {
+              sessionId: session.sessionId,
+              walkerProvider: work.walkerProvider,
+              walkerModel: work.walkerModel,
+              executorProvider: work.provider,
+              executorModel: work.model,
+              walkerTurns,
+              executorTurns,
+            });
+          } catch {
+            // Spend logging must never block session cleanup.
+          }
+        }
         try {
           repairTools?.flushSummary();
         } catch {
