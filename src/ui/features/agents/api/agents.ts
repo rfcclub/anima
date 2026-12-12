@@ -6,11 +6,16 @@
  */
 
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { AgentLoader } from "../../../../agents/loader";
 import { loadRoomConfig, type RoomConfig } from "../../../../config/types";
+import {
+  readAgentControls,
+  setAgentStopped,
+  type AgentControlsMap,
+} from "../../../../continuity/agent-controls";
 import {
   budgetDay,
   DEFAULT_BUDGET_TIME_ZONE,
@@ -37,23 +42,6 @@ function validateAgentId(id: string): Response | null {
   if (id === "@shared") return json({ error: "shared_conversation_requires_authorized_api" }, 403);
   if (!AGENT_ID_RE.test(id)) return json({ error: "invalid_agent_id" }, 400);
   return null;
-}
-
-function controlsPath(stateDir: string): string {
-  return join(stateDir, "agent-controls.json");
-}
-
-function readAgentControls(stateDir: string): Record<string, { stopped: boolean; updatedAt: string }> {
-  const filePath = controlsPath(stateDir);
-  if (!existsSync(filePath)) return {};
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, "utf-8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, { stopped: boolean; updatedAt: string }>)
-      : {};
-  } catch {
-    return {};
-  }
 }
 
 async function writeAtomicFile(filePath: string, content: string, mode = 0o600): Promise<void> {
@@ -157,7 +145,7 @@ async function buildOverview(
     colonyBudget: BudgetOverrides | undefined;
     presenceMap: Map<string, AgentPresenceSummary>;
     reflectionMap: Map<string, { state: string; lastTickAt: number | null }>;
-    controls: Record<string, { stopped: boolean; updatedAt: string }>;
+    controls: AgentControlsMap;
   },
 ): Promise<AgentOverview> {
   const resolvedBudget = resolveBudget(config.budget, deps.colonyBudget);
@@ -200,7 +188,12 @@ export async function handleListAgents(deps?: UIServerDeps): Promise<Response> {
 
   const presenceMap = readPresenceMap(roomsDir);
   const reflectionMap = readReflectionStates(roomsDir);
-  const controls = readAgentControls(stateDir);
+  let controls: AgentControlsMap;
+  try {
+    controls = readAgentControls(roomsDir);
+  } catch (err) {
+    return json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
   const colonyBudget = loadColonyBudget(join(stateDir, "budget.yaml"));
 
   const agents: AgentOverview[] = [];
@@ -243,7 +236,12 @@ export async function handleGetAgent(id: string, deps?: UIServerDeps): Promise<R
 
   const presenceMap = readPresenceMap(roomsDir);
   const reflectionMap = readReflectionStates(roomsDir);
-  const controls = readAgentControls(stateDir);
+  let controls: AgentControlsMap;
+  try {
+    controls = readAgentControls(roomsDir);
+  } catch (err) {
+    return json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
   const colonyBudget = loadColonyBudget(join(stateDir, "budget.yaml"));
 
   const overview = await buildOverview(id, config, {
@@ -277,14 +275,15 @@ export async function handleSetAgentStopped(
   if (invalid) return invalid;
 
   const roomsDir = deps?.roomsDir ?? defaultRoomsDir();
-  const stateDir = deps?.stateDir ?? defaultStateDir();
   if (!existsSync(join(roomsDir, id, "config.yaml"))) {
     return json({ error: "agent_not_found" }, 404);
   }
 
-  const controls = readAgentControls(stateDir);
-  controls[id] = { stopped, updatedAt: new Date().toISOString() };
-  await writeAtomicFile(controlsPath(stateDir), `${JSON.stringify(controls, null, 2)}\n`, 0o600);
+  try {
+    await setAgentStopped(roomsDir, id, stopped);
+  } catch (err) {
+    return json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
 
   return json({ ok: true, id, stopped });
 }

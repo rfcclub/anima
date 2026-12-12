@@ -14,7 +14,9 @@ import { join } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
-import { ObservationStore } from "../../src/continuity/reflection-engine";
+import { ObservationStore, TickRunner, type AgentConfig } from "../../src/continuity/reflection-engine";
+import { agentControlsPath, isAgentStopped } from "../../src/continuity/agent-controls";
+import type { Provider, ProviderResponse } from "../../src/providers/interface";
 import { TokenLedger } from "../../src/cost/ledger";
 import { handleUIRequest } from "../../src/ui/app/router";
 import { useAgents, useAgentStatus } from "../../src/ui/features/agents/hooks/useAgents";
@@ -262,6 +264,74 @@ describe("agents API (#33)", () => {
 
     const p3 = (await (await handleUIRequest(req("/api/agents/finn/timeline?page=3&limit=2"), deps)).json()) as TimelineResponse;
     expect(p3.entries.map((e) => e.tickId)).toEqual(["tick-1"]);
+  });
+
+  test("serializes concurrent stop/resume toggles across agents and rejects corrupt agent-controls.json fail-closed", async () => {
+    mkdirSync(join(roomsDir, "aria", "identity"), { recursive: true });
+    writeFileSync(
+      join(roomsDir, "aria", "config.yaml"),
+      BASE_CONFIG_YAML.replace("name: finn", "name: aria").replace("label: Finn", "label: Aria"),
+      "utf-8",
+    );
+    writeFileSync(join(roomsDir, "aria", "identity", "gene.md"), "# Aria\n", "utf-8");
+
+    const [r1, r2] = await Promise.all([
+      handleUIRequest(req("/api/agents/finn/stop", { method: "POST" }), deps),
+      handleUIRequest(req("/api/agents/aria/stop", { method: "POST" }), deps),
+    ]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+
+    const list = (await (await handleUIRequest(req("/api/agents"), deps)).json()) as { agents: AgentOverview[] };
+    const byId = new Map(list.agents.map((a) => [a.id, a]));
+    expect(byId.get("finn")?.stopped).toBe(true);
+    expect(byId.get("aria")?.stopped).toBe(true);
+
+    // Corrupt controls file must error on read/write without overwriting disk and fail closed at runtime.
+    const corrupt = "{truncated-json";
+    writeFileSync(agentControlsPath(roomsDir), corrupt, "utf-8");
+
+    const badToggle = await handleUIRequest(req("/api/agents/finn/resume", { method: "POST" }), deps);
+    expect(badToggle.status).toBe(500);
+    expect(readFileSync(agentControlsPath(roomsDir), "utf-8")).toBe(corrupt);
+
+    const badList = await handleUIRequest(req("/api/agents"), deps);
+    expect(badList.status).toBe(500);
+
+    expect(isAgentStopped("finn", roomsDir)).toBe(true);
+  });
+
+  test("TickRunner skips autonomous ticks when agent is stopped and resumes after resume", async () => {
+    const obsStore = new ObservationStore(roomsDir);
+    let providerCalls = 0;
+    const fakeProvider: Provider = {
+      name: "fake-reflection",
+      async query(): Promise<ProviderResponse> {
+        providerCalls += 1;
+        return { message: { role: "assistant", content: "REST: quiet check-in" } };
+      },
+    };
+    const stubConfig: AgentConfig = {
+      name: "finn",
+      reflectionIntervalHours: 4,
+      urgencyThreshold: 1,
+    };
+    const runner = new TickRunner("finn", stubConfig, {} as never, roomsDir, obsStore, {
+      provider: fakeProvider,
+    });
+    const runTick = () => (runner as unknown as { tick(source: "time" | "knock"): Promise<void> }).tick("knock");
+
+    // Stop finn via API -> tick is skipped before provider/observation
+    expect((await handleUIRequest(req("/api/agents/finn/stop", { method: "POST" }), deps)).status).toBe(200);
+    const beforeCount = obsStore.getRecent("finn", 50).length;
+    await runTick();
+    expect(providerCalls).toBe(0);
+    expect(obsStore.getRecent("finn", 50).length).toBe(beforeCount);
+
+    // Resume finn via API -> tick runs and records a new observation
+    expect((await handleUIRequest(req("/api/agents/finn/resume", { method: "POST" }), deps)).status).toBe(200);
+    await runTick();
+    expect(obsStore.getRecent("finn", 50).length).toBeGreaterThan(beforeCount);
   });
 });
 

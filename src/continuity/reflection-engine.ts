@@ -18,6 +18,7 @@ import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { AgentState } from "./agent-state";
+import { isAgentStopped } from "./agent-controls";
 import { parseReflectionAction, type ReflectionAction } from "./reflection/action-parser";
 import { SoulCache } from "./reflection/soul-cache";
 import type { AgentSession } from "../agents/session";
@@ -448,6 +449,10 @@ export class TickRunner {
     this.ticking = true;
     let claimedLeaseId: string | undefined;
     try {
+      if (isAgentStopped(this.agentId, this.roomsDir)) {
+        console.log(`[reflection] ${this.agentId}: tick skipped, agent is stopped`);
+        return;
+      }
       if (this.deps.budget && await this.deps.budget.isPaused(this.agentId)) {
         console.log(`[reflection] ${this.agentId}: tick skipped, daily budget cap reached`);
         return;
