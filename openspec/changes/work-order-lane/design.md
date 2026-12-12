@@ -1,0 +1,110 @@
+# Design: work orders
+
+Status: draft for review. Intent: rfcclub/anima#917. Naming: the repository already calls issue slices "work order #N S1"; in this change **order** means a row in the new `orders` table.
+
+## 1. What stays, what goes
+
+Stays (the part that makes a worker useful): the executor and session runner, workspace setup, host publish checks and secret scan, the PR opening step, review dispatch, and the review-feedback reader.
+
+Goes, in the last phase: the per-work state machine and everything that exists to repair it (`recover`, the checkpointed/blocked continuation in the dispatcher, the stop classifier's resume decisions, the supervisor lock, the per-work caps allowance). A stopped attempt is not repaired; it is replaced by an order that carries a handoff note.
+
+## 2. Data model
+
+New table `orders` in the work database (separate from `works`, which stays read-only history until phase 4):
+
+| column | meaning |
+| --- | --- |
+| id | text primary key |
+| key | unique: `kind:repo#issue-or-pr:head:round`, makes a scan idempotent |
+| kind | `implement`, `resolve-review`, `review` |
+| repo, issue, pr | target; pr is null for a fresh implement order |
+| assignee | agent name, set at creation or at claim |
+| priority | integer, higher first; the existing issue priority label maps onto it |
+| state | `open`, `claimed`, `done`, `dropped` |
+| handoff | text, the note the next attempt starts from (bounded) |
+| parent | id of the order this one continues, for a handoff chain |
+| created_at, updated_at, claimed_at, done_at | timestamps |
+
+Transitions: `open -> claimed` (atomic, by the assignee), `claimed -> done`, `open|claimed -> dropped` (issue closed, PR closed, agent gone, or the order was already taken). A handoff is `claimed -> done` plus a new `open` order whose parent is the old one and whose assignee is the same agent. There is no `blocked` and no `checkpointed`.
+
+`claim(id, agent)` is one SQL statement: `UPDATE orders SET state='claimed', assignee=?, claimed_at=? WHERE id=? AND state='open' AND (assignee IS NULL OR assignee=?)`. Zero rows changed means the order was taken or reassigned, and the agent drops it and picks the next one.
+
+## 3. Agent flow
+
+1. `next(agent)`: the open orders assigned to the agent, highest priority first, oldest first. Deterministic; the model is not asked to choose among rows.
+2. `claim`; on failure take the next row.
+3. Create the feature branch and a git worktree for the order, run the existing session.
+4. Outcomes of a session, written by the host, not by the model:
+   - **PR opened and host checks pass**: workspace cleaned, order `done`.
+   - **Limit reached or session ended with work left**: the host commits what passes the publish checks on the order's branch (this is the continuation commit that exists today), the agent's last message becomes the handoff note, a new order is created for the same agent with that note, the old one is `done`.
+   - **Hard failure with nothing usable** (no commit, no note): order `dropped` with a reason; the scan may create it again, at most twice per issue and head, then it stays dropped and is reported.
+5. Next order.
+
+## 4. Review feedback
+
+The scan finds PRs by lane authors that have a change request or unresolved review comment on the current head. For each it creates one `resolve-review` order keyed by (PR, head, review round), assigned to the PR author, with the review text summarised into the handoff field. The author's next `next()` returns it. When the author pushes, the order is `done`. A PR is finished only when CI is green, approvals are present and it is merged; that is checked by the scan, not by the agent.
+
+## 4b. Review lane
+
+The review side uses the same table. A review-cr order is keyed by (repo, PR, head, reviewer), so a new head makes a new order and the same head never makes two (the old per-PR keying produced thousands of repeated jobs).
+
+- Priority: review-cr first (oldest first), then reviews nobody has started, then idle. Idle is a normal state; the scan never invents work.
+- Claim window: the holder of the change request gets a short window to claim (2 minutes, accepted by the owner; reviewers pull continuously and a review session takes about two minutes at the median, under ten at the 90th percentile, measured over a week of review sessions). After it, any free reviewer may claim, still at top priority. The PR author never gets the order.
+- Completion deadline after a claim (10 minutes, accepted by the owner; just above the p90): past it, or when the claimant stops, the order returns to the queue (the stale-claim recovery of slice 3).
+- Done when a review exists on the head named by the order; superseded when the head changes.
+- The existing rereview_jobs path is replaced by these orders in the migration phase; until then both run and the order wins.
+
+## 5. Scan (the scheduler)
+
+A deterministic function, run by the server every 5 minutes (same pattern as the pulse-anima dispatcher: an interval in the server, a claimed slot name so two ticks cannot overlap, no model call). It does four things:
+
+1. Approved, open issues in the lane with no open order and no merged PR: create an `implement` order for an idle author (author choice reuses the existing free-author rule).
+2. PRs with feedback on the current head and no open order for it: create `resolve-review`.
+3. Orders whose issue or PR is closed, or whose assignee is not in the roster: `dropped`.
+4. Orders `claimed` for longer than the session limit with no session activity: back to `open`, same assignee, once; a second time `dropped`.
+
+The orchestrator role (Aria in ANIMA) owns the text of orders and the cases the scan cannot decide (for example a PR whose feedback is a design disagreement). It uses the same table and the same `create` function; there is no second path.
+
+## 6. Backops
+
+A second deterministic job (hourly), run under the backops agent (Rina in ANIMA) for the cases that need judgement:
+
+- remove the worktree of an order that is `done` or `dropped` when its branch is on the remote or has no commits ahead of the base;
+- if the branch has commits that exist nowhere else, push them to a `archive/order-<id>` branch first, then remove;
+- delete merged work branches the lane created;
+- report anything it refuses to remove.
+
+Nothing outside the lane's own directory is touched.
+
+## 7. Workspaces
+
+One bare object store per repository under the lane directory; each order gets `git worktree add` from it. Dependencies come from one shared package store (pnpm-style hard links, or a content-addressed store) instead of a per-order install. The expected cost of an order is the changed files plus links, not a full clone.
+
+## 8. Migration of the old works
+
+A one-off script, dry run first, printing what it would do:
+
+- blocked work with an open PR that has feedback: one `resolve-review` order;
+- blocked work with no PR, issue still approved and open: one `implement` order whose handoff is the old work's last note if one exists; the old workspace is not reused;
+- everything else: archive the record; keep any branch that has commits.
+
+## 9. Phases
+
+1. Table, `create/next/claim/done/handoff`, the scan for implement orders, a feature flag; new issues only, old lane keeps running for existing works.
+2. `resolve-review` orders and the PR-finished check.
+3. Backops job and shared workspaces.
+4. Migration script, then removal of the old machinery.
+
+Each phase merges on its own and leaves the lane working.
+
+## 10. Risks
+
+- Two lanes at once during phases 1-3: an issue must have exactly one owner. The scan skips any issue that has a live work in the old table.
+- Handoff quality: a bad note makes the next attempt repeat the first. Mitigation: the note is the agent's last message plus the host's own facts (commits made, files changed, test result), not the model's summary alone.
+- Churn: a task that never finishes would hand off forever. Mitigation: a handoff chain depth cap (default 5); beyond it the order is `dropped` and reported.
+- The scan creating orders from stale GitHub data. Mitigation: it rereads the issue or PR just before creating and relies on the unique key.
+
+## 11. Open questions
+
+- Should `review` orders (reviewing someone else's PR) live in the same table, or stay on the mesh review queue for now? The draft keeps them out of scope for phases 1-3.
+- The depth cap and the retry cap are guesses; set them from the first week of data.
