@@ -374,9 +374,12 @@ describe("database path", () => {
 
 describe("review claims (rfcclub/anima#823)", () => {
   const HEAD = "a".repeat(40);
-  const claim = (s: WorkStore, over: Partial<Parameters<WorkStore["recordReviewClaim"]>[0]> = {}) => s.recordReviewClaim({
-    claimId: "c1", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: HEAD, ...over,
-  });
+  /** Reserves a claim, admitting it unconditionally (the decision itself is tested in review-limits.test.ts). */
+  const claim = (s: WorkStore, over: Partial<{ claimId: string; reviewerMeshId: string; repo: string; number: number; head: string }> = {}) =>
+    s.reserveReviewClaim({
+      claimId: "c1", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: HEAD, ...over,
+      admit: () => true,
+    });
 
   test("a reviewer's open count is its distinct pull requests, whatever the head", () => {
     const s = open();
@@ -416,21 +419,53 @@ describe("review claims (rfcclub/anima#823)", () => {
     expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: "b".repeat(40) })).toBe(0);
   });
 
-  test("the same claim recorded twice is one row", () => {
+  test("the counts exclude the pull request and the reviewer being claimed", () => {
+    const s = open();
+    claim(s, { claimId: "c1", reviewerMeshId: "cleo@anima", number: 7 });
+    claim(s, { claimId: "c2", reviewerMeshId: "jade@anima", number: 8 });
+    // Re-reviewing #7 on a new head sees no other pull request of cleo's, and cleo is excluded from the head count
+    // even though the row for #7 is its own.
+    let seen: { otherOpenReviews: number; otherReviewersOnHead: number } | null = null;
+    const admitted = s.reserveReviewClaim({
+      claimId: "c3", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: "b".repeat(40),
+      admit: (counts) => { seen = counts; return true; },
+    });
+    expect(admitted).toBe(true);
+    expect(seen).toEqual({ otherOpenReviews: 0, otherReviewersOnHead: 0 });
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: "b".repeat(40) })).toBe(1);
+  });
+
+  test("a refused claim writes nothing, so the next attempt sees the same load", () => {
+    const s = open();
+    claim(s);
+    const refused = s.reserveReviewClaim({
+      claimId: "c2", reviewerMeshId: "jade@anima", repo: "rfcclub/anima", number: 8, head: HEAD,
+      admit: () => false,
+    });
+    expect(refused).toBe(false);
+    expect(s.openReviewCountForReviewer("jade@anima")).toBe(0);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 8, head: HEAD })).toBe(0);
+  });
+
+  test("the same claim reserved twice is one row", () => {
     const s = open();
     expect(claim(s)).toBe(true);
-    expect(claim(s)).toBe(false);
+    claim(s);
     expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
   });
 
-  test("a row untouched past the retention window stops counting", () => {
+  test("an unposted claim past its lease stops counting; a posted one never does", () => {
     let clock = Date.parse("2026-11-01T00:00:00Z");
     const s = WorkStore.open(":memory:", { now: () => clock });
     stores.push(s);
-    claim(s, { claimId: "old", reviewerMeshId: "cleo@anima" });
+    claim(s, { claimId: "stale", reviewerMeshId: "cleo@anima" });
+    claim(s, { claimId: "posted", reviewerMeshId: "jade@anima", number: 8 });
+    s.completeReviewClaim("posted");
     clock += 8 * 24 * 3_600_000;
-    claim(s, { claimId: "new", reviewerMeshId: "jade@anima", number: 8 });
+    claim(s, { claimId: "new", reviewerMeshId: "nash@anima", number: 9 });
+    // The claim a crash left behind is gone; the posted review still holds its open pull request.
     expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
     expect(s.openReviewCountForReviewer("jade@anima")).toBe(1);
+    expect(s.openReviewCountForReviewer("nash@anima")).toBe(1);
   });
 });

@@ -108,8 +108,9 @@ export interface MeshJobConsumerOptions {
   prepareReviewTree?(input: { repo: string; headSha: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
   /**
    * Caps review load (rfcclub/anima#823): a pool reviewer at its open-review cap, or a pull request that already
-   * carries its cap of pool reviewers, has the claim handed back and retried instead of running the review. Absent
-   * keeps the old behavior exactly.
+   * carries its cap of pool reviewers, has the claim handed back and retried instead of running the review. The
+   * check and the reservation share one store transaction, so a refused claim records nothing. Absent keeps the old
+   * behavior exactly.
    */
   reviewLoad?: ReviewLoadGuard;
   /** How long a worker leaves the queue alone after handing a claim back, so a released job is not re-claimed in a loop. Default 30 s. */
@@ -360,7 +361,9 @@ export class MeshJobConsumer {
         return await this.runWorkClaim(worker, claim, job);
       }
       if (job.type === "review" && this.options.reviewLoad) {
-        const refusal = this.options.reviewLoad.refusal(worker.agent, job);
+        // The check and the reservation are one store transaction (rfcclub/anima#823 review): two claims landing
+        // together cannot both pass a cap neither of them alone would fail, and a refusal writes nothing to undo.
+        const refusal = this.options.reviewLoad.reserve({ agent: worker.agent, claimId: claim.id, job });
         if (refusal) {
           // Fail closed: the claim is handed back, so the job stays on the queue and is offered again on the next poll.
           this.log("info", "review claim refused: review load limit", {
@@ -370,7 +373,6 @@ export class MeshJobConsumer {
           await this.handBack(worker, claim);
           return false;
         }
-        this.options.reviewLoad.record({ agent: worker.agent, claimId: claim.id, job });
       }
       const outcome = job.type === "review-intent"
         ? await this.runIntentReview(worker, claim, job, claimedAt)

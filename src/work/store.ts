@@ -21,6 +21,7 @@ import { rereviewNoticeKey } from "./rereview";
 import { verifiedMeshSender } from "../mesh-a2a/inbox-envelope";
 import type { A2AInboxRequest } from "../continuity/mesh-ingress";
 import { BudgetDecisionRejected, parseBudgetDecision, type BudgetDecisionPolicy } from "./budget-mesh";
+import type { ReviewClaimCounts } from "../mesh-jobs/review-limits";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -338,12 +339,13 @@ function toOutbox(r: Row): OutboxEntry {
 const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "revising"]);
 
 /**
- * How long a review-claim row may stay without being touched before it can no longer describe a live claim or an open
- * pull request this service knows about (rfcclub/anima#823). Lane pull requests free their rows as soon as the
- * reconciler observes them closed; this bound only keeps a pull request the work loop never watches from counting
- * against a reviewer forever.
+ * How long an *unposted* review-claim row may stay untouched before it can no longer describe a live claim
+ * (rfcclub/anima#823 review). A claim that was posted (`done`) is never pruned by age: it stops counting only when its
+ * pull request is known to be closed or merged, so a long review of a pull request that is still open can never hand
+ * its slot to somebody else. A lease the worker lost is dropped by the claim path itself; this bound only clears a
+ * `claimed` row a crash left behind.
  */
-const REVIEW_CLAIM_RETENTION_MS = 7 * 24 * 3_600_000;
+const REVIEW_CLAIM_LEASE_MS = 24 * 3_600_000;
 
 /**
  * A block written when a work reached a lane limit; only such a block may be continued.
@@ -2104,18 +2106,35 @@ export class WorkStore {
   // after the review is posted (state `done`): the reviewer holds that review until its pull request closes or
   // merges, which is what frees the slot. A row dropped without a review (a released claim) frees the slot at once.
 
-  /** Records a reviewer's claim on a pull request. Returns false when the same claim is already recorded. */
-  recordReviewClaim(input: { claimId: string; reviewerMeshId: string; repo: string; number: number; head: string }): boolean {
-    try {
-      const r = this.db.run(
-        "INSERT OR IGNORE INTO review_claims (claim_id, reviewer_mesh_id, repo, number, head, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?)",
-        [input.claimId, input.reviewerMeshId.toLowerCase(), input.repo.toLowerCase(), input.number, input.head.toLowerCase(), this.stamp(), this.stamp()],
-      );
+  /**
+   * Counts the load the other claims hold and records this claim in one transaction (rfcclub/anima#823 review). The
+   * caller decides inside `admit` from those counts: true admits the claim and records it, false refuses it and writes
+   * nothing, so a refused claim never leaves a row behind and the decision can never disagree with the reservation.
+   * The claimed pull request and the claiming reviewer are excluded from both counts, so re-reviewing a pull request a
+   * reviewer already holds adds nothing to either cap.
+   */
+  reserveReviewClaim(input: {
+    claimId: string; reviewerMeshId: string; repo: string; number: number; head: string;
+    admit: (counts: ReviewClaimCounts) => boolean;
+  }): boolean {
+    const reviewer = input.reviewerMeshId.toLowerCase();
+    const repo = input.repo.toLowerCase();
+    const head = input.head.toLowerCase();
+    return this.db.transaction((): boolean => {
       this.pruneReviewClaims();
-      return r.changes > 0;
-    } catch {
-      return false;
-    }
+      const otherOpenReviews = (this.db.query(
+        "SELECT COUNT(DISTINCT repo || '#' || number) AS n FROM review_claims WHERE reviewer_mesh_id = ? AND NOT (repo = ? AND number = ?)",
+      ).get(reviewer, repo, input.number) as { n: number }).n;
+      const otherReviewersOnHead = (this.db.query(
+        "SELECT COUNT(DISTINCT reviewer_mesh_id) AS n FROM review_claims WHERE repo = ? AND number = ? AND head = ? AND reviewer_mesh_id <> ?",
+      ).get(repo, input.number, head, reviewer) as { n: number }).n;
+      if (!input.admit({ otherOpenReviews, otherReviewersOnHead })) return false;
+      this.db.run(
+        "INSERT OR IGNORE INTO review_claims (claim_id, reviewer_mesh_id, repo, number, head, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?)",
+        [input.claimId, reviewer, repo, input.number, head, this.stamp(), this.stamp()],
+      );
+      return true;
+    })();
   }
 
   /** The review was posted: the pull request stays counted as one the reviewer holds until it closes or merges. */
@@ -2156,10 +2175,14 @@ export class WorkStore {
     ).all(repo.toLowerCase()) as Array<{ number: number }>).map((row) => row.number);
   }
 
-  /** Rows older than the retention window cannot describe a live claim or an open pull request any more. */
+  /**
+   * Clears only an *unposted* claim whose lease has run out (rfcclub/anima#823 review): a `claimed` row a crash left
+   * behind stops blocking its reviewer, while a `done` row — a review that was posted — is kept until its pull request
+   * is known closed, so a long but live review can never have its slot handed to somebody else by age alone.
+   */
   private pruneReviewClaims(): void {
-    this.db.run("DELETE FROM review_claims WHERE updated_at IS NOT NULL AND updated_at < ?",
-      [new Date(this.now() - REVIEW_CLAIM_RETENTION_MS).toISOString()]);
+    this.db.run("DELETE FROM review_claims WHERE state = 'claimed' AND updated_at IS NOT NULL AND updated_at < ?",
+      [new Date(this.now() - REVIEW_CLAIM_LEASE_MS).toISOString()]);
   }
 
 }

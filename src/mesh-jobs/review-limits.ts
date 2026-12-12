@@ -1,9 +1,14 @@
 /**
  * Review load limits (rfcclub/anima#823): reviews are spread evenly instead of clustering on a few reviewers and on
- * the same pull request. A reviewer in the pool holds at most `maxOpenReviewsPerReviewer` open pull requests at once
- * and takes no new one until one of those closes; one pull request carries at most `maxReviewersPerPr` pool
- * reviewers (a review on its current head, or a live claim). Reviewers outside the pool — external reviewers and
- * the reviewers run on other hosts — are never counted and never refused.
+ * the same pull request. A reviewer in the pool holds at most `maxOpenReviewsPerReviewer` other open pull requests at
+ * once and takes no new one until one of those closes; one pull request carries at most `maxReviewersPerPr` pool
+ * reviewers (a review on its current head, or a live claim). Reviewers outside the pool — external reviewers and the
+ * reviewers run on other hosts — are never counted and never refused.
+ *
+ * Two things a claim must not trip over: the pull request it is for and the reviewer making it are both excluded from
+ * the counts, so re-reviewing a pull request a reviewer already holds (a new head, or a second look at the same one)
+ * is never refused by a cap it is not adding to. The counts and the record are decided in one store transaction, so
+ * two claims landing together cannot both pass a check neither of them alone would fail.
  *
  * The decision is pure: the caller supplies the facts it already has (the work store and the review jobs), so no
  * claim costs a GitHub call. Both limits are unset by default, which keeps the old behavior exactly.
@@ -25,10 +30,10 @@ export interface ReviewClaimFacts {
   reviewer: string;
   /** Whether this reviewer belongs to the pool (a configured reviewer that is not listed as outside it). */
   poolReviewer: boolean;
-  /** Open pull requests this reviewer already holds a review on. */
-  openReviews: number;
-  /** Pool reviewers already on the job's pull request head (a review on it, or a live claim). */
-  reviewersOnHead: number;
+  /** Other open pull requests this reviewer holds a review on: the one being claimed never counts against itself. */
+  otherOpenReviews: number;
+  /** Other pool reviewers already on the claimed head: this reviewer never counts against itself. */
+  otherReviewersOnHead: number;
   limits?: ReviewLimits;
 }
 
@@ -46,17 +51,17 @@ export function reviewClaimRefusal(facts: ReviewClaimFacts): ReviewClaimRefusal 
   if (!facts.poolReviewer) return null;
   const limits = facts.limits ?? {};
   const open = limits.maxOpenReviewsPerReviewer;
-  if (open !== undefined && facts.openReviews >= open) {
+  if (open !== undefined && facts.otherOpenReviews >= open) {
     return {
       limit: "open-reviews",
-      reason: `${facts.reviewer} already holds ${facts.openReviews} open review(s); the pool limit is ${open}`,
+      reason: `${facts.reviewer} already holds ${facts.otherOpenReviews} other open review(s); the pool limit is ${open}`,
     };
   }
   const perPr = limits.maxReviewersPerPr;
-  if (perPr !== undefined && facts.reviewersOnHead >= perPr) {
+  if (perPr !== undefined && facts.otherReviewersOnHead >= perPr) {
     return {
       limit: "reviewers-per-pr",
-      reason: `this pull request already has ${facts.reviewersOnHead} pool reviewers; the limit is ${perPr}`,
+      reason: `this pull request already has ${facts.otherReviewersOnHead} other pool reviewers; the limit is ${perPr}`,
     };
   }
   return null;
@@ -68,17 +73,28 @@ export function isOutsidePool(reviewer: { agent: string; meshId?: string }, outs
   return names.has(reviewer.agent.toLowerCase()) || (reviewer.meshId !== undefined && names.has(reviewer.meshId.toLowerCase()));
 }
 
+/** The load other claims already hold, as the store counts it for one reservation. */
+export interface ReviewClaimCounts {
+  /** Open pull requests the reviewer holds besides the one being claimed (distinct pull requests). */
+  otherOpenReviews: number;
+  /** Pool reviewers already counted on the claimed head besides the reviewer making the claim. */
+  otherReviewersOnHead: number;
+}
+
 /**
  * The store the guard counts from (rfcclub/anima#823): the work store's review claims. Typed structurally so the
  * guard is testable without a database and so nothing here reaches GitHub: the count is already-known data.
  */
 export interface ReviewLoadStore {
-  /** Open pull requests one reviewer holds a review or a live claim on right now (distinct pull requests). */
-  openReviewCountForReviewer(reviewerMeshId: string): number;
-  /** Reviewers already counted on one pull request head: a review written on it, or a live claim for it. */
-  reviewersOnHead(input: { repo: string; number: number; head: string }): number;
-  /** Records a reviewer's claim on a pull request; false when it was already recorded. */
-  recordReviewClaim(input: { claimId: string; reviewerMeshId: string; repo: string; number: number; head: string }): boolean;
+  /**
+   * Counts and records one claim in a single transaction: `admit` sees the load the other claims hold and returns true
+   * to admit the claim, and the row is written only then. The decision and the reservation therefore cannot disagree,
+   * and a refused claim leaves nothing behind (rfcclub/anima#823 review).
+   */
+  reserveReviewClaim(input: {
+    claimId: string; reviewerMeshId: string; repo: string; number: number; head: string;
+    admit: (counts: ReviewClaimCounts) => boolean;
+  }): boolean;
   /** The review was posted: the pull request stays counted until it closes or merges. */
   completeReviewClaim(claimId: string): void;
   /** The claim ended without a review (released, lost, failed): it never counted and is removed. */
@@ -92,10 +108,11 @@ export interface ReviewLoadJob {
 
 /** What the claim path calls around one review job. */
 export interface ReviewLoadGuard {
-  /** Null when this worker may claim the job; otherwise the limit that refused it (hand the claim back, retry). */
-  refusal(agent: string, job: ReviewLoadJob): ReviewClaimRefusal | null;
-  /** The worker took the job: record the claim so the load counts it. */
-  record(input: { agent: string; claimId: string; job: ReviewLoadJob }): void;
+  /**
+   * Reserves this claim atomically. Null when the worker may run the review and the claim is recorded (or when the
+   * worker is outside the pool, which is never counted); otherwise the limit that refused it, and nothing was written.
+   */
+  reserve(input: { agent: string; claimId: string; job: ReviewLoadJob }): ReviewClaimRefusal | null;
   /** The review was posted: the pull request stays held until it closes or merges. */
   complete(input: { claimId: string }): void;
   /** The claim ended without a review: free the slot at once. */
@@ -128,26 +145,26 @@ export function reviewLoadGuard(input: {
   /** The pool Mesh ID for a worker, or null when the worker is outside the pool. */
   const poolMeshId = (agent: string): string | null => configured.get(agent.toLowerCase()) ?? null;
   return {
-    refusal(agent, job) {
+    reserve({ agent, claimId, job }) {
       const reviewer = poolMeshId(agent);
       if (!reviewer) return null;
       if (limits.maxOpenReviewsPerReviewer === undefined && limits.maxReviewersPerPr === undefined) return null;
       if (!job.target.headSha) return null; // no head to count against; the job is refused as unrunnable elsewhere
-      return reviewClaimRefusal({
-        reviewer,
-        poolReviewer: true,
-        openReviews: input.store.openReviewCountForReviewer(reviewer),
-        reviewersOnHead: input.store.reviewersOnHead({ repo: job.target.repo, number: job.target.number, head: job.target.headSha }),
-        limits,
-      });
-    },
-    record({ agent, claimId, job }) {
-      const reviewer = poolMeshId(agent);
-      if (!reviewer) return;
-      input.store.recordReviewClaim({
+      // The refusal is decided inside the transaction, where it sees the same counts the reservation would be held
+      // against, and handed out of it: the store writes the row only when this returned true.
+      let refusal: ReviewClaimRefusal | null = null;
+      const admitted = input.store.reserveReviewClaim({
         claimId, reviewerMeshId: reviewer, repo: job.target.repo, number: job.target.number,
-        head: job.target.headSha ?? "",
+        head: job.target.headSha,
+        admit: (counts) => {
+          refusal = reviewClaimRefusal({
+            reviewer, poolReviewer: true,
+            otherOpenReviews: counts.otherOpenReviews, otherReviewersOnHead: counts.otherReviewersOnHead, limits,
+          });
+          return refusal === null;
+        },
       });
+      return admitted ? null : refusal;
     },
     complete({ claimId }) {
       input.store.completeReviewClaim(claimId);

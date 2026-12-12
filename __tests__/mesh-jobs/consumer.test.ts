@@ -729,8 +729,7 @@ describe("MeshJobConsumer: review load caps (rfcclub/anima#823)", () => {
       github: github([review()]), runTurn: t.run, heartbeatMs: 60_000, turnTimeoutMs: 600_000,
       now: () => CLAIM_AT,
       reviewLoad: {
-        refusal: () => ({ limit: "open-reviews", reason: "jade already holds 2 open reviews; the pool limit is 2" }),
-        record: () => {},
+        reserve: () => ({ limit: "open-reviews", reason: "jade already holds 2 other open reviews; the pool limit is 2" }),
         complete: () => {},
         drop: () => {},
       },
