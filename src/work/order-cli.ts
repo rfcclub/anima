@@ -15,9 +15,9 @@ export type WorkOrdersCommand =
   | { sub: "pull"; agent: string; json: boolean }
   | { sub: "claim"; orderId: string; agent: string; json: boolean }
   | { sub: "complete"; orderId: string; agent: string; prNumber?: number; prHead?: string; json: boolean }
-  | { sub: "handoff"; orderId: string; agent: string; note: string; json: boolean }
+  | { sub: "handoff"; orderId: string; agent: string; note: string; maxDepth?: number; json: boolean }
   | { sub: "drop"; orderId: string; note?: string; json: boolean }
-  | { sub: "cleanup"; root?: string; apply: boolean; force: boolean; json: boolean }
+  | { sub: "cleanup"; root?: string; apply: boolean; force: boolean; archive: boolean; json: boolean }
   | { sub: "migrate"; apply: boolean; json: boolean };
 
 const USAGE = [
@@ -26,9 +26,9 @@ const USAGE = [
   "  pull --agent <id> [--json]",
   "  claim <orderId> --agent <id> [--json]",
   "  complete <orderId> --agent <id> [--pr <number>] [--head <sha>] [--json]",
-  "  handoff <orderId> --agent <id> --note <text> [--json]",
+  "  handoff <orderId> --agent <id> --note <text> [--max-depth <n>] [--json]",
   "  drop <orderId> [--note <text>] [--json]",
-  "  cleanup [--root <dir>] [--apply] [--force] [--json]",
+  "  cleanup [--root <dir>] [--apply] [--force] [--no-archive] [--json]",
   "  migrate [--apply] [--json]",
 ].join("\n");
 
@@ -55,6 +55,8 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
   let root: string | undefined;
   let apply = false;
   let force = false;
+  let archive = true;
+  let maxDepth: number | undefined;
   const positional: string[] = [];
 
   for (let i = 2; i < args.length; i++) {
@@ -65,6 +67,13 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
       apply = true;
     } else if (token === "--force") {
       force = true;
+    } else if (token === "--no-archive") {
+      archive = false;
+    } else if (token === "--max-depth") {
+      const n = Number(takeValue(args, i, token));
+      if (!Number.isSafeInteger(n) || n < 1) throw new Error("--max-depth must be a positive integer");
+      maxDepth = n;
+      i += 1;
     } else if (token === "--root") {
       root = takeValue(args, i, token);
       i += 1;
@@ -116,15 +125,15 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
       return { sub, orderId: positional[0]!, agent, prNumber, prHead, json };
     case "handoff":
       if (positional.length !== 1 || !agent || !note) {
-        throw new Error("usage: anima work orders handoff <orderId> --agent <id> --note <text> [--json]");
+        throw new Error("usage: anima work orders handoff <orderId> --agent <id> --note <text> [--max-depth <n>] [--json]");
       }
-      return { sub, orderId: positional[0]!, agent, note, json };
+      return { sub, orderId: positional[0]!, agent, note, ...(maxDepth !== undefined ? { maxDepth } : {}), json };
     case "drop":
       if (positional.length !== 1) throw new Error("usage: anima work orders drop <orderId> [--note <text>] [--json]");
       return { sub, orderId: positional[0]!, note, json };
     case "cleanup":
-      if (positional.length > 0) throw new Error("usage: anima work orders cleanup [--root <dir>] [--apply] [--force] [--json]");
-      return { sub, root, apply, force, json };
+      if (positional.length > 0) throw new Error("usage: anima work orders cleanup [--root <dir>] [--apply] [--force] [--no-archive] [--json]");
+      return { sub, root, apply, force, archive, json };
     case "migrate":
       if (positional.length > 0) throw new Error("usage: anima work orders migrate [--apply] [--json]");
       return { sub, apply, json };
@@ -169,8 +178,17 @@ export function runWorkOrdersCommand(queue: WorkOrderQueue, cmd: WorkOrdersComma
       return cmd.json ? JSON.stringify(res, null, 2) + "\n" : `${formatOrder(res.order)}\n`;
     }
     case "handoff": {
-      const res = queue.handoff(cmd.orderId, cmd.agent, cmd.note);
-      if (!res.ok) throw new Error(`handoff refused (${res.reason}): ${cmd.orderId}`);
+      const res = queue.handoff(cmd.orderId, cmd.agent, cmd.note, {
+        ...(cmd.maxDepth !== undefined ? { maxDepth: cmd.maxDepth } : {}),
+      });
+      if (!res.ok) {
+        if (res.reason === "depth-cap-reached" && res.order) {
+          return cmd.json
+            ? JSON.stringify({ capReached: true, order: res.order }, null, 2) + "\n"
+            : `dropped ${res.order.orderId} (handoff depth cap reached)\n`;
+        }
+        throw new Error(`handoff refused (${res.reason}): ${cmd.orderId}`);
+      }
       return cmd.json
         ? JSON.stringify(res, null, 2) + "\n"
         : `dropped ${res.previous.orderId}; opened ${formatOrder(res.next)}\n`;
@@ -182,9 +200,15 @@ export function runWorkOrdersCommand(queue: WorkOrderQueue, cmd: WorkOrdersComma
     }
     case "cleanup": {
       const workRootBase = cmd.root ?? process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
-      const res = cleanupFinishedOrderWorktrees({ queue, workRootBase, dryRun: !cmd.apply, force: cmd.force });
-      if (cmd.json) return JSON.stringify({ dryRun: !cmd.apply, force: cmd.force, ...res }, null, 2) + "\n";
-      return `cleanup (${cmd.apply ? "applied" : "dry-run"}): removed=${res.removed.length} skipped=${res.skipped.length} errors=${res.errors.length}\n`;
+      const res = cleanupFinishedOrderWorktrees({
+        queue,
+        workRootBase,
+        dryRun: !cmd.apply,
+        force: cmd.force,
+        archiveUnpushed: cmd.archive,
+      });
+      if (cmd.json) return JSON.stringify({ dryRun: !cmd.apply, force: cmd.force, archive: cmd.archive, ...res }, null, 2) + "\n";
+      return `cleanup (${cmd.apply ? "applied" : "dry-run"}): removed=${res.removed.length} archived=${res.archived.length} skipped=${res.skipped.length} errors=${res.errors.length}\n`;
     }
     case "migrate":
       throw new Error("migrate requires async execution via runWorkOrdersMigrateCommand");

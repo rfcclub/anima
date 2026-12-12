@@ -9,6 +9,7 @@ import {
   prepareOrderWorkspace,
   sharedObjectStorePath,
   sharedPackageStorePath,
+  startWorkOrderBackops,
 } from "../../src/work/order-workspace";
 
 let dir: string;
@@ -194,5 +195,66 @@ describe("order-workspace & Backops cleanup (#917)", () => {
     expect(forcedClean.errors).toEqual([]);
     expect(forcedClean.removed).toEqual([revOrd.orderId]);
     expect(existsSync(ws.root)).toBe(false);
+  });
+
+  test("archives unpushed commits to archive/order-<id> before removal and skips archive when already on remote", async () => {
+    const unpushedOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 71, assignee: "finn" }).order;
+    const pushedOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 72, assignee: "finn" }).order;
+
+    const wsUnpushed = prepareOrderWorkspace({
+      workRootBase,
+      orderId: unpushedOrd.orderId,
+      repo: "org/anima",
+      source: originDir,
+      branch: `finn/71-${unpushedOrd.orderId}`,
+    });
+    writeFileSync(join(wsUnpushed.tree, "UNPUSHED.txt"), "local commit\n", "utf-8");
+    gitIn(wsUnpushed.tree, ["add", "UNPUSHED.txt"]);
+    gitIn(wsUnpushed.tree, ["commit", "-m", "unpushed local commit"]);
+    const unpushedSha = gitIn(wsUnpushed.tree, ["rev-parse", "HEAD"]);
+    queue.claim(unpushedOrd.orderId, "finn");
+    queue.complete(unpushedOrd.orderId, "finn", { prNumber: 710, prHead: unpushedSha });
+
+    const wsPushed = prepareOrderWorkspace({
+      workRootBase,
+      orderId: pushedOrd.orderId,
+      repo: "org/anima",
+      source: originDir,
+      branch: `finn/72-${pushedOrd.orderId}`,
+    });
+    writeFileSync(join(wsPushed.tree, "PUSHED.txt"), "remote commit\n", "utf-8");
+    gitIn(wsPushed.tree, ["add", "PUSHED.txt"]);
+    gitIn(wsPushed.tree, ["commit", "-m", "pushed commit"]);
+    gitIn(wsPushed.tree, ["push", "origin", `finn/72-${pushedOrd.orderId}`]);
+    const pushedSha = gitIn(wsPushed.tree, ["rev-parse", "HEAD"]);
+    // Refresh shared store remotes so origin/<branch> is visible to Backops check.
+    prepareOrderWorkspace({
+      workRootBase,
+      orderId: pushedOrd.orderId,
+      repo: "org/anima",
+      source: originDir,
+      branch: `finn/72-${pushedOrd.orderId}`,
+    });
+    queue.claim(pushedOrd.orderId, "finn");
+    queue.complete(pushedOrd.orderId, "finn", { prNumber: 720, prHead: pushedSha });
+
+    // Dry-run identifies the unpushed workspace without pushing an archive branch yet.
+    const dryClean = cleanupFinishedOrderWorktrees({ queue, workRootBase, dryRun: true });
+    expect(dryClean.archived).toEqual([`${unpushedOrd.orderId}->archive/order-${unpushedOrd.orderId}`]);
+    expect(gitIn(originDir, ["branch", "--list", `archive/order-${unpushedOrd.orderId}`])).toBe("");
+
+    // Real cleanup pushes archive/order-<id> ONLY for unpushedOrd, leaves pushedOrd unarchived, and removes both.
+    const clean = cleanupFinishedOrderWorktrees({ queue, workRootBase });
+    expect(clean.errors).toEqual([]);
+    expect(clean.archived).toEqual([`${unpushedOrd.orderId}->archive/order-${unpushedOrd.orderId}`]);
+    expect(clean.removed.sort()).toEqual([unpushedOrd.orderId, pushedOrd.orderId].sort());
+    expect(gitIn(originDir, ["rev-parse", `refs/heads/archive/order-${unpushedOrd.orderId}`])).toBe(unpushedSha);
+    expect(gitIn(originDir, ["branch", "--list", `archive/order-${pushedOrd.orderId}`])).toBe("");
+    expect(existsSync(wsUnpushed.root)).toBe(false);
+    expect(existsSync(wsPushed.root)).toBe(false);
+
+    // Periodic backops wrapper runs cleanly and resolves stop() deterministically.
+    const stop = startWorkOrderBackops({ queue, workRootBase, intervalMs: 60_000, runOnStart: true });
+    await stop();
   });
 });

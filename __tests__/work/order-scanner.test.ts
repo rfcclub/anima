@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { ghOrderScannerGitHub } from "../../src/work/gh-adapter";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import {
+  computeStaleClaimTimeoutMs,
   scanWorkOrders,
+  STALE_CLAIM_GRACE_MS,
   startWorkOrderScanner,
   type ApprovedIssueCandidate,
   type OpenPrCandidate,
@@ -384,5 +386,77 @@ describe("scanWorkOrders (#917)", () => {
     releaseRead();
     await stopPromise;
     expect(stopResolved).toBe(true);
+  });
+
+  test("reclaims stale claimed orders once on timeout and drops on repeat timeout", async () => {
+    let nowMs = 1_700_000_000_000;
+    const timedDb = join(dir, "timed-work.db");
+    const timedQueue = WorkOrderQueue.open(timedDb, { now: () => nowMs });
+    try {
+      const ord = timedQueue.enqueue({ kind: "implement", repo: "org/anima", issue: 91, assignee: "finn" }).order;
+      gh.issues.set("org/anima", [{ repo: "org/anima", number: 91, labels: ["orca:approved"] }]);
+      expect(timedQueue.pullAndClaim("finn")?.orderId).toBe(ord.orderId);
+
+      // Before timeout: claimed order remains claimed.
+      nowMs += 60_000;
+      const beforeTimeout = await scanWorkOrders({
+        queue: timedQueue,
+        github: gh,
+        repos: ["org/anima"],
+        knownAgents: new Set(["finn"]),
+        staleClaimTimeoutMs: 600_000,
+        now: () => nowMs,
+      });
+      expect(beforeTimeout.requeued).toEqual([]);
+      expect(timedQueue.get(ord.orderId)?.state).toBe("claimed");
+
+      // Claim heartbeat renewal keeps an active session alive even across wall intervals.
+      nowMs += 500_000;
+      expect(timedQueue.renewClaim(ord.orderId, "finn")).toBe(true);
+      nowMs += 100_000;
+      const renewedScan = await scanWorkOrders({
+        queue: timedQueue,
+        github: gh,
+        repos: ["org/anima"],
+        knownAgents: new Set(["finn"]),
+        staleClaimTimeoutMs: 600_000,
+        now: () => nowMs,
+      });
+      expect(renewedScan.requeued).toEqual([]);
+      expect(timedQueue.get(ord.orderId)?.state).toBe("claimed");
+
+      // Threshold helper adds STALE_CLAIM_GRACE_MS cleanly above sessionWallMs.
+      expect(computeStaleClaimTimeoutMs(600_000)).toBe(600_000 + STALE_CLAIM_GRACE_MS);
+
+      // Past timeout (1st time): requeued back to open for same assignee.
+      nowMs += 600_000;
+      const firstTimeout = await scanWorkOrders({
+        queue: timedQueue,
+        github: gh,
+        repos: ["org/anima"],
+        knownAgents: new Set(["finn"]),
+        staleClaimTimeoutMs: 600_000,
+        now: () => nowMs,
+      });
+      expect(firstTimeout.requeued.map((o) => o.orderId)).toEqual([ord.orderId]);
+      expect(timedQueue.get(ord.orderId)?.state).toBe("open");
+      expect(timedQueue.get(ord.orderId)?.assignee).toBe("finn");
+
+      // Claim again and time out a 2nd time -> dropped cleanly.
+      expect(timedQueue.pullAndClaim("finn")?.orderId).toBe(ord.orderId);
+      nowMs += 700_000;
+      const secondTimeout = await scanWorkOrders({
+        queue: timedQueue,
+        github: gh,
+        repos: ["org/anima"],
+        knownAgents: new Set(["finn"]),
+        staleClaimTimeoutMs: 600_000,
+        now: () => nowMs,
+      });
+      expect(secondTimeout.dropped.map((o) => o.orderId)).toEqual([ord.orderId]);
+      expect(timedQueue.get(ord.orderId)?.state).toBe("dropped");
+    } finally {
+      timedQueue.close();
+    }
   });
 });
