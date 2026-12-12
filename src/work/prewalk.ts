@@ -111,6 +111,7 @@ function tokenizeShellWords(input: string): string[] | null {
   const tokens: string[] = [];
   let current = "";
   let inToken = false;
+  let atWordStart = true;
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < input.length; i++) {
     const ch = input[i]!;
@@ -122,6 +123,7 @@ function tokenizeShellWords(input: string): string[] | null {
     if (ch === "'" || ch === '"') {
       quote = ch;
       inToken = true;
+      atWordStart = false;
       continue;
     }
     if (/\s/.test(ch)) {
@@ -130,10 +132,18 @@ function tokenizeShellWords(input: string): string[] | null {
         current = "";
         inToken = false;
       }
+      atWordStart = true;
       continue;
     }
+    // Unquoted pathname expansion and tilde expansion happen in the shell
+    // after classification, so a glob/tilde token can expand into a
+    // different argv (e.g. a file named `-delete`). Reject fail-closed;
+    // quoted metacharacters stay literal and are consumed above.
+    if (ch === "*" || ch === "?" || ch === "[") return null;
+    if (atWordStart && ch === "~") return null;
     current += ch;
     inToken = true;
+    atWordStart = false;
   }
   if (quote !== null) return null;
   if (inToken) tokens.push(current);
