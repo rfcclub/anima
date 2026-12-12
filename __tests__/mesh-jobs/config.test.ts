@@ -380,4 +380,26 @@ describe("loadMeshJobsConfig", () => {
       expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(pattern);
     });
   });
+
+  describe("work.walker (#276)", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima",
+        enqueuer: "finn", base: "master",
+        reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }],
+        ...extra,
+      },
+    });
+
+    test("parses valid work.walker and rejects incomplete/invalid pairs", () => {
+      write(work({ walker: { provider: "anthropic", model: "claude-opus" } }));
+      expect(loadMeshJobsConfig(path)!.work!.walker).toEqual({ provider: "anthropic", model: "claude-opus" });
+
+      for (const bad of [null, "opus", { provider: "anthropic" }, { provider: "", model: "m" }, { provider: "p", model: "m", extra: 1 }]) {
+        write(work({ walker: bad }));
+        expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(/invalid work\.walker/);
+      }
+    });
+  });
 });

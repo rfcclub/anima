@@ -159,6 +159,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       author: config.author,
       externalAdapter: config.externalAdapter,
       ...(config.provider && config.model ? { provider: config.provider, model: config.model } : {}),
+      ...(config.walker ? { walker: config.walker } : {}),
       ...(config.caps !== undefined ? { caps: config.caps } : {}),
       ...(config.budget !== undefined ? { budget: config.budget } : {}),
       ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
