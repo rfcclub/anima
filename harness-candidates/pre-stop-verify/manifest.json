@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "candidateId": "pre-stop-verify",
+  "concern": "verification",
+  "module": {
+    "path": "src/harness-evolution/candidates/pre-stop-verify.ts",
+    "digest": "sha256:9a0089163d5bd87ea7431d8ddeba0fcca0ef278a2f91bc6d3fd0c23e8102ac09"
+  },
+  "baseline": {
+    "version": "harness-baseline-1",
+    "digest": "sha256:9b7b516c25352ab9d8b9eaff67b17ced63299dedf90c7673c2e093a55f47f298"
+  },
+  "modelProfile": {
+    "provider": "fake-provider",
+    "model": "replay-1",
+    "temperature": 0
+  },
+  "allowedChangeScope": [
+    "src/harness-evolution/candidates/",
+    "harness-candidates/pre-stop-verify/"
+  ],
+  "expectedBenefit": {
+    "heldOutSuccessGain": 1
+  },
+  "budget": {
+    "maxTokens": 20000,
+    "maxToolCalls": 50,
+    "maxLatencyMs": 60000,
+    "maxFixtureRuns": 100
+  },
+  "testSuite": {
+    "version": "harness-fixtures-1",
+    "development": "dev-*",
+    "heldOut": "held-*"
+  }
+}
