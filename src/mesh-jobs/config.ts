@@ -27,6 +27,8 @@ export interface MeshJobsWorkConfig {
   /** Optional work-session model; set together, or neither (the work default). */
   provider?: string;
   model?: string;
+  /** Optional stronger exploration model for native prewalk (#276). */
+  walker?: { provider: string; model: string };
   externalAdapter?: "off" | "low";
   /**
    * When true, a work that ends at its time or session limit with an uncommitted tree is judged, committed and opened
@@ -177,7 +179,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "budget", "externalAdapter", "hostPublish", "silentToolRepairs", "codeMap", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "externalAdapter", "hostPublish", "silentToolRepairs", "codeMap", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -317,13 +319,15 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const extraAuthors = parseExtraAuthors(raw.extraAuthors, workers, author, authorMeshId, authorActor, raw.reviewers, raw.externalReviewers);
   // Every author, primary or extra, has its own GitHub actor: no reviewer or outside reviewer may share one.
   const authorActors = new Set<string>([authorActor.toLowerCase(), ...extraAuthors.flatMap((extra) => extra.actor ? [extra.actor.toLowerCase()] : [])]);
-  let fallback: { provider: string; model: string } | undefined;
-  if (raw.fallback !== undefined) {
-    const f = raw.fallback as Record<string, unknown>;
-    if (typeof f !== "object" || f === null || Array.isArray(f) || Object.keys(f).some((k) => k !== "provider" && k !== "model")) fail("fallback");
-    if (typeof f.provider !== "string" || !f.provider.trim() || typeof f.model !== "string" || !f.model.trim()) fail("fallback");
-    fallback = { provider: f.provider as string, model: f.model as string };
-  }
+  const parsePair = (field: "fallback" | "walker"): { provider: string; model: string } | undefined => {
+    if (raw[field] === undefined) return undefined;
+    const p = raw[field] as Record<string, unknown>;
+    if (typeof p !== "object" || p === null || Array.isArray(p) || Object.keys(p).some((k) => k !== "provider" && k !== "model")) fail(field);
+    if (typeof p.provider !== "string" || !p.provider.trim() || typeof p.model !== "string" || !p.model.trim()) fail(field);
+    return { provider: p.provider as string, model: p.model as string };
+  };
+  const walker = parsePair("walker");
+  const fallback = parsePair("fallback");
   const maxConcurrentWorks = raw.maxConcurrentWorks === undefined ? 1 + extraAuthors.length : raw.maxConcurrentWorks;
   if (typeof maxConcurrentWorks !== "number" || !Number.isSafeInteger(maxConcurrentWorks) || maxConcurrentWorks < 1) {
     fail("maxConcurrentWorks");
@@ -373,7 +377,7 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const codeMap = raw.codeMap === undefined ? undefined : parseCodeMap(raw.codeMap);
   const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}),
+    author, ...(provider && model ? { provider, model } : {}), ...(walker ? { walker } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}),
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl, staleChangeRequestMs,
     ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
     ...(budgetOwnerMeshId ? { budgetOwnerMeshId } : {}),

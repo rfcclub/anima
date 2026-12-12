@@ -83,6 +83,8 @@ export interface WorkCallLink {
   jobId: string;
   claimId: string;
   sessionNo: number;
+  /** Prewalk phase for this provider/compaction call when two-model prewalk is active (#276). */
+  phase?: "walker" | "executor";
 }
 
 export interface ProviderRequest {
