@@ -95,6 +95,8 @@ export interface ScanWorkOrdersResult {
   skippedLegacy: number;
   dropped: WorkOrder[];
   requeued: WorkOrder[];
+  /** Pull requests whose finished order did not fix them: flagged for a person, no new order is created. */
+  blocked: Array<{ repo: string; prNumber: number; headSha: string }>;
   errors: string[];
 }
 
@@ -140,6 +142,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   const requeued: WorkOrder[] = [];
   const errors: string[] = [];
   let skippedDuplicates = 0;
+  const blocked: ScanWorkOrdersResult["blocked"] = [];
   let skippedLegacy = 0;
 
   // Fail closed when roster could not be loaded (empty knownAgents): never wipe active orders.
@@ -281,6 +284,13 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           continue;
         }
 
+        // An order is a working prompt. One that finished while the pull request is still being asked to change
+        // failed: flag it and stop, never a second order with a fresh allowance.
+        if (deps.queue.hasDoneResolveReview({ repo, prNumber: pr.number })) {
+          blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
+          continue;
+        }
+
         const enq = deps.queue.enqueue({
           kind: "resolve-review",
           repo,
@@ -316,6 +326,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     skippedLegacy,
     dropped,
     requeued,
+    blocked,
     errors,
   };
 }
@@ -336,6 +347,7 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
   const intervalMs = Math.max(100, options.intervalMs ?? ORDER_SCAN_INTERVAL_MS);
   let inFlight: Promise<void> | null = null;
   let stopped = false;
+  const reportedBlocked = new Set<string>();
 
   const runOnce = (): Promise<void> => {
     if (inFlight || stopped) return inFlight ?? Promise.resolve();
@@ -343,6 +355,14 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
       try {
         const res = await scanWorkOrders(options);
         if (stopped) return;
+        for (const item of res.blocked) {
+          const key = item.repo + "#" + item.prNumber + "@" + item.headSha;
+          if (reportedBlocked.has(key)) continue;
+          reportedBlocked.add(key);
+          options.log?.("error", "work order blocked: a finished order did not fix the pull request, a person must look", {
+            repo: item.repo, prNumber: item.prNumber, head: item.headSha,
+          });
+        }
         if (res.created.length > 0 || res.dropped.length > 0 || res.requeued.length > 0 || res.skippedLegacy > 0) {
           options.log?.("info", "work order scan completed", {
             created: res.created.length,

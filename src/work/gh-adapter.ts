@@ -147,6 +147,24 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
       throw new Error("review threads exceeded the pagination cap; refusing to guess the unresolved count");
     },
 
+    async unresolvedThreadTexts(repo, number) {
+      checkRepo(repo);
+      if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
+      const [owner, name] = repo.split("/") as [string, string];
+      const query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved path line comments(first:1){nodes{body author{login}}}}}}}}";
+      const out = await run(["api", "graphql", "-f", `query=${query}`, "-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${number}`]);
+      const nodes = (JSON.parse(out) as any)?.data?.repository?.pullRequest?.reviewThreads?.nodes;
+      if (!Array.isArray(nodes)) throw new Error("GitHub returned an incomplete review-thread snapshot");
+      return nodes
+        .filter((thread: any) => thread?.isResolved !== true)
+        .map((thread: any) => ({
+          path: String(thread.path ?? ""),
+          line: Number.isSafeInteger(thread.line) ? thread.line : null,
+          author: String(thread.comments?.nodes?.[0]?.author?.login ?? ""),
+          body: String(thread.comments?.nodes?.[0]?.body ?? ""),
+        }));
+    },
+
     async merge(repo, number, head) {
       checkRepo(repo);
       if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
