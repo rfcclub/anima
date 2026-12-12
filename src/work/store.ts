@@ -21,6 +21,7 @@ import { rereviewNoticeKey } from "./rereview";
 import { verifiedMeshSender } from "../mesh-a2a/inbox-envelope";
 import type { A2AInboxRequest } from "../continuity/mesh-ingress";
 import { BudgetDecisionRejected, parseBudgetDecision, type BudgetDecisionPolicy } from "./budget-mesh";
+import { ensureWorkOrdersSchema } from "./order-queue";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
 
@@ -231,6 +232,8 @@ function redact(value: unknown): unknown {
 }
 
 const id = (prefix: string) => prefix + randomBytes(5).toString("hex");
+/** Generates an opaque non-credential correlation ID reusing the store's ID helper. */
+export const createWorkOpaqueId = (prefix: string): string => id(prefix);
 
 type Row = Record<string, unknown>;
 
@@ -660,6 +663,7 @@ export class WorkStore {
         decided.forEach((row, i) => this.db.run("UPDATE budget_requests SET decided_seq = ? WHERE rowid = ?", [i + 1, row.rowid]));
       })();
     }
+    ensureWorkOrdersSchema(this.db);
   }
 
   private stamp(): string {

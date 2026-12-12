@@ -1,0 +1,270 @@
+/**
+ * Deterministic work order scanner for ANIMA's pull-based work lane (#917).
+ *
+ * Designed as the pure scan pass to be invoked periodically (every 5 minutes,
+ * `ORDER_SCAN_INTERVAL_MS`) by a follow-up runtime scheduler slice, with zero
+ * model calls:
+ * - Creates `implement` orders for approved open issues lacking an active order.
+ * - Creates `resolve-review` orders for open PRs with standing change requests or
+ *   unresolved review comments on the current head, pre-assigned to the PR author.
+ * - Drops open orders whose issue closed or whose assignee no longer exists
+ *   (skipping the assignee-removal pass when `knownAgents` is empty, and handing
+ *   off claimed orders rather than dropping in-flight work).
+ */
+
+import type { WorkOrder, WorkOrderQueue } from "./order-queue";
+
+/** Target cadence (5 minutes) for runtime scheduler wiring in a follow-up slice (#917). */
+export const ORDER_SCAN_INTERVAL_MS = 5 * 60_000;
+
+export interface ApprovedIssueCandidate {
+  repo: string;
+  number: number;
+  title?: string;
+  labels: string[];
+  /** Optional assignee pre-resolved from claim/assignment labels or config. */
+  assignee?: string | null;
+  /** True when an open PR already exists for this issue (no `implement` order needed). */
+  hasOpenPr?: boolean;
+}
+
+export interface OpenPrCandidate {
+  repo: string;
+  number: number;
+  headSha: string;
+  authorLogin: string;
+  state: "open" | "closed";
+  merged: boolean;
+  labels?: string[];
+}
+
+export interface PrFeedbackSummary {
+  headSha: string;
+  state: "open" | "closed";
+  merged: boolean;
+  authorLogin: string;
+  changeRequests: number;
+  unresolvedComments: number;
+  /** Deterministic counter distinguishing separate review rounds on the same head. */
+  reviewRound: number;
+}
+
+export interface OrderScannerGitHub {
+  listApprovedIssues(repo: string): Promise<ApprovedIssueCandidate[]>;
+  listOpenPrs(repo: string): Promise<OpenPrCandidate[]>;
+  readPrFeedback(repo: string, number: number): Promise<PrFeedbackSummary>;
+}
+
+export interface ScanWorkOrdersDeps {
+  queue: WorkOrderQueue;
+  github: OrderScannerGitHub;
+  repos: readonly string[];
+  /** Known agent IDs in the colony; orders assigned to removed agents are dropped. */
+  knownAgents: ReadonlySet<string>;
+  /** Maps GitHub PR author logins (any case) to internal agent assignees. */
+  actorToAgent?: Readonly<Record<string, string>>;
+  /** Fallback priority for normal orders (high-priority label adds +100). */
+  defaultPriority?: number;
+  /** Optional custom assignee resolver for approved issues without explicit assignee. */
+  resolveIssueAssignee?: (issue: ApprovedIssueCandidate) => string | null;
+}
+
+export interface ScanWorkOrdersResult {
+  created: WorkOrder[];
+  skippedDuplicates: number;
+  dropped: WorkOrder[];
+  errors: string[];
+}
+
+function issueAssigneeFromLabels(labels: readonly string[]): string | null {
+  for (const prefix of ["assigned:", "claimed:"]) {
+    const match = labels.find((l) => l.toLowerCase().startsWith(prefix));
+    if (match) {
+      const value = match.slice(prefix.length).trim();
+      if (value) return value;
+    }
+  }
+  return null;
+}
+
+function priorityFromLabels(labels: readonly string[] | undefined, base: number): number {
+  if (!labels) return base;
+  const lower = labels.map((l) => l.toLowerCase());
+  if (lower.includes("orca:high-priority") || lower.includes("priority:high")) {
+    return base + 100;
+  }
+  return base;
+}
+
+function normalizeActorMap(actorToAgent: Readonly<Record<string, string>> | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!actorToAgent) return map;
+  for (const [login, agent] of Object.entries(actorToAgent)) {
+    const trimmedLogin = login.trim().toLowerCase();
+    const trimmedAgent = agent.trim();
+    if (trimmedLogin && trimmedAgent) map.set(trimmedLogin, trimmedAgent);
+  }
+  return map;
+}
+
+/** Runs one deterministic scan pass over all configured repositories with zero model calls. */
+export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWorkOrdersResult> {
+  const basePriority = deps.defaultPriority ?? 0;
+  const knownAgents = new Set(Array.from(deps.knownAgents, (a) => a.trim().toLowerCase()).filter(Boolean));
+  const actorMap = normalizeActorMap(deps.actorToAgent);
+
+  const created: WorkOrder[] = [];
+  const dropped: WorkOrder[] = [];
+  const errors: string[] = [];
+  let skippedDuplicates = 0;
+
+  // Fail closed when roster could not be loaded (empty knownAgents): never wipe active orders.
+  // When populated, drop unstarted open orders for removed assignees and hand off claimed ones.
+  const droppedIds = new Set<string>();
+  if (knownAgents.size > 0) {
+    const activeOrders = deps.queue.list({ state: ["open", "claimed"] });
+    for (const order of activeOrders) {
+      if (order.assignee === null || knownAgents.has(order.assignee.toLowerCase())) continue;
+      if (order.state === "claimed") {
+        const handed = deps.queue.handoff(
+          order.orderId,
+          order.assignee,
+          `handoff: assignee "${order.assignee}" no longer in roster`,
+          { nextAssignee: null },
+        );
+        if (handed.ok) {
+          dropped.push(handed.previous);
+          created.push(handed.next);
+          droppedIds.add(order.orderId);
+        }
+      } else {
+        const res = deps.queue.drop(order.orderId, `dropped: assignee "${order.assignee}" no longer exists`);
+        if (res.ok) {
+          dropped.push(res.order);
+          droppedIds.add(order.orderId);
+        }
+      }
+    }
+  }
+
+  for (const repo of deps.repos) {
+    // 1. Scan open approved issues for implement orders.
+    let approvedIssues: ApprovedIssueCandidate[] | null = null;
+    try {
+      approvedIssues = await deps.github.listApprovedIssues(repo);
+    } catch (error) {
+      errors.push(`listApprovedIssues(${repo}): ${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    if (approvedIssues !== null) {
+      const openIssueSet = new Set<number>();
+      for (const issue of approvedIssues) {
+        openIssueSet.add(issue.number);
+        if (issue.hasOpenPr) continue;
+        if (deps.queue.hasActiveOrder({ kind: "implement", repo, issue: issue.number })) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        const rawAssignee =
+          issue.assignee ??
+          issueAssigneeFromLabels(issue.labels) ??
+          deps.resolveIssueAssignee?.(issue) ??
+          null;
+        const assignee = rawAssignee && knownAgents.has(rawAssignee.toLowerCase()) ? rawAssignee : null;
+        const enq = deps.queue.enqueue({
+          kind: "implement",
+          repo,
+          issue: issue.number,
+          assignee,
+          priority: priorityFromLabels(issue.labels, basePriority),
+          reviewRound: 0,
+        });
+        if (enq.created) created.push(enq.order);
+        else skippedDuplicates += 1;
+      }
+
+      // Drop active implement orders whose issue closed or lost approval.
+      for (const order of deps.queue.list({ state: ["open", "claimed"], kind: "implement", repo })) {
+        if (droppedIds.has(order.orderId)) continue;
+        if (order.issue === null || !openIssueSet.has(order.issue)) {
+          const res = deps.queue.drop(order.orderId, "dropped: issue closed or no longer approved");
+          if (res.ok) {
+            dropped.push(res.order);
+            droppedIds.add(order.orderId);
+          }
+        }
+      }
+    }
+
+    // 2. Scan open PRs for resolve-review orders.
+    let openPrs: OpenPrCandidate[] | null = null;
+    try {
+      openPrs = await deps.github.listOpenPrs(repo);
+    } catch (error) {
+      errors.push(`listOpenPrs(${repo}): ${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    if (openPrs !== null) {
+      const openPrSet = new Set<number>();
+      for (const pr of openPrs) {
+        if (pr.state !== "open" || pr.merged) continue;
+        openPrSet.add(pr.number);
+        let feedback: PrFeedbackSummary;
+        try {
+          feedback = await deps.github.readPrFeedback(repo, pr.number);
+        } catch (error) {
+          errors.push(`readPrFeedback(${repo}#${pr.number}): ${error instanceof Error ? error.message : String(error)}`);
+          continue;
+        }
+        if (feedback.state !== "open" || feedback.merged) continue;
+        if (feedback.changeRequests <= 0 && feedback.unresolvedComments <= 0) continue;
+
+        const assignee = actorMap.get(feedback.authorLogin.toLowerCase()) ?? null;
+        if (!assignee || !knownAgents.has(assignee.toLowerCase())) continue;
+
+        if (deps.queue.hasActiveOrder({
+          kind: "resolve-review",
+          repo,
+          prNumber: pr.number,
+          prHead: feedback.headSha,
+        })) {
+          skippedDuplicates += 1;
+          continue;
+        }
+
+        const enq = deps.queue.enqueue({
+          kind: "resolve-review",
+          repo,
+          prNumber: pr.number,
+          prHead: feedback.headSha,
+          reviewRound: Math.max(0, feedback.reviewRound),
+          assignee,
+          priority: priorityFromLabels(pr.labels, basePriority + 10),
+        });
+        if (enq.created) created.push(enq.order);
+        else skippedDuplicates += 1;
+      }
+
+      // Drop active PR orders whose pull request is no longer open.
+      for (const kind of ["resolve-review", "review"] as const) {
+        for (const order of deps.queue.list({ state: ["open", "claimed"], kind, repo })) {
+          if (droppedIds.has(order.orderId)) continue;
+          if (order.prNumber === null || !openPrSet.has(order.prNumber)) {
+            const res = deps.queue.drop(order.orderId, "dropped: pull request closed or merged");
+            if (res.ok) {
+              dropped.push(res.order);
+              droppedIds.add(order.orderId);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    created: created.filter((order) => !droppedIds.has(order.orderId)),
+    skippedDuplicates,
+    dropped,
+    errors,
+  };
+}
