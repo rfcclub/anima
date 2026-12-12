@@ -1,0 +1,96 @@
+## ADDED Requirements
+
+### Requirement: Receipt-bound promotion
+A candidate SHALL be promotable only with an independent evaluation receipt whose digest covers its fields and
+that is bound to the candidate's module, version and the promotion policy, and that is no older than the
+policy's limit. The receipt SHALL also be checked against the trusted evaluator's own record of what it issued,
+so a self-consistent receipt that the evaluator never issued, or one naming another issuer, is refused. The
+receipt SHALL be re-judged at every later transition, not only at submit.
+
+#### Scenario: SC-1 Absent receipt
+- **WHEN** a candidate is submitted with no receipt
+- **THEN** the submit is refused with `receipt-missing` and no promotion row exists.
+
+#### Scenario: SC-2 Stale receipt at a later transition
+- **WHEN** a receipt is fresh at submit and stale when the operator asks for rollout
+- **THEN** the rollout is refused with `receipt-stale` and the stage stays `shadow`.
+
+#### Scenario: SC-3 Unbound receipt
+- **WHEN** the receipt names another version, another policy digest, `passed: false`, or a digest that does not cover its fields
+- **THEN** the submit is refused with `receipt-binding` or `receipt-unverified`.
+
+#### Scenario: SC-3b Untrusted provenance
+- **WHEN** the receipt is self-consistent but the trusted evaluator has no record for its id, or the receipt names
+  another issuer
+- **THEN** the submit is refused with `receipt-untrusted` and no promotion row exists.
+
+### Requirement: Explicit staged promotion
+A candidate SHALL move only through `candidate → shadow → rollout → active`, in order, and `rollout` and
+`active` SHALL require an operator approval. No stage SHALL advance automatically.
+
+#### Scenario: SC-4 Operator approval
+- **WHEN** rollout or active is requested without an approval
+- **THEN** it is refused with `approval-required`.
+
+#### Scenario: SC-5 Stage order
+- **WHEN** a stage is skipped
+- **THEN** it is refused with `stage-order` and the stage is unchanged.
+
+### Requirement: Pin and route
+A work SHALL be pinned to a single module version for its whole life, and a work SHALL be routed only to a
+configured profile marked approved.
+
+#### Scenario: SC-6 One version per work
+- **WHEN** a pinned work is pinned again to another module
+- **THEN** the pin is refused with `work-pinned` and the original version is kept, even after a rollback.
+
+#### Scenario: SC-7 Approved profile only
+- **WHEN** routing names an unknown or unapproved profile
+- **THEN** it is refused with `profile-unknown` or `profile-not-approved`.
+
+#### Scenario: SC-7b Audited routing
+- **WHEN** a route is accepted
+- **THEN** an accepted `routed` audit row is written, so every routing decision is recorded.
+
+### Requirement: Rollback preserves work state
+Rollback SHALL restore the known-good version without resetting the work's checkpoint or admissions and without
+repeating an already-applied external effect. Rollback is a transition too, so it SHALL re-judge the receipt.
+
+#### Scenario: SC-8 Rollback
+- **WHEN** an active or rollout module is rolled back with an approval and a checkpoint id
+- **THEN** the stage becomes `rolled-back`, the active version is the known-good version, the checkpoint is kept,
+  the admission is unchanged, and the restore effect is delivered exactly once across a restart.
+
+#### Scenario: SC-8b Refused rollback
+- **WHEN** a rollback is refused (a stale receipt, a missing approval, a missing checkpoint or a wrong stage)
+- **THEN** the stage is unchanged and the audit row has `to: null`, because no stage changed.
+
+### Requirement: Multiple promotion cycles
+The incumbent state (version in use, checkpoint) SHALL be kept apart from the candidate decision, so a module
+whose candidate was activated or rolled back can start a fresh promotion cycle.
+
+#### Scenario: SC-10 Successive cycles
+- **WHEN** a module's candidate is active or rolled back and a freshly evaluated version is submitted
+- **THEN** the submit is accepted and the new version can be promoted, while a submission while a candidate is
+  mid-flight (`shadow`/`rollout`) is refused with `promotion-in-flight`.
+
+### Requirement: Durable effect order and idempotent apply
+Effects SHALL drain in durable decision order, not wall-clock order, and a rollback SHALL fence a pending
+activation it reverses so the stale activation can never be applied. The apply port SHALL be called at least
+once with a stable `decisionId` that it uses as its idempotency key.
+
+#### Scenario: SC-11 Same-millisecond decisions
+- **WHEN** an activation and the rollback that reverses it are both pending with the same timestamp
+- **THEN** only the restore is applied, and the superseded activation is audited.
+
+#### Scenario: SC-12 Lost acknowledgement
+- **WHEN** the apply port commits its external change and the process stops before the ledger records `done`
+- **THEN** the restart re-calls the port with the same `decisionId` and the port commits no second effect.
+
+### Requirement: Audit and crash safety
+Every decision, refusals included, SHALL be audited, and a restart at any transition SHALL keep the decided
+state and deliver a pending effect exactly once.
+
+#### Scenario: SC-9 Restart
+- **WHEN** the ledger is closed and reopened after submit, shadow, rollout or active
+- **THEN** the decided stage is intact and a pending effect is delivered once, a delivered one never again.
