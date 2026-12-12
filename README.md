@@ -294,6 +294,8 @@ Only the optional graph report remains tracked. Package installation uses Bun lo
 
 The identity-client recall hook has [bounded per-session recall deduplication](docs/recall-session-dedup.md), including its privacy limits and decision budget.
 
+On the first eligible turn that names one of anima, orca, colony-mesh or garden-hub (or runs inside its directory), the same hook injects that project's short [orientation head](docs/project-orientation.md), with its source and date. A head is never repeated while the session seen-state holds, and a deferred or filtered one stays eligible. `bun scripts/claude/orientation-freshness.ts` reports a head whose source is newer than its recorded date.
+
 A session can write its wrap-up to Hindsight as [one structured document](docs/hindsight-wrapup.md) instead of leaving the record to transcript extraction. That is the manual writer only: transcript retention is unchanged, and the 20-session comparison that decides whether it is still needed (#674) is still to gather.
 
 ### Native identity watcher integration tests

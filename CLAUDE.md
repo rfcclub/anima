@@ -85,6 +85,20 @@ bun run build        # build server.js + cli.js only
 - **Styling:** Tailwind + CSS, no CSS-in-JS. No hard-coded hex colors: repeated colors are Tailwind v4 `@theme` tokens in `src/ui/styles/tailwind.css`.
 - **Data fetching:** fetch from `/api/*` in service modules or hooks, not inline in render.
 
+## Sibling projects
+
+Four projects are worked on across this workspace. Their short orientation heads live in
+`scripts/claude/orientation.ts` and are injected by the per-turn recall hook (see
+[docs/project-orientation.md](docs/project-orientation.md)); each head names its source and date,
+and a stale or unverified head is a signal to search the repository instead of asserting.
+
+- **anima** — this repo: the colony runtime.
+- **orca** (`rfcclub/orca`) — the workflow framework that gates OpenSpec changes (`orca gate-plan`, `orca verify`).
+- **colony-mesh** (`rfcclub/colony-mesh`) — the agent-to-agent bus, a pinned private dependency here.
+- **garden-hub** (`rfcclub/garden-hub`) — the local-first, read-only control plane for the colony.
+
+Check freshness of the heads with `bun scripts/claude/orientation-freshness.ts` (add `--check` to fail on a stale head).
+
 ## Security and publication rules
 
 This repository is public. Everything committed, and every issue, pull request and comment, is public and permanent.
