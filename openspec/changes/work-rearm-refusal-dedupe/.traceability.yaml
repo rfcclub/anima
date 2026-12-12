@@ -1,0 +1,17 @@
+scenarios:
+  - scenario: a-refused-re-arm-is-reported-once-per-work-head-and-reason-an-unchanged-refusal-is-not-repeated
+    test: __tests__/work/open-pr-rearm.test.ts
+    assertion: '[AC-1] reports a refused re-arm once per head and reason, not on every tick'
+    status: passing
+  - scenario: a-refused-re-arm-is-reported-once-per-work-head-and-reason-a-head-change-is-new-information
+    test: __tests__/work/open-pr-rearm.test.ts
+    assertion: '[AC-1] a refusal after a head change is recorded again (#800)'
+    status: passing
+  - scenario: a-refused-re-arm-is-reported-once-per-work-head-and-reason-a-reason-change-is-new-information
+    test: __tests__/work/open-pr-rearm.test.ts
+    assertion: '[AC-1] a failing tree is reported once per head and reason when the block is lifted, not every tick (#800)'
+    status: passing
+  - scenario: ignored-build-artifacts-count-as-an-untracked-tree-for-recovery-an-ignored-artifact-still-blocks-recovery
+    test: __tests__/work/recovery-tree.test.ts
+    assertion: '[AC-2] an ignored build artifact and temporary test directory still count as an untracked tree'
+    status: passing
