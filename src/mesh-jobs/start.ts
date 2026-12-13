@@ -298,18 +298,21 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           log("error", "work order scanner failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });
         }
       }
-      if (handler && work.orderMode !== "active") {
+      if (handler) {
         try {
           const { defaultPipelineConfigPath, startPipeline } = await import("./pipeline");
+          // Order mode replaces only the issue dispatch; intent and pull request review jobs keep being dispatched.
           stopPipeline = startPipeline({
             configPath: defaultPipelineConfigPath(), gatewayUrl: config.gatewayUrl, work, presence, log,
             beforeIssueDispatch: reconcile,
+            issueDispatch: work.orderMode !== "active",
           });
         } catch (error) {
           log("error", "issue dispatch failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });
         }
-      } else if (work.orderMode === "active") {
-        log("info", "pull-based work order mode active — legacy issue dispatch and crash recovery skipped");
+      }
+      if (work.orderMode === "active") {
+        log("info", "pull-based work order mode active — legacy issue dispatch and crash recovery skipped; review dispatch stays on");
       }
       if (stopped) {
         stopOrderScanner?.();

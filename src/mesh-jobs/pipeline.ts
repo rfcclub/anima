@@ -1343,6 +1343,18 @@ export interface StartPipelineOptions {
   staleClaimMs?: number;
   now?: () => number;
   beforeIssueDispatch?: () => Promise<void>;
+  /** Start work from approved issues. Off when the pull-based order lane owns that; the review dispatches stay on. Default true. */
+  issueDispatch?: boolean;
+}
+
+/**
+ * The dispatchers one pipeline tick runs. Approved-issue dispatch is the only one order mode replaces: intent and
+ * pull request reviews are not work orders, so they keep running either way.
+ */
+export function pipelineDispatchers(issueDispatch: boolean): Array<(deps: IssueDispatchDeps) => Promise<number>> {
+  return issueDispatch
+    ? [dispatchApprovedIssues, dispatchIntentReviews, dispatchPrReviews]
+    : [dispatchIntentReviews, dispatchPrReviews];
 }
 
 /** Starts the poller when its config exists. Never throws; returns null when it is off. */
@@ -1399,7 +1411,7 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
           ...(options.staleClaimMs !== undefined ? { staleClaimMs: options.staleClaimMs } : {}),
           ...(notify ? { notify } : {}),
         };
-        await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps)]);
+        await Promise.all(pipelineDispatchers(options.issueDispatch !== false).map((dispatch) => dispatch(deps)));
         // Started, not awaited: the lane dispatch above is what a tick owes; the notice poll keeps its own cadence.
         void pollRereviews(deps);
       } catch (error) {
