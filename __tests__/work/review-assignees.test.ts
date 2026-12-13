@@ -675,4 +675,24 @@ describe("the review job's eligible list", () => {
     await reconciler.tick();
     expect(mesh.reviewJobs().at(-1)!.input.eligible).toContain(held);
   });
+
+  test("one pool reviewer with both a review and a live job on the head counts once against the per-pull-request cap", async () => {
+    // rev4 reviewed this head and is also assigned to the live job for it: still one distinct pool reviewer.
+    store.recordRereviewJob({ jobId: "live-1", repo: "rfcclub/anima", number: 12, head: head(1) });
+    store.appendEvent(workId, "review-assignment", {
+      head: head(1), number: 12, jobId: "live-1",
+      chosen: [{ meshId: "rev4@anima", level: 1, reason: "holds a standing change request on this head" }], skipped: [],
+    });
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    github.reviewList = [review({ commitId: head(1), authorLogin: "rev4-gotako[bot]" })];
+    const capped: ReconcilerConfig = { ...config, reviewersPerPullRequestCap: 2 };
+    const reconciler = new Reconciler({ store, github, mesh, config: capped, now: () => clock, random: seeded(11) });
+
+    github.current = request({ headSha: head(1) });
+    await reconciler.tick();
+    // Two distinct pool reviewers are allowed on the head: rev4 counts once, so the job is not refused whole.
+    expect(mesh.reviewJobs().at(-1)!.input.eligible).toHaveLength(2);
+    expect(mesh.reviewJobs().at(-1)!.input.eligible[0]).toBe("rev4@anima");
+  });
 });

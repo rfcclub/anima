@@ -1634,15 +1634,17 @@ export class Reconciler {
     const authorActor = this.requireAuthorActor(work);
     const reviews = await github.reviews(work.repo, payload.number);
     const pool = config.reviewers.filter((reviewer) => reviewer.pool !== false);
-    const poolLogins = new Set(pool.map((reviewer) => reviewer.login.toLowerCase()));
     const load = this.reviewerLoad();
     // The pool reviewers already on this head: a review on it, or a live review job for it (#823). Reviews of an
     // earlier head do not count, and neither does a reviewer outside the pool.
     const onHead = new Set<string>();
     for (const review of reviews) {
-      if (review.commitId.toLowerCase() === payload.head.toLowerCase() && poolLogins.has(review.authorLogin.toLowerCase())) {
-        onHead.add(review.authorLogin.toLowerCase());
-      }
+      // Keyed by Mesh ID, the one space the live assignments below use, so one reviewer is never counted twice.
+      const login = review.authorLogin.toLowerCase();
+      const reviewer = review.commitId.toLowerCase() === payload.head.toLowerCase()
+        ? pool.find((entry) => entry.login.toLowerCase() === login)
+        : undefined;
+      if (reviewer) onHead.add(reviewer.meshId.toLowerCase());
     }
     for (const job of this.deps.store.dueRereviewJobs()) {
       if (job.repo.toLowerCase() !== work.repo.toLowerCase() || job.number !== payload.number
