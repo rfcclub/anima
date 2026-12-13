@@ -196,7 +196,11 @@ function createOrderTree(args: {
   rmSync(gitDir, { recursive: true, force: true });
   const step = (cwd: string, gitArgs: string[]): void => {
     const done = runGit(cwd, home, gitArgs);
-    if (!done.ok) throw new Error(`failed to create worktree for ${input.orderId}: ${done.err || done.out}`);
+    if (done.ok) return;
+    // A half-made tree would be taken for an existing one on the next attempt.
+    rmSync(tree, { recursive: true, force: true });
+    rmSync(gitDir, { recursive: true, force: true });
+    throw new Error(`failed to create worktree for ${input.orderId}: ${done.err || done.out}`);
   };
   step(root, ["clone", "-q", "--shared", "--no-checkout", "--separate-git-dir", gitDir, "--", sharedObjectStore, tree]);
   step(tree, ["fetch", "-q", "--prune", "--no-tags", sharedObjectStore, "+refs/remotes/origin/*:refs/remotes/origin/*"]);
@@ -401,7 +405,10 @@ export function cleanupFinishedOrderWorktrees(deps: {
     const orderDir = join(ordersDir, orderId);
     const tree = join(orderDir, "tree");
     if (!deps.force && existsSync(tree)) {
-      const status = treeGit(orderDir, sharedHome, ["status", "--porcelain"], defaultDenyReadRoots());
+      // A dropped order may hold the only copy of anything in its tree. A finished one has pushed; only a change to a
+      // tracked file holds it back, not build output or the shared `node_modules` link.
+      const untracked = order.state === "dropped" ? [] : ["--untracked-files=no"];
+      const status = treeGit(orderDir, sharedHome, ["status", "--porcelain", ...untracked], defaultDenyReadRoots());
       if (!status.ok) {
         errors.push(`${orderId}: cannot inspect worktree status: ${status.err || status.out}`);
         continue;

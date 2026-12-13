@@ -315,7 +315,7 @@ export async function probeLoopbackOnly(options: { binary?: string } = {}): Prom
 export function defaultDenyReadRoots(home = homedir()): string[] {
   const candidates = [
     join(home, ".anima", "secrets"), join(home, ".anima", "auth"), join(home, ".anima", "providers.d"),
-    join(home, ".anima", "work.db"), join(home, ".ssh"), join(home, ".config", "gh"), join(home, ".aws"),
+    join(home, ".anima", "work.db"), join(home, ".ssh"), join(home, ".config/gh"), join(home, ".aws"),
     join(home, ".gnupg"), join(home, ".netrc"), join(home, "Library", "Keychains"),
   ];
   return candidates.filter((path) => existsSync(path));

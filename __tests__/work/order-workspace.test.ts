@@ -11,6 +11,10 @@ import {
   sharedPackageStorePath,
   startWorkOrderBackops,
 } from "../../src/work/order-workspace";
+import { SANDBOX_BINARY } from "../../src/work/sandbox";
+
+// The host runs git on an order tree only inside the write sandbox, so these need it (macOS), like the executor tests.
+const hostTest = test.skipIf(!existsSync(SANDBOX_BINARY));
 
 let dir: string;
 let originDir: string;
@@ -103,7 +107,7 @@ describe("order-workspace & Backops cleanup (#917)", () => {
     expect(lstatSync(join(ws2.tree, "node_modules")).isSymbolicLink()).toBe(true);
   });
 
-  test("cleanupFinishedOrderWorktrees removes done/dropped worktrees and preserves open/claimed ones", () => {
+  hostTest("cleanupFinishedOrderWorktrees removes done/dropped worktrees and preserves open/claimed ones", () => {
     const openOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 1, assignee: "finn" }).order;
     const claimedOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 2, assignee: "finn" }).order;
     const doneOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 3, assignee: "finn" }).order;
@@ -140,7 +144,7 @@ describe("order-workspace & Backops cleanup (#917)", () => {
     expect(existsSync(wsClaimed.tree)).toBe(true);
   });
 
-  test("preserves existing PR branch commits for resolve-review, rejects mismatched reuse, and guards dirty dropped trees", () => {
+  hostTest("preserves existing PR branch commits for resolve-review, rejects mismatched reuse, and guards dirty dropped trees", () => {
     // Push an existing PR branch commit onto originDir without advancing master.
     const prSeed = join(dir, "pr-seed");
     gitIn(dir, ["clone", originDir, prSeed]);
@@ -198,7 +202,7 @@ describe("order-workspace & Backops cleanup (#917)", () => {
     expect(existsSync(ws.root)).toBe(false);
   });
 
-  test("archives unpushed commits to archive/order-<id> before removal and skips archive when already on remote", async () => {
+  hostTest("archives unpushed commits to archive/order-<id> before removal and skips archive when already on remote", async () => {
     const unpushedOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 71, assignee: "finn" }).order;
     const pushedOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 72, assignee: "finn" }).order;
 

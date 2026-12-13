@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import { buildOrderHandoffNote, resolveOrderBranch, runNextWorkOrder } from "../../src/work/order-runner";
+import { SANDBOX_BINARY } from "../../src/work/sandbox";
+
+// The host runs git on an order tree only inside the write sandbox, so these need it (macOS), like the executor tests.
+const hostTest = test.skipIf(!existsSync(SANDBOX_BINARY));
 
 let dir: string;
 let originDir: string;
@@ -62,7 +66,7 @@ describe("order-runner (#917)", () => {
     expect(res).toEqual({ status: "empty" });
   });
 
-  test("executes an implement order, verifies PR completion, marks done, and cleans worktree", async () => {
+  hostTest("executes an implement order, verifies PR completion, marks done, and cleans worktree", async () => {
     const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 11, assignee: "finn" }).order;
     const res = await runNextWorkOrder({
       agent: "finn",
@@ -91,7 +95,7 @@ describe("order-runner (#917)", () => {
     }
   });
 
-  test("turns limit stop into child handoff order with bounded host note, archives commits, and respects depth cap", async () => {
+  hostTest("turns limit stop into child handoff order with bounded host note, archives commits, and respects depth cap", async () => {
     const first = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 22, assignee: "finn" }).order;
     let firstBranch = "";
 
@@ -151,7 +155,7 @@ describe("order-runner (#917)", () => {
     expect(queue.pullAndClaim("finn")).toBeNull();
   });
 
-  test("resolveOrderBranch keeps multi-hop handoff chains on the root branch and claim heartbeat refreshes claimedAt", async () => {
+  hostTest("resolveOrderBranch keeps multi-hop handoff chains on the root branch and claim heartbeat refreshes claimedAt", async () => {
     const r0 = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 55, assignee: "finn" }).order;
     queue.claim(r0.orderId, "finn");
     const h1 = queue.handoff(r0.orderId, "finn", "step 1");
@@ -188,7 +192,7 @@ describe("order-runner (#917)", () => {
     }
   });
 
-  test("resumes existing PR branch for resolve-review and keeps unverified done outcomes in handoff", async () => {
+  hostTest("resumes existing PR branch for resolve-review and keeps unverified done outcomes in handoff", async () => {
     const seedClone = join(dir, "pr-seed");
     gitIn(dir, ["clone", originDir, seedClone]);
     gitIn(seedClone, ["checkout", "-b", "finn/pr-77"]);
@@ -246,7 +250,7 @@ describe("order-runner (#917)", () => {
     expect(note.endsWith("...")).toBe(true);
   });
 
-  test("hard session error drops order cleanly and leaves no stale workspace behind", async () => {
+  hostTest("hard session error drops order cleanly and leaves no stale workspace behind", async () => {
     const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 33, assignee: "finn" }).order;
     const res = await runNextWorkOrder({
       agent: "finn",
