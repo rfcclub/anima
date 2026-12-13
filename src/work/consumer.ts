@@ -969,7 +969,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
             // is not a finished one (rfcclub/anima#841). The host publish above is offered them first; when it refused
             // (or is not configured) the block names the dirty tree instead of presenting the pull request as merely
             // missing a new head, which hides the uncommitted work an operator would have to look at.
-            if (isRevise && dirtyDoneStop) return blockWork(work.workId, DIRTY_DONE_BLOCK_REASON);
+            if (isRevise && dirtyDoneStop) return blockWork(work.workId, `${DIRTY_DONE_BLOCK_REASON}: ${evidence.reason}`);
             return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
           }
           store.setState(work.workId, "in-review");

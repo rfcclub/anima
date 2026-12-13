@@ -1189,8 +1189,9 @@ describe("host publish fallback", () => {
     const work = store.getWork(created.workId)!;
     expect(work.state).toBe("blocked");
     expect(work.blockedReason).toContain("dirty tree at done");
+    // The evidence failure is kept after the specific prefix: the operator must not lose the real cause.
+    expect(work.blockedReason).toContain("no new commit since the review that asked for changes");
     expect(work.blockedReason).not.toContain("no verified pull request");
-    expect(work.blockedReason).not.toContain("no new commit since the review");
   });
 
   test("SC-026 max_reached sets limitTerminal only when a cap is exhausted", async () => {
