@@ -11,6 +11,10 @@ import {
   sharedPackageStorePath,
   startWorkOrderBackops,
 } from "../../src/work/order-workspace";
+import { SANDBOX_BINARY } from "../../src/work/sandbox";
+
+// The host runs git on an order tree only inside the write sandbox, so these need it (macOS), like the executor tests.
+const hostTest = test.skipIf(!existsSync(SANDBOX_BINARY));
 
 let dir: string;
 let originDir: string;
@@ -92,17 +96,18 @@ describe("order-workspace & Backops cleanup (#917)", () => {
     expect(ws1.env.PNPM_STORE_DIR).toContain("pkg-store");
     expect(ws1.env.BUN_INSTALL_CACHE_DIR).toContain("pkg-store");
 
-    // Both trees use a `.git` file pointing back to the shared bare store's worktrees dir (not full clones).
+    // Neither tree is a full clone: each borrows objects from the shared store.
     const gitPointer1 = readFileSync(join(ws1.tree, ".git"), "utf-8");
     const gitPointer2 = readFileSync(join(ws2.tree, ".git"), "utf-8");
     expect(gitPointer1).toContain("gitdir:");
-    expect(gitPointer1).toContain("worktrees");
-    expect(gitPointer2).toContain("worktrees");
+    // Each order's Git directory is its own, inside the order root (the only place the author may write).
+    expect(gitPointer1).toContain(join(ws1.orderId, "git"));
+    expect(gitPointer2).toContain(join(ws2.orderId, "git"));
     expect(lstatSync(join(ws1.tree, "node_modules")).isSymbolicLink()).toBe(true);
     expect(lstatSync(join(ws2.tree, "node_modules")).isSymbolicLink()).toBe(true);
   });
 
-  test("cleanupFinishedOrderWorktrees removes done/dropped worktrees and preserves open/claimed ones", () => {
+  hostTest("cleanupFinishedOrderWorktrees removes done/dropped worktrees and preserves open/claimed ones", () => {
     const openOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 1, assignee: "finn" }).order;
     const claimedOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 2, assignee: "finn" }).order;
     const doneOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 3, assignee: "finn" }).order;
@@ -139,7 +144,7 @@ describe("order-workspace & Backops cleanup (#917)", () => {
     expect(existsSync(wsClaimed.tree)).toBe(true);
   });
 
-  test("preserves existing PR branch commits for resolve-review, rejects mismatched reuse, and guards dirty dropped trees", () => {
+  hostTest("preserves existing PR branch commits for resolve-review, rejects mismatched reuse, and guards dirty dropped trees", () => {
     // Push an existing PR branch commit onto originDir without advancing master.
     const prSeed = join(dir, "pr-seed");
     gitIn(dir, ["clone", originDir, prSeed]);
@@ -197,7 +202,7 @@ describe("order-workspace & Backops cleanup (#917)", () => {
     expect(existsSync(ws.root)).toBe(false);
   });
 
-  test("archives unpushed commits to archive/order-<id> before removal and skips archive when already on remote", async () => {
+  hostTest("archives unpushed commits to archive/order-<id> before removal and skips archive when already on remote", async () => {
     const unpushedOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 71, assignee: "finn" }).order;
     const pushedOrd = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 72, assignee: "finn" }).order;
 

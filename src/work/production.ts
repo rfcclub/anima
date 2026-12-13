@@ -5,8 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { headlessAgent } from "../agents/headless";
 import { AgentLoader } from "../agents/loader";
@@ -39,10 +38,12 @@ import {
   startWorkOrderWorkerTick,
 } from "./order-production";
 import type { WorkOrderQueue } from "./order-queue";
+import { formatUnresolvedThreads } from "./order-threads";
 import type { OrderSessionOutcome } from "./order-runner";
 import { createPublisher, type Publisher } from "./publish";
 import { createWorkTools } from "./tools";
 import { createHostPublish, sandboxedFetchSpawn } from "./publish-host";
+import { defaultDenyReadRoots } from "./sandbox";
 import { createHostCheckpoint } from "./publish-checkpoint-host";
 import { createHostTestRunner } from "./publish-test-runner";
 import { spawnRun } from "./publish-tests";
@@ -74,15 +75,7 @@ export function selectWorkAdapter(selection: "off" | "low" | undefined, create: 
   return selection === "low" ? create() : undefined;
 }
 
-/** Credentials and state the model's tools must not be able to read, when they exist on this host. */
-export function defaultDenyReadRoots(home = homedir()): string[] {
-  const candidates = [
-    join(home, ".anima", "secrets"), join(home, ".anima", "auth"), join(home, ".anima", "providers.d"),
-    join(home, ".anima", "work.db"), join(home, ".ssh"), join(home, ".config", "gh"), join(home, ".aws"),
-    join(home, ".gnupg"), join(home, ".netrc"), join(home, "Library", "Keychains"),
-  ];
-  return candidates.filter((path) => existsSync(path));
-}
+export { defaultDenyReadRoots };
 
 /** Read-only git in a work tree, under the same sandbox as the author's own tools (see `readTreeGit`). */
 export function gitInTree(cwd: string, args: string[]): string {
@@ -396,13 +389,15 @@ export function meshSendTargetStatus(reply: unknown, meshId: string): string | n
 
 const ORDER_PUBLISH_DEFINITION: ProviderToolDefinition = {
   name: "publish",
-  description: "Publish your work. action 'push' pushes the order branch; action 'open_pr' opens the pull request.",
+  description: "Publish your work. action 'push' pushes the order branch; 'open_pr' opens the pull request. On your pull request, 'review_threads' lists unresolved threads with their thread and comment ids, 'review_reply' answers a comment (comment, body) and 'review_resolve' resolves a thread (thread).",
   parameters: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["push", "open_pr"] },
+      action: { type: "string", enum: ["push", "open_pr", "review_threads", "review_reply", "review_resolve"] },
       title: { type: "string" },
       body: { type: "string" },
+      comment: { type: "integer" },
+      thread: { type: "string" },
     },
     required: ["action"],
   },
@@ -445,6 +440,7 @@ export async function createProductionOrderWorker(input: {
     base: config.base,
     ...(config.repoBases ? { repoBases: config.repoBases } : {}),
     denyReadRoots,
+    reviewThreads: true,
   });
   const providerName = config.provider ?? DEFAULT_AUTHOR.provider;
   const modelName = config.model ?? DEFAULT_AUTHOR.model;
@@ -480,13 +476,27 @@ export async function createProductionOrderWorker(input: {
         const prs = await scannerGh.listOpenPrs(order.repo);
         const pr = prs.find((p) => p.number === order.prNumber);
         const branch = pr?.headRefName;
-        const feedback = await readOrderFeedback({
+        const standing = await readOrderFeedback({
           author: order.assignee ?? config.author,
           repo: order.repo,
           prNumber: order.prNumber,
           prHead: order.prHead ?? pr?.headSha ?? null,
         });
-        return { ...(branch ? { branch } : {}), feedback, base };
+        // An order made for unresolved threads has no standing change request: put the threads in the prompt.
+        let threadText = "";
+        try {
+          const threads = workGithub.unresolvedThreadTexts ? await workGithub.unresolvedThreadTexts(order.repo, order.prNumber) : [];
+          threadText = formatUnresolvedThreads(threads);
+        } catch (error) {
+          log("error", "work order could not read review threads for the prompt", {
+            orderId: order.orderId, error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        const feedback = [standing, threadText].filter((part) => part.trim()).join("\n\n");
+        // Only a hint for the prompt: a failed read must not fail the order.
+        const conflicting = await workGithub.pullRequest(order.repo, order.prNumber)
+          .then((open) => open.mergeable === false, () => false);
+        return { ...(branch ? { branch } : {}), feedback, base, ...(conflicting ? { conflicting } : {}) };
       }
       return { base };
     },
