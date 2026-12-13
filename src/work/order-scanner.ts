@@ -211,6 +211,20 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
       const liveLegacyCheck = deps.hasLiveLegacyWork ?? ((r: string, n: number) => deps.queue.hasLiveLegacyWork(r, n));
       for (const issue of approvedIssues) {
         openIssueSet.add(issue.number);
+        // An `assigned:` or `claimed:` label naming someone outside the lane means the issue is theirs: no order, and
+        // one nobody has taken yet is withdrawn.
+        const holder = issueAssigneeFromLabels(issue.labels);
+        if (holder !== null && knownAgents.size > 0 && !knownAgents.has(holder.toLowerCase())) {
+          for (const order of deps.queue.list({ state: ["open"], kind: "implement", repo })) {
+            if (order.issue !== issue.number) continue;
+            const res = deps.queue.drop(order.orderId, `dropped: issue held by ${holder}`);
+            if (res.ok) {
+              dropped.push(res.order);
+              droppedIds.add(order.orderId);
+            }
+          }
+          continue;
+        }
         if (issue.hasOpenPr) continue;
         if (liveLegacyCheck(repo, issue.number)) {
           skippedLegacy += 1;

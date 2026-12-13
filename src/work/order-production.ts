@@ -135,6 +135,12 @@ export function createOrderDoneVerifier(deps: {
       if (order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
       }
+      if (fb.unresolvedComments > 0) {
+        return {
+          ok: false,
+          reason: `PR #${order.prNumber} still has ${fb.unresolvedComments} unresolved review thread(s); reply to each one and resolve it`,
+        };
+      }
       if (fb.conflicting === true) {
         return { ok: false, reason: `PR #${order.prNumber} still conflicts with its base; merge or rebase the base and push` };
       }
@@ -170,7 +176,7 @@ export function buildPullOrderPrompt(
   if (order.kind === "resolve-review") {
     // The order exists because the pull request cannot merge as it stands: answering a review is only one cause.
     lines.push(
-      "Goal: leave this pull request mergeable. Fix and resolve every unresolved review thread, and if it conflicts with the base branch, merge the base into it and resolve the conflict (do not rebase: a force push is refused). Push the result as a new head.",
+      "Goal: leave this pull request mergeable. Fix every unresolved review thread, push, then list them with publish review_threads, reply to each with review_reply and close it with review_resolve. If it conflicts with the base branch, merge the base into it and resolve the conflict (do not rebase: a force push is refused). Push the result as a new head.",
     );
   }
   if (order.handoffNote && order.handoffNote.length <= HANDOFF_MAX_CHARS) {
