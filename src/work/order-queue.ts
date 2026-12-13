@@ -186,7 +186,11 @@ function normalizeOptionalHandoff(note: string | null | undefined): string | nul
   return trimmed;
 }
 
-function normalizeOrderInput(input: EnqueueWorkOrderInput): {
+/**
+ * Validates one order input the way `enqueue` does and returns the normalized row, so a caller that writes an order
+ * (the scan, the migration, the orchestrator's `create`) fails closed at the same boundary (#917).
+ */
+export function normalizeEnqueueInput(input: EnqueueWorkOrderInput): {
   kind: WorkOrderKind;
   repo: string;
   issue: number | null;
@@ -457,7 +461,7 @@ export class WorkOrderQueue {
 
   /** Idempotently enqueue an active work order keyed by `(kind, issue/PR, prHead, reviewRound)`. */
   enqueue(input: EnqueueWorkOrderInput): EnqueueWorkOrderResult {
-    const norm = normalizeOrderInput(input);
+    const norm = normalizeEnqueueInput(input);
     return this.db.transaction((): EnqueueWorkOrderResult => {
       const existing = this.getActiveByKey(norm.uniqueKey);
       if (existing) return { created: false, order: existing };
