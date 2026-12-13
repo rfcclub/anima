@@ -39,6 +39,17 @@ function sessionKinds(dbPath: string): string[] {
   }
 }
 
+/** Leases the runtime minted: a refused join must never reach lease minting. */
+function leaseIds(dbPath: string): string[] {
+  const db = new Database(dbPath);
+  try {
+    return (db.query("SELECT lease_id FROM incarnation_leases").all() as Array<{ lease_id: string }>)
+      .map((row) => row.lease_id);
+  } finally {
+    db.close();
+  }
+}
+
 function agentContinuity(prompt: string): RemoteContinuityPort {
   return {
     async compile(): Promise<RemoteCompileResult> {
@@ -153,6 +164,7 @@ describe("authenticated service admission over HTTP", () => {
     expect(denied.status).toBe(401);
     expect(forged.status).toBe(401);
     expect(enrolls).toEqual([]);
+    expect(leaseIds(dbPath)).toEqual([]);
     expect(sessionKinds(dbPath)).toEqual([]);
     runtime.close();
   });
@@ -169,6 +181,7 @@ describe("authenticated service admission over HTTP", () => {
 
     expect(response.status).toBe(401);
     expect(enrolls).toEqual([]);
+    expect(leaseIds(dbPath)).toEqual([]);
     expect(sessionKinds(dbPath)).toEqual([]);
     runtime.close();
   });
@@ -185,6 +198,7 @@ describe("authenticated service admission over HTTP", () => {
 
     expect(response.status).toBe(401);
     expect(enrolls).toEqual([]);
+    expect(leaseIds(dbPath)).toEqual([]);
     expect(sessionKinds(dbPath)).toEqual([]);
     runtime.close();
   });
@@ -210,6 +224,7 @@ describe("authenticated service admission over HTTP", () => {
     expect(wrongInstallation.status).toBe(400);
     expect(noInstallation.status).toBe(400);
     expect(enrolls).toEqual([]);
+    expect(leaseIds(dbPath)).toEqual([]);
     expect(sessionKinds(dbPath)).toEqual([]);
     runtime.close();
   });
@@ -227,6 +242,7 @@ describe("authenticated service admission over HTTP", () => {
     expect(response.status).toBe(200);
     expect(joined.meshEnrollment).toMatchObject({ status: "enrolled" });
     expect(enrolls).toEqual(["github-poller"]);
+    expect(leaseIds(dbPath)).toHaveLength(1);
     expect(sessionKinds(dbPath)).toEqual(["service"]);
     runtime.close();
   });
@@ -244,6 +260,7 @@ describe("authenticated service admission over HTTP", () => {
     ));
 
     expect(response.status).toBe(403);
+    expect(leaseIds(dbPath)).toEqual([]);
     expect(sessionKinds(dbPath)).toEqual([]);
     runtime.close();
   });
@@ -274,6 +291,7 @@ describe("service admission needs an authenticated principal", () => {
     await expect(runtime.join("github-poller", {
       clientId: "poller", surfaceId: "poller", message: "join", mesh: installation,
     })).rejects.toThrow("service admission is not authenticated");
+    expect(leaseIds(dbPath)).toEqual([]);
     expect(sessionKinds(dbPath)).toEqual([]);
     runtime.close();
   });
@@ -290,6 +308,7 @@ describe("service admission needs an authenticated principal", () => {
       mesh: installation,
       caller: { authenticated: false } satisfies TenantCaller,
     })).rejects.toThrow("service admission is not authenticated");
+    expect(leaseIds(dbPath)).toEqual([]);
     expect(sessionKinds(dbPath)).toEqual([]);
     runtime.close();
   });

@@ -85,9 +85,11 @@ export type TenantKind = "agent" | "service";
 /**
  * The one client and the one installation a service tenant admits.
  *
- * A service is not a model agent and has no identity file to compile, so the only thing that can
- * establish "this is the poller" is the operator's configuration here. A join must present both
- * exactly; anything else is a forged service claim and is refused before a lease exists.
+ * A service is not a model agent and has no identity file to compile, so the operator's
+ * configuration here is the whole admission. A join must present both exactly; anything else is
+ * refused before a lease exists. The tuple is a constraint, not proof: only the listener's
+ * authenticated principal establishes "this is the poller", so a mismatched tuple from an
+ * unauthenticated caller is refused for lack of a principal, never admitted for matching fields.
  */
 export interface ServiceTenantAdmission {
   /**
