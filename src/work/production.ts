@@ -406,6 +406,14 @@ const ORDER_PUBLISH_DEFINITION: ProviderToolDefinition = {
   },
 };
 
+/** The model plan allows four sessions at once (owner, 2026-12-13); the order worker used to run exactly one. */
+export const DEFAULT_ORDER_CONCURRENCY = 4;
+
+export function orderConcurrencyFromEnv(env: Record<string, string | undefined> = process.env): number {
+  const n = Number(env.ANIMA_WORK_ORDER_CONCURRENCY);
+  return Number.isSafeInteger(n) && n >= 1 ? n : DEFAULT_ORDER_CONCURRENCY;
+}
+
 /**
  * Starts the pull-based work order consumer loop (`orderMode === "active"`) wired to live
  * GitHub/worktree/provider dependencies (#917), returning an async stop callback.
@@ -417,6 +425,8 @@ export async function createProductionOrderWorker(input: {
   log: ConsumerLog;
   intervalMs?: number;
   maxHandoffDepth?: number;
+  /** Agents that may run an order at once; default `ANIMA_WORK_ORDER_CONCURRENCY` or 4. */
+  concurrency?: number;
 }): Promise<() => Promise<void>> {
   const { config, queue, log } = input;
   const sessionStore = new SessionStore(join(defaultStateDir(), "sessions.db"));
@@ -450,6 +460,7 @@ export async function createProductionOrderWorker(input: {
     baseBranch: config.base,
     ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
     ...(input.maxHandoffDepth !== undefined ? { maxHandoffDepth: input.maxHandoffDepth } : {}),
+    concurrency: input.concurrency ?? orderConcurrencyFromEnv(),
     verifyDone: createOrderDoneVerifier({
       listOpenPrs: scannerGh.listOpenPrs,
       readPrFeedback: scannerGh.readPrFeedback,
