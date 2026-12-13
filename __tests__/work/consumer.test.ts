@@ -209,7 +209,7 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
 });
 
 describe("a revise that ends done with a dirty tree (rfcclub/anima#841)", () => {
-  test("is not counted as a finished round: it blocks and records why", async () => {
+  test("is not counted as a finished round and records the tree in the work's events", async () => {
     const config = loadWorkConfig({ externalAdapter: "low" });
     const { work } = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
     const head = "a".repeat(40);
@@ -233,8 +233,11 @@ describe("a revise that ends done with a dirty tree (rfcclub/anima#841)", () => 
     const claim = (await jobs.claim())!;
     await handler.run({ worker: config.author, claim, job, jobs });
 
-    expect(store.getWork(work.workId)!.blockedReason).toBe("session ended done with an uncommitted work tree; the revise was not published");
-    expect(store.listEvents(work.workId).some((event) => event.kind === "dirty-tree-at-done")).toBe(true);
+    // The block names the dirty tree and keeps the evidence reason (#918); the event is the durable record that the
+    // tree — not the pull request — is what an operator has to look at.
+    expect(store.getWork(work.workId)!.blockedReason).toContain("dirty tree at done");
+    expect(store.getWork(work.workId)!.blockedReason).toContain("no new commit since the review that asked for changes");
+    expect(store.listEvents(work.workId).filter((event) => event.kind === "dirty-tree-at-done")).toHaveLength(1);
   });
 });
 
