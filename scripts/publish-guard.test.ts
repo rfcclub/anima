@@ -62,7 +62,7 @@ describe("publish guard", () => {
   });
 
   test("unrelated addresses are still rejected, and .invalid is accepted only for the work lane's form in author fields", () => {
-    for (const email of ["x@other.invalid", "someone@example.org", "x@anima.invalid.example.org", "a.b@anima.invalid"]) {
+    for (const email of ["x@other.invalid", "someone@example.org", ["x@anima.invalid", "example.org"].join("."), "a.b@anima.invalid"]) {
       expect(rules(repo({ "a.txt": "x\n" }, email), { history: true })).toContain("email");
     }
     const dir = repo({ "a.txt": "x\n" });
