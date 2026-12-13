@@ -137,6 +137,28 @@ describe("a promotion needs an independent, fresh receipt bound to the candidate
     } finally { ledger.close(); }
   });
 
+  test("a future-dated or non-finite receipt is refused instead of staying fresh forever", () => {
+    const ledger = open();
+    try {
+      // `now - issuedAt` would be negative, so without this check the receipt never expires.
+      expect(ledger.submit(CANDIDATE, issue({ issuedAt: NOW + POLICY.receiptMaxAgeMs * 10 })))
+        .toEqual({ ok: false, reason: "receipt-stale" });
+      expect(ledger.submit(CANDIDATE, issue({ receiptId: "r-nan", issuedAt: Number.NaN })))
+        .toEqual({ ok: false, reason: "receipt-stale" });
+      expect(ledger.submit(CANDIDATE, issue({ receiptId: "r-inf", issuedAt: Number.POSITIVE_INFINITY })))
+        .toEqual({ ok: false, reason: "receipt-stale" });
+      expect(ledger.promotion(CANDIDATE.moduleId)).toBeNull();
+    } finally { ledger.close(); }
+  });
+
+  test("a receipt issued slightly ahead of the ledger clock is still accepted", () => {
+    const ledger = open();
+    try {
+      // A small skew between the evaluator's clock and the ledger's is ordinary; it is not a forged timestamp.
+      expect(ledger.submit(CANDIDATE, issue({ issuedAt: NOW + 500 }))).toEqual({ ok: true, stage: "candidate" });
+    } finally { ledger.close(); }
+  });
+
   test.each([
     ["another module version", receipt({ version: "9.9.9" })],
     ["another policy", receipt({ policyDigest: "policy-v2" })],
@@ -391,6 +413,72 @@ describe("the effect outbox applies in decision order and never repeats an exter
         `${CANDIDATE.moduleId}:${CANDIDATE.version}:active`,
         `${second.moduleId}:${second.version}:active`,
       ]);
+    } finally { ledger.close(); }
+  });
+
+  test("an overlapping drain claims a row before applying it, so one effect is applied once", () => {
+    // The port re-enters the drain while the first call is still in progress, the way a second process on the
+    // same database file would overlap with this one.
+    let overlap: (() => void) | null = null;
+    const appliedOnce: string[] = [];
+    const ledger = new PromotionLedger({
+      dbPath: join(dir, "promotion.db"),
+      policy: POLICY,
+      knownGood: { version: "1.1.0" },
+      evaluator,
+      profiles: PROFILES,
+      now: () => clock,
+      apply: (effect: ModuleEffect) => {
+        appliedOnce.push(effect.key);
+        const nested = overlap;
+        overlap = null;
+        nested?.();
+      },
+    });
+    const second = new PromotionLedger({
+      dbPath: join(dir, "promotion.db"),
+      policy: POLICY,
+      knownGood: { version: "1.1.0" },
+      evaluator,
+      profiles: PROFILES,
+      now: () => clock,
+      apply: (effect: ModuleEffect) => { appliedOnce.push(effect.key); },
+    });
+    try {
+      ledger.submit(CANDIDATE, issue());
+      ledger.advance(CANDIDATE.moduleId, "shadow", null);
+      ledger.advance(CANDIDATE.moduleId, "rollout", APPROVAL);
+      ledger.advance(CANDIDATE.moduleId, "active", APPROVAL);
+      overlap = () => { second.deliverEffects(); };
+      ledger.deliverEffects();
+      expect(appliedOnce).toEqual([`${CANDIDATE.moduleId}:${CANDIDATE.version}:active`]);
+      expect(ledger.deliverEffects()).toEqual({ delivered: [] });
+    } finally {
+      second.close();
+      ledger.close();
+    }
+  });
+
+  test("a second rollback to the same known-good version is delivered again, as a new decision", () => {
+    const port: PortOptions = { committed: new Set() };
+    const ledger = open(port);
+    try {
+      ledger.submit(CANDIDATE, issue());
+      ledger.advance(CANDIDATE.moduleId, "shadow", null);
+      ledger.advance(CANDIDATE.moduleId, "rollout", APPROVAL);
+      ledger.advance(CANDIDATE.moduleId, "active", APPROVAL);
+      expect(ledger.rollback(CANDIDATE.moduleId, APPROVAL, { checkpointId: "cp-1" }).ok).toBe(true);
+      expect(ledger.deliverEffects().delivered).toEqual([`${CANDIDATE.moduleId}:1.1.0:rolled-back`]);
+
+      // A second cycle rolls back to the same known-good version: that restore is a new decision, not a no-op.
+      ledger.submit({ moduleId: CANDIDATE.moduleId, version: "1.4.0" }, issue({ receiptId: "r-1.4.0", version: "1.4.0" }));
+      ledger.advance(CANDIDATE.moduleId, "shadow", null);
+      ledger.advance(CANDIDATE.moduleId, "rollout", APPROVAL);
+      ledger.advance(CANDIDATE.moduleId, "active", APPROVAL);
+      expect(ledger.rollback(CANDIDATE.moduleId, APPROVAL, { checkpointId: "cp-2" }).ok).toBe(true);
+      expect(ledger.deliverEffects().delivered).toEqual([`${CANDIDATE.moduleId}:1.1.0:rolled-back`]);
+      // The same key is applied twice, under two different decision ids: the port's idempotency key is the decision.
+      expect(port.committed.size).toBe(2);
     } finally { ledger.close(); }
   });
 

@@ -41,6 +41,9 @@ const ROUTABLE: ReadonlySet<PromotionStage> = new Set(["rollout", "active"]);
 /** Terminal candidate stages: a new candidate may be submitted for the module. */
 const RESTARTABLE: ReadonlySet<PromotionStage> = new Set(["candidate", "active", "rolled-back"]);
 
+/** How far ahead of the ledger clock a receipt may be dated before it is refused as stale. */
+const RECEIPT_CLOCK_SKEW_MS = 5_000;
+
 export interface PromotionPolicy {
   /** Identifies the policy the receipt was issued under; a receipt for another policy is refused. */
   policyDigest: string;
@@ -114,7 +117,11 @@ export interface PromotionState {
 
 /** One applied module effect, ready for the caller's apply port. */
 export interface ModuleEffect {
-  /** `<moduleId>:<version>:<stage>`; the same key is enqueued at most once. */
+  /**
+   * `<moduleId>:<version>:<stage>`: what was applied, for the caller's bookkeeping. It is *not* unique over the
+   * ledger's life - a second cycle that restores the same known-good version enqueues the same key again - so the
+   * apply port must key its idempotency on `decisionId`, never on this key.
+   */
   key: string;
   /**
    * The decision that produced this effect. It is the apply port's durable idempotency key: a redelivery after a
@@ -241,19 +248,32 @@ export class PromotionLedger {
       )
     `);
     // A decision and its effect are separate writes: an effect not yet delivered is a pending row after a restart.
+    // One row per decision (`seq`), not one per module/version/stage: restoring the same known-good version twice
+    // is two decisions and therefore two effects.
+    const effectColumns = this.db.query("PRAGMA table_info(promotion_effects)").all() as Array<{ name: string }>;
+    if (effectColumns.length > 0 && !effectColumns.some((column) => column.name === "seq")) {
+      // Schema from an earlier build of this unreleased feature; it carries no state worth keeping.
+      this.db.run("DROP TABLE promotion_effects");
+    }
     this.db.run(`
       CREATE TABLE IF NOT EXISTS promotion_effects (
-        key TEXT PRIMARY KEY,
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        effect_key TEXT NOT NULL,
         module_id TEXT NOT NULL,
         version TEXT NOT NULL,
         stage TEXT NOT NULL,
         status TEXT NOT NULL,
         created_at INTEGER NOT NULL,
+        claimed_at INTEGER,
         done_at INTEGER,
         decision_seq INTEGER NOT NULL,
         decision_id TEXT NOT NULL
       )
     `);
+    // A `claimed` row is a drain in progress, not durable evidence that the drain is still alive. This store is
+    // single-writer (one live ledger per file), so opening it re-arms a claim left by the process that died between
+    // the claim and the `done` write; see `deliverEffects` for the boundary this claim does and does not cover.
+    this.db.run("UPDATE promotion_effects SET status = 'pending', claimed_at = NULL WHERE status = 'claimed'");
     this.db.run(`CREATE TABLE IF NOT EXISTS promotion_counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL)`);
     this.db.run(`
       CREATE TABLE IF NOT EXISTS work_pins (
@@ -335,6 +355,8 @@ export class PromotionLedger {
   private receiptProblem(candidate: PromotionInput, receipt: CandidateReceipt | null): PromotionFailure | null {
     if (!receipt) return "receipt-missing";
     if (receipt.digest !== receiptDigest(receipt)) return "receipt-unverified";
+    // A timestamp that is not a finite number is malformed, not merely old: judge it before comparing records.
+    if (!Number.isFinite(receipt.issuedAt)) return "receipt-stale";
     if (receipt.moduleId !== candidate.moduleId || receipt.version !== candidate.version ||
         receipt.policyDigest !== this.policy.policyDigest || receipt.passed !== true) {
       return "receipt-binding";
@@ -347,6 +369,10 @@ export class PromotionLedger {
         issued.passed !== receipt.passed || issued.issuedAt !== receipt.issuedAt) {
       return "receipt-untrusted";
     }
+    // A receipt dated in the future is not fresh: `now - issuedAt` would be negative and the age check would
+    // never expire it. A small clock skew between the evaluator and the ledger is ordinary, a far-future
+    // timestamp is not.
+    if (receipt.issuedAt > this.now() + RECEIPT_CLOCK_SKEW_MS) return "receipt-stale";
     if (this.now() - receipt.issuedAt > this.policy.receiptMaxAgeMs) return "receipt-stale";
     return null;
   }
@@ -533,31 +559,27 @@ export class PromotionLedger {
   }
 
   /**
-   * Enqueue the effect of one accepted decision, stamped with that decision's durable sequence and id. The key is
-   * the module/version/stage triple, so a later cycle that restores the same version again is a *new* decision: an
-   * already done or superseded row is re-opened with the new decision id rather than silently skipped.
+   * Enqueue the effect of one accepted decision, stamped with that decision's durable sequence and id. Every
+   * decision gets its own row, so restoring the same known-good version in two rollback cycles enqueues two
+   * effects, each with its own idempotency key.
    */
   private enqueueEffect(moduleId: string, version: string, stage: PromotionStage): void {
-    const key = `${moduleId}:${version}:${stage}`;
     const decision = this.nextDecision();
     this.db.run(
-      `INSERT INTO promotion_effects (key, module_id, version, stage, status, created_at, decision_seq, decision_id)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET
-         status = 'pending', created_at = excluded.created_at, done_at = NULL,
-         decision_seq = excluded.decision_seq, decision_id = excluded.decision_id
-       WHERE promotion_effects.status <> 'pending'`,
-      [key, moduleId, version, stage, this.now(), decision.seq, decision.id],
+      `INSERT INTO promotion_effects
+         (effect_key, module_id, version, stage, status, created_at, decision_seq, decision_id)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`,
+      [`${moduleId}:${version}:${stage}`, moduleId, version, stage, this.now(), decision.seq, decision.id],
     );
   }
 
   /** Fence a pending activation that a rollback reverses, so the stale activation can never be applied. */
   private supersedePendingActivations(moduleId: string): void {
     const pending = this.db
-      .query("SELECT key, version FROM promotion_effects WHERE module_id = ? AND stage = 'active' AND status = 'pending'")
-      .all(moduleId) as Array<{ key: string; version: string }>;
+      .query("SELECT seq, effect_key, version FROM promotion_effects WHERE module_id = ? AND stage = 'active' AND status = 'pending'")
+      .all(moduleId) as Array<{ seq: number; effect_key: string; version: string }>;
     for (const row of pending) {
-      this.db.run("UPDATE promotion_effects SET status = 'superseded', done_at = ? WHERE key = ?", [this.now(), row.key]);
+      this.db.run("UPDATE promotion_effects SET status = 'superseded', done_at = ? WHERE seq = ?", [this.now(), row.seq]);
       this.record({
         kind: "effect-superseded", outcome: "accepted", moduleId, version: row.version,
         from: null, to: "active", reason: "rolled-back",
@@ -566,25 +588,55 @@ export class PromotionLedger {
   }
 
   /**
-   * Deliver pending module effects in durable decision order (not wall-clock order). An effect is marked done
-   * only after `apply` returned, so a crash before that repeats the call with the same `decisionId`; an effect
-   * already done is never delivered twice. A throw from `apply` stops the drain and leaves the row pending.
+   * Deliver pending module effects in durable decision order (not wall-clock order). Each row is *claimed* by a
+   * conditional `pending → claimed` update before `apply` runs, so two overlapping drains cannot both apply one
+   * effect: the loser sees the row already claimed and moves on. The claim is committed before the side effect, so a
+   * crash between the claim and the `done` write leaves the row `claimed`; opening the ledger re-arms it and the
+   * next drain re-delivers it with the same `decisionId`, which the port uses as its idempotency key. The port is
+   * therefore called at least once, never with a different id.
+   *
+   * The store is single-writer: a claim fences overlapping drains, not a second *live* process, because opening the
+   * store re-arms claims (a durable owner/lease would need a monotonic clock the ledger does not have). Run one
+   * ledger per database file.
+   *
+   * A throw from `apply` releases the claim and stops the drain: the failed row is pending again for the next
+   * drain, and every later row stays pending too.
    */
   deliverEffects(): { delivered: string[] } {
-    const pending = this.db
-      .query("SELECT * FROM promotion_effects WHERE status = 'pending' ORDER BY decision_seq, key")
-      .all() as Array<Record<string, unknown>>;
     const delivered: string[] = [];
-    for (const row of pending) {
+    for (;;) {
+      const pending = this.db
+        .query("SELECT * FROM promotion_effects WHERE status = 'pending' ORDER BY decision_seq, seq LIMIT 1")
+        .get() as Record<string, unknown> | null;
+      if (!pending) break;
+      const seq = pending.seq as number;
+      const claim = this.db.run(
+        "UPDATE promotion_effects SET status = 'claimed', claimed_at = ? WHERE seq = ? AND status = 'pending'",
+        [this.now(), seq],
+      );
+      if (claim.changes === 0) continue;
       const effect: ModuleEffect = {
-        key: row.key as string,
-        decisionId: row.decision_id as string,
-        moduleId: row.module_id as string,
-        version: row.version as string,
-        stage: row.stage as PromotionStage,
+        key: pending.effect_key as string,
+        decisionId: pending.decision_id as string,
+        moduleId: pending.module_id as string,
+        version: pending.version as string,
+        stage: pending.stage as PromotionStage,
       };
-      this.apply(effect);
-      this.db.run("UPDATE promotion_effects SET status = 'done', done_at = ? WHERE key = ?", [this.now(), effect.key]);
+      try {
+        this.apply(effect);
+      } catch (error) {
+        // The port may have committed or not: release the claim so a later drain retries the same decision id,
+        // which the port treats as idempotent. Every later row stays pending because the drain stops here.
+        this.db.run(
+          "UPDATE promotion_effects SET status = 'pending', claimed_at = NULL WHERE seq = ? AND status = 'claimed'",
+          [seq],
+        );
+        throw error;
+      }
+      this.db.run(
+        "UPDATE promotion_effects SET status = 'done', done_at = ? WHERE seq = ? AND status = 'claimed'",
+        [this.now(), seq],
+      );
       this.record({
         kind: "effect-delivered", outcome: "accepted", moduleId: effect.moduleId, version: effect.version,
         from: null, to: effect.stage, reason: null,

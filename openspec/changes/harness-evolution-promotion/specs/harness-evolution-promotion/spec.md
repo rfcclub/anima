@@ -5,7 +5,9 @@ A candidate SHALL be promotable only with an independent evaluation receipt whos
 that is bound to the candidate's module, version and the promotion policy, and that is no older than the
 policy's limit. The receipt SHALL also be checked against the trusted evaluator's own record of what it issued,
 so a self-consistent receipt that the evaluator never issued, or one naming another issuer, is refused. The
-receipt SHALL be re-judged at every later transition, not only at submit.
+receipt SHALL be re-judged at every later transition, not only at submit. A receipt whose `issuedAt` is not a
+finite number, or is dated materially ahead of the ledger clock, SHALL be refused as stale rather than treated as
+fresh forever.
 
 #### Scenario: SC-1 Absent receipt
 - **WHEN** a candidate is submitted with no receipt
@@ -14,6 +16,11 @@ receipt SHALL be re-judged at every later transition, not only at submit.
 #### Scenario: SC-2 Stale receipt at a later transition
 - **WHEN** a receipt is fresh at submit and stale when the operator asks for rollout
 - **THEN** the rollout is refused with `receipt-stale` and the stage stays `shadow`.
+
+#### Scenario: SC-2b Future-dated receipt
+- **WHEN** a receipt's `issuedAt` is far in the future or not a finite number
+- **THEN** the submit is refused with `receipt-stale`, while a receipt only slightly ahead of the ledger clock is
+  accepted.
 
 #### Scenario: SC-3 Unbound receipt
 - **WHEN** the receipt names another version, another policy digest, `passed: false`, or a digest that does not cover its fields
@@ -76,8 +83,11 @@ whose candidate was activated or rolled back can start a fresh promotion cycle.
 
 ### Requirement: Durable effect order and idempotent apply
 Effects SHALL drain in durable decision order, not wall-clock order, and a rollback SHALL fence a pending
-activation it reverses so the stale activation can never be applied. The apply port SHALL be called at least
-once with a stable `decisionId` that it uses as its idempotency key.
+activation it reverses so the stale activation can never be applied. Each decision SHALL own its own effect row,
+so restoring the same known-good version again is a new effect and not a dropped duplicate. A drain SHALL claim a
+row before applying it, so overlapping drains cannot apply one effect twice. The apply port SHALL be called at
+least once with a stable `decisionId` that it uses as its idempotency key; `ModuleEffect.key` SHALL NOT be relied
+on as an idempotency key.
 
 #### Scenario: SC-11 Same-millisecond decisions
 - **WHEN** an activation and the rollback that reverses it are both pending with the same timestamp
@@ -86,6 +96,14 @@ once with a stable `decisionId` that it uses as its idempotency key.
 #### Scenario: SC-12 Lost acknowledgement
 - **WHEN** the apply port commits its external change and the process stops before the ledger records `done`
 - **THEN** the restart re-calls the port with the same `decisionId` and the port commits no second effect.
+
+#### Scenario: SC-13 Overlapping drains
+- **WHEN** a second drain starts while one effect is being applied
+- **THEN** only one of them claims and applies that effect, and the other moves on.
+
+#### Scenario: SC-14 Repeated restore
+- **WHEN** a later cycle rolls back to the same known-good version again
+- **THEN** a second effect is delivered under a new `decisionId`, not silently dropped.
 
 ### Requirement: Audit and crash safety
 Every decision, refusals included, SHALL be audited, and a restart at any transition SHALL keep the decided

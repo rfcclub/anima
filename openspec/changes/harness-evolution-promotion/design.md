@@ -5,8 +5,10 @@ from evaluated to in-use, and nothing else.
 
 - **Receipts.** `receiptDigest` is SHA-256 over the receipt's own fields, so a producer and the ledger agree on one
   encoding. `receiptProblem` returns `receipt-missing`, `receipt-unverified` (digest does not cover the fields),
-  `receipt-binding` (another module/version/policy, or `passed: false`) or `receipt-stale`
-  (`now - issuedAt > policy.receiptMaxAgeMs`).
+  `receipt-binding` (another module/version/policy, or `passed: false`) or `receipt-stale`. A receipt ages out when
+  `now - issuedAt > policy.receiptMaxAgeMs`; a non-finite `issuedAt`, or one dated more than a small clock skew
+  ahead of the ledger, is refused as stale too, otherwise a far-future timestamp would make the age negative and
+  the receipt would never expire.
 - **Provenance.** A digest over caller-provided fields proves only consistency, never who issued the receipt. The
   ledger therefore takes a `TrustedEvaluator` and refuses with `receipt-untrusted` unless the receipt names that
   evaluator and the evaluator's own store has a record that matches the receipt field for field. `submit`,
@@ -21,13 +23,18 @@ from evaluated to in-use, and nothing else.
   `candidate`, `active` or `rolled-back` (`promotion-in-flight` while it is `shadow`/`rollout`), so a module can run
   successive promotion cycles and rollback is not a dead end.
 - **Effects as an outbox.** A decision never calls the apply port. Each accepted decision takes a durable
-  sequence number (`promotion_counters`) and enqueues an effect stamped with that `decision_seq` and a stable
-  `decisionId`; `deliverEffects` drains pending rows ordered by `decision_seq` and only then marks them done. A
-  rollback fences a pending activation it reverses (`superseded`), so an activation can never be applied after the
-  rollback that replaced it, even when both share one millisecond.
+  sequence number (`promotion_counters`) and inserts one effect row stamped with that `decision_seq` and a stable
+  `decisionId`; `deliverEffects` drains pending rows ordered by `decision_seq` and only then marks them done. Rows
+  are keyed by an autoincrement `seq`, not by the module/version/stage triple, so two rollback cycles that restore
+  the same known-good version enqueue two effects instead of collapsing into one. A rollback fences a pending
+  activation it reverses (`superseded`), so an activation can never be applied after the rollback that replaced
+  it, even when both share one millisecond.
 - **Idempotent apply.** The apply port is called *at least once*; `decisionId` is its durable idempotency key. A
   crash after the port committed but before the row was marked done repeats the call with the same id and never
-  commits a second external effect.
+  commits a second external effect. Before `apply`, a drain claims the row with a conditional
+  `pending → claimed` update, so two overlapping drains cannot both apply one effect; opening the ledger re-arms a
+  claim left by a crashed process. The store is single-writer (one ledger per database file): the claim fences
+  overlapping drains, not a second live process.
 - **Pins and admissions.** `work_pins` is keyed by work id: the first pin wins and a work pinned to one module can
   never be re-pinned to another. `admissions` is monotonic per `(account, work)` via `MAX`, so a rollback restores
   the module version without refunding or resetting a work's shared-account spend (#740).
@@ -43,8 +50,10 @@ and can be deleted. No data migration exists to reverse.
 ## Test strategy
 
 `test/evaluation/harness-promotion.test.ts` drives a fake apply port and an injected clock against a temporary
-SQLite file: absent/stale/unbound/untrusted receipts (with a mock evaluator issuer), the explicit stage order and
-approvals, refused-rollback audit accuracy, the accepted-route audit row, the work pin, approval-gated profile
-routing, decision-ordered effects with a same-millisecond activation+rollback, a port that commits then loses its
-acknowledgement, two successive promotion cycles for one module, and crash/restart (`close()` then reopen) at
-submit/shadow/rollout/active plus a rollback that keeps the checkpoint, the admission and the single apply effect.
+SQLite file: absent/stale/future-dated/unbound/untrusted receipts (with a mock evaluator issuer), the explicit
+stage order and approvals, refused-rollback audit accuracy, the accepted-route audit row, the work pin,
+approval-gated profile routing, decision-ordered effects with a same-millisecond activation+rollback, an
+overlapping drain that must claim before it applies, a second rollback to the same known-good version as a new
+decision, a port that commits then loses its acknowledgement, two successive promotion cycles for one module, and
+crash/restart (`close()` then reopen) at submit/shadow/rollout/active plus a rollback that keeps the checkpoint,
+the admission and the single apply effect.
