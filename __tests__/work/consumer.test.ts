@@ -233,7 +233,9 @@ describe("a revise that ends done with a dirty tree (rfcclub/anima#841)", () => 
     const claim = (await jobs.claim())!;
     await handler.run({ worker: config.author, claim, job, jobs });
 
-    expect(store.getWork(work.workId)!.blockedReason).toBe("session ended done with an uncommitted work tree; the revise was not published");
+    const blocked = store.getWork(work.workId)!.blockedReason;
+    expect(blocked).toContain("dirty tree at done");
+    expect(blocked).toContain("no new commit since the review that asked for changes");
     expect(store.listEvents(work.workId).some((event) => event.kind === "dirty-tree-at-done")).toBe(true);
   });
 });
