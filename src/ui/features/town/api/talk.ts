@@ -147,7 +147,7 @@ async function runAllBeats(p: AllBeatsParams): Promise<LockedRun> {
       foregroundTurns.push(ownerForeground);
       const ownerBranching = p.ownerAgent.config.contextManagement?.mode === "branching";
       const ownerPlan = talkCompaction(p.sessionStore, {
-        sessionId: p.ownerSessionId, incomingMessage: p.userMessage,
+        sessionId: ownerSessionId, incomingMessage: p.userMessage,
         session: p.ownerAgent.config.session,
       });
       const ownerHistory = startCastleCompaction({
