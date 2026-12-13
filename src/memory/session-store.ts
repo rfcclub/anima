@@ -136,6 +136,13 @@ export class SessionStore {
     } catch {
       // Column already exists on upgraded databases.
     }
+    // Invariant: one tombstone, one timestamp, idempotent on reruns. Every write that sets
+    // `deleted = 1` sets `deleted_at` in the *same* statement (compaction, branch deletion,
+    // windowed deletion, publishSummary; the backfill below covers rows tombstoned before the
+    // column existed). A row that is already deleted is never re-stamped: the soft-delete
+    // statements filter on `deleted = 0` and the backfill on `deleted_at IS NULL`, so running
+    // any path twice leaves the first tombstone time intact and the grace period is not reset.
+    //
     // `deleted_at` is when a turn was tombstoned, which is not its `ts` (creation). Rows tombstoned
     // before this column existed have no known deletion time: they get the migration time, so an old
     // turn compacted long ago still waits out the full grace period instead of expiring immediately.

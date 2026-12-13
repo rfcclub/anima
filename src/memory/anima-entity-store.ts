@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { GoogleGenerativeAI, TaskType } from "@google/generative-ai";
 import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope } from "./contract";
 import { configureMemoryWal } from "./sqlite-wal";
-import { effectiveScope, isHeldScope } from "./embedding-policy";
+import { NO_EGRESS_SCOPES, effectiveScope, isHeldScope } from "./embedding-policy";
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -472,14 +472,14 @@ export class AnimaEntityStore {
     const now = new Date().toISOString();
     const newContent = content ?? stored.content;
     const readable = parseMetaOrNull(stored.metadata);
-    let newMeta: string;
-    if (metadata) {
-      newMeta = JSON.stringify({ ...(readable ?? {}), ...metadata });
-    } else {
-      // No new metadata: keep the stored blob byte-for-byte when it cannot be read, so a
-      // later retention sweep still sees the row as unclassified rather than as a fact.
-      newMeta = readable ? JSON.stringify(readable) : stored.metadata;
-    }
+    // The blob as stored, merged with the caller's metadata. Two things a caller may not do
+    // through this API:
+    //  - clear a stored locked marker: `metadata.scope = "private"` survives an update that
+    //    passes `{ scope: "fact" }`, so the row stays held for later egress and retention runs;
+    //  - normalize an unreadable blob into `{}`: it is kept byte-for-byte, so the row stays
+    //    unclassified (held) rather than becoming the `fact` its `type` names. Caller metadata
+    //    is dropped in that case — the row has to be classified before it can be described.
+    const newMeta = readable ? JSON.stringify(mergeMetaPreservingLocks(readable, metadata)) : stored.metadata;
     // The markers the row carries *after* this write: the columns the update keeps and the
     // metadata blob it is about to store. A row that is ordinary now but is being marked
     // private/heartwood by this very update is held too, and an existing hold is never
@@ -1028,6 +1028,34 @@ function chunkIds(ids: readonly string[]): string[][] {
   const chunks: string[][] = [];
   for (let i = 0; i < ids.length; i += DELETE_BATCH_SIZE) chunks.push(ids.slice(i, i + DELETE_BATCH_SIZE));
   return chunks;
+}
+
+/** The metadata keys that carry a scope marker, in resolution order. */
+const SCOPE_META_KEYS = ["scope", "_scope"] as const;
+
+/**
+ * Merge caller metadata over a readable stored blob, keeping any locked marker the row
+ * already carries. A lock is not the caller's to clear: an update may tighten a scope, never
+ * loosen one, so `updateNeuron` cannot be used to walk a private row into an ordinary one.
+ */
+function mergeMetaPreservingLocks(
+  stored: Record<string, unknown>,
+  update: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...stored };
+  if (!update) return merged;
+  for (const [key, value] of Object.entries(update)) {
+    const isScopeKey = (SCOPE_META_KEYS as readonly string[]).includes(key);
+    const storedMarker = stored[key];
+    if (isScopeKey && storedMarker !== undefined && storedMarker !== null) {
+      // A locked marker stays. A marker that is not a plain string is what makes the row
+      // unclassifiable — held — so it stays too, rather than being normalized by an update.
+      const locked = typeof storedMarker === "string" && NO_EGRESS_SCOPES.includes(storedMarker);
+      if (locked || typeof storedMarker !== "string") continue;
+    }
+    merged[key] = value;
+  }
+  return merged;
 }
 
 function parseMeta(raw: string | undefined): Record<string, unknown> {

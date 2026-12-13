@@ -14,6 +14,13 @@
  * rows are the part of memory an agent cannot rebuild. A row counts as locked if
  * any marker it carries says so (`scope`, legacy `type`, `metadata.scope`), and
  * a row whose metadata cannot be read is held rather than deleted.
+ *
+ * Invariant: preview and apply use *identical* predicates. `previewMemoryRetention`
+ * must call the same count helper that `runMemoryRetention` deletes through
+ * (`countDeletedTurns`/`purgeDeletedTurns`, `countStaleNeurons`/`purgeStaleNeurons`,
+ * `countDisallowedEmbeddings`/`purgeDisallowedEmbeddings`), each pair sharing one
+ * private predicate on the store. A dry run reports exactly the rows an apply
+ * would remove; never re-derive a cutoff, a scope filter or a reference check here.
  */
 
 import type { AnimaEntityStore } from "./anima-entity-store";

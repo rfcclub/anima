@@ -634,4 +634,84 @@ describe("effective scope resolution", () => {
     await entities.flushEmbeddings();
     expect(embedded).toEqual(["planet fact"]);
   });
+
+  test("an update cannot clear a stored lock, so a later update does not embed formerly private content", async () => {
+    const raw = entities as unknown as {
+      embeddingsAvailable: boolean;
+      generateEmbedding: (t: string) => Promise<number[]>;
+    };
+    const embedded: string[] = [];
+    raw.embeddingsAvailable = true;
+    raw.generateEmbedding = async (text: string) => { embedded.push(text); return [0.1, 0.2, 0.3]; };
+
+    // A restored legacy record: `scope` is null, `type` is ordinary, the lock lives in metadata.
+    const id = legacy({ type: "fact", metadata: JSON.stringify({ scope: "private" }), updatedAt: NOW });
+    // Caller metadata names an ordinary scope. It may not unlock the row.
+    entities.updateNeuron(id, "revised secret", { scope: "fact" });
+    await entities.flushEmbeddings();
+    expect(embedded).toEqual([]);
+    expect(entities.getEmbedding(id)).toBeNull();
+
+    const row = db().query("SELECT scope, type, metadata FROM neurons WHERE id = ?").get(id) as never;
+    expect(effectiveScope(row)).toBe("private");
+
+    // The second update is the one that would have leaked: it carries no metadata at all.
+    entities.updateNeuron(id, "revised secret again");
+    await entities.flushEmbeddings();
+    expect(embedded).toEqual([]);
+    expect(entities.getEmbedding(id)).toBeNull();
+    expect(effectiveScope(db().query("SELECT scope, type, metadata FROM neurons WHERE id = ?").get(id) as never)).toBe("private");
+  });
+
+  test("the same applies to a `_scope` marker and to an unreadable blob", async () => {
+    const raw = entities as unknown as {
+      embeddingsAvailable: boolean;
+      generateEmbedding: (t: string) => Promise<number[]>;
+    };
+    const embedded: string[] = [];
+    raw.embeddingsAvailable = true;
+    raw.generateEmbedding = async (text: string) => { embedded.push(text); return [0.1, 0.2, 0.3]; };
+
+    const underscore = legacy({ type: "fact", metadata: JSON.stringify({ _scope: "heartwood" }), updatedAt: NOW });
+    entities.updateNeuron(underscore, "revised", { scope: "fact", _scope: "fact" });
+
+    // An unclassifiable blob stays byte-for-byte, so the row stays held: caller metadata is
+    // not allowed to normalize the row into an ordinary fact.
+    const unreadable = legacy({ type: "fact", metadata: "not json", updatedAt: NOW });
+    entities.updateNeuron(unreadable, "revised secret", { abstraction: "summarized" });
+
+    await entities.flushEmbeddings();
+    expect(embedded).toEqual([]);
+    expect(entities.getEmbedding(underscore)).toBeNull();
+    expect(entities.getEmbedding(unreadable)).toBeNull();
+    expect(effectiveScope(db().query("SELECT scope, type, metadata FROM neurons WHERE id = ?").get(underscore) as never)).toBe("heartwood");
+    const kept = db().query("SELECT metadata FROM neurons WHERE id = ?").get(unreadable) as { metadata: string };
+    expect(kept.metadata).toBe("not json");
+
+    // A later update of the still-unclassified row embeds nothing either.
+    entities.updateNeuron(unreadable, "revised secret again");
+    await entities.flushEmbeddings();
+    expect(embedded).toEqual([]);
+  });
+
+  test("a non-string metadata marker is unclassifiable, so an update cannot normalize it away", async () => {
+    const raw = entities as unknown as {
+      embeddingsAvailable: boolean;
+      generateEmbedding: (t: string) => Promise<number[]>;
+    };
+    const embedded: string[] = [];
+    raw.embeddingsAvailable = true;
+    raw.generateEmbedding = async (text: string) => { embedded.push(text); return [0.1, 0.2, 0.3]; };
+
+    const id = legacy({ type: "fact", metadata: JSON.stringify({ scope: 7 }), updatedAt: NOW });
+    entities.updateNeuron(id, "revised secret", { scope: "fact" });
+    await entities.flushEmbeddings();
+
+    expect(embedded).toEqual([]);
+    expect(entities.getEmbedding(id)).toBeNull();
+    // Still unclassifiable: the malformed marker was not replaced by the caller's.
+    const row = db().query("SELECT scope, type, metadata FROM neurons WHERE id = ?").get(id) as never;
+    expect(effectiveScope(row)).toBe("unknown");
+    expect(entities.countStaleNeurons(daysAgo(NOW, 180), RETENTION_EXEMPT_SCOPES)).toBe(0);
+  });
 });

@@ -118,15 +118,36 @@ rather than silently as its `type`. `updateNeuron` decides the hold from the row
 it writes, and leaves an unreadable blob byte-for-byte, so an update cannot erase the hold and
 re-embed content that was never disclosed.
 
+An update also cannot *clear* a hold. Caller metadata is merged over the stored blob, but a stored
+locked marker (`metadata.scope` / `metadata._scope`, and the same values in the `scope` and `type`
+columns) is preserved: an update may tighten a scope, never loosen one, and gains no egress. For a
+row whose metadata is unreadable the caller's metadata is dropped entirely and the blob kept
+byte-for-byte — the row has to be classified before it can be described. So
+`updateNeuron(id, "revised", { scope: "fact" })` on a stored private row leaves the row private,
+and the next `updateNeuron(id, "revised again")` embeds nothing.
+
 Write-time is not enough on its own: `purgeDisallowedEmbeddings` removes embeddings already stored
 for a held scope, so a row embedded by an older build or by a caller that bypassed the check does
 not stay behind.
 
-**Limits of this guard.** It covers neuron *writes* (`remember`, `addNeuron`, `addNeuronRecord`,
-`updateNeuron`) and the retention sweep. It does not wrap the remote helpers themselves:
-`search()` sends a caller-supplied query, and `generateEmbedding`/`generateEmbeddings` embed whatever
-they are handed. A caller that pipes stored neuron content into those helpers bypasses the policy —
-resolve the row with `isHeldScope` first, or do not send it.
+**Scope of this guard — what it does not cover.** It covers neuron *writes* (`remember`,
+`addNeuron`, `addNeuronRecord`, `updateNeuron`) and the retention sweep that removes embeddings
+already stored. It does not wrap the remote helpers themselves: `search()` sends a caller-supplied
+query, and `generateEmbedding`/`generateEmbeddings` embed whatever they are handed. A caller that
+pipes stored neuron content into those helpers bypasses the policy — resolve the row with
+`isHeldScope` first, or do not send it. It also does not classify a caller-supplied *query*: a
+query has no stored row, so `mayLeaveMachine` decides it and an unknown scope is allowed.
+
+**When this guard is not enough — stop and ask.** The policy is a write-time and sweep-time check,
+not a sandbox. Do not treat a green retention run as proof that nothing confidential left the
+machine. Escalate instead of widening the check when any of these holds:
+
+- content reached a remote provider through an unguarded path (`search`, `generateEmbeddings`, a
+  custom adapter, an export handed to a third party);
+- a row carries a confidentiality marker this resolver does not know (a new scope name, a new
+  metadata key, a non-string marker) — classify it, then decide whether it joins `NO_EGRESS_SCOPES`;
+- a store cannot be read, so its rows were never classified: the sweep reports a failure and stays
+  incomplete, and that store's content must be treated as unclassified until it is.
 
 ## Context Branching
 
