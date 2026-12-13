@@ -1,4 +1,4 @@
-import { test, expect } from "bun:test";
+import { afterEach, test, expect } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,10 +12,27 @@ import { FORWARDED_MESSAGE_HEADER, QUOTE_END_MARKER, UNTRUSTED_MESSAGE_HEADER } 
 const OWNER = 111;
 const STRANGER = 222;
 
+const REAL_FETCH = globalThis.fetch;
+
+/**
+ * The gateway delivers its reply through the real Telegram API after the fixture sees
+ * a message, and the per-chat queue drains sequentially — so an unstubbed fetch makes
+ * delivery timing depend on live network latency (in CI, four queued messages took
+ * over the one-second wait). Answer instantly instead; tests that assert on outbound
+ * calls install their own stub on top of this one.
+ */
+function stubTelegramFetch(): void {
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+      headers: { "content-type": "application/json" },
+    })) as typeof fetch;
+}
+
 type Delivery = { text: string; trust?: string; senderId?: string };
 
 /** Gateway wired to a fixture channel so the test sees exactly what reaches the agent. */
 function withGateway(ownerSenderIds: string[]) {
+  stubTelegramFetch();
   const root = mkdtempSync(join(tmpdir(), "telegram-gateway-ingress-"));
   const inbound: Delivery[] = [];
   const logs: Array<{ msg: string; fields?: Record<string, unknown> }> = [];
@@ -82,6 +99,10 @@ async function waitFor(inbound: Delivery[], count: number) {
   for (let n = 0; n < 200 && inbound.length < count; n++) await Bun.sleep(5);
   expect(inbound.length).toBeGreaterThanOrEqual(count);
 }
+
+afterEach(() => {
+  globalThis.fetch = REAL_FETCH;
+});
 
 const owner = { id: OWNER, first_name: "Owner" };
 const stranger = { id: STRANGER, first_name: "Stranger" };
