@@ -19,8 +19,6 @@ export interface SessionManagerOptions {
   store: SessionStore;
   compaction?: Partial<CompactionConfig>;
   maxTokens?: number;
-  idleTimeoutMS?: number;
-  onIdle?: (agent: string, channel: string) => void;
   onEnd?: (sessionId: string, agent: string) => Promise<void>;
 }
 
@@ -28,8 +26,6 @@ export class SessionManager {
   private readonly store: SessionStore;
   private readonly compaction: CompactionConfig;
   private readonly maxTokens: number;
-  private readonly idleTimeoutMS?: number;
-  private readonly onIdle?: (agent: string, channel: string) => void;
   private readonly onEnd?: (sessionId: string, agent: string) => Promise<void>;
   private activeSessions = new Map<string, string>();
 
@@ -37,8 +33,6 @@ export class SessionManager {
     this.store = options.store;
     this.compaction = { ...DEFAULT_COMPACTION, ...options.compaction };
     this.maxTokens = options.maxTokens ?? 200_000;
-    this.idleTimeoutMS = options.idleTimeoutMS;
-    this.onIdle = options.onIdle;
     this.onEnd = options.onEnd;
     detectReboot(); // persist boot_id on startup
   }

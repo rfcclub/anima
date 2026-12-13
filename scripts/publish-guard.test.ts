@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { GuardError, runGuard, secretValues } from "./publish-guard";
+import { workAuthorIdentity } from "../src/work/author-identity";
+import { WORK_COMMIT_IDENTITY } from "../src/work/sandbox";
 
 const roots: string[] = [];
 // Owner and agent names are read from a local file, never from the source: the tests use invented names.
@@ -47,6 +49,27 @@ describe("publish guard", () => {
     for (const email of ["noreply@github.com", "rfcclub@users.noreply.github.com", "99+rfcclub@users.noreply.github.com"]) expect(rules(repo({ "a.txt": "x\n" }, email))).not.toContain("email");
   });
 
+  test("the work lane's identities are accepted in commit metadata: bot form and the reserved .invalid address", () => {
+    for (const email of ["338367015+erza-gotako[bot]@users.noreply.github.com", "anima-work@anima.invalid", "maria@anima.invalid"]) {
+      expect(rules(repo({ "a.txt": "x\n" }, email), { history: true })).not.toContain("email");
+    }
+  });
+
+  test("the real identities the lane generates pass the public guard on a fresh commit: default, roster fallback, registered bot", () => {
+    const roster = { erza: { appId: 1, slug: "erza-gotako", botId: 338367015 } };
+    const emails = [WORK_COMMIT_IDENTITY.email, workAuthorIdentity("maria", roster).email, workAuthorIdentity("erza", roster).email];
+    for (const email of emails) expect(rules(repo({ "a.txt": "x\n" }, email), { publicMode: true, history: true })).not.toContain("email");
+  });
+
+  test("unrelated addresses are still rejected, and .invalid is accepted only for the work lane's form in author fields", () => {
+    for (const email of ["x@other.invalid", "someone@example.org", "x@anima.invalid.example.org", "a.b@anima.invalid"]) {
+      expect(rules(repo({ "a.txt": "x\n" }, email), { history: true })).toContain("email");
+    }
+    const dir = repo({ "a.txt": "x\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "--allow-empty", "-m", "see maria@anima.invalid for details");
+    expect(rules(dir, { history: true })).toContain("email");
+  });
+
   test("tracked evidence, handoff and credential files are errors", () => {
     const dir = repo({ "openspec/changes/x/.orca-verify.json": "{}", "docs/AGENT_HANDOFF_1.md": "x", "x/.harness/red/a.txt": "x", ".env": "A=b", "node_modules/p/index.js": "x" });
     const found = runGuard({ repo: dir, publicMode: false, history: false, secretFiles: [] }).filter((f) => f.rule === "internal-file").map((f) => f.where);
@@ -81,6 +104,69 @@ describe("publish guard", () => {
     git(dir, "-c", "user.name=t", "-c", "user.email=noreply@github.com", "commit", "-q", "-m", "clean");
     expect(rules(dir)).not.toContain("home-path");
     expect(rules(dir, { history: true })).toContain("home-path");
+  });
+
+  test("since scans only the commits that are not on the given ref", () => {
+    const dir = repo({ "a.md": "see /Us" + "ers/jane/x\n" }, "jane@example.com");
+    const old = git(dir, "rev-parse", "HEAD").trim();
+    writeFileSync(join(dir, "a.md"), "clean\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "commit", "-q", "-m", "clean");
+    const full = runGuard({ repo: dir, publicMode: true, history: true, secretFiles: [] }).map((f) => f.rule);
+    expect(full).toContain("home-path");
+    expect(full).toContain("email");
+    const since = runGuard({ repo: dir, publicMode: true, history: true, since: old, secretFiles: [] }).map((f) => f.rule);
+    expect(since).not.toContain("home-path");
+    expect(since).not.toContain("email");
+  });
+
+  test("since still fails on a leak in a commit that is not on the given ref", () => {
+    const dir = repo({ "a.md": "clean\n" });
+    const base = git(dir, "rev-parse", "HEAD").trim();
+    writeFileSync(join(dir, "b.md"), "see /Us" + "ers/jane/x\n");
+    git(dir, "add", "-A");
+    git(dir, "-c", "user.name=t", "-c", "user.email=jane@example.com", "commit", "-q", "-m", "leak");
+    const found = runGuard({ repo: dir, publicMode: true, history: true, since: base, secretFiles: [] }).map((f) => f.rule);
+    expect(found).toContain("home-path");
+    expect(found).toContain("email");
+  });
+
+  test("since with nothing new finds nothing, and an unknown ref is an error", () => {
+    const dir = repo({ "a.md": "see /Us" + "ers/jane/x\n" });
+    expect(runGuard({ repo: dir, publicMode: true, history: true, since: "HEAD", secretFiles: [] })).toEqual([]);
+    expect(() => runGuard({ repo: dir, publicMode: true, history: true, since: "no-such-ref", secretFiles: [] })).toThrow(GuardError);
+  });
+
+  test("since with nothing new still checks the tags", () => {
+    const dir = repo({ "a.md": "clean\n" });
+    git(dir, "-c", "user.name=t", "-c", "user.email=12345+t@users.noreply.github.com", "tag", "-a", "v1", "-m", "release by jane@example.com");
+    const found = runGuard({ repo: dir, publicMode: true, history: true, since: "HEAD", secretFiles: [] }).map((f) => f.rule);
+    expect(found).toContain("email");
+  });
+
+  describe("command line", () => {
+    const script = new URL("./publish-guard.ts", import.meta.url).pathname;
+    const cli = (...args: string[]) => spawnSync(process.execPath, [script, ...args], { env, encoding: "utf8" });
+
+    test("the repository path is still read when --since is absent", () => {
+      const dir = repo({ "a.md": "clean\n" });
+      const run = cli(dir, "--public", "--history");
+      expect(run.status).toBe(0);
+      expect(run.stderr).toContain("no errors");
+    });
+
+    test("the repository path is read before or after --since, and its value is not taken as the path", () => {
+      const dir = repo({ "a.md": "clean\n" });
+      for (const args of [[dir, "--since", "HEAD"], ["--since", "HEAD", dir]]) {
+        const run = cli(...args, "--public");
+        expect(run.status).toBe(0);
+        expect(run.stderr).toContain("no errors");
+      }
+    });
+
+    test("a repository path is required", () => {
+      expect(cli("--public").status).toBe(2);
+    });
   });
 
   test("public mode rejects non-English text and warns on colony information", () => {

@@ -13,7 +13,7 @@
  */
 
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const SANDBOX_BINARY = "/usr/bin/sandbox-exec";
@@ -100,7 +100,7 @@ const ENV_ALLOW = ["PATH", "LANG", "LC_ALL", "TERM"];
  * account (the account's full name and `user@host.local`), which would put a real name and machine name into
  * the history of every work branch. It is neutral and a GitHub noreply address.
  */
-export const WORK_COMMIT_IDENTITY = { name: "ANIMA work", email: "anima-work@users.noreply.github.com" } as const;
+export const WORK_COMMIT_IDENTITY = { name: "ANIMA work", email: "anima-work@anima.invalid" } as const;
 
 /**
  * The only environment a session's tools get: no tokens, no `ANIMA_*`, HOME and TMPDIR inside the work root.
