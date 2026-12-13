@@ -10,6 +10,14 @@ import type { SessionTurn } from "../session/types";
 import { Compactor } from "../session/compactor";
 import type { SessionStore } from "../memory/session-store";
 import { STALE_AFTER_MS, buildResumeMessage, classifyStopError, goalHash, type RunCheckpoint, type StepOutcome, type StopReason } from "./run-checkpoint";
+import type { SkillSessionManager } from "../skills";
+import {
+  ACTIVATE_SKILL_DEFINITION,
+  ACTIVATE_SKILL_TOOL_NAME,
+  executeActivateSkillTool,
+  formatSkillsPromptSection,
+  resolveSkillSessionFromConfig,
+} from "./skill-tool";
 
 function responseContent(r: ProviderResponse): string {
   const c = r.message.content;
@@ -58,6 +66,7 @@ export interface LoopHostStep { id: string; seq: number; kind: string }
 export interface LoopHostTools {
   definitions: ProviderToolDefinition[];
   execute(call: ProviderToolCall, signal?: AbortSignal): Promise<string>;
+  executeWithOutcome?(call: ProviderToolCall, signal?: AbortSignal): Promise<{ text: string; ok: boolean }>;
 }
 
 const TOOL_RESULT_CAP = 8_000;
@@ -121,6 +130,18 @@ export interface LoopRunOptions {
     tools: LoopHostTools;
     check: () => string | null;
   };
+  /** Native two-model prewalk lifecycle (rfcclub/anima#276): walker reads/plans, executor edits. */
+  prewalk?: {
+    initialPhase: "walker" | "executor";
+    walkerTools?: ProviderToolDefinition[];
+    beforeToolCall?(call: ProviderToolCall, phase: "walker" | "executor"): { blockReason?: string; handleText?: string; ok?: boolean } | void;
+    afterToolCall?(call: ProviderToolCall, phase: "walker" | "executor", text: string, ok: boolean): boolean;
+    swapToExecutor(): Promise<{ provider: Provider; model: string; steering?: string } | null>;
+    compactOnSettle?: boolean;
+    onSettleCompactionError?(error: unknown): void;
+  };
+  /** Optional Agent Skills session manager (persists activated skills across loop iterations and compaction). */
+  skillSession?: SkillSessionManager;
 }
 
 export interface LoopRunResult {
@@ -146,6 +167,13 @@ export async function runLoopMode(
   const max = options.maxIterations ?? 10;
   const now = options.now ?? Date.now;
   const hash = goalHash(goal);
+  const resolvedSkills = options.skillSession
+    ? undefined
+    : await resolveSkillSessionFromConfig(agent.config.skills);
+  const skillSession = options.skillSession ?? resolvedSkills?.session;
+  if (skillSession) {
+    await skillSession.activateFromUserText(goal);
+  }
   let currentMessage = goal;
   let interrupted = false;
   let interruptionSource: LoopRunResult["interruptionSource"];
@@ -261,6 +289,12 @@ export async function runLoopMode(
   let handoffFrom: number | undefined;
   let handoffLast = 0;
   let handoffCause: "deadline" | "max_reached" = "deadline";
+  let activeProvider = provider;
+  let activeModel = options.model ?? agent.config.provider.model;
+  let activePhase = options.prewalk?.initialPhase;
+  let pendingSwap = false;
+  let swappedToExecutor = false;
+  let pendingSteering: string | undefined;
   for (let i = first; ; i++) {
     if (handoffFrom === undefined) {
       const overLimit = i > last;
@@ -276,34 +310,55 @@ export async function runLoopMode(
       return finish(handoffCause, i - 1, { reason: handoffCause, outcome: "completed" });
     }
     const inHandoff = handoffFrom !== undefined;
-    const turnTools = inHandoff ? options.handoff!.tools : options.host?.tools;
+    const baseTools = inHandoff ? options.handoff!.tools : options.host?.tools;
+    let turnTools = !inHandoff && baseTools && activePhase === "walker" && options.prewalk?.walkerTools?.length
+      ? { ...baseTools, definitions: [...baseTools.definitions, ...options.prewalk.walkerTools] }
+      : baseTools;
+    if (!inHandoff && skillSession && skillSession.getCatalog().length > 0) {
+      if (turnTools) {
+        if (!turnTools.definitions.some((d) => d.name === ACTIVATE_SKILL_TOOL_NAME)) {
+          turnTools = { ...turnTools, definitions: [...turnTools.definitions, ACTIVATE_SKILL_DEFINITION] };
+        }
+      } else {
+        turnTools = {
+          definitions: [ACTIVATE_SKILL_DEFINITION],
+          execute: async (call) => (await executeActivateSkillTool(skillSession, call.arguments)).text,
+          executeWithOutcome: (call) => executeActivateSkillTool(skillSession, call.arguments),
+        };
+      }
+    }
     const turns = sessionManager.getTurns(sessionId);
 
     let output: string;
     let stepId: string | undefined;
     const toolCalls: ProviderToolCall[] = [];
     try {
-      const { full: sys, staticPrefix, staticHash } = options.cleanWorkPrompt !== undefined
+      const { full: baseSys, staticPrefix, staticHash } = options.cleanWorkPrompt !== undefined
         ? options.cleanWorkPrompt
         : buildSystemPrompt(agent, {
           mode: (options.permissionMode as never) ?? agent.config.session.defaultMode,
           loop: true,
         });
+      const skillsSection = !inHandoff ? formatSkillsPromptSection(skillSession) : "";
+      const sys = skillsSection ? `${baseSys}\n\n${skillsSection}` : baseSys;
       if (options.host) stepId = options.host.beginStep({ seq: i, kind: "provider", sessionId });
-      const result = await provider.query({
+      const callLink = options.host?.link
+        ? { ...options.host.link, ...(activePhase ? { phase: activePhase } : {}) }
+        : undefined;
+      const result = await activeProvider.query({
         agent: agent.name,
         sessionId,
         ...(options.signal ? { signal: options.signal } : {}),
-        ...(options.host?.link ? { work: options.host.link } : {}),
+        ...(callLink ? { work: callLink } : {}),
         mode: (options.permissionMode as never) ?? agent.config.session.defaultMode,
         cwd: agent.roomDir,
         ...(turnTools ? { tools: turnTools.definitions } : {}),
-        model: options.model ?? agent.config.provider.model,
+        model: activeModel,
         system: sys,
         cachePrefix: staticPrefix,
         staticHash,
         ...(options.cleanWorkPrompt !== undefined
-          ? { promptCacheKey: headlessCacheKey(staticPrefix, options.host?.tools?.definitions ?? []) } : {}),
+          ? { promptCacheKey: headlessCacheKey(staticPrefix, turnTools?.definitions ?? []) } : {}),
         messages: buildSessionMessagesFromTurns(turns, currentMessage, options.mailContext),
       });
 
@@ -344,14 +399,60 @@ export async function runLoopMode(
         }
         let toolStep: string | undefined;
         let text: string;
-        try {
-          toolStep = options.host!.beginStep({ seq: i, kind: "tool", sessionId, toolName: toolCall.name });
-          text = capToolResult(await hostTools.execute(toolCall, options.signal));
-          options.host!.endStep(toolStep, "completed");
-        } catch (error) {
-          text = `Error: ${error instanceof Error ? error.message : String(error)}`;
-          if (toolStep) {
-            try { options.host!.endStep(toolStep, "unknown"); } catch { /* left open */ }
+        if (!inHandoff && skillSession && toolCall.name === ACTIVATE_SKILL_TOOL_NAME) {
+          try {
+            toolStep = options.host?.beginStep({ seq: i, kind: "tool", sessionId, toolName: toolCall.name });
+            const outcome = await executeActivateSkillTool(skillSession, toolCall.arguments);
+            text = outcome.text;
+            if (toolStep) options.host!.endStep(toolStep, "completed");
+          } catch (error) {
+            text = `Error: ${error instanceof Error ? error.message : String(error)}`;
+            if (toolStep) {
+              try { options.host!.endStep(toolStep, "unknown"); } catch { /* left open */ }
+            }
+          }
+          sections.push(`#${toolCall.id} ${toolCall.name} ${toolCall.arguments.slice(0, 300)}\n${text}`);
+          continue;
+        }
+        const preDecision = !inHandoff && activePhase ? options.prewalk?.beforeToolCall?.(toolCall, activePhase) : undefined;
+        if (preDecision?.handleText !== undefined) {
+          try {
+            toolStep = options.host!.beginStep({ seq: i, kind: "tool", sessionId, toolName: toolCall.name });
+            text = capToolResult(preDecision.handleText);
+            options.host!.endStep(toolStep, "completed");
+            if (preDecision.ok !== false && activePhase && options.prewalk?.afterToolCall?.(toolCall, activePhase, text, true)) {
+              pendingSwap = true;
+            }
+          } catch (error) {
+            text = `Error: ${error instanceof Error ? error.message : String(error)}`;
+            if (toolStep) {
+              try { options.host!.endStep(toolStep, "unknown"); } catch { /* left open */ }
+            }
+          }
+        } else if (preDecision?.blockReason) {
+          text = `Error: ${preDecision.blockReason}`;
+        } else {
+          try {
+            toolStep = options.host!.beginStep({ seq: i, kind: "tool", sessionId, toolName: toolCall.name });
+            let ok = true;
+            if (hostTools.executeWithOutcome) {
+              const outcome = await hostTools.executeWithOutcome(toolCall, options.signal);
+              text = capToolResult(outcome.text);
+              ok = outcome.ok;
+            } else {
+              text = capToolResult(await hostTools.execute(toolCall, options.signal));
+              const trimmed = text.trim();
+              ok = !/^Error:/i.test(trimmed) && !/(?:^|\n)(?:\[exit code [1-9]\d*\]|\[timed out after \d+s and stopped\]|\[aborted:[^\n]*\])$/.test(trimmed);
+            }
+            options.host!.endStep(toolStep, "completed");
+            if (!inHandoff && activePhase && options.prewalk?.afterToolCall?.(toolCall, activePhase, text, ok)) {
+              pendingSwap = true;
+            }
+          } catch (error) {
+            text = `Error: ${error instanceof Error ? error.message : String(error)}`;
+            if (toolStep) {
+              try { options.host!.endStep(toolStep, "unknown"); } catch { /* left open */ }
+            }
           }
         }
         sections.push(`#${toolCall.id} ${toolCall.name} ${toolCall.arguments.slice(0, 300)}\n${text}`);
@@ -392,19 +493,62 @@ export async function runLoopMode(
         remaining = blocker;
         return finish("blocked", i, { reason: "blocked", outcome: "completed" });
       }
+      if (options.prewalk?.compactOnSettle && activePhase === "executor" && swappedToExecutor) {
+        const settleTurns = sessionManager.getTurns(sessionId);
+        if (settleTurns.length > 0) {
+          const settleStep = options.host?.beginStep({ seq: i, kind: "compaction", sessionId });
+          try {
+            const settleLink = options.host?.link ? { ...options.host.link, phase: activePhase } : undefined;
+            const settleCompactor = new Compactor({
+              provider: activeProvider,
+              store,
+              sessionId,
+              model: activeModel,
+              ...(settleLink ? { work: settleLink } : {}),
+            });
+            await settleCompactor.summarize(turnsToSessionTurns(settleTurns));
+            if (settleStep) options.host!.endStep(settleStep, "completed");
+            await sessionManager.compact(sessionId, "hard");
+          } catch (err) {
+            if (settleStep) {
+              try { options.host!.endStep(settleStep, "unknown"); } catch { /* left open */ }
+            }
+            try { options.prewalk?.onSettleCompactionError?.(err); } catch { /* error logging must not fail done */ }
+          }
+        }
+      }
       return finish("done", i);
+    }
+
+    if (pendingSwap && activePhase === "walker" && options.prewalk) {
+      pendingSwap = false;
+      try {
+        const swapped = await options.prewalk.swapToExecutor();
+        if (swapped) {
+          activeProvider = swapped.provider;
+          activeModel = swapped.model;
+          activePhase = "executor";
+          swappedToExecutor = true;
+          pendingSteering = swapped.steering;
+        }
+      } catch {
+        // Swap failure keeps walker active cleanly; caller persists prewalk-swap-failed event.
+      }
     }
 
     // Compact if needed
     const compaction = sessionManager.checkCompaction(sessionId);
     if (compaction.needed) {
       const currentTurns = sessionManager.getTurns(sessionId);
+      const compactLink = options.host?.link
+        ? { ...options.host.link, ...(activePhase ? { phase: activePhase } : {}) }
+        : undefined;
       const compactor = new Compactor({
-        provider,
+        provider: activeProvider,
         store,
         sessionId,
-        model: options.model ?? agent.config.provider.model,
-        ...(options.host?.link ? { work: options.host.link } : {}),
+        model: activeModel,
+        ...(compactLink ? { work: compactLink } : {}),
       });
       const compactionStep = options.host?.beginStep({ seq: i, kind: "compaction", sessionId });
       try {
@@ -426,6 +570,10 @@ export async function runLoopMode(
     currentMessage = toolResults
       ? `[loop:${i}/${last}] Tool results:\n${toolResults}\n\nContinue. Previous step: ${reason}`
       : `[loop:${i}/${last}] Continue. Previous step: ${reason}`;
+    if (pendingSteering) {
+      currentMessage += `\n\n${pendingSteering}`;
+      pendingSteering = undefined;
+    }
     const hint = options.windDown?.(i, last);
     if (hint) currentMessage += `\n\n${hint}`;
   }

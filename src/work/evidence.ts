@@ -68,6 +68,8 @@ export interface WorkGitHub {
   checks?(repo: string, number: number): Promise<CheckInfo[]>;
   /** Unresolved review threads; absent means the adapter cannot read them (auto-merge stays off). */
   unresolvedThreads?(repo: string, number: number): Promise<number>;
+  /** The unresolved review threads with file, line, author and first comment, for a resolve-review order prompt. */
+  unresolvedThreadTexts?(repo: string, number: number): Promise<import("./order-threads").UnresolvedThread[]>;
   /** Merge the pull request, refusing a head that moved; absent means the adapter cannot merge. */
   merge?(repo: string, number: number, head: string): Promise<void>;
 }
