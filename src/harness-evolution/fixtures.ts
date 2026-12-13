@@ -185,7 +185,7 @@ export function parseFixtureSuite(input: unknown): FixtureSuite {
       });
       return { text: turn.text, tools: parsedTools, tokens: turn.tokens, latencyMs: turn.latencyMs };
     });
-    return { id, split, goal, verifyTool, turns: parsedTurns };
+    return { id, split: split as FixtureSplit, goal, verifyTool, turns: parsedTurns };
   });
   return { version: input.version, fixtures };
 }
