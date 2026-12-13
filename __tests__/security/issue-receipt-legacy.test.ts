@@ -1,6 +1,6 @@
 import { describe, test, expect } from 'bun:test';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { inspectEnvelope, type SignaturePolicy } from '../../src/security/signature-envelope';
+import { acceptEnvelope, inspectEnvelope, type SignaturePolicy } from '../../src/security/signature-envelope';
 import { issueReceiptLegacyPolicy, ISSUE_RECEIPT_LEGACY_ID } from '../../src/security/issue-receipt-legacy';
 
 /**
@@ -156,5 +156,38 @@ describe('IL-3 the legacy reader is bound to the exact trusted registry entry', 
         publicKey, notBefore: NOW - 86_400_000, notAfter: NOW + 86_400_000 }] });
     const v = inspectEnvelope(good, mismatched);
     expect(v.kind).toBe('refused');
+  });
+});
+
+describe('IL-4 a verified receipt is an inspection, not a refusal', () => {
+  test('a verified receipt carries no refusal reason and keeps its own variant', () => {
+    const v = inspectEnvelope(good, policy());
+    // A refusal-shaped result would carry a `reason`; a verified inspection carries
+    // the signed material instead and must never be routed through the refusal field.
+    expect(v.kind).toBe('verified');
+    expect('reason' in v).toBe(false);
+    expect(v.signature).toBe('valid');
+    expect(v.kind === 'verified' && v.envelopeSha256).toBeTruthy();
+    expect(v.kind === 'verified' && v.publicKeySha256).toBeTruthy();
+  });
+  test('a refused legacy input is refused by the legacy predicate, not by envelope shape', () => {
+    const tampered = good.replace('approve-enhancement', 'classify-bug');
+    const v = inspectEnvelope(tampered, policy());
+    expect(v.kind).toBe('refused');
+    expect((v as { reason: string }).reason).toBe('legacy_invalid');
+  });
+  test('acceptance never turns a legacy receipt into a claimed envelope', () => {
+    // Acceptance cannot claim a nonce a receipt does not bind, so it must return the
+    // same legacy inspection without ever reporting the artifact as fresh.
+    let claimed = 0;
+    const p = policy({ requireFreshness: false, claimNonce: () => { claimed += 1; return true; } });
+    const v = acceptEnvelope(good, p);
+    expect(v.kind).toBe('verified');
+    if (v.kind !== 'verified') throw Error('fixture');
+    expect(v.legacy).toBe(true);
+    expect(v.unproven).toContain('replay');
+    expect(v.authorization).toBe('unproven');
+    expect(v.automaticMerge).toBe(false);
+    expect(claimed).toBe(0);
   });
 });

@@ -363,13 +363,16 @@ interface CheckedEnvelope {
 }
 
 /**
- * Cryptographic inspection shared by both entry points. Returns either a
- * refusal or the verified envelope material plus the parsed wire fields, so an
- * acceptance wrapper can still read the claimed nonce.
+ * Cryptographic inspection shared by both entry points. Returns one of three
+ * distinct variants: a refusal, the verified envelope material plus the parsed
+ * wire fields (so an acceptance wrapper can still read the claimed nonce), or a
+ * complete legacy inspection. A legacy artifact is not an envelope, so its
+ * result is never squeezed into the refusal field.
  */
 function checkEnvelope(encoded: unknown, policy: unknown, claimFreshness: boolean):
   | { kind: 'refused'; refusal: RefusedInspection }
-  | { kind: 'checked'; checked: CheckedEnvelope } {
+  | { kind: 'checked'; checked: CheckedEnvelope }
+  | { kind: 'legacy'; inspection: EnvelopeInspection } {
   const p = validatePolicy(policy);
   if (!p) return { kind: 'refused', refusal: refused('policy_invalid') };
 
@@ -390,7 +393,9 @@ function checkEnvelope(encoded: unknown, policy: unknown, claimFreshness: boolea
   // is a format refusal. Envelope-shaped objects never take this path.
   if (!parsedOk || !isPlainObject(parsed)) {
     if (p.legacy === undefined) return { kind: 'refused', refusal: refused('format') };
-    return { kind: 'refused', refusal: inspectLegacy(encoded, p) };
+    // Legacy artifacts are not envelopes: they resolve to a complete inspection
+    // (verified or refused) of their own, never to an envelope-shaped refusal.
+    return { kind: 'legacy', inspection: inspectLegacy(encoded, p) };
   }
   // The wire form must be exactly the canonical encoding, byte for byte. This is
   // the same bounded encoder the writer used, so numeric-looking member names
@@ -504,8 +509,12 @@ function verifiedEnvelope(c: CheckedEnvelope, replayed: boolean): VerifiedInspec
  */
 export function inspectEnvelope(encoded: unknown, policy: unknown): EnvelopeInspection {
   const result = checkEnvelope(encoded, policy, false);
-  if (result.kind === 'refused') return result.refusal;
-  return verifiedEnvelope(result.checked, false);
+  switch (result.kind) {
+    case 'refused': return result.refusal;
+    // A legacy artifact already carries a complete inspection of its own.
+    case 'legacy': return result.inspection;
+    case 'checked': return verifiedEnvelope(result.checked, false);
+  }
 }
 
 /** Scope claimed by acceptance, so a nonce is only ever reusable in its own context. */
@@ -522,6 +531,9 @@ export function replayScope(policy: SignaturePolicy, kid: string, nonce: string)
 export function acceptEnvelope(encoded: unknown, policy: unknown): EnvelopeInspection {
   const result = checkEnvelope(encoded, policy, true);
   if (result.kind === 'refused') return result.refusal;
+  // A legacy artifact carries its own inspection and can never be a claimed
+  // envelope: its nonce is not bound, so acceptance does not apply to it.
+  if (result.kind === 'legacy') return result.inspection;
   const c = result.checked;
   // Without a freshness requirement there is nothing to claim; acceptance is the
   // verified inspection plus, when required, the atomic claim below.

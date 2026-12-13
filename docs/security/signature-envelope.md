@@ -159,6 +159,11 @@ freshness requirements cannot be satisfied from a legacy artifact at all
 its `payloadSha256` is the whole artifact digest — it is *not* comparable with
 an envelope's payload digest.
 
+Internally, the legacy read path returns its own `legacy` variant carrying a
+complete `EnvelopeInspection`, so a verified receipt is never funnelled through
+the `refused` field: the two result shapes stay distinct and the caller's
+discriminating `kind` check remains exhaustive.
+
 `issueReceiptLegacyPolicy()` in `src/security/issue-receipt-legacy.ts` is the
 concrete wrapper for the existing `anima-issue-authority/v1` receipt. It names
 the trusted `kid` instead of capturing key bytes, reads, never re-signs and
