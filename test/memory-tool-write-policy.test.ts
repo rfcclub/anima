@@ -34,6 +34,14 @@ describe("agent-write boundary applies without a cartridge", () => {
     expect(written).toHaveLength(0);
   });
 
+  test("an explicit null scope defaults to fact, as an omitted one does", async () => {
+    const { store, written } = rawStore();
+    const result = JSON.parse(await call("anima_remember", { content: "x", scope: null }, store));
+    expect(result.status).toBeUndefined();
+    expect(written).toHaveLength(1);
+    expect(written[0]?.scope).toBe("fact");
+  });
+
   test("anima_remember refuses an unknown scope value", async () => {
     const { store, written } = rawStore();
     const result = JSON.parse(await call("anima_remember", { content: "x", scope: "Identity" }, store));

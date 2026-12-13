@@ -642,7 +642,9 @@ async function handleAnimaMemoryTool(
 
   switch (toolName) {
     case "anima_remember": {
-      const scope = args.scope === undefined ? "fact" : args.scope;
+      // Providers that emit explicit nulls for omitted optional args must still
+      // get the default scope, so only an absent/null value falls back to "fact".
+      const scope = args.scope ?? "fact";
       if (!isMemoryScope(scope)) {
         return JSON.stringify({ status: "error", message: `unknown memory scope: ${String(scope)}` });
       }
