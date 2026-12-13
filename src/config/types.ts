@@ -1,4 +1,5 @@
 import yaml from "js-yaml";
+import { BudgetConfigError, parseBudgetBlock, type BudgetOverrides } from "../cost/budget";
 
 export type ProviderType = string;
 export type PermissionMode = "plan" | "edit" | "auto";
@@ -10,6 +11,8 @@ export interface ProviderModelDef {
   id: string;
   label?: string;
   extraParams?: Record<string, unknown>;
+  /** reasoning_effort values this model accepts per request (OpenAI-compatible chat). Absent: a request value is never sent. */
+  reasoningEfforts?: string[];
 }
 
 export interface ProviderDef {
@@ -119,6 +122,10 @@ export interface MemoryConfig {
   recallScope?: "full" | "pin" | "none";
   /** Pilot: also recall from this Hindsight bank beside the normal adapter. Recall only, never blocks a turn. */
   hindsightBank?: string;
+  /** Also retain this agent's reflections and review verdicts to Hindsight. Default false. */
+  hindsightRetain?: boolean;
+  /** Opt in to Hindsight-primary recall across all recall paths and automatic retain on memory writes. Default false. */
+  hindsightPrimary?: boolean;
   /** Wait for the Hindsight leg before giving up on it. Default 6000. */
   hindsightTimeoutMs?: number;
   /** Rows the Hindsight leg may add on top of the normal topK rows. Default 2. */
@@ -195,6 +202,8 @@ export interface RoomConfig {
   reflection?: ReflectionConfig;
   continuity?: ContinuityConfig;
   cartridges?: CartridgesConfig;
+  /** Daily budget cap for this agent (anima #30); fields it leaves out come from the colony default. */
+  budget?: BudgetOverrides;
 }
 
 /** Phase 0 (`continuity-ports`): opt-in IncarnationPort.join() call site. Default off. */
@@ -218,7 +227,17 @@ export class ConfigValidationError extends Error {
 }
 
 export function loadRoomConfig(yamlText: string): RoomConfig {
+  return parseRoomConfig(yaml.load(yamlText));
+}
+
+/** Detect default inheritance in a valid room config before normalization hides it. */
+export function inheritsToolPolicyEnforce(yamlText: string): boolean {
   const parsed = yaml.load(yamlText);
+  parseRoomConfig(parsed);
+  return isRecord(parsed) && isRecord(parsed.policy) && parsed.policy.enforce === undefined;
+}
+
+function parseRoomConfig(parsed: unknown): RoomConfig {
   if (!isRecord(parsed)) {
     throw new ConfigValidationError("config must be a YAML object");
   }
@@ -259,7 +278,7 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
       allowedRoots,
       readOnlyRoots: readStringArray(policy, "policy.readOnlyRoots") ?? [],
       allowedTools,
-      deniedPatterns: readStringArray(policy, "policy.deniedPatterns"),
+      deniedPatterns: readDeniedPatterns(policy, "policy.deniedPatterns"),
       enforce: readEnforceMode(policy, "policy.enforce"),
     },
     session: {
@@ -293,6 +312,8 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
           crossSessionBootstrap: readOptionalBoolean(memory, "memory.crossSessionBootstrap"),
           recallScope: readRecallScope(memory, "memory.recallScope"),
           hindsightBank: readString(memory, "memory.hindsightBank"),
+          hindsightRetain: readOptionalBoolean(memory, "memory.hindsightRetain"),
+          hindsightPrimary: readOptionalBoolean(memory, "memory.hindsightPrimary"),
           hindsightTimeoutMs: readNumber(memory, "memory.hindsightTimeoutMs"),
           hindsightTopK: readNumber(memory, "memory.hindsightTopK"),
           dedicatedStore: isRecord(readAtPath(memory, "memory.dedicatedStore"))
@@ -301,6 +322,7 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
         }
       : undefined,
     mcp: isRecord(mcp) ? readMcpConfig(mcp, "mcp") : undefined,
+    budget: readBudget(parsed.budget),
     contextManagement: isRecord(parsed.contextManagement) ? readContextManagementConfig(parsed.contextManagement, "contextManagement") : undefined,
     reflection: isRecord(parsed.reflection)
       ? {
@@ -520,6 +542,15 @@ function requireStringArray(parent: Record<string, unknown>, path: string): stri
   return value;
 }
 
+function readBudget(value: unknown): BudgetOverrides | undefined {
+  try {
+    return parseBudgetBlock(value, "budget");
+  } catch (error) {
+    if (error instanceof BudgetConfigError) throw new ConfigValidationError(error.message);
+    throw error;
+  }
+}
+
 function readEnforceMode(parent: Record<string, unknown>, path: string): PolicyEnforceMode {
   const value = readAtPath(parent, path);
   if (value === undefined) return "warn";
@@ -538,6 +569,21 @@ function readStringArray(parent: Record<string, unknown>, path: string): string[
     throw new ConfigValidationError(`invalid field: ${path}`);
   }
   return value;
+}
+
+/** Denied patterns are regular expressions matched against shell commands. Refuse a config whose pattern
+ *  does not compile: silently falling back to a substring match would weaken the rule without a word. */
+function readDeniedPatterns(parent: Record<string, unknown>, path: string): string[] | undefined {
+  const patterns = readStringArray(parent, path);
+  if (patterns === undefined) return undefined;
+  patterns.forEach((pattern, index) => {
+    try {
+      new RegExp(pattern);
+    } catch (err) {
+      throw new ConfigValidationError(`invalid field: ${path}.${index} (${err instanceof Error ? err.message : String(err)})`);
+    }
+  });
+  return patterns;
 }
 
 function requireProviderType(parent: Record<string, unknown>, path: string): ProviderType {

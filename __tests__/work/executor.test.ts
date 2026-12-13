@@ -497,6 +497,10 @@ describe("the goal", () => {
     expect(g).toContain("This is a revision");
     expect(g).toContain("pull request head moves");
     expect(g).toContain("no-op revision is a failure");
+    // review-thread rule: resolve locally before the push, then reply and resolve on the pull request
+    expect(g).toContain("Before you push, resolve every review comment locally");
+    expect(g).toContain("After the push, reply on every review thread");
+    expect(g).toContain("a thread that is already resolved still gets a reply");
     expect(g).toContain("<review>\nplease add a test for the empty case");
     expect(g).not.toContain("action 'open_pr'");
   });
@@ -529,7 +533,10 @@ sbx("a loop session near its deadline (wind-down)", () => {
     await run(executor, { maxIterations: 50 });
     const prompt = messagesOf(p, 1);
     expect(prompt).toMatch(/keep working/i);
-    expect(prompt).toMatch(/separate turns to write the handoff note/i);
+    // No handoff turns (the block's setup): the notice says the session stops, not that turns are coming.
+    expect(prompt).toMatch(/session stops/i);
+    expect(prompt).toMatch(/handoff note/i);
+    expect(prompt).not.toMatch(/separate turns/i);
     expect(prompt).not.toMatch(/stop starting new work|write now|immediately/i);
   });
 
@@ -546,7 +553,8 @@ sbx("a loop session near its deadline (wind-down)", () => {
     const { executor } = setup(p, { now: () => 1_000 });
     await run(executor, { maxIterations: 1 });
     expect(messagesOf(p, 0)).toMatch(/iteration limit/i);
-    expect(messagesOf(p, 0)).toMatch(/separate turns to write the handoff note/i);
+    expect(messagesOf(p, 0)).toMatch(/session stops/i);
+    expect(messagesOf(p, 0)).toMatch(/handoff note/i);
   });
 
   test("counts workspace preparation against the deadline reminder", async () => {
@@ -568,7 +576,7 @@ sbx("a loop session near its deadline (wind-down)", () => {
     await run(executor, { maxIterations: 12 });
     expect(messagesOf(p, 1)).not.toMatch(/handoff/i);
     expect(messagesOf(p, 2)).toMatch(/handoff/i);
-    expect(messagesOf(p, 2)).toMatch(/separate turns/i);
+    expect(messagesOf(p, 2)).toMatch(/handoff note/i);
   });
 
   test("reminds when cumulative execution crosses an hour across sessions", async () => {
@@ -773,5 +781,31 @@ sbx("loop handoff integration", () => {
     expect(await runClaim("claim-2")).toEqual({ kind: "release" });
     expect(JSON.stringify(p.requests[nextRequest]?.messages)).toContain(noteText);
     expect(JSON.stringify(p.requests[nextRequest]?.messages)).toMatch(/untrusted/i);
+  });
+
+  test("codeMap on ExecutorDeps keeps code_map off by default and wires it when enabled (#278)", async () => {
+    const offProvider = provider([{ text: '<DONE reason="done" />' }]);
+    const { executor: offExec } = setup(offProvider);
+    await run(offExec);
+    expect(offProvider.requests[0]!.tools?.map((t) => t.name)).not.toContain("code_map");
+
+    const bin = join(dir, "fake-fovea-exec.sh");
+    writeFileSync(bin, "#!/bin/sh\nprintf 'EXEC_MAP:%s\\n' \"$*\"\n");
+    chmodSync(bin, 0o755);
+
+    work = store.createWork({ repo: "rfcclub/anima", issue: 99, approvedDigest: "e1e1e1e1e1e1", config: loadWorkConfig({}) }).work;
+    const onProvider = provider([
+      { text: "check map", tools: [call("cm-1", "code_map", { action: "sketch", tokens: 256 })] },
+      { text: '<DONE reason="mapped" />' },
+    ]);
+    const { executor: onExec } = setup(onProvider, {
+      codeMap: { enabled: true, binary: bin },
+    });
+    const res = await run(onExec);
+    expect(res.stopCause).toBe("done");
+    expect(onProvider.requests[0]!.tools?.map((t) => t.name)).toContain("code_map");
+    const toolReplies = JSON.stringify(onProvider.requests[1]!.messages);
+    expect(toolReplies).toContain("EXEC_MAP:sketch");
+    expect(toolReplies).toContain("[untrusted code-map output");
   });
 });

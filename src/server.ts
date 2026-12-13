@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { handleProxyRequest } from "./proxy/index";
 import { loadRoomConfig } from "./config/types";
+import { warnAboutInheritedToolPolicy, listRoomNames } from "./config/policy-default-warning";
 import yaml from "js-yaml";
 import { createGatewayFromEnv, createMultiAgentGatewaysFromEnv, type TelegramGateway } from "./channels/telegram-gateway";
 import { MaturationLedger } from "./continuity/maturation";
@@ -23,6 +24,7 @@ import { fireDailyIfDue, fireWeeklyIfDue } from "./continuity/wall-clock-schedul
 import { CrossingManager } from "./continuity/crossing";
 import { AnimaEntityStore } from "./memory/anima-entity-store";
 import { createAgentMemoryStore } from "./memory";
+import { retainBankFor } from "./memory/hindsight-retain";
 import type { AgentMemoryStore } from "./memory/contract";
 import { TrustSystem } from "./evaluation/trust-system";
 import { TRUST_DOMAINS, type TrustDomain } from "./evaluation/trust-system";
@@ -137,22 +139,6 @@ function log(level: "info" | "warn" | "error", msg: string, fields: LogFields = 
 
 function json(body: unknown, status = 200): Response {
   return Response.json(body, { status });
-}
-
-async function listRoomNames(): Promise<string[]> {
-  try {
-    const entries = await readdir(roomsDir(), { withFileTypes: true });
-    return entries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .filter((name) => !name.startsWith("_"))
-      .sort();
-  } catch (error) {
-    if (isMissingPath(error)) {
-      return [];
-    }
-    throw error;
-  }
 }
 
 async function readAgentStatus(name: string): Promise<StatusAgent | null> {
@@ -277,6 +263,22 @@ async function resolveAgentMemoryStore(roomDir: string): Promise<AgentMemoryStor
   return createAgentMemoryStore(config, roomDir);
 }
 
+/**
+ * The bank this agent's room consented to retain reflections to, read per agent (#664): the exact
+ * `anima-<agent>` bank, and only when `memory.hindsightRetain: true` opts in. An agent name comes
+ * from the room directory, so it is derived here rather than trusted from the config.
+ */
+async function resolveAgentHindsightBank(roomDir: string): Promise<string | undefined> {
+  const configPath = join(roomDir, "config.yaml");
+  if (!existsSync(configPath)) return undefined;
+  try {
+    const agent = roomDir.replace(/\/+$/, "").split("/").pop() ?? "";
+    return retainBankFor(agent, loadRoomConfig(readFileSync(configPath, "utf-8")).memory);
+  } catch {
+    return undefined;
+  }
+}
+
 async function createProviderForType(type: ProviderType): Promise<Provider> {
   // Try registry first — supports any provider defined in providers.d/
   const registry = await getRegistry();
@@ -308,7 +310,7 @@ async function getRegistry(): Promise<ProviderRegistry | null> {
 }
 
 async function listAgentStatuses(): Promise<StatusAgent[]> {
-  const names = await listRoomNames();
+  const names = await listRoomNames(roomsDir());
   const agents = await Promise.all(names.map((name) => readAgentStatus(name)));
   return agents.filter((agent): agent is StatusAgent => agent !== null);
 }
@@ -880,6 +882,7 @@ let postDreamSessionEnd: ((sessionId: string, agentName: string, sourceStore?: S
 
 export async function startServer(gateway?: TelegramGateway, agoraClient?: AgoraClient): Promise<ReturnType<typeof Bun.serve>> {
   if (gateway) telegramGateway = gateway;
+  await warnAboutInheritedToolPolicy(roomsDir(), (msg, fields) => log("warn", msg, fields));
   // This is deliberately read once at the composition root: every autonomous
   // Castle path receives the same mode and cannot retain a legacy bypass.
   const activationMode = processActivationMode();
@@ -966,6 +969,9 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
         roomsDir: roomsDir(),
         resolveProvider: resolveDreamProvider,
         resolveMemoryStore: resolveAgentMemoryStore,
+        // A reflection lands in the agent's own Hindsight bank only when her room opted in (#664).
+        resolveHindsightBank: resolveAgentHindsightBank,
+        hindsight: { log: (level, msg, fields) => log(level, msg, fields) },
         prompt: LUCID_DREAM_SWEEP_PROMPT,
       });
       log("info", "lucid dream sweep completed", {});
@@ -1002,9 +1008,20 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
     const { AgentSession } = await import("./agents/session");
     const reflectionAgents = await loadReflectionAgents(roomsDir());
     const activationLayer = getOrCreateActivationLayer({ activationMode, roomsDir: roomsDir(), log }) ?? undefined;
+    // Daily budget caps (anima #30): read once at start; no `dailyUsd` anywhere means no guard.
+    const { createBudgetGuard } = await import("./cost/budget");
+    const budgetChatId = Bun.env.ANIMA_BUDGET_NOTIFY_CHAT_ID;
+    const budget = await createBudgetGuard({
+      roomsDir: roomsDir(),
+      log: (level, msg, fields) => log(level, msg, fields ?? {}),
+      notify: telegramGateway && budgetChatId
+        ? async (text) => { await telegramGateway?.sendMessage(budgetChatId, text); }
+        : undefined,
+    });
+    if (budget) log("info", "budget guard enabled", {});
     reflectionScheduler = new ReflectionScheduler();
     reflectionScheduler.start(reflectionAgents, AgentSession, roomsDir(), {
-      activationMode, activationLayer,
+      activationMode, activationLayer, budget,
       sendMessage: (fromAgent, targetAgent, content) => reflectionSend?.(fromAgent, targetAgent, content) ?? Promise.resolve(),
     });
     // start() installs the pulse-anima dispatcher and its interval timer
@@ -1258,8 +1275,26 @@ if (import.meta.main) {
         }
         const { loadMeshJobsConfig, defaultMeshJobsConfigPath: meshJobsConfigPath } = await import("./mesh-jobs/config");
         let jobWorkers = new Set<string>();
+        let budgetDecision: ReturnType<typeof import("./work/budget-mesh").createMeshBudgetDecision> | undefined;
         try {
-          jobWorkers = new Set(loadMeshJobsConfig(meshJobsConfigPath())?.workers.map((worker) => worker.agent) ?? []);
+          const jobs = loadMeshJobsConfig(meshJobsConfigPath());
+          jobWorkers = new Set(jobs?.workers.map((worker) => worker.agent) ?? []);
+          const work = jobs?.work;
+          if (work && (work.budgetOwnerMeshId || work.budgetOrchestratorMeshId)) {
+            const { budgetDecisionPolicy, createMeshBudgetDecision } = await import("./work/budget-mesh");
+            const { WorkStore } = await import("./work/store");
+            const policy = budgetDecisionPolicy({
+              owner: work.budgetOwnerMeshId, orchestrator: work.budgetOrchestratorMeshId,
+              isHosted: (sender) => agentNames.some((agent) => meshPresence.meshId(agent)?.toLowerCase() === sender),
+              isAuthor: (sender, author) => meshPresence.meshId(author)?.toLowerCase() === sender ||
+                (author === work.author ? work.authorMeshId : work.extraAuthors?.find((entry) => entry.agent === author)?.meshId) === sender,
+            });
+            budgetDecision = createMeshBudgetDecision({
+              inbox: work.enqueuer,
+              isAllowedSender: (sender) => sender === work.budgetOwnerMeshId || sender === work.budgetOrchestratorMeshId,
+              openStore: () => WorkStore.open(undefined, { budget: work.budget, budgetDecisionPolicy: policy }),
+            });
+          }
         } catch {
           // The consumer logs a bad config itself and stays off; notices then run as chat.
         }
@@ -1282,6 +1317,7 @@ if (import.meta.main) {
             log,
             // A job notice to an agent the job consumer works as is left to the consumer's claim turn.
             jobWorker: (agentName) => jobWorkers.has(agentName),
+            ...(budgetDecision ? { budgetDecision } : {}),
           }),
         });
         void mainServer.then(() => { inboxes.start(); return meshPresence.start(); }).catch((error) => log("error", "mesh presence failed to start — non-fatal", {
@@ -1332,7 +1368,7 @@ if (import.meta.main) {
     // file exists; each worker works as its agent's mesh ID (rfcclub/anima#103). Never throws.
     const { startMeshJobConsumer } = await import("./mesh-jobs/start");
     const { defaultMeshJobsConfigPath } = await import("./mesh-jobs/config");
-    startMeshJobConsumer({ configPath: defaultMeshJobsConfigPath(), presence: meshJobsPresence, log });
+    startMeshJobConsumer({ configPath: defaultMeshJobsConfigPath(), presence: meshJobsPresence, roomsDir: roomsDir(), log });
   } catch (error) {
     log("error", "server failed to start", {
       stack: error instanceof Error ? error.stack : undefined,

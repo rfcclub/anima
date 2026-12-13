@@ -25,6 +25,8 @@ export interface TurnContext {
   sessionId?: string;
   mode: ProviderRequest["mode"];
   model?: string;
+  /** Reasoning effort asked for this turn; forwarded on every provider query of the turn. */
+  reasoningEffort?: string;
   system?: string;
   cachePrefix?: string;
   staticHash?: string;
@@ -138,6 +140,7 @@ async function* queryTurn(
   const result = context.provider.query({
     agent: context.agentName, sessionId: context.sessionId, mode: context.mode,
     cwd: context.cwd, model: context.model, system: context.system,
+    ...(context.reasoningEffort ? { reasoningEffort: context.reasoningEffort } : {}),
     cachePrefix: context.cachePrefix, staticHash: context.staticHash,
     messages, tools: context.tools.length > 0 ? context.tools : undefined,
     canUseTool: context.guard, signal: context.signal,

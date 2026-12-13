@@ -102,7 +102,38 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     case "status":
       await status();
       return;
+    case "budget":
+      await budgetCommand(rest);
+      return;
     case "work": {
+      if (rest[0] === "orders") {
+        const { parseWorkOrdersArgs, runWorkOrdersCommand, runWorkOrdersMigrateCommand } = await import("./work/order-cli");
+        const { WorkOrderQueue } = await import("./work/order-queue");
+        const cmd = parseWorkOrdersArgs(rest);
+        const queue = WorkOrderQueue.open();
+        try {
+          if (cmd.sub === "migrate") {
+            const { WorkStore } = await import("./work/store");
+            const { spawnGh } = await import("./mesh-jobs/github");
+            const { ghOrderScannerGitHub } = await import("./work/gh-adapter");
+            const store = WorkStore.open();
+            try {
+              process.stdout.write(await runWorkOrdersMigrateCommand({
+                store,
+                queue,
+                github: ghOrderScannerGitHub(spawnGh()),
+              }, cmd));
+            } finally {
+              store.close();
+            }
+          } else {
+            process.stdout.write(runWorkOrdersCommand(queue, cmd));
+          }
+        } finally {
+          queue.close();
+        }
+        return;
+      }
       const { WorkStore } = await import("./work/store");
       const { gitInRecoveryTree } = await import("./work/production");
       if (rest[0] === "retry-revise") {
@@ -120,6 +151,26 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
             store, read: gitInRecoveryTree, github: ghWorkGitHub(gh), issue: ghReader(gh).issue, config,
           }, input);
           process.stdout.write(`Revision retry ${result.inserted ? "requested" : "already requested"}: ${result.key}; the reconciler validates and dispatches it.\n`);
+        } finally {
+          store.close();
+        }
+        return;
+      }
+      if (rest[0] === "budget") {
+        const { parseBudgetArgs, readBudgetReport } = await import("./work/budget-cli");
+        const input = parseBudgetArgs(rest);
+        const store = WorkStore.open();
+        try {
+          const report = readBudgetReport(store, input.agent);
+          for (const budget of report.budgets) {
+            process.stdout.write(`budget ${budget.agent}: ${Math.round(budget.remainingMs / 60_000)}m left of ${Math.round(budget.grantedMs / 60_000)}m (${Math.round(budget.spentMs / 60_000)}m spent, ${Math.round(budget.heldMs / 60_000)}m held)\n`);
+          }
+          for (const request of report.openRequests) {
+            process.stdout.write(`request ${request.requestId} on ${request.workId} by ${request.agent}: ${Math.round(request.requestedMs / 60_000)}m${request.needsPerson ? " (needs a person)" : ""}; done ${request.evidence.done ?? "unstated"}; left ${request.evidence.left ?? "unstated"}; head ${request.evidence.head ?? "unstated"}\n`);
+          }
+          for (const waiting of report.waitingWorks) {
+            process.stdout.write(`waiting ${waiting.workId} (${waiting.agent}): ${waiting.reason}\n`);
+          }
         } finally {
           store.close();
         }
@@ -1081,6 +1132,16 @@ export async function beamCommand(args: ParsedArgs): Promise<void> {
   process.stdout.write(`Beam written for ${agentName} (source=${source})\n`);
 }
 
+/** `anima budget approve <agent> <usd>`: extra budget for the agent's current day (anima #30). */
+async function budgetCommand(rest: string[]): Promise<void> {
+  const [sub, agent, amount] = rest;
+  const usd = Number(amount);
+  if (sub !== "approve" || !agent || !(Number.isFinite(usd) && usd > 0)) usage();
+  const { approveBudget } = await import("./cost/budget");
+  const result = await approveBudget({ agent, usd, roomsDir: Bun.env.ANIMA_ROOMS_DIR ?? join(process.cwd(), "rooms") });
+  process.stdout.write(`${agent}: approved $${usd} more for ${result.day}; today's cap is now $${result.capUsd} ($${result.dailyUsd} configured + $${result.approvedUsd} approved).\n`);
+}
+
 function usage(): never {
   process.stderr.write([
     'Usage:',
@@ -1096,8 +1157,12 @@ function usage(): never {
     '  anima beam <agent> --content "<text>" [--source <source>] [--keywords a,b] [--session <id>]',
     '  anima mode [chatting|programming|image|private|philosophy|creative]',
     '  anima status',
+    '  anima budget approve <agent> <usd>',
     '  anima work recover <workId> --base <full SHA> [--caps key=value ...] [--quarantine <path> ...]',
+    '  anima work budget list [--agent <agent>]',
+    '  Budget decisions use /work-budget in the authenticated Mesh work-loop inbox.',
     '  anima work retry-revise <workId> --job <failed-job-id> --head <full-sha> [--reviewer <login> ...]',
+    '  anima work orders <list|pull|claim|complete|handoff|drop|cleanup|migrate> [options]',
     '  anima seed <agent> <path>',
     '  anima restart [--dev-only]',
   ].join("\n") + "\n");

@@ -83,6 +83,8 @@ export interface WorkCallLink {
   jobId: string;
   claimId: string;
   sessionNo: number;
+  /** Prewalk phase for this provider/compaction call when two-model prewalk is active (#276). */
+  phase?: "walker" | "executor";
 }
 
 export interface ProviderRequest {
@@ -109,6 +111,8 @@ export interface ProviderRequest {
   thinking?: { budget: 'low' | 'medium' | 'high' };
   /** Response effort tier — maps to max_tokens. */
   effort?: 'fast' | 'normal' | 'deep';
+  /** Reasoning effort for models that accept it; sent only when the model entry lists the value. Does not change max_tokens. */
+  reasoningEffort?: string;
   /** Cache key for the static prefix. Set by providers that support cache_control breakpoints (DeepSeek, MiniMax, Anthropic). */
   staticHash?: string;
   /** Optional provider routing key for a shared headless prompt and its granted tool schemas. */
