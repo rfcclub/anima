@@ -31,6 +31,8 @@ export interface OrderExecutionContext {
   feedback?: string;
   branch?: string;
   base?: string;
+  /** GitHub reported that the pull request conflicts with its base. */
+  conflicting?: boolean;
 }
 
 export type OrderSessionOutcome =

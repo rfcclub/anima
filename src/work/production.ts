@@ -491,7 +491,10 @@ export async function createProductionOrderWorker(input: {
           });
         }
         const feedback = [standing, threadText].filter((part) => part.trim()).join("\n\n");
-        return { ...(branch ? { branch } : {}), feedback, base };
+        // Only a hint for the prompt: a failed read must not fail the order.
+        const conflicting = await workGithub.pullRequest(order.repo, order.prNumber)
+          .then((open) => open.mergeable === false, () => false);
+        return { ...(branch ? { branch } : {}), feedback, base, ...(conflicting ? { conflicting } : {}) };
       }
       return { base };
     },
