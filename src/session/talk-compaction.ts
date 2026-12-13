@@ -4,7 +4,8 @@ import { estimateTokens } from "../utils/tokens";
 /**
  * Talk-path compaction trigger. A talk turn compacts when the context before the turn and the context predicted
  * after it both exceed T = 50% of min(W, 256,000): 128,000 for any model whose window is 256K or larger, and half
- * of its own window for a smaller one. A room may replace T through `session.compactThreshold`.
+ * of its own window for a smaller one. W is the room's `session.contextWindow` when it names one. A room may
+ * replace T through `session.compactThreshold`.
  */
 export const TALK_WINDOW_CAP = 256_000;
 /** Assumed window when the room does not name one (256K, so T is 128,000). */
@@ -14,12 +15,6 @@ export const TALK_DEFAULT_REPLY_TOKENS = 500;
 /** How many recent assistant turns the reply estimate averages. */
 export const TALK_REPLY_SAMPLE = 5;
 export const TALK_DECISION_TIMEOUT_MS = 1500;
-
-/**
- * The config loader's default for `session.compactThreshold` (src/config/types.ts). Every room carries it whether
- * or not its config.yaml names one, so a room whose value is this default is treated as not overriding T.
- */
-export const TALK_LEGACY_DEFAULT_OVERRIDE = 60_000;
 
 /** T = 50% of min(window, 256,000); a room's own `session.compactThreshold` replaces it. */
 export function talkCompactThreshold(input: { contextWindow?: number; override?: number }): number {
@@ -152,12 +147,12 @@ export function talkCompactionPlan(input: {
   turns: TurnRecord[];
   summary?: string;
   incomingMessage: string;
+  /** The model's context window, when the room names one (never the response cap, `session.maxTokens`). */
   contextWindow?: number;
+  /** `session.compactThreshold` — only when config.yaml actually named it (see `compactThresholdExplicit`). */
   override?: number;
 }): { threshold: number; preTurnTokens: number; replyEstimateTokens: number; budget: number } {
-  // The loader's default is not an override (see TALK_LEGACY_DEFAULT_OVERRIDE).
-  const override = input.override === TALK_LEGACY_DEFAULT_OVERRIDE ? undefined : input.override;
-  const threshold = talkCompactThreshold({ contextWindow: input.contextWindow, override });
+  const threshold = talkCompactThreshold({ contextWindow: input.contextWindow, override: input.override });
   return {
     threshold,
     preTurnTokens: estimatePreTurnTokens({ summary: input.summary, turns: input.turns }),

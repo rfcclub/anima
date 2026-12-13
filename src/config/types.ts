@@ -72,9 +72,15 @@ export type PolicyEnforceMode = "off" | "warn" | "block";
 export interface SessionConfig {
   defaultMode: PermissionMode;
   autoModeOptIn: boolean;
+  /** Token threshold for castle compaction; the loader's default (60,000) applies when config.yaml omits it. */
   compactThreshold: number;
+  /** True only when config.yaml named `session.compactThreshold`; absent, `compactThreshold` is the default. */
+  compactThresholdExplicit?: boolean;
   idleTimeoutMs?: number;
+  /** Max response tokens — the provider's reply cap, not the context window. */
   maxTokens?: number;
+  /** The model's context window when the room names one; the talk path derives its compaction trigger T from it. */
+  contextWindow?: number;
   /** Token budget for the substrate section of the compiled prompt (default 2000). */
   substrateViewMaxTokens?: number;
 }
@@ -207,6 +213,7 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
   const sessionContext = requireSessionContextArray(boot, "boot.sessionContext");
 
   const autoModeOptIn = readBoolean(session, "session.autoModeOptIn", false);
+  const configThreshold = readNumber(session, "session.compactThreshold");
   const allowedTools = readStringArray(policy, "policy.allowedTools");
   if (autoModeOptIn && allowedTools === undefined) {
     throw new ConfigValidationError("allowedTools required when autoModeOptIn is true");
@@ -231,9 +238,13 @@ export function loadRoomConfig(yamlText: string): RoomConfig {
     session: {
       defaultMode,
       autoModeOptIn,
-      compactThreshold: readNumber(session, "session.compactThreshold") ?? 60000,
+      compactThreshold: configThreshold ?? 60000,
+      // Only a value the room actually named counts as an override of the talk path's window-derived T; the
+      // 60,000 default above is not one, so an explicit 60000 stays distinguishable from an absent key.
+      ...(configThreshold === undefined ? {} : { compactThresholdExplicit: true }),
       idleTimeoutMs: readNumber(session, "session.idleTimeoutMs"),
       maxTokens: readNumber(session, "session.maxTokens"),
+      contextWindow: readNumber(session, "session.contextWindow"),
       substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
     },
     boot: {

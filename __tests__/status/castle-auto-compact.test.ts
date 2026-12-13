@@ -2,16 +2,17 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handleTalk } from "../../src/ui/features/town/api/talk";
+import { handleTalk, agentStream } from "../../src/ui/features/town/api/talk";
 import { handleCompact } from "../../src/ui/features/town/api/lifecycle";
 import { SessionStore } from "../../src/memory/session-store";
 import { __resetSharedNarrativeStore } from "../../src/narrative/shared-store";
 import { COMPACT_IDLE_MS, SUMMARY_ACK, SUMMARY_MARKER, waitForCastleCompactions } from "../../src/session/castle-compaction";
+import { estimateTokens } from "../../src/utils/tokens";
 import { getSharedNarrativeStore } from "../../src/narrative/shared-store";
 import type { Provider, ProviderRequest, ProviderResponse } from "../../src/providers/interface";
 
 // the castle talk path compacts before the turn and pins the summary.
-function makeConfig(name: string, roomsDir: string, branching = false): string {
+function makeConfig(name: string, roomsDir: string, branching = false, compactThreshold = 200000): string {
   return [
     "identity:",
     `  name: ${name}`,
@@ -26,7 +27,7 @@ function makeConfig(name: string, roomsDir: string, branching = false): string {
     "  store: jsonl",
     "session:",
     "  defaultMode: plan",
-    "  compactThreshold: 50",
+    `  compactThreshold: ${compactThreshold}`,
     "provider:",
     "  type: mock",
     "  model: mock-model",
@@ -81,10 +82,10 @@ describe("castle auto-compact", () => {
     rmSync(transcriptsDir, { recursive: true, force: true });
   });
 
-  function room(name: string, branching = false) {
+  function room(name: string, branching = false, compactThreshold = 200000) {
     const dir = join(roomsDir, name);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "config.yaml"), makeConfig(name, roomsDir, branching));
+    writeFileSync(join(dir, "config.yaml"), makeConfig(name, roomsDir, branching, compactThreshold));
     writeFileSync(join(dir, "AGENTS.md"), `# ${name}`);
     writeFileSync(join(dir, "SOUL.md"), `# ${name} soul`);
     writeFileSync(join(dir, "MEMORY.md"), "");
@@ -205,6 +206,60 @@ describe("castle auto-compact", () => {
     expect(brunoCalls.map((c) => c.agent)).toEqual(["bruno"]);
     expect(store.getTurns(ownerSession)).toHaveLength(20);
     expect(store.getSummary(ownerSession)).toBeNull();
+  }, 20_000);
+
+  /** Estimated tokens of the prompt the provider was actually given for one call. */
+  const promptTokens = (call: Recorded) => call.messages.reduce((n, m) => n + estimateTokens(String(m.content)), 0);
+
+  /** A session whose history is far past T, and a provider that records every prompt it is sent. */
+  function seedLong(name: string): { sessionId: string; calls: Recorded[]; provider: Provider } {
+    room(name, false, 20_000);
+    const sessionId = seed(name, 40, 0);
+    for (let i = 0; i < 40; i++) store.appendTurn(sessionId, i % 2 === 0 ? "user" : "assistant", `big${i}:` + "x".repeat(4000));
+    const calls: Recorded[] = [];
+    return { sessionId, calls, provider: recordingProvider(calls) };
+  }
+
+  // T here is 20,000 (compactThreshold above); the point of these two is that the prompt is bounded whether the
+  // compaction is still running or has already failed, not just when it succeeds.
+  test("the single-talk endpoint sends a bounded prompt even when the compactor fails", async () => {
+    const { calls } = seedLong("jade");
+    const failing: Provider = { name: "mock", async query(req: ProviderRequest) {
+      calls.push({ agent: req.agent, messages: structuredClone(req.messages) });
+      if (req.agent === "compactor") throw new Error("compactor down");
+      return { message: { role: "assistant", content: "reply" }, usage: { input_tokens: 1, output_tokens: 1 } };
+    } } as unknown as Provider;
+    await talk("jade", "hello", new Map([["jade", failing]]));
+    await waitForCastleCompactions();
+    expect(promptTokens(calls.find((c) => c.agent !== "compactor")!)).toBeLessThan(20_000);
+  }, 20_000);
+
+  test("the single-talk endpoint sends a bounded prompt while its compaction is still in flight", async () => {
+    const { calls } = seedLong("jade");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const hanging: Provider = { name: "mock", async query(req: ProviderRequest) {
+      calls.push({ agent: req.agent, messages: structuredClone(req.messages) });
+      if (req.agent === "compactor") await gate;
+      return { message: { role: "assistant", content: "SUMMARY OF EARLIER TURNS" }, usage: { input_tokens: 1, output_tokens: 1 } };
+    } } as unknown as Provider;
+    await talk("jade", "hello", new Map([["jade", hanging]]));
+    expect(promptTokens(calls.find((c) => c.agent !== "compactor")!)).toBeLessThan(20_000);
+    release();
+    await waitForCastleCompactions();
+  }, 20_000);
+
+  test("agentStream sends a bounded prompt even when the compactor fails", async () => {
+    const { calls } = seedLong("jade");
+    const failing: Provider = { name: "mock", async query(req: ProviderRequest) {
+      calls.push({ agent: req.agent, messages: structuredClone(req.messages) });
+      if (req.agent === "compactor") throw new Error("compactor down");
+      return { message: { role: "assistant", content: "reply" }, usage: { input_tokens: 1, output_tokens: 1 } };
+    } } as unknown as Provider;
+    const res = await agentStream("jade", "hello", { roomsDir, providers: new Map([["jade", failing]]) });
+    await res.text();
+    await waitForCastleCompactions();
+    expect(promptTokens(calls.find((c) => c.agent !== "compactor")!)).toBeLessThan(20_000);
   }, 20_000);
 
   test("AC-12 a branching room is not compacted", async () => {

@@ -26,26 +26,31 @@ import { createProviderForType, resolveAgentProvider } from "../../../services/p
 import { json } from "../../../utils/http";
 import { compactCastleNow, compactReply, handleRetry, handleSummary, handleReview } from "./lifecycle";
 import type { UIServerDeps } from "../../../types";
-import type { PermissionMode } from "../../../../config/types";
+import type { PermissionMode, SessionConfig } from "../../../../config/types";
 import type { ContextEngine } from "@anima/context-engine";
 import type { Provider, ProviderChunk, ProviderRequest, ProviderMessage, ProviderResponse } from "../../../../providers/interface";
 
 /**
- * The talk path's compaction trigger for one session: T = 50% of min(window, 256,000) (the room's
- * `session.maxTokens` names its window when it has one) and a prior-history budget of T, so a turn whose
- * compaction is skipped or fails still sends a bounded prompt.
+ * The talk path's compaction trigger for one session: T = 50% of min(window, 256,000), where the window is the
+ * room's `session.contextWindow` when it names one (`session.maxTokens` is the response cap, not the window). A
+ * `session.compactThreshold` the room actually wrote replaces T; the loader's 60,000 default does not. The turn
+ * sends prior history within T, so a prompt is bounded even when its compaction is skipped or fails.
  */
 function talkCompaction(sessionStore: SessionStore, input: {
-  sessionId: string; incomingMessage: string; contextWindow?: number; override?: number;
+  sessionId: string; incomingMessage: string; session: SessionConfig;
 }) {
+  const config = input.session;
   return talkCompactionPlan({
     turns: sessionStore.getTurns(input.sessionId),
     summary: sessionStore.getSummary(input.sessionId)?.summary,
     incomingMessage: input.incomingMessage,
-    contextWindow: input.contextWindow,
-    override: input.override,
+    contextWindow: config.contextWindow,
+    override: config.compactThresholdExplicit === true ? config.compactThreshold : undefined,
   });
 }
+
+/** The session config used before an agent is loaded: no window and no override, so T falls back to 128,000. */
+const DEFAULT_TALK_SESSION: SessionConfig = { defaultMode: "plan", autoModeOptIn: false, compactThreshold: 60_000 };
 
 // ── "All" — bounded abeleat sequential turn-taking ──────────────────
 // The room owner's pipeline runs to
@@ -138,7 +143,7 @@ async function runAllBeats(p: AllBeatsParams): Promise<LockedRun> {
       const ownerBranching = p.ownerAgent.config.contextManagement?.mode === "branching";
       const ownerPlan = talkCompaction(p.sessionStore, {
         sessionId: p.ownerSessionId, incomingMessage: p.userMessage,
-        contextWindow: p.ownerAgent.config.session.maxTokens, override: p.ownerAgent.config.session.compactThreshold,
+        session: p.ownerAgent.config.session,
       });
       const ownerHistory = startCastleCompaction({
         store: p.sessionStore, sessionId: p.ownerSessionId, agent: p.ownerId, branching: ownerBranching,
@@ -197,7 +202,7 @@ async function runAllBeats(p: AllBeatsParams): Promise<LockedRun> {
       const guestUseBranching = guestAgent.config.contextManagement?.mode === "branching";
       const guestPlan = talkCompaction(p.sessionStore, {
         sessionId: guestSessionMeta.id, incomingMessage: p.userMessage,
-        contextWindow: guestAgent.config.session.maxTokens, override: guestAgent.config.session.compactThreshold,
+        session: guestAgent.config.session,
       });
       const guestHistory = startCastleCompaction({
         store: p.sessionStore, sessionId: guestSessionMeta.id, agent: p.guestId, branching: guestUseBranching,
@@ -352,7 +357,7 @@ async function runOrderedBeats(p: OrderedBeatsParams): Promise<LockedRun> {
         const useBranching = loaded.agent.config.contextManagement?.mode === "branching";
         const speakerPlan = talkCompaction(p.sessionStore, {
           sessionId: sessionMeta.id, incomingMessage: p.userMessage,
-          contextWindow: loaded.agent.config.session.maxTokens, override: loaded.agent.config.session.compactThreshold,
+          session: loaded.agent.config.session,
         });
         const history = startCastleCompaction({
           store: p.sessionStore, sessionId: sessionMeta.id, agent: speakerId, branching: useBranching,
@@ -648,7 +653,7 @@ export async function handleTalk(
     : undefined;
   // The room's own context window, when it names one: the manager's ratio is never acted on here (the talk
   // trigger decides), but it should not judge a larger model against the 200,000 default.
-  const sessionManager = new SessionManager({ store: sessionStore, onEnd, maxTokens: agent.config.session.maxTokens });
+  const sessionManager = new SessionManager({ store: sessionStore, onEnd, maxTokens: agent.config.session.contextWindow });
   const session = sessionManager.openSession(agentName, "ui");
   let sessionId = session.id;
 
@@ -917,7 +922,7 @@ export async function handleTalk(
   const makeRunStream = (signal: AbortSignal) => {
     const plan = talkCompaction(sessionStore, {
       sessionId, incomingMessage: body.message ?? "",
-      contextWindow: agent?.config.session.maxTokens, override: agent?.config.session.compactThreshold,
+      session: agent?.config.session ?? DEFAULT_TALK_SESSION,
     });
     const history = startCastleCompaction({
       store: sessionStore, sessionId, agent: talkAgent, branching: useBranching,
@@ -1080,13 +1085,13 @@ export async function agentStream(
     : undefined;
   // The room's own context window, when it names one: the manager's ratio is never acted on here (the talk
   // trigger decides), but it should not judge a larger model against the 200,000 default.
-  const sessionManager = new SessionManager({ store: sessionStore, onEnd, maxTokens: agent.config.session.maxTokens });
+  const sessionManager = new SessionManager({ store: sessionStore, onEnd, maxTokens: agent.config.session.contextWindow });
   const session = sessionManager.openSession(agentName, "ui");
   let sessionId = session.id;
   const useBranching = agent.config.contextManagement?.mode === "branching";
   const streamPlan = talkCompaction(sessionStore, {
     sessionId, incomingMessage: userMessage,
-    contextWindow: agent.config.session.maxTokens, override: agent.config.session.compactThreshold,
+    session: agent.config.session,
   });
   const history = startCastleCompaction({
     store: sessionStore, sessionId, agent: agentName, branching: useBranching,

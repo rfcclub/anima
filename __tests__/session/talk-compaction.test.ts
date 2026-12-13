@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { SessionStore, type TurnRecord } from "../../src/memory/session-store";
 import { COMPACTING_TURN_BUDGET, keptTailStart, startCastleCompaction, waitForCastleCompactions } from "../../src/session/castle-compaction";
 import {
-  TALK_LEGACY_DEFAULT_OVERRIDE,
   decideTalkCompaction,
   decideTalkCompactionWithModel,
   estimateReplyTokens,
@@ -42,10 +41,12 @@ test("T is 50% of min(window, 256,000) and a room's own compactThreshold replace
   expect(talkCompactThreshold({ contextWindow: 128_000 })).toBe(64_000);
   // No window configured: W is taken as 256,000.
   expect(talkCompactThreshold({})).toBe(128_000);
-  // A room may override T.
+  // A room may override T, including with the loader's own default value — the caller only passes an override the
+  // room actually configured (`session.compactThresholdExplicit`), so 60,000 is honoured like any other number.
   expect(talkCompactThreshold({ contextWindow: 1_050_000, override: 30_000 })).toBe(30_000);
-  // The loader's own default is not an override (the plan drops it).
-  expect(talkCompactionPlan({ turns: [], incomingMessage: "hi", override: TALK_LEGACY_DEFAULT_OVERRIDE }).threshold).toBe(128_000);
+  expect(talkCompactionPlan({ turns: [], incomingMessage: "hi", override: 60_000 }).threshold).toBe(60_000);
+  // Without an override the window decides, never the response cap.
+  expect(talkCompactionPlan({ turns: [], incomingMessage: "hi", contextWindow: 1_050_000 }).threshold).toBe(128_000);
 });
 
 test("the arithmetic rule compacts only when the pre-turn and the predicted post-turn size both exceed T", () => {
