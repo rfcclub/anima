@@ -1094,7 +1094,7 @@ describe("re-review notices outside the lane", () => {
    */
   function reviewRow(over: Record<string, unknown> = {}) {
     return {
-      id: 1, state: "CHANGES_REQUESTED", commit_id: HEAD0, user: { login: "cleo-gotako[bot]", type: "Bot" },
+      id: 1, state: "APPROVED", commit_id: HEAD0, user: { login: "cleo-gotako[bot]", type: "Bot" },
       html_url: "", submitted_at: "2026-11-01T20:00:00Z", body: "", ...over,
     };
   }
@@ -1137,6 +1137,22 @@ describe("re-review notices outside the lane", () => {
     };
   }
 
+  test("a standing change request gets no notice, because a review job replaces it (rfcclub/anima#953)", async () => {
+    const sent: unknown[] = [];
+    const store = {
+      listWorks: () => [], recordRereviewNotice: () => true, rereviewNoticePending: () => false,
+      rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+    } as never;
+    const mesh = { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never };
+    const run = (config: PipelineConfig) => notifyRereviews({
+      config, work: WORK, store, mesh, gh: ghOf([reviewRow({ state: "CHANGES_REQUESTED" })]), notify: async (input) => { sent.push(input); }, log: () => {},
+    });
+    expect(await run(CONFIG)).toBe(0);
+    expect(sent).toHaveLength(0);
+    // Assignee mode queues jobs for assigned pull requests only, so the notice still goes out there.
+    expect(await run({ ...CONFIG, dispatchMode: "assignee" })).toBe(1);
+  });
+
   test("a reviewer with a standing review on an earlier head is told once, and only them", async () => {
     const sent: Array<{ target: string; text: string }> = [];
     const delivered = new Set<string>();
@@ -1161,7 +1177,7 @@ describe("re-review notices outside the lane", () => {
     expect(sent[0]!.target).toBe("cleo-anima-cab0dbd4@host-1");
     expect(sent[0]!.text).toContain("rfcclub/anima#230");
     expect(sent[0]!.text).toContain(HEAD);
-    expect(sent[0]!.text).toContain("you asked for changes");
+    expect(sent[0]!.text).toContain("you approved");
     // HEAD0 only exists in the fixture's snake_case `commit_id`: seeing it here proves `ghWorkGitHub` translated
     // the review into `ReviewInfo` instead of the notice path reading the raw GitHub row.
     expect(sent[0]!.text).toContain(HEAD0);
@@ -1401,6 +1417,74 @@ describe("pull request review dispatch", () => {
       author: { login: "rfcclub" }, ...over,
     };
   }
+  const TWO: MeshJobsWorkConfig = {
+    ...WORK,
+    reviewers: [...WORK.reviewers, { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" }],
+  };
+  const standing = (over: Record<string, unknown> = {}) => ({
+    id: 1, state: "CHANGES_REQUESTED", commit_id: "e".repeat(40), user: { login: "cleo-gotako[bot]", type: "Bot" },
+    html_url: "", submitted_at: "2026-11-01T20:00:00Z", body: "", ...over,
+  });
+  const ghWithReviews = (reviews: unknown[]) => async (args: string[]) =>
+    args[0] === "api" ? reviews.map((review) => JSON.stringify(review)).join("\n") : JSON.stringify([pr(230)]);
+  const sinkJobs = (enqueued: Array<Record<string, any>>) => ({
+    enqueue: async (input: Record<string, unknown>) => { enqueued.push(input); return { id: "job-r", state: "queued", createdAt: Date.now() } as never; },
+  });
+
+  test("a reviewer whose change request stands on an earlier head gets its own review job (rfcclub/anima#953)", async () => {
+    const enqueued: Array<Record<string, any>> = [];
+    const count = await dispatchPrReviews({
+      config: CONFIG, work: TWO, store: { listWorks: () => [] },
+      mesh: sinkJobs(enqueued),
+      gh: ghWithReviews([standing()]),
+      log: () => {},
+    });
+    expect(count).toBe(1);
+    expect(enqueued).toHaveLength(2);
+    expect(enqueued[0]).toMatchObject({
+      slots: 1, eligible: ["cleo-anima-cab0dbd4@host-1"],
+      target: { repo: "rfcclub/anima", kind: "pr", number: 230, headSha: HEAD },
+      idempotencyKey: `review:rfcclub/anima#230@${HEAD}:rereview:cleo-anima-cab0dbd4@host-1`,
+    });
+    expect(enqueued[1]).toMatchObject({ slots: 1, idempotencyKey: `review:rfcclub/anima#230@${HEAD}` });
+    expect(enqueued[1]!.excluded).toContain("cleo-anima-cab0dbd4@host-1");
+  });
+
+  test("an earlier approval, or a change request on the current head, adds no extra job", async () => {
+    for (const review of [standing({ state: "APPROVED" }), standing({ commit_id: HEAD })]) {
+      const enqueued: Array<Record<string, any>> = [];
+      await dispatchPrReviews({
+        config: CONFIG, work: TWO, store: { listWorks: () => [] },
+        mesh: sinkJobs(enqueued), gh: ghWithReviews([review]), log: () => {},
+      });
+      expect(enqueued).toHaveLength(1);
+      expect(enqueued[0]).toMatchObject({ slots: 2, idempotencyKey: `review:rfcclub/anima#230@${HEAD}` });
+      expect(enqueued[0]!.excluded).not.toContain("cleo-anima-cab0dbd4@host-1");
+    }
+  });
+
+  test("an unreadable review list, or a failed targeted job, still leaves the reviewer in the general job", async () => {
+    for (const failure of ["reviews", "enqueue"]) {
+      const enqueued: Array<Record<string, any>> = [];
+      await dispatchPrReviews({
+        config: CONFIG, work: TWO, store: { listWorks: () => [] },
+        mesh: {
+          enqueue: async (input: Record<string, any>) => {
+            if (failure === "enqueue" && input.slots === 1 && input.eligible.length === 1) throw new Error("gateway down");
+            enqueued.push(input);
+            return { id: "job-r", state: "queued", createdAt: Date.now() } as never;
+          },
+        },
+        gh: failure === "reviews"
+          ? async (args: string[]) => { if (args[0] === "api") throw new Error("gh down"); return JSON.stringify([pr(230)]); }
+          : ghWithReviews([standing()]),
+        log: () => {},
+      });
+      expect(enqueued).toHaveLength(1);
+      expect(enqueued[0]).toMatchObject({ slots: 2 });
+      expect(enqueued[0]!.excluded).not.toContain("cleo-anima-cab0dbd4@host-1");
+    }
+  });
 
   test("enqueues one review job per open non-draft PR for the independent reviewers", async () => {
     const enqueued: Array<Record<string, any>> = [];
