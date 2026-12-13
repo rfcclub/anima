@@ -7,6 +7,8 @@ import { TurnRunner, type TurnContext } from "./turn-runner";
 import { bootstrapTurnMemory } from "./turn-memory-bootstrap";
 import { assembleTurnMessages, assembleTurnPrompt } from "./turn-prompt-assembler";
 import { buildTurnToolset, type McpManagerLike } from "./turn-toolset-builder";
+import { resolveSkillSessionFromConfig } from "./skill-tool";
+import type { SkillSessionManager } from "../skills";
 export { PRIOR_HISTORY_TOKEN_BUDGET } from "./turn-prompt-assembler";
 import type { LoadedAgent } from "./loader";
 import type { PermissionMode } from "../config/types";
@@ -93,6 +95,8 @@ export interface RunAgentSessionOptions {
   continuityDbPath?: string;
   /** Opt-in remote runtime client. The ANIMA surface never receives the authority or raw store. */
   identityRuntime?: IdentityRuntimeJoinClient;
+  /** Optional Agent Skills session manager (persists activated skills across turns and compaction). */
+  skillSession?: SkillSessionManager;
 }
 
 export interface AgentSessionResult {
@@ -112,6 +116,7 @@ interface PreparedTurnContext {
   mcpManager: McpManagerLike | undefined;
   autoGuard: AutoGuard | undefined;
   tools: Array<ProviderToolDefinition | ProviderTool>;
+  skillSession?: SkillSessionManager;
   /** Phase 0 (`continuity-ports`): present only when `continuity.incarnationPort` is on. */
   manifest?: ProjectionManifest;
   leaseId?: string;
@@ -163,6 +168,7 @@ export class AgentSession {
   private readonly webChatClient?: WebChatClient;
   private readonly mcpManagerFactory: (configs: McpServerConfig[]) => McpManagerLike;
   private readonly log: (level: "info" | "error", msg: string, fields?: LogFields) => void;
+  private readonly skillSessions = new Map<string, SkillSessionManager>();
   private sessionEvents: JsonlEvent[] = [];
 
   constructor(options: AgentSessionOptions) {
@@ -310,7 +316,9 @@ export class AgentSession {
       ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       system: ctx.system, cachePrefix: ctx.staticPrefix, staticHash: ctx.staticHash,
       signal: options.signal, memoryStore: ctx.memoryStore, contextEngine: options.contextEngine,
-      webChatClient: this.webChatClient, guard: ctx.autoGuard?.handler, mcpManager: ctx.mcpManager,
+      webChatClient: this.webChatClient,
+      ...(ctx.skillSession ? { skillSession: ctx.skillSession } : {}),
+      guard: ctx.autoGuard?.handler, mcpManager: ctx.mcpManager,
       limits: { maxIterations: MAX_TOOL_ITERATIONS },
       onEvent: (event) => {
         if (event.type !== "tool-result" || event.blocked) return;
@@ -493,8 +501,28 @@ export class AgentSession {
       }),
     ) : undefined;
     const memoryStore = runtimeEnabled ? undefined : guardMemoryStore(options.memoryStore, guardEntry);
+    let skillSession = options.skillSession;
+    if (!skillSession && options.agent.config.skills?.enabled === true) {
+      skillSession = this.skillSessions.get(sessionId);
+      if (!skillSession) {
+        const resolved = await resolveSkillSessionFromConfig(options.agent.config.skills);
+        if (resolved) {
+          for (const warning of resolved.warnings) {
+            this.log("info", "agent skill warning", { agent: options.agent.name, sessionId, ...warning });
+          }
+          for (const collision of resolved.collisions) {
+            this.log("info", "agent skill collision", { agent: options.agent.name, sessionId, ...collision });
+          }
+          skillSession = resolved.session;
+          this.skillSessions.set(sessionId, skillSession);
+        }
+      }
+    }
+    if (skillSession) {
+      await skillSession.activateFromUserText(options.message);
+    }
     const { system, staticPrefix, staticHash, substrateView } = await assembleTurnPrompt(options, {
-      mode, sessionId, recentEvents, runtimeEnabled, incarnationPortEnabled, memory, memoryStore,
+      mode, sessionId, recentEvents, runtimeEnabled, incarnationPortEnabled, memory, memoryStore, skillSession,
     }, hooks);
     const messages = assembleTurnMessages(options, this.log);
 
@@ -530,8 +558,8 @@ export class AgentSession {
       mode,
       body: options.message,
     });
-    const toolset = await buildTurnToolset(options, this.mcpManagerFactory);
-    return { sessionId, mode, system, staticPrefix, staticHash, messages, memoryStore, adapter, autoGuard, ...toolset, manifest, leaseId };
+    const toolset = await buildTurnToolset(options, this.mcpManagerFactory, skillSession);
+    return { sessionId, mode, system, staticPrefix, staticHash, messages, memoryStore, adapter, autoGuard, ...toolset, skillSession, manifest, leaseId };
   }
 
   private async initializeTurn(options: RunAgentSessionOptions): Promise<{ mode: PermissionMode; sessionId: string }> {
