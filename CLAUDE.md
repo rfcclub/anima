@@ -92,7 +92,8 @@ This repository is public. Everything committed, and every issue, pull request a
 - English only. No personal data: names, emails, chat identifiers, hostnames, absolute paths of a real user, provider endpoints or account names, keys or tokens.
 - Commit with a GitHub noreply address only.
 - Evidence logs, receipts, handoffs, run state and transcripts stay on the machine and are gitignored.
-- Before pushing, run `bun scripts/publish-guard.ts . --public --history` and fix every error.
+- Before pushing, run `bun scripts/publish-guard.ts . --public --since origin/master` and fix every error. The Publish guard workflow runs the same scan on every pushed branch; a red run blocks the pull request.
+- The full `--public --history` scan is not a per-push step: it is slow and loads the machine. Run it only before making a repository public, a release or package publish, or a history rewrite, each of which also needs an explicit order from the owner.
 - If you are unsure whether something may be published, ask before publishing it.
 
 ## Merge standard
