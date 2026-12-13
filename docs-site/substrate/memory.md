@@ -40,10 +40,17 @@ With `memory.crossSessionBootstrap: true`, the loader calls the adapter's `boots
 
 | Agent | Store |
 |-------|-------|
-| `abel` | `AbelMemBunAdapter` |
+| An agent whose room config sets `memory.dedicatedStore` | `DedicatedEpisodicStore` on the configured backend database — its only episodic store, no per-agent `memory.db` |
 | `bruno` | `BrunoEntityAdapter` |
 | Others with `memory.type: shared` or `memory.crossSessionBootstrap: true` | `AnimaEntityStore` at `~/.anima/agents/<agent>/memory.db` |
 | Others | None |
+
+An agent with a dedicated backend keeps one episodic memory shared by every
+harness that reads it. Nothing is written to or read from its per-agent
+`memory.db`: a failed backend write is reported as a `MemoryWriteError` rather
+than redirected. Semantic recall depends on the backend carrying an
+`embeddings` table; without one, recall is keyword-only and the tools report
+`recall_mode: keyword-only`.
 
 This is the store behind `remember`/`recall` memory tools, end-of-session summaries and lucid dream notes. Writes are limited to the active cartridges' `memory.write_scopes`. See [Memory Contract](../api/memory-contract.md).
 

@@ -1,0 +1,33 @@
+scenarios:
+  - scenario: stable-identity-with-replaceable-versioned-keys-ac-1-authorized-enrollment-only
+    test: __tests__/identity-runtime/agent-identity.test.ts
+    assertion: '[AC-1] enrolls the first key of a new stable identity under a trusted anchor'
+    status: passing
+  - scenario: stable-identity-with-replaceable-versioned-keys-ac-2-rotation-preserves-identity
+    test: __tests__/identity-runtime/agent-identity.test.ts
+    assertion: '[AC-2] rotation keeps the stable identity and the old key valid through the overlap'
+    status: passing
+  - scenario: stable-identity-with-replaceable-versioned-keys-ac-2-rotation-is-atomic-idempotent-and-concurrency-safe
+    test: __tests__/identity-runtime/agent-identity.test.ts
+    assertion: '[AC-2] a rotation interrupted by a crash leaves no half-written key and is retryable'
+    status: passing
+  - scenario: stable-identity-with-replaceable-versioned-keys-ac-3-revocation-and-expiry
+    test: __tests__/identity-runtime/agent-identity.test.ts
+    assertion: '[AC-3] a revoked key never grants new authority, and revocation survives restart'
+    status: passing
+  - scenario: stable-identity-with-replaceable-versioned-keys-ac-3-no-substitution-no-cross-agent-authority-fail-closed
+    test: __tests__/identity-runtime/agent-identity.test.ts
+    assertion: '[AC-3] no cross-agent substitution, unknown key, or authority while trust is unavailable'
+    status: passing
+  - scenario: stable-identity-with-replaceable-versioned-keys-ac-5-compromise-recovery-needs-independent-authorization
+    test: __tests__/identity-runtime/agent-identity.test.ts
+    assertion: '[AC-5] recovery needs an independent trusted anchor and revokes the compromised key atomically'
+    status: passing
+  - scenario: stable-identity-with-replaceable-versioned-keys-ac-5-historical-evidence-is-separate-from-current-authority
+    test: __tests__/identity-runtime/agent-identity.test.ts
+    assertion: '[AC-5] post-compromise signatures are refused as evidence while earlier ones stay historical evidence'
+    status: passing
+  - scenario: stable-identity-with-replaceable-versioned-keys-ac-6-continuity-backup-and-no-secrets
+    test: __tests__/identity-runtime/agent-identity.test.ts
+    assertion: '[AC-6] identity and memory continuity across rotation, host migration and compromise recovery'
+    status: passing
