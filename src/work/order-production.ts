@@ -5,6 +5,7 @@
  * read adapters), bounded handoff prompt formatting, and non-overlapping worker ticks.
  */
 
+import { dirname } from "node:path";
 import type { WorkOrder, WorkOrderQueue } from "./order-queue";
 import {
   runNextWorkOrder,
@@ -14,6 +15,8 @@ import {
 } from "./order-runner";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
 import type { OrderWorkspace } from "./order-workspace";
+import { defaultDenyReadRoots, WORK_COMMIT_IDENTITY } from "./sandbox";
+import { treeGit } from "./workspace";
 import { HANDOFF_MAX_CHARS } from "./work-order";
 
 /** Default worker polling cadence (30 seconds) when `work.orderMode === "active"`. */
@@ -25,32 +28,14 @@ export type OrderGitRunner = (
   args: string[],
 ) => { ok: boolean; out: string; err: string };
 
-const NEUTRAL_GIT = [
-  "-c", "core.hooksPath=/dev/null",
-  "-c", "core.fsmonitor=false",
-  "-c", "protocol.ext.allow=never",
-];
-
+/**
+ * The order's tree and its Git configuration belong to the author, so the host runs git there only inside the same
+ * write sandbox as the author's tools (see `treeGit`). The commit identity is the work lane's.
+ */
 function defaultGitRunner(cwd: string, home: string, args: string[]): { ok: boolean; out: string; err: string } {
-  const proc = Bun.spawnSync(["git", ...NEUTRAL_GIT, ...args], {
-    cwd,
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      HOME: home,
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_AUTHOR_NAME: "ANIMA Host Checkpoint",
-      GIT_AUTHOR_EMAIL: "host@anima.local",
-      GIT_COMMITTER_NAME: "ANIMA Host Checkpoint",
-      GIT_COMMITTER_EMAIL: "host@anima.local",
-    },
-  });
-  return {
-    ok: proc.exitCode === 0,
-    out: proc.stdout.toString().trim(),
-    err: proc.stderr.toString().trim(),
-  };
+  return treeGit(dirname(cwd), home, [
+    "-c", `user.name=${WORK_COMMIT_IDENTITY.name}`, "-c", `user.email=${WORK_COMMIT_IDENTITY.email}`, ...args,
+  ], defaultDenyReadRoots());
 }
 
 /**
@@ -150,6 +135,15 @@ export function createOrderDoneVerifier(deps: {
       if (order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
       }
+      if (fb.unresolvedComments > 0) {
+        return {
+          ok: false,
+          reason: `PR #${order.prNumber} still has ${fb.unresolvedComments} unresolved review thread(s); reply to each one and resolve it`,
+        };
+      }
+      if (fb.conflicting === true) {
+        return { ok: false, reason: `PR #${order.prNumber} still conflicts with its base; merge or rebase the base and push` };
+      }
       return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
     }
 
@@ -182,8 +176,14 @@ export function buildPullOrderPrompt(
   if (order.kind === "resolve-review") {
     // The order exists because the pull request cannot merge as it stands: answering a review is only one cause.
     lines.push(
-      "Goal: leave this pull request mergeable. Fix and resolve every unresolved review thread, and if it conflicts with the base branch, rebase or merge the base and resolve the conflict. Push the result as a new head.",
+      "Goal: leave this pull request mergeable. Fix every unresolved review thread, push, then list them with publish review_threads, reply to each with review_reply and close it with review_resolve. If it conflicts with the base branch, merge the base into it and resolve the conflict (do not rebase: a force push is refused). Push the result as a new head.",
     );
+    if (context.conflicting) {
+      const base = context.base ?? "master";
+      lines.push(
+        `This pull request currently conflicts with ${base}. \`origin/${base}\` in this tree was refreshed for this order: run \`git merge origin/${base}\`, resolve every conflict, commit and push. The order is not done while the conflict remains.`,
+      );
+    }
   }
   if (order.handoffNote && order.handoffNote.length <= HANDOFF_MAX_CHARS) {
     const safe = JSON.stringify({ text: order.handoffNote, trust: "untrusted" })
