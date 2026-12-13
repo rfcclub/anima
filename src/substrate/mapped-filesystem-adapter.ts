@@ -896,13 +896,26 @@ function evidenceReference(entry: AgentMemoryEntry): string | undefined {
 }
 
 /**
+ * Collapse embedded CR/LF to single spaces before a value is rendered.
+ *
+ * A rendered record is one physical line carrying one citation. Content, id,
+ * kind, date or provenance reference that kept its line breaks would emit extra
+ * physical lines with no citation of their own, so stored text could pass for
+ * more records than the cap allows, or for instructions outside the block's
+ * "reference data" framing.
+ */
+function singleLine(value: string): string {
+  return value.replace(/[\r\n]+/g, " ");
+}
+
+/**
  * Render selected records as one bounded markdown block. Each line keeps the
  * record's id, kind and date (plus its provenance reference when it has one) so
  * the compiled view can show where it came from. The header marks the block as
- * reference data. The character budget is a hard cap: a record whose text does
- * not fit is truncated after its citation is reserved, and a record whose
- * citation cannot fit is dropped whole so no line ever appears without its
- * provenance.
+ * reference data. Every interpolated value is collapsed to a single line, and
+ * the character budget is a hard cap: a record whose text does not fit is
+ * truncated after its citation is reserved, and a record whose citation cannot
+ * fit is dropped whole so no line ever appears without its provenance.
  */
 function renderMemoryRecords(
   entries: AgentMemoryEntry[],
@@ -914,13 +927,15 @@ function renderMemoryRecords(
   let used = MEMORY_BLOCK_HEADER.length;
   for (const entry of entries) {
     const reference = evidenceReference(entry);
-    const citation = `(id: ${entry.id}, ${entry.createdAt}${reference ? `, ref: ${reference}` : ""})`;
     const kind = entryKind(entry);
-    const prefix = `- [${kind}] `;
+    // Provenance keeps the record's own values; only the rendered line is
+    // flattened.
+    const citation = `(id: ${singleLine(entry.id)}, ${singleLine(entry.createdAt)}${reference ? `, ref: ${singleLine(reference)}` : ""})`;
+    const prefix = `- [${singleLine(kind)}] `;
     // Every appended line costs exactly one separator: the newline before it.
     const separator = 1;
     const available = maxChars - used - separator;
-    const text = entry.content.trim();
+    const text = singleLine(entry.content).trim();
     const full = `${prefix}${text} ${citation}`;
     const dated: Omit<MemoryRecordProvenance, "reference"> = {
       id: entry.id,
