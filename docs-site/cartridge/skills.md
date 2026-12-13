@@ -104,7 +104,11 @@ whatever an eval says, and an `on-demand` rule is reported and inlined. Identity
 rules belong in `rules`, not in an on-demand guide.
 
 An `on-demand` guide that passes replaces its body with a single catalog line (`- <name>: <description>`)
-in the expanded cartridge. The body is loaded only when the agent activates it.
+in the expanded cartridge, under a short header that tells the agent to call `activate_skill` with the
+skill's name to load the body. A turn only offers that tool — and only serves the catalog line — when it
+has a way to answer the activation; the session adds `activate_skill` to the turn's tool set exactly when
+a line was served, so a body can never be withheld from a prompt that cannot load it. The body is loaded
+when the agent activates it and returned as the tool result.
 
 ## Isolation
 

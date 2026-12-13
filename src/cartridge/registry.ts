@@ -14,10 +14,20 @@ import { CARTRIDGE_KINDS } from "./types";
 import type { CartridgeMemoryPolicy, CartridgeKind, RetrievalPolicy } from "./types";
 import { estimateTokens } from "../utils/tokens";
 import { declineMessage, evalAllowsOnDemand, readSkillEval } from "../skills/eval-store";
-import type { SkillCatalogBuilder } from "../skills/activation";
+import { ACTIVATE_TOOL, type SkillCatalogBuilder } from "../skills/activation";
 export { estimateTokens };
 
 export type CartridgeScope = "shared" | "agent" | "pluggable" | "dynamic";
+
+/**
+ * Text placed once before the first catalog line served in a turn. A catalog line is
+ * only useful if the agent is told what it is and which tool loads the body: without
+ * this header the body sits behind a list nothing tells the model how to resolve.
+ */
+const SKILL_CATALOG_HEADER =
+  "## On-demand skills\n\n" +
+  "These skills are loaded on demand: only the name and description are shown. " +
+  `Call the \`${ACTIVATE_TOOL}\` tool with the skill's name from this list to load its body, then follow it.`;
 
 /** How a declared skill enters the prompt: inlined always, or as a catalog entry once an eval passes. */
 export type SkillActivationMode = "inline" | "on-demand";
@@ -152,12 +162,19 @@ export class CartridgeRegistry {
 
     const parts: string[] = [];
 
-    // Guides (generation-time content)
+    // Guides (generation-time content). The first served catalog line is preceded
+    // by a header that says how to load a body: a bare `- name: description` list
+    // leaves the agent no instruction to call the activation tool (#685 review).
     const guideNames = entry.guides ?? [];
+    let catalogHeaderAdded = false;
     for (const skillName of guideNames) {
       const part = await this.skillPart(entry, skillName, "guide", options);
       if (part) {
-        parts.push(part);
+        if (part.onDemand && !catalogHeaderAdded) {
+          catalogHeaderAdded = true;
+          parts.push(SKILL_CATALOG_HEADER);
+        }
+        parts.push(part.text);
       } else {
         console.warn(`[cartridge] ${entry.name}: guide "${skillName}" not found — skipped`);
       }
@@ -181,7 +198,7 @@ export class CartridgeRegistry {
       for (const skillName of entry.rules) {
         const part = await this.skillPart(entry, skillName, "rule", options);
         if (part) {
-          parts.push(part);
+          parts.push(part.text);
         } else {
           console.warn(`[cartridge] ${entry.name}: rule "${skillName}" not found — skipped`);
         }
@@ -199,8 +216,9 @@ export class CartridgeRegistry {
 
   /**
    * One declared skill as prompt text: its body, or a catalog line when the
-   * declaration is `on-demand` and the gate allows it. `null` means the skill
-   * file was not found. A rule is never served on-demand — review-time knowledge
+   * declaration is `on-demand` and the gate allows it. `onDemand` tells the
+   * expansion to emit the catalog header once. `null` means the skill file was
+   * not found. A rule is never served on-demand — review-time knowledge
    * (safety and publication rules) must stay in the prompt whatever an eval says.
    */
   private async skillPart(
@@ -208,29 +226,29 @@ export class CartridgeRegistry {
     skillName: string,
     role: "guide" | "rule",
     options: ExpandOptions,
-  ): Promise<string | null> {
+  ): Promise<{ text: string; onDemand: boolean } | null> {
     const found = await this.resolveSkill(skillName);
     if (!found) return null;
     const declared = entry.skillActivation?.[skillName] ?? "inline";
-    if (declared !== "on-demand") return found.body;
+    if (declared !== "on-demand") return { text: found.body, onDemand: false };
     if (role === "rule") {
       console.warn(declineMessage(skillName, "a rule is always inlined"));
-      return found.body;
+      return { text: found.body, onDemand: false };
     }
     if (!options.catalog) {
       console.warn(declineMessage(skillName, "the turn offers no activation tool"));
-      return found.body;
+      return { text: found.body, onDemand: false };
     }
     const stored = await readSkillEval(found.path);
     const decision = evalAllowsOnDemand(stored, options.model, found.description, options.provider);
     if (!decision.allowed) {
       console.warn(declineMessage(skillName, decision.reason ?? "no passing stored eval"));
-      return found.body;
+      return { text: found.body, onDemand: false };
     }
     // The catalog line and the activation it answers carry the skill's own name, not
     // the declaration key: a directory skill may declare no frontmatter name.
     options.catalog.add({ name: found.name, description: found.description, body: found.body });
-    return `- ${found.name}: ${found.description}`;
+    return { text: `- ${found.name}: ${found.description}`, onDemand: true };
   }
 
   /**

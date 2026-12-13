@@ -204,8 +204,10 @@ describe("the real session wiring offers activation for a served line", () => {
   test("an on-demand skill the turn can activate becomes a catalog line and its body is returned", async () => {
     const { requests, system } = await runSession(true);
 
-    // The prompt carries the catalog line, not the body.
+    // The prompt carries the catalog line and a header saying how to load it, not the body.
     expect(system).toContain(`recall-history: ${DESCRIPTION}`);
+    expect(system).toContain("On-demand skills");
+    expect(system).toContain(ACTIVATE_TOOL);
     expect(system).not.toContain(BODY);
     // The provider was offered the tool, called it, and the body came back.
     const tools = (requests[0]!.tools ?? []).map((tool) => ("name" in tool ? tool.name : tool.name));

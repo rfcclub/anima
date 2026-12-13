@@ -105,6 +105,25 @@ describe("on-demand takes effect only with a passing stored eval", () => {
     expect(warnings).toEqual([]);
   });
 
+  test("a served catalog line is preceded by a header that names the activation tool", async () => {
+    const { root, registry } = await setup("", "guides:\n  - name: recall-history\n    activation: on-demand\n");
+    await storeResult(root, "model-a", true);
+    const { text } = await expand(registry, "model-a");
+
+    // A bare `- name: description` list tells the agent nothing; the header says
+    // which tool loads the body, so on-demand is reachable rather than inert.
+    expect(text).toMatch(/loaded on demand/i);
+    expect(text).toContain("activate_skill");
+  });
+
+  test("an inlined skill gets no catalog header", async () => {
+    const { registry } = await setup("", "guides: [recall-history]\n");
+    const { text } = await expand(registry, "model-a");
+
+    expect(text).not.toContain("activate_skill");
+    expect(text).not.toMatch(/loaded on demand/i);
+  });
+
   test("a stored eval for another model does not carry over", async () => {
     const { root, registry } = await setup("", "guides:\n  - name: recall-history\n    activation: on-demand\n");
     await storeResult(root, "model-b", true);
