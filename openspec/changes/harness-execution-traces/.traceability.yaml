@@ -143,3 +143,11 @@ scenarios:
     test: __tests__/work/execution-trace.test.ts
     assertion: 'collecting a trace from the existing work instrumentation > a step recorded for another work session is counted, not dropped silently'
     status: passing
+  - scenario: redaction-by-default-and-bounded-storage-an-invalid-sink-bound-falls-back-to-the-default
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'execution trace: bounded storage > an invalid sink bound falls back to the default instead of switching the bound off'
+    status: passing
+  - scenario: evidence-backed-diagnostic-classifier-only-a-failed-provider-call-can-name-a-runtime-fault
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'failure attribution: one fake-provider fixture per class > a successful provider call is not a runtime fault, even when its message starts with "worker"'
+    status: passing

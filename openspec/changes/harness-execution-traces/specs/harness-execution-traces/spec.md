@@ -78,6 +78,10 @@ The trace SHALL redact secrets, identity and private memory by default and SHALL
 - **WHEN** traces are held in a bounded sink
 - **THEN** it keeps at most a fixed number of traces per work (newest wins) and a fixed number of works, and it names the works it holds
 
+#### Scenario: An invalid sink bound falls back to the default
+- **WHEN** a sink is given a bound that is not a finite positive integer (`NaN`, `Infinity`, `0` or a fraction)
+- **THEN** it falls back to the default bound rather than passing the value through, so eviction can never be switched off
+
 ### Requirement: Evidence-backed diagnostic classifier
 A diagnostic classifier SHALL attribute a failed trace to exactly one of provider/quota, tool/policy, context overflow, loop, premature completion, runtime fault or unknown, SHALL cite evidence event references with a reason, SHALL report a confidence, and SHALL NOT blame the model by default.
 
@@ -96,6 +100,10 @@ A diagnostic classifier SHALL attribute a failed trace to exactly one of provide
 #### Scenario: The runtime-fault matcher is anchored
 - **WHEN** an ordinary provider message merely contains the word "worker"
 - **THEN** it is not classified as a runtime fault
+
+#### Scenario: Only a failed provider call can name a runtime fault
+- **WHEN** a provider call succeeded and its message happens to start with an anchored fault word
+- **THEN** the outcome guard stops it being classified as a runtime fault, while the same message on a failed call still is one
 
 #### Scenario: No evidence means unknown
 - **WHEN** a failed trace carries no evidence for any class
