@@ -4,11 +4,11 @@
   "concern": "verification",
   "module": {
     "path": "src/harness-evolution/candidates/pre-stop-verify.ts",
-    "digest": "sha256:9a0089163d5bd87ea7431d8ddeba0fcca0ef278a2f91bc6d3fd0c23e8102ac09"
+    "digest": "sha256:16951360837895208af62f02c7d1abb6da7ca5cb5b6d856b86246cc3b3226099"
   },
   "baseline": {
     "version": "harness-baseline-1",
-    "digest": "sha256:9b7b516c25352ab9d8b9eaff67b17ced63299dedf90c7673c2e093a55f47f298"
+    "digest": "sha256:c66211e04984c56eaf1f15c2ec4185151fc540698307259126191e4f499e38ec"
   },
   "modelProfile": {
     "provider": "fake-provider",

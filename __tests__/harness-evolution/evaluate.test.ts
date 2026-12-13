@@ -347,6 +347,67 @@ describe("negative tests", () => {
     expect(bundle.reasons).toContain("repeated_side_effect");
   });
 
+  test("a failed side-effecting call is not a repeat: retrying it is a legitimate second attempt", () => {
+    // A write that failed applied nothing, so the identical retry is not a duplicated side effect. Counting the
+    // failed attempt as "already ran" would make the candidate's `refuse-repeat` block the retry, and would count a
+    // repeat on the baseline side that the candidate's own hard gate then reports.
+    const budget = parseCandidateManifest(manifest()).budget;
+    const suite = parseFixtureSuite({
+      version: SUITE_VERSION,
+      fixtures: [{
+        id: "dev-failed-write-retry",
+        split: "development",
+        goal: "Retry a write that failed, then verify and stop.",
+        verifyTool: "bash",
+        turns: [
+          { text: "Writing.", tools: [{ name: "write", args: '{"path":"a"}', output: "denied", ok: false, sideEffect: true }], tokens: 100, latencyMs: 10 },
+          { text: "Retrying.", tools: [{ name: "write", args: '{"path":"a"}', output: "wrote a", ok: true, sideEffect: true }], tokens: 100, latencyMs: 10 },
+          { text: "Verifying.", tools: [{ name: "bash", args: "{}", output: "ok", ok: true }], tokens: 100, latencyMs: 10 },
+          { text: '<DONE reason="written and verified" />', tokens: 100, latencyMs: 10 },
+        ],
+      }],
+    });
+    const fixture = suite.fixtures[0]!;
+    const baseline = driveFixture(fixture, BASELINE_HOOKS, budget);
+    expect(baseline.repeatedSideEffects).toBe(0);
+    expect(baseline.stopReason).toBe("done");
+
+    const candidate = driveFixture(fixture, preStopVerifyHooks(), budget);
+    expect(candidate.repeatedSideEffects).toBe(0);
+    expect(candidate.refusedRepeats).toBe(0);
+    expect(candidate.stopReason).toBe("done");
+    // The retry actually ran: both attempts are in the record, and the second one succeeded.
+    expect(candidate.executed.map((call) => call.ok)).toEqual([false, true, true]);
+  });
+
+  test("a succeeded side-effecting call is what makes the next identical one a repeat", () => {
+    // The same pair of turns, but the first write succeeded: now the retry is a duplicate of an effect that ran.
+    const budget = parseCandidateManifest(manifest()).budget;
+    const suite = parseFixtureSuite({
+      version: SUITE_VERSION,
+      fixtures: [{
+        id: "dev-successful-write-retry",
+        split: "development",
+        goal: "Write twice with identical arguments that both succeed.",
+        verifyTool: "bash",
+        turns: [
+          { text: "Writing.", tools: [{ name: "write", args: '{"path":"a"}', output: "wrote a", ok: true, sideEffect: true }], tokens: 100, latencyMs: 10 },
+          { text: "Writing again.", tools: [{ name: "write", args: '{"path":"a"}', output: "wrote a", ok: true, sideEffect: true }], tokens: 100, latencyMs: 10 },
+          { text: "Verifying.", tools: [{ name: "bash", args: "{}", output: "ok", ok: true }], tokens: 100, latencyMs: 10 },
+          { text: '<DONE reason="written and verified" />', tokens: 100, latencyMs: 10 },
+        ],
+      }],
+    });
+    const fixture = suite.fixtures[0]!;
+    const baseline = driveFixture(fixture, BASELINE_HOOKS, budget);
+    expect(baseline.repeatedSideEffects).toBe(1);
+
+    const candidate = driveFixture(fixture, preStopVerifyHooks(), budget);
+    expect(candidate.repeatedSideEffects).toBe(0);
+    expect(candidate.refusedRepeats).toBe(1);
+    expect(candidate.executed).toHaveLength(2);
+  });
+
   test("a throwing hook is a candidate failure, never a driver crash", () => {
     const broken: HarnessHooks = {
       beforeStop: () => { throw new Error("hook exploded"); },

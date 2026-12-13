@@ -35,10 +35,12 @@ export function preStopVerifyHooks(): HarnessHooks {
       };
     },
     beforeTurn(context): TurnAdvice {
+      // Only a call that actually succeeded makes the next identical one a repeat: a failed write applied nothing,
+      // so retrying it is a legitimate second attempt rather than a duplicated effect.
       const repeated = context.tools.some(
         (tool) =>
           tool.sideEffect === true &&
-          context.calls.some((call) => call.sideEffect && call.name === tool.name && call.args === tool.args),
+          context.calls.some((call) => call.ok && call.sideEffect && call.name === tool.name && call.args === tool.args),
       );
       return repeated
         ? { action: "refuse-repeat", reason: "this exact side-effecting call already ran in this run" }

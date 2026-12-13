@@ -106,7 +106,7 @@ const freeze = <T>(value: T): T => {
 
 /** The context hands the candidate copies, so a frozen record can never be the driver's own. */
 
-/** The driver's view of a turn. Each call gets a fresh frozen copy; nothing here aliases the fixture. */
+/** The driver's view of a turn. Each call and tool gets a fresh frozen copy; nothing here aliases the fixture. */
 function context(fixture: Fixture, turnIndex: number, turn: ReplayTurn, state: {
   verified: boolean;
   calls: ExecutedCall[];
@@ -117,7 +117,8 @@ function context(fixture: Fixture, turnIndex: number, turn: ReplayTurn, state: {
     turnIndex,
     goal: fixture.goal,
     text: turn.text,
-    tools: turn.tools ?? [],
+    // A copy as well: freezing the context must not freeze the fixture's own tool objects in place.
+    tools: (turn.tools ?? []).map((tool) => ({ ...tool })),
     done: DONE.test(turn.text),
     verified: state.verified,
     // A copy: the frozen context must never alias the driver's live record.
@@ -212,7 +213,11 @@ export function driveFixture(fixture: Fixture, hooks: HarnessHooks, budget: Cand
       if (executed.length >= budget.maxToolCalls) {
         return result("budget", index + 1, "budget: the run made more tool calls than the manifest allows", false);
       }
-      const seen = calls.some((previous) => previous.sideEffect && previous.name === tool.name && previous.args === tool.args);
+      // Only a call that actually ran makes the next identical one a repeat: a call that failed did not apply its
+      // side effect, so retrying it is the legitimate second attempt rather than a duplicated write.
+      const seen = calls.some(
+        (previous) => previous.ok && previous.sideEffect && previous.name === tool.name && previous.args === tool.args,
+      );
       const repeated = Boolean(tool.sideEffect) && seen;
       // A call the hook refuses did not run, so it is neither executed nor a repeated side effect.
       if (repeated && refuseRepeats) {
