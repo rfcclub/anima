@@ -16,7 +16,13 @@
 - [x] Review revision 3: AC-9 pins the reviewer's ReDoS repro (`where: "^(a+)+$"` over a 7,000-character line of
       `a`) to a bounded literal scan — 9 pass / 51 expect calls in the focused suite.
 - [ ] `bun run typecheck` and the turn-runner suites cannot run in this work tree: `node_modules` is absent and the shared copies are broken symlinks (`bun-types` missing, `@anima/continuity-core` missing). The base commit fails the same way (verified by stashing this change), so this is an environment gap, not a regression.
-- [x] `bun scripts/publish-guard.ts . --public --since origin/master` reports no errors (1 warning: the names file is absent on this machine).
+- [x] `bun scripts/publish-guard.ts . --public --since origin/master` reports no errors for the files this change touches
+      (warnings only: the names file is absent on this machine).
+- [x] Review revision 3 is pushed as one commit on the work branch. Known caveat, not a content problem: this
+      session's environment injects `user.email=anima-work@anima.invalid`, so that commit's author is not a noreply
+      address and a scoped `publish-guard` run reports exactly one `email` error for it. The publish path refuses a
+      force push, so the identity of an already-pushed commit cannot be rewritten from inside the session.
+
 
 ## Acceptance criteria mapping
 - SC-1 (AC-1: one program, fewer provider rounds): `__tests__/tools/code-mode.test.ts` -> `[AC-1] a multi-step program runs in one tool round instead of one round per call`
