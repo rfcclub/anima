@@ -9,7 +9,7 @@ import {
 import type { JsonlGardenEventStore } from "./event-store";
 import type { GardenEvent, GardenEventType } from "./events";
 import type { GardenHub, WorkTask } from "./hub";
-import { runProgrammingLoop, type CommandResult } from "./programming-loop";
+import { runProgrammingLoop, type CommandResult, type ProgrammingLoopResult } from "./programming-loop";
 
 export interface ColonyBudget {
   dailyTokens: number;
@@ -122,7 +122,7 @@ export class TickEngine {
 
       const decision = await this.recordDecision(audit, agent.agentId, agent.instanceId, task, options);
 
-      let result: Awaited<ReturnType<TickEngine["dispatch"]>>;
+      let result: ProgrammingLoopResult;
       try {
         result = await this.dispatch(agent.agentId, agent.instanceId, task);
         if (result.status === "DONE") {
@@ -158,7 +158,7 @@ export class TickEngine {
     return report;
   }
 
-  private async dispatch(agentId: string, instanceId: string, task: WorkTask) {
+  private async dispatch(agentId: string, instanceId: string, task: WorkTask): Promise<ProgrammingLoopResult> {
     return runProgrammingLoop({
       goal: task.goal,
       agentId,
