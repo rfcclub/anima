@@ -23,26 +23,38 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return proto === null || proto === Object.prototype;
 }
 
-function canonicalStringify(value: unknown): string | null {
-  if (Array.isArray(value)) {
-    const parts: string[] = [];
-    for (let i = 0; i < value.length; i++) {
-      const c = canonicalStringify(value[i]);
-      if (c === null) return null;
-      parts.push(c);
+/** Bound on nesting so a pathological document cannot exhaust the stack. */
+const CANONICAL_MAX_DEPTH = 64;
+
+function canonicalStringify(value: unknown, ancestors: Set<object> = new Set(), depth = 0): string | null {
+  if (depth > CANONICAL_MAX_DEPTH) return null;
+  if (Array.isArray(value) || isPlainObject(value)) {
+    // A cycle has no finite JSON spelling; reject it instead of recursing forever.
+    if (ancestors.has(value)) return null;
+    ancestors.add(value);
+    try {
+      if (Array.isArray(value)) {
+        const parts: string[] = [];
+        for (let i = 0; i < value.length; i++) {
+          const c = canonicalStringify(value[i], ancestors, depth + 1);
+          if (c === null) return null;
+          parts.push(c);
+        }
+        return '[' + parts.join(',') + ']';
+      }
+      const parts: string[] = [];
+      for (const key of Object.keys(value).sort()) {
+        // Reject non-ASCII member names: JSON allows both literal and escaped spellings.
+        if (!/^[\x20-\x7e]*$/.test(key)) return null;
+        const c = canonicalStringify(value[key], ancestors, depth + 1);
+        if (c === null) return null;
+        parts.push(JSON.stringify(key) + ':' + c);
+      }
+      return '{' + parts.join(',') + '}';
+    } finally {
+      // Only the current path is tracked: the same object may appear twice in a DAG.
+      ancestors.delete(value);
     }
-    return '[' + parts.join(',') + ']';
-  }
-  if (isPlainObject(value)) {
-    const parts: string[] = [];
-    for (const key of Object.keys(value).sort()) {
-      // Reject non-ASCII member names: JSON allows both literal and escaped spellings.
-      if (!/^[\x20-\x7e]*$/.test(key)) return null;
-      const c = canonicalStringify(value[key]);
-      if (c === null) return null;
-      parts.push(JSON.stringify(key) + ':' + c);
-    }
-    return '{' + parts.join(',') + '}';
   }
   if (typeof value === 'string') {
     // Reject non-ASCII: JSON allows both a literal code point and a \uXXXX escape,
@@ -62,9 +74,19 @@ function canonicalStringify(value: unknown): string | null {
   return null;
 }
 
-/** Canonical JSON, or null when the value has more than one JSON spelling. */
+/**
+ * Canonical JSON, or null when the value has more than one JSON spelling.
+ *
+ * Never throws: cycles, excessive nesting and accessors that throw are all
+ * "no single spelling" and therefore return null. A caller that cannot produce
+ * canonical bytes refuses rather than crashing.
+ */
 export function canonicalizeJson(value: unknown): string | null {
-  return canonicalStringify(value);
+  try {
+    return canonicalStringify(value);
+  } catch {
+    return null;
+  }
 }
 
 /* ------------------------------------------------------------------ */

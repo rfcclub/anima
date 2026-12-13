@@ -83,6 +83,37 @@ describe('SE-1 deterministic canonicalization', () => {
     verified(inspect(encoded));
     expect(JSON.parse(encoded).payload).toEqual(payload);
   });
+  test('cyclic payloads return null instead of throwing', () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic['o'] = cyclic;
+    expect(canonicalizeJson(cyclic)).toBeNull();
+    expect(signEnvelope(input({ payload: cyclic }) as never, pair.privateKey)).toBeNull();
+
+    const cyclicArray: unknown[] = [1];
+    cyclicArray.push(cyclicArray);
+    expect(canonicalizeJson(cyclicArray)).toBeNull();
+    expect(() => signEnvelope(input({ payload: cyclicArray }) as never, pair.privateKey)).not.toThrow();
+
+    // A cycle below the top level is equally unbounded.
+    expect(canonicalizeJson({ a: { b: [cyclic] } })).toBeNull();
+  });
+  test('excessive nesting and throwing accessors return null instead of crashing', () => {
+    let deep: unknown = 1;
+    for (let i = 0; i < 200; i++) deep = { a: deep };
+    expect(canonicalizeJson(deep)).toBeNull();
+    expect(() => signEnvelope(input({ payload: deep }) as never, pair.privateKey)).not.toThrow();
+
+    const hostile = Object.defineProperty({ a: 1 }, 'b', {
+      enumerable: true, get() { throw new Error('no getters'); },
+    });
+    expect(canonicalizeJson(hostile)).toBeNull();
+  });
+  test('a repeated (non-cyclic) value is still canonical, not mistaken for a cycle', () => {
+    const shared = { x: 1 };
+    expect(canonicalizeJson({ a: shared, b: shared })).toBe('{"a":{"x":1},"b":{"x":1}}');
+    const encoded = signed({ payload: { a: shared, b: shared } });
+    verified(inspect(encoded));
+  });
   test('integer-like member names in the envelope fields are refused', () => {
     // A member named "2" cannot be an envelope field, so the shape check refuses it
     // after canonicalization rather than accepting whichever order JSON produced.

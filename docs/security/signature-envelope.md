@@ -53,10 +53,14 @@ The wire form is canonical JSON with exactly these fields:
 - ASCII-only strings (a non-ASCII code point has both a literal and a
   `\uXXXX` spelling);
 - plain and null-prototype objects only, no class instances, no `Date`, no
-  `Map`, no getters, no `undefined` array holes.
+  `Map`, no getters, no `undefined` array holes;
+- acyclic only, and nested no deeper than 64 levels (a cycle has no finite
+  JSON spelling; the bound keeps a pathological document off the stack).
 
-Anything else returns `null` and is refused rather than normalized. A signer
-that cannot produce a canonical envelope returns `null` instead of throwing.
+Anything else returns `null` and is refused rather than normalized.
+`canonicalizeJson` never throws: cycles, excessive nesting and accessors that
+throw are all "no single spelling", and a signer that cannot produce a
+canonical envelope returns `null` instead of crashing (SE-1).
 
 The reader compares the wire bytes against the *same* bounded encoder the
 writer used, so a supported payload cannot be signed in one member order and
