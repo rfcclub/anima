@@ -1094,7 +1094,7 @@ describe("re-review notices outside the lane", () => {
    */
   function reviewRow(over: Record<string, unknown> = {}) {
     return {
-      id: 1, state: "CHANGES_REQUESTED", commit_id: HEAD0, user: { login: "cleo-gotako[bot]", type: "Bot" },
+      id: 1, state: "APPROVED", commit_id: HEAD0, user: { login: "cleo-gotako[bot]", type: "Bot" },
       html_url: "", submitted_at: "2026-11-01T20:00:00Z", body: "", ...over,
     };
   }
@@ -1137,6 +1137,22 @@ describe("re-review notices outside the lane", () => {
     };
   }
 
+  test("a standing change request gets no notice, because a review job replaces it (rfcclub/anima#953)", async () => {
+    const sent: unknown[] = [];
+    const store = {
+      listWorks: () => [], recordRereviewNotice: () => true, rereviewNoticePending: () => false,
+      rereviewNoticeSent: () => false, markRereviewNoticeSent: () => {},
+    } as never;
+    const mesh = { enqueue: async () => ({ id: "job-x", state: "queued", createdAt: Date.now() }) as never };
+    const run = (config: PipelineConfig) => notifyRereviews({
+      config, work: WORK, store, mesh, gh: ghOf([reviewRow({ state: "CHANGES_REQUESTED" })]), notify: async (input) => { sent.push(input); }, log: () => {},
+    });
+    expect(await run(CONFIG)).toBe(0);
+    expect(sent).toHaveLength(0);
+    // Assignee mode queues jobs for assigned pull requests only, so the notice still goes out there.
+    expect(await run({ ...CONFIG, dispatchMode: "assignee" })).toBe(1);
+  });
+
   test("a reviewer with a standing review on an earlier head is told once, and only them", async () => {
     const sent: Array<{ target: string; text: string }> = [];
     const delivered = new Set<string>();
@@ -1161,7 +1177,7 @@ describe("re-review notices outside the lane", () => {
     expect(sent[0]!.target).toBe("cleo-anima-cab0dbd4@host-1");
     expect(sent[0]!.text).toContain("rfcclub/anima#230");
     expect(sent[0]!.text).toContain(HEAD);
-    expect(sent[0]!.text).toContain("you asked for changes");
+    expect(sent[0]!.text).toContain("you approved");
     // HEAD0 only exists in the fixture's snake_case `commit_id`: seeing it here proves `ghWorkGitHub` translated
     // the review into `ReviewInfo` instead of the notice path reading the raw GitHub row.
     expect(sent[0]!.text).toContain(HEAD0);

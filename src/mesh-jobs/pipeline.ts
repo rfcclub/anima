@@ -1198,6 +1198,8 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
         told += (await notifyStandingReviewers({
           store: deps.store as Pick<WorkStore, "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent">,
           github, reviewers: work.reviewers, notify, log,
+          // In assignee mode only assigned pull requests get jobs, so there the notice still has to go out.
+          changeRequestsHaveJobs: config.dispatchMode !== "assignee",
           pr: {
             repo, number: pr.number, url: `https://github.com/${repo}/pull/${pr.number}`,
             head: pr.headRefOid!, authorActor,
