@@ -5,15 +5,15 @@
 
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { WorkOrder, WorkOrderQueue, WorkOrderState } from "./order-queue";
+import type { WorkOrder, WorkOrderLane, WorkOrderQueue, WorkOrderState } from "./order-queue";
 import { migrateBlockedWorksToOrders, type MigrateBlockedWorksResult, type OrderMigrationGitHub } from "./order-migration";
 import { cleanupFinishedOrderWorktrees } from "./order-workspace";
 import type { WorkStore } from "./store";
 
 export type WorkOrdersCommand =
-  | { sub: "list"; agent?: string; state?: WorkOrderState; repo?: string; json: boolean }
-  | { sub: "pull"; agent: string; json: boolean }
-  | { sub: "claim"; orderId: string; agent: string; json: boolean }
+  | { sub: "list"; agent?: string; state?: WorkOrderState; repo?: string; lane?: WorkOrderLane; json: boolean }
+  | { sub: "pull"; agent: string; lane?: WorkOrderLane; json: boolean }
+  | { sub: "claim"; orderId: string; agent: string; lane?: WorkOrderLane; json: boolean }
   | { sub: "complete"; orderId: string; agent: string; prNumber?: number; prHead?: string; json: boolean }
   | { sub: "handoff"; orderId: string; agent: string; note: string; maxDepth?: number; json: boolean }
   | { sub: "drop"; orderId: string; note?: string; json: boolean }
@@ -23,9 +23,9 @@ export type WorkOrdersCommand =
 
 const USAGE = [
   "usage: anima work orders <subcommand> [options]",
-  "  list [--agent <id>] [--state open|claimed|done|dropped] [--repo <owner/repo>] [--json]",
-  "  pull --agent <id> [--json]",
-  "  claim <orderId> --agent <id> [--json]",
+  "  list [--agent <id>] [--state open|claimed|done|dropped] [--repo <owner/repo>] [--lane work|review] [--json]",
+  "  pull --agent <id> [--lane work|review] [--json]   (no --lane means the work lane)",
+  "  claim <orderId> --agent <id> [--lane work|review] [--json]",
   "  complete <orderId> --agent <id> [--pr <number>] [--head <sha>] [--json]",
   "  handoff <orderId> --agent <id> --note <text> [--max-depth <n>] [--json]",
   "  drop <orderId> [--note <text>] [--json]",
@@ -51,6 +51,7 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
   let agent: string | undefined;
   let state: WorkOrderState | undefined;
   let repo: string | undefined;
+  let lane: WorkOrderLane | undefined;
   let prNumber: number | undefined;
   let prHead: string | undefined;
   let note: string | undefined;
@@ -92,6 +93,13 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
     } else if (token === "--repo") {
       repo = takeValue(args, i, token);
       i += 1;
+    } else if (token === "--lane") {
+      const raw = takeValue(args, i, token);
+      if (raw !== "work" && raw !== "review") {
+        throw new Error(`invalid lane "${raw}" (expected work|review)`);
+      }
+      lane = raw;
+      i += 1;
     } else if (token === "--pr") {
       const n = Number(takeValue(args, i, token));
       if (!Number.isSafeInteger(n) || n < 1) throw new Error("--pr must be a positive integer");
@@ -113,13 +121,13 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
   switch (sub) {
     case "list":
       if (positional.length > 0) throw new Error(USAGE);
-      return { sub, agent, state, repo, json };
+      return { sub, agent, state, repo, lane, json };
     case "pull":
-      if (positional.length > 0 || !agent) throw new Error("usage: anima work orders pull --agent <id> [--json]");
-      return { sub, agent, json };
+      if (positional.length > 0 || !agent) throw new Error("usage: anima work orders pull --agent <id> [--lane work|review] [--json]");
+      return { sub, agent, lane, json };
     case "claim":
-      if (positional.length !== 1 || !agent) throw new Error("usage: anima work orders claim <orderId> --agent <id> [--json]");
-      return { sub, orderId: positional[0]!, agent, json };
+      if (positional.length !== 1 || !agent) throw new Error("usage: anima work orders claim <orderId> --agent <id> [--lane work|review] [--json]");
+      return { sub, orderId: positional[0]!, agent, lane, json };
     case "complete":
       if (positional.length !== 1 || !agent) {
         throw new Error("usage: anima work orders complete <orderId> --agent <id> [--pr <number>] [--head <sha>] [--json]");
@@ -163,17 +171,19 @@ export function runWorkOrdersCommand(queue: WorkOrderQueue, cmd: WorkOrdersComma
         ...(cmd.agent !== undefined ? { assignee: cmd.agent } : {}),
         ...(cmd.state !== undefined ? { state: cmd.state } : {}),
         ...(cmd.repo !== undefined ? { repo: cmd.repo } : {}),
+        ...(cmd.lane !== undefined ? { lane: cmd.lane } : {}),
       });
       if (cmd.json) return JSON.stringify({ orders }, null, 2) + "\n";
       return orders.length === 0 ? "No work orders.\n" : orders.map(formatOrder).join("\n") + "\n";
     }
     case "pull": {
-      const order = queue.pullAndClaim(cmd.agent);
+      const lane = cmd.lane ?? "work";
+      const order = queue.pullAndClaim(cmd.agent, lane);
       if (cmd.json) return JSON.stringify({ order }, null, 2) + "\n";
-      return order ? `${formatOrder(order)}\n` : `No open work orders for ${cmd.agent}.\n`;
+      return order ? `${formatOrder(order)}\n` : `No open ${lane}-lane orders for ${cmd.agent}.\n`;
     }
     case "claim": {
-      const res = queue.claim(cmd.orderId, cmd.agent);
+      const res = queue.claim(cmd.orderId, cmd.agent, cmd.lane);
       if (!res.ok) throw new Error(`claim refused (${res.reason}): ${cmd.orderId}`);
       return cmd.json ? JSON.stringify(res, null, 2) + "\n" : `${formatOrder(res.order)}\n`;
     }
@@ -218,7 +228,11 @@ export function runWorkOrdersCommand(queue: WorkOrderQueue, cmd: WorkOrdersComma
     case "stats": {
       const s = queue.stats();
       if (cmd.json) return JSON.stringify(s, null, 2) + "\n";
-      return `orders: total=${s.total} open=${s.counts.open} claimed=${s.counts.claimed} done=${s.counts.done} dropped=${s.counts.dropped} reclaims=${s.reclaimsTotal} maxDepth=${s.maxHandoffDepth} oldestActive=${s.oldestActiveAt ?? "none"}\n`;
+      const laneLine = (name: "work" | "review") => {
+        const l = s.lanes[name];
+        return `  ${name}: total=${l.total} open=${l.counts.open} claimed=${l.counts.claimed} done=${l.counts.done} dropped=${l.counts.dropped} oldestActive=${l.oldestActiveAt ?? "none"}\n`;
+      };
+      return `orders: total=${s.total} open=${s.counts.open} claimed=${s.counts.claimed} done=${s.counts.done} dropped=${s.counts.dropped} reclaims=${s.reclaimsTotal} maxDepth=${s.maxHandoffDepth} oldestActive=${s.oldestActiveAt ?? "none"}\n${laneLine("work")}${laneLine("review")}`;
     }
     case "migrate":
       throw new Error("migrate requires async execution via runWorkOrdersMigrateCommand");

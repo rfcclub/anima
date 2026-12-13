@@ -202,6 +202,11 @@ export interface StartWorkOrderWorkerTickOptions {
   baseBranch?: string;
   maxHandoffDepth?: number;
   intervalMs?: number;
+  /**
+   * How many agents may run an order at the same time (#935). Default 1, the old sequential behavior; a value
+   * below 1 or not a number is treated as 1. An agent never runs two orders at once.
+   */
+  concurrency?: number;
   runOnStart?: boolean;
   resolveContext?: RunNextWorkOrderDeps["resolveContext"];
   runSession: RunNextWorkOrderDeps["runSession"];
@@ -211,54 +216,69 @@ export interface StartWorkOrderWorkerTickOptions {
 }
 
 /**
- * Starts a non-overlapping worker poll loop for configured author agents and returns
- * an async stop function awaiting any in-flight tick.
+ * Starts the worker poll loop for the configured author agents and returns an async stop function that waits for
+ * every order still running. Up to `concurrency` agents run an order at the same time, each agent at most one; a slot
+ * freed by a finished order is refilled at once instead of waiting for the next interval (#935). With the default
+ * concurrency of 1 the loop is sequential, as before.
  */
 export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOptions): () => Promise<void> {
   const intervalMs = Math.max(100, options.intervalMs ?? ORDER_WORKER_TICK_MS);
-  const agents = options.agents.map((a) => a.trim()).filter(Boolean);
-  let inFlight: Promise<void> | null = null;
+  const agents = [...new Set(options.agents.map((a) => a.trim()).filter(Boolean))];
+  const requested = Math.floor(Number(options.concurrency ?? 1));
+  const concurrency = Number.isFinite(requested) && requested >= 1 ? requested : 1;
+  const running = new Map<string, Promise<void>>();
   let stopped = false;
+  let cursor = 0;
 
-  const runOnce = (): Promise<void> => {
-    if (inFlight || stopped || agents.length === 0) return inFlight ?? Promise.resolve();
-    const task = (async () => {
+  const startAgent = (agent: string): void => {
+    const run = (async (): Promise<boolean> => {
       try {
-        for (const agent of agents) {
-          if (stopped) break;
-          await runNextWorkOrder({
-            agent,
-            queue: options.queue,
-            workRootBase: options.workRootBase,
-            resolveRepoSource: options.resolveRepoSource,
-            ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
-            ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
-            ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
-            runSession: options.runSession,
-            ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
-            ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
-            ...(options.log ? { log: options.log } : {}),
-          });
-        }
+        const res = await runNextWorkOrder({
+          agent,
+          queue: options.queue,
+          workRootBase: options.workRootBase,
+          resolveRepoSource: options.resolveRepoSource,
+          ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
+          ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
+          ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
+          runSession: options.runSession,
+          ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
+          ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
+          ...(options.log ? { log: options.log } : {}),
+        });
+        return res.status !== "empty";
       } catch (error) {
         if (!stopped) {
           options.log?.("error", "work order worker tick failed", {
+            agent,
             error: error instanceof Error ? error.message : String(error),
           });
         }
-      } finally {
-        inFlight = null;
+        return true;
       }
-    })();
-    inFlight = task;
-    return task;
+    })().then((didWork) => {
+      running.delete(agent);
+      // Only a finished order refills slots: an agent that found nothing must not be polled again in a tight loop.
+      if (didWork && !stopped) fill();
+    });
+    running.set(agent, run);
   };
 
-  if (options.runOnStart) void runOnce();
-  const timer = setInterval(() => { void runOnce(); }, intervalMs);
+  const fill = (): void => {
+    if (stopped || agents.length === 0) return;
+    const first = cursor;
+    cursor = (cursor + 1) % agents.length;
+    for (let i = 0; i < agents.length && running.size < concurrency; i++) {
+      const agent = agents[(first + i) % agents.length]!;
+      if (!running.has(agent)) startAgent(agent);
+    }
+  };
+
+  if (options.runOnStart) fill();
+  const timer = setInterval(fill, intervalMs);
   return async () => {
     stopped = true;
     clearInterval(timer);
-    if (inFlight) await inFlight;
+    while (running.size > 0) await Promise.all([...running.values()]);
   };
 }
