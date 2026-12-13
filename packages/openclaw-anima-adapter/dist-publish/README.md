@@ -38,4 +38,14 @@ rather than `npm run build`: the staging folder has no `tsconfig.json` and no
 source, and the build belongs to the workspace package.
 
 `bun pm pack` in either staging folder is the dry run — it runs the same
-`prepack` guard and writes the tarball without contacting a registry.
+`prepack` guard and writes the tarball without contacting a registry
+(`bun publish --dry-run` is not a substitute: it still asks for registry
+authentication before it exits).
+
+Both staging manifests carry the guard, so a forgotten copy fails there too;
+`__tests__/repository-hygiene.test.ts` packs each folder with and without a
+`dist/` to keep that honest.
+
+Prerequisites for the release: Bun on the publishing host (`bun --version`
+matching `.bun-version`) and npm credentials for the `@anima` scope
+(`bunx npm login`, or an `NPM_CONFIG_TOKEN` in the environment).

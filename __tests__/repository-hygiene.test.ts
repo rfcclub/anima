@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -105,6 +105,11 @@ test("RH-8: the foreign-manager matcher catches chained and bare commands", () =
     "env-assignment": "bun test; env CI=1 pnpm run build",
     "exec-prefix": "bun run prepare || exec yarn build",
     "variable-prefix": "bun test && NODE_ENV=production npm run build",
+    // blame: wrapper *arguments* must not hide the foreign manager behind them.
+    "env-unset": "env -u FOO npm run build",
+    "sudo-user": "sudo -u root yarn build",
+    "env-argument-chained": "bun run prepare && env -u FOO npm run build",
+    "sudo-argument-chained": "bun run prepare || sudo -u root yarn build",
   };
   expect(foreignScripts(foreign)).toEqual(Object.keys(foreign));
   const bunOnly = {
@@ -116,31 +121,37 @@ test("RH-8: the foreign-manager matcher catches chained and bare commands", () =
   };
   expect(foreignScripts(bunOnly)).toEqual([]);
 });
-test("RH-9: the staging payload packs through its Bun lifecycle without a registry upload", () => {
-  const staging = resolve(root, "packages/openclaw-anima-adapter/dist-publish/@anima/openclaw-adapter");
-  const pack = (withDist: boolean) => {
+test("RH-9: both staging payloads pack through their Bun lifecycle without a registry upload", () => {
+  const stagingRoot = resolve(root, "packages/openclaw-anima-adapter/dist-publish/@anima");
+  const pack = (pkg: string, withDist: boolean) => {
     const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hygiene-pack-"));
-    cpSync(staging, dir, { recursive: true });
+    // The staging folders are tracked as manifests only; a copied dist/ is a
+    // local release artefact that may be sitting in the working tree after a
+    // release. Copy just the manifest, so the unbuilt case is unbuilt by
+    // construction instead of depending on the checkout's current state.
+    cpSync(join(stagingRoot, pkg, "package.json"), join(dir, "package.json"));
     if (withDist) {
       mkdirSync(join(dir, "dist"), { recursive: true });
       writeFileSync(join(dir, "dist/index.js"), "export {};\n");
     }
     const packed = Bun.spawnSync(["bun", "pm", "pack"], { cwd: dir, env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(dir, ".cache") } });
     const output = packed.stdout.toString() + packed.stderr.toString();
-    const archive = existsSync(join(dir, "anima-openclaw-adapter-0.1.0.tgz"));
+    const archive = readdirSync(dir).some(entry => entry.endsWith(".tgz"));
     rmSync(dir, { recursive: true, force: true });
     return { exitCode: packed.exitCode, output, archive };
   };
-  // blame: a pre-built dist/ copied into the staging folder is what makes the payload publishable.
-  const built = pack(true);
-  expect(built.exitCode).toBe(0);
-  expect(built.archive).toBe(true);
-  expect(built.output).toContain("dist/index.js");
-  // blame: the same lifecycle refuses to pack a staging folder without the built dist/.
-  const unbuilt = pack(false);
-  expect(unbuilt.exitCode).not.toBe(0);
-  expect(unbuilt.archive).toBe(false);
-  expect(unbuilt.output).toContain('script "prepack" exited with code 1');
+  for (const pkg of ["context-engine", "openclaw-adapter"]) {
+    // blame: a pre-built dist/ copied into a staging folder is what makes the payload publishable.
+    const built = pack(pkg, true);
+    expect(built.exitCode).toBe(0);
+    expect(built.archive).toBe(true);
+    expect(built.output).toContain("dist/index.js");
+    // blame: the same lifecycle refuses to pack a staging folder without the built dist/.
+    const unbuilt = pack(pkg, false);
+    expect(unbuilt.exitCode).not.toBe(0);
+    expect(unbuilt.archive).toBe(false);
+    expect(unbuilt.output).toContain('script "prepack" exited with code 1');
+  }
 });
 test("RH-11: the documented staging copy is repeatable and leaves no stale or nested dist", () => {
   const doc = readFileSync(resolve(root, "packages/openclaw-anima-adapter/dist-publish/README.md"), "utf8");
@@ -188,11 +199,57 @@ test("RH-11: the documented staging copy is repeatable and leaves no stale or ne
 test("RH-10: the staging folder documents its pre-built release prerequisite", () => {
   const dir = "packages/openclaw-anima-adapter/dist-publish";
   const doc = readFileSync(resolve(root, dir, "README.md"), "utf8");
+  expect(doc).toMatch(/bun run --cwd packages\/context-engine build/);
   expect(doc).toMatch(/bun run --cwd packages\/openclaw-anima-adapter build/);
   expect(doc).toMatch(/bun publish/);
   expect(doc).toMatch(/dry run/);
-  const manifest = JSON.parse(readFileSync(resolve(root, dir, "@anima/openclaw-adapter/package.json"), "utf8"));
-  expect(manifest.private).toBeUndefined();
-  expect(manifest.scripts.build).toBeUndefined();
-  expect(manifest.scripts.prepack).toContain("dist/index.js");
+  // blame: every staged payload must carry the guard, not just the adapter:
+  // an unguarded context-engine staging folder packs an empty tarball.
+  for (const name of ["context-engine", "openclaw-adapter"]) {
+    const manifest = JSON.parse(readFileSync(resolve(root, dir, "@anima", name, "package.json"), "utf8"));
+    expect(manifest.private).toBeUndefined();
+    expect(manifest.scripts.build).toBeUndefined();
+    expect(manifest.scripts.prepack).toContain("dist/index.js");
+  }
+});
+test("RH-12: the packed staging payloads install together with no registry contact", () => {
+  // blame: the staging manifests are hand-maintained, and the adapter depends
+  // on its sibling through `file:../context-engine`. Packing alone proves the
+  // lifecycle runs; installing the two tarballs into a scratch consumer proves
+  // the sibling dependency resolves from the published shape.
+  const stagingRoot = resolve(root, "packages/openclaw-anima-adapter/dist-publish/@anima");
+  const scratch = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hygiene-install-"));
+  try {
+    const tarballs: string[] = [];
+    for (const pkg of ["context-engine", "openclaw-adapter"]) {
+      const dir = join(scratch, "pack", pkg);
+      mkdirSync(dir, { recursive: true });
+      cpSync(join(stagingRoot, pkg, "package.json"), join(dir, "package.json"));
+      mkdirSync(join(dir, "dist"), { recursive: true });
+      writeFileSync(join(dir, "dist/index.js"), "export {};\n");
+      const packed = Bun.spawnSync(["bun", "pm", "pack"], { cwd: dir, env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(scratch, ".cache") } });
+      expect(packed.exitCode).toBe(0);
+      const tarball = readdirSync(dir).find(entry => entry.endsWith(".tgz"));
+      expect(tarball).toBeDefined();
+      tarballs.push(join(dir, tarball!));
+    }
+    const consumer = join(scratch, "consumer");
+    mkdirSync(consumer, { recursive: true });
+    writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", private: true }));
+    const added = Bun.spawnSync(["bun", "add", ...tarballs], {
+      cwd: consumer,
+      env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(scratch, ".cache") },
+    });
+    const output = added.stdout.toString() + added.stderr.toString();
+    expect(output).not.toContain("FailedToOpenSocket");
+    expect(added.exitCode).toBe(0);
+    const installed = join(consumer, "node_modules/@anima");
+    expect(readdirSync(installed).sort()).toEqual(["context-engine", "openclaw-adapter"]);
+    expect(existsSync(join(installed, "openclaw-adapter/dist/index.js"))).toBe(true);
+    expect(existsSync(join(installed, "context-engine/dist/index.js"))).toBe(true);
+    expect(JSON.parse(readFileSync(join(installed, "openclaw-adapter/package.json"), "utf8")).dependencies)
+      .toEqual({ "@anima/context-engine": "file:../context-engine" });
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
