@@ -1,0 +1,33 @@
+scenarios:
+  - scenario: the-orchestrator-writes-one-order-through-the-shared-write-path-cr-1-parses
+    test: __tests__/work/order-create-cli.test.ts
+    assertion: '[CR-1] create parses an implement order and a resolve-review order'
+    status: passing
+  - scenario: the-orchestrator-writes-one-order-through-the-shared-write-path-cr-2-refuses-malformed
+    test: __tests__/work/order-create-cli.test.ts
+    assertion: '[CR-2] create refuses a malformed order instead of writing a partial one'
+    status: passing
+  - scenario: the-orchestrator-writes-one-order-through-the-shared-write-path-cr-3-created-order-is-pulled
+    test: __tests__/work/order-create-cli.test.ts
+    assertion: '[CR-3] create writes one open order carrying the note, the assignee and the priority'
+    status: passing
+  - scenario: the-orchestrator-writes-one-order-through-the-shared-write-path-cr-4-repeated-create
+    test: __tests__/work/order-create-cli.test.ts
+    assertion: '[CR-4] a repeated create returns the same order instead of a second one'
+    status: passing
+  - scenario: the-orchestrator-writes-one-order-through-the-shared-write-path-cr-5-text-form
+    test: __tests__/work/order-create-cli.test.ts
+    assertion: '[CR-5] the plain-text form says what was written and whether it already existed'
+    status: passing
+  - scenario: the-orchestrator-writes-one-order-through-the-shared-write-path-cr-6-oversized-note
+    test: __tests__/work/order-create-cli.test.ts
+    assertion: '[CR-6] a note beyond the handoff bound is refused rather than truncated'
+    status: passing
+  - scenario: the-orchestrator-writes-one-order-through-the-shared-write-path-cr-7-unassigned-reaches-worker
+    test: __tests__/work/order-create-cli.test.ts
+    assertion: '[CR-7] an order the orchestrator wrote with no assignee is pulled by a free agent in its own lane'
+    status: passing
+  - scenario: the-orchestrator-writes-one-order-through-the-shared-write-path-cr-8-usage
+    test: __tests__/work/order-create-cli.test.ts
+    assertion: '[CR-8] the usage line documents create'
+    status: passing
