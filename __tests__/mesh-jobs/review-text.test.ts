@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseReviewText, postedReview, reviewFinalText, reviewStdoutText, type ToolCallRecord } from "../../src/mesh-jobs/review-text";
+import { parseReviewText, postedReview, reviewConclusion, reviewFinalText, reviewStdoutText, type ToolCallRecord } from "../../src/mesh-jobs/review-text";
 
 const review = "Reviewer: jade\nREQUEST_CHANGES\n- src/a.ts:1 quotes a line";
 
@@ -112,5 +112,19 @@ describe("parseReviewText (#725)", () => {
   test("the body is returned unchanged, so the host posts exactly what the agent wrote", () => {
     const text = "\n\nReviewer: jade\nCOMMENT\n\n  indented finding\n\n";
     expect(parseReviewText(text, "jade")?.body).toBe(text);
+  });
+});
+
+describe("reviewConclusion (#664)", () => {
+  test("states the finding without the signature or the verdict line", () => {
+    expect(reviewConclusion("Reviewer: jade\nREQUEST_CHANGES\n- src/a.ts:1 quotes a line", "jade")).toBe("- src/a.ts:1 quotes a line");
+  });
+
+  test("a review that is only a signature and a verdict concludes with nothing", () => {
+    expect(reviewConclusion("Reviewer: jade\nAPPROVE", "jade")).toBe("");
+  });
+
+  test("never claims a text that is not this agent's review", () => {
+    expect(reviewConclusion("Reviewer: finn\nAPPROVE\nI read it", "jade")).toBe("");
   });
 });

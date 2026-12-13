@@ -92,12 +92,13 @@ export class TokenLedger {
         work_id TEXT,
         job_id TEXT,
         claim_id TEXT,
-        session_no INTEGER
+        session_no INTEGER,
+        prewalk_role TEXT
       )
     `);
     // anima #135: a database written before the work links existed gains the nullable columns; no row changes.
     const callColumns = (this.db.query("PRAGMA table_info(provider_calls)").all() as Array<{ name: string }>).map((c) => c.name);
-    for (const column of ["work_id TEXT", "job_id TEXT", "claim_id TEXT", "session_no INTEGER"]) {
+    for (const column of ["work_id TEXT", "job_id TEXT", "claim_id TEXT", "session_no INTEGER", "prewalk_role TEXT"]) {
       if (!callColumns.includes(column.split(" ")[0]!)) this.db.run(`ALTER TABLE provider_calls ADD COLUMN ${column}`);
     }
     this.db.run("CREATE INDEX IF NOT EXISTS idx_provider_calls_work ON provider_calls(work_id, started_at)");
@@ -174,15 +175,16 @@ export class TokenLedger {
     this.db.transaction(() => {
       this.db.run(
         `INSERT INTO provider_calls
-           (call_id, agent_id, session_id, path_id, backend, started_at, latency_ms, status, coverage, work_id, job_id, claim_id, session_no)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           (call_id, agent_id, session_id, path_id, backend, started_at, latency_ms, status, coverage, work_id, job_id, claim_id, session_no, prewalk_role)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(call_id) DO UPDATE SET
            agent_id = excluded.agent_id, session_id = excluded.session_id, path_id = excluded.path_id,
            backend = excluded.backend, started_at = excluded.started_at, latency_ms = excluded.latency_ms,
            status = excluded.status, coverage = excluded.coverage,
-           work_id = excluded.work_id, job_id = excluded.job_id, claim_id = excluded.claim_id, session_no = excluded.session_no`,
+           work_id = excluded.work_id, job_id = excluded.job_id, claim_id = excluded.claim_id, session_no = excluded.session_no,
+           prewalk_role = excluded.prewalk_role`,
         [call.callId, call.agentId, call.sessionId ?? null, call.pathId ?? null, call.backend, call.startedAt, call.latencyMs, call.status, call.coverage,
-          call.work?.workId ?? null, call.work?.jobId ?? null, call.work?.claimId ?? null, call.work?.sessionNo ?? null],
+          call.work?.workId ?? null, call.work?.jobId ?? null, call.work?.claimId ?? null, call.work?.sessionNo ?? null, call.work?.phase ?? null],
       );
       const models = call.details.map((d) => d.model);
       const keep = models.map(() => "?").join(", ");
