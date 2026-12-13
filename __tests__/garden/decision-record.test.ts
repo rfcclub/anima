@@ -257,6 +257,44 @@ describe("decision event types", () => {
     })).toThrow(/outcomeEventIds/);
   });
 
+  test("accepts an error outcome that cites no outcome event, but still requires the id array", () => {
+    const errorOutcome = {
+      decisionId: "d-1",
+      actionRef: "task-1",
+      expected: "done",
+      actual: "error",
+      error: "runner exploded",
+      outcomeEventIds: [] as unknown[],
+    };
+    // The action produced no outcome event, so an empty list is the honest link.
+    expect(() => validateGardenEvent({
+      ...DECISION_BASE,
+      id: "d-8",
+      type: "DECISION_OUTCOME",
+      payload: { ...errorOutcome, outcomeEventIds: [] },
+    })).not.toThrow();
+    // A missing or non-array link is still rejected where it is written, so the
+    // report can always spread it.
+    expect(() => validateGardenEvent({
+      ...DECISION_BASE,
+      id: "d-9",
+      type: "DECISION_OUTCOME",
+      payload: { ...errorOutcome, outcomeEventIds: undefined },
+    })).toThrow(/outcomeEventIds/);
+    expect(() => validateGardenEvent({
+      ...DECISION_BASE,
+      id: "d-10",
+      type: "DECISION_OUTCOME",
+      payload: { ...errorOutcome, outcomeEventIds: "evt-1" },
+    })).toThrow(/outcomeEventIds/);
+    expect(() => validateGardenEvent({
+      ...DECISION_BASE,
+      id: "d-11",
+      type: "DECISION_OUTCOME",
+      payload: { ...errorOutcome, outcomeEventIds: [1] },
+    })).toThrow(/outcomeEventIds/);
+  });
+
   test("rejects a record or outcome row missing the fields the report reads", () => {
     expect(() => validateGardenEvent({
       ...DECISION_BASE,
@@ -308,6 +346,31 @@ describe("report read boundary", () => {
       ...overrides,
     } as GardenEvent;
   }
+
+  test("keeps the window when a stored error outcome has no outcomeEventIds array", () => {
+    const events = [
+      decisionEvent(),
+      outcomeEvent({
+        id: "d-error",
+        payload: {
+          decisionId: "d-1",
+          actionRef: "task-1",
+          expected: "done",
+          actual: "error",
+          error: "runner exploded",
+        },
+      }),
+      decisionEvent({ id: "d-3", payload: { ...RECORD_PAYLOAD, decisionId: "d-3", actionRef: "task-3" } }),
+    ];
+
+    const report = buildDecisionReport(events);
+
+    expect(report.rows).toHaveLength(2);
+    expect(report.rows[0]).toMatchObject({ decisionId: "d-1", actual: null, outcomeEventIds: [] });
+    expect(report.rows[1]).toMatchObject({ decisionId: "d-3", actual: null, outcomeEventIds: [] });
+    expect(report.issues).toEqual([{ kind: "invalid-outcome", decisionId: "d-1", detail: expect.stringContaining("outcomeEventIds") }]);
+    expect(report.totals).toMatchObject({ decisions: 2, withOutcome: 0, pending: 2, invalid: 1 });
+  });
 
   test("reports an incomplete outcome link as an issue instead of losing the window", () => {
     const events = [

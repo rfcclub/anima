@@ -289,7 +289,11 @@ export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
       actual,
       outcomeError: outcome?.payload.error ?? null,
       matchesExpectation: actual === null ? null : actual === payload.expected,
-      outcomeEventIds: outcome ? [...outcome.payload.outcomeEventIds] : [],
+      // Tolerant read: a legacy or bypassed row without the array must not
+      // throw away the rest of the window (validation normally reports it above).
+      outcomeEventIds: Array.isArray(outcome?.payload.outcomeEventIds)
+        ? [...outcome.payload.outcomeEventIds]
+        : [],
       duplicateOutcome,
     };
   });

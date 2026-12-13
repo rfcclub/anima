@@ -185,18 +185,20 @@ export function validateDecisionPayload(type: DecisionAuditEventType, payload: u
     requireString(p.actionRef, `${type} payload.actionRef`);
     requireString(p.expected, `${type} payload.expected`);
     requireString(p.actual, `${type} payload.actual`);
-    if (p.actual === "error") {
-      // The action path threw before any outcome event existed, so the error
-      // text is the evidence and there is nothing to link.
-      requireString(p.error, `${type} payload.error`);
-      return;
-    }
+    // An `error` outcome may have written no outcome event at all (the action
+    // threw), so an empty list is an honest link there and the error text is the
+    // evidence; every other outcome must cite at least one event. The array
+    // itself is required in both cases, so the report can always spread it.
+    const allowEmpty = p.actual === "error";
+    if (allowEmpty) requireString(p.error, `${type} payload.error`);
     if (
       !Array.isArray(p.outcomeEventIds) ||
-      p.outcomeEventIds.length === 0 ||
+      (!allowEmpty && p.outcomeEventIds.length === 0) ||
       p.outcomeEventIds.some((id) => typeof id !== "string" || !id.trim())
     ) {
-      throw new Error(`${type} payload.outcomeEventIds must be a non-empty array of event ids`);
+      throw new Error(
+        `${type} payload.outcomeEventIds must be ${allowEmpty ? "an" : "a non-empty"} array of event ids`,
+      );
     }
     return;
   }

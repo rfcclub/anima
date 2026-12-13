@@ -59,8 +59,8 @@ log; the SQLite work store holds castle work rows, which this pilot does not use
 ## 3. Outcome link (expected vs actual)
 
 After the action settles, `TickEngine` appends a `DECISION_OUTCOME` event carrying
-`decisionId`, `actionRef`, `expected`, `actual` (`"done"` | `"blocked"` | `"error"`) and
-`outcomeEventIds` — the ids of the existing outcome events the programming loop
+`decisionId`, `actionRef`, `expected`, `actual` (`"done"` | `"blocked"` | `"error"`)
+and `outcomeEventIds` — the ids of the existing outcome events the programming loop
 already wrote (`VERIFY_RESULT`, `HANDOFF_WRITTEN`, `BLOCKER_REPORTED`). No new
 outcome path is created; the link points at the existing one.
 
@@ -76,7 +76,12 @@ only the audit is completed.
 Both audit payloads are validated at the store's write boundary, together with the
 existing event types: a decision or outcome row missing a field the report reads
 (or a non-error outcome with no `outcomeEventIds`, or an error outcome with no
-`error`) is rejected where it is written.
+`error`) is rejected where it is written. An `actual: "error"` outcome may have
+written no outcome event at all (the action threw), so an **empty**
+`outcomeEventIds` array is accepted there — but the array itself is still
+required, every id in it must be a non-empty string, and the error text is
+required as the evidence. The report also normalises a missing array to `[]` on
+read, so a legacy or hand-written row can never abort the window.
 
 ## 4. Reading the record with existing tools
 
