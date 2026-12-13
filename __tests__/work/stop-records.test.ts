@@ -565,7 +565,8 @@ describe("limit checkpoint adoption reconciliation (#682 revision)", () => {
     expect(detail).toEqual([{ sha: NEXT, sessionId: session.sessionId, stopCause: "max_reached" }]);
     const work = store.getWork(WORK)!;
     expect(work.state).toBe("checkpointed");
-    expect(work.caps.maxSessions).toBe(2);
+    // A work carries no session-count allowance any more (#776): the re-arm adds none.
+    expect(work.caps).not.toHaveProperty("maxSessions");
     expect(store.listEvents(WORK).filter((event) => event.kind === "limit-continuation")).toHaveLength(1);
     // Reconciling twice writes nothing new.
     expect(reconcileLimitCheckpoints(store, tree(NEXT, ""))).toEqual({ adopted: [], refused: [] });

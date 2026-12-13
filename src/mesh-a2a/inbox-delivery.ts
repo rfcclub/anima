@@ -26,6 +26,8 @@ export interface InboxDeliveryDeps {
   log: (level: "info" | "error", message: string, fields: Record<string, unknown>) => void;
   /** True when this server's mesh job consumer works as the agent; absent means no worker. */
   jobWorker?(agentId: string): boolean;
+  /** Explicit authenticated budget commands are processed without invoking the model. */
+  budgetDecision?(agentId: string, request: A2AInboxRequest): string | undefined;
 }
 
 /** The notice `mesh review` sends each candidate; returns the job ID, or null for any other text. */
@@ -37,6 +39,11 @@ export function jobNoticeId(body: string): string | null {
 export function createInboxDelivery(deps: InboxDeliveryDeps) {
   return async (agentId: string, request: A2AInboxRequest): Promise<void> => {
     deps.log("info", "mesh message received", { type: "mesh_inbox", agent: agentId, from: request.sender, reply: Boolean(request.replyTo) });
+    const budgetReply = deps.budgetDecision?.(agentId, request);
+    if (budgetReply !== undefined) {
+      await deps.conversation(agentId).finish(request.conversationId, budgetReply, new AbortController().signal);
+      return;
+    }
     const jobId = request.replyTo ? null : jobNoticeId(request.body);
     if (jobId && deps.jobWorker?.(agentId)) {
       deps.retain(a2aSourceInput(agentId, request, deps.now()));
