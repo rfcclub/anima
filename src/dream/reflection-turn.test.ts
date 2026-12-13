@@ -1,6 +1,6 @@
 import { test, expect, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, existsSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { runReflectionTurn } from "./reflection-turn";
 import { extractProposals, writeInbox } from "./inbox";
@@ -21,8 +21,8 @@ afterEach(() => {
 
 const seededProposals = extractProposals([
   { id: "a", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.9 },
-  { id: "b", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.85 },
-  { id: "c", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.8 },
+  { id: "b", content: "I check a source twice before citing it", tags: ["craft"], confidence: 0.85 },
+  { id: "c", content: "I name my sources when I write", tags: ["craft"], confidence: 0.8 },
 ]);
 
 function makeMemoryStoreSpy(): { store: AgentMemoryStore; calls: Omit<AgentMemoryEntry, "id" | "createdAt">[] } {
@@ -228,4 +228,195 @@ test("a rollback restores a file whose name contains the backup separator", asyn
   expect(readFileSync(join(roomDir, name), "utf-8")).toBe("- original\n");
   // the rollback must not have written the wrong file into a "notes/draft.md"
   expect(existsSync(join(roomDir, "notes", "draft.md"))).toBe(false);
+});
+
+test("a read inside the room works and an out-of-room read is refused", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  const outside = mkdtempSync(join(tmpdir(), "reflection-outside-"));
+  try {
+    writeFileSync(join(outside, "secret.md"), "host secret\n", "utf-8");
+    const outsideFile = join(outside, "secret.md");
+
+    let turn = 0;
+    const results: string[] = [];
+    const provider: Provider = {
+      name: "fake" as Provider["name"],
+      async query(req: ProviderRequest): Promise<ProviderResponse> {
+        if (turn++ === 0) {
+          return {
+            message: { role: "assistant", content: null },
+            tool_calls: [
+              { id: "call-0", name: "read", arguments: JSON.stringify({ path: "SOUL.md" }) },
+              { id: "call-1", name: "read", arguments: JSON.stringify({ path: outsideFile }) },
+              { id: "call-2", name: "read", arguments: JSON.stringify({ path: "../someone-else/SOUL.md" }) },
+              { id: "call-3", name: "grep", arguments: JSON.stringify({ pattern: "secret", path: outside }) },
+              { id: "call-4", name: "glob", arguments: JSON.stringify({ pattern: "*", cwd: outside }) },
+            ],
+          };
+        }
+        const toolMessages = req.messages.filter((m) => m.role === "tool");
+        results.push(...toolMessages.map((m) => String(m.content)));
+        return { message: { role: "assistant", content: "done" } };
+      },
+    };
+
+    const result = await runReflectionTurn({ roomDir, agentName: "lena", provider });
+
+    expect(result.error).toBeUndefined();
+    // the in-room read is answered with the file's own content
+    expect(results[0]).toContain("I keep my notes close.");
+    // every out-of-room read/search is refused before it can reach the file
+    for (const denied of results.slice(1, 5)) expect(denied).toContain("refusing");
+    expect(results.join("\n")).not.toContain("host secret");
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("backups live outside the writable room, so a later tool call cannot overwrite one", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  const before = readFileSync(join(roomDir, "SOUL.md"), "utf-8");
+
+  const result = await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider([
+      { name: "edit", args: { path: "SOUL.md", old_string: "keep my notes close", new_string: "keep my notes exact" } },
+      { name: "write", args: { path: "SOUL.md", content: "- overwritten again\n" } },
+    ]),
+  });
+
+  expect(result.backups).toHaveLength(1);
+  const backupDir = dirname(result.backups[0]!);
+  // outside the room tree: the turn may write anywhere inside roomDir
+  expect(backupDir.startsWith(roomDir)).toBe(false);
+  expect(readFileSync(result.backups[0]!, "utf-8")).toBe(before);
+});
+
+test("two different files never share one backup copy", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  mkdirSync(join(roomDir, "notes"), { recursive: true });
+  writeFileSync(join(roomDir, "notes", "x.md"), "- nested original\n", "utf-8");
+  writeFileSync(join(roomDir, "notes__x.md"), "- flat original\n", "utf-8");
+
+  const result = await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider([
+      { name: "write", args: { path: "notes/x.md", content: "- nested changed\n" } },
+      { name: "write", args: { path: "notes__x.md", content: "- flat changed\n" } },
+    ]),
+  });
+
+  expect(result.backups).toHaveLength(2);
+  expect(readFileSync(result.backups[0]!, "utf-8")).toBe("- nested original\n");
+  expect(readFileSync(result.backups[1]!, "utf-8")).toBe("- flat original\n");
+});
+
+test("the run's own text is written literally, not interpreted as a replacement pattern", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+
+  await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider([
+      { name: "edit", args: { path: "SOUL.md", old_string: "close", new_string: "close ($& $$)" } },
+    ]),
+  });
+
+  const text = readFileSync(join(roomDir, "SOUL.md"), "utf-8");
+  // `$&` and `$$` are the agent's own characters, not replacement patterns
+  expect(text).toContain("close ($& $$)");
+});
+
+test("a blocked write is refused even though the path is inside the room", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  const result = await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    model: undefined,
+    // the room itself is a read-only root here: the path is in scope, the
+    // room's policy still refuses to write it.
+    policy: { allowedRoots: [join(roomDir, "staging")], readOnlyRoots: [roomDir], enforce: "block" },
+    provider: scriptedProvider([
+      { name: "write", args: { path: "VALUES.md", content: "- not allowed\n" } },
+    ]),
+  });
+
+  expect(existsSync(join(roomDir, "VALUES.md"))).toBe(false);
+  expect(result.touched).toEqual([]);
+});
+
+test("a rollback that cannot restore a file is reported, not silently called success", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  const before = readFileSync(join(roomDir, "SOUL.md"), "utf-8");
+
+  let turn = 0;
+  const failing: Provider = {
+    name: "fake" as Provider["name"],
+    async query(): Promise<ProviderResponse> {
+      if (turn++ === 0) {
+        return {
+          message: { role: "assistant", content: null },
+          tool_calls: [{
+            id: "call-0",
+            name: "write",
+            arguments: JSON.stringify({ path: "SOUL.md", content: "- half applied\n" }),
+          }],
+        };
+      }
+      // Make the restore itself impossible: the target becomes a directory, so
+      // copying its backup back over it fails.
+      rmSync(join(roomDir, "SOUL.md"), { force: true });
+      mkdirSync(join(roomDir, "SOUL.md"));
+      throw new Error("provider went away");
+    },
+  };
+
+  const result = await runReflectionTurn({ roomDir, agentName: "lena", provider: failing });
+
+  expect(result.error).toBeDefined();
+  expect(result.error).toContain("provider went away");
+  // the restore did not happen: the run must say so instead of claiming recovery
+  expect(result.error).toContain("rollback incomplete");
+  expect(before).toContain("keep my notes close");
+  // the copy is still on disk for a manual restore
+  expect(readFileSync(join(result.backups[0]!), "utf-8")).toBe(before);
+});
+
+test("a search never follows a symlink inside the room to a file outside it", async () => {
+  await writeInbox(roomDir, "lena", seededProposals);
+  const outside = mkdtempSync(join(tmpdir(), "reflection-outside-"));
+  try {
+    writeFileSync(join(outside, "secret.md"), "host secret\n", "utf-8");
+    symlinkSync(outside, join(roomDir, "escape"));
+    symlinkSync(join(outside, "secret.md"), join(roomDir, "escape-file.md"));
+
+    const seen: string[] = [];
+    const provider: Provider = {
+      name: "fake" as Provider["name"],
+      async query(req: ProviderRequest): Promise<ProviderResponse> {
+        if (seen.length === 0) {
+          seen.push("asked");
+          return {
+            message: { role: "assistant", content: null },
+            tool_calls: [
+              { id: "call-0", name: "grep", arguments: JSON.stringify({ pattern: "host secret", path: "." }) },
+              { id: "call-1", name: "read", arguments: JSON.stringify({ path: "escape-file.md" }) },
+            ],
+          };
+        }
+        const toolMessages = req.messages.filter((m) => m.role === "tool");
+        seen.push(...toolMessages.map((m) => String(m.content)));
+        return { message: { role: "assistant", content: "done" } };
+      },
+    };
+
+    const result = await runReflectionTurn({ roomDir, agentName: "lena", provider });
+
+    expect(result.error).toBeUndefined();
+    expect(seen.join("\n")).not.toContain("host secret");
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
+  }
 });

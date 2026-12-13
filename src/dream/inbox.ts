@@ -20,6 +20,8 @@ export interface MemoryCandidate {
   content: string;
   tags: string[];
   confidence: number;
+  /** Where the entry came from; platform bookkeeping is excluded by source too. */
+  source?: string;
   createdAt?: string;
 }
 
@@ -42,6 +44,13 @@ export interface InboxProposal {
 export const INBOX_MIN_CONFIDENCE = 0.72;
 /** One mention is not a pattern: a claim needs at least this many entries. */
 export const INBOX_MIN_EVIDENCE = 3;
+
+/** Platform bookkeeping that must never be judged as if the agent had observed
+ *  it. A reflection run stores its own audit note back into memory; feeding
+ *  that note into the next extraction would let the reflection's output become
+ *  its own input. */
+export const EXCLUDED_TAGS: ReadonlySet<string> = new Set(["reflection-audit"]);
+export const EXCLUDED_SOURCES: ReadonlySet<string> = new Set(["reflection-turn"]);
 
 const NEGATION = /\b(never|not|no longer|stop|avoid)\b/i;
 
@@ -74,7 +83,24 @@ function contradicts(content: string, axiom: string): boolean {
   return NEGATION.test(content);
 }
 
-/** Group by tag; newest entry of a surviving group names the claim. */
+/** Normalized text used to recognise repeated observations of the same claim. */
+function claimKey(content: string): string {
+  return content.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function isExcluded(entry: MemoryCandidate): boolean {
+  if (entry.tags.some((tag) => EXCLUDED_TAGS.has(tag))) return true;
+  return entry.source !== undefined && EXCLUDED_SOURCES.has(entry.source);
+}
+
+/** Group by tag; the newest entry of a surviving group names the claim.
+ *
+ *  A tag group is only a starting point. Entries that contradict the agent's
+ *  axioms are dropped, and repeated observations of the same claim collapse
+ *  into one (`claimKey`), because three copies of a sentence are one
+ *  observation and must not inflate either the evidence count or the mean
+ *  confidence. Both thresholds are then applied to that filtered, deduplicated
+ *  set — never to the raw group — so a published proposal always meets them. */
 export function extractProposals(
   entries: MemoryCandidate[],
   options: { axioms?: readonly string[] } = {},
@@ -83,7 +109,7 @@ export function extractProposals(
   const groups = new Map<string, MemoryCandidate[]>();
   for (const entry of entries) {
     const tag = entry.tags[0];
-    if (!tag) continue;
+    if (!tag || isExcluded(entry)) continue;
     const group = groups.get(tag);
     if (group) group.push(entry);
     else groups.set(tag, [entry]);
@@ -91,15 +117,17 @@ export function extractProposals(
 
   const proposals: InboxProposal[] = [];
   for (const [tag, group] of groups) {
-    if (group.length < INBOX_MIN_EVIDENCE) continue;
-    const mean = group.reduce((sum, entry) => sum + entry.confidence, 0) / group.length;
-    if (mean < INBOX_MIN_CONFIDENCE) continue;
-    // Contradiction is checked against the whole group's rule, then the
-    // contradicting entry is dropped from the sources rather than vetoing the
-    // pattern its peers still support.
-    const supported = group.filter((entry) => !axioms.some((axiom) => contradicts(entry.content, axiom)));
-    if (supported.length === 0) continue;
+    const unopposed = group.filter((entry) => !axioms.some((axiom) => contradicts(entry.content, axiom)));
+    // Later entries win: the newest copy of a claim names it and contributes
+    // its own confidence, its predecessors do not count as extra support.
+    const byClaim = new Map<string, MemoryCandidate>();
+    for (const entry of unopposed) byClaim.set(claimKey(entry.content), entry);
+    const supported = [...byClaim.values()];
+    // Re-applied here, not on `group`: filtering and deduplication can remove
+    // entries, so this is the set the proposal will actually claim to rest on.
+    if (supported.length < INBOX_MIN_EVIDENCE) continue;
     const confidence = supported.reduce((sum, entry) => sum + entry.confidence, 0) / supported.length;
+    if (confidence < INBOX_MIN_CONFIDENCE) continue;
     proposals.push({
       claim: clipLine(supported[supported.length - 1]!.content),
       tags: [tag],
@@ -221,6 +249,7 @@ export async function extractInboxFromMemory(
       content: entry.content,
       tags: entry.tags ?? [],
       confidence: entry.confidence,
+      source: entry.source,
       createdAt: entry.createdAt,
     })),
     { axioms: loadAxioms(roomDir) },

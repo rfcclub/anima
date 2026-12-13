@@ -31,8 +31,8 @@ const fakeProvider: Provider = {
 function makeMemoryStoreSpy(): { store: AgentMemoryStore; calls: Omit<AgentMemoryEntry, "id" | "createdAt">[] } {
   return seededStore([
     { id: "a", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.9 },
-    { id: "b", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.85 },
-    { id: "c", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.8 },
+    { id: "b", content: "I check a source twice before citing it", tags: ["craft"], confidence: 0.85 },
+    { id: "c", content: "I name my sources when I write", tags: ["craft"], confidence: 0.8 },
   ]);
 }
 
@@ -266,8 +266,8 @@ function seededStore(entries: Array<{ id: string; content: string; tags: string[
 test("extraction fills the inbox from the agent's memory and the reflection turn judges it", async () => {
   const { store, calls } = seededStore([
     { id: "a", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.9 },
-    { id: "b", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.85 },
-    { id: "c", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.8 },
+    { id: "b", content: "I check a source twice before citing it", tags: ["craft"], confidence: 0.85 },
+    { id: "c", content: "I name my sources when I write", tags: ["craft"], confidence: 0.8 },
   ]);
 
   await new LucidDreamSweep().run({
@@ -279,7 +279,7 @@ test("extraction fills the inbox from the agent's memory and the reflection turn
 
   // the inbox now exists for each agent, and only the audit note reaches memory
   const inbox = await Bun.file(join(roomsDir, "hana", "staging", "INBOX.md")).text();
-  expect(inbox).toContain("I judge sources before trusting them");
+  expect(inbox).toContain("I name my sources when I write");
   expect(calls).toHaveLength(2);
   expect(calls.every((c) => c.content.includes("Reflection audit"))).toBe(true);
   expect(calls.some((c) => c.content === "reflection")).toBe(false);
@@ -314,8 +314,8 @@ test("without proposals there is nothing to judge and the inbox says so", async 
 test("a reflection turn that fails is recorded as a failed agent, and its writes are rolled back", async () => {
   const { store } = seededStore([
     { id: "a", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.9 },
-    { id: "b", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.85 },
-    { id: "c", content: "I judge sources before trusting them", tags: ["craft"], confidence: 0.8 },
+    { id: "b", content: "I check a source twice before citing it", tags: ["craft"], confidence: 0.85 },
+    { id: "c", content: "I name my sources when I write", tags: ["craft"], confidence: 0.8 },
   ]);
   let turn = 0;
   const halfThenFail: Provider = {
@@ -344,4 +344,112 @@ test("a reflection turn that fails is recorded as a failed agent, and its writes
 
   expect((await readState()).failedAgents).toEqual(["hana", "lena"]);
   expect(existsSync(join(roomsDir, "lena", "SOUL.md"))).toBe(false);
+});
+
+test("the audit notes of earlier runs never come back as proposals", async () => {
+  // Every judged run stores a confidence-1 note tagged "reflection-audit". A
+  // store that also returns those notes (as bootstrap does by recency) must not
+  // let the reflection's own output meet the extraction thresholds.
+  const audit = "# Reflection audit — lena\n- Proposals judged: 3\n- Files touched: SOUL.md";
+  const store: AgentMemoryStore = {
+    async remember(entry) {
+      return { ...entry, id: "audit", createdAt: new Date().toISOString() };
+    },
+    async recall() { return []; },
+    async bootstrap() {
+      return [0, 1, 2, 3].map((index) => ({
+        id: `audit-${index}`,
+        content: audit,
+        scope: "observation" as const,
+        tags: ["reflection-audit"],
+        confidence: 1,
+        source: "reflection-turn",
+        createdAt: `2026-01-01T00:00:0${index}.000Z`,
+      }));
+    },
+    async forget() {},
+  };
+  const seen: string[] = [];
+  const probing: Provider = {
+    name: "fake" as Provider["name"],
+    async query(req: ProviderRequest): Promise<ProviderResponse> {
+      seen.push(String(req.messages[0]?.content ?? ""));
+      return { message: { role: "assistant", content: "nothing to keep" } };
+    },
+  };
+
+  await new LucidDreamSweep().run({
+    roomsDir,
+    resolveProvider: async () => probing,
+    resolveMemoryStore: async () => store,
+    prompt: "reflect",
+  });
+
+  const inbox = await Bun.file(join(roomsDir, "lena", "staging", "INBOX.md")).text();
+  expect(inbox).toContain("(no proposals this pass)");
+  expect(inbox).not.toContain("Reflection audit");
+  expect(seen).toHaveLength(0);
+});
+
+test("a run's audit notes never come back as proposals on later runs", async () => {
+  // A store that keeps what it is told, like the real one: bootstrap returns
+  // recent entries, so the audit note a run stores is visible to the next run.
+  const remembered: AgentMemoryEntry[] = [];
+  const store: AgentMemoryStore = {
+    async remember(entry) {
+      const stored: AgentMemoryEntry = {
+        ...entry, id: `note-${remembered.length}`, createdAt: new Date().toISOString(),
+      } as AgentMemoryEntry;
+      remembered.push(stored);
+      return stored;
+    },
+    async recall() { return []; },
+    async bootstrap() {
+      return [
+        ...remembered,
+        ...["a", "b", "c"].map((id, index) => ({
+          id, content: `I keep my notes ${id}`, tags: ["craft"], confidence: 0.9,
+          scope: "observation" as const, source: "pulse", createdAt: `2026-01-01T00:00:0${index}.000Z`,
+        })),
+      ];
+    },
+    async forget() {},
+  };
+
+  let turn = 0;
+  const judging: Provider = {
+    name: "fake" as Provider["name"],
+    async query(): Promise<ProviderResponse> {
+      if (turn++ % 2 === 0) {
+        return {
+          message: { role: "assistant", content: null },
+          tool_calls: [{
+            id: "call-0",
+            name: "write",
+            arguments: JSON.stringify({ path: "VALUES.md", content: "- I keep my notes\n" }),
+          }],
+        };
+      }
+      return { message: { role: "assistant", content: "kept one" } };
+    },
+  };
+
+  // Three consecutive weekly runs: by the third there are audit notes aplenty.
+  for (let run = 0; run < 3; run++) {
+    await new LucidDreamSweep().run({
+      roomsDir,
+      resolveProvider: async () => judging,
+      resolveMemoryStore: async () => store,
+      prompt: "reflect",
+    });
+  }
+
+  expect(remembered.length).toBeGreaterThanOrEqual(6); // two agents, three runs
+  const inbox = await Bun.file(join(roomsDir, "lena", "staging", "INBOX.md")).text();
+  expect(inbox).toContain("I keep my notes");
+  // the reflection's own notes are bookkeeping, never evidence
+  expect(inbox).not.toContain("Reflection audit");
+  expect(inbox).not.toContain("Proposals judged");
+  const proposals = inbox.split("## Proposal").length - 1;
+  expect(proposals).toBe(1);
 });

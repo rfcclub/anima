@@ -66,12 +66,14 @@ test("a proposal that contradicts the agent's axioms is not extracted", () => {
       entry({ id: "a", content: "never share memory freely", tags: ["craft"], confidence: 0.9 }),
       entry({ id: "b", content: "share memory freely with peers", tags: ["craft"], confidence: 0.9 }),
       entry({ id: "c", content: "keep notes", tags: ["craft"], confidence: 0.9 }),
+      entry({ id: "d", content: "keep names", tags: ["craft"], confidence: 0.9 }),
     ],
     { axioms },
   );
 
   expect(proposals).toHaveLength(1);
   expect(proposals[0]!.sources).not.toContain("a");
+  expect(proposals[0]!.evidenceCount).toBe(INBOX_MIN_EVIDENCE);
 });
 
 test("writes INBOX.md into staging and reads it back", async () => {
@@ -98,4 +100,72 @@ test("writes INBOX.md into staging and reads it back", async () => {
 
 test("no inbox file means nothing to judge", async () => {
   expect(await readInbox(roomDir)).toBeUndefined();
+});
+
+test("repeated identical claims count once, so repetition cannot carry a proposal over the evidence gate", () => {
+  const proposals = extractProposals([
+    entry({ id: "a", content: "I judge sources first", tags: ["craft"], confidence: 0.95 }),
+    entry({ id: "b", content: "I judge sources first", tags: ["craft"], confidence: 0.95 }),
+    entry({ id: "c", content: "I judge sources   first", tags: ["craft"], confidence: 0.95 }),
+    entry({ id: "d", content: "I keep notes short", tags: ["craft"], confidence: 0.9 }),
+  ]);
+
+  // three copies of one observation plus one other claim is two observations
+  expect(proposals).toHaveLength(0);
+});
+
+test("the evidence and confidence gates are re-applied after contradicting entries are dropped", () => {
+  mkdirSync(roomDir, { recursive: true });
+  writeFileSync(join(roomDir, "AXIOMS.md"), "- share memory freely\n", "utf-8");
+  const axioms = loadAxioms(roomDir);
+
+  // three entries pass the gates on the raw group, but one contradicts an axiom:
+  // the proposal would claim two supporters, below the documented minimum.
+  expect(extractProposals([
+    entry({ id: "a", content: "never share memory freely", tags: ["craft"], confidence: 0.95 }),
+    entry({ id: "b", content: "keep notes short", tags: ["craft"], confidence: 0.9 }),
+    entry({ id: "c", content: "keep names exact", tags: ["craft"], confidence: 0.9 }),
+  ], { axioms })).toHaveLength(0);
+
+  // same shape, but dropping the one high-confidence contradicting entry leaves a
+  // filtered mean below the confidence threshold.
+  expect(extractProposals([
+    entry({ id: "a", content: "never share memory freely", tags: ["craft"], confidence: 0.99 }),
+    entry({ id: "b", content: "keep notes short", tags: ["craft"], confidence: 0.5 }),
+    entry({ id: "c", content: "keep names exact", tags: ["craft"], confidence: 0.6 }),
+  ], { axioms })).toHaveLength(0);
+});
+
+test("a mixed group publishes only the qualifying entries and counts exactly those", () => {
+  mkdirSync(roomDir, { recursive: true });
+  writeFileSync(join(roomDir, "AXIOMS.md"), "- share memory freely\n", "utf-8");
+  const axioms = loadAxioms(roomDir);
+
+  const proposals = extractProposals([
+    entry({ id: "a", content: "never share memory freely", tags: ["craft"], confidence: 0.99 }),
+    entry({ id: "b", content: "keep notes short", tags: ["craft"], confidence: 0.8 }),
+    entry({ id: "c", content: "keep notes short", tags: ["craft"], confidence: 0.8 }),
+    entry({ id: "d", content: "keep names exact", tags: ["craft"], confidence: 0.9 }),
+    entry({ id: "e", content: "read before writing", tags: ["craft"], confidence: 0.85 }),
+  ], { axioms });
+
+  expect(proposals).toHaveLength(1);
+  const proposal = proposals[0]!;
+  expect(proposal.sources).toEqual(["c", "d", "e"]);
+  expect(proposal.evidenceCount).toBe(INBOX_MIN_EVIDENCE);
+  expect(proposal.confidence).toBeCloseTo(0.85, 5);
+  expect(proposal.sources).not.toContain("a");
+});
+
+test("reflection bookkeeping is never extracted, however recent it is", () => {
+  const audit = "# Reflection audit — lena\n- Proposals judged: 2";
+  const proposals = extractProposals([
+    { id: "a", content: audit, tags: ["reflection-audit"], confidence: 1, source: "reflection-turn" },
+    { id: "b", content: audit, tags: ["reflection-audit"], confidence: 1, source: "reflection-turn" },
+    { id: "c", content: audit, tags: ["reflection-audit"], confidence: 1, source: "reflection-turn" },
+    // the same text with its bookkeeping tag dropped is still excluded by source
+    { id: "d", content: audit, tags: ["craft"], confidence: 1, source: "reflection-turn" },
+  ]);
+
+  expect(proposals).toHaveLength(0);
 });
