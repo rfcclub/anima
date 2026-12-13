@@ -1634,7 +1634,9 @@ export class Reconciler {
     const authorActor = this.requireAuthorActor(work);
     const reviews = await github.reviews(work.repo, payload.number);
     const pool = config.reviewers.filter((reviewer) => reviewer.pool !== false);
-    const load = this.reviewerLoad();
+    // The pull request being chosen for is not part of anyone's load: a reviewer already on it is not taking a
+    // third pull request by rereviewing this one's new head (rfcclub/anima#823 review).
+    const load = this.reviewerLoad(`${work.repo.toLowerCase()}#${payload.number}`);
     // The pool reviewers already on this head: a review on it, or a live review job for it (#823). Reviews of an
     // earlier head do not count, and neither does a reviewer outside the pool.
     const onHead = new Set<string>();
@@ -1692,11 +1694,12 @@ export class Reconciler {
    * which is the owner's rule ("takes no new one until those are closed"); the count drops when the work is accepted
    * after the pull request closes or merges. No GitHub call is made. A review posted outside the service is not seen.
    */
-  private reviewerLoad(): Map<string, number> {
+  private reviewerLoad(currentPr: string): Map<string, number> {
     const prs = new Map<string, Set<string>>();
     for (const work of this.deps.store.listWorks()) {
       if (work.state === "accepted" || work.prNumber === null) continue;
       const pr = `${work.repo.toLowerCase()}#${work.prNumber}`;
+      if (pr === currentPr) continue;
       for (const event of this.deps.store.listEvents(work.workId)) {
         if (event.kind !== "review-assignment") continue;
         const detail = event.detail as { chosen?: ReviewerAssignment[] } | null;
