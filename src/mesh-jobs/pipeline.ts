@@ -20,7 +20,7 @@ import type { MeshJobsWorkConfig } from "./config";
 import { DEFAULT_REVISE_STALL_MS, LIMIT_BLOCK_REASON, WorkStore, latestReviseProgressMs, type WorkRecord, type WorkState } from "../work/store";
 import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
 import { ghWorkGitHub } from "../work/gh-adapter";
-import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
+import { notifyStandingReviewers, standingOnEarlierHeads, type RereviewNotify } from "../work/rereview";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
 import { ASSIGNED_LABEL, DEFAULT_STALE_CLAIM_MS, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, parseClaimedAgent } from "../work/approval";
@@ -1237,6 +1237,7 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
     .filter((record) => record.prNumber !== null)
     .map((record) => `${record.repo.toLowerCase()}#${record.prNumber}`));
   let dispatched = 0;
+  const github = ghWorkGitHub(gh);
 
   const assigneeMode = config.dispatchMode === "assignee";
   if (assigneeMode && (!config.laneAssignee || !config.allowedAssigners?.length)) {
@@ -1300,19 +1301,58 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
       // A reviewer never reviews its own pull request.
       ...work.reviewers.filter((reviewer) => reviewer.login.toLowerCase() === authorLogin).map((reviewer) => reviewer.meshId),
     ])];
+    // GitHub keeps a change request until that same reviewer reviews again, so each one standing on an earlier
+    // head gets a job only that reviewer can take. A job any reviewer may take could be filled by two others.
+    const standing: string[] = [];
+    let targetedFresh = false;
+    try {
+      const changes = standingOnEarlierHeads(await github.reviews(repo, pr.number), {
+        head: pr.headRefOid!, authorActor: authorLogin, reviewerLogins: work.reviewers.map((reviewer) => reviewer.login),
+      }).filter((review) => review.state === "CHANGES_REQUESTED");
+      for (const review of changes) {
+        const reviewer = work.reviewers.find((entry) => entry.login.toLowerCase() === review.login.toLowerCase());
+        if (!reviewer || excluded.includes(reviewer.meshId)) continue;
+        const job = await mesh.enqueue({
+          type: "review",
+          target: { repo, kind: "pr", number: pr.number, headSha: pr.headRefOid },
+          slots: 1,
+          eligible: [reviewer.meshId],
+          excluded: [work.authorMeshId],
+          ...(hasHighPriority(pr.labels) ? { priority: HIGH_PRIORITY } : {}),
+          expiresAt: now() + DAY_MS,
+          idempotencyKey: `review:${repo}#${pr.number}@${pr.headRefOid}:rereview:${reviewer.meshId.toLowerCase()}`,
+        });
+        standing.push(reviewer.meshId);
+        if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt)) {
+          targetedFresh = true;
+          log("info", "PR re-review dispatched", { repo, pr: pr.number, jobId: job.id, reviewer: reviewer.agent });
+        }
+      }
+    } catch (error) {
+      log("error", "PR re-review dispatch failed", { repo, pr: pr.number, error: errorText(error) });
+    }
+    const generalExcluded = [...excluded, ...standing];
+    const remaining = reviewerMeshIds.filter((meshId) => !generalExcluded.includes(meshId));
+    if (standing.length > 0 && remaining.length === 0) {
+      if (targetedFresh) dispatched += 1;
+      continue;
+    }
     try {
       const job = await mesh.enqueue({
         type: "review",
         target: { repo, kind: "pr", number: pr.number, headSha: pr.headRefOid },
-        slots: Math.min(2, reviewerMeshIds.length),
+        // With targeted jobs out, one fresh reviewer fewer is needed, but never none.
+        slots: standing.length > 0
+          ? Math.min(remaining.length, Math.max(1, 2 - standing.length))
+          : Math.min(2, reviewerMeshIds.length),
         eligible: reviewerMeshIds,
-        excluded,
+        excluded: generalExcluded,
         ...(hasHighPriority(pr.labels) ? { priority: HIGH_PRIORITY } : {}),
         expiresAt: now() + DAY_MS,
         idempotencyKey: `review:${repo}#${pr.number}@${pr.headRefOid}`,
       });
       const acceptedFresh = (job.state === "queued" || job.state === "reported") && freshJob(job, startedAt);
-      if (acceptedFresh) dispatched += 1;
+      if (acceptedFresh || targetedFresh) dispatched += 1;
       log("info", "PR review dispatched", { repo, pr: pr.number, jobId: job.id });
       if (acceptedFresh && assigneeMode && assignedBy) {
         await postDispatchCommentBestEffort(
