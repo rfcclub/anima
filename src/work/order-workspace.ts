@@ -123,6 +123,16 @@ export function orderWorktreeRoot(workRootBase: string, orderId: string): string
   return join(resolve(workRootBase), "orders", orderId);
 }
 
+/** Upper bound for refreshing a working-clone source from its origin before the store reads it. */
+const SOURCE_REFRESH_TIMEOUT_MS = 120_000;
+
+/**
+ * A source that is somebody's working clone keeps the branches of its origin in remote-tracking refs; its own branches
+ * are only as new as the last checkout.
+ */
+const isWorkingClone = (source: string): boolean => existsSync(join(source, ".git"));
+const TRACKING_REFSPEC = "+refs/remotes/origin/*:refs/remotes/origin/*";
+
 /**
  * Initializes or refreshes the shared bare Git object store for `repo`
  * so multiple order worktrees share objects without duplicating repository clones.
@@ -150,10 +160,24 @@ export function ensureSharedObjectStore(input: {
     }
   }
 
-  // Ensure origin/<branch> refs stay populated inside the bare object store.
+  // A working clone (the production source) holds the pull request branches in its remote-tracking refs, as old as
+  // its last fetch. Refresh it from its own origin first, with the normal environment so its credentials apply; a
+  // refresh that fails (offline, rejected) leaves the store reading what the clone already has.
+  const sourceIsWorkingClone = isWorkingClone(input.source);
+  if (sourceIsWorkingClone) {
+    Bun.spawnSync(["git", "-C", input.source, "fetch", "--prune", "origin"], {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      timeout: SOURCE_REFRESH_TIMEOUT_MS,
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+  }
+  // Ensure origin/<branch> refs stay populated inside the bare object store: a bare source offers its branches
+  // directly, a working clone offers them through its remote-tracking refs.
   runGit(storePath, home, ["config", "gc.pruneExpire", "never"]);
   const fetched = runGit(storePath, home, [
-    "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*",
+    "fetch", "--prune", "origin",
+    sourceIsWorkingClone ? TRACKING_REFSPEC : "+refs/heads/*:refs/remotes/origin/*",
   ]);
   if (!fetched.ok) {
     throw new Error(`failed to fetch shared object store for ${input.repo}: ${fetched.err || fetched.out}`);
@@ -205,6 +229,8 @@ function createOrderTree(args: {
   step(root, ["clone", "-q", "--shared", "--no-checkout", "--separate-git-dir", gitDir, "--", sharedObjectStore, tree]);
   step(tree, ["fetch", "-q", "--prune", "--no-tags", sharedObjectStore, "+refs/remotes/origin/*:refs/remotes/origin/*"]);
   step(tree, ["remote", "set-url", "origin", input.source]);
+  // Without this a fetch by the author would put the working clone's own, stale branches over origin/*.
+  if (isWorkingClone(input.source)) step(tree, ["config", "--replace-all", "remote.origin.fetch", TRACKING_REFSPEC]);
   step(tree, ["checkout", "-q", "-B", input.branch, start]);
 }
 
@@ -260,6 +286,10 @@ export function prepareOrderWorkspace(input: PrepareOrderWorkspaceInput): OrderW
     if (!treeGit(root, home, ["rev-parse", "--verify", "HEAD^{commit}"], defaultDenyReadRoots()).ok) {
       throw new Error(`existing worktree ${tree} has an unreadable HEAD commit`);
     }
+    // The base has moved since the tree was made. Best effort: the tree stays usable with older refs.
+    const denied = defaultDenyReadRoots();
+    if (isWorkingClone(input.source)) treeGit(root, home, ["config", "--replace-all", "remote.origin.fetch", TRACKING_REFSPEC], denied);
+    treeGit(root, home, ["-c", "protocol.file.allow=always", "fetch", "-q", "--no-tags", sharedObjectStore, TRACKING_REFSPEC], denied);
   } else {
     createOrderTree({ input, base, root, tree, home, sharedObjectStore });
   }
