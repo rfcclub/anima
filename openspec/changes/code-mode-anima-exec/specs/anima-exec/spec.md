@@ -15,6 +15,10 @@ The `anima_exec` tool SHALL accept a bounded JSON program (a list of steps, no e
 - **WHEN** a program repeats or joins saved values past the materialization budget
 - **THEN** the call fails closed with an `Error:` result before the expansion is built
 
+#### Scenario: The matcher cannot backtrack
+- **WHEN** `where` is text that a backtracking regular-expression engine would take exponential time on, such as `^(a+)+$`, and a saved line is thousands of characters long
+- **THEN** the pick is a bounded literal scan that finishes in linear time, and no regular-expression engine runs over model-supplied input
+
 ### Requirement: Policy parity for every call inside a program
 Each tool step SHALL execute through the same `executeTool` path, with the same agent, cwd, session and `ToolPolicy`, as a direct call, so path roots, read-only roots, secrets checks and violation logging apply unchanged.
 
@@ -23,7 +27,7 @@ Each tool step SHALL execute through the same `executeTool` path, with the same 
 - **THEN** the step result carries the same policy violation and the trace records the refused step
 
 ### Requirement: Structured result, trace and attribution
-`anima_exec` SHALL return a structured value: the saved value named by the top-level `result` selector (else the last step's value), a trace of every step with its tool, whether it was allowed, and the result size, so review and cost accounting see each call.
+`anima_exec` SHALL return a structured value: the saved value named by the top-level `result` selector (else the last step's value), `ok` and the `refused` step indices, a trace of every step with its tool, whether it was allowed, and the result size, so review and cost accounting see each call. The saved values and the returned value SHALL be cut at the same documented cap, and a refused step SHALL save nothing, so a refusal's `Error: ...` text never becomes part of the returned result.
 
 #### Scenario: Trace names every call
 - **WHEN** a program runs N steps
@@ -32,6 +36,14 @@ Each tool step SHALL execute through the same `executeTool` path, with the same 
 #### Scenario: The requested saved value is returned
 - **WHEN** a program sets `result` to the name of an earlier saved value that differs from the final step's value
 - **THEN** the returned `result` is that saved value, not the final step's
+
+#### Scenario: A refused step is flagged, not returned as data
+- **WHEN** a step's call is refused, and a later step picks, joins or names that step's saved value
+- **THEN** the result carries `ok: false` and the refused step's index, the refusal text stays only in the trace, and the refused step's saved value does not exist
+
+#### Scenario: One documented output cap
+- **WHEN** the returned saved value is longer than the cap
+- **THEN** it is cut at the same cap that applies to every saved value
 
 ### Requirement: Off by default; unchanged loops when disabled
 `anima_exec` SHALL be offered only when the agent lists it in `allowedTools`, and SHALL refuse to run when it is not listed; with the feature off, tool definitions and the existing loops are unchanged.

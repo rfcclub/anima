@@ -34,10 +34,14 @@ program without giving the model an expression language to exploit.
 - Tool steps go through `executeTool` with the caller's `agentName`, `cwd`, `sessionId`, `signal` and `policy`, so
   `checkPolicy`, `checkSecretsPath`, `checkBroadScan` and the violation logger behave exactly as for a direct call.
   The surface is also intersected with the agent's `allowedTools`, mirroring the auto guard.
-- Bounds: saved values are cut to 8,000 characters, the returned result to 20,000 characters, and a
-  cumulative materialization budget (500,000 characters) is charged before substitution builds an argument
-  and before a filter or join scans or concatenates. Truncating the returned value alone would not bound the
-  work, so exceeding the budget fails the program closed.
+- Bounds: saved values and the returned value are cut at the same 8,000-character cap (the result is always a
+  saved value, so a larger result cap would be unreachable), and a cumulative materialization budget
+  (500,000 characters) is charged before substitution builds an argument and before a filter or join scans or
+  concatenates. Truncating the returned value alone would not bound the work, so exceeding the budget fails
+  the program closed.
+- Refusals: a refused tool step keeps its `Error: ...` text in the trace, is listed in the result's `refused`
+  indices, sets `ok` to false, and saves nothing — so a later `pick`/`join`/`result` cannot return an error
+  string as if it were data. The program keeps running so one denied path does not discard the rest.
 - Cancellation/timeout: the caller signal is checked before each step and passed to each step, and the filter
   loop rechecks it every 256 lines; a step deadline stops the program before the next step starts.
 - Result selection: the top-level `result` name is honoured (`args.program ?? args` preserves it), falling back

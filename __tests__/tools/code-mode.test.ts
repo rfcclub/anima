@@ -7,7 +7,7 @@ import { executeTool } from "../../src/tools/executor";
 import { TurnRunner, type TurnContext, type TurnEvent } from "../../src/agents/turn-runner";
 import type { ToolPolicy } from "../../src/config/types";
 import type { ProviderRequest, ProviderResponse } from "../../src/providers/interface";
-import { MAX_PROGRAM_CHARS, runCodeMode } from "../../src/tools/code-mode";
+import { MAX_PROGRAM_CHARS, MAX_RESULT_CHARS, MAX_SAVED_CHARS, runCodeMode } from "../../src/tools/code-mode";
 
 const call = (name: string, args: Record<string, unknown>) => ({ id: "t1", name, arguments: JSON.stringify(args) });
 
@@ -21,6 +21,9 @@ function fixture() {
   writeFileSync(join(allowed, "b.ts"), "export const beta = 3;\n");
   writeFileSync(join(allowed, "big.txt"), "export const big = 1;\n".repeat(400));
   writeFileSync(join(allowed, "c.ts"), "call (alpha) now\n");
+  // A line that would make a backtracking regex engine take minutes; the literal matcher scans it linearly.
+  // Kept under the saved-value cap, so the pick sees the whole line instead of a truncated one.
+  writeFileSync(join(allowed, "redos.txt"), `${"a".repeat(7_000)}!\n`);
   writeFileSync(join(outside, "secret.ts"), "export const secret = 4;\n");
   return { root, allowed, outside, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
@@ -230,6 +233,97 @@ describe("anima_exec code mode", () => {
       const parsed = JSON.parse(out) as { result: string };
       expect(parsed.result).toContain("alpha");
       expect(parsed.result).not.toContain("beta");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("[AC-7] a refused step is flagged, and its error text is never returned as data", async () => {
+    const fx = fixture();
+    try {
+      const opts = { cwd: fx.allowed, agentName: "fixture", policy: policyWith("block", [fx.allowed]) };
+      const refused = await executeTool(call("anima_exec", {
+        result: "kept",
+        steps: [
+          { tool: "read", args: { path: "a.ts" }, save: "a" },
+          { tool: "read", args: { path: join(fx.outside, "secret.ts") }, save: "leak" },
+          { pick: ["a"], where: "^export", save: "kept" },
+        ],
+      }), opts);
+      const parsed = JSON.parse(refused) as {
+        result: string; ok: boolean; refused: number[]; trace: Array<Record<string, unknown>>;
+      };
+      // The returned value is the derived data, never the refusal text mixed in as if it were a result.
+      expect(parsed.result).toBe("export const alpha = 1;");
+      expect(parsed.ok).toBe(false);
+      expect(parsed.refused).toEqual([2]);
+      // The failure is visible in the structured result, not only to a reader of `trace`.
+      expect(String(parsed.trace[1]!.error)).toContain("Error:");
+
+      // A refused step saves nothing, so its error text cannot be picked, joined or returned as data.
+      const useRefused = await executeTool(call("anima_exec", {
+        result: "leak",
+        steps: [{ tool: "read", args: { path: join(fx.outside, "secret.ts") }, save: "leak" }],
+      }), opts);
+      expect(useRefused).toContain("Error:");
+      expect(useRefused).toContain("no saved value named leak");
+
+      // A program whose steps all succeed is marked ok.
+      const clean = await executeTool(call("anima_exec", {
+        result: "kept",
+        steps: [
+          { tool: "read", args: { path: "a.ts" }, save: "a" },
+          { pick: ["a"], where: "^export", save: "kept" },
+        ],
+      }), opts);
+      const cleanParsed = JSON.parse(clean) as { result: string; ok: boolean; refused: number[] };
+      expect(cleanParsed.ok).toBe(true);
+      expect(cleanParsed.refused).toEqual([]);
+      expect(cleanParsed.result).toBe("export const alpha = 1;");
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("[AC-8] the returned value is cut at the one documented cap", async () => {
+    const fx = fixture();
+    try {
+      const opts = { cwd: fx.allowed, agentName: "fixture", policy: policyWith("block", [fx.allowed]) };
+      // big.txt is larger than the saved-value cap, so the returned value is cut at that same cap —
+      // there is no larger, unreachable result cap behind it.
+      const out = await executeTool(call("anima_exec", {
+        result: "big",
+        steps: [{ tool: "read", args: { path: "big.txt" }, save: "big" }],
+      }), opts);
+      const parsed = JSON.parse(out) as { result: string };
+      expect(parsed.result).toContain("[truncated");
+      expect(parsed.result.length).toBeLessThanOrEqual(MAX_SAVED_CHARS + 64);
+      expect(MAX_RESULT_CHARS).toBe(MAX_SAVED_CHARS);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  test("[AC-9] a catastrophic-backtracking pattern is a literal, so a pick cannot block the event loop", async () => {
+    const fx = fixture();
+    try {
+      const opts = { cwd: fx.allowed, agentName: "fixture", policy: policyWith("block", [fx.allowed]) };
+      // The reviewer's repro was a `where` of `^(a+)+$` over `'a'.repeat(30)+'!'`, which backtracks
+      // exponentially. Here `where` is a literal string, so the 7,000-character line is one linear scan.
+      const started = performance.now();
+      const out = await executeTool(call("anima_exec", {
+        result: "kept",
+        steps: [
+          { tool: "read", args: { path: "redos.txt" }, save: "redos" },
+          { pick: ["redos"], where: "^(a+)+$", save: "kept" },
+        ],
+      }), opts);
+      const elapsed = performance.now() - started;
+      const parsed = JSON.parse(out) as { result: string; ok: boolean };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.result).toBe("");
+      // Generous against CI noise, far below the ~480 ms the same pattern takes as a regex in Bun.
+      expect(elapsed).toBeLessThan(250);
     } finally {
       fx.cleanup();
     }

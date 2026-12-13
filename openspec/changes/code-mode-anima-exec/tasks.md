@@ -10,6 +10,11 @@
       serialized arguments whatever their form and refuses over-long `where`; `pick` uses a literal matcher with
       `^`/`$` anchors instead of `RegExp`; a `Budget` charges substitution, tool output, filtering and joining before they run, and
       `codeModeCall` refuses oversized argument text before parsing it.
+- [x] Review revision 2: RED for AC-7 (a refused step is flagged, its error text never becomes data) and AC-8 (one
+      documented output cap) — 2 failing; then GREEN: focused test 8 pass / 48 expect calls. `MAX_RESULT_CHARS` is
+      now the saved-value cap, a refused step saves nothing and is listed under `refused` with `ok: false`.
+- [x] Review revision 3: AC-9 pins the reviewer's ReDoS repro (`where: "^(a+)+$"` over a 7,000-character line of
+      `a`) to a bounded literal scan — 9 pass / 51 expect calls in the focused suite.
 - [ ] `bun run typecheck` and the turn-runner suites cannot run in this work tree: `node_modules` is absent and the shared copies are broken symlinks (`bun-types` missing, `@anima/continuity-core` missing). The base commit fails the same way (verified by stashing this change), so this is an environment gap, not a regression.
 - [x] `bun scripts/publish-guard.ts . --public --since origin/master` reports no errors (1 warning: the names file is absent on this machine).
 
@@ -20,3 +25,6 @@
 - SC-4 (AC-4: off by default, cancellation): `__tests__/tools/code-mode.test.ts` -> `[AC-4] off by default, and cancellation stops before the next step`
 - Review finding (object-form bounds, bounded matcher, cumulative expansion): `__tests__/tools/code-mode.test.ts` -> `[AC-5] bounds the advertised object form, the matcher and cumulative expansion`
 - Review finding (requested result preserved): `__tests__/tools/code-mode.test.ts` -> `[AC-6] returns the saved value the program names, not always the last step`
+- Review finding (one documented output cap): `__tests__/tools/code-mode.test.ts` -> `[AC-8] the returned value is cut at the one documented cap`
+- Review finding (a refused step is flagged, never returned as data): `__tests__/tools/code-mode.test.ts` -> `[AC-7] a refused step is flagged, and its error text is never returned as data`
+- Review finding (no regex engine over model input): `__tests__/tools/code-mode.test.ts` -> `[AC-9] a catastrophic-backtracking pattern is a literal, so a pick cannot block the event loop`

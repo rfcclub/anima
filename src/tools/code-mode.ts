@@ -16,13 +16,13 @@ import { executeTool, type ExecuteToolOptions } from "./executor";
 export const CODE_MODE_SURFACE = ["read", "grep", "glob"] as const;
 export const CODE_MODE_TOOL = "anima_exec";
 
-/** Bounds: a program is short, its saved values are cut, its total materialized work is capped, and the
- *  returned value is cut. The total budget is what stops a program from amplifying a saved value into a
- *  huge scan/filter/join; cutting the returned value alone would not bound the work. */
+/** Bounds: a program is short, its saved values are cut, and its total materialized work is capped. The
+ *  total budget is what stops a program from amplifying a saved value into a huge scan/filter/join. */
 export const MAX_PROGRAM_CHARS = 16_000;
 export const MAX_STEPS = 32;
 export const MAX_SAVED_CHARS = 8_000;
-export const MAX_RESULT_CHARS = 20_000;
+/** The returned value is always a saved value, so one cap covers both; a larger result cap would be dead. */
+export const MAX_RESULT_CHARS = MAX_SAVED_CHARS;
 export const MAX_WHERE_CHARS = 256;
 export const MAX_TOTAL_CHARS = 500_000;
 
@@ -38,6 +38,10 @@ export interface CodeModeTraceEntry {
 
 export interface CodeModeResult {
   result: string;
+  /** False when any step was refused: the derived value alone would hide a partly-failed program. */
+  ok: boolean;
+  /** 1-based indices of the refused steps; a refused step saves nothing. */
+  refused: number[];
   trace: CodeModeTraceEntry[];
 }
 
@@ -204,6 +208,9 @@ export async function runCodeMode(args: Record<string, unknown>, opts: CodeModeO
     const budget = new Budget();
     let last = "";
 
+    /** Refused steps, 1-based, so the structured result flags a partial program instead of only the trace. */
+    const refused: number[] = [];
+
     for (const [index, step] of steps.entries()) {
       if (opts.signal?.aborted) fail(`aborted before step ${index + 1}`);
       const save = typeof step.save === "string" ? step.save : undefined;
@@ -222,13 +229,19 @@ export async function runCodeMode(args: Record<string, unknown>, opts: CodeModeO
           policy: opts.policy, logViolation: opts.logViolation, logCommand: opts.logCommand,
           commandTimeoutMs: opts.commandTimeoutMs,
         });
-        const refused = text.startsWith("Error:");
+        const wasRefused = text.startsWith("Error:");
         // Materialized tool output counts against the same budget: 32 unbounded reads cannot add up to a
         // multi-megabyte program just because each one is cut on the way into a saved value.
         budget.charge(text.length);
         trace.push({
-          op: "tool", tool: step.tool, allowed: !refused, chars: text.length, ...(refused ? { error: text } : {}),
+          op: "tool", tool: step.tool, allowed: !wasRefused, chars: text.length, ...(wasRefused ? { error: text } : {}),
         });
+        // A refusal is an error, not data: it stays in the trace and never enters a saved value, so a later
+        // `pick`/`join`/`result` cannot return `Error: ...` as if the model had read it from a file.
+        if (wasRefused) {
+          refused.push(index + 1);
+          continue;
+        }
         last = savedValue(text);
       } else if (step.pick !== undefined) {
         const matches = lineMatcher(String(step.where));
@@ -254,10 +267,15 @@ export async function runCodeMode(args: Record<string, unknown>, opts: CodeModeO
       if (save) saved.set(save, last);
     }
 
-    const key = result ?? (typeof steps[steps.length - 1]?.save === "string" ? steps[steps.length - 1]!.save as string : undefined);
+    const lastSave = steps[steps.length - 1]?.save;
+    // Fall back to the last step's value only when it was actually saved: a refused final step saves nothing,
+    // and an implicit selector must not turn that into a lookup error over a name the program never wrote.
+    const key = result ?? (typeof lastSave === "string" && saved.has(lastSave) ? lastSave : undefined);
     if (key !== undefined) last = readSaved(saved, key, steps.length);
     const value: CodeModeResult = {
       result: last.length > MAX_RESULT_CHARS ? `${last.slice(0, MAX_RESULT_CHARS)}\n[truncated ${last.length - MAX_RESULT_CHARS} characters]` : last,
+      ok: refused.length === 0,
+      refused,
       trace,
     };
     return JSON.stringify(value);

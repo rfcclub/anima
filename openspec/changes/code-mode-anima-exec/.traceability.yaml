@@ -27,3 +27,15 @@ scenarios:
     test: __tests__/tools/code-mode.test.ts
     assertion: '[AC-6] returns the saved value the program names, not always the last step'
     status: passing
+  - scenario: structured-result-trace-and-attribution-a-refused-step-is-flagged-not-returned-as-data
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-7] a refused step is flagged, and its error text is never returned as data'
+    status: passing
+  - scenario: structured-result-trace-and-attribution-one-documented-output-cap
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-8] the returned value is cut at the one documented cap'
+    status: passing
+  - scenario: bounded-declarative-program-with-a-read-only-tool-surface-the-matcher-cannot-backtrack
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-9] a catastrophic-backtracking pattern is a literal, so a pick cannot block the event loop'
+    status: passing
