@@ -14,6 +14,7 @@ import { LeaseLostError, type MeshClaim, type MeshJob } from "../mesh-jobs/clien
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
 import { issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
+import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
 import type { SessionRecord, WorkRecord, WorkStore } from "./store";
 import type { StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
@@ -41,6 +42,11 @@ export interface SessionResult {
 export interface SessionExecutor {
   /** The adapter that builds the sessions (`loop` for adapter #0); recorded with each session. */
   readonly adapterKind?: string;
+  /**
+   * Extra time after the deadline before the session is hard-stopped. Only an executor that stops its own work at the
+   * deadline and then spends this time on the handoff task may declare it; it reports such an end as `deadline`.
+   */
+  readonly handoffGraceMs?: number;
   /** Whether the write boundary holds on this host. Checked before every session. */
   ready(): { ok: true } | { ok: false; reason: string } | Promise<{ ok: true } | { ok: false; reason: string }>;
   /** Runs one session to a stop. Must stop and prove cessation when `signal` aborts. */
@@ -76,6 +82,9 @@ export interface WorkHandlerDeps {
   /** Recheck the standing review before a revision spends a work session. */
   validateRevision?: (work: WorkRecord) => Promise<{ ok: true } | { ok: false; reason: string }>;
   config?: WorkConfig;
+  /** Agents that may carry works besides `config.author`; each work is pinned to the one that first claims it. */
+  authors?: string[];
+  maxConcurrentWorks?: number;
   /**
    * Host-side safety net for a session that committed but did not publish. It returns
    * published=true only after the host itself pushed the branch and, for a start-work, opened the PR; the normal
@@ -119,6 +128,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   const { store, executor } = deps;
   const config = deps.config ?? loadWorkConfig({});
   const log: ConsumerLog = deps.log ?? (() => {});
+  const authors = new Set([config.author, ...(deps.authors ?? [])]);
+  const maxConcurrentWorks = deps.maxConcurrentWorks ?? authors.size;
+  let activeWorks = 0;
 
   const block = (workId: string, reason: string): WorkOutcome => {
     store.setState(workId, "blocked", reason);
@@ -129,19 +141,24 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   /** Consecutive temporary lookup failures recorded for this work since the last successful lookup. */
   const lookupRetries = (workId: string): number => store.countEventsSince(workId, LOOKUP_RETRY_EVENT, LOOKUP_RECOVERED_EVENT);
 
-  return {
+  const handler: WorkJobHandler = {
     async run({ worker, claim, job, jobs }): Promise<WorkOutcome> {
       const ref = parseWorkRef(job.workRef);
       if (!ref) {
         log("error", "work job has no readable work reference", { claimId: claim.id });
         return failed;
       }
-      if (worker !== config.author) {
+      if (!authors.has(worker)) {
         log("info", "work job is not for this worker", { agent: worker, author: config.author, claimId: claim.id });
         return failed;
       }
 
       const existing = store.getWork(ref.workId);
+      // Another listed author owns this work: leave the job for it. Failing it would end a live work.
+      if (existing && existing.author !== worker && authors.has(existing.author)) {
+        log("info", "work job is pinned to another author", { agent: worker, workId: existing.workId, claimId: claim.id });
+        return { kind: "release" };
+      }
       let work: WorkRecord;
       if (existing) {
         work = existing;
@@ -151,7 +168,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           return failed;
         }
         const created = store.createWork({
-          repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config, workId: ref.workId,
+          repo: job.target.repo, issue: job.target.number, approvedDigest: ref.digest, config: { ...config, author: worker }, workId: ref.workId,
         });
         if (created.refused) {
           log("info", "work refused", { reason: created.refused, workId: created.work.workId });
@@ -245,6 +262,19 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     },
   };
 
+  return {
+    async run(input) {
+      if (!authors.has(input.worker)) return handler.run(input);
+      if (activeWorks >= maxConcurrentWorks) return { kind: "release" };
+      activeWorks += 1;
+      try {
+        return await handler.run(input);
+      } finally {
+        activeWorks -= 1;
+      }
+    },
+  };
+
   async function runOne(
     work: WorkRecord, claim: MeshClaim, job: MeshJob, jobs: JobsPort,
     blockWork: (workId: string, reason: string) => WorkOutcome,
@@ -255,7 +285,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       const continuation = deps.continuation?.(work) ?? { ok: false as const, reason: "continuation check unavailable" };
       if (!continuation.ok) return blockWork(work.workId, continuation.reason);
     }
-    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter);
+    const reserved = store.reserveSession(work.workId, { jobId: job.id, claimId: claim.id }, adapter, executor.handoffGraceMs ?? 0);
     if (!reserved.ok) {
       log("info", "no session reserved", { workId: work.workId, reason: reserved.reason });
       return failed;
@@ -314,7 +344,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         deadlineAborted = true;
         controller.abort();
       }
-    }, reserved.deadlineMs);
+    }, reserved.deadlineMs + Math.max(0, executor.handoffGraceMs ?? 0));
 
     let result: SessionResult;
     try {
@@ -435,7 +465,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           // The answer may have come after the lease or generation went: neither a block nor a report is ours then.
           await settledGuard();
           if (!evidence.ok) {
-            return blockWork(work.workId, `publish fallback produced no verified pull request: ${evidence.reason}`);
+            return blockWork(work.workId, `${PUBLISH_FALLBACK_NO_PR_PREFIX}${evidence.reason}`);
           }
           if (fallback.host) {
             // SC-028: the pull request exists; failing to note who published it must not undo that.
@@ -472,7 +502,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           if (hasPublishedPr === true) {
             const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
             await settledGuard();
-            if (!evidence.ok) return blockWork(work.workId, `no verified pull request: ${evidence.reason}`);
+            if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
             store.setState(work.workId, "in-review");
             store.appendEvent(work.workId, "job-reported", { jobId: job.id, type: job.type });
             if (job.type === "start-work") store.setStartJob(work.workId, job.id);
@@ -544,7 +574,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           await settledGuard();
           const evidence = await deps.collectEvidence(work.workId, { revise: job.type === "revise", guard: settledGuard });
           await settledGuard(); // the answer may have come after the lease or generation went
-          if (!evidence.ok) return blockWork(work.workId, `no verified pull request: ${evidence.reason}`);
+          if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
           store.setState(work.workId, "in-review");
           store.appendEvent(work.workId, "job-reported", { jobId: job.id, type: job.type });
           if (job.type === "start-work") store.setStartJob(work.workId, job.id);
