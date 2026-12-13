@@ -306,6 +306,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
             configPath: defaultPipelineConfigPath(), gatewayUrl: config.gatewayUrl, work, presence, log,
             beforeIssueDispatch: reconcile,
             issueDispatch: work.orderMode !== "active",
+            ...(work.reviseStallMs !== undefined ? { reviseStallMs: work.reviseStallMs } : {}),
           });
         } catch (error) {
           log("error", "issue dispatch failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });
