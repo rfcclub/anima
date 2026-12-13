@@ -269,6 +269,30 @@ describe("memory substrate source", () => {
     ]);
   });
 
+  test("every rendered line has exactly one provenance entry, including a truncated one", async () => {
+    // Three records whose text does not fit the budget: the last rendered line
+    // is truncated. It still keeps its citation, so the rendered line count and
+    // the provenance list must agree: one entry per rendered record.
+    const store = fakeStore([
+      entry("p-1", "decision", daysAgo(1), "a".repeat(300)),
+      entry("p-2", "decision", daysAgo(2), "b".repeat(300)),
+      entry("p-3", "decision", daysAgo(3), "c".repeat(300)),
+    ]);
+    const adapter = new MappedFilesystemAdapter(
+      memoryMap(root(), { kinds: ["decision"], limit: 5, max_chars: 400 }),
+      { mapPath: "unused", memoryStore: store },
+    );
+    const results = await adapter.retrieve({ scopes: ["recent_learning"] });
+    const content = results[0].content;
+    const provenance = results[0].memoryProvenance ?? [];
+    expect(content.length).toBeLessThanOrEqual(400);
+    // header + one line per rendered record
+    expect(content.split("\n").length).toBe(provenance.length + 1);
+    // The last rendered line keeps its id: the citation is reserved, not lost.
+    const lastLine = content.split("\n").at(-1)!;
+    expect(lastLine).toContain(`id: ${provenance.at(-1)!.id}`);
+  });
+
   test("a record whose citation cannot fit is dropped rather than emitted bare", async () => {
     const store = fakeStore([entry("cite-too-long-for-block", "decision", daysAgo(1), "body")]);
     const adapter = new MappedFilesystemAdapter(
@@ -667,6 +691,62 @@ describe("memory substrate source against the real store interface", () => {
       const results = await adapter.retrieve({ scopes: ["recent_learning"] });
       expect(results[0].status).toBe("ok");
       expect(results[0].content).toContain("the buried decision");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("a new decision behind a frequently recalled backlog reaches the rendered block", async () => {
+    // bootstrap() would return the top-accessed page first, so a store full of
+    // often-recalled old neurons would hide a freshly written decision. The
+    // bounded recent() read must find it regardless of access counts.
+    const { AnimaEntityStore } = await import("../../src/memory/anima-entity-store");
+    tmp = mkdtempSync(join(tmpdir(), "substrate-memory-real-"));
+    writeFileSync(join(tmp, "soul.md"), "# Identity\nI am Test.");
+    writeFileSync(join(tmp, "state.md"), "# State\nWorking.");
+
+    const store = new AnimaEntityStore(join(tmp, "memory.db"));
+    await store.initialize();
+    const oldIds: string[] = [];
+    for (let i = 0; i < 60; i++) {
+      oldIds.push(
+        store.addNeuronRecord({
+          type: "fact",
+          scope: "fact",
+          content: `frequently recalled fact ${i}`,
+          tags: [],
+          source: "dream-sweep",
+          confidence: 0.6,
+          metadata: {},
+          createdAt: daysAgo(60 + i),
+        }),
+      );
+    }
+    // Recall the old records many times: they now outrank everything by
+    // access_count, which is exactly what bootstrap() sorts on first.
+    for (const id of oldIds) {
+      for (let n = 0; n < 5; n++) store.incrementAccess(id);
+    }
+    store.addNeuronRecord({
+      type: "decision",
+      scope: "decision",
+      content: "the fresh decision",
+      tags: [],
+      source: "dream-sweep",
+      confidence: 0.8,
+      metadata: {},
+      createdAt: daysAgo(1),
+    });
+
+    try {
+      const adapter = new MappedFilesystemAdapter(
+        memoryMap(tmp, { kinds: ["decision"], limit: 5 }),
+        { mapPath: "unused", memoryStore: store },
+      );
+      const results = await adapter.retrieve({ scopes: ["recent_learning"] });
+      expect(results[0].status).toBe("ok");
+      expect(results[0].content).toContain("the fresh decision");
+      expect(results[0].memoryProvenance).toHaveLength(1);
     } finally {
       store.close();
     }
