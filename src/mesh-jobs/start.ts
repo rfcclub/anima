@@ -5,7 +5,7 @@ import { loadMeshJobsConfig } from "./config";
 import { MeshJobConsumer, type ConsumerLog, type TurnRunner, type WorkJobHandler } from "./consumer";
 import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
-import { createReviewerImpact, reviewPoster, reviewTreePreparer } from "./review-tree";
+import { createReviewerImpact, reviewPoster } from "./review-tree";
 import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
 import { reviewStdoutText } from "./review-text";
 import { reviewVerdictRetainer } from "./verdict-retain";
@@ -160,9 +160,11 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       })),
       github: ghReader(spawnGh()),
       runTurn: cliTurnRunner(undefined, log),
-      // A review reads the code at its head, and a review the agent wrote but never submitted is posted for it
-      // through the agent's own App (#725). The body is passed through unchanged and never logged here.
-      prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo)),
+      // A review the agent wrote but never submitted is posted for it through the agent's own App (#725). The body is
+      // passed through unchanged and never logged here. No checkout of the reviewed head is prepared: the preparer
+      // failed on roughly one claim in ten (about half on 2026-12-12 and 2026-12-13) without saying why, and a review
+      // that reads the diff alone is what the consumer already runs when no tree is available. `reviewTreePreparer`
+      // stays exported for when a cause is found.
       ...(config.work?.codeMap?.enabled ? {
         reviewImpact: createReviewerImpact(config.work.codeMap, {
           defaultBase: config.work.base,
