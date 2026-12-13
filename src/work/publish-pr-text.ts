@@ -4,7 +4,7 @@ export interface HostPrTextInput {
   issue: number;
   workId: string;
   issueTitle: string;
-  stopCause: "deadline" | "max_reached";
+  stopCause: "deadline" | "max_reached" | "done";
   execMsUsed: number;
   sessionsUsed: number;
   testCommand: string[];
