@@ -1,22 +1,34 @@
 /**
  * Attributed claims — the shared provenance layer for substrate writes.
  *
- * This module owns the *claim record* that #155 pins: path, file format, id
+ * This module owns the *claim record* that #619 pins: path, file format, id
  * scheme, and the closed vocabularies for claim kind, status and uncertainty.
  * It also owns disagreement detection, resolution records, the projection
  * contract (a projection may shorten evidence but never raise authority), the
- * attribution flags that feed #156's detection backstop, and the migration
+ * attribution flags that feed #584's detection backstop, and the migration
  * freeze manifest.
  *
  * Residual, stated deliberately: attribution is a claim, not authentication.
- * `author` is a string the writer types into a plain file; until #156's write
+ * `author` is a string the writer types into a plain file; until #584's write
  * boundary separates actors, it is evidence of who says they wrote a record,
- * not proof. Nothing here refuses a write — that is #156's write gate.
+ * not proof. Nothing here refuses a write — that is #584's write gate.
  */
 
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { join, resolve, sep } from "node:path";
 
 // ─── Pinned locations and vocabularies ────────────────────────────
 
@@ -26,6 +38,8 @@ export const CLAIMS_FILE = "_claims/claims.jsonl";
 export const RESOLUTIONS_FILE = "_claims/resolutions.jsonl";
 /** Freeze hash manifest written before any attribution, relative to the root. */
 export const MANIFEST_FILE = "_claims/manifest.json";
+/** Cross-process lock serialising append transactions on the claim logs. */
+const APPEND_LOCK_FILE = "_claims/.append.lock";
 
 /**
  * Closed set of claim kinds. `observation` and `commitment` are the two levels
@@ -156,6 +170,14 @@ export class ClaimValidationError extends Error {
   }
 }
 
+/** Raised when the cross-process append lock cannot be acquired in time. */
+export class ClaimLockError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ClaimLockError";
+  }
+}
+
 // ─── Validation ───────────────────────────────────────────────────
 
 function isOneOf<T extends string>(values: readonly T[], value: unknown): value is T {
@@ -184,6 +206,14 @@ export function validateClaimInput(input: ClaimInput): ValidatedClaimInput {
   if (input.status !== undefined && !isOneOf(CLAIM_STATUSES, input.status)) {
     throw new ClaimValidationError(`unknown claim status: ${String(input.status)}`);
   }
+  // A writer may open a claim or retract its own latest one. `contested` and
+  // `resolved` are outcomes recorded by others; a writer choosing them would
+  // bypass the separate recorded resolution act.
+  if (input.status !== undefined && input.status !== "open" && input.status !== "retracted") {
+    throw new ClaimValidationError(
+      `writer-chosen status must be "open" or "retracted", got: ${input.status}`,
+    );
+  }
   if (!Array.isArray(input.evidence) || input.evidence.length === 0) {
     throw new ClaimValidationError("evidence must contain at least one reference");
   }
@@ -202,106 +232,416 @@ export function validateClaimInput(input: ClaimInput): ValidatedClaimInput {
 // ─── Files ────────────────────────────────────────────────────────
 
 function pathIn(root: string, relative: string): string {
-  return join(root, relative);
+  const rootAbs = resolve(root);
+  const absolute = resolve(rootAbs, relative);
+  if (absolute !== rootAbs && !absolute.startsWith(`${rootAbs}${sep}`)) {
+    throw new ClaimValidationError(`path escapes substrate root: ${relative}`);
+  }
+  return absolute;
 }
 
 function ensureParent(path: string): void {
   mkdirSync(join(path, ".."), { recursive: true });
 }
 
-function readJsonl<T>(path: string): T[] {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf-8")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as T);
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
+interface WithAppendLockOptions {
+  /** Total wait budget in ms before giving up. Defaults to 10s. */
+  timeoutMs?: number;
+  /** Delay between acquisition attempts in ms. Defaults to 5ms. */
+  pollMs?: number;
+}
+
+/**
+ * Serialise one read-modify-append transaction across processes.
+ *
+ * The lock is an O_EXCL (`wx`) file holding `{pid}` JSON, following the
+ * shared-writer lock pattern elsewhere in this codebase. A lock whose owner
+ * is demonstrably dead is reclaimed; a lock with a malformed or live owner is
+ * waited on until the timeout, then refused — never stolen.
+ */
+function withAppendLock<T>(root: string, fn: () => T, options: WithAppendLockOptions = {}): T {
+  const claimsDir = pathIn(root, "_claims");
+  mkdirSync(claimsDir, { recursive: true });
+  const lockPath = pathIn(root, APPEND_LOCK_FILE);
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const pollMs = options.pollMs ?? 5;
+  const marker = JSON.stringify({ pid: process.pid, nonce: randomUUID() });
+  const deadline = Date.now() + timeoutMs;
+
+  for (;;) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (reclaimDeadAppendLock(lockPath)) continue;
+      if (Date.now() >= deadline) {
+        throw new ClaimLockError(
+          `timed out after ${timeoutMs}ms waiting for claim append lock: ${lockPath}`,
+        );
+      }
+      sleepSync(pollMs);
+      continue;
+    }
+    try {
+      writeSync(fd, marker);
+      return fn();
+    } finally {
+      closeSync(fd);
+      try {
+        if (readFileSync(lockPath, "utf-8") === marker) unlinkSync(lockPath);
+      } catch {
+        // Another process/operator changed the lock; never unlink blindly.
+      }
+    }
+  }
+}
+
+function reclaimDeadAppendLock(lockPath: string): boolean {
+  let marker: string;
+  try {
+    marker = readFileSync(lockPath, "utf-8");
+  } catch {
+    return false;
+  }
+  let owner: { pid?: unknown; nonce?: unknown };
+  try {
+    owner = JSON.parse(marker) as { pid?: unknown; nonce?: unknown };
+  } catch {
+    return false;
+  }
+  if (
+    !Number.isInteger(owner.pid) ||
+    (owner.pid as number) <= 0 ||
+    typeof owner.nonce !== "string" ||
+    isProcessAlive(owner.pid as number)
+  ) {
+    return false;
+  }
+  try {
+    // Re-check the marker immediately before unlinking so a release/reacquire
+    // cannot be mistaken for the stale owner just inspected.
+    if (readFileSync(lockPath, "utf-8") !== marker) return false;
+    unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sleepSync(ms: number): void {
+  // Synchronous sleep without external dependencies: Atomics.wait is
+  // available on the Node/Bun main thread in this runtime. Fall back to a
+  // busy-free yield via SharedArrayBuffer when unavailable.
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // last-resort spin; only reached where Atomics.wait is unavailable
+    }
+  }
+}
+
+/**
+ * Read raw lines from a JSONL log. A trailing partial line (a writer died
+ * mid-append) is dropped so one torn write cannot poison later appends.
+ */
+function readJsonlLines(path: string): string[] {
+  if (!existsSync(path)) return [];
+  const content = readFileSync(path, "utf-8");
+  if (content.length === 0) return [];
+  const terminated = content.endsWith("\n");
+  const lines = content.split("\n");
+  lines.pop(); // trailing "" when terminated; torn partial line when not
+  void terminated;
+  return lines.map((line) => line.trim()).filter((line) => line.length > 0);
+}
+
+function readJsonl<T>(path: string, validate: (record: unknown) => T): T[] {
+  return readJsonlLines(path).map((line, index) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      throw new ClaimValidationError(`corrupt JSONL record at line ${index + 1} in ${path}`);
+    }
+    return validate(parsed);
+  });
+}
+
+/**
+ * Append one record with a single O_APPEND write and fsync. Callers must hold
+ * the append lock (see `withAppendLock`) so version/supersedes computation and
+ * the write form one transaction.
+ */
 function appendJsonl(path: string, record: unknown): void {
   ensureParent(path);
-  const existing = existsSync(path) ? readFileSync(path, "utf-8") : "";
-  const separator = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-  writeFileSync(path, `${existing}${separator}${JSON.stringify(record)}\n`);
+  // A torn final line (writer died mid-append) would otherwise glue the new
+  // record onto a partial line and corrupt both. Under the append lock it is
+  // safe to drop that tail here; readers also ignore an unterminated tail.
+  truncateTornTail(path);
+  const needsSeparator = existsSync(path) && fstatSize(path) > 0 && !readEndsWithNewline(path);
+  const fd = openSync(path, "a");
+  try {
+    writeSync(fd, `${needsSeparator ? "\n" : ""}${JSON.stringify(record)}\n`);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function truncateTornTail(path: string): void {
+  if (!existsSync(path)) return;
+  const content = readFileSync(path, "utf-8");
+  if (content.length === 0 || content.endsWith("\n")) return;
+  const lastNewline = content.lastIndexOf("\n");
+  const tail = content.slice(lastNewline + 1);
+  try {
+    JSON.parse(tail);
+  } catch {
+    const keep = content.slice(0, lastNewline + 1);
+    writeFileSync(path, keep, "utf-8");
+  }
+}
+
+function fstatSize(path: string): number {
+  const fd = openSync(path, "r");
+  try {
+    return fstatSync(fd).size;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readEndsWithNewline(path: string): boolean {
+  const fd = openSync(path, "r");
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return true;
+    const buffer = Buffer.alloc(1);
+    readSync(fd, buffer, 0, 1, size - 1);
+    return buffer[0] === 0x0a;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function hashId(prefix: string, content: string): string {
   return `${prefix}_${createHash("sha256").update(content).digest("hex").slice(0, 16)}`;
 }
 
-/** Read the append-only claim log. Missing file reads as an empty log. */
+function asRecord(value: unknown, where: string): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new ClaimValidationError(`${where} must be a JSON object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function validateStoredClaim(value: unknown, where: string): ClaimRecord {
+  const record = asRecord(value, where);
+  const stringField = (field: string): string => {
+    const fieldValue = record[field];
+    if (typeof fieldValue !== "string" || fieldValue.length === 0) {
+      throw new ClaimValidationError(`${where}.${field} must be a non-empty string`);
+    }
+    return fieldValue;
+  };
+  if (!Number.isInteger(record.version) || (record.version as number) < 1) {
+    throw new ClaimValidationError(`${where}.version must be a positive integer`);
+  }
+  if (!isOneOf(CLAIM_KINDS, record.kind)) {
+    throw new ClaimValidationError(`${where}.kind is outside the pinned vocabulary: ${String(record.kind)}`);
+  }
+  if (!isOneOf(CLAIM_STATUSES, record.status)) {
+    throw new ClaimValidationError(`${where}.status is outside the pinned vocabulary: ${String(record.status)}`);
+  }
+  if (!isOneOf(UNCERTAINTY_LEVELS, record.uncertainty)) {
+    throw new ClaimValidationError(`${where}.uncertainty is outside the pinned vocabulary: ${String(record.uncertainty)}`);
+  }
+  if (
+    !Array.isArray(record.evidence) ||
+    record.evidence.length === 0 ||
+    record.evidence.some((ref) => typeof ref !== "string" || ref.trim().length === 0)
+  ) {
+    throw new ClaimValidationError(`${where}.evidence must contain at least one reference`);
+  }
+  if (record.supersedes !== undefined && (typeof record.supersedes !== "string" || record.supersedes.length === 0)) {
+    throw new ClaimValidationError(`${where}.supersedes must be a non-empty string when present`);
+  }
+  return {
+    id: stringField("id"),
+    version: record.version as number,
+    kind: record.kind as ClaimKind,
+    topic: stringField("topic"),
+    statement: stringField("statement"),
+    author: stringField("author"),
+    subject: stringField("subject"),
+    evidence: [...(record.evidence as string[])],
+    uncertainty: record.uncertainty as UncertaintyLevel,
+    status: record.status as ClaimStatus,
+    ...(record.supersedes !== undefined ? { supersedes: record.supersedes as string } : {}),
+    recordedAt: stringField("recordedAt"),
+  };
+}
+
+function validateStoredResolution(value: unknown, where: string): ResolutionRecord {
+  const record = asRecord(value, where);
+  const stringField = (field: string): string => {
+    const fieldValue = record[field];
+    if (typeof fieldValue !== "string" || fieldValue.length === 0) {
+      throw new ClaimValidationError(`${where}.${field} must be a non-empty string`);
+    }
+    return fieldValue;
+  };
+  if (
+    !Array.isArray(record.resolves) ||
+    record.resolves.length === 0 ||
+    record.resolves.some((ref) => typeof ref !== "string" || ref.length === 0)
+  ) {
+    throw new ClaimValidationError(`${where}.resolves must contain at least one claim id`);
+  }
+  return {
+    id: stringField("id"),
+    resolves: [...(record.resolves as string[])],
+    by: stringField("by"),
+    note: stringField("note"),
+    recordedAt: stringField("recordedAt"),
+  };
+}
+
+/**
+ * Read the append-only claim log. Missing file reads as an empty log. Stored
+ * records are re-validated against the pinned vocabularies, so a hand-edited
+ * line outside them is refused loudly instead of flowing downstream.
+ */
 export function readClaims(root: string): ClaimRecord[] {
-  return readJsonl<ClaimRecord>(pathIn(root, CLAIMS_FILE));
+  return readJsonl(pathIn(root, CLAIMS_FILE), (value) => validateStoredClaim(value, "claim record"));
 }
 
 /** Read the append-only resolution log. Missing file reads as an empty log. */
 export function readResolutions(root: string): ResolutionRecord[] {
-  return readJsonl<ResolutionRecord>(pathIn(root, RESOLUTIONS_FILE));
+  return readJsonl(pathIn(root, RESOLUTIONS_FILE), (value) =>
+    validateStoredResolution(value, "resolution record"),
+  );
 }
 
 /**
  * Append one attributed claim. The previous claim by the same author on the
  * same topic is linked with `supersedes` and left untouched in the log.
+ *
+ * The read of the previous version, the id/version computation and the append
+ * run inside one cross-process locked transaction, and the record is written
+ * with a single O_APPEND write — concurrent writers can neither erase each
+ * other's records nor observe a half-written line through a later append.
  */
 export function appendClaim(root: string, input: ClaimInput): ClaimRecord {
   const valid = validateClaimInput(input);
-  const existing = readClaims(root);
-  const previous = [...existing]
-    .reverse()
-    .find((claim) => claim.topic === valid.topic && claim.author === valid.author);
+  return withAppendLock(root, () => {
+    const existing = readClaims(root);
+    const previous = [...existing]
+      .reverse()
+      .find((claim) => claim.topic === valid.topic && claim.author === valid.author);
 
-  const version = previous ? previous.version + 1 : 1;
-  const record: ClaimRecord = {
-    id: hashId(
-      "clm",
-      [valid.author, valid.topic, valid.statement, String(version), String(existing.length)].join("|"),
-    ),
-    version,
-    kind: valid.kind,
-    topic: valid.topic,
-    statement: valid.statement,
-    author: valid.author,
-    subject: valid.subject,
-    evidence: valid.evidence,
-    uncertainty: valid.uncertainty,
-    status: valid.status ?? "open",
-    ...(previous ? { supersedes: previous.id } : {}),
-    recordedAt: new Date().toISOString(),
-  };
+    const version = previous ? previous.version + 1 : 1;
+    const recordedAt = new Date().toISOString();
+    const record: ClaimRecord = {
+      id: hashId(
+        "clm",
+        [
+          valid.author,
+          valid.topic,
+          valid.statement,
+          String(version),
+          String(existing.length),
+          recordedAt,
+          randomUUID(),
+        ].join("|"),
+      ),
+      version,
+      kind: valid.kind,
+      topic: valid.topic,
+      statement: valid.statement,
+      author: valid.author,
+      subject: valid.subject,
+      evidence: valid.evidence,
+      uncertainty: valid.uncertainty,
+      status: valid.status,
+      ...(previous ? { supersedes: previous.id } : {}),
+      recordedAt,
+    };
 
-  appendJsonl(pathIn(root, CLAIMS_FILE), record);
-  return record;
+    appendJsonl(pathIn(root, CLAIMS_FILE), record);
+    return record;
+  });
 }
 
 /**
  * Record a resolution act: the separate, recorded step that settles contested
- * claims. Appending a resolution never rewrites the claim log.
+ * claims. Appending a resolution never rewrites the claim log. The `by` actor
+ * and timestamp are part of the id, so two actors recording the same note do
+ * not collide.
  */
 export function recordResolution(root: string, input: ResolutionInput): ResolutionRecord {
   if (!Array.isArray(input.resolves) || input.resolves.length === 0) {
     throw new ClaimValidationError("a resolution must name the claim it resolves");
   }
-  const record: ResolutionRecord = {
-    id: hashId("res", input.resolves.join("|") + "|" + input.note),
-    resolves: [...input.resolves],
-    by: requireText(input.by, "by"),
-    note: requireText(input.note, "note"),
-    recordedAt: new Date().toISOString(),
-  };
-  appendJsonl(pathIn(root, RESOLUTIONS_FILE), record);
-  return record;
+  const by = requireText(input.by, "by");
+  const note = requireText(input.note, "note");
+  const resolves = input.resolves.map((ref) => requireText(ref, "resolution target"));
+  return withAppendLock(root, () => {
+    const recordedAt = new Date().toISOString();
+    const record: ResolutionRecord = {
+      id: hashId("res", [...resolves, by, note, recordedAt, randomUUID()].join("|")),
+      resolves,
+      by,
+      note,
+      recordedAt,
+    };
+    appendJsonl(pathIn(root, RESOLUTIONS_FILE), record);
+    return record;
+  });
 }
 
 // ─── Disagreement ─────────────────────────────────────────────────
 
 /**
- * Topics where more than one author holds an open claim. Both records are
- * kept; this only reports that the disagreement exists.
+ * Topics where more than one author currently holds an open claim.
+ *
+ * Only each author's latest version on a topic counts: a claim that has been
+ * superseded is history, not a current position. Retracted latest versions
+ * and claims covered by a recorded resolution no longer hold the topic open,
+ * so retracting or resolving actually closes a disagreement. Both records
+ * stay in the log; this only reports current disagreement.
  */
-export function detectDisagreements(claims: ClaimRecord[]): Disagreement[] {
-  const topics = new Map<string, ClaimRecord[]>();
+export function detectDisagreements(
+  claims: ClaimRecord[],
+  resolutions: ResolutionRecord[] = [],
+): Disagreement[] {
+  const resolved = new Set(resolutions.flatMap((resolution) => resolution.resolves));
+  const superseded = new Set(
+    claims.flatMap((claim) => (claim.supersedes ? [claim.supersedes] : [])),
+  );
+
+  const latestByAuthorTopic = new Map<string, ClaimRecord>();
   for (const claim of claims) {
-    if (claim.status === "retracted") continue;
+    latestByAuthorTopic.set(`${claim.topic}\0${claim.author}`, claim);
+  }
+
+  const topics = new Map<string, ClaimRecord[]>();
+  for (const claim of latestByAuthorTopic.values()) {
+    if (superseded.has(claim.id)) continue;
+    if (claim.status === "retracted" || claim.status === "resolved") continue;
+    if (resolved.has(claim.id)) continue;
     const group = topics.get(claim.topic) ?? [];
     group.push(claim);
     topics.set(claim.topic, group);
@@ -359,9 +699,17 @@ function renderProjectedText(claim: ClaimRecord, evidence: string[]): string {
   return `[${claim.kind}] ${claim.statement} (claimed by ${claim.author}${about}; uncertainty: ${claim.uncertainty}; evidence: ${source})`;
 }
 
+const UNCERTAINTY_RANK: Record<UncertaintyLevel, number> = Object.fromEntries(
+  UNCERTAINTY_LEVELS.map((level, index) => [level, index]),
+) as Record<UncertaintyLevel, number>;
+
 /**
- * Ids of claims whose projected kind outranks the stored kind. An empty list
- * means the projection preserved every claim's authority.
+ * Ids of projected claims that raise authority over the stored claim: a kind
+ * or uncertainty rank higher than stored, a changed author/subject, text that
+ * restates the claim at a higher authority, or an id with no stored source.
+ * Unknown ids and out-of-vocabulary values are violations (fail-closed), so a
+ * projection cannot launder authority through a gap. An empty list means the
+ * projection preserved every claim's authority.
  */
 export function projectionAuthorityViolations(
   claims: ClaimRecord[],
@@ -371,8 +719,27 @@ export function projectionAuthorityViolations(
   const violations: string[] = [];
   for (const item of projected) {
     const original = stored.get(item.id);
-    if (!original) continue;
-    if (AUTHORITY_RANK[item.kind] > AUTHORITY_RANK[original.kind]) violations.push(item.id);
+    if (!original) {
+      violations.push(item.id);
+      continue;
+    }
+    const kindRank = AUTHORITY_RANK[item.kind];
+    const originalKindRank = AUTHORITY_RANK[original.kind];
+    const uncertaintyRank = UNCERTAINTY_RANK[item.uncertainty];
+    const originalUncertaintyRank = UNCERTAINTY_RANK[original.uncertainty];
+    if (
+      kindRank === undefined ||
+      originalKindRank === undefined ||
+      uncertaintyRank === undefined ||
+      originalUncertaintyRank === undefined ||
+      kindRank > originalKindRank ||
+      uncertaintyRank > originalUncertaintyRank ||
+      item.author !== original.author ||
+      item.subject !== original.subject ||
+      item.text !== renderProjectedText(original, item.evidence)
+    ) {
+      violations.push(item.id);
+    }
   }
   return violations;
 }
@@ -384,7 +751,14 @@ export function projectionAuthorityViolations(
  * shared commitment rewritten by a different instance, or a claim about
  * another instance's self-model that overrides that instance's own latest
  * claim on the topic. The flag names the writer as claimed and the absent
- * revision record; detection, reporting and refusal are #156's.
+ * revision record; detection, reporting and refusal are #584's.
+ *
+ * The commitment branch compares against the latest live commitment on the
+ * topic, and the self-model branch against the latest claim *by the subject*
+ * on the topic — never against whatever claim happened to come immediately
+ * before. An intervening claim by anyone else therefore cannot hide a
+ * rewrite, and a first claim about another instance's self-model on a topic
+ * the instance itself has written on is still flagged.
  */
 export function attributionFlags(
   claims: ClaimRecord[],
@@ -392,28 +766,53 @@ export function attributionFlags(
 ): AttributionFlag[] {
   const resolved = new Set(resolutions.flatMap((resolution) => resolution.resolves));
   const flags: AttributionFlag[] = [];
-  const latest = new Map<string, ClaimRecord>();
+  const latestCommitmentByTopic = new Map<string, ClaimRecord>();
+  const latestByAuthorTopic = new Map<string, ClaimRecord>();
+  const superseded = new Set(
+    claims.flatMap((claim) => (claim.supersedes ? [claim.supersedes] : [])),
+  );
 
   for (const claim of claims) {
-    const previous = latest.get(claim.topic);
-    latest.set(claim.topic, claim);
-    if (!previous) continue;
-    if (resolved.has(claim.id)) continue;
+    if (!resolved.has(claim.id)) {
+      const previousCommitment =
+        claim.kind === "commitment"
+          ? latestCommitmentByTopic.get(claim.topic)
+          : undefined;
+      const commitmentRewritten =
+        previousCommitment !== undefined &&
+        previousCommitment.author !== claim.author &&
+        !superseded.has(previousCommitment.id);
 
-    const sharedCommitmentRewritten =
-      claim.kind === "commitment" && previous.author !== claim.author;
-    const selfModelOverridden =
-      claim.subject !== claim.author && previous.subject === claim.subject;
+      const previousBySubject =
+        claim.subject !== claim.author
+          ? latestByAuthorTopic.get(`${claim.topic}\0${claim.subject}`)
+          : undefined;
+      const selfModelOverridden =
+        previousBySubject !== undefined &&
+        previousBySubject.subject === claim.subject &&
+        !superseded.has(previousBySubject.id);
 
-    if (!sharedCommitmentRewritten && !selfModelOverridden) continue;
-    flags.push({
-      topic: claim.topic,
-      claimedWriter: claim.author,
-      previousAuthor: previous.author,
-      previousClaimId: previous.id,
-      claimId: claim.id,
-      absentRevisionRecord: claim.id,
-    });
+      const previous = commitmentRewritten
+        ? previousCommitment
+        : selfModelOverridden
+          ? previousBySubject
+          : undefined;
+      if (previous) {
+        flags.push({
+          topic: claim.topic,
+          claimedWriter: claim.author,
+          previousAuthor: previous.author,
+          previousClaimId: previous.id,
+          claimId: claim.id,
+          absentRevisionRecord: claim.id,
+        });
+      }
+    }
+
+    if (claim.kind === "commitment") {
+      latestCommitmentByTopic.set(claim.topic, claim);
+    }
+    latestByAuthorTopic.set(`${claim.topic}\0${claim.author}`, claim);
   }
   return flags;
 }
@@ -427,8 +826,17 @@ function sha256(content: string): string {
 /**
  * Freeze the current content of the given files (paths relative to `root`).
  * Written before any attribution so a later check can show nothing was lost.
+ * Refuses to overwrite an existing manifest: re-freezing after a loss would
+ * silently cover it up, so a second freeze is an explicit operator act, not a
+ * silent success.
  */
 export function writeAttributionManifest(root: string, files: string[]): AttributionManifest {
+  const manifestPath = pathIn(root, MANIFEST_FILE);
+  if (existsSync(manifestPath)) {
+    throw new ClaimValidationError(
+      `attribution manifest already exists; refusing to overwrite it: ${MANIFEST_FILE}`,
+    );
+  }
   const hashes: Record<string, string> = {};
   for (const file of files) {
     hashes[file] = sha256(readFileSync(pathIn(root, file), "utf-8"));

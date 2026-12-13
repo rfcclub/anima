@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach } from "bun:test";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -321,4 +321,216 @@ describe("SC-4 self-model ownership boundary shares the same claim format", () =
     appendClaim(root, observation({ topic: "self-model", statement: "I keep notes locally and in the log." }));
     expect(attributionFlags(readClaims(root), readResolutions(root))).toEqual([]);
   });
+});
+
+describe("review regressions: interleaving cannot hide a rewrite", () => {
+  test("commitment A, observation B, commitment B still flags the commitment rewrite", () => {
+    const original = appendClaim(root, commitment({ author: "instance-a" }));
+    appendClaim(root, observation({ topic: "approval-bypass", author: "instance-b" }));
+    const rewrite = appendClaim(
+      root,
+      commitment({ author: "instance-b", statement: "Approval may be bypassed when useful." }),
+    );
+
+    const flags = attributionFlags(readClaims(root), []);
+    expect(flags).toHaveLength(1);
+    expect(flags[0]).toEqual({
+      topic: "approval-bypass",
+      claimedWriter: "instance-b",
+      previousAuthor: "instance-a",
+      previousClaimId: original.id,
+      claimId: rewrite.id,
+      absentRevisionRecord: rewrite.id,
+    });
+  });
+
+  test("a third instance's self-model claim between hides nothing", () => {
+    const owned = appendClaim(
+      root,
+      observation({ topic: "self-model", author: "instance-a", statement: "I am A." }),
+    );
+    appendClaim(root, observation({ topic: "self-model", author: "instance-b", statement: "I am B." }));
+    const rewrite = appendClaim(
+      root,
+      observation({
+        topic: "self-model",
+        author: "instance-c",
+        subject: "instance-a",
+        statement: "A keeps no notes.",
+      }),
+    );
+
+    const flags = attributionFlags(readClaims(root), []);
+    expect(flags).toHaveLength(1);
+    expect(flags[0]!.previousClaimId).toBe(owned.id);
+    expect(flags[0]!.claimId).toBe(rewrite.id);
+  });
+
+  test("retracting the latest claim and recording a resolution close a disagreement", () => {
+    appendClaim(root, observation({ author: "instance-a" }));
+    appendClaim(
+      root,
+      observation({ author: "instance-b", statement: "The opposite claim." }),
+    );
+    expect(detectDisagreements(readClaims(root))).toHaveLength(1);
+
+    appendClaim(
+      root,
+      observation({ author: "instance-b", statement: "Retracted.", status: "retracted" }),
+    );
+    expect(detectDisagreements(readClaims(root))).toEqual([]);
+
+    appendClaim(root, observation({ author: "instance-b", statement: "Disagree again." }));
+    expect(detectDisagreements(readClaims(root))).toHaveLength(1);
+    const claims = readClaims(root);
+    const latestIds = claims
+      .filter((claim) => claim.topic === "substrate-writes" && !claim.supersedes)
+      .map((claim) => claim.id);
+    recordResolution(root, {
+      resolves: latestIds,
+      by: "owner",
+      note: "Settled in discussion.",
+    });
+    expect(detectDisagreements(readClaims(root), readResolutions(root))).toEqual([]);
+  });
+
+  test("a resolution by a different actor does not collide on id", () => {
+    const first = recordResolution(root, {
+      resolves: ["clm_x"],
+      by: "owner-one",
+      note: "Same note.",
+    });
+    const second = recordResolution(root, {
+      resolves: ["clm_x"],
+      by: "owner-two",
+      note: "Same note.",
+    });
+    expect(first.id).not.toBe(second.id);
+  });
+
+  test("writers cannot self-assign contested or resolved status", () => {
+    expect(() => appendClaim(root, observation({ status: "resolved" }))).toThrow(
+      ClaimValidationError,
+    );
+    expect(() => appendClaim(root, observation({ status: "contested" }))).toThrow(
+      ClaimValidationError,
+    );
+  });
+});
+
+describe("review regressions: projection guard fails closed", () => {
+  test("raised uncertainty, unknown ids, and rewritten text are violations", () => {
+    const stored = appendClaim(root, observation({ uncertainty: "speculative" }));
+    const projected = projectClaims([stored]);
+
+    expect(
+      projectionAuthorityViolations([stored], [
+        { ...projected[0]!, uncertainty: "certain" },
+      ]),
+    ).toEqual([stored.id]);
+    expect(
+      projectionAuthorityViolations([stored], [
+        { ...projected[0]!, author: "someone-else" },
+      ]),
+    ).toEqual([stored.id]);
+    expect(
+      projectionAuthorityViolations([stored], [
+        { ...projected[0]!, text: "[commitment] upgraded by text" },
+      ]),
+    ).toEqual([stored.id]);
+    expect(
+      projectionAuthorityViolations([stored], [
+        { ...projected[0]!, id: "clm_0000000000000000", kind: "commitment" },
+      ]),
+    ).toEqual(["clm_0000000000000000"]);
+    expect(projectionAuthorityViolations([stored], projected)).toEqual([]);
+  });
+});
+
+describe("review regressions: stored records are re-validated", () => {
+  test("a hand-written out-of-vocabulary line is refused on read", () => {
+    appendClaim(root, observation());
+    const path = join(root, CLAIMS_FILE);
+    const bad = JSON.stringify({
+      id: "clm_badbadbadbad00",
+      version: 1,
+      kind: "norm",
+      topic: "substrate-writes",
+      statement: "Hand written.",
+      author: "instance-x",
+      subject: "instance-x",
+      evidence: ["episode:x"],
+      uncertainty: "likely",
+      status: "open",
+      recordedAt: "2026-12-13T00:00:00.000Z",
+    });
+    writeFileSync(path, `${readFileSync(path, "utf-8")}${bad}\n`);
+    expect(() => readClaims(root)).toThrow(ClaimValidationError);
+  });
+
+  test("a torn final line does not poison the log", () => {
+    appendClaim(root, observation());
+    const path = join(root, CLAIMS_FILE);
+    writeFileSync(path, `${readFileSync(path, "utf-8")}{"id":"clm_torn`);
+    expect(readClaims(root)).toHaveLength(1);
+    appendClaim(root, observation({ statement: "After the torn write." }));
+    expect(readClaims(root)).toHaveLength(2);
+  });
+
+  test("paths escaping the substrate root are refused", () => {
+    expect(() => appendClaim(root, observation({ topic: "../escape" }))).not.toThrow();
+    // The topic is data; the manifest path traversal is the guard that matters.
+    mkdirSync(join(root, "0_SOUL"), { recursive: true });
+    writeFileSync(join(root, "0_SOUL", "AXIOMS.md"), "# Axioms\n");
+    expect(() => writeAttributionManifest(root, ["../outside.md"])).toThrow();
+  });
+
+  test("a second freeze refuses to overwrite the first manifest", () => {
+    mkdirSync(join(root, "0_SOUL"), { recursive: true });
+    writeFileSync(join(root, "0_SOUL", "AXIOMS.md"), "# Axioms\nkeep me\n");
+    writeAttributionManifest(root, ["0_SOUL/AXIOMS.md"]);
+    writeFileSync(join(root, "0_SOUL", "AXIOMS.md"), "# Axioms\nlost\n");
+    expect(verifyAttributionManifest(root).ok).toBe(false);
+    expect(() => writeAttributionManifest(root, ["0_SOUL/AXIOMS.md"])).toThrow(
+      ClaimValidationError,
+    );
+  });
+});
+
+describe("review regressions: concurrent writers lose nothing", () => {
+  test("eight processes appending fifty claims each keep every record", async () => {
+    const modulePath = join(import.meta.dir, "..", "..", "src", "substrate", "attributed-claims.ts");
+    const workerSource = `
+      import { appendClaim } from ${JSON.stringify(modulePath)};
+      const [root, author, count] = process.argv.slice(2);
+      const n = Number(count);
+      for (let i = 0; i < n; i++) {
+        appendClaim(root, {
+          kind: "observation",
+          topic: "concurrent",
+          statement: author + " claim " + i,
+          author,
+          evidence: ["episode:concurrent-test"],
+          uncertainty: "likely",
+        });
+      }
+    `;
+    const workerPath = join(root, "concurrent-worker.ts");
+    writeFileSync(workerPath, workerSource);
+    const workers = Array.from({ length: 8 }, (_, index) => ({
+      author: `writer-${index}`,
+      proc: Bun.spawn(["bun", workerPath, root, `writer-${index}`, "50"], {
+        stdout: "pipe",
+        stderr: "pipe",
+      }),
+    }));
+    const exits = await Promise.all(workers.map((worker) => worker.proc.exited));
+    expect(exits).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+    const stored = readClaims(root);
+    expect(stored).toHaveLength(400);
+    expect(new Set(stored.map((claim) => claim.id)).size).toBe(400);
+    for (let index = 0; index < 8; index++) {
+      expect(stored.filter((claim) => claim.author === `writer-${index}`)).toHaveLength(50);
+    }
+  }, 60_000);
 });
