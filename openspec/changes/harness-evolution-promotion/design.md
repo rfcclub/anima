@@ -11,13 +11,15 @@ from evaluated to in-use, and nothing else.
   the receipt would never expire.
 - **Provenance.** A digest over caller-provided fields proves only consistency, never who issued the receipt. The
   ledger therefore takes a `TrustedEvaluator` and refuses with `receipt-untrusted` unless the receipt names that
-  evaluator and the evaluator's own store has a record that matches the receipt field for field. `submit`,
-  `advance` and `rollback` all call `receiptProblem`, so a receipt that is untrusted or stale refuses a later
-  transition, not only the first.
+  evaluator and the evaluator's own store has a record that matches the receipt field for field. `submit` and
+  `advance` call `receiptProblem` on the stored receipt, so a receipt that is untrusted or stale refuses a later
+  forward transition, not only the first. `rollback` deliberately does not: a stale or withdrawn receipt already
+  blocks every forward stage, so gating the restore on it would trap a bad version live with no recovery path.
+  Rollback needs what a recovery actually needs — an operator approval, a checkpoint id and a routable stage.
 - **Transitions.** `advance(module, to, approval)` requires the exact predecessor stage (`stage-order` otherwise) and
   an operator approval for `rollout` and `active` (`approval-required` otherwise). `rollback` requires a stage that
-  can route, a fresh trusted receipt and a non-empty checkpoint id. The stage change and its audit row are one
-  transaction; a refused rollback records `to: null` because no stage changed.
+  can route, an operator approval and a non-empty checkpoint id, and not a fresh receipt (see above). The
+  stage change and its audit row are one transaction; a refused rollback records `to: null` because no stage changed.
 - **Incumbent vs candidate.** `promotions` holds only the candidate decision (one at a time); `module_incumbents`
   holds the version in use and the checkpoint. `submit` replaces the candidate row when the last candidate is
   `candidate`, `active` or `rolled-back` (`promotion-in-flight` while it is `shadow`/`rollout`), so a module can run
@@ -39,7 +41,11 @@ from evaluated to in-use, and nothing else.
   never be re-pinned to another. `admissions` is monotonic per `(account, work)` via `MAX`, so a rollback restores
   the module version without refunding or resetting a work's shared-account spend (#740).
 - **Audit.** One append-only `promotion_audit` table records accepted and refused decisions, accepted and refused
-  pins and routes, delivered effects and superseded ones. The private writer is `record`; the reader is `audit`.
+  pins and routes, delivered effects and superseded ones. An accepted `advanced`/`rolled-back` row names the
+  operator whose approval backed it (`approved_by`, exposed as `approvedBy`; null for a dry-run shadow), and a
+  `routed` row names the profile that was selected or refused (`profile`), so the audit answers *who* approved a
+  rollout, an activation or a rollback and *which* profile a work was routed to. A store written before those
+  columns existed gains them in place via `ALTER TABLE`. The private writer is `record`; the reader is `audit`.
 
 ## Rollback plan
 
@@ -51,9 +57,10 @@ and can be deleted. No data migration exists to reverse.
 
 `test/evaluation/harness-promotion.test.ts` drives a fake apply port and an injected clock against a temporary
 SQLite file: absent/stale/future-dated/unbound/untrusted receipts (with a mock evaluator issuer), the explicit
-stage order and approvals, refused-rollback audit accuracy, the accepted-route audit row, the work pin,
-approval-gated profile routing, decision-ordered effects with a same-millisecond activation+rollback, an
-overlapping drain that must claim before it applies, a second rollback to the same known-good version as a new
-decision, a port that commits then loses its acknowledgement, two successive promotion cycles for one module, and
-crash/restart (`close()` then reopen) at submit/shadow/rollout/active plus a rollback that keeps the checkpoint,
-the admission and the single apply effect.
+stage order and approvals, approval attribution in the audit, rollback after the receipt expired or was withdrawn,
+rollback armed only with an approval and a checkpoint, the routed-profile audit rows, the work pin, approval-gated
+profile routing, decision-ordered effects with a same-millisecond activation+rollback, an overlapping drain that
+must claim before it applies, a second rollback to the same known-good version as a new decision, a port that
+commits then loses its acknowledgement, two successive promotion cycles for one module, and crash/restart
+(`close()` then reopen) at submit/shadow/rollout/active plus a rollback that keeps the checkpoint, the admission
+and the single apply effect.

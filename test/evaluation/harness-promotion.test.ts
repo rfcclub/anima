@@ -256,6 +256,26 @@ describe("staged promotion is explicit and operator-approved", () => {
     } finally { ledger.close(); }
   });
 
+  test("the audit names the operator whose approval backed each decision", () => {
+    const ledger = open();
+    try {
+      ledger.submit(CANDIDATE, issue());
+      ledger.advance(CANDIDATE.moduleId, "shadow", null);
+      ledger.advance(CANDIDATE.moduleId, "rollout", APPROVAL);
+      ledger.advance(CANDIDATE.moduleId, "active", { approvedBy: "release-manager", approvedAt: NOW });
+      ledger.rollback(CANDIDATE.moduleId, APPROVAL, { checkpointId: "cp-1" });
+
+      const byDecision = ledger.audit().filter((entry) => entry.outcome === "accepted");
+      // A dry run needs no approval, so it names none.
+      expect(byDecision.find((entry) => entry.to === "shadow")?.approvedBy).toBeNull();
+      expect(byDecision.find((entry) => entry.to === "rollout")?.approvedBy).toBe("operator");
+      expect(byDecision.find((entry) => entry.to === "active")?.approvedBy).toBe("release-manager");
+      expect(byDecision.find((entry) => entry.kind === "rolled-back")?.approvedBy).toBe("operator");
+      // Routing is a decision over a profile, not an operator decision.
+      expect(ledger.audit().every((entry) => entry.approvedBy === null || entry.kind !== "routed")).toBe(true);
+    } finally { ledger.close(); }
+  });
+
   test("every decision is audited, refused ones included", () => {
     const ledger = open();
     try {
@@ -312,11 +332,15 @@ describe("a work is pinned to one module version and routed to an approved profi
     } finally { ledger.close(); }
   });
 
-  test("an accepted route is audited too", () => {
+  test("an accepted route is audited too, with the profile it selected", () => {
     const ledger = open();
     try {
       ledger.route("steady");
-      expect(ledger.audit().at(-1)).toMatchObject({ kind: "routed", outcome: "accepted", reason: null });
+      expect(ledger.audit().at(-1)).toMatchObject({
+        kind: "routed", outcome: "accepted", profile: "steady", reason: null,
+      });
+      ledger.route("draft");
+      expect(ledger.audit().at(-1)).toMatchObject({ kind: "routed", outcome: "refused", profile: "draft" });
     } finally { ledger.close(); }
   });
 });
@@ -356,15 +380,38 @@ describe("rollback restores the known-good version without resetting work state"
     } finally { reopened.close(); }
   });
 
-  test("a rollback re-judges the receipt and refuses a stale one without changing the stage", () => {
+  test("a stale or withdrawn candidate receipt does not trap a bad version: rollback still restores", () => {
     const ledger = open();
     try {
       ledger.submit(CANDIDATE, issue());
       ledger.advance(CANDIDATE.moduleId, "shadow", null);
       ledger.advance(CANDIDATE.moduleId, "rollout", APPROVAL);
+      // The receipt expires and the evaluator withdraws it. Rollback is the recovery path, so it must not need
+      // the very receipt whose absence makes the candidate unpromotable.
       clock = NOW + POLICY.receiptMaxAgeMs + 1;
+      issued.delete("r1");
       expect(ledger.rollback(CANDIDATE.moduleId, APPROVAL, { checkpointId: "cp-1" }))
-        .toEqual({ ok: false, reason: "receipt-stale" });
+        .toMatchObject({ ok: true, stage: "rolled-back", activeVersion: "1.1.0" });
+      expect(ledger.promotion(CANDIDATE.moduleId)).toMatchObject({
+        stage: "rolled-back", activeVersion: "1.1.0", checkpointId: "cp-1",
+      });
+      expect(ledger.deliverEffects()).toEqual({ delivered: [`${CANDIDATE.moduleId}:1.1.0:rolled-back`] });
+      expect(applied).toEqual([`${CANDIDATE.moduleId}:1.1.0:rolled-back`]);
+    } finally { ledger.close(); }
+  });
+
+  test("a rollback still needs an operator approval and a checkpoint", () => {
+    const ledger = open();
+    try {
+      ledger.submit(CANDIDATE, issue());
+      ledger.advance(CANDIDATE.moduleId, "shadow", null);
+      ledger.advance(CANDIDATE.moduleId, "rollout", APPROVAL);
+      expect(ledger.rollback(CANDIDATE.moduleId, null, { checkpointId: "cp-1" }))
+        .toEqual({ ok: false, reason: "approval-required" });
+      expect(ledger.rollback(CANDIDATE.moduleId, { approvedBy: "  ", approvedAt: NOW }, { checkpointId: "cp-1" }))
+        .toEqual({ ok: false, reason: "approval-required" });
+      expect(ledger.rollback(CANDIDATE.moduleId, APPROVAL, {}))
+        .toEqual({ ok: false, reason: "checkpoint-required" });
       expect(ledger.promotion(CANDIDATE.moduleId)?.stage).toBe("rollout");
       // A refused rollback did not move the stage, so the audit must not claim it did.
       expect(ledger.audit().at(-1)).toMatchObject({ kind: "rolled-back", outcome: "refused", to: null });

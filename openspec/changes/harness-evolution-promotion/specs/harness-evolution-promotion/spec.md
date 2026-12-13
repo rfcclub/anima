@@ -5,7 +5,9 @@ A candidate SHALL be promotable only with an independent evaluation receipt whos
 that is bound to the candidate's module, version and the promotion policy, and that is no older than the
 policy's limit. The receipt SHALL also be checked against the trusted evaluator's own record of what it issued,
 so a self-consistent receipt that the evaluator never issued, or one naming another issuer, is refused. The
-receipt SHALL be re-judged at every later transition, not only at submit. A receipt whose `issuedAt` is not a
+receipt SHALL be re-judged at every promotion in the forward direction (`submit`, `advance`), not only at submit.
+Rollback is the exception: it restores the known-good version without a receipt, because it is the recovery path
+out of a bad version and a refused rollback would trap that version live. A receipt whose `issuedAt` is not a
 finite number, or is dated materially ahead of the ledger clock, SHALL be refused as stale rather than treated as
 fresh forever.
 
@@ -56,12 +58,15 @@ configured profile marked approved.
 - **THEN** it is refused with `profile-unknown` or `profile-not-approved`.
 
 #### Scenario: SC-7b Audited routing
-- **WHEN** a route is accepted
-- **THEN** an accepted `routed` audit row is written, so every routing decision is recorded.
+- **WHEN** a route is accepted or refused
+- **THEN** a `routed` audit row is written naming the profile that was selected or refused, so every routing
+  decision is recorded with its profile.
 
 ### Requirement: Rollback preserves work state
 Rollback SHALL restore the known-good version without resetting the work's checkpoint or admissions and without
-repeating an already-applied external effect. Rollback is a transition too, so it SHALL re-judge the receipt.
+repeating an already-applied external effect. Rollback SHALL require an operator approval and a checkpoint id, and
+SHALL NOT depend on a fresh candidate receipt: a stale or withdrawn receipt refuses forward promotion, and the
+ledger must still be able to restore the known-good version after that, otherwise a bad version is trapped live.
 
 #### Scenario: SC-8 Rollback
 - **WHEN** an active or rollout module is rolled back with an approval and a checkpoint id
@@ -69,8 +74,13 @@ repeating an already-applied external effect. Rollback is a transition too, so i
   the admission is unchanged, and the restore effect is delivered exactly once across a restart.
 
 #### Scenario: SC-8b Refused rollback
-- **WHEN** a rollback is refused (a stale receipt, a missing approval, a missing checkpoint or a wrong stage)
+- **WHEN** a rollback is refused (a missing approval, a missing checkpoint or a wrong stage)
 - **THEN** the stage is unchanged and the audit row has `to: null`, because no stage changed.
+
+#### Scenario: SC-8c Rollback after the receipt expired
+- **WHEN** the candidate's receipt is stale or withdrawn and the operator asks to roll the version back
+- **THEN** the rollback is accepted: the stage becomes `rolled-back`, the known-good version is restored and its
+  restore effect is delivered exactly once.
 
 ### Requirement: Multiple promotion cycles
 The incumbent state (version in use, checkpoint) SHALL be kept apart from the candidate decision, so a module
@@ -107,8 +117,14 @@ on as an idempotency key.
 
 ### Requirement: Audit and crash safety
 Every decision, refusals included, SHALL be audited, and a restart at any transition SHALL keep the decided
-state and deliver a pending effect exactly once.
+state and deliver a pending effect exactly once. An accepted `rollout`, `active` or `rolled-back` audit row SHALL
+name the operator whose approval backed it, and a `routed` audit row SHALL name the profile it selected or refused.
 
 #### Scenario: SC-9 Restart
 - **WHEN** the ledger is closed and reopened after submit, shadow, rollout or active
 - **THEN** the decided stage is intact and a pending effect is delivered once, a delivered one never again.
+
+#### Scenario: SC-9b Audit attribution
+- **WHEN** rollout, active and rollback are approved by operators and a profile is routed
+- **THEN** each audit row names its approver (`approvedBy`) or its routed profile (`profile`), so the ledger can
+  answer who approved a decision and which profile a work was routed to.

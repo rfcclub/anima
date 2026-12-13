@@ -141,6 +141,10 @@ export interface PromotionAuditEntry {
   from: PromotionStage | null;
   to: PromotionStage | null;
   reason: string | null;
+  /** The operator whose approval backed an accepted `rollout`/`active`/`rolled-back` decision, else null. */
+  approvedBy: string | null;
+  /** The provider/model profile an accepted or refused route selected, else null. */
+  profile: string | null;
   at: number;
 }
 
@@ -244,9 +248,17 @@ export class PromotionLedger {
         version TEXT,
         from_stage TEXT,
         to_stage TEXT,
-        reason TEXT
+        reason TEXT,
+        approved_by TEXT,
+        profile TEXT
       )
     `);
+    // A store written before the audit named the approver and the routed profile gains the columns in place.
+    const auditColumns = new Set(
+      (this.db.query("PRAGMA table_info(promotion_audit)").all() as Array<{ name: string }>).map((column) => column.name),
+    );
+    if (!auditColumns.has("approved_by")) this.db.run("ALTER TABLE promotion_audit ADD COLUMN approved_by TEXT");
+    if (!auditColumns.has("profile")) this.db.run("ALTER TABLE promotion_audit ADD COLUMN profile TEXT");
     // A decision and its effect are separate writes: an effect not yet delivered is a pending row after a restart.
     // One row per decision (`seq`), not one per module/version/stage: restoring the same known-good version twice
     // is two decisions and therefore two effects.
@@ -298,11 +310,18 @@ export class PromotionLedger {
     return this.db.transaction(fn)();
   }
 
-  private record(entry: Omit<PromotionAuditEntry, "at">): void {
+  private record(
+    entry: Omit<PromotionAuditEntry, "at" | "approvedBy" | "profile"> &
+      Partial<Pick<PromotionAuditEntry, "approvedBy" | "profile">>,
+  ): void {
     this.db.run(
-      `INSERT INTO promotion_audit (at, kind, outcome, module_id, version, from_stage, to_stage, reason)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [this.now(), entry.kind, entry.outcome, entry.moduleId, entry.version, entry.from, entry.to, entry.reason],
+      `INSERT INTO promotion_audit
+         (at, kind, outcome, module_id, version, from_stage, to_stage, reason, approved_by, profile)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        this.now(), entry.kind, entry.outcome, entry.moduleId, entry.version, entry.from, entry.to, entry.reason,
+        entry.approvedBy ?? null, entry.profile ?? null,
+      ],
     );
   }
 
@@ -446,7 +465,7 @@ export class PromotionLedger {
       }
       this.record({
         kind: "advanced", outcome: "accepted", moduleId, version: current.version,
-        from: current.stage, to, reason: null,
+        from: current.stage, to, reason: null, approvedBy: approval?.approvedBy ?? null,
       });
       return { ok: true, stage: to };
     });
@@ -464,9 +483,10 @@ export class PromotionLedger {
       };
       if (!current) return refuse("not-found", null, null);
       if (!ROUTABLE.has(current.stage)) return refuse("stage-order", current.stage, current.version);
-      // Rolling back is a transition too: the receipt is re-judged here, exactly as `advance` does.
-      const problem = this.receiptProblem({ moduleId, version: current.version }, current.receipt);
-      if (problem) return refuse(problem, current.stage, current.version);
+      // The candidate receipt is deliberately not re-judged here. Rollback is the recovery path out of a bad
+      // version: if the receipt has expired or been withdrawn, promotion cannot advance any further, so gating the
+      // restore on it would trap the bad version live. What rollback needs is the operator's approval, the
+      // checkpoint to restore on, and a routable stage.
       if (this.approvalMissing(approval)) return refuse("approval-required", current.stage, current.version);
       const checkpointId = input.checkpointId;
       if (typeof checkpointId !== "string" || checkpointId.trim() === "") {
@@ -484,7 +504,7 @@ export class PromotionLedger {
       this.supersedePendingActivations(moduleId);
       this.record({
         kind: "rolled-back", outcome: "accepted", moduleId, version: current.version,
-        from: current.stage, to: "rolled-back", reason: null,
+        from: current.stage, to: "rolled-back", reason: null, approvedBy: approval?.approvedBy ?? null,
       });
       return { ok: true, stage: "rolled-back", activeVersion: this.knownGoodVersion };
     });
@@ -533,12 +553,18 @@ export class PromotionLedger {
     return this.transaction((): RouteResult => {
       const profile = this.profiles.get(profileName);
       const refuse = (reason: PromotionFailure): RouteResult => {
-        this.record({ kind: "routed", outcome: "refused", moduleId: null, version: null, from: null, to: null, reason });
+        this.record({
+          kind: "routed", outcome: "refused", moduleId: null, version: null, from: null, to: null, reason,
+          profile: profileName,
+        });
         return { ok: false, reason };
       };
       if (!profile) return refuse("profile-unknown");
       if (!profile.approved) return refuse("profile-not-approved");
-      this.record({ kind: "routed", outcome: "accepted", moduleId: null, version: null, from: null, to: null, reason: null });
+      this.record({
+        kind: "routed", outcome: "accepted", moduleId: null, version: null, from: null, to: null, reason: null,
+        profile: profileName,
+      });
       return { ok: true, profile };
     });
   }
@@ -670,6 +696,8 @@ export class PromotionLedger {
       from: defined(row.from_stage as string | null) ? (row.from_stage as PromotionStage) : null,
       to: defined(row.to_stage as string | null) ? (row.to_stage as PromotionStage) : null,
       reason: defined(row.reason as string | null) ? (row.reason as string) : null,
+      approvedBy: defined(row.approved_by as string | null) ? (row.approved_by as string) : null,
+      profile: defined(row.profile as string | null) ? (row.profile as string) : null,
       at: row.at as number,
     }));
   }
