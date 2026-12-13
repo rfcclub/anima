@@ -436,7 +436,7 @@ export async function runReflectionTurn(options: ReflectionTurnOptions): Promise
   const result: ReflectionTurnResult = { judged: false, touched: [], backups: [], refused: [], note: "" };
 
   const proposals = await readInbox(roomDir);
-  if (!proposals) return result;
+  if (!proposals || proposals.length === 0) return result;
   result.judged = true;
 
   const scope = new RoomScope(roomDir);

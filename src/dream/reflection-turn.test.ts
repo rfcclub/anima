@@ -78,6 +78,22 @@ test("no inbox means there is nothing to judge: no provider call, no write", asy
   expect(readdirSync(roomDir).sort()).toEqual(["SOUL.md"]);
 });
 
+test("an inbox with no proposals is nothing to judge: no provider call", async () => {
+  // extraction writes this inbox when nothing clears the thresholds; the file
+  // exists, but an empty list must not start a turn.
+  await writeInbox(roomDir, "lena", []);
+  const captured = { requests: [] as ProviderRequest[] };
+  const result = await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider([], "free reflection", captured),
+  });
+
+  expect(result.judged).toBe(false);
+  expect(result.touched).toEqual([]);
+  expect(captured.requests).toHaveLength(0);
+});
+
 test("an accepted proposal is written by the agent into its own substrate", async () => {
   await writeInbox(roomDir, "lena", seededProposals);
   const { store, calls } = makeMemoryStoreSpy();

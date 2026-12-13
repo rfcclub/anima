@@ -76,6 +76,22 @@ test("a proposal that contradicts the agent's axioms is not extracted", () => {
   expect(proposals[0]!.evidenceCount).toBe(INBOX_MIN_EVIDENCE);
 });
 
+test("the newest support in input order names the claim, not the last distinct", () => {
+  const proposals = extractProposals([
+    entry({ id: "a1", content: "A", tags: ["craft"], confidence: 0.9 }),
+    entry({ id: "b1", content: "B", tags: ["craft"], confidence: 0.9 }),
+    entry({ id: "c1", content: "C", tags: ["craft"], confidence: 0.9 }),
+    // A is observed again last: it contributes no extra support, but it is the
+    // newest thing the agent noticed and so names the claim. The dedupe map is
+    // keyed by claim, so its last value would be B, not A.
+    entry({ id: "a2", content: "A", tags: ["craft"], confidence: 0.9 }),
+  ]);
+
+  expect(proposals).toHaveLength(1);
+  expect(proposals[0]!.sources).toEqual(["a2", "b1", "c1"]);
+  expect(proposals[0]!.claim).toBe("A");
+});
+
 test("writes INBOX.md into staging and reads it back", async () => {
   const proposals = extractProposals([
     entry({ id: "a", content: "A1", tags: ["craft"], confidence: 0.9 }),

@@ -118,8 +118,11 @@ export function extractProposals(
   const proposals: InboxProposal[] = [];
   for (const [tag, group] of groups) {
     const unopposed = group.filter((entry) => !axioms.some((axiom) => contradicts(entry.content, axiom)));
-    // Later entries win: the newest copy of a claim names it and contributes
-    // its own confidence, its predecessors do not count as extra support.
+    // Repeated observations of the same claim collapse to one piece of
+    // evidence, but the claim itself is named by the newest surviving entry in
+    // input order, not by the dedupe map's last value. For input A, B, A′ the
+    // dedupe map keeps A (newest copy) first, so its last value would be B; the
+    // run's last entry is A′, which is what the agent most recently noticed.
     const byClaim = new Map<string, MemoryCandidate>();
     for (const entry of unopposed) byClaim.set(claimKey(entry.content), entry);
     const supported = [...byClaim.values()];
@@ -128,8 +131,9 @@ export function extractProposals(
     if (supported.length < INBOX_MIN_EVIDENCE) continue;
     const confidence = supported.reduce((sum, entry) => sum + entry.confidence, 0) / supported.length;
     if (confidence < INBOX_MIN_CONFIDENCE) continue;
+    const newest = unopposed[unopposed.length - 1]!;
     proposals.push({
-      claim: clipLine(supported[supported.length - 1]!.content),
+      claim: clipLine(newest.content),
       tags: [tag],
       sources: supported.map((entry) => entry.id),
       evidenceCount: supported.length,
