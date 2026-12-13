@@ -24,6 +24,21 @@ const MIN_SECTION_ENTRY_CHARS = 60;
 
 const ENTRY_STAMP = /^- \[([^\]]+)\]/;
 
+/**
+ * The one part of a reflection allowed to leave the process (rfcclub/anima#664): the body of the
+ * `## Conclusion` section the prompt asks for. The raw answer is never eligible — it carries the
+ * private context the model was shown — so an answer without that section yields "" and the sweep
+ * retains nothing rather than uploading an echo of its own prompt.
+ */
+export function reflectionConclusion(response: string): string {
+  const lines = response.split("\n");
+  const start = lines.findIndex((line) => /^##\s+Conclusion\s*$/i.test(line.trim()));
+  if (start < 0) return "";
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => /^##\s+/.test(line.trim()));
+  return (end < 0 ? rest : rest.slice(0, end)).join("\n").trim();
+}
+
 function clip(text: string, max: number): string {
   return text.length > max ? text.slice(0, Math.max(0, max - 2)) + " …" : text;
 }
@@ -153,6 +168,13 @@ export interface LucidDreamOptions {
 
 export interface LucidDreamResult {
   response: string;
+  /**
+   * The model's own conclusion, from the `## Conclusion` section of its answer; "" when it wrote
+   * none. This is the only part of a reflection the sweep may retain to Hindsight: the raw answer
+   * can echo the private context it was shown, so it is never the thing that leaves the process
+   * (rfcclub/anima#664).
+   */
+  conclusion: string;
   storedAt: string;
 }
 
@@ -245,6 +267,7 @@ export class LucidDream {
 
     return {
       response: responseText,
+      conclusion: reflectionConclusion(responseText),
       storedAt: filePath,
     };
   }
@@ -390,7 +413,8 @@ export class LucidDream {
     }
 
     sections.push(
-      "[Instructions]\nReflect on the above context. What patterns emerge? What should you carry forward? What remains unresolved? Provide your reflection in a thoughtful, introspective manner.",
+      "[Instructions]\nReflect on the above context. What patterns emerge? What should you carry forward? What remains unresolved? Provide your reflection in a thoughtful, introspective manner.\n\n" +
+        "End with a section headed exactly `## Conclusion`, holding two or three sentences in your own words: what you concluded and will carry forward. Write nothing you would not share with the colony in that section.",
     );
 
     return sections.join("\n\n");

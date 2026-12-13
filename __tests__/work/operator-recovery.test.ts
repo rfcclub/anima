@@ -62,14 +62,14 @@ describe("explicit blocked-work recovery", () => {
   test("a matching trusted stop recovers atomically without resetting usage", async () => {
     ended();
     const before = store.getWork(WORK)!;
-    const out = await recover({ maxSessions: 4, maxIterationsPerSession: 40 });
+    // A work carries no session-count or time allowance any more (#776); the caps a work still holds are rebuilt.
+    const out = await recover({ maxIterationsPerSession: 40 });
     const after = store.getWork(WORK)!;
     expect(out).toEqual(after);
     expect(after.state).toBe("checkpointed");
     expect(after.blockedReason).toBeNull();
     expect([after.sessionsUsed, after.iterationsUsed, after.execMsUsed, after.generation])
       .toEqual([before.sessionsUsed, before.iterationsUsed, before.execMsUsed, before.generation]);
-    expect(after.caps.maxSessions).toBe(4);
     expect(after.caps.maxIterationsPerSession).toBe(40);
     const events = store.listEvents(WORK).filter(e => e.kind === "operator-recovery");
     expect(events).toHaveLength(1);
@@ -240,7 +240,7 @@ describe("explicit blocked-work recovery", () => {
     expect(store.listEvents(WORK)).toEqual(events);
   });
 
-  test("a recovery refused for an exhausted cap removes nothing and records no event (anima#711)", async () => {
+  test("a recovery refused for a bad cap after the plan removes nothing and records no event (anima#711)", async () => {
     ended();
     const work = store.getWork(WORK)!;
     mkdirSync(join(work.root, "tree"), { recursive: true });
@@ -251,8 +251,9 @@ describe("explicit blocked-work recovery", () => {
       if (args.includes("--others")) return "tsconfig.tsbuildinfo\0";
       return "";
     };
-    // The default caps already spent the single session, so the cap check refuses after the plan.
-    await expect(recover({}, read)).rejects.toThrow(/session limit|exhausted/i);
+    // No per-work allowance can refuse a recovery any more (#776). The check that runs after the read-only plan and
+    // before anything is moved is the cap rewrite itself, so an invalid cap refuses there.
+    await expect(recover({ sessionWallMs: 0 }, read)).rejects.toThrow(/cap/i);
     expect(existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo"))).toBe(true);
     expect(store.listEvents(WORK)).toEqual(events);
   });
@@ -267,12 +268,10 @@ describe("explicit blocked-work recovery", () => {
   });
 
   test.each([
-    [{ maxSessions: 1 }, /session/i],
-    [{ workWallMs: 1000, sessionWallMs: 1000, maxSessions: 2 }, /time|wall/i],
-    [{ maxSessions: 0 }, /cap/i],
-    [{ maxSessions: 2, sessionWallMs: 2_147_483_648 }, /timer|maximum/i],
+    [{ sessionWallMs: 0 }, /cap/i],
+    [{ sessionWallMs: 2_147_483_648 }, /timer|maximum/i],
     [{ extra: 2 } as unknown as Partial<WorkCaps>, /unknown/i],
-  ])("refuses invalid or spent caps %# without changing the ledger", async (caps, reason) => {
+  ])("refuses an invalid cap %# without changing the ledger", async (caps, reason) => {
     ended();
     const before = store.getWork(WORK);
     const events = store.listEvents(WORK);
