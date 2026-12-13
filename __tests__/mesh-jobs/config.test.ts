@@ -200,6 +200,39 @@ describe("loadMeshJobsConfig", () => {
     });
   });
 
+  describe("work.reviewerLoadCap and work.reviewersPerPullRequestCap", () => {
+    const work = (extra: Record<string, unknown> = {}) => valid({
+      workers: [{ agent: "finn" }],
+      work: {
+        enabled: true, author: "finn", authorActor: "finn-gotako[bot]", authorMeshId: "finn@anima", enqueuer: "finn",
+        base: "master", reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], ...extra,
+      },
+    });
+
+    test("absent means both caps are off", () => {
+      write(work());
+      const parsed = loadMeshJobsConfig(path)!.work!;
+      expect(parsed.reviewerLoadCap).toBeUndefined();
+      expect(parsed.reviewersPerPullRequestCap).toBeUndefined();
+    });
+
+    test("accepted caps are kept", () => {
+      write(work({ reviewerLoadCap: 2, reviewersPerPullRequestCap: 2 }));
+      const parsed = loadMeshJobsConfig(path)!.work!;
+      expect(parsed.reviewerLoadCap).toBe(2);
+      expect(parsed.reviewersPerPullRequestCap).toBe(2);
+    });
+
+    test.each([
+      ["a string", "2"], ["zero", 0], ["negative", -1], ["not an integer", 1.5],
+    ])("%s is rejected", (_name, value) => {
+      for (const field of ["reviewerLoadCap", "reviewersPerPullRequestCap"] as const) {
+        write(work({ [field]: value }));
+        expect(errorOf(() => loadMeshJobsConfig(path))).toMatch(new RegExp(`invalid work\\.${field}`));
+      }
+    });
+  });
+
   describe("work.fallback", () => {
     const work = (extra: Record<string, unknown> = {}) => valid({
       workers: [{ agent: "finn" }],

@@ -135,6 +135,9 @@ export function createOrderDoneVerifier(deps: {
       if (order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
       }
+      if (fb.conflicting === true) {
+        return { ok: false, reason: `PR #${order.prNumber} still conflicts with its base; merge or rebase the base and push` };
+      }
       return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
     }
 
