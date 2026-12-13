@@ -414,6 +414,20 @@ export class WorkOrderQueue {
     return row !== null;
   }
 
+  /**
+   * The resolve-review attempts on this pull request that are over: orders that finished, and continuation chains
+   * that ran out. `latestAt` is when the last of them ended.
+   */
+  resolveReviewRounds(target: { repo: string; prNumber: number }): { count: number; latestAt: string | null } {
+    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return { count: 0, latestAt: null };
+    const row = this.db.query(
+      `SELECT COUNT(*) AS count, MAX(COALESCE(done_at, updated_at)) AS at FROM work_orders
+       WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ?
+         AND (state = 'done' OR (state = 'dropped' AND handoff_note LIKE 'dropped: handoff depth cap%'))`,
+    ).get(target.repo, target.prNumber) as { count: number; at: string | null };
+    return { count: row.count, latestAt: row.at };
+  }
+
   list(filter: ListWorkOrdersFilter = {}): WorkOrder[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
