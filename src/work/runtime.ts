@@ -111,7 +111,13 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
         [config.author]: config.authorMeshId,
         ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
       },
-      reviewers: config.reviewers,
+      // An outside reviewer (its login is an external reviewer) is not part of the pool the load caps count (#823).
+      reviewers: config.reviewers.map((reviewer) => (config.externalReviewers ?? []).some(
+        (login) => login.toLowerCase() === reviewer.login.toLowerCase())
+        ? { ...reviewer, pool: false as const }
+        : reviewer),
+      ...(config.reviewerLoadCap !== undefined ? { reviewerLoadCap: config.reviewerLoadCap } : {}),
+      ...(config.reviewersPerPullRequestCap !== undefined ? { reviewersPerPullRequestCap: config.reviewersPerPullRequestCap } : {}),
       externalReviewers: config.externalReviewers,
       ...(config.ownerMeshId ? { ownerMeshId: config.ownerMeshId } : {}),
       ...(config.rereviewFirstDeadlineMs !== undefined ? { rereviewFirstDeadlineMs: config.rereviewFirstDeadlineMs } : {}),

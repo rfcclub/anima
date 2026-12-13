@@ -3,9 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createOrderGitCheckpointCommit } from "../../src/work/order-production";
-import { prepareOrderWorkspace, saveOrderCommit, type OrderWorkspace } from "../../src/work/order-workspace";
-import { sandboxCommand, WORK_COMMIT_IDENTITY } from "../../src/work/sandbox";
+import { WorkOrderQueue } from "../../src/work/order-queue";
+import { cleanupFinishedOrderWorktrees, prepareOrderWorkspace, saveOrderCommit, type OrderWorkspace } from "../../src/work/order-workspace";
+import { SANDBOX_BINARY, sandboxCommand, WORK_COMMIT_IDENTITY } from "../../src/work/sandbox";
 import { stageBranchForPush, stagedCommit } from "../../src/work/workspace";
+
+// The host runs git on an order tree only inside the write sandbox, so these need it (macOS), like the executor tests.
+const hostTest = test.skipIf(!existsSync(SANDBOX_BINARY));
 
 // An order agent works inside a write sandbox whose only writable root is its order directory. Its tree has to be a
 // repository it can commit and merge in there, and the publisher has to be able to stage its branch.
@@ -61,7 +65,7 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("order workspace inside the sandbox", () => {
-  test("the agent can commit and merge the base branch", () => {
+  hostTest("the agent can commit and merge the base branch", () => {
     const ws = prepare("ord_aaaaaaaaaa");
     writeFileSync(join(ws.tree, "mine.txt"), "mine\n");
     expect(inSandbox(ws, ["add", "mine.txt"])).toEqual({ ok: true, err: "" });
@@ -73,13 +77,13 @@ describe("order workspace inside the sandbox", () => {
     expect(inSandbox(next, ["merge", "--no-edit", "-q", "origin/master"]).ok).toBe(true);
   });
 
-  test("the publisher can stage the branch", () => {
+  hostTest("the publisher can stage the branch", () => {
     const ws = prepare("ord_cccccccccc");
     const sha = commitFile(ws.tree, "fix.txt", "fix\n");
     expect(stagedCommit(stageBranchForPush({ root: ws.root, branch: ws.branch }))).toBe(sha);
   });
 
-  test("a continuation order starts from the progress of the one before it", async () => {
+  hostTest("a continuation order starts from the progress of the one before it", async () => {
     const ws = prepare("ord_dddddddddd");
     writeFileSync(join(ws.tree, "half.txt"), "half done\n");
     const saved = await createOrderGitCheckpointCommit()({ order: { orderId: "ord_dddddddddd" } as never, workspace: ws });
@@ -100,7 +104,31 @@ describe("order workspace inside the sandbox", () => {
     expect(git(second.tree, ["rev-parse", "HEAD"])).toBe(prSha);
   });
 
-  test("the host checkpoint runs a repository filter only inside the sandbox", async () => {
+  test("a preparation that fails half way leaves nothing behind, so a retry works", () => {
+    // `HEAD` passes the name check and is refused by checkout, after the clone and the fetch.
+    expect(() => prepare("ord_iiiiiiiiii", "HEAD")).toThrow("failed to create worktree");
+    const root = join(workRootBase, "orders", "ord_iiiiiiiiii");
+    expect(existsSync(join(root, "tree"))).toBe(false);
+    expect(existsSync(join(root, "git"))).toBe(false);
+  });
+
+  hostTest("a finished order with only untracked files is still cleaned up", () => {
+    const queue = WorkOrderQueue.open(join(dir, "work.db"));
+    try {
+      const order = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 1, assignee: "finn" }).order;
+      queue.claim(order.orderId, "finn");
+      const ws = prepare(order.orderId);
+      writeFileSync(join(ws.tree, "build-output.txt"), "left over\n");
+      queue.complete(order.orderId, "finn", {});
+      const cleaned = cleanupFinishedOrderWorktrees({ queue, workRootBase });
+      expect(cleaned.errors).toEqual([]);
+      expect(cleaned.removed).toEqual([order.orderId]);
+    } finally {
+      queue.close();
+    }
+  });
+
+  hostTest("the host checkpoint runs a repository filter only inside the sandbox", async () => {
     const ws = prepare("ord_hhhhhhhhhh");
     const outside = join(dir, "outside");
     mkdirSync(outside);
