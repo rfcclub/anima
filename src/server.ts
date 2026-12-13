@@ -724,6 +724,9 @@ async function dispatchRequest(req: Request): Promise<Response> {
       if (!reflectionScheduler) {
         return json({ error: "reflection scheduler not initialized" }, 500);
       }
+      if (!reflectionScheduler.castleDecisionsEnabled()) {
+        return json({ error: "castle decisions are off (set ANIMA_CASTLE_DECISIONS=on to turn them on)" }, 409);
+      }
       const ok = reflectionScheduler.knock(agent, intent);
       if (!ok) {
         return json({ error: `agent not registered: ${agent}` }, 404);

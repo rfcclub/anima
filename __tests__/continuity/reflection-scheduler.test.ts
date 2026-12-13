@@ -83,4 +83,5 @@ test("with castle decisions off no agent gets a tick runner, and the other dispa
   expect(internals.expeditionDispatcher).toBeInstanceOf(ExpeditionDispatcher);
   expect(internals.pulseAnimaTimer).not.toBeNull();
   expect(scheduler.knock("lena", "hello")).toBe(false);
+  expect(scheduler.castleDecisionsEnabled()).toBe(false);
 });

@@ -1452,6 +1452,7 @@ export interface ReflectionSchedulerOptions {
 }
 
 export class ReflectionScheduler {
+  private castleDecisions = true;
   private runners = new Map<string, TickRunner>();
   private store!: ObservationStore;
   private expeditionDispatcher: ExpeditionDispatcher | null = null;
@@ -1482,7 +1483,8 @@ export class ReflectionScheduler {
     const sharedConversations = Bun.env.ANIMA_SHARED_CONVERSATIONS === "1"
       ? createSharedAutonomousAdapter(agents, narrativeStore, roomsDir, options.budget)
       : undefined;
-    for (const agent of options.castleDecisions === false ? [] : agents) {
+    this.castleDecisions = options.castleDecisions !== false;
+    for (const agent of this.castleDecisions ? agents : []) {
       if (!agent.reflectionEnabled) continue;
 
       const runner = new TickRunner(agent.name, agent, agentSessionConstructor, roomsDir, this.store, {
@@ -1604,6 +1606,11 @@ export class ReflectionScheduler {
     this.roomSceneTimer = null;
     this.roomSceneDispatcher = null;
     console.log("[reflection] Scheduler stopped");
+  }
+
+  /** False when the host left periodic Castle turns off, so no agent has a runner to knock. */
+  castleDecisionsEnabled(): boolean {
+    return this.castleDecisions;
   }
 
   knock(targetAgentId: string, intent: string): boolean {
