@@ -949,6 +949,24 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
 
     switch (result.stopCause) {
       case "done": {
+        // A done session that left uncommitted work is not a finished round (rfcclub/anima#841): the publish
+        // fallback above has already had its chance (and the host publish is only for limit-terminal sessions),
+        // so the truth is recorded and the work blocks instead of counting a round that pushed nothing.
+        const dirtyDone = isRevise && result.cessation === "proven" &&
+          dirtyBeyondGenerated(store.getStop(reserved.session.sessionId));
+        if (dirtyDone) {
+          try {
+            await settledGuard();
+            store.setState(work.workId, "checkpointed");
+            store.appendEvent(work.workId, "dirty-tree-at-done", {
+              sessionId: reserved.session.sessionId, number: work.prNumber, head: work.prHead,
+            });
+            return blockWork(work.workId,
+              "session ended done with an uncommitted work tree; the revise was not published");
+          } catch (error) {
+            return fenced(error) ?? failed;
+          }
+        }
         try {
           await settledGuard();
           const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });

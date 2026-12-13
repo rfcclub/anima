@@ -208,6 +208,36 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
   expect(new Set(started.map(({ issue }) => issue)).size).toBe(4);
 });
 
+describe("a revise that ends done with a dirty tree (rfcclub/anima#841)", () => {
+  test("is not counted as a finished round: it blocks and records why", async () => {
+    const config = loadWorkConfig({ externalAdapter: "low" });
+    const { work } = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    const head = "a".repeat(40);
+    store.recordPullRequest(work.workId, { number: 12, head, url: "https://github.com/example/repo/pull/12" });
+    store.setState(work.workId, "revising");
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? head : " M src/x.ts\n" });
+    const handler = createWorkHandler({
+      store, config, github, heartbeatMs: 10,
+      executor: {
+        adapterKind: "low", ready: () => ({ ok: true }),
+        async runSession() { return { stopCause: "done", iterations: 3, execMs: 1000, cessation: "proven" }; },
+      },
+      continuation: () => ({ ok: true }),
+      recordStop: (input) => recordStop(input),
+      collectEvidence: async () => ({ ok: false, reason: "no new commit since the review that asked for changes" }),
+    });
+    const jobs = new FakeJobs();
+    const job = workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } });
+    store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head, number: 12 });
+    jobs.queued.push(job);
+    const claim = (await jobs.claim())!;
+    await handler.run({ worker: config.author, claim, job, jobs });
+
+    expect(store.getWork(work.workId)!.blockedReason).toBe("session ended done with an uncommitted work tree; the revise was not published");
+    expect(store.listEvents(work.workId).some((event) => event.kind === "dirty-tree-at-done")).toBe(true);
+  });
+});
+
 describe("an issue given directly to an agent", () => {
   test("is released before its first session, and starts once the assigned label is removed", async () => {
     currentLabels = ["orca:approved", "orca:assigned"];
