@@ -3,7 +3,7 @@
 The reviewer choice already happens in one place: `chooseReviewers` in `src/work/review-assignees.ts`, fed by the reconciler (`chooseReviewers` in `src/work/reconciler.ts`). The caps are one more input to that pure function, so a refusal is decided before Mesh is asked and the job's eligible list never names a capped reviewer.
 
 ## Counting sources (no new GitHub call per claim)
-- **Per reviewer:** the reconciler walks `store.listWorks()` once per slide and keeps the open pull requests (plus live claims read from the `rereview_jobs` rows it already escalates) each pool reviewer holds. A work whose pull request is accepted/closed/merged is not counted.
+- **Per reviewer:** the reconciler walks `store.listWorks()` once per slide and counts the distinct pull requests each pool reviewer was handed a review on, for every work not yet accepted. A work accepted after its pull request closed or merged stops counting.
 - **Per pull request:** for the head being offered, the reviews already read for the standing-change-request check (`github.reviews`) name pool reviewers on this head, and the live claims of the job rows for the same head name the rest.
 - Out-of-pool reviewers (external reviewers and reviewers on other hosts) are matched by GitHub login against `externalReviewers` and are skipped by both counts.
 

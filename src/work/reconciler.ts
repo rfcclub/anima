@@ -72,7 +72,14 @@ export interface ReconcilerConfig {
    * pinned to. A pinned author missing from the map fails closed.
    */
   authorActorByAgent: Record<string, string>;
-  reviewers: Array<{ agent: string; meshId: string; login: string }>;
+  reviewers: Array<{ agent: string; meshId: string; login: string; pool?: boolean }>;
+  /**
+   * How many open pull requests one pool reviewer may hold at a time (rfcclub/anima#823); absent means no cap.
+   * Counted from the work store and the review job rows, never from an extra GitHub call.
+   */
+  reviewerLoadCap?: number;
+  /** How many pool reviewers may work one pull request head (rfcclub/anima#823); absent means no cap. */
+  reviewersPerPullRequestCap?: number;
   /** The mesh ID told once when a review job stayed unclaimed past both deadlines; unset means log it instead. */
   ownerMeshId?: string;
   /** How long a lane review job may sit unclaimed before one other reviewer is offered it. */
@@ -1238,6 +1245,13 @@ export class Reconciler {
       const choice: ReviewerChoice = persisted.length > 0
         ? { chosen: persisted, skipped: payload.skipped ?? [] }
         : await this.chooseReviewers(work, payload, payload.exclude ?? [], payload.excludeReasons ?? {});
+      // One line per reviewer a load cap refused, naming the limit that applied (#823): the job stays pending and
+      // is retried on the next slide, so a refusal is never silent and never drops the review.
+      for (const refused of choice.skipped.filter((entry) => entry.reason.startsWith("limit:"))) {
+        this.log("info", "review claim refused by a load limit", {
+          workId: work.workId, number: payload.number, head: payload.head, reviewer: refused.meshId, limit: refused.reason,
+        });
+      }
       const chosen = choice.chosen.map((assignment) => assignment.meshId);
       if (chosen.length === 0) throw new Error("no reviewer is free to review this head yet");
       if (persisted.length === 0) {
@@ -1612,13 +1626,31 @@ export class Reconciler {
    */
   private async chooseReviewers(
     work: WorkRecord,
-    payload: { number: number; slots?: number },
+    payload: { number: number; head: string; slots?: number },
     exclude: Iterable<string> = [],
     excludeReasons: Record<string, string> = {},
   ): Promise<ReviewerChoice> {
     const { github, config } = this.deps;
     const authorActor = this.requireAuthorActor(work);
     const reviews = await github.reviews(work.repo, payload.number);
+    const pool = config.reviewers.filter((reviewer) => reviewer.pool !== false);
+    const poolLogins = new Set(pool.map((reviewer) => reviewer.login.toLowerCase()));
+    const load = this.reviewerLoad();
+    // The pool reviewers already on this head: a review on it, or a live review job for it (#823). Reviews of an
+    // earlier head do not count, and neither does a reviewer outside the pool.
+    const onHead = new Set<string>();
+    for (const review of reviews) {
+      if (review.commitId.toLowerCase() === payload.head.toLowerCase() && poolLogins.has(review.authorLogin.toLowerCase())) {
+        onHead.add(review.authorLogin.toLowerCase());
+      }
+    }
+    for (const job of this.deps.store.dueRereviewJobs()) {
+      if (job.repo.toLowerCase() !== work.repo.toLowerCase() || job.number !== payload.number
+        || job.head.toLowerCase() !== payload.head.toLowerCase()) continue;
+      for (const meshId of this.assignedReviewers(job.jobId)) {
+        if (pool.some((reviewer) => reviewer.meshId.toLowerCase() === meshId)) onHead.add(meshId);
+      }
+    }
     return chooseReviewers({
       reviewers: config.reviewers,
       slots: Math.min(payload.slots ?? 2, config.reviewers.length),
@@ -1630,8 +1662,51 @@ export class Reconciler {
       busy: (await this.deps.busyReviewers?.()) ?? [],
       exclude,
       excludeReasons,
+      ...(config.reviewerLoadCap !== undefined ? { loadCap: config.reviewerLoadCap } : {}),
+      reviewerLoad: load,
+      ...(config.reviewersPerPullRequestCap !== undefined ? { perPullRequestCap: config.reviewersPerPullRequestCap } : {}),
+      poolReviewersOnHead: onHead.size,
       ...(this.deps.random ? { random: this.deps.random } : {}),
     });
+  }
+
+  /** The reviewers an open review job was handed to, from its recorded assignment; none when it was not recorded. */
+  private assignedReviewers(jobId: string): string[] {
+    const out: string[] = [];
+    for (const work of this.deps.store.listWorks()) {
+      for (const event of this.deps.store.listEvents(work.workId)) {
+        if (event.kind !== "review-assignment") continue;
+        const detail = event.detail as { jobId?: string; chosen?: ReviewerAssignment[] } | null;
+        if (detail?.jobId !== jobId) continue;
+        for (const assignment of detail.chosen ?? []) out.push(assignment.meshId.toLowerCase());
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The open reviews each pool reviewer holds right now (#823): one count per distinct pull request that is still
+   * open in the store (its work not accepted). A finished review still counts while its pull request stays open,
+   * which is the owner's rule ("takes no new one until those are closed"); the count drops when the work is accepted
+   * after the pull request closes or merges. No GitHub call is made. A review posted outside the service is not seen.
+   */
+  private reviewerLoad(): Map<string, number> {
+    const prs = new Map<string, Set<string>>();
+    for (const work of this.deps.store.listWorks()) {
+      if (work.state === "accepted" || work.prNumber === null) continue;
+      const pr = `${work.repo.toLowerCase()}#${work.prNumber}`;
+      for (const event of this.deps.store.listEvents(work.workId)) {
+        if (event.kind !== "review-assignment") continue;
+        const detail = event.detail as { chosen?: ReviewerAssignment[] } | null;
+        for (const assignment of detail?.chosen ?? []) {
+          const id = assignment.meshId.toLowerCase();
+          const held = prs.get(id) ?? new Set<string>();
+          held.add(pr);
+          prs.set(id, held);
+        }
+      }
+    }
+    return new Map([...prs].map(([id, held]) => [id, held.size]));
   }
 
   /**
