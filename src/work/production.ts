@@ -38,6 +38,7 @@ import {
   startWorkOrderWorkerTick,
 } from "./order-production";
 import type { WorkOrderQueue } from "./order-queue";
+import { formatUnresolvedThreads } from "./order-threads";
 import type { OrderSessionOutcome } from "./order-runner";
 import { createPublisher, type Publisher } from "./publish";
 import { createWorkTools } from "./tools";
@@ -478,12 +479,23 @@ export async function createProductionOrderWorker(input: {
         const prs = await scannerGh.listOpenPrs(order.repo);
         const pr = prs.find((p) => p.number === order.prNumber);
         const branch = pr?.headRefName;
-        const feedback = await readOrderFeedback({
+        const standing = await readOrderFeedback({
           author: order.assignee ?? config.author,
           repo: order.repo,
           prNumber: order.prNumber,
           prHead: order.prHead ?? pr?.headSha ?? null,
         });
+        // An order made for unresolved threads has no standing change request: put the threads in the prompt.
+        let threadText = "";
+        try {
+          const threads = workGithub.unresolvedThreadTexts ? await workGithub.unresolvedThreadTexts(order.repo, order.prNumber) : [];
+          threadText = formatUnresolvedThreads(threads);
+        } catch (error) {
+          log("error", "work order could not read review threads for the prompt", {
+            orderId: order.orderId, error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        const feedback = [standing, threadText].filter((part) => part.trim()).join("\n\n");
         return { ...(branch ? { branch } : {}), feedback, base };
       }
       return { base };

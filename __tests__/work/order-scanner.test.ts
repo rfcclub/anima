@@ -119,7 +119,7 @@ describe("scanWorkOrders (#917)", () => {
     expect(second.skippedDuplicates).toBeGreaterThanOrEqual(2);
   });
 
-  test("creates a new resolve-review order for a newer review round after the first round finishes", async () => {
+  test("blocks the pull request instead of creating a second order when the first order finished and the review still asks for changes", async () => {
     gh.prs.set("org/anima", [
       { repo: "org/anima", number: 205, headSha: HEAD1, authorLogin: "finn-bot", state: "open", merged: false },
     ]);
@@ -165,9 +165,9 @@ describe("scanWorkOrders (#917)", () => {
       knownAgents: new Set(["finn"]),
       actorToAgent: { "finn-bot": "finn" },
     });
-    expect(round2.created).toHaveLength(1);
-    expect(round2.created[0]!.prHead).toBe(HEAD2);
-    expect(round2.created[0]!.reviewRound).toBe(2);
+    // The finished order did not fix the pull request: flag it for a person, create no second order.
+    expect(round2.created).toHaveLength(0);
+    expect(round2.blocked.map((b) => ({ pr: b.prNumber, head: b.headSha }))).toEqual([{ pr: 205, head: HEAD2 }]);
   });
 
   test("drops orders when issue closed, PR closed, or assignee removed; leaves orders untouched on read error", async () => {
