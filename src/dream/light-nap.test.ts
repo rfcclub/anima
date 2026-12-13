@@ -88,6 +88,34 @@ test("concurrent appends to one date file do not lose each other's beams", async
   expect(parsed.map((b) => b.session).sort()).toEqual(["a", "b"]);
 });
 
+test("separate processes appending to one date file do not lose each other's beams", async () => {
+  // The in-process lock cannot prove this: each process has its own `beamFileLocks` map, so without
+  // a cross-process lock the whole-file read-modify-write of one process overwrites the other's
+  // beams (#631 review). Run the real append path in sibling processes on one date file.
+  const spawn = (session: string, timestamp: string) =>
+    Bun.spawn([
+      process.execPath,
+      join(import.meta.dir, "..", "..", "__tests__", "dream", "fixtures", "beam-appender.ts"),
+      dir,
+      session,
+      timestamp,
+    ], { stdout: "pipe", stderr: "pipe" });
+
+  const children = [
+    spawn("session-a", "2026-09-13T18:00:00.000Z"),
+    spawn("session-b", "2026-09-13T21:00:00.000Z"),
+    spawn("session-c", "2026-09-13T22:30:00.000Z"),
+  ];
+  for (const child of children) {
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    expect(stderr).toBe("");
+    expect(code).toBe(0);
+  }
+
+  const parsed = parseBeamEntries(readFileSync(join(dir, "staging", "beams", "2026-09-13.md"), "utf-8"));
+  expect(parsed.map((b) => b.session).sort()).toEqual(["session-a", "session-b", "session-c"]);
+});
+
 test("a completed append leaves no lock file behind", async () => {
   await appendBeamEntries(dir, [makeBeam()]);
   expect(existsSync(join(dir, "staging", "beams", "2026-09-13.md.lock"))).toBe(false);

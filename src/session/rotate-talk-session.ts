@@ -31,9 +31,17 @@ export interface RotateTalkSessionOptions {
   maxAgeMs?: number;
   maxTurns?: number;
   /**
-   * The same end handler `newSession` fires; runs once, while the rotation is claimed. A handler
-   * that reports `"incomplete"` (its summary is still owned by a live peer) keeps the session open:
+   * The same end handler `newSession` fires; runs while this caller holds the rotation claim, so
+   * two talk processes never run it concurrently on one session. A handler that reports
+   * `"incomplete"` (its summary is still owned by a live peer) or throws keeps the session open:
    * closing it would drop a conversation whose continuity memory never landed.
+   *
+   * A turn admitted while the handler runs keeps the session open and gives the claim back, so the
+   * *next* rotation runs the handler again over the extended turn set (#631 review). That is
+   * deliberate — the late turn still needs summarizing — and it is not a duplicate summary: the
+   * summary and beam effects are keyed on (session, last turn), so the handler re-summarizes the
+   * extended conversation and leaves the earlier turn set's entries alone. A generic handler that
+   * has its own per-session side effect should key it the same way if it needs the same property.
    */
   onEnd?: (sessionId: string, agent: string) => Promise<SessionEndResult | void>;
   now?: () => number;

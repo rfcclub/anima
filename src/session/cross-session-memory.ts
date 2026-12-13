@@ -57,8 +57,10 @@ export function buildSessionEndHandler(
       console.log(`[cross-session-memory] session ${sessionId} has no turns, skipping summary`);
       return "complete";
     }
-    // The session store is the write-boundary fence: it owns the claim that makes the summary
-    // land exactly once even when two processes summarize the same turn set (#631).
+    // The session store is the write-boundary fence: it owns the claim that keeps two processes
+    // from both summarizing the same turn set, and (with the store's atomic `rememberOnce`) makes
+    // the summary land once even when one of them stalls mid-write (#631). See
+    // `writeSessionSummary` for how strong that guarantee is per store.
     const outcome = await writeSessionSummary(memoryStore, provider, sessionId, turns, model, sessionStore, summaryOptions);
     if (outcome === "unresolved") {
       // Another live handler owns this turn set's summary. Ending the session now would let a
@@ -90,10 +92,16 @@ export function buildSessionEndHandler(
 }
 
 /**
- * Run LightNap for one session-end turn set exactly once, with its own durable completion state
- * (#631). Keyed on the turn set rather than on whether this invocation wrote the summary, so a
- * handler that starts after a crash between the summary write and the beams still writes the
- * beams: the summary key being `done` no longer implies the light nap happened.
+ * Run LightNap for one session-end turn set, with its own durable completion state (#631). Keyed
+ * on the turn set rather than on whether this invocation wrote the summary, so a handler that
+ * starts after a crash between the summary write and the beams still writes the beams: the summary
+ * key being `done` no longer implies the light nap happened.
+ *
+ * One beam set per turn set: the effect is claimed at the beam write, renewed for the length of
+ * the append, and only completed once the append landed and the claim was still ours. The append
+ * itself is also a cross-process read-modify-write under a beam-file lock, and dedupes by
+ * (session, timestamp, content), so a takeover that races a live append does not duplicate the
+ * beams or lose a peer's.
  */
 async function lightNapOnce(
   roomDir: string,
@@ -231,9 +239,18 @@ export type SummaryWriteOutcome = "wrote" | "already" | "unresolved";
  * taken over renews false and reports `"unresolved"` instead of pretending it wrote. Without a
  * claim store the handler falls back to the memory store's tag lookup, which is best-effort.
  *
- * The write is also idempotent by key at the destination: before writing, the summary's own
- * idempotency tag is looked up, so a takeover that raced an in-flight write does not duplicate the
- * entry in a store that supports `findByTag`.
+ * The guarantee of "exactly one entry" depends on what the destination store offers:
+ *
+ * - `rememberOnce` (AnimaEntityStore, DedicatedEpisodicStore): the tag lookup and the insert run in
+ *   one transaction, so the entry lands once no matter where a loser's `remember` interleaves. This
+ *   is the atomic fence the claim lease cannot give: a handler that stalls inside its `remember`
+ *   past the stale window can be taken over, and this is what keeps its late write from duplicating.
+ * - `findByTag` + `remember` only: a check-then-write. The claim lease makes a duplicate unlikely
+ *   (a stalled writer reports `"unresolved"` rather than completing), but a write that both stalls
+ *   and resumes can still land twice. Accepted, because the alternative is refusing to summarize.
+ * - Neither (e.g. `BrunoEntityAdapter`, whose write is a fire-and-forget inbox file): no dedupe at
+ *   the destination at all. The claim lease is the only fence, and a takeover that races an
+ *   in-flight write can duplicate the entry. Accepted; documented rather than claimed otherwise.
  *
  * A handler that finds the write claimed by a live peer waits for that peer's outcome instead of
  * dropping the summary: if the peer dies before writing, its claim goes stale, this caller takes
