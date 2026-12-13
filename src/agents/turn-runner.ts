@@ -25,6 +25,8 @@ export interface TurnContext {
   sessionId?: string;
   mode: ProviderRequest["mode"];
   model?: string;
+  /** Reasoning effort asked for this turn; forwarded on every provider query of the turn. */
+  reasoningEffort?: string;
   system?: string;
   cachePrefix?: string;
   staticHash?: string;
@@ -89,10 +91,12 @@ export class TurnRunner {
         for (const call of response.tool_calls) {
           if (context.signal?.aborted) break;
           yield emit({ type: "tool-call", call, iteration });
+          if (context.signal?.aborted) break;
           if (context.guard) {
             let input: Record<string, unknown> = {};
             try { input = JSON.parse(call.arguments); } catch {}
             const decision = await context.guard(call.name, input);
+            if (context.signal?.aborted) break;
             if (!decision.allow) {
               const result = `Error: tool blocked — ${decision.message ?? "not allowed"}`;
               messages.push({ role: "tool", tool_call_id: call.id, content: result });
@@ -136,6 +140,7 @@ async function* queryTurn(
   const result = context.provider.query({
     agent: context.agentName, sessionId: context.sessionId, mode: context.mode,
     cwd: context.cwd, model: context.model, system: context.system,
+    ...(context.reasoningEffort ? { reasoningEffort: context.reasoningEffort } : {}),
     cachePrefix: context.cachePrefix, staticHash: context.staticHash,
     messages, tools: context.tools.length > 0 ? context.tools : undefined,
     canUseTool: context.guard, signal: context.signal,

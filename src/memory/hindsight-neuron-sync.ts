@@ -5,6 +5,8 @@
  * Generalizes ~/.hermes/scripts/hindsight-to-memorydb-sync.py (ivan only).
  */
 
+import type { MemoryConfig } from "../config/types";
+
 export const MAX_ENTITY_GROUP = 12;
 const PAGE_SIZE = 100;
 const GENERIC_ENTITIES = new Set(["user", "assistant", "agent", "ai", "human", "the user"]);
@@ -29,7 +31,7 @@ export interface NewNeuron {
 
 export interface SyncSink {
   /** hindsight id -> neuron id for neurons that already exist */
-  existing(): Map<string, string>;
+  existing(bank: string): Map<string, string>;
   addNeuron(n: NewNeuron): string;
   addSynapse(sourceId: string, targetId: string, type: string, weight: number, metadata: Record<string, unknown>): void;
   /** Run the whole write phase atomically; a throw must roll back every neuron and synapse written inside. */
@@ -47,6 +49,16 @@ export interface SyncOptions {
   apply: boolean;
   factType?: string;
   fetchFn?: typeof fetch;
+  /** Refuses sync when `bank` equals this retain target bank to prevent memory feedback loops. */
+  retainTargetBank?: string;
+  /** Agent room memory config; refuses sync when `bank` is configured as this agent's retain target. */
+  memoryConfig?: MemoryConfig;
+}
+
+/** True when `bank` is configured as an outbound retain target for an agent's memories or reflections. */
+export function isRetainTargetBank(bank: string, memory: MemoryConfig | undefined): boolean {
+  if (!bank || !memory?.hindsightBank || memory.hindsightBank !== bank) return false;
+  return memory.hindsightPrimary === true || memory.hindsightRetain === true;
 }
 
 export interface SyncReport {
@@ -61,6 +73,42 @@ export interface EntityPair {
   a: string;
   b: string;
   entity: string;
+}
+
+/** Resolve selected-bank sources, while preserving unambiguous legacy keys. */
+export function hindsightSourcesForBank(
+  sources: Iterable<readonly [string, string | number]>,
+  bank: string,
+): Map<string, string> {
+  const legacy = new Map<string, string>();
+  const qualified = new Map<string, string>();
+  const versioned = new Map<string, string>();
+  const prefix = "hindsight:";
+  const versionedPrefix = "hindsight-v2:";
+  const bankPrefix = `${prefix}${bank}:`;
+  for (const [source, id] of sources) {
+    if (source.startsWith(versionedPrefix)) {
+      let pair: unknown;
+      try { pair = JSON.parse(source.slice(versionedPrefix.length)); }
+      catch { throw new HindsightSyncError("invalid versioned source key"); }
+      if (!Array.isArray(pair) || pair.length !== 2 || pair.some((part) => typeof part !== "string")) {
+        throw new HindsightSyncError("invalid versioned source key");
+      }
+      if (pair[0] === bank && pair[1]) versioned.set(pair[1], String(id));
+    } else if (source.startsWith(bankPrefix)) {
+      const factId = source.slice(bankPrefix.length);
+      // Interpret old keys using colon-free IDs; the bank itself may contain colons.
+      if (factId.includes(":")) {
+        throw new HindsightSyncError("ambiguous legacy source key; manual reconciliation required");
+      }
+      if (factId) qualified.set(factId, String(id));
+    } else if (source.startsWith(prefix)) {
+      const legacyId = source.slice(prefix.length);
+      // A colon denotes a qualified source belonging to another bank.
+      if (legacyId && !legacyId.includes(":")) legacy.set(legacyId, String(id));
+    }
+  }
+  return new Map([...legacy, ...qualified, ...versioned]);
 }
 
 /** Normalize and split the entity field (comma string or list). */
@@ -144,10 +192,18 @@ async function fetchAll(opts: SyncOptions, factType: string): Promise<HindsightI
 }
 
 export async function syncHindsightBank(opts: SyncOptions): Promise<SyncReport> {
+  if (
+    (opts.retainTargetBank && opts.retainTargetBank === opts.bank) ||
+    isRetainTargetBank(opts.bank, opts.memoryConfig)
+  ) {
+    throw new HindsightSyncError(
+      `refusing sync: bank "${opts.bank}" is configured as a retain target for agent "${opts.agent}"`,
+    );
+  }
   const factType = opts.factType ?? "experience";
   // Fetch everything before writing anything: a failed page leaves memory.db untouched.
   const items = await fetchAll(opts, factType);
-  const existing = opts.sink.existing();
+  const existing = opts.sink.existing(opts.bank);
 
   let skipped = 0;
   const fresh: Array<{ hid: string; text: string; entitiesRaw: string; entities: string[]; occurred: string }> = [];
@@ -183,9 +239,9 @@ export async function syncHindsightBank(opts: SyncOptions): Promise<SyncReport> 
           scope: opts.agent,
           content: f.text,
           tags: ["hindsight", factType, "episodic", "migrated"],
-          source: `hindsight:${f.hid}`,
+          source: `hindsight-v2:${JSON.stringify([opts.bank, f.hid])}`,
           confidence: 0.95,
-          metadata: { hindsight_id: f.hid, entities: f.entitiesRaw, fact_type: factType, occurred_at: f.occurred },
+          metadata: { hindsight_id: f.hid, bank: opts.bank, entities: f.entitiesRaw, fact_type: factType, occurred_at: f.occurred },
         });
         idByHid.set(f.hid, id);
       }

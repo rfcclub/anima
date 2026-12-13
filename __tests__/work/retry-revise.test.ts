@@ -106,11 +106,13 @@ describe("operator retry of a recovered revision", () => {
     expect(result.outbox.status).toBe("pending");
   });
 
-  test.each(["open session", "untrusted stop", "exhausted budget"] as const)(
+  // A work carries no per-work allowance any more (#776), so a spent one is no reason to refuse a retry; the
+  // checkpoint itself is what the retry is bound to.
+  test.each(["open session", "untrusted stop"] as const)(
     "retry refuses a recovered work with %s",
     (problem) => {
       const work = store.createWork({ repo: "test/anima", issue: 8, approvedDigest: DIGEST,
-        config: loadWorkConfig({ caps: { maxSessions: problem === "exhausted budget" ? 1 : 3 } }) }).work;
+        config: loadWorkConfig({}) }).work;
       store.recordPullRequest(work.workId, { number: 12, head: HEAD, url: pr.url });
       const session = store.reserveSession(work.workId, { jobId: "old", claimId: "claim" });
       if (!session.ok) throw new Error("fixture session was not reserved");
@@ -124,7 +126,7 @@ describe("operator retry of a recovered revision", () => {
       store.appendEvent(work.workId, "operator-recovery", {});
       const recovery = store.listEvents(work.workId).at(-1)!;
       expect(() => store.enqueueRecoveredRevision({ workId: work.workId, root: work.root, generation: session.session.generation,
-        number: 12, head: HEAD, recoverySeq: recovery.seq, failedJobId: JOB, reviewers: [] })).toThrow(/checkpoint|budget/i);
+        number: 12, head: HEAD, recoverySeq: recovery.seq, failedJobId: JOB, reviewers: [] })).toThrow(/checkpoint/i);
       expect(store.listOutbox(work.workId)).toHaveLength(0);
     },
   );
@@ -321,7 +323,9 @@ describe("operator retry of a recovered revision", () => {
   });
 
   test("a changed live PR head is refused before reserving a revision session", async () => {
+    store.appendEvent(workId, "revise-dispatched", { jobId: JOB, head: HEAD, number: 12 });
     let ran = false;
+    let checkedPr = false;
     const handler = createWorkHandler({
       store, heartbeatMs: 60_000,
       executor: {
@@ -333,7 +337,7 @@ describe("operator retry of a recovered revision", () => {
       },
       github: {
         issue: async () => ({ title: "issue", body: BODY }),
-        pullRequest: async () => ({ headSha: "b".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }),
+        pullRequest: async () => { checkedPr = true; return { headSha: "b".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }; },
         diff: async () => "", reviews: async () => [],
       },
       collectEvidence: async () => ({ ok: false, reason: "not reached" }),
@@ -342,6 +346,7 @@ describe("operator retry of a recovered revision", () => {
     const job = { ...priorJob(), expiresAt: Date.now() + 60_000, createdAt: Date.now() } as any;
     const jobs = { heartbeat: async () => claim } as any;
     await handler.run({ worker: "finn", claim, job, jobs });
+    expect(checkedPr).toBe(true);
     expect(ran).toBe(false);
     expect(store.getWork(workId)!.sessionsUsed).toBe(0);
   });
@@ -352,7 +357,9 @@ describe("operator retry of a recovered revision", () => {
     { state: "open", merged: true },
     { state: "unknown", merged: false },
   ])("a closed or merged PR ($state, merged=$merged) is refused before session reservation", async ({ state, merged }) => {
+    store.appendEvent(workId, "revise-dispatched", { jobId: JOB, head: HEAD, number: 12 });
     let ran = false;
+    let checkedPr = false;
     const handler = createWorkHandler({
       store, heartbeatMs: 60_000,
       executor: {
@@ -364,7 +371,7 @@ describe("operator retry of a recovered revision", () => {
       },
       github: {
         issue: async () => ({ title: "issue", body: BODY }),
-        pullRequest: async () => ({ headSha: HEAD, state, merged, title: "PR", body: "", author: "author" }),
+        pullRequest: async () => { checkedPr = true; return { headSha: HEAD, state, merged, title: "PR", body: "", author: "author" }; },
         diff: async () => "", reviews: async () => [],
       },
       collectEvidence: async () => ({ ok: false, reason: "not reached" }),
@@ -372,12 +379,15 @@ describe("operator retry of a recovered revision", () => {
     const claim = { id: "claim", jobId: JOB, worker: "finn@anima", state: "active", leaseExpiresAt: Date.now() + 60_000, evidenceRef: null } as const;
     const job = { ...priorJob(), expiresAt: Date.now() + 60_000, createdAt: Date.now() } as any;
     await handler.run({ worker: "finn", claim, job, jobs: { heartbeat: async () => claim } as any });
+    expect(checkedPr).toBe(true);
     expect(ran).toBe(false);
     expect(store.getWork(workId)!.sessionsUsed).toBe(0);
   });
 
   test("withdrawn revision feedback is refused before reserving a session", async () => {
+    store.appendEvent(workId, "revise-dispatched", { jobId: JOB, head: HEAD, number: 12 });
     let ran = false;
+    let validated = false;
     const handler = createWorkHandler({
       store, heartbeatMs: 60_000,
       executor: {
@@ -392,12 +402,13 @@ describe("operator retry of a recovered revision", () => {
         pullRequest: async () => ({ headSha: HEAD, state: "open", merged: false, title: "PR", body: "", author: "author" }),
         diff: async () => "", reviews: async () => [],
       },
-      validateRevision: async () => ({ ok: false, reason: "review withdrawn" }),
+      validateRevision: async () => { validated = true; return { ok: false, reason: "review withdrawn" }; },
       collectEvidence: async () => ({ ok: false, reason: "not reached" }),
     } as any);
     const claim = { id: "claim", jobId: JOB, worker: "finn@anima", state: "active", leaseExpiresAt: Date.now() + 60_000, evidenceRef: null } as const;
     const job = { ...priorJob(), expiresAt: Date.now() + 60_000, createdAt: Date.now() } as any;
     await handler.run({ worker: "finn", claim, job, jobs: { heartbeat: async () => claim } as any });
+    expect(validated).toBe(true);
     expect(ran).toBe(false);
     expect(store.getWork(workId)!.sessionsUsed).toBe(0);
   });

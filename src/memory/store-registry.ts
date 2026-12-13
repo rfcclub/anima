@@ -1,25 +1,33 @@
 // ---------------------------------------------------------------------------
 // Memory Store Registry — maps agent names to their AgentMemoryStore backend
 // ---------------------------------------------------------------------------
-// Core agents (2B, Bruno) use custom memory backends. All other colony
-// agents fall back to AnimaEntityStore with a shared SQLite database.
+// An agent whose room config sets `memory.dedicatedStore` gets a single
+// DedicatedEpisodicStore on that backend database — no per-agent memory.db and
+// no fallback. Bruno keeps its neural-graph adapter; all other colony agents
+// fall back to AnimaEntityStore with a per-agent SQLite database.
 // ---------------------------------------------------------------------------
 
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { RoomConfig } from "../config/types";
 import type { AgentMemoryStore } from "./contract";
-import { AbelMemBunAdapter } from "./abel-mem-bun-adapter";
+import {
+  DedicatedEpisodicStore,
+  expandHomePath,
+} from "./dedicated-episodic-store";
 import { BrunoEntityAdapter } from "./bruno-entity-adapter";
 import { AnimaEntityStore } from "./anima-entity-store";
 import { MemoryHealthRegistry } from "./health-registry";
 import { ContinuityAdapter, defaultContinuityDbPath } from "./continuity-adapter";
 import { LeaseStore, DomainRevisions } from "@anima/continuity-core";
+import {
+  wrapStoreWithHindsightPrimary,
+  type HindsightRetainStateStore,
+} from "./hindsight-primary";
+import type { HindsightLog } from "./hindsight-adapter";
+import type { MemoryAdapter } from "./adapter";
 
 // ── Agent classifications ────────────────────────────────────────────────────
-
-/** Agents whose memory is backed by 2B-MEM (native bun:sqlite). */
-const ABEL_MEM_AGENTS = new Set(["abel"]);
 
 /** Agents whose memory is backed by Bruno's neural graph (bruno-entity). */
 const BRUNO_ENTITY_AGENTS = new Set(["bruno"]);
@@ -37,6 +45,46 @@ function perAgentMemoryDb(agentName: string): string {
 
 // ── Factory ──────────────────────────────────────────────────────────────────
 
+export interface HindsightPrimaryRegistryOptions {
+  configPath?: string;
+  statePath?: string;
+  stateStore?: HindsightRetainStateStore;
+  recallAdapter?: MemoryAdapter;
+  fetchFn?: typeof fetch;
+  log?: HindsightLog;
+}
+
+function perAgentRetainStatePath(agentName: string, dbPath?: string): string {
+  if (dbPath) return join(dirname(dbPath), "hindsight-retain-state.json");
+  return join(homedir(), ".anima", "agents", agentName, "hindsight-retain-state.json");
+}
+
+const defaultHindsightLog: HindsightLog = (level, msg, fields) => {
+  (level === "info" ? console.info : console.warn)(JSON.stringify({ msg, ...fields }));
+};
+
+function maybeWrapHindsightPrimary(
+  store: AgentMemoryStore,
+  config: RoomConfig,
+  dbPath?: string,
+  hindsightOptions?: HindsightPrimaryRegistryOptions,
+): AgentMemoryStore {
+  const memory = config.memory;
+  if (memory?.hindsightPrimary !== true || !memory.hindsightBank) return store;
+  const agentName = config.identity.name;
+  return wrapStoreWithHindsightPrimary(store, {
+    agent: agentName,
+    bank: memory.hindsightBank,
+    timeoutMs: memory.hindsightTimeoutMs,
+    statePath: hindsightOptions?.statePath ?? perAgentRetainStatePath(agentName, dbPath),
+    configPath: hindsightOptions?.configPath,
+    stateStore: hindsightOptions?.stateStore,
+    recallAdapter: hindsightOptions?.recallAdapter,
+    fetchFn: hindsightOptions?.fetchFn,
+    log: hindsightOptions?.log ?? defaultHindsightLog,
+  });
+}
+
 /**
  * Create the appropriate AgentMemoryStore for a given agent.
  *
@@ -50,22 +98,34 @@ function perAgentMemoryDb(agentName: string): string {
 export async function createAgentMemoryStore(
   config: RoomConfig,
   _roomDir: string,
+  hindsightOptions?: HindsightPrimaryRegistryOptions,
 ): Promise<AgentMemoryStore | undefined> {
   const agentName = config.identity.name;
 
-  // ── 2B agents — AbelMemBunAdapter ─────────────────────────────────────────
-  if (ABEL_MEM_AGENTS.has(agentName)) {
-    const store = new AbelMemBunAdapter();
-    await store.ensureFallbackReady();
+  // ── Configured dedicated backend — the agent's only episodic store ───────
+  const dedicated = config.memory?.dedicatedStore;
+  if (dedicated) {
+    // `agent` is the row owner inside the backend. A config typo must not
+    // attribute this agent's memories to another agent's rows.
+    if (dedicated.agent !== agentName) {
+      throw new Error(
+        `[store-registry] config routes ${agentName} to the dedicated store for ${dedicated.agent}`,
+      );
+    }
+    const dbPath = expandHomePath(dedicated.dbPath);
+    const store = new DedicatedEpisodicStore({
+      dbPath,
+      agentName: dedicated.agent,
+    });
     MemoryHealthRegistry.getInstance().register(agentName, store);
-    return store;
+    return maybeWrapHindsightPrimary(store, config, dbPath, hindsightOptions);
   }
 
   // ── Bruno — BrunoEntityAdapter ───────────────────────────────────────────
   if (BRUNO_ENTITY_AGENTS.has(agentName)) {
     const store = new BrunoEntityAdapter({ agentName });
     MemoryHealthRegistry.getInstance().register(agentName, store);
-    return store;
+    return maybeWrapHindsightPrimary(store, config, undefined, hindsightOptions);
   }
 
   // Colony agents with type: shared or crossSessionBootstrap get a per-agent AnimaEntityStore
@@ -76,7 +136,8 @@ export async function createAgentMemoryStore(
   }
 
   // ── Standard fallback — AnimaEntityStore with per-agent DB ──────────────
-  const store = new AnimaEntityStore(perAgentMemoryDb(agentName));
+  const dbPath = perAgentMemoryDb(agentName);
+  const store = new AnimaEntityStore(dbPath);
 
   // Await initialization — must complete before any method calls on the store.
   // SQLite file creation + CREATE TABLE IF NOT EXISTS + FTS + triggers run here.
@@ -90,7 +151,7 @@ export async function createAgentMemoryStore(
   // Register in health registry for /api/memory/health endpoint
   MemoryHealthRegistry.getInstance().register(agentName, store);
 
-  return store;
+  return maybeWrapHindsightPrimary(store, config, dbPath, hindsightOptions);
 }
 
 /**

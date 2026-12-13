@@ -40,6 +40,7 @@ function setup(options: { without?: string[] } = {}) {
     claude: join(launchDir, "claude", "claudia"),
     codex: join(launchDir, "codex", "codexia"),
     omp: join(launchDir, "omp", "omp-agent"),
+    agy: join(launchDir, "agy", "agyia"),
     reasonix: join(binDir, "reasonix-patched"),
   };
   for (const [harness, path] of Object.entries(stubs)) if (!options.without?.includes(harness)) writeStub(path);
@@ -77,6 +78,21 @@ function recorded(env: ReturnType<typeof setup>): { env: string[]; argv: string[
 function identityPath(env: ReturnType<typeof setup>, agent: string): string {
   return join(env.home, ".agent-runtime", agent, "CORE_IDENTITY.md");
 }
+
+test("agy hands the host arguments to agy/agyia with the agent and identity file exported", async () => {
+  const fake = runtime();
+  const env = setup();
+  const hostArgs = ["-p", "a b", "--effort", "high"];
+  const result = await run(env, fake, ["lena", "agy", ...hostArgs]);
+  expect(result.code).toBe(0);
+  const { env: vars, argv } = recorded(env);
+  expect(argv).toEqual(hostArgs);
+  expect(vars[0]).toBe("AGENT_NAME=lena");
+  expect(vars[1]).toBe(`AGENT_IDENTITY_FILE=${identityPath(env, "lena")}`);
+  expect(fake.requests).toEqual(["POST /identity-runtime/lena/join"]);
+  expect(SURFACES.agy!.clientId).toBe("agy");
+  expect(SURFACES.agy!.surfaceId("lena")).toBe("agy-lena");
+});
 
 // HL-06
 test("HL-06: host arguments reach the launcher byte for byte, with the agent and identity file exported", async () => {

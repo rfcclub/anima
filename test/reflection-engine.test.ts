@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { describe, expect, spyOn, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { AgentSession } from "../src/agents/session";
+import { AgentState } from "../src/continuity/agent-state";
 import { createReflectionProvider, ObservationStore, TickRunner, parseReflectionAction, type ReflectionAction } from "../src/continuity/reflection-engine";
 import { JsonlGardenEventStore } from "../src/garden/event-store";
 import { createGardenEvent } from "../src/garden/events";
@@ -62,15 +63,16 @@ function runnerWith(deps: {
   messenger?: FakeMessenger;
   narrativeStore?: FakeNarrativeStore;
   eventStore?: JsonlGardenEventStore;
-} = {}): TickRunner {
+} = {}, options: { agentId?: string; roomsDir?: string } = {}): TickRunner {
+  const agentId = options.agentId ?? "bruno";
   const store = {
     record() {},
   } as unknown as ObservationStore;
   return new TickRunner(
-    "bruno",
-    { name: "bruno", urgencyThreshold: 3 },
+    agentId,
+    { name: agentId, urgencyThreshold: 3 },
     AgentSession,
-    "/tmp/anima-reflection-test-rooms",
+    options.roomsDir ?? "/tmp/anima-reflection-test-rooms",
     store,
     { ...deps, now: () => 1234567890 },
   );
@@ -175,6 +177,52 @@ describe("reflection engine real actions", () => {
       label: "message-agent",
       value: "Are you awake?",
     });
+  });
+
+  test("message-agent records one attempt and returns home when transport rejects", async () => {
+    const agentId = "reflection-send-reject";
+    const targetId = "reflection-reject-target";
+    const seenStates: unknown[] = [];
+    const messenger = new class extends FakeMessenger {
+      override async send(fromAgent: string, toAgent: string, content: string): Promise<void> {
+        await super.send(fromAgent, toAgent, content);
+        seenStates.push(AgentState.get(fromAgent));
+        throw new Error("fake transport unavailable");
+      }
+    }();
+    const narrativeStore = new FakeNarrativeStore();
+    const runner = runnerWith({ messenger, narrativeStore }, { agentId });
+
+    const observation = await (runner as any).act({
+      type: "message-agent",
+      targetId,
+      content: "Can we discuss the agenda?",
+    } satisfies ReflectionAction);
+
+    expect(seenStates).toEqual([`visiting:${targetId}`]);
+    expect(messenger.sent).toEqual([{ fromAgent: agentId, targetAgent: targetId, content: "Can we discuss the agenda?" }]);
+    expect(narrativeStore.threads).toEqual([{
+      id: `reflection-${agentId}-${targetId}-1234567890`,
+      fromAgent: agentId,
+      toAgent: targetId,
+      label: "message-agent",
+      value: "Can we discuss the agenda?",
+    }]);
+    expect(observation).toBe(`messaged ${targetId}: Can we discuss the agenda?`);
+    expect(AgentState.get(agentId)).toBe("in-room");
+  });
+
+  test("rest returns a visiting agent to their room without sending or recording a thread", async () => {
+    const agentId = "reflection-rest";
+    const messenger = new FakeMessenger();
+    const narrativeStore = new FakeNarrativeStore();
+    const runner = runnerWith({ messenger, narrativeStore }, { agentId });
+    AgentState.set(agentId, "visiting:reflection-rest-target");
+
+    expect(await (runner as any).act({ type: "rest" } satisfies ReflectionAction)).toBe("rest — no action needed");
+    expect(AgentState.get(agentId)).toBe("in-room");
+    expect(messenger.sent).toEqual([]);
+    expect(narrativeStore.threads).toEqual([]);
   });
 
   test("post-agora records narrative state", async () => {
@@ -318,5 +366,65 @@ describe("meeting action parsing", () => {
   test("SC-014: rejects missing topic / meetingId", () => {
     expect(parseReflectionAction(JSON.stringify({ type: "convene-meeting" }))).toBeNull();
     expect(parseReflectionAction(JSON.stringify({ type: "speak" }))).toBeNull();
+  });
+});
+
+
+describe("reflection action parser input boundaries", () => {
+  test("extracts a fenced action without trimming accepted content", () => {
+    const response = ["Decision:", "```json", '{"type":"message-agent","targetId":"other","content":" padded "}', "```"].join("\n");
+    expect(parseReflectionAction(response)).toEqual({ type: "message-agent", targetId: "other", content: " padded " });
+  });
+
+  test.each([
+    ["no object", "no action"],
+    ["malformed JSON", '{"type":"rest",}'],
+    ["no action type", "{}"],
+    ["unknown action type", '{"type":"unknown"}'],
+    ["missing required target", '{"type":"message-agent","content":"hello"}'],
+    ["blank content", '{"type":"message-agent","targetId":"other","content":" "}'],
+  ])("returns null for %s", (_label, response) => {
+    expect(parseReflectionAction(response)).toBeNull();
+  });
+});
+
+describe("reflection SOUL cache through orientation", () => {
+  test("refreshes at the five-minute boundary and preserves the last value if the file goes missing", async () => {
+    const agentId = "reflection-soul-cache";
+    const roomsDir = mkdtempSync(join(tmpdir(), "reflection-soul-cache-"));
+    const soulPath = join(roomsDir, agentId, "SOUL.md");
+    const originalRooms = process.env.ANIMA_ROOMS_DIR;
+    const start = Date.UTC(2025, 0, 1);
+    const ttlMs = 5 * 60_000;
+    let now = start;
+    const clock = spyOn(Date, "now").mockImplementation(() => now);
+    process.env.ANIMA_ROOMS_DIR = roomsDir;
+
+    try {
+      mkdirSync(join(roomsDir, agentId));
+      writeFileSync(soulPath, "First version");
+      const runner = runnerWith({}, { agentId, roomsDir });
+      const orientSoul = async () => (await (runner as any).orient()).soul;
+      expect(await orientSoul()).toBe("First version");
+
+      writeFileSync(soulPath, "Second version");
+      now = start + ttlMs - 1;
+      expect(await orientSoul()).toBe("First version");
+
+      now = start + ttlMs;
+      expect(await orientSoul()).toBe("Second version");
+
+      rmSync(soulPath);
+      now = start + 2 * ttlMs;
+      expect(await orientSoul()).toBe("Second version");
+
+      writeFileSync(soulPath, "Restored version");
+      expect(await orientSoul()).toBe("Restored version");
+    } finally {
+      clock.mockRestore();
+      if (originalRooms === undefined) delete process.env.ANIMA_ROOMS_DIR;
+      else process.env.ANIMA_ROOMS_DIR = originalRooms;
+      rmSync(roomsDir, { recursive: true, force: true });
+    }
   });
 });

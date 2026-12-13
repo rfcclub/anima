@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { loadWorkConfig, type WorkCaps } from "../../src/work/config";
 import { WorkStore, type SessionRecord, type WorkRecord } from "../../src/work/store";
 import { acquireWorkLock } from "../../src/work/supervisor";
-import type { TreeRead } from "../../src/work/stops";
+import { createStopRecorder, type TreeRead } from "../../src/work/stops";
+import { spawnGitSync } from "../../src/work/publish-host";
+import { recoverWork } from "../../src/work/recover";
 
 const HEAD = "a".repeat(40);
 const WORK = "wabc1234ef0";
@@ -60,14 +62,14 @@ describe("explicit blocked-work recovery", () => {
   test("a matching trusted stop recovers atomically without resetting usage", async () => {
     ended();
     const before = store.getWork(WORK)!;
-    const out = await recover({ maxSessions: 4, maxIterationsPerSession: 40 });
+    // A work carries no session-count or time allowance any more (#776); the caps a work still holds are rebuilt.
+    const out = await recover({ maxIterationsPerSession: 40 });
     const after = store.getWork(WORK)!;
     expect(out).toEqual(after);
     expect(after.state).toBe("checkpointed");
     expect(after.blockedReason).toBeNull();
     expect([after.sessionsUsed, after.iterationsUsed, after.execMsUsed, after.generation])
       .toEqual([before.sessionsUsed, before.iterationsUsed, before.execMsUsed, before.generation]);
-    expect(after.caps.maxSessions).toBe(4);
     expect(after.caps.maxIterationsPerSession).toBe(40);
     const events = store.listEvents(WORK).filter(e => e.kind === "operator-recovery");
     expect(events).toHaveLength(1);
@@ -148,9 +150,46 @@ describe("explicit blocked-work recovery", () => {
     // Equal porcelain output does not prove equal file contents.
     const db = new Database(dbPath);
     try { db.run("UPDATE work_stops SET status = '?? pending.txt' WHERE work_id = ?", [WORK]); } finally { db.close(); }
-    await expect(recover({ maxSessions: 2 }, (_p, args) => args[0] === "rev-parse" ? HEAD : "?? pending.txt")).rejects.toThrow(/dirty|contents/i);
+    await expect(recover({ maxSessions: 2 }, (_p, args) => args[0] === "rev-parse" ? HEAD : "?? pending.txt"))
+      .rejects.toThrow(/not named for quarantine: pending\.txt/);
     expect(store.getWork(WORK)).toEqual(before);
     expect(store.listEvents(WORK)).toEqual(events);
+  });
+
+  test("a stop holding only ignored host-generated paths is recoverable (#711)", async () => {
+    ended();
+    // Explicit operator recovery on master permits ignored, host-generated files; ordinary continuation keeps raw status.
+    const db = new Database(dbPath);
+    try { db.run("UPDATE work_stops SET status = '!! node_modules/pkg/package.json' WHERE work_id = ?", [WORK]); } finally { db.close(); }
+    const out = await recover({ maxSessions: 2 });
+    expect(out.state).toBe("checkpointed");
+    const event = store.listEvents(WORK).filter((e) => e.kind === "operator-recovery").at(-1)!;
+    expect(event.detail).toMatchObject({ base: HEAD, removedGenerated: [] });
+  });
+
+  test("#722 ignored directory uses master stop status and explicit recovery succeeds with real Git", async () => {
+    const work = create();
+    const worktree = join(work.root, "tree");
+    mkdirSync(worktree, { recursive: true });
+    const read: TreeRead = (path, args) => spawnGitSync(args, { cwd: path,
+      env: { PATH: process.env.PATH ?? "", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+    read(worktree, ["init", "-q", "."]);
+    writeFileSync(join(worktree, ".gitignore"), "node_modules/\n");
+    read(worktree, ["add", ".gitignore"]);
+    read(worktree, ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base"]);
+    const base = read(worktree, ["rev-parse", "HEAD"]).trim();
+    mkdirSync(join(worktree, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(worktree, "node_modules", "pkg", "cache.js"), "cache\n");
+    const reserved = store.reserveSession(work.workId, { jobId: "job", claimId: "claim" });
+    if (!reserved.ok) throw new Error("reservation failed");
+    store.closeSession(reserved.session.sessionId, { iterations: 1, execMs: 1, stopCause: "max_reached" });
+    const stop = createStopRecorder({ store, read })({ work, session: store.getSession(reserved.session.sessionId)!,
+      adapter: "loop", stopCause: "max_reached", cessation: "proven", leaseHeld: true, generationCurrent: true });
+    expect(stop.status).toBe("");
+    store.setState(work.workId, "blocked", "sessions exhausted");
+    const recovered = await recoverWork({ store, read }, { workId: work.workId, caps: { maxSessions: 2 }, base });
+    expect(recovered.state).toBe("checkpointed");
+    expect(existsSync(join(worktree, "node_modules", "pkg", "cache.js"))).toBe(false);
   });
 
   test("a checkpoint whose only untracked paths were host-generated files is recoverable (anima#711)", async () => {
@@ -201,7 +240,7 @@ describe("explicit blocked-work recovery", () => {
     expect(store.listEvents(WORK)).toEqual(events);
   });
 
-  test("a recovery refused for an exhausted cap removes nothing and records no event (anima#711)", async () => {
+  test("a recovery refused for a bad cap after the plan removes nothing and records no event (anima#711)", async () => {
     ended();
     const work = store.getWork(WORK)!;
     mkdirSync(join(work.root, "tree"), { recursive: true });
@@ -212,8 +251,9 @@ describe("explicit blocked-work recovery", () => {
       if (args.includes("--others")) return "tsconfig.tsbuildinfo\0";
       return "";
     };
-    // The default caps already spent the single session, so the cap check refuses after the plan.
-    await expect(recover({}, read)).rejects.toThrow(/session limit|exhausted/i);
+    // No per-work allowance can refuse a recovery any more (#776). The check that runs after the read-only plan and
+    // before anything is moved is the cap rewrite itself, so an invalid cap refuses there.
+    await expect(recover({ sessionWallMs: 0 }, read)).rejects.toThrow(/cap/i);
     expect(existsSync(join(work.root, "tree", "tsconfig.tsbuildinfo"))).toBe(true);
     expect(store.listEvents(WORK)).toEqual(events);
   });
@@ -228,12 +268,10 @@ describe("explicit blocked-work recovery", () => {
   });
 
   test.each([
-    [{ maxSessions: 1 }, /session/i],
-    [{ workWallMs: 1000, sessionWallMs: 1000, maxSessions: 2 }, /time|wall/i],
-    [{ maxSessions: 0 }, /cap/i],
-    [{ maxSessions: 2, sessionWallMs: 2_147_483_648 }, /timer|maximum/i],
+    [{ sessionWallMs: 0 }, /cap/i],
+    [{ sessionWallMs: 2_147_483_648 }, /timer|maximum/i],
     [{ extra: 2 } as unknown as Partial<WorkCaps>, /unknown/i],
-  ])("refuses invalid or spent caps %# without changing the ledger", async (caps, reason) => {
+  ])("refuses an invalid cap %# without changing the ledger", async (caps, reason) => {
     ended();
     const before = store.getWork(WORK);
     const events = store.listEvents(WORK);
@@ -290,7 +328,7 @@ describe("explicit blocked-work recovery", () => {
     store.setState(WORK, "blocked", "preflight");
     const { parseRecoveryArgs } = await import("../../src/work/recover");
     expect(parseRecoveryArgs(["recover", WORK, "--base", HEAD, "--caps", "maxSessions=9", "--caps", "maxIterationsPerSession=40"]))
-      .toEqual({ workId: WORK, base: HEAD, caps: { maxSessions: 9, maxIterationsPerSession: 40 } });
+      .toEqual({ workId: WORK, base: HEAD, caps: { maxSessions: 9, maxIterationsPerSession: 40 }, quarantine: [] });
     const p = Bun.spawnSync({
       cmd: ["bun", "src/cli.ts", "work", "recover", WORK, "--base", HEAD, "--caps", "maxSessions=9", "--caps", "maxIterationsPerSession=40"],
       env: { ...process.env, ANIMA_WORK_DB: dbPath, ANIMA_WORK_ROOT: root, NODE_ENV: "test" },

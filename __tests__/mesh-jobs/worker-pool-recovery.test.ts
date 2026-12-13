@@ -54,10 +54,12 @@ async function run(record?: WorkRecord, old?: {
           : { id: "old-job", state: old?.state ?? "expired", createdAt: 0 }) as never;
       },
     },
-    gh: async () => JSON.stringify([{
-      number: 7, title: "issue 7", body, createdAt: "2026-11-01T00:00:00Z",
-      labels: [{ name: "orca:approved" }],
-    }]),
+    gh: async (args) => /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")
+      ? JSON.stringify(["orca:approved"])
+      : JSON.stringify([{
+        number: 7, title: "issue 7", body, createdAt: "2026-11-01T00:00:00Z",
+        labels: [{ name: "orca:approved" }],
+      }]),
     log: () => {}, now: () => 1_000,
   });
   return { count, events, inputs };
