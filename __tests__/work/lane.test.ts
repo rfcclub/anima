@@ -19,7 +19,7 @@ import { WorkStore } from "../../src/work/store";
 import { SessionStore } from "../../src/memory/session-store";
 import { SessionManager } from "../../src/session/manager";
 import {
-  buildLaneView, programmingPolicies, runLane, SubstrateViewUnavailable, SUBSTRATE_VIEW_UNAVAILABLE,
+  buildLaneView, programmingPolicies, runJobInLane, runLane, SubstrateViewUnavailable, SUBSTRATE_VIEW_UNAVAILABLE,
   type LaneJob, type LaneWorker,
 } from "../../src/work/lane";
 
@@ -121,18 +121,29 @@ describe("working lane", () => {
 });
 
 /** The in-process loop with a fake workspace preparation and a provider that answers once and stops. */
-function loopExecutor(input: { view?: (author: string) => Promise<Awaited<ReturnType<typeof buildLaneView>>> }) {
+function loopExecutor(input: {
+  view?: (author: string) => Promise<Awaited<ReturnType<typeof buildLaneView>> | undefined>;
+  lane?: Parameters<typeof createSessionExecutor>[0]["lane"];
+  /** What the fake model answers, in order; the default is a single DONE. */
+  replies?: string[];
+  /** A second session of the same work: reuse the work and stores of the harness that ran the first. */
+  reuse?: { store: WorkStore; sessions: SessionStore; workId: string };
+}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "work-lane-exec-")));
-  const store = WorkStore.open(":memory:", { rootBase: join(dir, "roots") });
-  const sessions = new SessionStore(join(dir, "sessions.db"));
+  const store = input.reuse?.store ?? WorkStore.open(":memory:", { rootBase: join(dir, "roots") });
+  const sessions = input.reuse?.sessions ?? new SessionStore(join(dir, "sessions.db"));
   const manager = new SessionManager({ store: sessions, maxTokens: 200_000 });
-  const work = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work;
+  const work = input.reuse
+    ? store.getWork(input.reuse.workId)!
+    : store.createWork({ repo: "example/repo", issue: 7, approvedDigest: "d1d1d1d1d1d1", config: loadWorkConfig({}) }).work;
   const requests: Array<{ system?: string; messages: unknown[] }> = [];
+  let reply = 0;
   const provider = {
     name: "test",
     async query(request: { system?: string; messages: unknown[] }) {
       requests.push(request);
-      return { message: { role: "assistant" as const, content: '<DONE reason="checked" />' } };
+      const content = input.replies?.[reply++] ?? '<DONE reason="checked" />';
+      return { message: { role: "assistant" as const, content } };
     },
   };
   const prepare = async (opts: { root: string; branch: string }) => {
@@ -152,17 +163,24 @@ function loopExecutor(input: { view?: (author: string) => Promise<Awaited<Return
     perToolCallMs: 1000,
     parentEnv: { PATH: process.env.PATH },
     ...(input.view ? { substrateView: input.view } : {}),
+    ...(input.lane ? { lane: input.lane } : {}),
   } as never);
-  const run = async () => {
+  const run = async (over: { maxIterations?: number } = {}) => {
+    // The consumer moves a finished session's work on; this harness runs the executor alone, so it does it here.
+    if (store.getWork(work.workId)!.state === "running") store.setState(work.workId, "checkpointed");
     const reserved = store.reserveSession(work.workId, { jobId: "job-1", claimId: "claim-1" });
-    if (!reserved.ok) throw new Error("not reserved");
+    if (!reserved.ok) throw new Error(`not reserved: ${reserved.reason}`);
     return executor.runSession({
-      work: store.getWork(work.workId)!, session: reserved.session, maxIterations: 3, deadlineMs: reserved.deadlineMs,
+      work: store.getWork(work.workId)!, session: reserved.session, maxIterations: over.maxIterations ?? 3,
+      deadlineMs: reserved.deadlineMs,
       signal: new AbortController().signal, claim: { id: "claim-1", jobId: "job-1" }, kind: "start-work",
     } as never);
   };
-  const close = () => { store.close(); sessions.close(); rmSync(dir, { recursive: true, force: true }); };
-  return { store, work, requests, run, close };
+  const close = () => {
+    if (input.reuse) return; // the harness that owns the stores closes and removes them
+    store.close(); sessions.close(); rmSync(dir, { recursive: true, force: true });
+  };
+  return { store, sessions, work, requests, run, close };
 }
 
 describe("in-process loop and the substrate view", () => {
@@ -201,5 +219,161 @@ describe("in-process loop and the substrate view", () => {
     } finally {
       harness.close();
     }
+  });
+});
+
+
+describe("the production session path runs through the lane", () => {
+  test("a real executor session is pulled, run and completed by the lane", async () => {
+    const laneCalls: string[][] = [];
+    const lane: Parameters<typeof createSessionExecutor>[0]["lane"] = async (workers, signal, onProgress) => {
+      laneCalls.push(workers.map((w) => w.name));
+      const completed: unknown[] = [];
+      const failures: Array<{ worker: string; reason: string }> = [];
+      for (const worker of workers) {
+        for (;;) {
+          if (signal?.aborted) break;
+          const job = await worker.next();
+          if (job === null) { onProgress?.({ type: "worker-left", worker: worker.name }); break; }
+          try {
+            completed.push(await job.run(signal ?? new AbortController().signal));
+            onProgress?.({ type: "job-completed", worker: worker.name });
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error);
+            failures.push({ worker: worker.name, reason });
+            onProgress?.({ type: "job-failed", worker: worker.name, reason });
+          }
+        }
+      }
+      return { completed, failures };
+    };
+    const harness = loopExecutor({ lane });
+    try {
+      const result = await harness.run();
+      expect(result.stopCause).toBe("done");
+      // The session was registered with the lane under the work's author, and the model ran inside it.
+      expect(laneCalls).toEqual([[harness.work.author]]);
+      expect(harness.requests).toHaveLength(1);
+    } finally {
+      harness.close();
+    }
+  });
+
+  test("a job the lane records as failed is not turned into a successful session", async () => {
+    // The sequential lane records a failing job and carries on; the recorded reason must still reach the caller.
+    const lane: Parameters<typeof createSessionExecutor>[0]["lane"] = async (workers) => {
+      const job = await workers[0]!.next();
+      try { await job!.run(new AbortController().signal); } catch { /* recorded, as the lane does */ }
+      return { completed: [], failures: [{ worker: workers[0]!.name, reason: "the session job failed" }] };
+    };
+    const harness = loopExecutor({ lane });
+    try {
+      await expect(harness.run()).rejects.toThrow(/the session job failed/);
+    } finally {
+      harness.close();
+    }
+  });
+
+  test("a lane that runs nothing at all is reported, not read as a successful session", async () => {
+    const lane: Parameters<typeof createSessionExecutor>[0]["lane"] = async () => ({ completed: [], failures: [] });
+    const harness = loopExecutor({ lane });
+    try {
+      await expect(harness.run()).rejects.toThrow(/did not run the session job/);
+    } finally {
+      harness.close();
+    }
+  });
+});
+
+describe("an author without a substrate map", () => {
+  test("has no view, runs as before, and records no view event", async () => {
+    const harness = loopExecutor({ view: async () => undefined });
+    try {
+      const result = await harness.run();
+      expect(result.stopCause).toBe("done");
+      expect(harness.store.listEvents(harness.work.workId).some((e) => e.kind === "substrate-view-loaded")).toBe(false);
+      const prompt = harness.requests[0]!.messages.map((m) => (m as { content?: string }).content ?? "").join("\n");
+      expect(prompt).not.toContain("<substrate-view");
+    } finally {
+      harness.close();
+    }
+  });
+});
+
+describe("the substrate view and the hashed goal", () => {
+  test("a refreshed view on resume is task context, never a [goal changed]", async () => {
+    const first = loopExecutor({
+      view: async (author) => ({ activity: "programming", scopes: ["project"], text: "First view body.", estimatedTokens: 3, agentId: author } as never),
+      replies: ['<LOOP reason="still going" />'],
+    });
+    try {
+      const result = await first.run({ maxIterations: 1 });
+      expect(result.stopCause).toBe("max_reached");
+      expect(first.sessions.getLatestRunCheckpointForWork(first.work.workId)).not.toBeNull();
+    } catch (error) {
+      first.close();
+      throw error;
+    }
+    const second = loopExecutor({
+      view: async (author) => ({ activity: "programming", scopes: ["project"], text: "Second view body, changed since.", estimatedTokens: 5, agentId: author } as never),
+      reuse: { store: first.store, sessions: first.sessions, workId: first.work.workId },
+    });
+    try {
+      const result = await second.run();
+      const prompt = second.requests[0]!.messages.map((m) => (m as { content?: string }).content ?? "").join("\n");
+      expect(prompt).toContain("[resume]");
+      expect(prompt).not.toContain("[goal changed]");
+      expect(prompt).toContain("Second view body, changed since.");
+      expect(result.stopCause).toBe("done");
+    } finally {
+      second.close();
+      first.close();
+    }
+  });
+
+  test("a named view failure is not reported with its marker twice", async () => {
+    const harness = loopExecutor({ view: async () => { throw new SubstrateViewUnavailable(new Error("map unreadable")); } });
+    try {
+      const result = await harness.run();
+      expect(result.stopCause).toBe("blocked");
+      expect(result.blockedReason!.match(/substrate-view-unavailable/gi) ?? []).toHaveLength(1);
+      expect(result.blockedReason).toContain("map unreadable");
+    } finally {
+      harness.close();
+    }
+  });
+});
+
+describe("the lane carries the session's abort into the job", () => {
+  test("a running job sees its signal abort, and the lane pulls no further job", async () => {
+    const controller = new AbortController();
+    let sawAbort = false;
+    // Abort while the job is in flight, the way a lost lease or a spent deadline does.
+    const abortSoon = setTimeout(() => controller.abort(), 5);
+    const outcome = await runJobInLane(
+      "test-author",
+      {
+        run: async (signal) => {
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) { sawAbort = true; resolve(); return; }
+            signal.addEventListener("abort", () => { sawAbort = true; resolve(); }, { once: true });
+          });
+          return { stopCause: "interrupted" as const, iterations: 0, cessation: "proven" as const };
+        },
+      },
+      controller.signal,
+    );
+    clearTimeout(abortSoon);
+    expect(sawAbort).toBe(true);
+    expect(outcome.stopCause).toBe("interrupted");
+  });
+
+  test("the ordinary lane loop pulls no job once its signal is aborted", async () => {
+    const aborted = new AbortController();
+    aborted.abort();
+    let pulled = false;
+    const result = await runLane([{ name: "w", async next() { pulled = true; return null; } }], aborted.signal);
+    expect(pulled).toBe(false);
+    expect(result.completed).toEqual([]);
   });
 });

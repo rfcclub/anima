@@ -7,10 +7,13 @@
  * A job that throws does not end the lane: the failure is recorded and the lane pulls the worker's next job.
  * A lane that dies is restarted from outside (the orchestrator); this module only runs and reports.
  *
- * The lane also loads the author's substrate view for the programming activity, once per work session, so
- * that a work session gets the view of a programmer rather than the agent's everyday view. The view is
- * read-only task context: nothing in it can change tools, rules or approvals. If it cannot be loaded the
- * session stops with a named reason instead of continuing without it.
+ * The lane is also where a work session gets the author's view for the programming activity rather than the
+ * agent's everyday view. The view itself is built from the substrate layer by the worker that runs the job, and
+ * is read-only task context: nothing in it can change tools, rules or approvals. A view that cannot be loaded
+ * stops the session with a named reason; an author without a substrate map simply has no view.
+ *
+ * Every production session runs through the lane: the executor registers its worker with one job (the session)
+ * and the lane's loop pulls, runs and reports it, so the lane's sequencing is the one the runtime uses.
  */
 
 import type { SubstrateAdapter } from "../substrate/substrate-adapter";
@@ -142,4 +145,61 @@ export async function runLane<T>(
     }
   }
   return { completed, failures };
+}
+
+/** The lane entry point the executor calls; injectable so a test can prove the production path uses it. */
+export type LaneRunner = <T>(
+  workers: LaneWorker<T>[],
+  signal?: AbortSignal,
+  onProgress?: (event: { type: "job-completed" | "job-failed" | "worker-left"; worker: string; reason?: string }) => void,
+) => Promise<LaneResult<T>>;
+
+/**
+ * Run one job through the lane, as production does: the worker registers with exactly this job and leaves the lane
+ * when it has none. The lane records a failing job and continues; with one worker and one job there is nothing to
+ * continue with, so the failure is rethrown to the caller that reported it before.
+ *
+ * The job receives the caller's signal unchanged, so a session aborted before it starts is run and stopped by the
+ * worker (which reports the stop) rather than skipped silently by the lane.
+ */
+export async function runJobInLane<T>(
+  name: string,
+  job: LaneJob<T>,
+  signal?: AbortSignal,
+  lane: LaneRunner = runLane,
+  onFailed?: (worker: string, reason: string) => void,
+): Promise<T> {
+  let failure: unknown;
+  let pulled = false;
+  const worker: LaneWorker<T> = {
+    name,
+    async next() {
+      if (pulled) return null;
+      pulled = true;
+      return {
+        async run(laneSignal) {
+          // The caller's signal is handed to the job unchanged (an adapter may compare it by identity); the lane's
+          // own signal is used only when the caller has none.
+          const jobSignal = signal ?? laneSignal;
+          try {
+            return await job.run(jobSignal);
+          } catch (error) {
+            failure = error;
+            throw error;
+          }
+        },
+      };
+    },
+  };
+  // The lane's own signal stays clear: an already-aborted session must still run and report its stop.
+  const result = await lane([worker], undefined, (event) => {
+    if (event.type === "job-failed" && event.reason !== undefined) onFailed?.(event.worker, event.reason);
+  });
+  if (failure !== undefined) throw failure;
+  // A lane may swallow a job's exception after recording it (the sequential loop does): the recorded reason is
+  // rethrown here so a failed session never reaches the consumer as a success.
+  const recorded = result.failures.find((entry) => entry.worker === name);
+  if (recorded) throw new Error(recorded.reason);
+  if (result.completed.length === 0) throw new Error(`the lane did not run the session job for ${name}`);
+  return result.completed[0]!;
 }

@@ -222,18 +222,42 @@ export class AgentLoader {
   /**
    * The agent's substrate adapter and view layer, when it has a substrate map (rfcclub/anima#420). A caller that
    * needs the author's view for an activity (a work session's lane) uses this rather than the private load path.
+   *
+   * A room is looked up by its directory name, which is not always the agent's own name: an aliased room carries
+   * `identity.name` of the canonical agent whose source directory holds the map, so both names are tried.
+   * A missing map is reported as such; a map that exists but cannot be loaded is reported as a failure.
    */
   async substrate(
     name: string,
-  ): Promise<{ substrateAdapter?: SubstrateAdapter; substrateViewLayer?: SubstrateViewLayer }> {
+  ): Promise<{
+    substrateAdapter?: SubstrateAdapter;
+    substrateViewLayer?: SubstrateViewLayer;
+    /** Set when a map was found and could not be read or parsed; absent when there simply is none. */
+    substrateError?: Error;
+  }> {
     const roomDir = join(this.roomsDir, name);
-    return this.loadSubstrate(name, roomDir);
+    return this.loadSubstrate(name, roomDir, await this.canonicalName(join(roomDir, "config.yaml")));
+  }
+
+  /** The `identity.name` of a room, when its config is readable: the canonical agent name of a possible alias. */
+  private async canonicalName(configPath: string): Promise<string | undefined> {
+    if (!existsSync(configPath)) return undefined;
+    try {
+      return loadRoomConfig(await protectedBootRead(configPath, "utf-8")).identity.name;
+    } catch {
+      return undefined; // an unreadable config is the load path's error to report, not this lookup's
+    }
   }
 
   private async loadSubstrate(
     name: string,
     roomDir: string,
-  ): Promise<{ substrateAdapter?: SubstrateAdapter; substrateViewLayer?: SubstrateViewLayer }> {
+    canonicalName?: string,
+  ): Promise<{
+    substrateAdapter?: SubstrateAdapter;
+    substrateViewLayer?: SubstrateViewLayer;
+    substrateError?: Error;
+  }> {
     // Source-of-truth maps live in the agent source tree (agora/familia or substrate).
     // Room maps are optional deployment overrides.
     if (!isValidAgentName(name)) {
@@ -241,11 +265,13 @@ export class AgentLoader {
       return {};
     }
 
+    // The room's own name first, then the canonical name an aliased room points at (never the same name twice).
+    const names = [name, ...(canonicalName && canonicalName !== name && isValidAgentName(canonicalName) ? [canonicalName] : [])];
     const candidates = [
       join(roomDir, "substrate.map.yaml"),
-      join(this.agentSourceDir, name, "substrate.map.yaml"),
-      name === "bruno" ? join(this.substrateDir, "substrate.map.yaml") : "",
-    ].filter(Boolean);
+      ...names.map((candidate) => join(this.agentSourceDir, candidate, "substrate.map.yaml")),
+      ...names.filter((candidate) => candidate === "bruno").map(() => join(this.substrateDir, "substrate.map.yaml")),
+    ];
 
     const mapPath = candidates.find((p) => existsSync(p));
     if (mapPath) {
@@ -256,6 +282,7 @@ export class AgentLoader {
         return { substrateAdapter: adapter, substrateViewLayer: new DefaultSubstrateViewLayer() };
       } catch (err) {
         this.log("warn", "failed to load substrate map; continuing without substrate view", { agent: name, error: String(err) });
+        return { substrateError: err instanceof Error ? err : new Error(String(err)) };
       }
     }
     return {};

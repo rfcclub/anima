@@ -102,6 +102,11 @@ export interface LoopRunOptions {
   resume?: boolean;
   /** Work-scoped recovery, step markers and signal-aware calls for the castle work loop. */
   host?: LoopHost;
+  /**
+   * Per-session context appended to the first message and kept out of the goal the checkpoint hashes
+   * (rfcclub/anima#420): a refreshed substrate view must not read as a changed task on resume.
+   */
+  taskContext?: string;
   /** A work host's technical prompt; starts a new conversation while continuing its checkpoint. */
   cleanWorkPrompt?: { full: string; staticPrefix: string; staticHash: string };
   /** Allows the host to close the fresh work conversation without running agent memory hooks. */
@@ -219,6 +224,9 @@ export async function runLoopMode(
   const last = first + max - 1;
   const initialHint = options.windDown?.(first - 1, last);
   if (initialHint) currentMessage += `\n\n${initialHint}`;
+  // Context that changes between sessions of the same work never enters `goal` or its hash; it is only the first
+  // message's tail. The checkpoint still records the stable goal.
+  if (options.taskContext) currentMessage += `\n\n${options.taskContext}`;
   let remaining = resumedRemaining;
 
   const sigintHandler = () => { interrupted = true; interruptionSource ??= "sigint"; };
