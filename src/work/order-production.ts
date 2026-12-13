@@ -178,6 +178,12 @@ export function buildPullOrderPrompt(
     lines.push(
       "Goal: leave this pull request mergeable. Fix every unresolved review thread, push, then list them with publish review_threads, reply to each with review_reply and close it with review_resolve. If it conflicts with the base branch, merge the base into it and resolve the conflict (do not rebase: a force push is refused). Push the result as a new head.",
     );
+    if (context.conflicting) {
+      const base = context.base ?? "master";
+      lines.push(
+        `This pull request currently conflicts with ${base}. \`origin/${base}\` in this tree was refreshed for this order: run \`git merge origin/${base}\`, resolve every conflict, commit and push. The order is not done while the conflict remains.`,
+      );
+    }
   }
   if (order.handoffNote && order.handoffNote.length <= HANDOFF_MAX_CHARS) {
     const safe = JSON.stringify({ text: order.handoffNote, trust: "untrusted" })
