@@ -180,7 +180,6 @@ session:
   defaultMode: plan           # required — "plan" | "edit" | "auto"
   autoModeOptIn: false        # default: false — must be true for auto mode
   compactThreshold: 60000     # default: 60000 — tokens before compaction (talk path: replaces T when set)
-  idleTimeoutMs: 300000       # optional — auto-sleep after idle (ms)
   maxTokens: 16000            # optional — max response tokens
   contextWindow: 200000       # optional — the model's context window, used by the talk path's compaction trigger
   resetAfterDream: true       # default: true — reset idle sessions after the nightly consolidation
@@ -190,7 +189,6 @@ session:
 - **`defaultMode`** — The initial permission mode for new sessions.  
 - **`autoModeOptIn`** — Must be explicitly set to `true` to enable auto mode. If `true`, `policy.allowedTools` is required.  
 - **`compactThreshold`** — When the session's estimated token count exceeds this, the compactor summarizes old turns into a baseline.  
-- **`idleTimeoutMs`** — If set, the agent auto-sleeps after this many milliseconds of inactivity.  
 - **`maxTokens`** — Cap on response tokens from the provider. This is the reply cap, **not** the context window.
 - **`contextWindow`** — The model's context window. The Town talk path compacts a session when its context before a turn and its predicted context after the turn both exceed T = 50% of `min(contextWindow, 256000)`, and bounds the prior history it sends to T. Unset, the window is taken as 256,000 (so T is 128,000). Do not put the response cap here. A `compactThreshold` you actually write replaces T; the 60,000 default does not.
 - **`resetAfterDream`** — Whether the nightly consolidation ends this agent's idle `talk` and `ui` sessions. Shared ambient conversations are not reset by this feature. Default `true`.

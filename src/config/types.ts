@@ -82,7 +82,6 @@ export interface SessionConfig {
   compactThreshold: number;
   /** True only when config.yaml named `session.compactThreshold`; absent, `compactThreshold` is the default. */
   compactThresholdExplicit?: boolean;
-  idleTimeoutMs?: number;
   /** Max response tokens — the provider's reply cap, not the context window. */
   maxTokens?: number;
   /** The model's context window when the room names one; the talk path derives its compaction trigger T from it. */
@@ -301,7 +300,6 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
       // Only a value the room actually named counts as an override of the talk path's window-derived T; the
       // 60,000 default above is not one, so an explicit 60000 stays distinguishable from an absent key.
       ...(configThreshold === undefined ? {} : { compactThresholdExplicit: true }),
-      idleTimeoutMs: readNumber(session, "session.idleTimeoutMs"),
       maxTokens: readNumber(session, "session.maxTokens"),
       contextWindow: readNumber(session, "session.contextWindow"),
       substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
