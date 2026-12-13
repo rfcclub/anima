@@ -387,13 +387,15 @@ export function meshSendTargetStatus(reply: unknown, meshId: string): string | n
 
 const ORDER_PUBLISH_DEFINITION: ProviderToolDefinition = {
   name: "publish",
-  description: "Publish your work. action 'push' pushes the order branch; action 'open_pr' opens the pull request.",
+  description: "Publish your work. action 'push' pushes the order branch; 'open_pr' opens the pull request. On your pull request, 'review_threads' lists unresolved threads with their thread and comment ids, 'review_reply' answers a comment (comment, body) and 'review_resolve' resolves a thread (thread).",
   parameters: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["push", "open_pr"] },
+      action: { type: "string", enum: ["push", "open_pr", "review_threads", "review_reply", "review_resolve"] },
       title: { type: "string" },
       body: { type: "string" },
+      comment: { type: "integer" },
+      thread: { type: "string" },
     },
     required: ["action"],
   },
@@ -436,6 +438,7 @@ export async function createProductionOrderWorker(input: {
     base: config.base,
     ...(config.repoBases ? { repoBases: config.repoBases } : {}),
     denyReadRoots,
+    reviewThreads: true,
   });
   const providerName = config.provider ?? DEFAULT_AUTHOR.provider;
   const modelName = config.model ?? DEFAULT_AUTHOR.model;
