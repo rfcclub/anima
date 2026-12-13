@@ -9,11 +9,12 @@ what the agent chose to keep.
 `src/memory/hindsight-wrapup.ts` and `scripts/hindsight-wrapup.ts` write the wrap-up as **one**
 document instead, so the project bank gets what the agent decided was worth keeping.
 
-## Status: the writer only
+## Status: the writer and the experiment's record
 
-This change is the **manual writer**. It formats and sends the document; it does not yet call
-itself at session end, and it does not decide anything about transcript retention. Nothing is
-turned off here: `retainSessions` stays as it is.
+This change is the **manual writer** and the **record** of the experiment that decides the next
+step. The writer formats and sends the document; it does not yet call itself at session end. The
+record holds the per-session counts and states a decision; neither measures anything by itself, and
+nothing is turned off here: `retainSessions` stays as it is.
 
 Still to gather, and **not** evidenced by this change:
 
@@ -24,9 +25,13 @@ Still to gather, and **not** evidenced by this change:
   scheduled refresh;
 - the 20-session comparison and the retain cost per session.
 
-Those are measurements, not code: the writer here is the part of #674 that can land as a change.
-The table below is the shape of the evidence, not the evidence, and transcript retention stays on
-(`retainSessions` unchanged) until the counts that *The experiment* asks for exist.
+The measurements are none of them code the writer can produce; the part of #674 that can land is the
+record the experiment is read from. `src/memory/hindsight-wrapup-sample.ts` and
+`scripts/hindsight-wrapup-sample.ts` record that record: the per-session counts, the share computed
+from them, whether the sample is yet the 20-session, 14-day experiment, and the decision line. They
+still measure nothing themselves — a human or an agent reads the transcript beside the wrap-up and
+enters the counts — and they turn nothing off: transcript retention stays on (`retainSessions`
+unchanged) until the counts that *The experiment* asks for exist and the agent decides on them.
 
 ## The document
 
@@ -139,6 +144,31 @@ transcript and its wrap-up side by side and record, per session:
 Record the **counts**, not a summary: the point is to be able to recount them from the table. The
 share of owner corrections and of decisions that reach the wrap-up is what decides the next step.
 
+```sh
+# one row per session; a second reading of the same session replaces its row, it does not add one
+bun scripts/hindsight-wrapup-sample.ts record --sample sample.jsonl --session <session-id> \
+  --sampled-at 2026-12-01 \
+  --owner-corrections-in-transcript 2 --owner-corrections-in-wrapup 1 \
+  --decisions-in-transcript 4 --decisions-in-wrapup 3 \
+  --retain-cost 1200 --wrapup-outcome ok
+
+# the counts, the share, the table they came from and whether the experiment is ready yet
+bun scripts/hindsight-wrapup-sample.ts report --sample sample.jsonl
+```
+
+The record refuses what would make the table not recountable rather than storing it: a wrap-up that
+states more corrections or decisions than the session held (a transcription error, and one that
+flatters the wrap-up), a count that is not a whole number, a row with no unit for its cost, a sample
+that mixes units (a total in two units is no total), a duplicated or blank line, and a session id no
+wrap-up could be keyed on. A share is `null`, not `0`, when the sessions held nothing to compare.
+`retainCost` is in `tokens` by default (`--retain-cost-unit usd` for a ledger figure), and it is
+counted for **every** sampled session, landed wrap-up or not: turning transcripts off saves that
+cost whether or not a wrap-up landed.
+
+The experiment is `ready` at 20 rows, at least 20 of them `ok`, spanning at least 14 calendar days. A
+`queued` or `error` wrap-up is **not** compared as one: it may not exist, and scoring it as a miss
+would decide the experiment on a failed write rather than on what the wrap-up kept.
+
 ## The agent decides
 
 After the experiment, the agent that wrote the wrap-ups reads its own comparison and decides
@@ -147,7 +177,10 @@ is a per-bank setting: git ingest, pages and the memory tools keep working. The 
 gate.
 
 The decision is reversible, and the agent records it, the numbers behind it and the date in its
-next wrap-up under `Decisions made and why`.
+next wrap-up under `Decisions made and why`. `scripts/hindsight-wrapup-sample.ts decide --sample
+<file> --decision off|keep --date <YYYY-MM-DD>` prints that line, with the counts and what is lost;
+it refuses a decision the sample does not support (not yet `ready`) and a date that is not one, and it
+does not itself edit `retainSessions`.
 
 ## What turning transcripts off loses
 
