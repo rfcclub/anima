@@ -9,6 +9,7 @@ import {
   JsonlGardenEventStore,
   TickEngine,
   buildDecisionReport,
+  createDecisionOutcome,
   createGardenEvent,
   renderDecisionReport,
   type AgentEntry,
@@ -511,6 +512,76 @@ describe("tick dispatch concurrency and audit loss", () => {
     expect(report.issues.map((issue) => issue.kind)).toEqual(["invalid-outcome"]);
     expect(report.totals.invalid).toBe(1);
     expect(report.totals.decisions).toBe(1);
+  });
+});
+
+describe("a decision is never left pending when the action path throws", () => {
+  test("records an error outcome and rethrows when dispatch throws", async () => {
+    hub.registerAgent(agent());
+    hub.enqueueTask(task());
+    const engine = makeEngine({
+      runCommand: async () => {
+        throw new Error("runner exploded");
+      },
+    });
+
+    await expect(engine.tick()).rejects.toThrow("runner exploded");
+
+    const report = buildDecisionReport(await store.readAll({ project: "anima" }));
+    expect(report.rows).toHaveLength(1);
+    expect(report.rows[0]).toMatchObject({
+      decisionId: "tick-1",
+      expected: "done",
+      actual: "error",
+      outcomeError: "runner exploded",
+      matchesExpectation: false,
+    });
+    expect(report.totals).toMatchObject({ decisions: 1, withOutcome: 1, pending: 0, mismatched: 1 });
+    expect(renderDecisionReport(report)).toContain("actual=error");
+    expect(renderDecisionReport(report)).toContain("error=runner exploded");
+  });
+
+  test("records an error outcome when reporting the result throws, and rethrows", async () => {
+    const realReportResult = hub.reportResult.bind(hub);
+    let threw = false;
+    hub.reportResult = async (taskId, result) => {
+      await realReportResult(taskId, result);
+      if (!threw) {
+        threw = true;
+        throw new Error("autonomy write failed");
+      }
+    };
+    hub.registerAgent(agent());
+    hub.enqueueTask(task());
+    const engine = makeEngine();
+
+    await expect(engine.tick()).rejects.toThrow("autonomy write failed");
+
+    const report = buildDecisionReport(await store.readAll({ project: "anima" }));
+    expect(report.rows[0]).toMatchObject({ actual: "error", outcomeError: "autonomy write failed" });
+    expect(report.totals).toMatchObject({ decisions: 1, withOutcome: 1, pending: 0 });
+  });
+
+  test("the error outcome is validated: it carries the error text and cites no event ids", async () => {
+    const event = createDecisionOutcome({
+      id: "d-err",
+      timestamp: "2026-07-03T10:00:00.000Z",
+      agentId: "eli",
+      instanceId: "hub-eli-1",
+      project: "anima",
+      decisionId: "d-1",
+      actionRef: "task-1",
+      expected: "done",
+      actual: "error",
+      error: "runner exploded",
+      outcomeEventIds: [],
+    });
+
+    expect(() => validateGardenEvent(event)).not.toThrow();
+    expect(() => validateGardenEvent({
+      ...event,
+      payload: { ...(event.payload as Record<string, unknown>), error: undefined },
+    })).toThrow(/error/);
   });
 });
 

@@ -122,29 +122,37 @@ export class TickEngine {
 
       const decision = await this.recordDecision(audit, agent.agentId, agent.instanceId, task, options);
 
-      const result = await this.dispatch(agent.agentId, agent.instanceId, task);
-      if (result.status === "DONE") {
-        report.tasksCompleted += 1;
-        await this.hub.reportResult(task.id, { status: "done", events: result.events });
-      } else {
-        if (result.blocker) report.blockers.push(result.blocker);
-        await this.hub.reportResult(task.id, {
-          status: "blocked",
-          events: result.events,
-          blocker: result.blocker,
-        });
+      let result: Awaited<ReturnType<TickEngine["dispatch"]>>;
+      try {
+        result = await this.dispatch(agent.agentId, agent.instanceId, task);
+        if (result.status === "DONE") {
+          report.tasksCompleted += 1;
+          await this.hub.reportResult(task.id, { status: "done", events: result.events });
+        } else {
+          if (result.blocker) report.blockers.push(result.blocker);
+          await this.hub.reportResult(task.id, {
+            status: "blocked",
+            events: result.events,
+            blocker: result.blocker,
+          });
+        }
+      } catch (error) {
+        // The action path threw before the decision could be linked to a
+        // result. Record what happened so the decision does not stay
+        // `pending` (indistinguishable from an in-flight decision), then let
+        // the error leave `tick()` as before.
+        await this.recordErrorOutcome(audit, agent.agentId, agent.instanceId, task, decision, error);
+        // The report fields are not returned on this path, so surface a lost
+        // write here rather than letting the throw swallow it.
+        this.warnAuditLoss(audit);
+        throw error;
       }
       await this.recordOutcome(audit, agent.agentId, agent.instanceId, task, decision, result);
     }
 
     report.auditFailures = audit.failures;
     report.auditLost = audit.lost;
-    if (audit.lost > 0) {
-      // The audit sink itself is unavailable, so the loss is reported outside it.
-      console.warn(
-        `[garden] decision audit write lost for ${audit.lost} record(s); the tick's actions were unaffected`,
-      );
-    }
+    this.warnAuditLoss(audit);
     report.budgetRemaining = this.budget.remaining;
     await this.emitTickAction(report);
     return report;
@@ -196,40 +204,30 @@ export class TickEngine {
       expected: "done",
       actionRef: task.id,
     };
-    try {
-      await this.store.append(createDecisionRecord({
-        id: decisionId,
-        timestamp: now(),
-        agentId,
-        instanceId,
-        project: task.project,
-        chosen: payload.chosen,
-        alternatives: payload.alternatives,
-        rationale: payload.rationale,
-        expected: payload.expected,
-        actionRef: payload.actionRef,
-        decisionKind: payload.decisionKind,
-        evidence: [
-          { kind: "observation", ref: `hub:claimable:${agentId}`, summary: `claimable=${options.length}` },
-          { kind: "observation", ref: `hub:task:${task.id}`, summary: `status=${task.status}` },
-        ],
-      }));
-      return payload;
-    } catch (error) {
-      audit.failures += 1;
-      const surfaced = await this.surface(createDecisionRecordFailure({
-        id: nextId(),
-        timestamp: now(),
-        agentId,
-        instanceId,
-        project: task.project,
-        decisionId,
-        actionRef: task.id,
-        error: error instanceof Error ? error.message : String(error),
-      }));
-      if (!surfaced) audit.lost += 1;
-      return null;
-    }
+    const written = await this.appendAudit(audit, createDecisionRecord({
+      id: decisionId,
+      timestamp: now(),
+      agentId,
+      instanceId,
+      project: task.project,
+      chosen: payload.chosen,
+      alternatives: payload.alternatives,
+      rationale: payload.rationale,
+      expected: payload.expected,
+      actionRef: payload.actionRef,
+      decisionKind: payload.decisionKind,
+      evidence: [
+        { kind: "observation", ref: `hub:claimable:${agentId}`, summary: `claimable=${options.length}` },
+        { kind: "observation", ref: `hub:task:${task.id}`, summary: `status=${task.status}` },
+      ],
+    }), {
+      agentId,
+      instanceId,
+      project: task.project,
+      decisionId,
+      actionRef: task.id,
+    });
+    return written ? payload : null;
   }
 
   /** Links the outcome recorded by the existing event path back to the decision. */
@@ -248,33 +246,99 @@ export class TickEngine {
     const outcomeEventIds = result.events
       .filter((event) => OUTCOME_EVENT_TYPES.has(event.type))
       .map((event) => event.id);
+    await this.appendAudit(audit, createDecisionOutcome({
+      id: nextId(),
+      timestamp: now(),
+      agentId,
+      instanceId,
+      project: task.project,
+      decisionId: decision.decisionId,
+      actionRef: decision.actionRef,
+      expected: decision.expected,
+      actual,
+      outcomeEventIds,
+    }), {
+      agentId,
+      instanceId,
+      project: task.project,
+      decisionId: decision.decisionId,
+      actionRef: decision.actionRef,
+    });
+  }
+
+  /** Records that the action path threw, so a decision with a written record
+   * never reads as `pending` forever. The error text is the evidence; the
+   * original exception still leaves `tick()` from the caller. */
+  private async recordErrorOutcome(
+    audit: AuditTally,
+    agentId: string,
+    instanceId: string,
+    task: WorkTask,
+    decision: DecisionRecordPayload | null,
+    error: unknown,
+  ): Promise<void> {
+    if (!decision) return;
+    const now = this.options.now ?? (() => new Date().toISOString());
+    const nextId = this.options.id ?? (() => crypto.randomUUID());
+    await this.appendAudit(audit, createDecisionOutcome({
+      id: nextId(),
+      timestamp: now(),
+      agentId,
+      instanceId,
+      project: task.project,
+      decisionId: decision.decisionId,
+      actionRef: decision.actionRef,
+      expected: decision.expected,
+      actual: "error",
+      error: error instanceof Error ? error.message : String(error),
+      outcomeEventIds: [],
+    }), {
+      agentId,
+      instanceId,
+      project: task.project,
+      decisionId: decision.decisionId,
+      actionRef: decision.actionRef,
+    });
+  }
+
+  /** Writes one audit event and, on failure, surfaces it as
+   * `DECISION_RECORD_FAILED` (or counts the loss when the sink is dead).
+   * Returns false when the audit event itself could not be written. */
+  private async appendAudit(
+    audit: AuditTally,
+    event: GardenEvent,
+    failure: {
+      agentId: string;
+      instanceId: string;
+      project: string;
+      decisionId: string;
+      actionRef: string;
+    },
+  ): Promise<boolean> {
     try {
-      await this.store.append(createDecisionOutcome({
-        id: nextId(),
-        timestamp: now(),
-        agentId,
-        instanceId,
-        project: task.project,
-        decisionId: decision.decisionId,
-        actionRef: decision.actionRef,
-        expected: decision.expected,
-        actual,
-        outcomeEventIds,
-      }));
+      await this.store.append(event);
+      return true;
     } catch (error) {
       audit.failures += 1;
+      const now = this.options.now ?? (() => new Date().toISOString());
+      const nextId = this.options.id ?? (() => crypto.randomUUID());
       const surfaced = await this.surface(createDecisionRecordFailure({
         id: nextId(),
         timestamp: now(),
-        agentId,
-        instanceId,
-        project: task.project,
-        decisionId: decision.decisionId,
-        actionRef: decision.actionRef,
+        ...failure,
         error: error instanceof Error ? error.message : String(error),
       }));
       if (!surfaced) audit.lost += 1;
+      return false;
     }
+  }
+
+  /** When the audit sink itself is unavailable, the loss is reported outside it. */
+  private warnAuditLoss(audit: AuditTally): void {
+    if (audit.lost === 0) return;
+    console.warn(
+      `[garden] decision audit write lost for ${audit.lost} record(s); the tick's actions were unaffected`,
+    );
   }
 
   /** Best-effort failure event: a second failure must not break the tick.

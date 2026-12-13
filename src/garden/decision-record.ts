@@ -44,6 +44,8 @@ export interface DecisionOutcomePayload {
   actionRef: string;
   expected: string;
   actual: string;
+  /** Why the action path threw, when `actual` is `"error"`. */
+  error?: string;
   /** Ids of the existing outcome events that justify `actual`. */
   outcomeEventIds: string[];
 }
@@ -103,6 +105,7 @@ export interface CreateDecisionOutcomeInput {
   actionRef: string;
   expected: string;
   actual: string;
+  error?: string;
   outcomeEventIds: string[];
 }
 
@@ -120,6 +123,7 @@ export function createDecisionOutcome(input: CreateDecisionOutcomeInput): Garden
       actionRef: input.actionRef,
       expected: input.expected,
       actual: input.actual,
+      ...(input.error === undefined ? {} : { error: input.error }),
       outcomeEventIds: [...input.outcomeEventIds],
     },
     confidence: "high",
@@ -168,6 +172,8 @@ export interface DecisionReportRow {
   actionRef: string;
   project: string;
   actual: string | null;
+  /** Why the action path threw, when `actual` is `"error"`. */
+  outcomeError: string | null;
   matchesExpectation: boolean | null;
   outcomeEventIds: string[];
   /** True when more than one outcome row claims this decision. */
@@ -281,6 +287,7 @@ export function buildDecisionReport(events: GardenEvent[]): DecisionReport {
       actionRef: payload.actionRef,
       project: event.project,
       actual,
+      outcomeError: outcome?.payload.error ?? null,
       matchesExpectation: actual === null ? null : actual === payload.expected,
       outcomeEventIds: outcome ? [...outcome.payload.outcomeEventIds] : [],
       duplicateOutcome,
@@ -350,6 +357,7 @@ export function renderDecisionReport(report: DecisionReport): string {
     lines.push(
       `${row.decisionId} ${row.decisionKind} chosen=${row.chosen} expected=${row.expected} ` +
         `actual=${row.actual ?? "no-outcome-recorded"} match=${row.matchesExpectation === null ? "unknown" : String(row.matchesExpectation)}` +
+        `${row.outcomeError ? ` error=${row.outcomeError}` : ""}` +
         `${row.duplicateOutcome ? " duplicate-outcome" : ""}`,
     );
     lines.push(`  rationale: ${row.rationale}`);

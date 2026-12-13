@@ -59,14 +59,24 @@ log; the SQLite work store holds castle work rows, which this pilot does not use
 ## 3. Outcome link (expected vs actual)
 
 After the action settles, `TickEngine` appends a `DECISION_OUTCOME` event carrying
-`decisionId`, `actionRef`, `expected`, `actual` (`"done"` | `"blocked"`) and
+`decisionId`, `actionRef`, `expected`, `actual` (`"done"` | `"blocked"` | `"error"`) and
 `outcomeEventIds` — the ids of the existing outcome events the programming loop
 already wrote (`VERIFY_RESULT`, `HANDOFF_WRITTEN`, `BLOCKER_REPORTED`). No new
 outcome path is created; the link points at the existing one.
 
+If `dispatch` or `hub.reportResult` throws, the decision would otherwise never
+receive an outcome and read as pending forever, indistinguishable from an
+in-flight decision. The action path is therefore wrapped: on an exception the
+tick writes a `DECISION_OUTCOME` with `actual: "error"` and `error: <message>`
+(the thrown action produced no outcome event to cite, so `outcomeEventIds` is
+empty and the message is the evidence), then rethrows unchanged. The dispatched
+action, its budget charge and the exception leaving `tick()` are all unaffected;
+only the audit is completed.
+
 Both audit payloads are validated at the store's write boundary, together with the
 existing event types: a decision or outcome row missing a field the report reads
-(or an outcome with no `outcomeEventIds`) is rejected where it is written.
+(or a non-error outcome with no `outcomeEventIds`, or an error outcome with no
+`error`) is rejected where it is written.
 
 ## 4. Reading the record with existing tools
 
@@ -77,9 +87,10 @@ shipped with the pilot:
 bun scripts/decision-report.ts --path <events.jsonl> --project anima
 ```
 
-It prints one line per decision with `chosen/expected/actual/match` and the
-rationale, plus totals (decisions, withOutcome, matched, mismatched, pending,
-invalid, recordFailures, duplicateOutcomes, bytesPerDecision).
+It prints one line per decision with `chosen/expected/actual/match` (plus
+`error=<message>` when the action path threw) and the rationale, plus totals
+(decisions, withOutcome, matched, mismatched, pending, invalid, recordFailures,
+duplicateOutcomes, bytesPerDecision).
 
 The report is a *reader*, so it must not throw on a log it did not write. A
 missing or malformed audit row is carried through the store's read boundary

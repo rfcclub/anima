@@ -185,6 +185,12 @@ export function validateDecisionPayload(type: DecisionAuditEventType, payload: u
     requireString(p.actionRef, `${type} payload.actionRef`);
     requireString(p.expected, `${type} payload.expected`);
     requireString(p.actual, `${type} payload.actual`);
+    if (p.actual === "error") {
+      // The action path threw before any outcome event existed, so the error
+      // text is the evidence and there is nothing to link.
+      requireString(p.error, `${type} payload.error`);
+      return;
+    }
     if (
       !Array.isArray(p.outcomeEventIds) ||
       p.outcomeEventIds.length === 0 ||
