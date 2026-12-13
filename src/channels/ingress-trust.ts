@@ -124,15 +124,18 @@ function nonEmpty(value: string | undefined): string | undefined {
  * terminator in it — "\n", "\r", and the U+2028/U+2029 separators that terminate a
  * line for many readers — could otherwise start a line of its own inside the frame and
  * forge a marker there. Line terminators become spaces; nothing else is rewritten.
+ *
+ * Exported so a channel can flatten the label where it builds it, instead of only
+ * relying on the frame to do so: defence in depth for attacker-authored display names.
  */
-function singleLine(value: string): string {
+export function singleLineLabel(value: string): string {
   return value.replace(/\r\n|[\n\r\u2028\u2029]/g, " ");
 }
 
 export function classifyIngress(input: IngressTrustInput): IngressTrustDecision {
   const quote = nonEmpty(input.origin?.quote);
   const forwardedFrom = nonEmpty(input.origin?.forwardedFrom);
-  const forwardedFromLine = forwardedFrom === undefined ? undefined : singleLine(forwardedFrom);
+  const forwardedFromLine = forwardedFrom === undefined ? undefined : singleLineLabel(forwardedFrom);
   const senderId = verifiedSenderId(input.senderId);
   if (!senderId) return { trust: "untrusted", reason: "no-verified-sender", ...(quote ? { quoted: quote } : {}) };
   if (!input.addressedTo) return { trust: "untrusted", reason: "not-addressed", ...(quote ? { quoted: quote } : {}) };
@@ -151,7 +154,7 @@ export function classifyIngress(input: IngressTrustInput): IngressTrustDecision 
 export function frameIngress(text: string, decision: IngressTrustDecision): string {
   const header =
     decision.trust === "untrusted" && decision.reason === "forwarded-content"
-      ? `${FORWARDED_MESSAGE_HEADER}\n[Forwarded from: ${singleLine(decision.forwardedFrom ?? "unknown")}]`
+      ? `${FORWARDED_MESSAGE_HEADER}\n[Forwarded from: ${singleLineLabel(decision.forwardedFrom ?? "unknown")}]`
       : decision.trust === "untrusted"
         ? UNTRUSTED_MESSAGE_HEADER
         : undefined;

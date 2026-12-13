@@ -7,6 +7,7 @@ import {
   channelActionReceipt,
   classifyIngress,
   parseOwnerSenderIds,
+  singleLineLabel,
   type IngressContentOrigin,
   type IngressTrustDecision,
 } from "./ingress-trust";
@@ -651,7 +652,7 @@ export function telegramContentOrigin(msg: TelegramMessage): IngressContentOrigi
     const from = forwarded.type === "user" && forwarded.sender_user
       ? `user ${forwarded.sender_user.id}`
       : forwarded.type === "hidden_user"
-        ? `hidden user ${forwarded.sender_user_name ?? "unknown"}`
+        ? `hidden user ${singleLineLabel(forwarded.sender_user_name ?? "unknown")}`
         : forwarded.type === "chat" && forwarded.sender_chat
           ? `chat ${forwarded.sender_chat.id}`
           : forwarded.type === "channel" && forwarded.chat
@@ -663,7 +664,10 @@ export function telegramContentOrigin(msg: TelegramMessage): IngressContentOrigi
   } else if (msg.forward_from_chat) {
     origin.forwardedFrom = `chat ${msg.forward_from_chat.id}`;
   } else if (msg.forward_sender_name) {
-    origin.forwardedFrom = `hidden user ${msg.forward_sender_name}`;
+    // The legacy hidden-forward name is authored by the forwarder too, so it is
+    // flattened where it is built: the frame flattens again, but nothing that reaches
+    // it should already carry a line break.
+    origin.forwardedFrom = `hidden user ${singleLineLabel(msg.forward_sender_name)}`;
   }
   const quote = msg.quote?.text;
   if (typeof quote === "string" && quote.trim().length > 0) origin.quote = quote;
