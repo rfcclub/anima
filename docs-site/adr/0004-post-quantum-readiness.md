@@ -97,8 +97,12 @@ seed **reproduces** the published public key and signature bytes exactly. Both p
 **Methodology.**
 
 - *Capability probes are outside the timing loops.* `available()` generates a key on the platform adapters, so it is
-  called once per adapter and memoized, and the harness probes before any loop. The timings therefore contain no
-  key generation.
+  called once per adapter and memoized, and the harness probes before any loop. The default scheme table is a
+  process-wide singleton for the same reason: building a fresh adapter per `inspectEnvelope` call would re-probe
+  inside the verification path. A micro-benchmark of `inspectEnvelope` alone on Bun 1.3.14 (classical-only, 64
+  samples, three runs) puts a verification at ≈33–37 µs with fresh adapters per call and ≈24–26 µs with the shared
+  table, so the probe was roughly a quarter of the number it was measuring. The timings therefore contain no key
+  generation.
 - *What the timings do contain.* Each sample is one full public-API operation: `buildEnvelope` (canonical context,
   payload SHA-256, one sign per required half, JSON serialisation, size check) and `inspectEnvelope` (decode,
   canonical-form check, policy/context/payload binding, registry checks, base64 decode, one verify per half). The

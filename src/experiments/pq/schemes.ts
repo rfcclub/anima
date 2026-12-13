@@ -207,10 +207,19 @@ export function mlDsaScheme(name: MlDsaName = "ml-dsa-65"): SignatureScheme {
   return scheme;
 }
 
+/**
+ * The one scheme table the process uses. Availability is a per-process fact, so the table is
+ * built once: a fresh adapter per call would also be a fresh probe per call, which is exactly
+ * the key generation this experiment must not charge to a verification path.
+ */
+let defaultTable: Record<string, SignatureScheme> | null = null;
+
 /** The schemes the experiment knows about, keyed by the label bound into an envelope. */
 export function defaultSchemes(): Record<string, SignatureScheme> {
+  if (defaultTable) return defaultTable;
   const schemes: Record<string, SignatureScheme> = { ed25519: ed25519Scheme() };
   for (const name of Object.keys(ML_DSA_PARAMETERS) as MlDsaName[]) schemes[name] = mlDsaScheme(name);
+  defaultTable = schemes;
   return schemes;
 }
 

@@ -6,7 +6,12 @@ import {
   type EnvelopePolicy,
   type TrustedKey,
 } from "../../src/experiments/pq/envelope";
-import { ed25519Scheme, type SignatureScheme } from "../../src/experiments/pq/schemes";
+import {
+  defaultSchemes,
+  ed25519Scheme,
+  isPlatformScheme,
+  type SignatureScheme,
+} from "../../src/experiments/pq/schemes";
 
 /**
  * The envelope is algorithm-agnostic: it binds an algorithm label and a key id into every
@@ -325,6 +330,23 @@ describe("PQ-6 negative: revoked keys, oversized input and unknown versions", ()
     if (refusedPq.kind === "refused") expect(refusedPq.reason).toBe("unsupported_algorithm");
   });
 
+  test("a classical-only envelope verifies with the default scheme table, ML-DSA or not", () => {
+    // The reviewer's exact trigger: a `classical-only` policy that still names `ml-dsa-65`, verified
+    // with the default table on a runtime without ML-DSA (Bun + BoringSSL today). The PQ label is
+    // bound into the context, but no PQ half exists, so the absent scheme must not be consulted.
+    const policy: EnvelopePolicy = { ...POLICY, mode: "classical-only", pqAlg: "ml-dsa-65" };
+    const classicalOnly = buildEnvelope({
+      context: CONTEXT, payload: PAYLOAD, policy,
+      classical: { scheme: classicalScheme, keyId: KEY_ID.classical, privateKey: classical.keys.privateKey },
+    });
+    const result = inspectEnvelope({
+      encoded: classicalOnly, payload: PAYLOAD, context: CONTEXT, policy,
+      trustedKeys: registry({ pq: { keyId: KEY_ID.pq, alg: "ml-dsa-65", role: "post-quantum", publicKey: pq.trusted, revoked: false } }),
+    });
+    verified(result);
+    if (result.kind === "verified") expect(result.pq).toBeNull();
+  });
+
   test("an unsupported algorithm is reported, never silently skipped", () => {
     const unavailable: SignatureScheme = {
       ...pqScheme,
@@ -354,5 +376,18 @@ describe("PQ-7 canonical context is a total function of its inputs", () => {
     refused(result, "format");
     expect(Object.keys(result).sort()).toEqual(["authority", "kind", "reason"]);
     expect(JSON.stringify(result)).not.toContain("SECRET-ENVELOPE-TEXT");
+  });
+});
+
+describe("PQ-8 the default scheme table is built once, not per verification", () => {
+  test("repeated calls return the same adapters, so their capability probe runs once", () => {
+    // The regression this pins: `available()` generates a key on the platform adapters. A fresh
+    // adapter per `inspectEnvelope` call would therefore put a key generation inside every
+    // verification, and the measured verify median would price the probe rather than the signature.
+    const first = defaultSchemes();
+    const second = defaultSchemes();
+    expect(Object.keys(second).sort()).toEqual(Object.keys(first).sort());
+    for (const id of Object.keys(first)) expect(second[id]).toBe(first[id]!);
+    expect(isPlatformScheme(first.ed25519!)).toBe(true);
   });
 });
