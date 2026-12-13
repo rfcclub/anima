@@ -976,7 +976,10 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
               return { ok: false as const, reason: errorText(error) };
             });
             await settledGuard();
-            return blockWork(work.workId, evidence.ok ? DIRTY_DONE_BLOCK_REASON : `${DIRTY_DONE_BLOCK_REASON}: ${evidence.reason}`);
+            // With a verified head the "no new head" wording would be wrong, so that case names only the leftover edits.
+            return blockWork(work.workId, evidence.ok
+              ? "dirty tree at done: uncommitted edits remain beside the verified head"
+              : `${DIRTY_DONE_BLOCK_REASON}: ${evidence.reason}`);
           } catch (error) {
             return fenced(error) ?? failed;
           }
