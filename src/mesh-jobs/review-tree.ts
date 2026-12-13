@@ -46,13 +46,25 @@ export function gitPrivileges(getuid = process.getuid?.(), getgid = process.getg
 }
 
 /** Git off the event loop: a fetch is network I/O, and the claim's heartbeats must keep running during it. */
-async function git(cwd: string, home: string, args: string[], signal?: AbortSignal): Promise<{ ok: boolean; out: string }> {
+async function git(cwd: string, home: string, args: string[], signal?: AbortSignal): Promise<{ ok: boolean; out: string; err: string }> {
   const { drop: _drop, ...privileges } = gitPrivileges();
   const proc = Bun.spawn(["git", ...NEUTRAL, ...args], {
     cwd, env: gitEnv(home), stdin: "ignore", stdout: "pipe", stderr: "pipe", signal, ...privileges,
   });
-  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-  return { ok: code === 0, out: out.trim() };
+  const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  return { ok: code === 0, out: out.trim(), err: err.trim() };
+}
+
+/** Why a checkout could not be prepared: the step that failed and Git's own message, safe to log. */
+export interface ReviewTreeFailure { step: string; detail: string }
+
+/** Git's message with every URL credential and token shape removed, and bounded: it goes to the server log. */
+export function redactGitDetail(text: string): string {
+  return text
+    .replace(/\/\/[^/@\s]+@/g, "//***@")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})\b/g, "***")
+    .replace(/\s+/g, " ")
+    .slice(-300);
 }
 
 export interface ReviewTree {
@@ -67,7 +79,7 @@ export interface ReviewTree {
  * The clone source is the work loop's `cloneUrl` (an https URL or a local path), so no new credential or network
  * path is introduced. The turn may only read it: the CLI adds it to `readOnlyRoots` and blocks writes.
  */
-export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: { repo: string; headSha: string; baseRef?: string; signal?: AbortSignal }) => Promise<ReviewTree | null> {
+export function reviewTreePreparer(cloneUrl: (repo: string) => string, onFailure?: (reason: ReviewTreeFailure) => void): (input: { repo: string; headSha: string; baseRef?: string; signal?: AbortSignal }) => Promise<ReviewTree | null> {
   return async ({ repo, headSha, baseRef, signal }) => {
     if (!REPO.test(repo) || !FULL_SHA.test(headSha)) return null;
     let root: string;
@@ -79,8 +91,9 @@ export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: 
     const dir = join(root, "tree");
     const home = join(root, "home");
     const dispose = () => rmSync(root, { recursive: true, force: true });
-    const giveUp = (): null => {
+    const giveUp = (step = "unknown", detail = ""): null => {
       try { dispose(); } catch { /* the tree is unusable either way */ }
+      try { onFailure?.({ step, detail: redactGitDetail(detail) || "no message" }); } catch { /* a logger must not change the outcome */ }
       return null;
     };
     try {
@@ -92,22 +105,27 @@ export function reviewTreePreparer(cloneUrl: (repo: string) => string): (input: 
         for (const owned of [root, dir, home]) chownSync(owned, NOBODY.uid, NOBODY.gid);
       }
       const url = cloneUrl(repo);
-      if (!(await git(dir, home, ["init", "-q", "--template="], signal)).ok) return giveUp();
+      const init = await git(dir, home, ["init", "-q", "--template="], signal);
+      if (!init.ok) return giveUp("init", init.err);
       // A server that allows fetching a commit by id needs one round trip; otherwise take the branches and pick
       // the job's head out of them. Either way the checkout is detached at exactly `headSha`.
-      const fetched = (await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, headSha], signal)).ok
-        || (await git(dir, home, ["fetch", "-q", "--no-tags", "--", url, "+refs/heads/*:refs/remotes/anima/*"], signal)).ok;
-      if (!fetched) return giveUp();
-      if (!(await git(dir, home, ["checkout", "-q", "--detach", headSha], signal)).ok) return giveUp();
+      const byId = await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, headSha], signal);
+      if (!byId.ok) {
+        const branches = await git(dir, home, ["fetch", "-q", "--no-tags", "--", url, "+refs/heads/*:refs/remotes/anima/*"], signal);
+        if (!branches.ok) return giveUp("fetch", branches.err || byId.err);
+      }
+      const checkout = await git(dir, home, ["checkout", "-q", "--detach", headSha], signal);
+      if (!checkout.ok) return giveUp("checkout", checkout.err);
       // The reviewer must read the reviewed revision or nothing: a tree at another commit would be worse than none.
-      if ((await git(dir, home, ["rev-parse", "HEAD"], signal)).out !== headSha) return giveUp();
+      const at = await git(dir, home, ["rev-parse", "HEAD"], signal);
+      if (at.out !== headSha) return giveUp("verify", "the checkout is not at the reviewed head");
       // Best-effort base ref fetch so code-map `impact` has a local comparison target when opted in (#278).
       if (baseRef && SAFE_BRANCH_REF.test(baseRef) && !baseRef.includes("..") && !baseRef.startsWith("-") && !baseRef.startsWith("/") && !baseRef.endsWith(".")) {
         await git(dir, home, ["fetch", "-q", "--no-tags", "--depth", "1", "--", url, `+refs/heads/${baseRef}:refs/remotes/origin/${baseRef}`], signal).catch(() => {});
       }
       return { dir, dispose };
-    } catch {
-      return giveUp();
+    } catch (error) {
+      return giveUp("error", error instanceof Error ? error.message : String(error));
     }
   };
 }

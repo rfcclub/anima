@@ -162,7 +162,10 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       runTurn: cliTurnRunner(undefined, log),
       // A review reads the code at its head, and a review the agent wrote but never submitted is posted for it
       // through the agent's own App (#725). The body is passed through unchanged and never logged here.
-      prepareReviewTree: reviewTreePreparer((repo) => cloneSource(config, repo)),
+      prepareReviewTree: reviewTreePreparer(
+        (repo) => cloneSource(config, repo),
+        (reason) => log("error", "mesh job review tree failed", { step: reason.step, detail: reason.detail }),
+      ),
       ...(config.work?.codeMap?.enabled ? {
         reviewImpact: createReviewerImpact(config.work.codeMap, {
           defaultBase: config.work.base,

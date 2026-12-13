@@ -29,6 +29,32 @@ beforeAll(() => {
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
+describe("reviewTreePreparer failure reason", () => {
+  // A null tree only says "could not be prepared". The reason (which Git step, and its error text) is what lets
+  // someone fix it, so the preparer reports it to an optional callback, with any credential in the text redacted.
+  test("an unreachable source reports the failing step and Git's message", async () => {
+    const reasons: Array<{ step: string; detail: string }> = [];
+    const prepare = reviewTreePreparer(() => join(dir, "does-not-exist"), (reason) => reasons.push(reason));
+    expect(await prepare({ repo: "owner/name", headSha: head })).toBeNull();
+    expect(reasons).toHaveLength(1);
+    expect(reasons[0]!.step).toBe("fetch");
+    expect(reasons[0]!.detail.length).toBeGreaterThan(0);
+  });
+
+  test("a URL credential never appears in the reported detail", async () => {
+    const reasons: Array<{ step: string; detail: string }> = [];
+    const prepare = reviewTreePreparer(() => "https://x-access-token:ghs_SECRETSECRETSECRET@127.0.0.1:9/none.git", (reason) => reasons.push(reason));
+    expect(await prepare({ repo: "owner/name", headSha: head })).toBeNull();
+    expect(JSON.stringify(reasons)).not.toContain("ghs_SECRETSECRETSECRET");
+  });
+
+  test("a prepared tree reports nothing", async () => {
+    const reasons: unknown[] = [];
+    const tree = await reviewTreePreparer(() => source, (reason) => reasons.push(reason))({ repo: "owner/name", headSha: head });
+    try { expect(tree).not.toBeNull(); expect(reasons).toEqual([]); } finally { tree?.dispose(); }
+  });
+});
+
 describe("gitPrivileges (#725)", () => {
   // The Git child of the review checkout never inherits an implicit identity. A root host would otherwise let both
   // the fetch and the checkout write anywhere, which voids the read-only guarantee of the tree handed to the turn.
