@@ -713,6 +713,20 @@ describe("collecting a trace from the existing work instrumentation", () => {
     } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 
+  test("a step recorded for another work session is counted, not dropped silently", () => {
+    const { dir, store, work, session } = fixture();
+    try {
+      // A second session of the same work owns this step: it is not this trace's action, but its absence from the
+      // trace has to be named, or the trace looks complete when it is not.
+      const other = store.reserveSession(work.workId, { jobId: "job-2", claimId: "claim-2" }, "loop");
+      if (!other.ok) throw new Error("failed to reserve");
+      store.beginStep({ workId: work.workId, sessionId: "conv-3", seq: 2, kind: "tool", toolName: "read", workSessionId: other.session.sessionId });
+      const trace = traceFromStore(store, { workId: work.workId, sessionId: session.sessionId, attemptId: "a", profile: "work-engineer" });
+      expect(trace!.events.filter((event) => event.kind === "tool-call")).toHaveLength(1);
+      expect(trace!.missingData).toContain("steps-other-session:1");
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   test("the conversation-session identifier the store holds does not reach the trace", () => {
     const { dir, store, work, session } = fixture();
     try {

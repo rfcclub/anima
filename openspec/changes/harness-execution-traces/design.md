@@ -148,7 +148,9 @@ stop-reason change.
   the store closed therefore has an `unknown` outcome with `stepState` and `resultRecorded: false`, and a
   `tool-outcomes-unknown:<n>` diagnostic; closing is a lifecycle fact, not success.
 - A `tool-started` event with no work-session id cannot be tied to the requested session; it is counted and
-  reported as `unattributed-steps:<n>` rather than silently dropped.
+  reported as `unattributed-steps:<n>` rather than silently dropped. A step that names a different work
+  session is counted as `steps-other-session:<n>` for the same reason: the other session's action is not
+  this trace's, but an unnamed omission would still make the trace look complete.
 - No observation in the store binds a pull request to the session that produced it, so `traceFromStore` returns
   no verifier receipt (a named gap) and carries the recorded pointer as metadata only.
 - `missingData` names a gap but does not distinguish "the store never had it" from "the feature that would

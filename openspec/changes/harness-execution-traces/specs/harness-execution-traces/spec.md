@@ -31,6 +31,10 @@ The harness SHALL build a single execution trace from the instrumentation the wo
 - **WHEN** a tool step carries no work-session identifier and so cannot be tied to the requested session
 - **THEN** it is not attributed to the session, and the count of unattributed steps is reported as missing data
 
+#### Scenario: A step owned by another session is reported, never dropped
+- **WHEN** a tool step names a different work session of the same work, so it belongs to that session and not this one
+- **THEN** it is not attributed to this trace, and the count of steps owned by another session is reported as missing data, because a concurrently recorded action must not make this trace look complete
+
 ### Requirement: Redaction by default and bounded storage
 The trace SHALL redact secrets, identity and private memory by default and SHALL bound both the number of events kept and the size of a single event's detail.
 

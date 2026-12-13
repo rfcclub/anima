@@ -135,3 +135,11 @@ scenarios:
     test: __tests__/work/execution-trace.test.ts
     assertion: 'passing and failing trajectories > events the failing run has beyond the shared prefix are still the divergence'
     status: passing
+  - scenario: one-versioned-bounded-execution-trace-per-work-session-and-attempt-a-step-owned-by-another-session-is-reported
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'collecting a trace from the existing work instrumentation > a step recorded for another work session is counted, not dropped silently'
+    status: passing
+  - scenario: one-versioned-bounded-execution-trace-per-work-session-and-attempt-a-step-for-another-session-is-counted
+    test: __tests__/work/execution-trace.test.ts
+    assertion: 'collecting a trace from the existing work instrumentation > a step recorded for another work session is counted, not dropped silently'
+    status: passing

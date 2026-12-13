@@ -770,6 +770,7 @@ export function traceFromStore(store: TraceStoreReader, input: CollectTraceInput
   // Steps this collector could not tie to the requested session, and tool actions with no recorded result. Both are
   // counted and named below rather than dropped, because a filtered-out action is a silent hole in the trace.
   let unattributedSteps = 0;
+  let otherSessionSteps = 0;
   let unknownToolOutcomes = 0;
 
   const detailOf = (event: { detail: unknown }) => (event.detail ?? {}) as Record<string, unknown>;
@@ -781,8 +782,11 @@ export function traceFromStore(store: TraceStoreReader, input: CollectTraceInput
     } else if (event.kind === "tool-started") {
       const workSessionId = typeof detail.workSessionId === "string" ? detail.workSessionId : null;
       if (workSessionId !== session.sessionId) {
-        // A step written without a work-session (a caller that did not pass one) is not this session's action.
+        // A step that names no work-session (a caller that did not pass one) is unattributed; a step that names
+        // another session belongs to it. Either way it is not this trace's action, and dropping it silently would
+        // leave the trace looking complete while a concurrent session's actions are missing from it.
         if (workSessionId === null) unattributedSteps += 1;
+        else otherSessionSteps += 1;
         continue;
       }
       const tool = typeof detail.tool === "string" ? detail.tool : "unknown";
@@ -813,6 +817,7 @@ export function traceFromStore(store: TraceStoreReader, input: CollectTraceInput
   }
 
   if (unattributedSteps > 0) notes.push(`unattributed-steps:${unattributedSteps}`);
+  if (otherSessionSteps > 0) notes.push(`steps-other-session:${otherSessionSteps}`);
   if (unknownToolOutcomes > 0) notes.push(`tool-outcomes-unknown:${unknownToolOutcomes}`);
 
   // The recorded pull request is a pointer, not a verification of this session: it carries no session or revision
