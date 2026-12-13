@@ -1,6 +1,7 @@
 import { copyFile, mkdir, unlink } from "node:fs/promises";
 import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { homedir } from "node:os";
 import { TurnRunner } from "../agents/turn-runner";
 import { buildToolDefinitions } from "../tools/definitions";
 import { canonicalize, checkPolicy, checkSecretsPath, isPathInside } from "../tools/policy-enforcer";
@@ -62,6 +63,11 @@ export interface ReflectionTurnOptions {
   /** The room's tool policy. Defaults to the one in `roomDir/config.yaml`.
    *  Path scope alone cannot express a room that blocks a tool outright. */
   policy?: ToolPolicy | null;
+  /** Where the pre-change copies are kept. Defaults to
+   *  `<ANIMA_HOME>/reflection-backups`, which is outside the rooms directory:
+   *  a copy stored beside the room would sit among the agent rooms the sweep
+   *  scans, where a later run could mistake it for one and write into it. */
+  backupRoot?: string;
 }
 
 export interface ReflectionTurnResult {
@@ -442,10 +448,11 @@ export async function runReflectionTurn(options: ReflectionTurnOptions): Promise
   const scope = new RoomScope(roomDir);
   const policy = options.policy === undefined ? loadRoomPolicy(scope.root) : options.policy;
   const runStamp = now.toISOString().replace(/[:.]/g, "-");
-  // Beside the rooms directory, not inside this one: the turn may write
-  // anywhere in its room, so a rollback copy stored there is reachable by the
-  // same writer that it is supposed to undo.
-  const backupDir = join(dirname(scope.root), "_reflection-backups", scope.name, runStamp);
+  // Outside the rooms directory entirely, and never derived from the room's
+  // own path: the turn may write anywhere in its room, so a rollback copy kept
+  // there would be reachable by the very writer it is supposed to undo.
+  const backupRoot = options.backupRoot ?? join(process.env.ANIMA_HOME ?? join(homedir(), ".anima"), "reflection-backups");
+  const backupDir = join(backupRoot, scope.name, runStamp);
   const writer = new ReflectionWriter(scope, backupDir);
   const tools: ProviderToolDefinition[] = buildToolDefinitions(REFLECTION_TOOLS);
 

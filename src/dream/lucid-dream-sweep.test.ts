@@ -1,5 +1,5 @@
 import { test, expect, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { LucidDreamSweep } from "./lucid-dream-sweep";
@@ -7,8 +7,15 @@ import type { AgentMemoryStore, AgentMemoryEntry } from "../memory/contract";
 import type { Provider, ProviderRequest, ProviderResponse } from "../providers/interface";
 
 let roomsDir: string;
+let animaHome: string;
+let previousAnimaHome: string | undefined;
 
 beforeEach(() => {
+  // Reflection backups default to <ANIMA_HOME>/reflection-backups: point it at a
+  // temporary home so a sweep test never writes into the real one.
+  previousAnimaHome = process.env.ANIMA_HOME;
+  animaHome = mkdtempSync(join(tmpdir(), "lucid-sweep-home-"));
+  process.env.ANIMA_HOME = animaHome;
   roomsDir = mkdtempSync(join(tmpdir(), "lucid-sweep-"));
   for (const agent of ["lena", "hana"]) {
     mkdirSync(join(roomsDir, agent), { recursive: true });
@@ -18,6 +25,9 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(roomsDir, { recursive: true, force: true });
+  rmSync(animaHome, { recursive: true, force: true });
+  if (previousAnimaHome === undefined) delete process.env.ANIMA_HOME;
+  else process.env.ANIMA_HOME = previousAnimaHome;
 });
 
 const fakeProvider: Provider = {
@@ -452,4 +462,40 @@ test("a run's audit notes never come back as proposals on later runs", async () 
   expect(inbox).not.toContain("Proposals judged");
   const proposals = inbox.split("## Proposal").length - 1;
   expect(proposals).toBe(1);
+});
+
+test("reflection backups never land among the agent rooms the sweep scans", async () => {
+  // A room the agent actually edits: SOUL.md is changed by the reflection turn,
+  // so a rollback copy is written somewhere. It must not be inside roomsDir,
+  // where the sweep (and other room scanners) would see it as an agent room.
+  writeFileSync(join(roomsDir, "lena", "SOUL.md"), "- I keep my notes close.\n", "utf-8");
+  const editingProvider: Provider = {
+    name: "fake" as Provider["name"],
+    async query(req: ProviderRequest): Promise<ProviderResponse> {
+      if (!req.messages.some((m) => m.role === "tool")) {
+        return {
+          message: { role: "assistant", content: null },
+          tool_calls: [{
+            id: "call-0",
+            name: "write",
+            arguments: JSON.stringify({ path: "SOUL.md", content: "- I keep my notes exact.\n" }),
+          }],
+        };
+      }
+      return { message: { role: "assistant", content: "kept one" } };
+    },
+  };
+
+  const { store } = makeMemoryStoreSpy();
+  await new LucidDreamSweep().run({
+    roomsDir,
+    resolveProvider: async () => editingProvider,
+    resolveMemoryStore: async () => store,
+    prompt: "reflect",
+  });
+
+  expect(readFileSync(join(roomsDir, "lena", "SOUL.md"), "utf-8")).toContain("exact");
+  expect(readdirSync(roomsDir).sort()).toEqual(["hana", "lena", "staging"]);
+  // the copy is under the home, per agent
+  expect(readdirSync(join(animaHome, "reflection-backups", "lena")).length).toBeGreaterThan(0);
 });

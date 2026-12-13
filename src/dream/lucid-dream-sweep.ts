@@ -35,6 +35,10 @@ export interface LucidDreamSweepOptions {
    *  only the run's audit note back into memory. Omitting it keeps the sweep
    *  file-only, same as before this was added. */
   resolveMemoryStore?: (roomDir: string) => Promise<AgentMemoryStore | undefined>;
+  /** Where reflection turns keep pre-change copies. Defaults to
+   *  `<ANIMA_HOME>/reflection-backups`, i.e. outside `roomsDir`, so the sweep
+   *  never finds a backup directory among the agent rooms it scans. */
+  backupRoot?: string;
   prompt: string;
 }
 
@@ -54,7 +58,7 @@ export interface LucidDreamSweepOptions {
  */
 export class LucidDreamSweep {
   async run(options: LucidDreamSweepOptions): Promise<void> {
-    const { roomsDir, resolveProvider, resolveMemoryStore, prompt } = options;
+    const { roomsDir, resolveProvider, resolveMemoryStore, backupRoot, prompt } = options;
     try {
       const stagingDir = join(roomsDir, "staging");
       await mkdir(stagingDir, { recursive: true });
@@ -97,7 +101,7 @@ export class LucidDreamSweep {
           if (memoryStore) {
             const proposals = await extractInboxFromMemory(roomDir, agent, memoryStore);
             if (proposals.length > 0) {
-              const outcome = await runReflectionTurn({ roomDir, agentName: agent, provider, memoryStore });
+              const outcome = await runReflectionTurn({ roomDir, agentName: agent, provider, memoryStore, backupRoot });
               if (outcome.error) throw new Error(outcome.error);
             }
             reflected = true;

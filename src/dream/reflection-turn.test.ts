@@ -8,8 +8,15 @@ import type { AgentMemoryStore, AgentMemoryEntry } from "../memory/contract";
 import type { Provider, ProviderRequest, ProviderResponse, ProviderToolCall } from "../providers/interface";
 
 let roomDir: string;
+let animaHome: string;
+let previousAnimaHome: string | undefined;
 
 beforeEach(() => {
+  // Backups live under ANIMA_HOME, never beside the rooms: keep the default
+  // path hermetic so a test never writes into the real ~/.anima.
+  previousAnimaHome = process.env.ANIMA_HOME;
+  animaHome = mkdtempSync(join(tmpdir(), "reflection-home-"));
+  process.env.ANIMA_HOME = animaHome;
   roomDir = mkdtempSync(join(tmpdir(), "reflection-turn-"));
   mkdirSync(roomDir, { recursive: true });
   writeFileSync(join(roomDir, "SOUL.md"), "- I keep my notes close.\n", "utf-8");
@@ -17,6 +24,9 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(roomDir, { recursive: true, force: true });
+  rmSync(animaHome, { recursive: true, force: true });
+  if (previousAnimaHome === undefined) delete process.env.ANIMA_HOME;
+  else process.env.ANIMA_HOME = previousAnimaHome;
 });
 
 const seededProposals = extractProposals([
@@ -434,5 +444,36 @@ test("a search never follows a symlink inside the room to a file outside it", as
     expect(seen.join("\n")).not.toContain("host secret");
   } finally {
     rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("backups live outside the rooms directory, not among the agent rooms the sweep scans", async () => {
+  // The production layout: the sweep hands each run `join(roomsDir, agent)`.
+  // A backup directory stored beside the room would sit inside roomsDir, where
+  // a later sweep could mistake it for an agent room and write into it.
+  const roomsDir = mkdtempSync(join(tmpdir(), "reflection-rooms-"));
+  const agentRoom = join(roomsDir, "lena");
+  mkdirSync(agentRoom, { recursive: true });
+  writeFileSync(join(agentRoom, "SOUL.md"), "- I keep my notes close.\n", "utf-8");
+  try {
+    await writeInbox(agentRoom, "lena", seededProposals);
+
+    const result = await runReflectionTurn({
+      roomDir: agentRoom,
+      agentName: "lena",
+      provider: scriptedProvider([
+        { name: "edit", args: { path: "SOUL.md", old_string: "keep my notes close", new_string: "keep my notes exact" } },
+      ]),
+    });
+
+    expect(result.backups).toHaveLength(1);
+    const backup = result.backups[0]!;
+    expect(backup.startsWith(roomsDir)).toBe(false);
+    // nothing named like the backups may appear among the rooms either
+    expect(readdirSync(roomsDir).sort()).toEqual(["lena"]);
+    // and the default root is the ANIMA_HOME one, per agent and per run
+    expect(backup.startsWith(join(animaHome, "reflection-backups", "lena"))).toBe(true);
+  } finally {
+    rmSync(roomsDir, { recursive: true, force: true });
   }
 });
