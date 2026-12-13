@@ -63,6 +63,8 @@ export interface WorkConfig {
   author: string;
   provider: string;
   model: string;
+  /** Optional stronger exploration model for native prewalk (#276); swaps to `provider`/`model` on first mutation. */
+  walker?: { provider: string; model: string };
   externalAdapter: "off" | "low";
   /** Opt-in silent tool-argument repairs for near-misses (rfcclub/anima#277). Off by default. */
   silentToolRepairs?: boolean;
@@ -134,6 +136,7 @@ export interface WorkConfigInput {
   author?: string;
   provider?: string;
   model?: string;
+  walker?: { provider: string; model: string };
   externalAdapter?: "off" | "low";
   silentToolRepairs?: boolean;
   caps?: Partial<WorkCaps>;
@@ -293,12 +296,23 @@ export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
   if (input.silentToolRepairs !== undefined && typeof input.silentToolRepairs !== "boolean") {
     throw new RangeError("work silentToolRepairs must be a boolean");
   }
+  let walker: { provider: string; model: string } | undefined;
+  if (input.walker !== undefined) {
+    if (typeof input.walker !== "object" || input.walker === null || Array.isArray(input.walker)) {
+      throw new RangeError("work walker must be an object");
+    }
+    walker = {
+      provider: checkName("walker provider", input.walker.provider),
+      model: checkName("walker model", input.walker.model),
+    };
+  }
   const profiles = input.profiles === undefined ? undefined : checkProfiles(input.profiles, caps);
   const providerCaps = input.providerCaps === undefined ? undefined : checkProviderCaps(input.providerCaps);
   return {
     author: checkName("author", input.author ?? DEFAULT_AUTHOR.author),
     provider: checkName("provider", input.provider ?? DEFAULT_AUTHOR.provider),
     model: checkName("model", input.model ?? DEFAULT_AUTHOR.model),
+    ...(walker ? { walker } : {}),
     externalAdapter,
     silentToolRepairs: input.silentToolRepairs ?? false,
     caps,

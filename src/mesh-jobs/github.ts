@@ -7,17 +7,19 @@ export type GhRunner = (args: string[]) => Promise<string>;
 export function ghReader(run: GhRunner): GitHubReader {
   return {
     async pullRequest(repo, n) {
-      const pr = JSON.parse(await run(["pr", "view", String(n), "--repo", repo, "--json", "headRefOid,state,mergedAt,title,body,author"])) as {
-        headRefOid: string; state: unknown; mergedAt: unknown; title: string; body: string | null; author: { login: string };
+      const pr = JSON.parse(await run(["pr", "view", String(n), "--repo", repo, "--json", "headRefOid,baseRefName,state,mergedAt,title,body,author"])) as {
+        headRefOid: string; baseRefName?: unknown; state: unknown; mergedAt: unknown; title: string; body: string | null; author: { login: string };
       };
       if (!["OPEN", "CLOSED", "MERGED"].includes(String(pr.state)) ||
           !(pr.mergedAt === null || (typeof pr.mergedAt === "string" && pr.mergedAt.length > 0))) {
         throw new Error("GitHub pull request state or mergedAt is missing or invalid");
       }
+      const baseRef = typeof pr.baseRefName === "string" && pr.baseRefName.trim() ? pr.baseRefName.trim() : undefined;
       return {
         headSha: pr.headRefOid, state: pr.state === "OPEN" ? "open" : "closed",
         merged: pr.state === "MERGED" || pr.mergedAt !== null,
         title: pr.title, body: pr.body ?? "", author: pr.author.login,
+        ...(baseRef ? { baseRef } : {}),
       };
     },
     async diff(repo, n) {
@@ -53,6 +55,19 @@ export function ghReader(run: GhRunner): GitHubReader {
           url: String(comment.html_url ?? ""),
         })),
       };
+    },
+    async repositoryVisibility(repo) {
+      // The audience of a verdict, so the colony bank only ever holds a public conclusion (#664). Anything
+      // other than an explicit "public" is not public: a read failure is `unknown`, never a grant.
+      try {
+        const raw = await run(["api", `repos/${repo}`, "--jq", ".visibility"]);
+        const visibility = raw.trim().toLowerCase();
+        return visibility === "public" || visibility === "private" || visibility === "internal"
+          ? visibility
+          : "unknown";
+      } catch {
+        return "unknown";
+      }
     },
     async reviews(repo, n) {
       const out = await run([

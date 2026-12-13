@@ -12,10 +12,11 @@
 import { mkdirSync } from "node:fs";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
-import { ASSIGNED_LABEL, issueDigest12, parseWorkRef } from "./approval";
+import { ASSIGNED_LABEL, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, profileFor, profileNameFromLabels, type WorkCaps, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
-import type { SessionRecord, StopRecord, WorkRecord, WorkStore } from "./store";
+import type { IssueClaimPort } from "./issue-claims";
+import { LIMIT_BLOCK_REASON, REVISE_STALLED_REASON, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, type StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
@@ -139,6 +140,8 @@ export interface WorkHandlerDeps {
   reconcileCheckpoint?: (workId: string) => "adopted" | "refused";
   /** External workers may continue only from a trusted checkpoint. */
   continuation?: (work: WorkRecord) => { ok: true } | { ok: false; reason: string };
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label writes. */
+  issueClaims?: IssueClaimPort;
   now?: () => number;
   log?: ConsumerLog;
 }
@@ -219,10 +222,26 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   const maxConcurrentWorks = deps.maxConcurrentWorks ?? authors.size;
   let activeWorks = 0;
 
-  const block = (workId: string, reason: string): WorkOutcome => {
-    store.setState(workId, "blocked", reason);
-    log("info", "work blocked", { workId, reason });
-    return failed;
+  const makeRunBlock = (pendingReleases: Promise<void>[]) => {
+    const scheduleClaimRelease = (workId: string): void => {
+      if (!deps.issueClaims) return;
+      const record = store.getWork(workId);
+      if (!record) return;
+      pendingReleases.push(
+        deps.issueClaims.releaseIssueClaim({ repo: record.repo, issue: record.issue, author: record.author })
+          .catch((error) => {
+            log("error", "could not release issue claim after permanent block", { workId, error: errorText(error) });
+          }),
+      );
+    };
+    const block = (workId: string, reason: string): WorkOutcome => {
+      store.setState(workId, "blocked", reason);
+      log("info", "work blocked", { workId, reason });
+      const permanentBlock = !LIMIT_BLOCK_REASON.test(reason) && reason !== REVISE_STALLED_REASON;
+      if (permanentBlock) scheduleClaimRelease(workId);
+      return failed;
+    };
+    return { block, scheduleClaimRelease };
   };
 
   /** Consecutive temporary lookup failures recorded for this work since the last successful lookup. */
@@ -239,6 +258,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       return hasRevisingPr(worker);
     },
     async run({ worker, claim, job, jobs }): Promise<WorkOutcome> {
+      const pendingReleases: Promise<void>[] = [];
+      const { block, scheduleClaimRelease } = makeRunBlock(pendingReleases);
+      try {
       const ref = parseWorkRef(job.workRef);
       if (!ref) {
         log("error", "work job has no readable work reference", { claimId: claim.id });
@@ -328,16 +350,54 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
         work = created.work;
       }
       if (work.author !== worker) return failed;
-      const matchesRevision = (current: WorkRecord): boolean =>
-        job.target.kind === "pr" && job.target.repo.toLowerCase() === current.repo.toLowerCase() &&
-        job.target.number === current.prNumber && typeof job.target.headSha === "string" &&
-        Boolean(current.prHead) && job.target.headSha.toLowerCase() === current.prHead!.toLowerCase() &&
-        ref.digest === current.approvedDigest.slice(0, 12);
-      if (job.type === "revise" && !matchesRevision(work)) {
-        log("info", "revision refused: job does not match the recorded work and PR head", { workId: work.workId });
-        return failed;
+      const checkRevisionMatch = (current: WorkRecord): "match" | "pending" | "mismatch" => {
+        if (job.target.kind !== "pr" || job.target.repo.toLowerCase() !== current.repo.toLowerCase() ||
+            job.target.number !== current.prNumber || typeof job.target.headSha !== "string" ||
+            !current.prHead || job.target.headSha.toLowerCase() !== current.prHead.toLowerCase() ||
+            ref.digest !== current.approvedDigest.slice(0, 12)) return "mismatch";
+        const head = current.prHead.toLowerCase();
+        const dispatched = store.listEvents(current.workId)
+          .filter((event) => event.kind === "revise-dispatched")
+          .map((event) => event.detail as { jobId?: unknown; head?: unknown } | null)
+          .filter((detail): detail is { jobId: string; head: string } =>
+            typeof detail?.jobId === "string" && typeof detail?.head === "string" &&
+            detail.head.toLowerCase() === head);
+        const latestDispatched = dispatched.at(-1);
+        if (latestDispatched?.jobId === job.id) return "match";
+        if (dispatched.some((detail) => detail.jobId === job.id)) return "mismatch";
+        if (current.state === "accepted" || (current.state === "blocked" && current.blockedReason !== REVISE_STALLED_REASON)) {
+          return "mismatch";
+        }
+        // A revise outbox entry for this head is still in flight (port.enqueue returned, dispatch/admission not yet recorded):
+        // release the claim so Mesh re-offers it after the reconciler finishes recording revise-dispatched.
+        const pendingDispatch = store.listOutbox(current.workId).some((entry) => {
+          if (entry.purpose !== "revise" || entry.status !== "pending") return false;
+          const payload = entry.payload as { repo?: unknown; number?: unknown; head?: unknown } | null;
+          if (typeof payload?.head !== "string" || payload.head.toLowerCase() !== head) return false;
+          if (payload.repo !== undefined && (typeof payload.repo !== "string" || payload.repo.toLowerCase() !== current.repo.toLowerCase())) return false;
+          if (payload.number !== undefined && payload.number !== current.prNumber) return false;
+          return true;
+        });
+        return pendingDispatch ? "pending" : "mismatch";
+      };
+      if (job.type === "revise") {
+        const revMatch = checkRevisionMatch(work);
+        if (revMatch === "pending") {
+          log("info", "revision deferred: dispatch or admission still in flight; releasing claim", { workId: work.workId, jobId: job.id });
+          return { kind: "release" };
+        }
+        if (revMatch === "mismatch") {
+          log("info", "revision refused: job does not match the recorded work and PR head", { workId: work.workId });
+          return failed;
+        }
       }
       if (work.state === "blocked" || work.state === "accepted") {
+        if (job.type === "revise" && work.state === "blocked" && work.blockedReason === REVISE_STALLED_REASON) {
+          store.recordLateReviseReport({
+            workId: work.workId, generation: work.generation, jobId: job.id,
+            head: job.target.headSha ?? work.prHead ?? "", jobState: "late-claim", outcome: "refused-parked",
+          });
+        }
         log("info", "work refused", { workId: work.workId, state: work.state, reason: work.blockedReason });
         return failed;
       }
@@ -372,6 +432,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       if (lookupRetries(work.workId) > 0) store.appendEvent(work.workId, LOOKUP_RECOVERED_EVENT, { jobId: job.id });
       if (store.observeApproval(work.workId, issueDigest12(issue.body)) === "blocked") {
         const blocked = store.getWork(work.workId);
+        scheduleClaimRelease(work.workId);
         log("info", "work refused", { workId: work.workId, state: "blocked", reason: blocked?.blockedReason ?? null });
         return failed;
       }
@@ -380,6 +441,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       // a work that already ran keeps running, and removing the label lets the next claim start it.
       if (work.sessionsUsed === 0 && issue.labels?.includes(ASSIGNED_LABEL)) {
         log("info", "work not started: the issue was assigned directly", { workId: work.workId });
+        return { kind: "release" };
+      }
+      if (work.sessionsUsed === 0 && hasForeignClaimLabel(issue.labels, work.author)) {
+        log("info", "work not started: the issue is claimed by another agent", {
+          workId: work.workId, author: work.author, labels: findClaimedLabels(issue.labels),
+        });
         return { kind: "release" };
       }
 
@@ -397,7 +464,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           const pr = await deps.github.pullRequest(work.repo, job.target.number);
           const current = store.getWork(work.workId);
           if (!current || current.state === "blocked" || current.state === "accepted" ||
-              !matchesRevision(current) || pr.state !== "open" || pr.merged !== false ||
+              checkRevisionMatch(current) !== "match" || pr.state !== "open" || pr.merged !== false ||
               pr.headSha.toLowerCase() !== job.target.headSha!.toLowerCase()) {
             log("info", "revision refused: work or live PR state or head changed", { workId: work.workId });
             return failed;
@@ -410,15 +477,43 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           // The review check itself is remote: work may have changed while it was in flight.
           const checked = store.getWork(work.workId);
           if (!checked || checked.generation !== current.generation || checked.state !== current.state ||
-              !matchesRevision(checked)) {
+              checkRevisionMatch(checked) !== "match") {
             log("info", "revision refused: work changed during feedback validation", { workId: work.workId });
             return failed;
           }
           work = checked;
         }
+        const ownClaimLabel = claimLabelFor(work.author);
+        const hasOwnClaim = (issue.labels ?? []).some((label) => label.toLowerCase() === ownClaimLabel.toLowerCase());
+        if (job.type === "start-work" && !hasOwnClaim && deps.issueClaims) {
+          try {
+            const claimed = await deps.issueClaims.claimIssue({
+              repo: work.repo, issue: work.issue, author: work.author, branch: work.branch, now: deps.now?.(),
+            });
+            if (!claimed.claimed) {
+              log("info", "work not started: issue claim ownership not confirmed", {
+                workId: work.workId, author: work.author, foreignClaim: claimed.foreignClaim ?? null,
+              });
+              return { kind: "release" };
+            }
+            if (claimed.commentError) {
+              log("error", "claim label confirmed; claim comment failed", {
+                workId: work.workId, author: work.author, error: claimed.commentError,
+              });
+            }
+          } catch (error) {
+            log("error", "work not started: could not confirm issue claim label", {
+              workId: work.workId, author: work.author, error: errorText(error),
+            });
+            return { kind: "release" };
+          }
+        }
         return await runOne(work, claim, job, jobs, block);
       } finally {
         lock.release();
+      }
+      } finally {
+        if (pendingReleases.length > 0) await Promise.allSettled(pendingReleases);
       }
     },
   };
