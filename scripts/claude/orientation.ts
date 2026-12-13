@@ -7,15 +7,25 @@
  * project, so the agent does not have to know to ask.
  *
  * Every head names its source and recorded date and is deliberately short: it
- * points at the repositories for detail. A head whose source is newer than the
- * recorded date is marked stale in the injected text, and the text says that a
- * stale or unrecorded head must be checked by a search instead of asserted.
+ * points at the repositories for detail. The source line is derived from the
+ * repository paths the head declares it was written from, so verification and
+ * provenance cannot drift apart. A head whose source is newer than the recorded
+ * date is marked stale in the injected text, and the text says that a stale or
+ * unrecorded head must be checked by a search instead of asserted.
+ *
+ * A head is injected complete or not at all: one that does not fit the budget
+ * left is deferred, never cut into a partial introduction. Each head also
+ * carries a stable key derived from its canonical content, so deduplication
+ * recognises the same head however the budget or freshness changed its text.
  *
  * This file is committed and public, so it carries no personal data, host paths,
  * credentials or private content.
  */
+import { createHash } from "node:crypto";
+import { lstatSync } from "node:fs";
+import { join, resolve } from "node:path";
 
-/** One repository path a head was written from; freshness follows exactly these. */
+/** One repository path a head was written from; freshness and provenance follow exactly these. */
 export interface SourceCheck {
   /** Checkout name of the repository the path lives in. */
   repository: string;
@@ -28,11 +38,9 @@ export interface Orientation {
   project: string;
   /** Exact whole tokens that trigger this head; a bare short name such as "orca" counts. */
   aliases: readonly string[];
-  /** The source this head was written from, with its commit and date. */
-  source: string;
   /** ISO date (YYYY-MM-DD) of the recorded source. */
   date: string;
-  /** The exact repository paths the date covers, so freshness checks what the head was written from. */
+  /** The exact repository paths the date covers: both what freshness checks and what the source line names. */
   checks: readonly SourceCheck[];
   /** The head itself: what / where / how driven / relation / state, plus the live-state caveat. */
   summary: string;
@@ -40,72 +48,70 @@ export interface Orientation {
 
 /** Total characters one invocation may spend on orientation heads, across every project named. */
 export const ORIENTATION_BUDGET_CHARS = 1200;
-/** Smallest share a single head may take; below this it is deferred instead of being emitted as a stub. */
-export const ORIENTATION_MIN_ENTRY_CHARS = 240;
-/** Below this many characters left after the title and source line a head has no room to say anything. */
-const MIN_BODY_CHARS = 40;
 
 export const ORIENTATIONS: readonly Orientation[] = [
   {
     project: "anima",
     aliases: ["anima"],
-    source: "rfcclub/anima README.md and CLAUDE.md @ ab7cb77 (2026-12-09)",
     date: "2026-12-09",
     checks: [
       { repository: "anima", path: "README.md" },
       { repository: "anima", path: "CLAUDE.md" },
     ],
     summary: [
-      "Repo facts: the colony runtime hosting persistent, identity-grounded agents (rooms) as a Bun/TypeScript server (agents, memory, narrative, garden) with a React SPA in src/ui (Agent Town). Repo rfcclub/anima; docs/ and docs-site/, contributor guide CLAUDE.md.",
-      "Driven with Bun 1.4.4: `bun start` (src/server.ts, port 3700), `ANIMA_UI_ENABLED=true bun start` for the UI, `bun cli talk <agent> <message>`, `bun test`, `bun run typecheck`, `bun run deploy` (scripts/deploy.sh).",
-      "Relation: the host here; orca gates its OpenSpec changes, colony-mesh is its A2A dependency, garden-hub is the control plane for the colony.",
-      "State: open changes live in openspec/changes/ (for example work-revise-recovery, fovea-code-map-slice1); issues are tracked in rfcclub/anima.",
-      "Live state: this head records the repository only; it does not establish whether a server or deployment is currently running.",
+      "What: the colony runtime — a Bun/TypeScript server (agents, memory, narrative, garden) and a React SPA in src/ui.",
+      "Where: repo rfcclub/anima; docs/ and CLAUDE.md.",
+      "Driven: `bun start` (src/server.ts, port 3700), `bun test`, `bun run typecheck`, `bun run deploy`.",
+      "Relation: the host; orca gates its changes, colony-mesh is its A2A bus, garden-hub the control plane.",
+      "Open work: openspec/changes/.",
+      "Live state: repository facts only, not whether a server is running.",
     ].join(" "),
   },
   {
     project: "orca",
     aliases: ["orca"],
-    source: "rfcclub/anima openspec/changes/*/tasks.md @ ab7cb77 (2026-12-09); the rfcclub/orca checkout was not read on this host",
     date: "2026-12-09",
     checks: [{ repository: "anima", path: "openspec/changes" }],
     summary: [
-      "Repo facts: the workflow framework (formerly LoomKit) that drives OpenSpec changes from intent to verified code. Repo rfcclub/orca (remote rfcclub/orca), which carries openspec/ and no docs/ directory.",
-      "Driven from inside a change: `orca gate-plan`, `orca record-red`, `orca verify`, `orca gate-code`, as recorded in anima's openspec/changes/*/tasks.md.",
-      "Relation: it gates anima's changes; anima keeps the change folders in openspec/changes/.",
-      "State: open work is tracked in rfcclub/orca; it was not read for this head, so search before relying on its current state.",
-      "Live state: this head records the repository only; it does not establish a running gate or a passed verification.",
+      "What: the workflow framework that drives OpenSpec changes from intent to verified code.",
+      "Where: repo rfcclub/orca; this head follows anima's change records, not an orca checkout.",
+      "Driven inside a change: `orca gate-plan`, `orca record-red`, `orca verify`, `orca gate-code`.",
+      "Relation: it gates anima's changes, kept in openspec/changes/.",
+      "Open work: tracked in rfcclub/orca.",
+      "Live state: not a running gate or a passed verification.",
     ].join(" "),
   },
   {
     project: "colony-mesh",
     aliases: ["colony-mesh"],
-    source: "rfcclub/anima package.json and docs/mesh-mcp-runtime-usage.md @ ab7cb77 (2026-12-09)",
     date: "2026-12-09",
     checks: [
       { repository: "anima", path: "package.json" },
       { repository: "anima", path: "docs/mesh-mcp-runtime-usage.md" },
     ],
     summary: [
-      "Repo facts: the agent-to-agent bus with mesh IDs, A2A only, exposed to CLI runtimes as one MCP server named `colony-mesh`. Repo rfcclub/colony-mesh; in anima it is a private Git dependency pinned in package.json and the lockfile, so a sibling checkout is unnecessary.",
-      "Driven with `colony-mesh` (MCP): mesh_send, mesh_peek, mesh_pull, mesh_ack, mesh_status, mesh_thread, mesh_subscribe, mesh_unsubscribe, mesh_register_recipient, mesh_unregister_recipient. Usage is documented in docs/mesh-mcp-runtime-usage.md.",
-      "Relation: anima depends on it for A2A; anima no longer reads or writes the retired MeshBus mailbox (src/mesh-a2a/no-meshbus.test.ts).",
-      "State: open work is tracked in rfcclub/colony-mesh; it was not read for this head, so search before relying on its current state.",
-      "Live state: this head records the repository only; it does not establish which peers are connected now.",
+      "What: the agent-to-agent bus (A2A, mesh IDs), exposed to CLIs as one MCP server named `colony-mesh`.",
+      "Where: repo rfcclub/colony-mesh; in anima a private Git dependency pinned in package.json.",
+      "Driven: mesh_send, mesh_peek, mesh_ack, mesh_thread, per docs/mesh-mcp-runtime-usage.md.",
+      "Relation: anima's A2A transport; anima no longer uses the retired MeshBus.",
+      "Open work: tracked in rfcclub/colony-mesh.",
+      "Live state: not which peers are connected now.",
     ].join(" "),
   },
   {
     project: "garden-hub",
     aliases: ["garden-hub"],
-    source: "rfcclub/garden-hub README.md @ 494b8a7 (2026-12-08)",
     date: "2026-12-08",
-    checks: [{ repository: "garden-hub", path: "README.md" }],
+    checks: [
+      { repository: "garden-hub", path: "README.md" },
+      { repository: "garden-hub", path: "INSTALL.md" },
+    ],
     summary: [
-      "Repo facts: a small local-first control plane for running several coding agents side by side, as four plain Node.js parts: tools/ghub-log.mjs (append-only JSONL event log), tools/ghub-mcp-server.mjs (durable threaded messages plus GitHub PR handoff), tools/ghub-dashboard.mjs (read-only loopback dashboard), extensions/garden-hub-wake.mjs (opt-in wake bridge). Repo rfcclub/garden-hub; docs: README.md, INSTALL.md, docs/channel-wake.md.",
-      "Driven with Node: `node tools/ghub-log.mjs emit --type <type> --agent <id> --payload <json>`, `node tools/ghub-dashboard.mjs` (http://127.0.0.1:47820/), and one MCP registration per client (`claude mcp add garden-hub ...`). Its venice/ advisory layer is a one-line pointer only.",
-      "Relation: it observes the colony; anima's src/garden is separate scaffolding that production code does not import.",
-      "State: open changes live in openspec/changes/ (for example garden-hub-session-control-plane, ghub-needs-owner-queue-2).",
-      "Live state: this head records the repository only; it does not establish whether a dashboard, service or wake bridge is running now.",
+      "What: a small local-first control plane for running several coding agents side by side, in plain Node.js: tools/ghub-log.mjs, tools/ghub-mcp-server.mjs, tools/ghub-dashboard.mjs, extensions/garden-hub-wake.mjs.",
+      "Where/driven: repo rfcclub/garden-hub, docs README.md and INSTALL.md; `node tools/ghub-dashboard.mjs`, one MCP registration per client.",
+      "Relation: it observes the colony; anima's src/garden is separate scaffolding.",
+      "Open work: openspec/changes/, tracked in rfcclub/garden-hub.",
+      "Live state: not whether a dashboard or wake bridge is running now.",
     ].join(" "),
   },
 ];
@@ -140,23 +146,54 @@ export function projectMentions(prompt: string): string[] {
   return found.sort((a, b) => a.index - b.index).map((entry) => entry.project);
 }
 
+/** A `.git` directory is a repository root; a `.git` file is a linked worktree of one. */
+function gitMarker(path: string): "repository" | "worktree" | undefined {
+  try {
+    const stat = lstatSync(join(path, ".git"));
+    return stat.isDirectory() ? "repository" : stat.isFile() ? "worktree" : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The project a working directory belongs to, if any. Walks the path from the
- * deepest segment upward so a checkout under a project's own name is found even
- * when the working tree itself is a nested worktree directory.
+ * deepest segment upward, so a checkout under a project's own name is found even
+ * when the working tree is a nested worktree directory. The walk stops at the
+ * first repository root it reaches: a directory that merely sits under an
+ * ancestor named after a project (`<root>/anima/scratch`) is not that project.
+ * A linked worktree (`.git` file) does not stop it, so `<root>/anima/<work>/tree`
+ * still resolves to anima.
  */
 export function projectForDirectory(directory: string | undefined): string | undefined {
   if (!directory) return undefined;
-  const segments = directory.replace(/[/\\]+$/, "").split(/[/\\]/).filter(Boolean).reverse();
-  for (const segment of segments) {
-    const project = BY_DIRECTORY.get(segment.toLowerCase());
+  const segments = resolve(directory).split(/[/\\]/).filter(Boolean);
+  for (let depth = segments.length; depth > 0; depth -= 1) {
+    const project = BY_DIRECTORY.get(segments[depth - 1]!.toLowerCase());
     if (project) return project;
+    const path = `/${segments.slice(0, depth).join("/")}`;
+    if (gitMarker(path) === "repository") return undefined;
   }
   return undefined;
 }
 
 export function orientationFor(project: string): Orientation | undefined {
   return ORIENTATIONS.find((orientation) => orientation.project === project);
+}
+
+/**
+ * The one source descriptor for a head: the repository paths it declares (used
+ * both by the freshness check and by the injected source line) and its date.
+ */
+export function orientationSource(orientation: Orientation): string {
+  const byRepository = new Map<string, string[]>();
+  for (const check of orientation.checks) {
+    const paths = byRepository.get(check.repository) ?? [];
+    paths.push(check.path);
+    byRepository.set(check.repository, paths);
+  }
+  const parts = [...byRepository].map(([repository, paths]) => `rfcclub/${repository} ${paths.join(", ")}`);
+  return `${parts.join("; ") || "no recorded source"} @ ${orientation.date}`;
 }
 
 export type Freshness = "current" | "stale" | "unknown";
@@ -175,25 +212,24 @@ export function orientationWarning(orientation: Orientation, observedSourceDate:
 
 const FRESHNESS_NOTE: Record<Freshness, string> = {
   current: "",
-  stale: " STALE: the source changed after this date, so search the repo before relying on this head.",
-  unknown: " The source date was not re-checked here; treat this as a past record and search before relying on it.",
+  stale: " STALE: source changed after this date; search before relying.",
+  unknown: " Source not re-verified; search before relying.",
 };
 
 /** The whole recorded head, always carrying its project, source, date and freshness caveat. Never trimmed. */
 export function renderOrientation(orientation: Orientation, freshness: Freshness = "unknown"): string {
-  return `Orientation: ${orientation.project}\n${orientation.summary}\n(source: ${orientation.source}; recorded ${orientation.date})${FRESHNESS_NOTE[freshness]}`;
+  return `Orientation: ${orientation.project}\n${orientation.summary}\n(source: ${orientationSource(orientation)})${FRESHNESS_NOTE[freshness]}`;
 }
 
-/** One head trimmed to its share; "" when the share leaves no room for a body at all. */
-export function renderOrientationHead(orientation: Orientation, maxChars: number, freshness: Freshness = "unknown"): string {
-  const whole = renderOrientation(orientation, freshness);
-  if (whole.length <= maxChars) return whole;
-  const title = `Orientation: ${orientation.project}\n`;
-  const footer = `\n(source: ${orientation.source}; recorded ${orientation.date})${FRESHNESS_NOTE[freshness]}`;
-  const room = maxChars - title.length - footer.length;
-  if (room < MIN_BODY_CHARS) return "";
-  const body = `${orientation.summary.slice(0, room - 1).trimEnd()}…`;
-  return `${title}${body}${footer}`;
+/**
+ * A stable, namespaced key for one head: its canonical content, independent of
+ * the budget and of the freshness caveat. Deduplication records this instead of
+ * the rendered text, so a head delivered once is not repeated merely because a
+ * later turn gives it a different share, while changed content is delivered again.
+ */
+export function orientationKey(orientation: Orientation): string {
+  const canonical = `${orientation.project}\n${orientation.summary}`;
+  return `orientation:v1:${orientation.project}:${createHash("sha256").update(canonical).digest("hex")}`;
 }
 
 /** Text for a project with no recorded head: the hook says so instead of letting the agent guess. */
@@ -201,55 +237,71 @@ export function renderMissing(project: string): string {
   return `Orientation: ${project}\nNo orientation is recorded for ${project}. Search Hindsight and the project's repository before answering; do not guess.`;
 }
 
+/** One head as the hook delivers it: the complete text plus the stable key deduplication records. */
+export interface OrientationHead {
+  project: string;
+  key: string;
+  text: string;
+}
+
 /** Where one turn's orientation heads come from. */
 export interface OrientationSource {
-  /** Heads for the projects the prompt names, or the working directory's project; already within budget. */
-  heads(prompt: string, directoryOrProject?: string): string[];
+  /** Complete heads for the projects the prompt names, or the working directory's project; already within budget. */
+  heads(prompt: string, directoryOrProject?: string): OrientationHead[];
+}
+
+export interface SelectOptions {
+  budgetChars?: number;
+  freshness?(orientation: Orientation): Freshness;
 }
 
 /**
- * The heads for one prompt. `directoryOrProject` is a checkout directory name or
- * the repo root's basename; a name that is not one of the four projects adds nothing.
+ * The heads for one prompt. `directoryOrProject` is a checkout directory or the
+ * repo root's name; a name that is not one of the four projects adds nothing.
  */
-export function orientationHeads(prompt: string, directoryOrProject?: string): string[] {
-  return selectOrientations(prompt, projectForDirectory(directoryOrProject)).blocks;
+export function orientationHeads(prompt: string, directoryOrProject?: string, options: SelectOptions = {}): OrientationHead[] {
+  return selectOrientations(prompt, projectForDirectory(directoryOrProject), options).heads;
 }
 
-/** The default source: the committed heads, selected for the prompt and project. */
-export const COMMITTED_ORIENTATION: OrientationSource = { heads: orientationHeads };
+/** The committed heads with observed freshness (local checkout dates) resolved per head. */
+export function committedOrientation(options: SelectOptions): OrientationSource {
+  return { heads: (prompt, directory) => orientationHeads(prompt, directory, options) };
+}
 
 /**
  * Heads for the projects a prompt names, in mention order, plus the working
- * directory's project when the prompt names none of them. The budget is split
- * evenly; a project whose share would fall below ORIENTATION_MIN_ENTRY_CHARS is
- * deferred whole (never cut to a stub) and stays eligible on a later turn.
+ * directory's project when the prompt names none of them. A head is emitted
+ * whole or not at all: one whose complete text does not fit the budget still
+ * left is deferred (never cut into a partial introduction) and stays eligible on
+ * a later turn.
  */
 export function selectOrientations(
   prompt: string,
   directoryProject?: string,
-  options: { budgetChars?: number; freshness?(orientation: Orientation): Freshness } = {},
-): { blocks: string[]; deferred: string[] } {
+  options: SelectOptions = {},
+): { heads: OrientationHead[]; deferred: string[] } {
   const projects = projectMentions(prompt);
   // The working directory's project joins only when the prompt names none of the
   // four: a prompt that names a project asks about that project, and adding the
   // cwd project as well would split the budget and crowd it out.
   if (projects.length === 0 && directoryProject) projects.push(directoryProject);
-  const blocks: string[] = [];
+  const heads: OrientationHead[] = [];
   const deferred: string[] = [];
-  if (projects.length === 0) return { blocks, deferred };
-  const budget = options.budgetChars ?? ORIENTATION_BUDGET_CHARS;
-  const share = Math.min(budget, Math.floor(budget / projects.length));
-  if (share < ORIENTATION_MIN_ENTRY_CHARS) return { blocks, deferred: [...projects] };
+  if (projects.length === 0) return { heads, deferred };
+  let remaining = options.budgetChars ?? ORIENTATION_BUDGET_CHARS;
   for (const project of projects) {
     const orientation = orientationFor(project);
-    if (!orientation) {
-      blocks.push(renderMissing(project));
+    const text = orientation
+      ? renderOrientation(orientation, options.freshness?.(orientation) ?? "unknown")
+      : renderMissing(project);
+    // Heads are joined with a blank line, so every head after the first costs two more characters.
+    const cost = text.length + (heads.length > 0 ? 2 : 0);
+    if (cost > remaining) {
+      deferred.push(project);
       continue;
     }
-    const freshness = options.freshness?.(orientation) ?? "unknown";
-    const block = renderOrientationHead(orientation, share, freshness);
-    if (block) blocks.push(block);
-    else deferred.push(project);
+    heads.push({ project, key: orientation ? orientationKey(orientation) : `orientation:v1:missing:${project}`, text });
+    remaining -= cost;
   }
-  return { blocks, deferred };
+  return { heads, deferred };
 }

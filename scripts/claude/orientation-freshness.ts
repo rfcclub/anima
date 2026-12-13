@@ -16,7 +16,7 @@
  */
 import { existsSync, readdirSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { ORIENTATIONS, orientationWarning, type Orientation } from "./orientation.ts";
+import { ORIENTATIONS, orientationFreshness, orientationWarning, type Freshness, type Orientation } from "./orientation.ts";
 
 export type FreshnessReport =
   | { project: string; status: "current" }
@@ -33,6 +33,20 @@ export interface FreshnessOptions {
   checkout?(repository: string): string | undefined;
   /** Date lookup for a repository path; defaults to git's last commit date for that path. */
   sourceDate?(repositoryPath: string, file: string): string | undefined;
+}
+
+/** The newest commit date of exactly the paths a head declares it was written from; undefined when unreadable. */
+export function newestSourceDate(orientation: Orientation, options: FreshnessOptions): string | undefined {
+  const readDate = options.sourceDate ?? gitSourceDate;
+  let newest: string | undefined;
+  for (const check of orientation.checks) {
+    const path = options.checkout?.(check.repository) ?? locate(check.repository, options.roots);
+    if (!path) return undefined;
+    const date = readDate(path, check.path);
+    if (!date) return undefined;
+    if (!newest || date > newest) newest = date;
+  }
+  return orientation.checks.length === 0 ? undefined : newest;
 }
 
 function gitSourceDate(repositoryPath: string, file: string): string | undefined {
@@ -97,6 +111,30 @@ export function checkFreshness(orientations: readonly Orientation[], options: Fr
     const message = orientationWarning(orientation, newest);
     return message ? { project: orientation.project, status: "stale", message } : { project: orientation.project, status: "current" };
   });
+}
+
+/**
+ * The freshness resolver the production hook uses: for each head, the newest
+ * commit date of exactly the paths it declares, resolved from the current
+ * checkout and its parents. Memoized per process because the hook runs per turn.
+ * A source that cannot be read stays "unknown", so the hook fails open.
+ */
+export function observedFreshness(options?: Partial<FreshnessOptions>): (orientation: Orientation) => Freshness {
+  const resolved = new Map<string, Freshness>();
+  const searchRoots = options?.roots ?? roots([]);
+  return (orientation) => {
+    const cached = resolved.get(orientation.project);
+    if (cached) return cached;
+    let freshness: Freshness = "unknown";
+    try {
+      const newest = newestSourceDate(orientation, { ...options, roots: searchRoots });
+      freshness = orientationFreshness(orientation, newest);
+    } catch {
+      freshness = "unknown";
+    }
+    resolved.set(orientation.project, freshness);
+    return freshness;
+  };
 }
 
 function roots(args: string[]): string[] {

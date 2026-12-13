@@ -20,7 +20,8 @@ import { jevRelevance, type RelevanceFilter } from "./relevance-filter.ts";
 import { defaultSensitiveGuard, type SensitiveGuard } from "./sensitive-terms.ts";
 import { deduplicateRecall, type DedupOptions } from "./recall-dedup.ts";
 import { jevDuplicates } from "./duplicate-filter.ts";
-import { COMMITTED_ORIENTATION, type OrientationSource } from "./orientation.ts";
+import { committedOrientation, type OrientationSource } from "./orientation.ts";
+import { observedFreshness } from "./orientation-freshness.ts";
 
 const MAX_QUERY_CHARS = 300;
 const MIN_QUERY_CHARS = 12;
@@ -166,7 +167,7 @@ export async function runHook(input: { prompt?: unknown; session_id?: unknown },
   // Orientation is chosen from the raw prompt, so a bare project name shorter than
   // MIN_QUERY_CHARS still reaches the agent; ordinary recall keeps its minimum.
   const guard = deps.guard ?? defaultSensitiveGuard();
-  const orientationKept = (deps.orientation?.heads(prompt, deps.directory) ?? []).filter((head) => !guard.isSensitive(head));
+  const orientationKept = (deps.orientation?.heads(prompt, deps.directory) ?? []).filter((head) => !guard.isSensitive(head.text));
   if (!query && orientationKept.length === 0) return undefined;
   const ms = deps.deadlineMs ?? DEFAULT_DEADLINE_MS;
 
@@ -178,7 +179,7 @@ export async function runHook(input: { prompt?: unknown; session_id?: unknown },
 
   const parts: string[] = [];
   const notes: string[] = [];
-  if (orientationKept.length > 0) parts.push(`PROJECT ORIENTATION:\n${orientationKept.join("\n\n")}`);
+  if (orientationKept.length > 0) parts.push(`PROJECT ORIENTATION:\n${orientationKept.map((head) => head.text).join("\n\n")}`);
   let runtimeText = "";
   if (runtime.ok) {
     runtimeText = formatRecall(runtime.value);
@@ -205,7 +206,7 @@ export async function runHook(input: { prompt?: unknown; session_id?: unknown },
 
   const deduped = await deduplicateRecall(input.session_id, {
     runtime: runtime.ok ? runtime.value : [], hindsight: hindsightKept, local: localKept,
-    orientation: orientationKept, hindsightLabel: deps.hindsight?.label,
+    orientation: orientationKept.map((head) => ({ key: head.key, text: head.text })), hindsightLabel: deps.hindsight?.label,
   }, deps.dedup, guard);
   const output = deduped === undefined ? parts : [...notes, ...deduped];
   if (output.length === 0) return undefined;
@@ -331,7 +332,7 @@ async function main(args: string[]): Promise<void> {
         },
         project,
         directory,
-        orientation: Bun.env.IDENTITY_HOOK_ORIENTATION === "0" ? undefined : COMMITTED_ORIENTATION,
+        orientation: Bun.env.IDENTITY_HOOK_ORIENTATION === "0" ? undefined : committedOrientation({ freshness: observedFreshness() }),
         noteGate: new FileNoteGate(`${statePath}.note`),
       });
       if (out) console.log(out);

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ORIENTATIONS, orientationWarning } from "./orientation.ts";
+import { ORIENTATIONS, orientationSource, orientationWarning } from "./orientation.ts";
 import { checkFreshness } from "./orientation-freshness.ts";
 
 const dirs: string[] = [];
@@ -85,6 +85,39 @@ describe("freshness sources match what each head was written from", () => {
   test("the anima head checks both of the files its source names", () => {
     const anima = ORIENTATIONS.find((entry) => entry.project === "anima")!;
     expect(anima.checks.map((check) => check.path).sort()).toEqual(["CLAUDE.md", "README.md"]);
+  });
+
+  test("a head is stale when any checked file changed after the recorded date, newest wins", () => {
+    const anima = ORIENTATIONS.find((entry) => entry.project === "anima")!;
+    const dates: Record<string, string> = { "README.md": "2000-01-01", "CLAUDE.md": "2999-01-01" };
+    const seen: string[] = [];
+    const reports = checkFreshness([anima], {
+      roots: [],
+      checkout: () => "/checkout/anima",
+      sourceDate: (_path, file) => {
+        seen.push(file);
+        return dates[file];
+      },
+    });
+    // Both declared files are read, and the newest one decides staleness, so a
+    // changed CLAUDE.md cannot be masked by an unchanged README.md.
+    expect(seen.sort()).toEqual(["CLAUDE.md", "README.md"]);
+    expect(reports).toEqual([{ project: "anima", status: "stale", message: expect.stringContaining("older than its source") }]);
+  });
+
+  test("the garden-hub head checks both files its source line names", () => {
+    const garden = ORIENTATIONS.find((entry) => entry.project === "garden-hub")!;
+    expect(garden.checks.map((check) => check.path).sort()).toEqual(["INSTALL.md", "README.md"]);
+  });
+
+  test("each head's injected source line names exactly the repository paths it checks", () => {
+    for (const entry of ORIENTATIONS) {
+      const line = orientationSource(entry);
+      for (const check of entry.checks) {
+        expect(line).toContain(check.path);
+        expect(line).toContain(`rfcclub/${check.repository}`);
+      }
+    }
   });
 
   test("a head whose sources cannot be read is unverified, never current", () => {

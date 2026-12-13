@@ -1,14 +1,27 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   ORIENTATION_BUDGET_CHARS,
-  ORIENTATION_MIN_ENTRY_CHARS,
   ORIENTATIONS,
+  orientationKey,
   orientationWarning,
   projectForDirectory,
   projectMentions,
   renderOrientation,
   selectOrientations,
 } from "./orientation.ts";
+
+const dirs: string[] = [];
+function workspace(): string {
+  const dir = mkdtempSync(join(tmpdir(), "anima-orientation-"));
+  dirs.push(dir);
+  return dir;
+}
+afterAll(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 describe("projectMentions", () => {
   test.each([
@@ -45,17 +58,44 @@ describe("projectForDirectory", () => {
     expect(projectForDirectory("/work/example/tree")).toBeUndefined();
     expect(projectForDirectory(undefined)).toBeUndefined();
   });
+
+  test("the walk stops at the first repository root, so an unrelated ancestor name does not select", () => {
+    // Reviewer finding: `<root>/anima/orca-fork/src` is the orca-fork project, not anima.
+    const root = workspace();
+    const foreign = join(root, "anima", "orca-fork");
+    mkdirSync(join(foreign, "src"), { recursive: true });
+    mkdirSync(join(foreign, ".git"));
+    expect(projectForDirectory(join(foreign, "src"))).toBeUndefined();
+    // The nearest segment is `orca-fork`, not the whole token "orca", so nothing selects.
+    expect(projectForDirectory(foreign)).toBeUndefined();
+  });
+
+  test("a scratch directory under a project-named parent with no Git root is not that project", () => {
+    const root = workspace();
+    const scratch = join(root, "orca", "scratch");
+    mkdirSync(scratch, { recursive: true });
+    // No repository anywhere: the nearest named segment is still the best signal.
+    expect(projectForDirectory(scratch)).toBe("orca");
+  });
+
+  test("a linked worktree under a project's own name still selects the project", () => {
+    const root = workspace();
+    const tree = join(root, "anima", "w1234", "tree");
+    mkdirSync(tree, { recursive: true });
+    // A worktree's `.git` is a file, not a repository root that would stop the walk.
+    writeFileSync(join(tree, ".git"), "gitdir: ../git\n");
+    expect(projectForDirectory(join(tree, "src"))).toBe("anima");
+  });
 });
 
 describe("orientation content", () => {
   test("all four projects have an orientation with a source and a recorded date", () => {
     expect(ORIENTATIONS.map((entry) => entry.project).sort()).toEqual(["anima", "colony-mesh", "garden-hub", "orca"]);
     for (const entry of ORIENTATIONS) {
-      expect(entry.source.length).toBeGreaterThan(0);
       expect(entry.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
       const text = renderOrientation(entry);
-      expect(text).toContain(`source: ${entry.source}`);
-      expect(text).toContain(`recorded ${entry.date}`);
+      expect(text).toContain("source:");
+      expect(text).toContain(entry.date);
     }
   });
 
@@ -73,7 +113,7 @@ describe("orientation content", () => {
     }
   });
 
-  // The checked-in question set: basic questions per project must be answered by the head alone.
+  // The checked-in question set: basic questions per project must be answered by the injected head alone.
   const questions: Record<string, Array<[string, string]>> = {
     anima: [
       ["what it is", "colony runtime"],
@@ -105,9 +145,16 @@ describe("orientation content", () => {
     ],
   };
 
-  test.each(Object.entries(questions))("the %s head answers the checked-in question set", (project, entries) => {
-    const entry = ORIENTATIONS.find((candidate) => candidate.project === project)!;
-    const text = renderOrientation(entry);
+  test.each(Object.entries(questions))("the %s head answers the checked-in question set as injected", (project, entries) => {
+    // Exercise the text the hook actually injects for a single-project prompt, not
+    // the untrimmed summary: a head that is cut before the repo or live-state
+    // boundary would pass on the raw text and fail here.
+    const { heads } = selectOrientations(project);
+    expect(heads).toHaveLength(1);
+    const text = heads[0]!.text;
+    expect(text).toContain(`Orientation: ${project}`);
+    expect(text).toMatch(/Live state:/);
+    expect(text).toContain("source:");
     for (const [question, expected] of entries) {
       expect({ question, covered: text.includes(expected) }).toEqual({ question, covered: true });
     }
@@ -122,80 +169,94 @@ describe("orientation content", () => {
 
 describe("selectOrientations", () => {
   test("a bare project name shorter than MIN_QUERY_CHARS still selects its orientation", () => {
-    const { blocks } = selectOrientations("orca");
-    expect(blocks).toHaveLength(1);
-    expect(blocks[0]).toContain("Orientation: orca");
+    const { heads } = selectOrientations("orca");
+    expect(heads).toHaveLength(1);
+    expect(heads[0]!.text).toContain("Orientation: orca");
   });
 
   test("a working directory inside a project selects that project for any prompt", () => {
-    const { blocks } = selectOrientations("what does this repo do", "garden-hub");
-    expect(blocks).toHaveLength(1);
-    expect(blocks[0]).toContain("Orientation: garden-hub");
+    const { heads } = selectOrientations("what does this repo do", "garden-hub");
+    expect(heads).toHaveLength(1);
+    expect(heads[0]!.text).toContain("Orientation: garden-hub");
   });
 
   test("an unrelated prompt in an unrelated directory selects nothing", () => {
-    expect(selectOrientations("please inspect the compiler boundaries", undefined).blocks).toEqual([]);
+    expect(selectOrientations("please inspect the compiler boundaries", undefined).heads).toEqual([]);
   });
 
   test("the cwd project is not duplicated when the prompt also names it", () => {
-    expect(selectOrientations("colony-mesh status", "colony-mesh").blocks).toHaveLength(1);
+    expect(selectOrientations("colony-mesh status", "colony-mesh").heads).toHaveLength(1);
   });
 
-  test("a prompt naming several projects stays within the output budget", () => {
-    const { blocks } = selectOrientations("compare anima, orca, colony-mesh and garden-hub");
-    expect(blocks.length).toBeGreaterThan(1);
-    expect(blocks.join("\n\n").length).toBeLessThanOrEqual(ORIENTATION_BUDGET_CHARS);
-    expect(blocks[0]).toContain("Orientation: anima");
+  test("a prompt naming several projects stays within the output budget, whole entries only", () => {
+    const { heads, deferred } = selectOrientations("compare anima, orca, colony-mesh and garden-hub");
+    expect(heads.length).toBeGreaterThan(1);
+    expect(heads.map((head) => head.text).join("\n\n").length).toBeLessThanOrEqual(ORIENTATION_BUDGET_CHARS);
+    expect(heads[0]!.text).toContain("Orientation: anima");
+    // Every emitted head is complete: it carries its live-state boundary and source footer.
+    for (const head of heads) {
+      expect(head.text).toMatch(/Live state:/);
+      expect(head.text).toMatch(/\n\(source: .*@ \d{4}-\d{2}-\d{2}\)/);
+      expect(head.text.endsWith("…")).toBe(false);
+    }
+    // Nothing partial sneaks in for the deferred projects.
+    const joined = heads.map((head) => head.text).join("\n\n");
+    for (const project of deferred) expect(joined).not.toContain(`Orientation: ${project}\n`);
+    expect(deferred).toContain("garden-hub");
   });
 
   test("a budget too small for a full head defers the entries instead of emitting a stub", () => {
-    const tight = selectOrientations("anima orca garden-hub colony-mesh", undefined, { budgetChars: ORIENTATION_MIN_ENTRY_CHARS * 2 - 1 });
-    expect(tight.blocks).toEqual([]);
+    const tight = selectOrientations("anima orca garden-hub colony-mesh", undefined, { budgetChars: 200 });
+    expect(tight.heads).toEqual([]);
     expect(tight.deferred).toEqual(["anima", "orca", "garden-hub", "colony-mesh"]);
   });
 
   test("one project that does not fit its share is deferred while the others are emitted", () => {
-    const { blocks, deferred } = selectOrientations("anima orca", undefined, { budgetChars: ORIENTATION_MIN_ENTRY_CHARS * 2 + 40 });
-    expect(blocks.some((block) => block.includes("Orientation: anima"))).toBe(true);
+    const { heads, deferred } = selectOrientations("anima orca", undefined, { budgetChars: 900 });
+    expect(heads.some((head) => head.text.includes("Orientation: anima"))).toBe(true);
     expect(deferred).toEqual(["orca"]);
   });
 
-  test("changed orientation content renders differently, so the seen key covers it", () => {
-    const entry = ORIENTATIONS[0];
-    expect(renderOrientation({ ...entry, summary: `${entry.summary} New fact.` })).not.toBe(renderOrientation(entry));
+  test("a head is keyed by canonical content, not by the budgeted or freshness-varied text", () => {
+    const entry = ORIENTATIONS[0]!;
+    expect(orientationKey(entry)).toBe(orientationKey(entry));
+    // Freshness changes the rendered text but not the identity of the head.
+    expect(renderOrientation(entry, "stale")).not.toBe(renderOrientation(entry, "current"));
+    // Changed canonical content gets a different key, so it is injected again.
+    expect(orientationKey({ ...entry, summary: `${entry.summary} New fact.` })).not.toBe(orientationKey(entry));
+    expect(orientationKey(entry)).toStartWith(`orientation:v1:${entry.project}:`);
   });
 
   test("a stale source is marked stale inside the injected head", () => {
-    const { blocks } = selectOrientations("anima", undefined, { freshness: () => "stale" });
-    expect(blocks[0]).toContain("STALE");
+    const { heads } = selectOrientations("anima", undefined, { freshness: () => "stale" });
+    expect(heads[0]!.text).toContain("STALE");
   });
 });
 
 describe("orientationWarning", () => {
   test("a source newer than the recorded date reports staleness", () => {
-    expect(orientationWarning(ORIENTATIONS[0], "2999-01-01")).toContain("search the repo");
+    expect(orientationWarning(ORIENTATIONS[0]!, "2999-01-01")).toContain("search the repo");
   });
 
   test("a source at or before the recorded date is not stale", () => {
-    expect(orientationWarning(ORIENTATIONS[0], "2000-01-01")).toBeUndefined();
-    expect(orientationWarning(ORIENTATIONS[0], ORIENTATIONS[0].date)).toBeUndefined();
-    expect(orientationWarning(ORIENTATIONS[0], undefined)).toBeUndefined();
+    expect(orientationWarning(ORIENTATIONS[0]!, "2000-01-01")).toBeUndefined();
+    expect(orientationWarning(ORIENTATIONS[0]!, ORIENTATIONS[0]!.date)).toBeUndefined();
+    expect(orientationWarning(ORIENTATIONS[0]!, undefined)).toBeUndefined();
   });
 });
 
 describe("working directory allocation", () => {
   test("the cwd project is not added when the prompt names another project", () => {
-    // Reviewer finding: in an anima cwd, naming orca must inject orca alone and
-    // spend the whole share on it, not split the budget with anima.
-    const { blocks } = selectOrientations("how do I verify a change with orca", "anima");
-    expect(blocks).toHaveLength(1);
-    expect(blocks[0]).toContain("Orientation: orca");
-    expect(blocks.some((block) => block.includes("Orientation: anima"))).toBe(false);
+    // In an anima cwd, naming orca must inject orca alone and spend the whole share on it.
+    const { heads } = selectOrientations("how do I verify a change with orca", "anima");
+    expect(heads).toHaveLength(1);
+    expect(heads[0]!.text).toContain("Orientation: orca");
+    expect(heads.some((head) => head.text.includes("Orientation: anima"))).toBe(false);
   });
 
   test("the cwd project is still added when the prompt names none of the four", () => {
-    const { blocks } = selectOrientations("what does this repo do", "anima");
-    expect(blocks).toHaveLength(1);
-    expect(blocks[0]).toContain("Orientation: anima");
+    const { heads } = selectOrientations("what does this repo do", "anima");
+    expect(heads).toHaveLength(1);
+    expect(heads[0]!.text).toContain("Orientation: anima");
   });
 });

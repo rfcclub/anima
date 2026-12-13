@@ -20,13 +20,13 @@ The head for the working directory's project is also injected **only** when the 
 
 ## Output budget
 
-One invocation spends at most `ORIENTATION_BUDGET_CHARS` (1200 characters) on orientation, split evenly across the projects named. A project whose share would leave no room for a body (`ORIENTATION_MIN_ENTRY_CHARS`) is **deferred whole** — it is not cut to a stub, it is not marked delivered, and it stays eligible on a later turn.
+One invocation spends at most `ORIENTATION_BUDGET_CHARS` (1200 characters) on orientation. Heads are packed whole in mention order: a head is emitted only if its complete text still fits the budget left, so a delivered head always carries its source line, its live-state boundary and its caveat. A head that does not fit is **deferred whole** — it is never cut into a partial introduction, it is not marked delivered, and it stays eligible on a later turn.
 
 ## Deduplication and retries
 
 Orientation uses the same seen-state contract as recall (`docs/recall-session-dedup.md`): 500 recent hashes, two-day expiry, fail-open on state errors, only emitted items marked seen. In addition:
 
-- the seen key covers the head's **content**, so a changed head is injected again;
+- the seen key is a stable, namespaced key over the head's canonical content (`orientation:v1:<project>:<sha256>`), not the rendered text, so the same head is not repeated merely because a later turn gives it a different budget share or freshness caveat, while changed content is injected again;
 - a head excluded by the sensitive-terms guard, the relevance filter or the final budget is **not** marked delivered and remains eligible;
 - with no `session_id` the hook cannot de-duplicate, injects at most once per invocation, and writes no state.
 
@@ -36,11 +36,11 @@ Set `IDENTITY_HOOK_ORIENTATION=0` to disable orientation injection. Nothing else
 
 The heads are regenerated from the projects' own docs and approved plans; they are not one-off writing. `bun scripts/claude/orientation-freshness.ts` compares each head's recorded date against the last commit date of exactly the repository paths that head declares it was written from (`checks` in `scripts/claude/orientation.ts`), in a local checkout. The orca head, for instance, was written from anima's `openspec/changes`, not from an orca README, so that is what its freshness follows:
 
-- `stale` — the source changed after the recorded date; the command warns and `--check` exits 1;
-- `unverified` — no checkout was found, or the source has no readable date;
+- `stale` — the newest of the declared paths changed after the recorded date; the command warns and `--check` exits 1;
+- `unverified` — no checkout was found, or a declared path has no readable date;
 - `current`.
 
-The check reads local files only and calls no network service. A stale report is the signal to read the repo and rewrite the head; the check never edits a head itself.
+The same resolver feeds the production hook (`observedFreshness`), so a head whose local source is detected stale is injected marked `STALE` rather than left `unknown`; an unavailable source still fails open as not re-checked. The check reads local files only and calls no network service. A stale report is the signal to read the repo and rewrite the head; the check never edits a head itself.
 
 ## Limits
 
