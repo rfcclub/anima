@@ -414,13 +414,18 @@ export class WorkOrderQueue {
     return row !== null;
   }
 
-  /** When the latest finished resolve-review order for this pull request finished, or null if none has. */
-  latestDoneResolveReviewAt(target: { repo: string; prNumber: number }): string | null {
-    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return null;
+  /**
+   * The resolve-review attempts on this pull request that are over: orders that finished, and continuation chains
+   * that ran out. `latestAt` is when the last of them ended.
+   */
+  resolveReviewRounds(target: { repo: string; prNumber: number }): { count: number; latestAt: string | null } {
+    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return { count: 0, latestAt: null };
     const row = this.db.query(
-      "SELECT MAX(done_at) AS at FROM work_orders WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND state = 'done'",
-    ).get(target.repo, target.prNumber) as { at: string | null } | null;
-    return row?.at ?? null;
+      `SELECT COUNT(*) AS count, MAX(COALESCE(done_at, updated_at)) AS at FROM work_orders
+       WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ?
+         AND (state = 'done' OR (state = 'dropped' AND handoff_note LIKE 'dropped: handoff depth cap%'))`,
+    ).get(target.repo, target.prNumber) as { count: number; at: string | null };
+    return { count: row.count, latestAt: row.at };
   }
 
   list(filter: ListWorkOrdersFilter = {}): WorkOrder[] {

@@ -81,6 +81,40 @@ describe("a new review round after a finished order", () => {
   });
 });
 
+describe("a pull request never gets more than two finished rounds", () => {
+  const later = (n: number) => `2026-03-01T1${2 + n}:00:00Z`;
+
+  test("a reviewer asking again on every head is blocked after the second order", async () => {
+    await finishFirstOrder();
+    gh.feedback.set(5, fb(NEW, { newestFeedbackAt: later(1) }));
+    await scan();
+    const second = queue.pullAndClaim("finn")!;
+    expect(queue.complete(second.orderId, "finn", { prNumber: 5, prHead: OLD }).ok).toBe(true);
+    gh.prs = [pr(OLD)];
+    gh.feedback.set(5, fb(OLD, { newestFeedbackAt: later(3), reviewRound: 3 }));
+    const res = await scan();
+    expect(res.created).toEqual([]);
+    expect(res.blocked.map((b) => b.prNumber)).toEqual([5]);
+  });
+
+  test("a conflicting pull request whose orders run out of continuations is not enqueued for ever", async () => {
+    gh.prs = [pr(OLD)];
+    let made = 0;
+    for (let i = 0; i < 4; i++) {
+      gh.prs = [pr(String(i).repeat(40))];
+      gh.feedback.set(5, fb(String(i).repeat(40), { changeRequests: 0, conflicting: true }));
+      const res = await scan();
+      if (res.created.length === 0) break;
+      made += 1;
+      const claimed = queue.pullAndClaim("finn")!;
+      expect(queue.handoff(claimed.orderId, "finn", "no progress", { maxDepth: 1 }).ok).toBe(true);
+      const child = queue.pullAndClaim("finn")!;
+      expect(queue.handoff(child.orderId, "finn", "no progress", { maxDepth: 1 })).toMatchObject({ ok: false, reason: "depth-cap-reached" });
+    }
+    expect(made).toBe(2);
+  });
+});
+
 test("a resolve-review order is not done while the pull request conflicts with its base", async () => {
   const verify = createOrderDoneVerifier({
     listOpenPrs: async () => [],
