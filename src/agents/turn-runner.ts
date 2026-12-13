@@ -57,8 +57,10 @@ export class TurnRunner {
   async *run(context: TurnContext): AsyncGenerator<TurnEvent> {
     const messages = [...context.messages];
     const mcpToolNames = new Set(context.mcpManager?.getTools().map((tool) => tool.name) ?? []);
+    const activateSkillOffered = context.tools.some((tool) => tool.name === ACTIVATE_SKILL_TOOL_NAME);
     const emit = (event: TurnEvent): TurnEvent => { context.onEvent?.(event); return event; };
     const surface = context.surface;
+    const toolsDisabled = surface?.kind === "stream" && Boolean(surface.disableTools);
     const talk = surface?.kind === "talk";
     let lastResponse: ProviderResponse | undefined;
     try {
@@ -95,7 +97,7 @@ export class TurnRunner {
           if (context.signal?.aborted) break;
           yield emit({ type: "tool-call", call, iteration });
           if (context.signal?.aborted) break;
-          if (context.skillSession && call.name === ACTIVATE_SKILL_TOOL_NAME) {
+          if (context.skillSession && !toolsDisabled && activateSkillOffered && call.name === ACTIVATE_SKILL_TOOL_NAME) {
             const outcome = await executeActivateSkillTool(context.skillSession, call.arguments);
             yield emit({ type: "tool-result", call, result: outcome.text, iteration, blocked: false });
             messages.push({ role: "tool", tool_call_id: call.id, content: outcome.text });

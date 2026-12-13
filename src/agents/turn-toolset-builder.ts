@@ -31,11 +31,13 @@ export async function buildTurnToolset(
     throw error;
   }
 
+  const allowedTools = options.agent.config.policy.allowedTools;
   const tools: Array<ProviderToolDefinition | ProviderTool> = options.disableTools
     ? []
-    : buildToolDefinitions(options.agent.config.policy.allowedTools ?? []);
+    : buildToolDefinitions(allowedTools ?? []);
   const mcpTools = mcpManager?.getTools() ?? [];
-  const skillTools = !options.disableTools && skillSession && skillSession.getCatalog().length > 0
+  const toolsExplicitlyEmpty = Array.isArray(allowedTools) && allowedTools.length === 0;
+  const skillTools = !options.disableTools && !toolsExplicitlyEmpty && skillSession && skillSession.getCatalog().length > 0
     ? [ACTIVATE_SKILL_DEFINITION]
     : [];
   return { mcpManager, tools: [...tools, ...mcpTools, ...skillTools] };

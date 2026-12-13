@@ -109,7 +109,7 @@ function checkOptionalStringArray(name: string, value: unknown): string[] | unde
   return [...value];
 }
 
-function checkSkillsConfig(value: unknown): SkillsConfig | undefined {
+export function checkSkillsConfig(value: unknown): SkillsConfig | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new RangeError("work skills must be an object");

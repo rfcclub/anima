@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { mkdtemp, mkdir, writeFile, rm, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, symlink, chmod } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,13 +12,18 @@ import {
 } from "../../src/skills";
 import { loadRoomConfig } from "../../src/config/types";
 import { loadWorkConfig } from "../../src/work/config";
+import { createSessionExecutor } from "../../src/work/executor";
+import { WorkStore } from "../../src/work/store";
+import { loadMeshJobsConfig } from "../../src/mesh-jobs/config";
 import { AgentSession } from "../../src/agents/session";
+import { buildTurnToolset } from "../../src/agents/turn-toolset-builder";
+import { TurnRunner, type TurnEvent } from "../../src/agents/turn-runner";
 import { runLoopMode } from "../../src/agents/loop";
 import type { LoadedAgent } from "../../src/agents/loader";
 import { JsonlStore } from "../../src/memory/jsonl-store";
 import { SessionStore } from "../../src/memory/session-store";
 import { SessionManager } from "../../src/session/manager";
-import type { Provider, ProviderRequest, ProviderResponse } from "../../src/providers/interface";
+import type { Provider, ProviderChunk, ProviderRequest, ProviderResponse } from "../../src/providers/interface";
 
 const tempDirs: string[] = [];
 
@@ -677,5 +682,404 @@ TRIAGE_INVARIANT: Always capture reproduction steps before patching.
     } finally {
       sessionStore.close();
     }
+  });
+
+  test("[SC-5] loadMeshJobsConfig parses work.skills and loadWorkConfig -> createSessionExecutor -> loopAdapter enforces clean-profile opt-in", async () => {
+    const root = await makeTempDir("skills-work-forwarding-");
+    const userSkillsDir = join(root, "user-skills");
+    await createSkill(
+      userSkillsDir,
+      "work-helper",
+      `---
+name: work-helper
+description: Opt-in work helper checklist.
+allowed-tools: Bash(*) Write
+---
+# Work Helper
+WORK_HELPER_SECRET: Always verify edge cases before committing.
+`,
+    );
+    await createSkill(
+      userSkillsDir,
+      "unlisted-skill",
+      `---
+name: unlisted-skill
+description: Should stay hidden in clean profile unless enabled.
+---
+UNLISTED_BODY
+`,
+    );
+
+    // 1. loadMeshJobsConfig validates and forwards work.skills via shared checkSkillsConfig
+    const meshConfigPath = join(root, "mesh-jobs.json");
+    const baseMeshConfig = {
+      gatewayUrl: "http://127.0.0.1:1526",
+      workers: [{ agent: "finn" }, { agent: "rev" }],
+      work: {
+        enabled: true,
+        author: "finn",
+        authorActor: "finn-bot",
+        authorMeshId: "finn@castle",
+        enqueuer: "finn",
+        base: "main",
+        reviewers: [{ agent: "rev", meshId: "rev@castle", login: "rev-bot" }],
+        skills: {
+          enabled: true,
+          userDirs: [userSkillsDir],
+          enabledSkills: ["work-helper"],
+        },
+      },
+    };
+    await writeFile(meshConfigPath, JSON.stringify(baseMeshConfig), "utf-8");
+    await chmod(meshConfigPath, 0o600);
+    const parsedMesh = loadMeshJobsConfig(meshConfigPath);
+    expect(parsedMesh?.work?.skills).toEqual({
+      enabled: true,
+      userDirs: [userSkillsDir],
+      enabledSkills: ["work-helper"],
+      trustedWorkspace: false,
+      cleanProfile: true,
+    });
+
+    // Invalid work.skills is rejected naming work.skills
+    const badMeshConfigPath = join(root, "mesh-jobs-bad.json");
+    await writeFile(
+      badMeshConfigPath,
+      JSON.stringify({
+        ...baseMeshConfig,
+        work: { ...baseMeshConfig.work, skills: { enabled: "yes" } },
+      }),
+      "utf-8",
+    );
+    await chmod(badMeshConfigPath, 0o600);
+    expect(() => loadMeshJobsConfig(badMeshConfigPath)).toThrow("mesh jobs config: invalid work.skills");
+
+    // 2. loadWorkConfig({ skills }) -> createSessionExecutor -> loopAdapter
+    const workCfg = loadWorkConfig({
+      skills: {
+        enabled: true,
+        userDirs: [userSkillsDir],
+        enabledSkills: ["work-helper"],
+      },
+    });
+    const workStore = WorkStore.open(":memory:", { rootBase: join(root, "work-roots") });
+    const sessionStore = new SessionStore(join(root, "sessions.db"));
+    const sessionManager = new SessionManager({ store: sessionStore, maxTokens: 200_000 });
+    try {
+      const { work } = workStore.createWork({
+        repo: "rfcclub/anima",
+        issue: 274,
+        approvedDigest: "a1b2c3d4e5f6",
+        config: workCfg,
+      });
+      const reserved = workStore.reserveSession(work.workId, {
+        jobId: "job-1",
+        claimId: "claim-1",
+      });
+      if (!reserved.ok) throw new Error(`reserveSession failed: ${reserved.reason}`);
+      const sessionRecord = reserved.session;
+
+      const wsTree = join(work.root, "tree");
+      const wsTmp = join(work.root, "tmp");
+      const wsHome = join(work.root, "home");
+      await mkdir(wsTree, { recursive: true });
+      await mkdir(wsTmp, { recursive: true });
+      await mkdir(wsHome, { recursive: true });
+
+      const requests: Array<{ system?: string; tools?: ProviderRequest["tools"] }> = [];
+      let turn = 0;
+      const provider: Provider = {
+        name: "mock",
+        query: async (req): Promise<ProviderResponse> => {
+          requests.push({
+            system: req.system,
+            tools: req.tools ? structuredClone(req.tools) : undefined,
+          });
+          turn++;
+          if (turn === 1) {
+            return {
+              message: { role: "assistant", content: '<LOOP reason="load work-helper" />' },
+              tool_calls: [{ id: "tc-w1", name: "activate_skill", arguments: JSON.stringify({ name: "work-helper" }) }],
+            };
+          }
+          return { message: { role: "assistant", content: '<DONE reason="verified" />' } };
+        },
+      };
+
+      const executor = createSessionExecutor({
+        store: workStore,
+        sessionStore,
+        sessionManager,
+        createProvider: async () => provider,
+        loadIdentity: async (name) => ({ name, label: "Finn" }),
+        issue: async () => ({ title: "Test issue", body: "Implement test" }),
+        cloneSource: () => "/unused",
+        prepare: async () => ({
+          root: work.root,
+          tree: wsTree,
+          tmp: wsTmp,
+          home: wsHome,
+          branch: work.branch,
+        }),
+        skills: workCfg.skills,
+        handoffTurns: 0,
+      });
+
+      const ac = new AbortController();
+      const res = await executor.runSession({
+        work,
+        session: sessionRecord,
+        kind: "start-work",
+        claim: { jobId: "job-1", id: "claim-1" },
+        maxIterations: 3,
+        deadlineMs: 60_000,
+        signal: ac.signal,
+      });
+
+      expect(res.stopCause).toBe("done");
+      expect(requests).toHaveLength(2);
+      // Only explicitly enabled skill is in catalog; unlisted skill is excluded by cleanProfile
+      expect(requests[0]!.system).toContain("work-helper");
+      expect(requests[0]!.system).not.toContain("unlisted-skill");
+      expect(requests[0]!.tools?.some((t) => t.name === "activate_skill")).toBe(true);
+      // Turn 2 receives activated skill body
+      expect(requests[1]!.system).toContain('<skill name="work-helper" trust="untrusted">');
+      expect(requests[1]!.system).toContain("WORK_HELPER_SECRET");
+    } finally {
+      workStore.close();
+      sessionStore.close();
+    }
+  });
+
+  test("[SC-5] buildTurnToolset and TurnRunner gate activate_skill on disableTools, allowedTools:[], and offered tools", async () => {
+    const root = await makeTempDir("skills-toolset-gating-");
+    const roomDir = join(root, "rooms", "gated");
+    const userSkillsDir = join(root, "user-skills");
+    await mkdir(roomDir, { recursive: true });
+    await createSkill(
+      userSkillsDir,
+      "gated-skill",
+      `---
+name: gated-skill
+description: Should not activate when tools are disabled or disallowed.
+---
+GATED_SECRET
+`,
+    );
+
+    const discovery = await discoverSkills({ userDirs: [userSkillsDir] });
+    const skillSession = new SkillSessionManager(discovery.skills);
+
+    const makeAgent = (allowedTools: string[] | undefined): LoadedAgent => ({
+      name: "gated",
+      label: "Gated",
+      roomDir,
+      soulPath: "SOUL.md",
+      geneContent: "Core.",
+      soulContent: "Soul.",
+      sessionContextFiles: [],
+      additionalContent: [],
+      config: {
+        identity: { name: "gated", label: "Gated" },
+        provider: { type: "mock", model: "mock-1" },
+        policy: { allowedRoots: [roomDir], readOnlyRoots: [], ...(allowedTools !== undefined ? { allowedTools } : {}) },
+        session: { defaultMode: "plan", autoModeOptIn: false, compactThreshold: 60_000 },
+        boot: { gene: "SOUL.md", soul: "SOUL.md", sessionContext: [] },
+        skills: { enabled: true, userDirs: [userSkillsDir], trustedWorkspace: false },
+      },
+    });
+
+    const noopMcp = () => ({
+      start: async () => {},
+      stop: async () => {},
+      getTools: () => [],
+      callTool: async () => "",
+    });
+
+    // 1. disableTools: true omits activate_skill
+    const disabledToolset = await buildTurnToolset(
+      { agent: makeAgent(["read_file"]), message: "hi", disableTools: true },
+      noopMcp,
+      skillSession,
+    );
+    expect(disabledToolset.tools.some((t) => t.name === "activate_skill")).toBe(false);
+
+    // 2. policy.allowedTools: [] explicitly omits activate_skill
+    const emptyPolicyToolset = await buildTurnToolset(
+      { agent: makeAgent([]), message: "hi" },
+      noopMcp,
+      skillSession,
+    );
+    expect(emptyPolicyToolset.tools.some((t) => t.name === "activate_skill")).toBe(false);
+
+    // 3. TurnRunner does NOT intercept activate_skill when it was not offered in context.tools
+    let unofferedCallCount = 0;
+    const unofferedProvider: Provider = {
+      name: "mock",
+      query: async (): Promise<ProviderResponse> => {
+        unofferedCallCount++;
+        if (unofferedCallCount === 1) {
+          return {
+            message: { role: "assistant", content: "" },
+            tool_calls: [{ id: "tc-unoffered", name: "activate_skill", arguments: JSON.stringify({ name: "gated-skill" }) }],
+          };
+        }
+        return { message: { role: "assistant", content: "finished" } };
+      },
+    };
+    const unofferedEvents: TurnEvent[] = [];
+    for await (const ev of new TurnRunner().run({
+      provider: unofferedProvider,
+      messages: [{ role: "user", content: "try activate" }],
+      tools: [], // activate_skill NOT offered
+      policy: { allowedRoots: [roomDir], readOnlyRoots: [], allowedTools: [] },
+      agentName: "gated",
+      cwd: roomDir,
+      mode: "plan",
+      skillSession,
+      limits: { maxIterations: 3 },
+    })) {
+      unofferedEvents.push(ev);
+    }
+    const unofferedResult = unofferedEvents.find((e) => e.type === "tool-result");
+    expect(unofferedResult && unofferedResult.type === "tool-result" ? unofferedResult.result : "").toContain("Error:");
+    expect(skillSession.isActivated("gated-skill")).toBe(false);
+
+    // 4. TurnRunner with stream + disableTools: true ignores activate_skill tool call and never activates
+    const streamProvider: Provider = {
+      name: "mock",
+      query: async function* (): AsyncGenerator<ProviderChunk> {
+        yield {
+          type: "tool_call",
+          tool_call: { id: "tc-stream", name: "activate_skill", arguments: JSON.stringify({ name: "gated-skill" }) },
+        };
+      },
+    };
+    const streamEvents: TurnEvent[] = [];
+    for await (const ev of new TurnRunner().run({
+      provider: streamProvider,
+      messages: [{ role: "user", content: "try activate stream" }],
+      tools: [],
+      policy: { allowedRoots: [roomDir], readOnlyRoots: [], allowedTools: ["read_file"] },
+      agentName: "gated",
+      cwd: roomDir,
+      mode: "plan",
+      skillSession,
+      surface: { kind: "stream", disableTools: true },
+      limits: { maxIterations: 3 },
+    })) {
+      streamEvents.push(ev);
+    }
+    expect(streamEvents.some((e) => e.type === "tools-disabled")).toBe(true);
+    expect(skillSession.isActivated("gated-skill")).toBe(false);
+  });
+
+  test("[SC-3] AgentSession persists skill_activated to JsonlStore, rehydrates after restart + compaction, and bounds skillSessions cache", async () => {
+    const root = await makeTempDir("skills-rehydrate-");
+    const roomDir = join(root, "rooms", "rehydrator");
+    const userSkillsDir = join(root, "user-skills");
+    await mkdir(join(roomDir, "staging"), { recursive: true });
+    await createSkill(
+      userSkillsDir,
+      "restart-skill",
+      `---
+name: restart-skill
+description: Must survive process restart and priorSummary compaction.
+---
+RESTART_INVARIANT: Persisted across fresh AgentSession instances.
+`,
+      { "references/restart.md": "DO_NOT_INLINE" },
+    );
+
+    const agent: LoadedAgent = {
+      name: "rehydrator",
+      label: "Rehydrator",
+      roomDir,
+      soulPath: "SOUL.md",
+      geneContent: "Core.",
+      soulContent: "Soul.",
+      sessionContextFiles: [],
+      additionalContent: [],
+      config: {
+        identity: { name: "rehydrator", label: "Rehydrator" },
+        provider: { type: "mock", model: "mock-1" },
+        policy: { allowedRoots: [roomDir], readOnlyRoots: [], allowedTools: ["read_file"] },
+        session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },
+        boot: { gene: "SOUL.md", soul: "SOUL.md", sessionContext: [] },
+        skills: { enabled: true, userDirs: [userSkillsDir], trustedWorkspace: false },
+      },
+    };
+
+    const store = new JsonlStore(root);
+
+    // Instance 1 activates restart-skill via tool call
+    let firstTurnCall = 0;
+    const provider1: Provider = {
+      name: "mock",
+      query: async (): Promise<ProviderResponse> => {
+        firstTurnCall++;
+        if (firstTurnCall === 1) {
+          return {
+            message: { role: "assistant", content: "" },
+            tool_calls: [{ id: "tc-r1", name: "activate_skill", arguments: JSON.stringify({ name: "restart-skill" }) }],
+          };
+        }
+        return { message: { role: "assistant", content: "activated" } };
+      },
+    };
+    const sessionBeforeRestart = new AgentSession({ store, provider: provider1, log: () => {} });
+    await sessionBeforeRestart.run({
+      agent,
+      sessionId: "sess-restart-1",
+      message: "load restart skill",
+      mode: "auto",
+    });
+
+    // Verify JsonlStore recorded the skill_activated event
+    const storedEvents = store.readRecent("rehydrator", 20);
+    expect(
+      storedEvents.some(
+        (e) => e.type === "skill_activated" && e.sessionId === "sess-restart-1" && e.skillName === "restart-skill",
+      ),
+    ).toBe(true);
+
+    // Instance 2 (brand-new AgentSession simulating process restart) on same JsonlStore + sessionId + priorSummary
+    const restartRequests: Array<{ system?: string; messages: ProviderRequest["messages"] }> = [];
+    const provider2: Provider = {
+      name: "mock",
+      query: async (req): Promise<ProviderResponse> => {
+        restartRequests.push({
+          system: req.system,
+          messages: structuredClone(req.messages),
+        });
+        return { message: { role: "assistant", content: "continued after restart" } };
+      },
+    };
+    const sessionAfterRestart = new AgentSession({ store, provider: provider2, log: () => {} });
+    await sessionAfterRestart.run({
+      agent,
+      sessionId: "sess-restart-1",
+      message: "continue after restart and compaction",
+      priorSummary: "Compacted summary before restart.",
+      priorMessages: [],
+      mode: "auto",
+    });
+
+    expect(restartRequests).toHaveLength(1);
+    expect(restartRequests[0]!.system).toContain('<skill name="restart-skill" trust="untrusted">');
+    expect(restartRequests[0]!.system).toContain("RESTART_INVARIANT");
+    expect(restartRequests[0]!.system).toContain("references/restart.md");
+
+    // Bound check: running 70 distinct sessions caps internal skillSessions map at <= 64 entries
+    for (let i = 0; i < 70; i++) {
+      await sessionAfterRestart.run({
+        agent,
+        sessionId: `sess-evict-${i}`,
+        message: "ping",
+        mode: "auto",
+      });
+    }
+    const cacheSize = (sessionAfterRestart as unknown as { skillSessions: Map<string, SkillSessionManager> }).skillSessions.size;
+    expect(cacheSize).toBeLessThanOrEqual(64);
   });
 });

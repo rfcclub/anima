@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { headlessAgent } from "../agents/headless";
 import { AgentLoader } from "../agents/loader";
 import { runLoopMode, type LoopHostTools } from "../agents/loop";
+import { resolveSkillSessionFromConfig } from "../agents/skill-tool";
 import { buildHeadlessPromptParts } from "../cartridge/headless-profile";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import { MeshJobsClient, MeshJobsOfflineError } from "../mesh-jobs/client";
@@ -303,6 +304,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     parentEnv: process.env,
     ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
     ...(config.codeMap ? { codeMap: config.codeMap } : {}),
+    ...(config.skills ? { skills: config.skills } : {}),
     ...(adapter ? { adapter: {
       kind: adapter.kind,
       run: async (input) => {
@@ -560,6 +562,15 @@ export async function createProductionOrderWorker(input: {
         repo: order.repo,
         profile: order.kind === "resolve-review" ? "revise" : "work",
       });
+      const resolvedSkills = await resolveSkillSessionFromConfig(config.skills, { cleanProfile: true });
+      if (resolvedSkills) {
+        for (const warning of resolvedSkills.warnings) {
+          log("info", "agent skill warning", { agent: agentName, orderId: order.orderId, ...warning });
+        }
+        for (const collision of resolvedSkills.collisions) {
+          log("info", "agent skill collision", { agent: agentName, orderId: order.orderId, ...collision });
+        }
+      }
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), wallMs);
       let conversationSessionId: string | undefined;
@@ -570,6 +581,7 @@ export async function createProductionOrderWorker(input: {
           signal: ac.signal,
           model: modelName,
           cleanWorkPrompt,
+          ...(resolvedSkills ? { skillSession: resolvedSkills.session } : {}),
           host: {
             workId: order.orderId,
             beginStep: ({ seq }) => `${order.orderId}:${seq}`,
