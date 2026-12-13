@@ -4,6 +4,8 @@ export interface UnresolvedThread {
   line: number | null;
   author: string;
   body: string;
+  /** The thread's last comments, used to tell new feedback from feedback an earlier order was already given. */
+  latest?: ReadonlyArray<{ author: string; createdAt: string }>;
 }
 
 const MAX_THREADS = 25;

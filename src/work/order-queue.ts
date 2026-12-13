@@ -414,16 +414,13 @@ export class WorkOrderQueue {
     return row !== null;
   }
 
-  /**
-   * True when a resolve-review order for this pull request already finished (done). The scanner uses it to
-   * stop handing the same pull request to a fresh order after an attempt that did not fix it.
-   */
-  hasDoneResolveReview(target: { repo: string; prNumber: number }): boolean {
-    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return false;
+  /** When the latest finished resolve-review order for this pull request finished, or null if none has. */
+  latestDoneResolveReviewAt(target: { repo: string; prNumber: number }): string | null {
+    if (typeof target.repo !== "string" || !REPO_RE.test(target.repo)) return null;
     const row = this.db.query(
-      "SELECT 1 FROM work_orders WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND state = 'done' LIMIT 1",
-    ).get(target.repo, target.prNumber);
-    return row !== null;
+      "SELECT MAX(done_at) AS at FROM work_orders WHERE kind = 'resolve-review' AND lower(repo) = lower(?) AND pr_number = ? AND state = 'done'",
+    ).get(target.repo, target.prNumber) as { at: string | null } | null;
+    return row?.at ?? null;
   }
 
   list(filter: ListWorkOrdersFilter = {}): WorkOrder[] {

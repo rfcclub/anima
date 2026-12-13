@@ -60,6 +60,8 @@ export interface PrFeedbackSummary {
    * covers a clean pull request and one whose mergeability is not computed yet: neither is a reason to act.
    */
   conflicting?: boolean;
+  /** When the newest change request or open-thread comment not written by the author was posted. */
+  newestFeedbackAt?: string;
   /** Deterministic counter distinguishing separate review rounds on the same head. */
   reviewRound: number;
 }
@@ -284,9 +286,11 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           continue;
         }
 
-        // An order is a working prompt. One that finished while the pull request is still being asked to change
-        // failed: flag it and stop, never a second order with a fresh allowance.
-        if (deps.queue.hasDoneResolveReview({ repo, prNumber: pr.number })) {
+        // An order is a working prompt. Once one finished, the feedback it was given never earns a second order: flag
+        // the pull request for a person. Feedback written afterwards, or a conflict with the base, is a new round.
+        // Without a timestamp the feedback counts as old.
+        const doneAt = deps.queue.latestDoneResolveReviewAt({ repo, prNumber: pr.number });
+        if (doneAt !== null && feedback.conflicting !== true && !(Date.parse(feedback.newestFeedbackAt ?? "") > Date.parse(doneAt))) {
           blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
           continue;
         }
