@@ -72,3 +72,15 @@ test("enforce mode reaches every legacy autonomous path as a fail-closed policy"
   expect(runner.deps.activation).toEqual({ mode: "enforce" });
   expect(dispatcher?.deps.activation).toEqual({ mode: "enforce" });
 });
+
+test("with castle decisions off no agent gets a tick runner, and the other dispatchers still start", () => {
+  const agent: AgentConfig = { name: "lena", reflectionEnabled: true };
+  scheduler = new ReflectionScheduler();
+  scheduler.start([agent], AgentSession, roomsDir, { castleDecisions: false });
+
+  const internals = scheduler as unknown as { runners: Map<string, unknown>; expeditionDispatcher: unknown; pulseAnimaTimer: unknown };
+  expect(internals.runners.size).toBe(0);
+  expect(internals.expeditionDispatcher).toBeInstanceOf(ExpeditionDispatcher);
+  expect(internals.pulseAnimaTimer).not.toBeNull();
+  expect(scheduler.knock("lena", "hello")).toBe(false);
+});
