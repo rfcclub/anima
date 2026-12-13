@@ -16,6 +16,41 @@ import { HANDOFF_MAX_CHARS } from "./work-order";
 export type WorkOrderKind = "implement" | "resolve-review" | "review";
 export type WorkOrderState = "open" | "claimed" | "done" | "dropped";
 
+/**
+ * Orders are consumed in two independent lanes (#935). The lane is a pure function of the kind, so it needs no
+ * stored column: the work lane executes `implement` and `resolve-review` orders, the review lane executes `review`.
+ */
+export type WorkOrderLane = "work" | "review";
+
+const LANE_KINDS: Readonly<Record<WorkOrderLane, readonly WorkOrderKind[]>> = {
+  work: ["implement", "resolve-review"],
+  review: ["review"],
+};
+
+/** The lane that consumes orders of `kind`. */
+export function laneOfKind(kind: WorkOrderKind): WorkOrderLane {
+  return kind === "review" ? "review" : "work";
+}
+
+/** The order kinds a worker of `lane` may pull. Throws a RangeError for an unknown lane. */
+export function kindsOfLane(lane: WorkOrderLane): readonly WorkOrderKind[] {
+  const kinds = LANE_KINDS[assertLane(lane)];
+  return [...kinds];
+}
+
+/** Fail closed: an unknown lane is refused, never treated as "all lanes". */
+function assertLane(lane: unknown): WorkOrderLane {
+  if (lane !== "work" && lane !== "review") {
+    throw new RangeError(`invalid work order lane: ${String(lane)}`);
+  }
+  return lane;
+}
+
+function laneKindsSql(lane: WorkOrderLane): { sql: string; params: string[] } {
+  const kinds = LANE_KINDS[lane];
+  return { sql: `kind IN (${kinds.map(() => "?").join(", ")})`, params: [...kinds] };
+}
+
 /** Default maximum handoff chain length before an unfinished order stops churning (#917). */
 export const DEFAULT_MAX_HANDOFF_DEPTH = 5;
 
@@ -59,7 +94,7 @@ export interface EnqueueWorkOrderResult {
 
 export type ClaimWorkOrderResult =
   | { ok: true; order: WorkOrder }
-  | { ok: false; reason: "not-found" | "not-open" | "assigned-to-other"; order?: WorkOrder };
+  | { ok: false; reason: "not-found" | "not-open" | "assigned-to-other" | "wrong-lane"; order?: WorkOrder };
 
 export type CompleteWorkOrderResult =
   | { ok: true; order: WorkOrder }
@@ -81,7 +116,15 @@ export interface ListWorkOrdersFilter {
   assignee?: string | null;
   state?: WorkOrderState | WorkOrderState[];
   kind?: WorkOrderKind;
+  /** Restrict to the kinds consumed by one lane (#935). */
+  lane?: WorkOrderLane;
   repo?: string;
+}
+
+export interface WorkOrderLaneStats {
+  total: number;
+  counts: Record<WorkOrderState, number>;
+  oldestActiveAt: string | null;
 }
 
 export interface WorkOrderStats {
@@ -90,6 +133,8 @@ export interface WorkOrderStats {
   reclaimsTotal: number;
   maxHandoffDepth: number;
   oldestActiveAt: string | null;
+  /** The same state counts split by lane; the two lanes sum to the totals above (#935). */
+  lanes: Record<WorkOrderLane, WorkOrderLaneStats>;
 }
 
 const VALID_KINDS = new Set<WorkOrderKind>(["implement", "resolve-review", "review"]);
@@ -394,6 +439,11 @@ export class WorkOrderQueue {
       clauses.push("kind = ?");
       params.push(filter.kind);
     }
+    if (filter.lane !== undefined) {
+      const lane = laneKindsSql(assertLane(filter.lane));
+      clauses.push(lane.sql);
+      params.push(...lane.params);
+    }
     if (filter.repo !== undefined) {
       clauses.push("lower(repo) = lower(?)");
       params.push(filter.repo);
@@ -427,12 +477,19 @@ export class WorkOrderQueue {
     }).immediate();
   }
 
-  /** Atomically claim one specific open order if unassigned or assigned to `agent`. */
-  claim(orderId: string, agent: string): ClaimWorkOrderResult {
+  /**
+   * Atomically claim one specific open order if unassigned or assigned to `agent`. When `lane` is given, an order of
+   * another lane is refused with `wrong-lane` and left untouched; without a lane the explicit id is trusted.
+   */
+  claim(orderId: string, agent: string, lane?: WorkOrderLane): ClaimWorkOrderResult {
     const claimant = normalizeRequiredAgent(agent);
+    const wantedLane = lane === undefined ? undefined : assertLane(lane);
     return this.db.transaction((): ClaimWorkOrderResult => {
       const existing = this.get(orderId);
       if (!existing) return { ok: false, reason: "not-found" };
+      if (wantedLane !== undefined && laneOfKind(existing.kind) !== wantedLane) {
+        return { ok: false, reason: "wrong-lane", order: existing };
+      }
       if (existing.state !== "open") return { ok: false, reason: "not-open", order: existing };
       if (existing.assignee !== null && existing.assignee.toLowerCase() !== claimant.toLowerCase()) {
         return { ok: false, reason: "assigned-to-other", order: existing };
@@ -457,15 +514,17 @@ export class WorkOrderQueue {
   /**
    * Atomically claim the next open order pullable by `agent`, preferring orders already
    * assigned to `agent` over unassigned (`assignee IS NULL`) orders, then by
-   * `priority DESC, created_at ASC, rowid ASC`.
+   * `priority DESC, created_at ASC, rowid ASC`. Only orders whose kind belongs to `lane` are considered; the lane
+   * defaults to `work` so a caller that names no lane can never be handed a review order (#935).
    */
-  pullAndClaim(agent: string): WorkOrder | null {
+  pullAndClaim(agent: string, lane: WorkOrderLane = "work"): WorkOrder | null {
     const claimant = normalizeRequiredAgent(agent);
+    const kinds = laneKindsSql(assertLane(lane));
     return this.db.transaction((): WorkOrder | null => {
       const candidate = this.db
         .query(
           `SELECT * FROM work_orders
-           WHERE state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?))
+           WHERE state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?)) AND ${kinds.sql}
            ORDER BY
              CASE WHEN lower(assignee) = lower(?) THEN 0 ELSE 1 END ASC,
              priority DESC,
@@ -473,7 +532,7 @@ export class WorkOrderQueue {
              rowid ASC
            LIMIT 1`,
         )
-        .get(claimant, claimant) as Row | null;
+        .get(claimant, ...kinds.params, claimant) as Row | null;
       if (!candidate) return null;
       const orderId = candidate.order_id as string;
       const pullTs = this.stamp();
@@ -739,6 +798,24 @@ export class WorkOrderQueue {
     const oldest = this.db
       .query("SELECT MIN(created_at) AS ts FROM work_orders WHERE state IN ('open', 'claimed')")
       .get() as { ts: string | null } | null;
+    const lanes: Record<WorkOrderLane, WorkOrderLaneStats> = {
+      work: { total: 0, counts: { open: 0, claimed: 0, done: 0, dropped: 0 }, oldestActiveAt: null },
+      review: { total: 0, counts: { open: 0, claimed: 0, done: 0, dropped: 0 }, oldestActiveAt: null },
+    };
+    const kindRows = this.db
+      .query(
+        "SELECT kind, state, COUNT(*) AS n, MIN(CASE WHEN state IN ('open', 'claimed') THEN created_at END) AS oldest FROM work_orders GROUP BY kind, state",
+      )
+      .all() as Array<{ kind: WorkOrderKind; state: WorkOrderState; n: number; oldest: string | null }>;
+    for (const r of kindRows) {
+      if (!VALID_KINDS.has(r.kind) || !(r.state in lanes.work.counts)) continue;
+      const laneStats = lanes[laneOfKind(r.kind)];
+      laneStats.counts[r.state] += r.n;
+      laneStats.total += r.n;
+      if (r.oldest !== null && (laneStats.oldestActiveAt === null || r.oldest < laneStats.oldestActiveAt)) {
+        laneStats.oldestActiveAt = r.oldest;
+      }
+    }
     const depthRow = this.db
       .query(
         `WITH RECURSIVE active_chain(order_id, parent_order_id, depth, path) AS (
@@ -761,6 +838,7 @@ export class WorkOrderQueue {
       reclaimsTotal,
       maxHandoffDepth: depthRow?.max_depth ?? 0,
       oldestActiveAt: oldest?.ts ?? null,
+      lanes,
     };
   }
 }
