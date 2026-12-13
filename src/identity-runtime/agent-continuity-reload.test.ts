@@ -74,7 +74,7 @@ function serveJoins(agentId: string) {
   const reloader = new AgentSourceReloader<LoadedAgent, ReturnType<typeof createAnimaProjectionCompiler>>({
     load: async (previous) => {
       const agent = await loader.load(agentId, { reuseFrom: previous });
-      return { agent, sourceFiles: agent.sourceFiles ?? [] };
+      return { agent, sourceFiles: agent.sourceFiles ?? [], stamps: agent.sourceStamps };
     },
     compilerFor: (agent) => createAnimaProjectionCompiler({ agent, cartridgeRegistry, cartridgeLoader: new CartridgeLoader() }),
   });
@@ -120,7 +120,7 @@ test("join does not re-read unchanged sources", async () => {
     load: async (previous) => {
       loads.push("load");
       const agent = await loader.load("cleo", { reuseFrom: previous });
-      return { agent, sourceFiles: agent.sourceFiles ?? [] };
+      return { agent, sourceFiles: agent.sourceFiles ?? [], stamps: agent.sourceStamps };
     },
     compilerFor: (agent) => agent,
   });
@@ -151,4 +151,63 @@ test("one agent's reload leaves another agent's projection untouched", async () 
   expect(danaAfter.prompt).toContain("dana soul");
   expect(danaAfter.prompt).not.toContain("cleo soul");
   expect(danaAfter.prompt).toBe(danaBefore.prompt);
+});
+
+test("a substrate map added later makes the projection stale", async () => {
+  // The room only has the lower-priority source map, in the agent source tree.
+  const sourceDir = join(root, "familia");
+  await mkdir(join(sourceDir, "cleo"), { recursive: true });
+  await writeFile(join(sourceDir, "cleo", "substrate.map.yaml"), `version: 1
+agent_id: cleo
+substrate_type: files
+root: ${join(roomsDir, "cleo")}
+scopes:
+  identity_core:
+    description: identity core
+    required: true
+    sources:
+      - type: paths
+        paths: ["SOUL.md"]
+        trust: high
+        weight: 1.0
+`, "utf-8");
+  await writeRoom("cleo", "cleo soul\n", "cleo instructions\n");
+  const roomMap = join(roomsDir, "cleo", "substrate.map.yaml");
+  await rm(roomMap);
+
+  const loader = new AgentLoader({ roomsDir, agentSourceDir: sourceDir, log: () => {} });
+  let loads = 0;
+  const reloader = new AgentSourceReloader<LoadedAgent, LoadedAgent>({
+    load: async (previous) => {
+      loads++;
+      const agent = await loader.load("cleo", { reuseFrom: previous });
+      return { agent, sourceFiles: agent.sourceFiles ?? [], stamps: agent.sourceStamps };
+    },
+    compilerFor: (agent) => agent,
+  });
+
+  const first = await reloader.current();
+  // A candidate that does not exist yet is still tracked, so its appearance is noticed.
+  expect(first.sourceFiles).toContain(roomMap);
+  expect(first.stamps?.[roomMap]).toBeUndefined();
+
+  await writeFile(roomMap, `version: 1
+agent_id: cleo
+substrate_type: files
+root: ${join(roomsDir, "cleo")}
+scopes:
+  identity_core:
+    description: identity core
+    required: true
+    sources:
+      - type: paths
+        paths: ["SOUL.md"]
+        trust: high
+        weight: 1.0
+`, "utf-8");
+  await edit(roomMap, await Bun.file(roomMap).text());
+
+  const second = await reloader.current();
+  expect(loads).toBe(2);
+  expect(second.stamps?.[roomMap]).toBeDefined();
 });

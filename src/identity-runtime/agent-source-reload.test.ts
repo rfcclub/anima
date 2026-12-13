@@ -129,6 +129,37 @@ test("a failed reload keeps the last good projection instead of failing the join
   expect(log.some((line) => line.startsWith("warn:"))).toBe(true);
 });
 
+test("an edit during the load is still detected: stamps describe what was read", async () => {
+  const { boot } = workspace();
+  const log: string[] = [];
+  let loads = 0;
+  const reloader = new AgentSourceReloader<{ contents: string }, { contents: string }>({
+    load: async () => {
+      loads++;
+      // Stamp before reading, exactly like the real loader does.
+      const stamps = stampSources([boot]);
+      const contents = await Bun.file(boot).text();
+      if (loads === 1) {
+        // The operator saves the file while the load is still running: the projection holds
+        // the old text but a post-read stamp would describe the new one.
+        await Bun.sleep(50);
+        edit(boot, "edited during load\n");
+        await Bun.sleep(10);
+      }
+      return { agent: { contents }, sourceFiles: [boot], stamps };
+    },
+    compilerFor: (agent) => ({ contents: agent.contents }),
+    log: (level, message) => log.push(`${level}:${message}`),
+  });
+
+  const first = await reloader.current();
+  expect(first.compiler.contents).toBe("old soul\n");
+
+  const second = await reloader.current();
+  expect(second.compiler.contents).toBe("edited during load\n");
+  expect(loads).toBe(2);
+});
+
 test("changedSources reports touched, added and removed paths", () => {
   const a = join(tmpdir(), "a.md");
   const b = join(tmpdir(), "b.md");

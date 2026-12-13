@@ -22,6 +22,7 @@ import { loadInvariants, type InvariantsFile } from "../evaluation/invariants";
 import { CartridgeRegistry } from "../cartridge/registry";
 import { CARTRIDGE_CATEGORIES } from "../cartridge/loader";
 import { handoffPath, withHandoffContext } from "../session/handoff";
+import { stampOf, stampSources, type SourceStamp } from "./source-stamps";
 import { MappedFilesystemAdapter } from "../substrate/mapped-filesystem-adapter";
 import { DefaultSubstrateViewLayer } from "../substrate/default-view-layer";
 import type { SubstrateAdapter, SubstrateViewLayer } from "../substrate/substrate-adapter";
@@ -76,6 +77,12 @@ export interface LoadedAgent {
    * tell whether the projection it compiles is stale (rfcclub/anima#829).
    */
   sourceFiles?: string[];
+  /**
+   * Stamps of `sourceFiles` taken *before* they were read, so they describe the content this
+   * load actually saw. Stamping after the read would hide an edit made during the load
+   * (rfcclub/anima#829).
+   */
+  sourceStamps?: Record<string, SourceStamp | undefined>;
 }
 
 export interface ReloadIdentityOptions {
@@ -173,11 +180,19 @@ export class AgentLoader {
       throw new RoomNotFoundError(name);
     }
 
+    // Stamped before the read: a stamp taken afterwards would describe a file that was
+    // edited while it was being read (rfcclub/anima#829).
+    const configStamp = stampOf(configPath);
     const config = await this.readConfig(name, configPath);
     await this.validateCartridgeReferences(config, name);
     // Recorded for a long-lived holder of this agent: a changed stamp means the compiled
-    // projection is stale (rfcclub/anima#829).
+    // projection is stale (rfcclub/anima#829). Every candidate path is stamped before any of
+    // them is read, because the load below reads all of them.
     const sourceFiles = this.sourceFilesFor(name, roomDir, configPath, config);
+    const sourceStamps: Record<string, SourceStamp | undefined> = {
+      ...stampSources(sourceFiles.filter((path) => path !== configPath)),
+      [configPath]: configStamp,
+    };
     const geneContent = await this.readBootFile(name, roomDir, config.boot.gene);
     const soulContent = config.boot.soul
       ? await this.readBootFile(name, roomDir, config.boot.soul)
@@ -223,6 +238,7 @@ export class AgentLoader {
         sessionStore: previous.sessionStore,
         ...(await this.loadSubstrate(name, roomDir)),
         sourceFiles,
+        sourceStamps,
       };
     }
 
@@ -278,12 +294,14 @@ export class AgentLoader {
       substrateAdapter,
       substrateViewLayer,
       sourceFiles,
+      sourceStamps,
     };
   }
 
   /**
-   * Every file a load read identity material from, in a stable order. The handoff file is
-   * included even when absent: a handoff written later also makes the projection stale.
+   * Every file a load reads identity material from, in a stable order. Paths that do not exist
+   * yet are included: a handoff or a higher-priority substrate map written later also makes the
+   * projection stale, so the reloader has to see it appear (rfcclub/anima#829).
    */
   private sourceFilesFor(name: string, roomDir: string, configPath: string, config: RoomConfig): string[] {
     const bootPaths = [
@@ -297,7 +315,7 @@ export class AgentLoader {
       expandHomePath(config.boot.gene, roomDir),
       ...bootPaths.map((path) => expandHomePath(path, roomDir)),
       handoffPath(roomDir),
-      ...this.substrateMapCandidates(name, roomDir).filter((path) => existsSync(path)),
+      ...this.substrateMapCandidates(name, roomDir),
     ];
     return [...new Set(files)];
   }

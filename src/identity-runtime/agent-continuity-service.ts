@@ -45,11 +45,11 @@ export async function createAgentContinuityService(
   // that snapshot ignored every later edit until the whole server restarted. The reloader re-stats
   // the sources on each join and re-reads them only when one changed, for this agent alone.
   const sources = new AgentSourceReloader({
-    initial: { agent, sourceFiles: agent.sourceFiles ?? [] },
+    initial: { agent, sourceFiles: agent.sourceFiles ?? [], stamps: agent.sourceStamps },
     load: async (previous) => {
       const reloaded = await new AgentLoader({ roomsDir: options.roomsDir })
         .load(options.agentId, { reuseFrom: previous });
-      return { agent: reloaded, sourceFiles: reloaded.sourceFiles ?? [] };
+      return { agent: reloaded, sourceFiles: reloaded.sourceFiles ?? [], stamps: reloaded.sourceStamps };
     },
     compilerFor: (loaded) => createAnimaProjectionCompiler({
       agent: loaded,

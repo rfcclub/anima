@@ -1,5 +1,5 @@
-import { statSync } from "node:fs";
 import { basename } from "node:path";
+import { changedSources, stampSources, type SourceStamp } from "../agents/source-stamps";
 
 /**
  * Cheap identity-source freshness check for a served agent projection
@@ -12,37 +12,24 @@ import { basename } from "node:path";
  * when a reload fails (an editor's half-written file must not break a join).
  */
 
-export interface SourceStamp {
-  mtimeMs: number;
-  size: number;
-}
-
-/** Stat each source path; a path that cannot be inspected stamps as undefined. */
-export function stampSources(paths: readonly string[]): Record<string, SourceStamp | undefined> {
-  const stamps: Record<string, SourceStamp | undefined> = {};
-  for (const path of paths) stamps[path] = stampOf(path);
-  return stamps;
-}
-
-/** Every path whose stamp differs, including paths that appeared or disappeared. */
-export function changedSources(
-  before: Record<string, SourceStamp | undefined>,
-  after: Record<string, SourceStamp | undefined>,
-): string[] {
-  const paths = new Set([...Object.keys(before), ...Object.keys(after)]);
-  const changed: string[] = [];
-  for (const path of paths) {
-    const left = before[path];
-    const right = after[path];
-    if (left?.mtimeMs !== right?.mtimeMs || left?.size !== right?.size) changed.push(path);
-  }
-  return changed;
-}
+export {
+  changedSources,
+  stampOf,
+  stampSources,
+  type SourceStamp,
+} from "../agents/source-stamps";
 
 export interface LoadedSources<TAgent> {
   agent: TAgent;
   /** Every file the agent load read, so the next compile can tell whether it is stale. */
   sourceFiles: readonly string[];
+  /**
+   * Stamps taken before the source files were read. When the loader provides these, the
+   * reloader keeps them instead of re-stamping after the read: a stamp taken afterwards
+   * would describe an edit that the loaded projection never saw, so the stale content
+   * would be served until the file changed again (rfcclub/anima#829).
+   */
+  stamps?: Record<string, SourceStamp | undefined>;
 }
 
 export interface AgentProjection<TAgent, TCompiler> extends LoadedSources<TAgent> {
@@ -77,7 +64,7 @@ export class AgentSourceReloader<TAgent, TCompiler> {
     return this.serialized(async () => {
       if (!this.state) {
         const loaded = await this.options.load();
-        this.state = { projection: this.compose(loaded), stamps: stampSources(loaded.sourceFiles) };
+        this.state = this.remember(loaded);
         return this.state.projection;
       }
       const changed = changedSources(this.state.stamps, stampSources(this.state.projection.sourceFiles));
@@ -94,20 +81,42 @@ export class AgentSourceReloader<TAgent, TCompiler> {
         });
         return this.state.projection;
       }
-      this.state = { projection: this.compose(loaded), stamps: stampSources(loaded.sourceFiles) };
+      this.state = this.remember(loaded);
       this.logReload(changed);
       return this.state.projection;
     });
   }
 
   private adopt(loaded: LoadedSources<TAgent>): void {
-    this.state = { projection: this.compose(loaded), stamps: stampSources(loaded.sourceFiles) };
+    // An initial agent was loaded before this reloader existed, so its stamps cannot be taken
+    // any more. Without loader-supplied stamps, treat them as stale: one extra read on the first
+    // join is cheaper than serving text the load never saw (rfcclub/anima#829).
+    this.state = {
+      projection: this.compose(loaded),
+      stamps: loaded.stamps ?? {},
+    };
+  }
+
+  /**
+   * Store a freshly loaded projection together with the stamps that describe what it read.
+   * Loader-supplied stamps were taken before the read and are used as-is; only a loader that
+   * reports none is stamped here.
+   */
+  private remember(loaded: LoadedSources<TAgent>): {
+    projection: AgentProjection<TAgent, TCompiler>;
+    stamps: Record<string, SourceStamp | undefined>;
+  } {
+    return {
+      projection: this.compose(loaded),
+      stamps: loaded.stamps ?? stampSources(loaded.sourceFiles),
+    };
   }
 
   private compose(loaded: LoadedSources<TAgent>): AgentProjection<TAgent, TCompiler> {
     return {
       agent: loaded.agent,
       sourceFiles: loaded.sourceFiles,
+      ...(loaded.stamps ? { stamps: loaded.stamps } : {}),
       compiler: this.options.compilerFor(loaded.agent),
     };
   }
@@ -121,14 +130,5 @@ export class AgentSourceReloader<TAgent, TCompiler> {
     const run = this.tail.then(fn, fn);
     this.tail = run.catch(() => undefined);
     return run;
-  }
-}
-
-function stampOf(path: string): SourceStamp | undefined {
-  try {
-    const stat = statSync(path);
-    return stat.isFile() ? { mtimeMs: stat.mtimeMs, size: stat.size } : undefined;
-  } catch {
-    return undefined;
   }
 }
