@@ -1,216 +1,167 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  consumeBanner,
-  emptyState,
-  loadState,
   parseRetainFailures,
-  recoverOnce,
-  retainSession,
-  saveState,
-  takeBanner,
-  type RecoveryState,
+  projectFromTranscript,
+  reportDiagnostics,
+  type ReportDeps,
 } from "./hindsight-session-recovery";
 
-const dirs: string[] = [];
-function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "hindsight-recovery-"));
-  dirs.push(dir);
-  return dir;
-}
-afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
+/** The plugin's row shape: `event`, `session_id` and a `ts` in epoch milliseconds. */
+const pluginRow = (sessionId: string, ts: number, extra: Record<string, unknown> = {}) =>
+  `${JSON.stringify({ event: "retain_failed", session_id: sessionId, ts, error: "ECONNREFUSED", ...extra })}\n`;
 
-const diagnostic = (sessionId: string, at: number) =>
-  `${JSON.stringify({ event: "retain_failed", session_id: sessionId, timestamp: new Date(at).toISOString(), error: "ECONNREFUSED" })}\n`;
-
-/** Records what a run did so the tests can assert on side effects, not only on state. */
-function harness(transcripts: Record<string, string>) {
-  const retained: Array<{ sessionId: string; transcript: string }> = [];
-  const lines: string[] = [];
+function deps(diagnostics: string, transcripts: Record<string, string> = {}): ReportDeps {
   return {
-    retained,
-    lines,
-    deps: {
-      readTranscript: (sessionId: string) => transcripts[sessionId],
-      retain: async (sessionId: string, transcript: string) => {
-        retained.push({ sessionId, transcript });
-      },
-      report: (line: string) => lines.push(line),
-    },
+    readDiagnostics: () => diagnostics,
+    readTranscript: (sessionId: string) => transcripts[sessionId],
   };
 }
 
-test("HR-1: a session that failed while the server was down is retained once, and a second run changes nothing", async () => {
-  const h = harness({ "session-a": "user: hi\nassistant: hello\n" });
-  const failures = parseRetainFailures(diagnostic("session-a", 1_000));
-
-  const first = await recoverOnce(emptyState(), failures, h.deps, { apply: true, now: 2_000 });
-  expect(h.retained).toEqual([{ sessionId: "session-a", transcript: "user: hi\nassistant: hello\n" }]);
-  expect(h.lines).toEqual(["hindsight recovery: retained session session-a"]);
-
-  // Same diagnostics re-read after recovery: nothing is replayed.
-  const second = await recoverOnce(first, parseRetainFailures(diagnostic("session-a", 1_000)), h.deps, { apply: true, now: 3_000 });
-  expect(h.retained.length).toBe(1);
-  expect(h.lines.length).toBe(1);
-  expect(second.outcomes["session-a"]).toBe("retained");
+test("HR-1: a failed session is reported with its failure time and surviving transcript, and nothing is sent", () => {
+  const lines = reportDiagnostics(deps(pluginRow("session-a", 1_700_000_000_000), { "session-a": "user: hi\n" }));
+  expect(lines).toEqual([
+    "hindsight diagnostic: 2023-11-14T22:13:20.000Z session-a: project unknown (not guessed from the working directory); transcript present (9 chars): not replayed by this script",
+    "hindsight diagnostic: 1 failed write-back across 1 session; nothing was sent",
+  ]);
 });
 
-test("HR-2: a failed session whose transcript is gone is reported unrecoverable and never retried", async () => {
-  const h = harness({});
-  const failures = parseRetainFailures(diagnostic("session-gone", 1_000));
-
-  const first = await recoverOnce(emptyState(), failures, h.deps, { apply: true, now: 2_000 });
-  expect(h.retained).toEqual([]);
-  expect(h.lines).toEqual(["hindsight recovery: session session-gone cannot be recovered (transcript gone)"]);
-  expect(first.outcomes["session-gone"]).toBe("unrecoverable");
-
-  await recoverOnce(first, parseRetainFailures(diagnostic("session-gone", 1_000)), h.deps, { apply: true, now: 3_000 });
-  expect(h.lines.length).toBe(1);
+test("HR-2: the plugin's `ts` timestamp field is recognized", () => {
+  const report = parseRetainFailures(pluginRow("session-a", 1_700_000_000_000));
+  expect(report.problems).toEqual([]);
+  expect(report.failures).toEqual([{ sessionId: "session-a", at: 1_700_000_000_000, project: undefined }]);
 });
 
-test("HR-3: no failures means no output", async () => {
-  const h = harness({ "session-a": "turns\n" });
-  const state = await recoverOnce(emptyState(), parseRetainFailures(""), h.deps, { apply: true, now: 2_000 });
-  expect(h.lines).toEqual([]);
-  expect(state.banner).toBeUndefined();
+test("HR-3: a row with no timestamp is kept and reported as such, not dropped", () => {
+  const report = parseRetainFailures(`${JSON.stringify({ event: "retain_failed", session_id: "session-a" })}\n`);
+  expect(report.problems).toEqual([]);
+  expect(report.failures).toEqual([{ sessionId: "session-a", at: undefined, project: undefined }]);
+
+  const lines = reportDiagnostics(deps(`${JSON.stringify({ event: "retain_failed", session_id: "session-a" })}\n`));
+  expect(lines[0]).toContain("no timestamp session-a");
 });
 
-test("HR-4: a retain that fails again is reported and left for the next run", async () => {
-  const lines: string[] = [];
-  const deps = {
-    readTranscript: () => "turns\n",
-    retain: async () => {
-      throw new Error("still down");
-    },
-    report: (line: string) => lines.push(line),
-  };
-  const state = await recoverOnce(emptyState(), parseRetainFailures(diagnostic("session-a", 1_000)), deps, { apply: true, now: 2_000 });
-  expect(lines).toEqual(["hindsight recovery: retain failed for session session-a: still down"]);
-  expect(state.outcomes["session-a"]).toBeUndefined();
+test("HR-4: an unparseable timestamp is reported as a problem instead of becoming the epoch", () => {
+  const report = parseRetainFailures(pluginRow("session-a", 1_700_000_000_000, { ts: "not-a-date" }));
+  expect(report.problems).toEqual([`diagnostics line 1: unusable timestamp "not-a-date" for session session-a`]);
+  expect(report.failures).toEqual([{ sessionId: "session-a", at: undefined, project: undefined }]);
 });
 
-test("HR-5: outages are announced once, in the banner of the next session", async () => {
-  const h = harness({ "session-a": "turns\n", "session-b": "turns\n" });
-  const failures = parseRetainFailures(diagnostic("session-a", 1_000) + diagnostic("session-b", 1_500));
-  const state = await recoverOnce(emptyState(), failures, h.deps, { apply: true, now: 2_000 });
-  expect(state.banner).toBe("hindsight: 2 session write-back failures to recover");
-
-  const taken = takeBanner(state);
-  expect(taken.banner).toBe("hindsight: 2 session write-back failures to recover");
-  expect(takeBanner(taken.state).banner).toBeUndefined();
+test("HR-5: every failure instance of the same session is listed, so a later failure is not settled by an earlier one", () => {
+  const diagnostics = pluginRow("session-a", 1_700_000_000_000) + pluginRow("session-a", 1_700_000_001_000);
+  const lines = reportDiagnostics(deps(diagnostics, { "session-a": "turns\n" }));
+  expect(lines.filter((line) => line.includes("session-a"))).toEqual([
+    expect.stringContaining("2023-11-14T22:13:20.000Z session-a"),
+    expect.stringContaining("2023-11-14T22:13:21.000Z session-a"),
+  ]);
+  expect(lines.at(-1)).toBe("hindsight diagnostic: 2 failed write-backs across 1 session; nothing was sent");
 });
 
-test("HR-6: a dry run reports what it would do without retaining or saving an outcome", async () => {
-  const h = harness({ "session-a": "turns\n" });
-  const state = await recoverOnce(emptyState(), parseRetainFailures(diagnostic("session-a", 1_000)), h.deps, { apply: false, now: 2_000 });
-  expect(h.retained).toEqual([]);
-  expect(h.lines).toEqual(["hindsight recovery: would retain session session-a"]);
-  expect(state.outcomes).toEqual({});
+test("HR-6: failures sharing a timestamp are all listed", () => {
+  const diagnostics = pluginRow("session-a", 1_700_000_000_000) + pluginRow("session-b", 1_700_000_000_000);
+  const lines = reportDiagnostics(deps(diagnostics, { "session-a": "a\n", "session-b": "b\n" }));
+  expect(lines.filter((line) => line.includes("2023-11-14T22:13:20.000Z")).length).toBe(2);
 });
 
-test("HR-7: only failures newer than the last run are considered, and unparseable lines are skipped", async () => {
-  const text = `${diagnostic("old", 1_000)}not json\n${JSON.stringify({ event: "other", session_id: "ignored" })}\n${diagnostic("new", 5_000)}`;
-  const failures = parseRetainFailures(text);
-  expect(failures.map((f) => f.sessionId)).toEqual(["old", "new"]);
-
-  const h = harness({ old: "a\n", new: "b\n" });
-  const prior: RecoveryState = { version: 1, lastRunAt: 2_000, outcomes: {} };
-  await recoverOnce(prior, failures, h.deps, { apply: true, now: 6_000 });
-  expect(h.retained.map((r) => r.sessionId)).toEqual(["new"]);
+test("HR-7: the originating project comes from the diagnostic row, so the bank is the session's own", () => {
+  const diagnostics = pluginRow("session-a", 1_700_000_000_000, { cwd: "/work/orca" }) + pluginRow("session-b", 1_700_000_000_000, { project: "anima" });
+  const lines = reportDiagnostics(deps(diagnostics, { "session-a": "a\n", "session-b": "b\n" }));
+  expect(lines[0]).toContain("session-a: bank coding-agent::orca");
+  expect(lines[1]).toContain("session-b: bank coding-agent::anima");
 });
 
-test("HR-8: state round-trips through disk and a corrupt file reads as empty", () => {
-  const path = join(tempDir(), "state.json");
-  const state: RecoveryState = { version: 1, lastRunAt: 5, outcomes: { "session-a": "retained" }, banner: "b" };
-  saveState(path, state);
-  expect(loadState(path)).toEqual(state);
-
-  writeFileSync(path, "{not json");
-  expect(loadState(path)).toEqual(emptyState());
+test("HR-8: a row without a project falls back to the transcript's cwd, and stays unknown when neither has one", () => {
+  const diagnostics = pluginRow("session-a", 1_700_000_000_000) + pluginRow("session-b", 1_700_000_000_000);
+  const lines = reportDiagnostics(
+    deps(diagnostics, {
+      "session-a": `${JSON.stringify({ type: "assistant", cwd: "/work/orca/" })}\n`,
+      "session-b": "user: no metadata here\n",
+    }),
+  );
+  expect(lines[0]).toContain("session-a: bank coding-agent::orca");
+  expect(lines[1]).toContain("session-b: project unknown (not guessed from the working directory)");
 });
 
-test("HR-9: the retain is a POST to the bank documents endpoint with an idempotent document id", async () => {
-  let seen: { url: string; init: RequestInit } | undefined;
-  const fetchFn = (async (url: string, init: RequestInit) => {
-    seen = { url, init };
-    return new Response("{}", { status: 200 });
-  }) as unknown as typeof fetch;
-
-  await retainSession({ apiUrl: "http://hs.test:8891/", apiToken: "tok", bank: "coding-agent::proj", fetchFn }, "session-a", "turns\n");
-
-  expect(seen!.url).toBe("http://hs.test:8891/v1/default/banks/coding-agent%3A%3Aproj/documents");
-  expect(seen!.init.method).toBe("POST");
-  expect((seen!.init.headers as Record<string, string>).Authorization).toBe("Bearer tok");
-  const body = JSON.parse(String(seen!.init.body));
-  expect(body.document_id).toBe("conversation:session-a");
-  expect(body.content).toBe("turns\n");
+test("HR-9: a session whose transcript is gone is reported as unrecoverable rather than replayed", () => {
+  const lines = reportDiagnostics(deps(pluginRow("session-gone", 1_700_000_000_000)));
+  expect(lines[0]).toContain("session-gone: project unknown");
+  expect(lines[0]).toContain("transcript gone: nothing left to retry");
 });
 
-test("HR-10: a non-2xx retain throws so the caller can retry it next run", async () => {
-  const fetchFn = (async () => new Response("nope", { status: 503 })) as unknown as typeof fetch;
-  await expect(retainSession({ apiUrl: "http://hs.test", bank: "b", fetchFn }, "s", "t")).rejects.toThrow("503");
+test("HR-10: nothing is sent, whatever the diagnostics say", () => {
+  // The report deps carry no retain/send callback at all: the shape makes a replay impossible.
+  const reportDeps = deps(pluginRow("session-a", 1_700_000_000_000), { "session-a": "turns\n" });
+  expect(Object.keys(reportDeps).sort()).toEqual(["readDiagnostics", "readTranscript"]);
 });
 
-test("HR-11: a replayed attention run does not lose the transcript text on disk", async () => {
-  // A saved state holds session ids and outcomes only: never transcript content.
-  const path = join(tempDir(), "state.json");
-  saveState(path, { version: 1, lastRunAt: 1, outcomes: { "session-a": "retained" } });
-  expect(readFileSync(path, "utf8")).not.toContain("user:");
+test("HR-11: no retain_failed events means one quiet line, not silence about the file", () => {
+  expect(reportDiagnostics(deps(""))).toEqual(["hindsight diagnostic: no retain_failed events"]);
+  expect(reportDiagnostics(deps(`${JSON.stringify({ event: "other" })}\n`))).toEqual([
+    "hindsight diagnostic: no retain_failed events",
+  ]);
 });
 
-test("HR-12: a retain that fails again is actually retried by the next run", async () => {
-  const lines: string[] = [];
-  const retained: string[] = [];
-  let down = true;
-  const deps = {
-    readTranscript: () => "turns\n",
-    retain: async (sessionId: string) => {
-      if (down) throw new Error("still down");
-      retained.push(sessionId);
-    },
-    report: (line: string) => lines.push(line),
-  };
-  const failures = () => parseRetainFailures(diagnostic("session-a", 1_000));
-
-  const first = await recoverOnce(emptyState(), failures(), deps, { apply: true, now: 2_000 });
-  expect(first.outcomes["session-a"]).toBeUndefined();
-
-  down = false;
-  const second = await recoverOnce(first, failures(), deps, { apply: true, now: 3_000 });
-  expect(retained).toEqual(["session-a"]);
-  expect(second.outcomes["session-a"]).toBe("retained");
+test("HR-12: a row that is not JSON, or a retain_failed with no usable session id, is reported loudly", () => {
+  const report = parseRetainFailures(`not json\n${JSON.stringify({ event: "retain_failed" })}\n../escape\n`);
+  expect(report.problems).toEqual([
+    "diagnostics line 1: not JSON, skipped",
+    "diagnostics line 2: a retain_failed row with no usable session id, skipped",
+    "diagnostics line 3: not JSON, skipped",
+  ]);
+  expect(report.failures).toEqual([]);
 });
 
-test("HR-13: a failing session does not stop later failures from being handled", async () => {
-  const lines: string[] = [];
-  const retained: string[] = [];
-  const deps = {
-    readTranscript: (sessionId: string) => (sessionId === "session-a" ? "a\n" : "b\n"),
-    retain: async (sessionId: string) => {
-      if (sessionId === "session-a") throw new Error("still down");
-      retained.push(sessionId);
-    },
-    report: (line: string) => lines.push(line),
-  };
-  const text = diagnostic("session-a", 1_000) + diagnostic("session-b", 2_000);
-  const first = await recoverOnce(emptyState(), parseRetainFailures(text), deps, { apply: true, now: 3_000 });
-  expect(retained).toEqual(["session-b"]);
-  expect(first.outcomes["session-b"]).toBe("retained");
-  // The failed one is still pending, so nothing settled past it is skipped later.
-  const second = await recoverOnce(first, parseRetainFailures(text), deps, { apply: true, now: 4_000 });
-  expect(second.outcomes["session-a"]).toBeUndefined();
-  expect(lines.filter((l) => l.includes("retain failed for session session-a")).length).toBe(2);
+test("HR-13: timestamps in seconds, numeric strings and ISO strings all normalize to epoch milliseconds", () => {
+  const text =
+    pluginRow("seconds", 1_700_000_000) +
+    `${JSON.stringify({ event: "retain_failed", session_id: "numeric-string", ts: "1700000000000" })}\n` +
+    `${JSON.stringify({ event: "retain_failed", session_id: "iso", ts: "2023-11-14T22:13:20.000Z" })}\n`;
+  const report = parseRetainFailures(text);
+  expect(report.problems).toEqual([]);
+  expect(report.failures.map((failure) => failure.at)).toEqual([1_700_000_000_000, 1_700_000_000_000, 1_700_000_000_000]);
 });
 
-test("HR-14: the banner is readable once from the saved state file", () => {
-  const path = join(tempDir(), "state.json");
-  saveState(path, { version: 1, lastRunAt: 1, outcomes: {}, banner: "hindsight: 1 session write-back failure to recover" });
-  expect(consumeBanner(path)).toBe("hindsight: 1 session write-back failure to recover");
-  expect(consumeBanner(path)).toBeUndefined();
-  expect(loadState(path).banner).toBeUndefined();
-  expect(loadState(path).lastRunAt).toBe(1);
+test("HR-14: projectFromTranscript reads a cwd from any JSON transcript row", () => {
+  expect(projectFromTranscript("user: hi\n")).toBeUndefined();
+  expect(projectFromTranscript(`${JSON.stringify({ cwd: "/work/orca" })}\n`)).toBe("orca");
+  expect(projectFromTranscript(`{bad json}\n${JSON.stringify({ cwd: "/work/anima" })}\n`)).toBe("anima");
+});
+
+test("HR-15: the CLI prints the report for fixture files on disk", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hindsight-diagnostic-"));
+  try {
+    const diagnosticsPath = join(dir, "diagnostics.jsonl");
+    const transcriptsDir = join(dir, "transcripts");
+    writeFileSync(diagnosticsPath, pluginRow("session-a", 1_700_000_000_000, { cwd: "/work/orca" }));
+    writeFileSync(join(dir, "placeholder"), "");
+    Bun.spawnSync(["mkdir", "-p", transcriptsDir]);
+    writeFileSync(join(transcriptsDir, "session-a.jsonl"), "user: hi\n");
+
+    const child = Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, "hindsight-session-recovery.ts"), "--diagnostics", diagnosticsPath, "--transcripts", transcriptsDir],
+      { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", TMPDIR: process.env.TMPDIR ?? dir } },
+    );
+    const stdout = child.stdout.toString();
+    expect(child.exitCode).toBe(0);
+    expect(stdout).toContain("session-a: bank coding-agent::orca");
+    expect(stdout).toContain("1 failed write-back across 1 session; nothing was sent");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("HR-16: the CLI says so when the diagnostics file is missing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "hindsight-diagnostic-"));
+  try {
+    const child = Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, "hindsight-session-recovery.ts"), "--diagnostics", join(dir, "absent.jsonl")],
+      { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", TMPDIR: process.env.TMPDIR ?? dir } },
+    );
+    expect(child.exitCode).toBe(0);
+    expect(child.stdout.toString()).toContain("diagnostics file not found");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

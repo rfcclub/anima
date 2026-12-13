@@ -1,273 +1,203 @@
 #!/usr/bin/env bun
 /**
- * Local recovery for Hindsight session write-backs that failed while the server was down.
+ * Manual diagnostic for Hindsight session write-backs that failed while the server was down.
  *
- * The plugin is a third-party package, so it is not patched here. Instead this reads the
- * `retain_failed` diagnostics it leaves behind, replays the retain for every failed session
- * whose transcript still exists, and reports the rest loudly. Replay is idempotent: the
- * document id is `conversation:<session id>`, so a second run cannot duplicate a session.
+ * **Status: manual diagnostic, report only.** Run it yourself when you suspect sessions were
+ * lost during an outage. It reads the `retain_failed` diagnostics the third-party Hindsight
+ * coding-agent plugin leaves behind and lists every failed session with what is still on disk:
+ * the failure times, the project the failure belongs to, and whether its transcript survives.
  *
- * Usage: bun scripts/hindsight-session-recovery.ts [--apply]
- * Dry run by default: nothing is sent and no state is written without --apply.
+ * It deliberately does **not** recover anything:
+ *
+ * - Nothing invokes it at session start or on a schedule, and nothing displays its output, so a
+ *   result here is only what the operator reads.
+ * - Replaying a raw harness transcript under the plugin's live document id would send a body the
+ *   plugin's own formatter (and its operation-level retry identity) never produced. That code is
+ *   not in this repository, so this script cannot match it; a replay could overwrite good data.
+ * - The diagnostics and transcripts are global (`~/.hindsight/...`) while banks are per project
+ *   (`coding-agent::<project>`), so a replay must know the originating project. A row that does
+ *   not carry one is reported as unknown rather than guessed from the working directory.
+ *
+ * Usage: bun scripts/hindsight-session-recovery.ts [--diagnostics <path>] [--transcripts <dir>]
+ * Exit code 0 when the report was produced (failures or not), 2 when it could not be read.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, join } from "node:path";
 
-/** One `retain_failed` diagnostic the plugin wrote. */
+/** One `retain_failed` diagnostic the plugin wrote, with the timestamp it actually carried. */
 export interface RetainFailure {
   sessionId: string;
-  at: number;
+  /** Epoch milliseconds, or undefined when the row carried no usable timestamp. */
+  at: number | undefined;
+  /** The project the failure belongs to, when the row (or its transcript) says. */
+  project: string | undefined;
 }
 
-export interface RecoveryState {
-  version: 1;
-  /** Newest diagnostic timestamp already handled. A later run only looks past it. */
-  lastRunAt: number;
-  /** session id -> "retained" | "unrecoverable"; keeps a replay and its report single-shot. */
-  outcomes: Record<string, "retained" | "unrecoverable">;
-  /** Set when a failure was seen but the banner has not been shown yet. */
-  banner?: string;
+export interface DiagnosticsReport {
+  /** Parse problems that would otherwise hide a failure: unreadable rows, bad session ids. */
+  problems: string[];
+  failures: RetainFailure[];
 }
 
-export interface RecoverDeps {
-  /** The plugin's diagnostics, newest last. Missing file = no failures. */
+export interface ReportDeps {
+  /** The plugin's diagnostics. A missing file reads as empty. */
   readDiagnostics(): string;
   /** The session's transcript, or undefined when it is gone. */
   readTranscript(sessionId: string): string | undefined;
-  /** Replays one retain; idempotent on `conversation:<session id>`. */
-  retain(sessionId: string, transcript: string): Promise<void>;
-  /** Receives every line the step would print. */
-  report(line: string): void;
 }
 
 const EVENT_NAMES = new Set(["retain_failed", "retain-failed"]);
 const SESSION = /^[A-Za-z0-9._:-]{1,200}$/;
+const PROJECT = /^[A-Za-z0-9._-]{1,200}$/;
 
-export function emptyState(): RecoveryState {
-  return { version: 1, lastRunAt: 0, outcomes: {} };
+/** Epoch ms from a number (seconds or ms), a numeric string, or a parseable date string. */
+function readTimestamp(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw > 1e11 ? raw : raw * 1000;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      return Number.isFinite(numeric) ? (numeric > 1e11 ? numeric : numeric * 1000) : undefined;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
 }
 
-/** `retain_failed` events from the diagnostics, oldest first. Unparseable lines are skipped. */
-export function parseRetainFailures(text: string): RetainFailure[] {
-  const out: RetainFailure[] = [];
-  for (const line of text.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) continue;
+function readProject(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const name = basename(raw.trim().replace(/[/\\]+$/, ""));
+  return name && PROJECT.test(name) ? name : undefined;
+}
+
+/**
+ * Every failure the diagnostics contain, oldest first, plus a problem line for every row this
+ * script could not attribute. A timestamp-less failure is kept (not dropped) with `at: undefined`.
+ */
+export function parseRetainFailures(text: string): DiagnosticsReport {
+  const problems: string[] = [];
+  const failures: RetainFailure[] = [];
+  const lines = text.split("\n");
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!.trim();
+    if (!line) continue;
+    const where = `diagnostics line ${index + 1}`;
+    if (!line.startsWith("{")) {
+      problems.push(`${where}: not JSON, skipped`);
+      continue;
+    }
     let row: Record<string, unknown>;
     try {
-      row = JSON.parse(trimmed) as Record<string, unknown>;
+      row = JSON.parse(line) as Record<string, unknown>;
     } catch {
+      problems.push(`${where}: unparseable JSON, skipped`);
       continue;
     }
     const event = row.event ?? row.type ?? row.kind;
     if (typeof event !== "string" || !EVENT_NAMES.has(event)) continue;
     const sessionId = row.session_id ?? row.sessionId ?? row.session;
-    if (typeof sessionId !== "string" || !SESSION.test(sessionId)) continue;
-    const raw = row.timestamp ?? row.at ?? row.time;
-    const at = typeof raw === "number" ? raw : typeof raw === "string" ? Date.parse(raw) : NaN;
-    out.push({ sessionId, at: Number.isFinite(at) ? at : 0 });
-  }
-  return out.sort((a, b) => a.at - b.at);
-}
-
-export function loadState(path: string): RecoveryState {
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<RecoveryState>;
-    if (parsed.version !== 1 || !Number.isFinite(parsed.lastRunAt)) return emptyState();
-    const outcomes: RecoveryState["outcomes"] = {};
-    for (const [id, value] of Object.entries(parsed.outcomes ?? {})) {
-      if ((value === "retained" || value === "unrecoverable") && SESSION.test(id)) outcomes[id] = value;
+    if (typeof sessionId !== "string" || !SESSION.test(sessionId)) {
+      problems.push(`${where}: a retain_failed row with no usable session id, skipped`);
+      continue;
     }
-    const banner = typeof parsed.banner === "string" ? parsed.banner : undefined;
-    return { version: 1, lastRunAt: parsed.lastRunAt as number, outcomes, ...(banner ? { banner } : {}) };
-  } catch {
-    return emptyState();
+    // The plugin writes `ts`; the others are accepted in case a version differs.
+    const raw = row.ts ?? row.timestamp ?? row.at ?? row.time;
+    const at = readTimestamp(raw);
+    if (raw !== undefined && at === undefined) {
+      problems.push(`${where}: unusable timestamp ${JSON.stringify(raw)} for session ${sessionId}`);
+    }
+    const project = readProject(row.project) ?? readProject(row.project_name) ?? readProject(row.cwd);
+    failures.push({ sessionId, at, project });
   }
-}
-
-/** Atomic replace, mode 0600: the state names sessions but carries no transcript text. */
-export function saveState(path: string, state: RecoveryState): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, JSON.stringify(state), { mode: 0o600 });
-  renameSync(temporary, path);
-}
-
-/**
- * Handles every failure newer than the last run once. A retained session is reported and
- * remembered; a session whose transcript is gone is reported as unrecoverable and never
- * retried. Returns the state to persist; with `apply` false nothing is mutated but the report
- * still describes what a real run would do.
- */
-export async function recoverOnce(
-  state: RecoveryState,
-  failures: RetainFailure[],
-  deps: Pick<RecoverDeps, "readTranscript" | "retain" | "report">,
-  options: { apply: boolean; now: number },
-): Promise<RecoveryState> {
-  const next: RecoveryState = { version: 1, lastRunAt: state.lastRunAt, outcomes: { ...state.outcomes }, ...(state.banner ? { banner: state.banner } : {}) };
-  const pending = failures.filter((failure) => failure.at > state.lastRunAt);
-
-  // The watermark may only move over settled failures, and only from the oldest forward:
-  // advancing past one that is still unsettled would hide it from every later run, which
-  // is the silent drop this step exists to prevent.
-  let blocked = false;
-  const settle = (at: number) => {
-    if (!blocked) next.lastRunAt = Math.max(next.lastRunAt, at);
+  return {
+    problems,
+    failures: failures.sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity)),
   };
+}
 
-  for (const failure of pending) {
-    const { sessionId, at } = failure;
-    if (next.outcomes[sessionId]) {
-      settle(at);
-      continue;
-    }
-    const transcript = deps.readTranscript(sessionId);
-    if (transcript === undefined) {
-      deps.report(`hindsight recovery: session ${sessionId} cannot be recovered (transcript gone)`);
-      next.outcomes[sessionId] = "unrecoverable";
-      settle(at);
-      continue;
-    }
-    if (!options.apply) {
-      deps.report(`hindsight recovery: would retain session ${sessionId}`);
-      blocked = true;
-      continue;
-    }
+/** The project a transcript's own rows name, when they carry a cwd; undefined otherwise. */
+export function projectFromTranscript(transcript: string): string | undefined {
+  for (const line of transcript.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
     try {
-      await deps.retain(sessionId, transcript);
-      deps.report(`hindsight recovery: retained session ${sessionId}`);
-      next.outcomes[sessionId] = "retained";
-      settle(at);
-    } catch (err) {
-      // Reported, left without an outcome, and the watermark stays below it: the next run
-      // retries this session instead of forgetting it.
-      deps.report(`hindsight recovery: retain failed for session ${sessionId}: ${err instanceof Error ? err.message : String(err)}`);
-      blocked = true;
+      const row = JSON.parse(trimmed) as Record<string, unknown>;
+      const project = readProject(row.cwd) ?? readProject(row.project);
+      if (project) return project;
+    } catch {
+      // A transcript row we cannot read says nothing about the project.
     }
   }
-
-  if (pending.length > 0) {
-    // One banner per outage: it is cleared only when a session reads it.
-    next.banner = `hindsight: ${pending.length} session write-back failure${pending.length === 1 ? "" : "s"} to recover`;
-  }
-  return next;
+  return undefined;
 }
 
-/** The banner text a starting session should show, or undefined when there is nothing to say. */
-export function takeBanner(state: RecoveryState): { banner: string | undefined; state: RecoveryState } {
-  return { banner: state.banner, state: { ...state, banner: undefined } };
-}
+const stamp = (at: number | undefined): string => (at === undefined ? "no timestamp" : new Date(at).toISOString());
 
 /**
- * Reads the banner once from the saved state and clears it in the same write, so the outage
- * is announced to exactly one starting session. A missing or corrupt state says nothing.
+ * The whole report, one line per finding. Sessions that failed more than once are listed once per
+ * failure instance: an earlier failure does not settle a later one.
  */
-export function consumeBanner(path: string): string | undefined {
-  const state = loadState(path);
-  if (!state.banner) return undefined;
-  const { banner, ...rest } = state;
-  saveState(path, rest);
-  return banner;
+export function reportDiagnostics(deps: ReportDeps): string[] {
+  const text = deps.readDiagnostics();
+  const { problems, failures } = parseRetainFailures(text);
+  const lines = problems.map((problem) => `hindsight diagnostic: ${problem}`);
+  if (failures.length === 0) {
+    lines.push("hindsight diagnostic: no retain_failed events");
+    return lines;
+  }
+
+  for (const failure of failures) {
+    const transcript = deps.readTranscript(failure.sessionId);
+    const project = failure.project ?? (transcript === undefined ? undefined : projectFromTranscript(transcript));
+    const bank = project ? `coding-agent::${project}` : undefined;
+    const route = bank ? `bank ${bank}` : "project unknown (not guessed from the working directory)";
+    const kept =
+      transcript === undefined
+        ? "transcript gone: nothing left to retry"
+        : `transcript present (${transcript.length} chars): not replayed by this script`;
+    lines.push(`hindsight diagnostic: ${stamp(failure.at)} ${failure.sessionId}: ${route}; ${kept}`);
+  }
+
+  const sessions = new Set(failures.map((failure) => failure.sessionId));
+  lines.push(
+    `hindsight diagnostic: ${failures.length} failed write-back${failures.length === 1 ? "" : "s"} across ${sessions.size} session${sessions.size === 1 ? "" : "s"}; nothing was sent`,
+  );
+  return lines;
 }
 
-// ── Endpoint and defaults ────────────────────────────────────────────────────
+// ── CLI ──────────────────────────────────────────────────────────────────────
 
-const DEFAULT_CONFIG_PATH = join(homedir(), ".hindsight", "coding-agent.json");
-const DEFAULT_STATE_PATH = join(homedir(), ".anima", "hindsight-recovery.json");
 const DEFAULT_DIAGNOSTICS_PATH = join(homedir(), ".hindsight", "diagnostics.jsonl");
 const DEFAULT_TRANSCRIPTS_DIR = join(homedir(), ".hindsight", "transcripts");
 
-interface HindsightConfig {
-  apiUrl: string;
-  apiToken?: string;
-}
-
-function readConfig(path = DEFAULT_CONFIG_PATH): HindsightConfig | null {
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as { apiUrl?: unknown; apiToken?: unknown };
-    if (typeof parsed.apiUrl !== "string" || !parsed.apiUrl) return null;
-    return { apiUrl: parsed.apiUrl, apiToken: typeof parsed.apiToken === "string" ? parsed.apiToken : undefined };
-  } catch {
-    return null;
-  }
-}
-
-/** Same bank the recall leg uses: `coding-agent::<project>`. */
-function bankFor(project: string): string {
-  return Bun.env.HINDSIGHT_BANK ?? `coding-agent::${project}`;
-}
-
-/**
- * Replays one retain. The document id is `conversation:<session id>`, so replaying a session
- * that already went out replaces the same document instead of adding a second one.
- */
-export async function retainSession(
-  opts: { apiUrl: string; apiToken?: string; bank: string; fetchFn?: typeof fetch; timeoutMs?: number },
-  sessionId: string,
-  transcript: string,
-): Promise<void> {
-  const base = opts.apiUrl.replace(/\/+$/, "");
-  const url = `${base}/v1/default/banks/${encodeURIComponent(opts.bank)}/documents`;
-  const res = await (opts.fetchFn ?? fetch)(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(opts.apiToken ? { Authorization: `Bearer ${opts.apiToken}` } : {}),
-    },
-    body: JSON.stringify({ document_id: `conversation:${sessionId}`, content: transcript }),
-    signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000),
-  });
-  if (!res.ok) throw new Error(`retain failed (${res.status})`);
-}
-
-function projectName(cwd: string): string {
-  try {
-    const top = Bun.spawnSync(["git", "-C", cwd, "rev-parse", "--show-toplevel"], { stderr: "ignore" }).stdout.toString().trim();
-    return (top.split("/").pop() || cwd.split("/").pop() || "unknown").replace(/[^A-Za-z0-9._-]/g, "-");
-  } catch {
-    return (cwd.split("/").pop() || "unknown").replace(/[^A-Za-z0-9._-]/g, "-");
-  }
+function arg(name: string): string | undefined {
+  const i = Bun.argv.indexOf(`--${name}`);
+  return i >= 0 ? Bun.argv[i + 1] : undefined;
 }
 
 if (import.meta.main) {
-  const apply = Bun.argv.includes("--apply");
-  const statePath = Bun.env.HINDSIGHT_RECOVERY_STATE ?? DEFAULT_STATE_PATH;
-  const diagnosticsPath = Bun.env.HINDSIGHT_DIAGNOSTICS ?? DEFAULT_DIAGNOSTICS_PATH;
-  const transcriptsDir = Bun.env.HINDSIGHT_TRANSCRIPTS_DIR ?? DEFAULT_TRANSCRIPTS_DIR;
-  const config = readConfig();
+  const diagnosticsPath = arg("diagnostics") ?? Bun.env.HINDSIGHT_DIAGNOSTICS ?? DEFAULT_DIAGNOSTICS_PATH;
+  const transcriptsDir = arg("transcripts") ?? Bun.env.HINDSIGHT_TRANSCRIPTS_DIR ?? DEFAULT_TRANSCRIPTS_DIR;
 
-  const state = loadState(statePath);
-  const failures = existsSync(diagnosticsPath) ? parseRetainFailures(readFileSync(diagnosticsPath, "utf8")) : [];
-  const next = await recoverOnce(
-    state,
-    failures,
-    {
-      readTranscript: (sessionId) => {
-        const path = join(transcriptsDir, `${sessionId}.jsonl`);
-        return existsSync(path) ? readFileSync(path, "utf8") : undefined;
-      },
-      retain: async (sessionId, transcript) => {
-        if (!config) throw new Error("no Hindsight apiUrl configured");
-        await retainSession({ apiUrl: config.apiUrl, apiToken: config.apiToken, bank: bankFor(projectName(process.cwd())) }, sessionId, transcript);
-      },
-      report: (line) => {
-        if (apply) console.log(line);
-        else console.log(`[dry-run] ${line}`);
-      },
+  const deps: ReportDeps = {
+    readDiagnostics: () => (existsSync(diagnosticsPath) ? readFileSync(diagnosticsPath, "utf8") : ""),
+    readTranscript: (sessionId: string) => {
+      const path = join(transcriptsDir, `${sessionId}.jsonl`);
+      return existsSync(path) ? readFileSync(path, "utf8") : undefined;
     },
-    { apply, now: Date.now() },
-  );
+  };
 
-  if (apply) {
-    saveState(statePath, next);
-    if (next.banner) {
-      // Also leaves the banner where the next session's boot context can read it.
-      mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 });
-      appendFileSync(join(dirname(statePath), "hindsight-recovery.banner"), `${next.banner}\n`, { mode: 0o600 });
-    }
-  } else if (failures.length === 0) {
-    console.log("hindsight recovery: no failures");
+  if (!existsSync(diagnosticsPath)) {
+    console.log("hindsight diagnostic: diagnostics file not found");
+    process.exit(0);
+  }
+
+  try {
+    for (const line of reportDiagnostics(deps)) console.log(line);
+  } catch (error) {
+    console.error(`hindsight diagnostic: could not read diagnostics: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(2);
   }
 }
