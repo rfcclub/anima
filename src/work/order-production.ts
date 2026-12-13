@@ -1,0 +1,264 @@
+/**
+ * Host helpers and periodic worker loop wiring for the pull-based work order lane (#917).
+ *
+ * Bridges `runNextWorkOrder` with host git checkpoints, GitHub verification (via injected
+ * read adapters), bounded handoff prompt formatting, and non-overlapping worker ticks.
+ */
+
+import type { WorkOrder, WorkOrderQueue } from "./order-queue";
+import {
+  runNextWorkOrder,
+  type OrderCheckpointResult,
+  type OrderExecutionContext,
+  type RunNextWorkOrderDeps,
+} from "./order-runner";
+import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
+import type { OrderWorkspace } from "./order-workspace";
+import { HANDOFF_MAX_CHARS } from "./work-order";
+
+/** Default worker polling cadence (30 seconds) when `work.orderMode === "active"`. */
+export const ORDER_WORKER_TICK_MS = 30_000;
+
+export type OrderGitRunner = (
+  cwd: string,
+  home: string,
+  args: string[],
+) => { ok: boolean; out: string; err: string };
+
+const NEUTRAL_GIT = [
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.fsmonitor=false",
+  "-c", "protocol.ext.allow=never",
+];
+
+function defaultGitRunner(cwd: string, home: string, args: string[]): { ok: boolean; out: string; err: string } {
+  const proc = Bun.spawnSync(["git", ...NEUTRAL_GIT, ...args], {
+    cwd,
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: home,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_AUTHOR_NAME: "ANIMA Host Checkpoint",
+      GIT_AUTHOR_EMAIL: "host@anima.local",
+      GIT_COMMITTER_NAME: "ANIMA Host Checkpoint",
+      GIT_COMMITTER_EMAIL: "host@anima.local",
+    },
+  });
+  return {
+    ok: proc.exitCode === 0,
+    out: proc.stdout.toString().trim(),
+    err: proc.stderr.toString().trim(),
+  };
+}
+
+/**
+ * Commits dirty changes inside an order's worktree on an unfinished/limit stop so
+ * committed progress survives worktree cleanup and continuation handoffs.
+ */
+export function createOrderGitCheckpointCommit(
+  git: OrderGitRunner = defaultGitRunner,
+): NonNullable<RunNextWorkOrderDeps["checkpointCommit"]> {
+  return async ({ order, workspace }): Promise<OrderCheckpointResult> => {
+    const status = git(workspace.tree, workspace.home, ["status", "--porcelain"]);
+    if (!status.ok) {
+      throw new Error(`git status failed in ${order.orderId}: ${status.err || status.out}`);
+    }
+    const changedFiles = status.out
+      .split(/\r?\n/)
+      .map((line) => line.slice(3).trim())
+      .filter(Boolean);
+
+    if (changedFiles.length === 0) {
+      const head = git(workspace.tree, workspace.home, ["rev-parse", "--verify", "HEAD^{commit}"]);
+      return { committed: false, ...(head.ok ? { sha: head.out } : {}) };
+    }
+
+    const added = git(workspace.tree, workspace.home, ["add", "-A"]);
+    if (!added.ok) {
+      throw new Error(`git add failed in ${order.orderId}: ${added.err || added.out}`);
+    }
+    const committed = git(workspace.tree, workspace.home, [
+      "commit", "-m", `wip: checkpoint order ${order.orderId}`,
+    ]);
+    if (!committed.ok) {
+      throw new Error(`git commit failed in ${order.orderId}: ${committed.err || committed.out}`);
+    }
+    const head = git(workspace.tree, workspace.home, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    return {
+      committed: true,
+      ...(head.ok ? { sha: head.out } : {}),
+      changedFiles,
+    };
+  };
+}
+
+/**
+ * Verifies completion against GitHub state before marking an order `done`:
+ * - `implement`: confirms a matching open PR exists AND belongs to this order (author login,
+ *   workspace branch or referenced issue number). Never accepts an unrelated PR number.
+ * - `resolve-review`: confirms PR author (if mapped) and that the head moved beyond `order.prHead`.
+ */
+export function createOrderDoneVerifier(deps: {
+  listOpenPrs: (repo: string) => Promise<OpenPrCandidate[]>;
+  readPrFeedback: (repo: string, number: number) => Promise<PrFeedbackSummary>;
+  authorActorByAgent?: Readonly<Record<string, string>>;
+}): NonNullable<RunNextWorkOrderDeps["verifyDone"]> {
+  const expectedActorFor = (agent: string | null): string | null => {
+    if (!agent || !deps.authorActorByAgent) return null;
+    const direct = deps.authorActorByAgent[agent];
+    if (direct) return direct.toLowerCase();
+    const key = Object.keys(deps.authorActorByAgent).find((k) => k.toLowerCase() === agent.toLowerCase());
+    return key ? deps.authorActorByAgent[key]!.toLowerCase() : null;
+  };
+
+  return async ({ order, workspace, outcome }) => {
+    const expectedActor = expectedActorFor(order.assignee);
+    if (order.kind === "implement") {
+      const prs = await deps.listOpenPrs(order.repo);
+      const matchesTarget = (p: OpenPrCandidate): boolean => {
+        if (p.state !== "open" || p.merged) return false;
+        if (expectedActor && p.authorLogin.toLowerCase() !== expectedActor) return false;
+        const branchOk = Boolean(p.headRefName && p.headRefName === workspace.branch);
+        const issueOk = order.issue !== null && Boolean(p.closingIssues?.includes(order.issue));
+        return branchOk || issueOk;
+      };
+      const candidates = prs.filter(matchesTarget);
+      const match = outcome.prNumber !== undefined
+        ? candidates.find((p) => p.number === outcome.prNumber)
+        : outcome.prHead
+          ? candidates.find((p) => p.headSha.toLowerCase() === outcome.prHead!.toLowerCase()) ?? candidates[0]
+          : candidates[0];
+      if (!match) {
+        return {
+          ok: false,
+          reason: `no verified open PR matching ${order.repo}#${order.issue} on branch ${workspace.branch}`,
+        };
+      }
+      return { ok: true, prNumber: match.number, prHead: match.headSha };
+    }
+
+    if (order.kind === "resolve-review" && order.prNumber !== null) {
+      const fb = await deps.readPrFeedback(order.repo, order.prNumber);
+      if (fb.state !== "open" || fb.merged) {
+        return { ok: false, reason: `PR #${order.prNumber} is no longer open` };
+      }
+      if (expectedActor && fb.authorLogin.toLowerCase() !== expectedActor) {
+        return { ok: false, reason: `PR #${order.prNumber} author "${fb.authorLogin}" does not match order assignee` };
+      }
+      if (order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
+        return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
+      }
+      return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
+    }
+
+    return { ok: false, reason: `unsupported order kind ${order.kind} for verification` };
+  };
+}
+
+/** Formats an isolated order prompt treating issue body, feedback, and handoff note as untrusted data. */
+export function buildPullOrderPrompt(
+  order: WorkOrder,
+  context: OrderExecutionContext,
+  workspace: OrderWorkspace,
+): string {
+  const lines = [
+    `Order ${order.orderId} (${order.kind}) on ${order.repo}`,
+    `Workspace: ${workspace.tree} (branch ${workspace.branch})`,
+  ];
+  if (order.issue !== null) {
+    lines.push(`Target issue: #${order.issue}${context.title ? ` — ${context.title}` : ""}`);
+  }
+  if (order.prNumber !== null) {
+    lines.push(`Target PR: #${order.prNumber} (head ${order.prHead ?? "unknown"})`);
+  }
+  if (context.body?.trim()) {
+    lines.push("<issue>", context.body.trim(), "</issue>");
+  }
+  if (context.feedback?.trim()) {
+    lines.push("<review>", context.feedback.trim(), "</review>");
+  }
+  if (order.kind === "resolve-review") {
+    // The order exists because the pull request cannot merge as it stands: answering a review is only one cause.
+    lines.push(
+      "Goal: leave this pull request mergeable. Fix and resolve every unresolved review thread, and if it conflicts with the base branch, rebase or merge the base and resolve the conflict. Push the result as a new head.",
+    );
+  }
+  if (order.handoffNote && order.handoffNote.length <= HANDOFF_MAX_CHARS) {
+    const safe = JSON.stringify({ text: order.handoffNote, trust: "untrusted" })
+      .replace(/</g, "\\u003c")
+      .replace(/>/g, "\\u003e");
+    lines.push(`<handoff>${safe}</handoff>`);
+  }
+  return lines.join("\n");
+}
+
+export interface StartWorkOrderWorkerTickOptions {
+  queue: WorkOrderQueue;
+  agents: readonly string[];
+  workRootBase: string;
+  resolveRepoSource: (repo: string) => string;
+  baseBranch?: string;
+  maxHandoffDepth?: number;
+  intervalMs?: number;
+  runOnStart?: boolean;
+  resolveContext?: RunNextWorkOrderDeps["resolveContext"];
+  runSession: RunNextWorkOrderDeps["runSession"];
+  verifyDone?: RunNextWorkOrderDeps["verifyDone"];
+  checkpointCommit?: RunNextWorkOrderDeps["checkpointCommit"];
+  log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
+}
+
+/**
+ * Starts a non-overlapping worker poll loop for configured author agents and returns
+ * an async stop function awaiting any in-flight tick.
+ */
+export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOptions): () => Promise<void> {
+  const intervalMs = Math.max(100, options.intervalMs ?? ORDER_WORKER_TICK_MS);
+  const agents = options.agents.map((a) => a.trim()).filter(Boolean);
+  let inFlight: Promise<void> | null = null;
+  let stopped = false;
+
+  const runOnce = (): Promise<void> => {
+    if (inFlight || stopped || agents.length === 0) return inFlight ?? Promise.resolve();
+    const task = (async () => {
+      try {
+        for (const agent of agents) {
+          if (stopped) break;
+          await runNextWorkOrder({
+            agent,
+            queue: options.queue,
+            workRootBase: options.workRootBase,
+            resolveRepoSource: options.resolveRepoSource,
+            ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
+            ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
+            ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
+            runSession: options.runSession,
+            ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
+            ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
+            ...(options.log ? { log: options.log } : {}),
+          });
+        }
+      } catch (error) {
+        if (!stopped) {
+          options.log?.("error", "work order worker tick failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        inFlight = null;
+      }
+    })();
+    inFlight = task;
+    return task;
+  };
+
+  if (options.runOnStart) void runOnce();
+  const timer = setInterval(() => { void runOnce(); }, intervalMs);
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    if (inFlight) await inFlight;
+  };
+}

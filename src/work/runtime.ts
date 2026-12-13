@@ -69,6 +69,8 @@ export interface WorkRuntimeDeps {
   random?: () => number;
   /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label writes. */
   issueClaims?: IssueClaimPort;
+  /** When true (`orderMode === "active"`), skips legacy crash/checkpoint recovery (#917). */
+  skipLegacyRecovery?: boolean;
   log: ConsumerLog;
   now?: () => number;
 }
@@ -79,16 +81,20 @@ export interface WorkRuntime {
 }
 
 export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDeps): WorkRuntime {
-  // A process that died mid-session leaves it open. Charge it in full before anything new can start.
+  // Always settle any open crashed legacy sessions once on startup so stale `running` rows
+  // do not remain wedged across cutover (#917); only skip in-place limit-checkpoint adoption
+  // when pull-based orderMode is active.
   const recovered = deps.store.recoverOpenSessions();
   if (recovered.length > 0) deps.log("info", "work sessions left open by a restart were charged in full", { sessions: recovered.length });
   if (deps.treeRead) {
     const interrupted = recordInterruptedStops(deps.store);
     if (interrupted.length > 0) deps.log("info", "interrupted sessions recorded after a restart", { sessions: interrupted.length });
-    // A host that died between the checkpoint commit and its record left a moved tree: finish or refuse it now.
-    const reconciled = reconcileLimitCheckpoints(deps.store, deps.treeRead);
-    if (reconciled.adopted.length + reconciled.refused.length > 0) {
-      deps.log("info", "limit checkpoint adoption reconciled after a restart", reconciled);
+    if (!deps.skipLegacyRecovery) {
+      // A host that died between the checkpoint commit and its record left a moved tree: finish or refuse it now.
+      const reconciled = reconcileLimitCheckpoints(deps.store, deps.treeRead);
+      if (reconciled.adopted.length + reconciled.refused.length > 0) {
+        deps.log("info", "limit checkpoint adoption reconciled after a restart", reconciled);
+      }
     }
   }
 
@@ -159,6 +165,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       author: config.author,
       externalAdapter: config.externalAdapter,
       ...(config.provider && config.model ? { provider: config.provider, model: config.model } : {}),
+      ...(config.walker ? { walker: config.walker } : {}),
       ...(config.caps !== undefined ? { caps: config.caps } : {}),
       ...(config.budget !== undefined ? { budget: config.budget } : {}),
       ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),

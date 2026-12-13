@@ -951,15 +951,8 @@ export class Reconciler {
           current.prHead?.toLowerCase() !== pr.headSha.toLowerCase()) return;
       const checkpoint = checkRecoveryCheckpoint({ store, read }, current, null);
       if (!checkpoint.ok) {
-        // The same refusal on the same head is final until the tree or the head moves: report it once, not every poll.
-        const lastRefusal = store.listEvents(work.workId).filter((event) => event.kind === "re-arm-refused").at(-1)?.detail as
-          { head?: unknown, reason?: unknown } | undefined;
-        if (lastRefusal?.head !== pr.headSha || lastRefusal?.reason !== checkpoint.reason) {
-          this.log("info", "blocked work not re-armed: its tree fails the recovery checks", {
-            workId: work.workId, reason: checkpoint.reason,
-          });
-          store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
-        }
+        this.recordRearmRefusal(work.workId, pr.headSha, checkpoint.reason,
+          "blocked work not re-armed: its tree fails the recovery checks");
         return;
       }
       const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
@@ -1022,10 +1015,8 @@ export class Reconciler {
           current.blockedReason !== work.blockedReason || current.prHead?.toLowerCase() !== pr.headSha.toLowerCase()) return;
       const checkpoint = checkRecoveryCheckpoint({ store, read }, current, null);
       if (!checkpoint.ok) {
-        this.log("info", "limit block not lifted: its tree fails the recovery checks", {
-          workId: work.workId, reason: checkpoint.reason,
-        });
-        store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
+        this.recordRearmRefusal(work.workId, pr.headSha, checkpoint.reason,
+          "limit block not lifted: its tree fails the recovery checks");
         return;
       }
       const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
@@ -1036,6 +1027,21 @@ export class Reconciler {
     } finally {
       lock.release();
     }
+  }
+
+  /**
+   * Records that a re-arm or a limit-block lift was refused by the recovery checks, once per head and reason
+   * (rfcclub/anima#800). A refusal is final until someone cleans the tree or the pull request head moves, so the
+   * same triple carries no new information: appending it every poll grows the database without bound and hides real
+   * events in `work_events`. A new head or a new reason is new information and is recorded, with its log line.
+   */
+  private recordRearmRefusal(workId: string, head: string, reason: string, message: string): void {
+    const { store } = this.deps;
+    const lastRefusal = store.listEvents(workId).filter((event) => event.kind === "re-arm-refused").at(-1)?.detail as
+      { head?: unknown, reason?: unknown } | undefined;
+    if (lastRefusal?.head === head && lastRefusal?.reason === reason) return;
+    this.log("info", message, { workId, reason });
+    store.appendEvent(workId, "re-arm-refused", { head, reason });
   }
 
   private pinnedRearmSession(): PinnedMesh {

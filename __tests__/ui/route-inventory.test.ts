@@ -59,6 +59,18 @@ describe("route inventory — page routes serve the SPA shell (re-baselined for 
     expect(res.status).toBe(200);
   });
 
+  test("GET /agents serves the SPA shell", async () => {
+    const res = await handleUIRequest(new Request("http://localhost:3000/agents", { headers: { host: "localhost:3000" } }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+  });
+
+  test("GET /agents/aura serves the SPA shell", async () => {
+    const res = await handleUIRequest(new Request("http://localhost:3000/agents/aura", { headers: { host: "localhost:3000" } }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+  });
+
   test("GET /hall serves the SPA shell", async () => {
     const res = await handleUIRequest(new Request("http://localhost:3000/hall", { headers: { host: "localhost:3000" } }));
     expect(res.status).toBe(200);
