@@ -19,6 +19,7 @@ import {
   cleanupFinishedOrderWorktrees,
   orderWorktreeRoot,
   prepareOrderWorkspace,
+  saveOrderCommit,
   type CleanupWorktreesResult,
   type OrderWorkspace,
 } from "./order-workspace";
@@ -250,6 +251,14 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
           checkpointError = error instanceof Error ? error.message : String(error);
         }
       }
+      // The continuation order makes a repository of its own, so this one's commits have to reach the shared store.
+      const kept = saveOrderCommit({
+        sharedObjectStore: workspace.sharedObjectStore,
+        root: workspace.root,
+        home: workspace.home,
+        ref: `refs/heads/${workspace.branch}`,
+      });
+      if (!kept.ok) checkpointError = [checkpointError, `progress not kept: ${kept.err}`].filter(Boolean).join("; ");
       const reasonParts = [outcome.reason?.trim() || "session limit reached"];
       if (checkpointError) reasonParts.push(`checkpoint error: ${checkpointError}`);
       const note = buildOrderHandoffNote({

@@ -14,6 +14,11 @@ import {
 import { prepareOrderWorkspace } from "../../src/work/order-workspace";
 import { buildWorkRuntime } from "../../src/work/runtime";
 import { WorkStore } from "../../src/work/store";
+import { existsSync } from "node:fs";
+import { SANDBOX_BINARY } from "../../src/work/sandbox";
+
+// The host runs git on an order tree only inside the write sandbox, so these need it (macOS), like the executor tests.
+const hostTest = test.skipIf(!existsSync(SANDBOX_BINARY));
 
 let dir: string;
 let originDir: string;
@@ -91,7 +96,7 @@ describe("order-production & cutover config (#917)", () => {
     expect(() => loadMeshJobsConfig(cfgPath)).toThrow(/orderMode/);
   });
 
-  test("createOrderGitCheckpointCommit commits dirty changes cleanly and reports clean trees", async () => {
+  hostTest("createOrderGitCheckpointCommit commits dirty changes cleanly and reports clean trees", async () => {
     const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 15, assignee: "finn" }).order;
     const ws = prepareOrderWorkspace({
       workRootBase,
