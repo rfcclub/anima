@@ -197,6 +197,9 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
   };
 }
 
+/** `gh pr list` writes a GitHub App author as `app/<slug>`; the REST API and the configured actors use `<slug>[bot]`. */
+const restLogin = (login: string): string => (login.startsWith("app/") ? `${login.slice(4)}[bot]` : login);
+
 const BRANCH_ISSUE_RE = /^[a-z0-9][a-z0-9._-]*\/(\d+)(?:-|$)/i;
 const GH_LIST_LIMIT = 500;
 
@@ -365,7 +368,7 @@ export function ghOrderScannerGitHub(
           headSha: String(p.headRefOid),
           ...(typeof p.headRefName === "string" && p.headRefName.trim() ? { headRefName: p.headRefName.trim() } : {}),
           closingIssues: collectIssueNumbersFromPr(p),
-          authorLogin: String(p.author?.login ?? ""),
+          authorLogin: restLogin(String(p.author?.login ?? "")),
           state: "open" as const,
           merged: false,
           labels: Array.isArray(p.labels) ? p.labels.map((l) => String(l?.name ?? "")).filter(Boolean) : [],
