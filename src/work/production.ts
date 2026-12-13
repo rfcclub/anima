@@ -528,6 +528,7 @@ export async function createProductionOrderWorker(input: {
         author: agentName,
         provider: providerName,
         model: modelName,
+        profile: null,
         state: "running",
         generation: 1,
         branch: workspace.branch,
