@@ -49,3 +49,9 @@ Both staging manifests carry the guard, so a forgotten copy fails there too;
 Prerequisites for the release: Bun on the publishing host (`bun --version`
 matching `.bun-version`) and npm credentials for the `@anima` scope
 (`bunx npm login`, or an `NPM_CONFIG_TOKEN` in the environment).
+
+The adapter's sibling dependency is `file:../context-engine`, so the two
+staging folders travel together: `install.sh` copies both, and installing the
+two packed tarballs side by side resolves the dependency without a registry
+(RH-12 in `__tests__/repository-hygiene.test.ts` packs and installs both to
+keep that true).
