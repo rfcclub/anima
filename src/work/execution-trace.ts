@@ -429,6 +429,9 @@ export interface BoundedTraceSinkOptions {
   maxWorks?: number;
 }
 
+/** The sink bounds used when a caller passes none, or passes one that is not a finite positive integer. */
+const DEFAULT_SINK_LIMITS: Readonly<Required<BoundedTraceSinkOptions>> = Object.freeze({ maxTracesPerWork: 5, maxWorks: 100 });
+
 /**
  * A process-local, bounded holder for traces (a debugging or repair run), not the durable store. It keeps at
  * most a fixed number of attempts per work and a fixed number of works, and it can name what it holds so a
@@ -440,8 +443,9 @@ export class BoundedTraceSink {
   private readonly maxWorks: number;
 
   constructor(options: BoundedTraceSinkOptions = {}) {
-    this.maxTracesPerWork = Math.max(1, options.maxTracesPerWork ?? 5);
-    this.maxWorks = Math.max(1, options.maxWorks ?? 100);
+    // Resolved like a trace bound: `NaN`, `Infinity`, `0` or a fraction cannot switch eviction off.
+    this.maxTracesPerWork = resolveLimit(options.maxTracesPerWork, DEFAULT_SINK_LIMITS.maxTracesPerWork);
+    this.maxWorks = resolveLimit(options.maxWorks, DEFAULT_SINK_LIMITS.maxWorks);
   }
 
   put(trace: ExecutionTrace): void {
@@ -597,7 +601,8 @@ export function classifyFailure(trace: ExecutionTrace): Diagnosis {
   }
 
   // 3. A fault in the runtime the harness runs, not in the provider answer.
-  const fault = lastWhere(trace, (event) => event.kind === "runtime-fault" || (event.kind === "provider-call" && RUNTIME_FAULT.test(detailText(event))));
+  const fault = lastWhere(trace, (event) => event.kind === "runtime-fault" ||
+    (event.kind === "provider-call" && event.outcome === "error" && RUNTIME_FAULT.test(detailText(event))));
   if (fault || trace.stopReason === "worker_error") {
     const cited = fault ?? trace.events.at(-1);
     if (cited) {

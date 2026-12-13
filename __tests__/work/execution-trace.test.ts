@@ -324,6 +324,19 @@ describe("execution trace: bounded storage", () => {
     expect(sink.works()).toContain("wthird0001");
     expect(sink.works()).not.toContain("wabc1234ef0");
   });
+
+  test("an invalid sink bound falls back to the default instead of switching the bound off", () => {
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 0.5]) {
+      const kept = new BoundedTraceSink({ maxTracesPerWork: bad, maxWorks: bad });
+      // The default keeps 5 traces per work, so the 6th evicts the first rather than growing without a bound.
+      for (let i = 1; i <= 6; i++) kept.put(buildExecutionTrace(baseInput({ attemptId: `a${i}` })));
+      expect(kept.forWork("wabc1234ef0").map((t) => t.attemptId)).toEqual(["a2", "a3", "a4", "a5", "a6"]);
+      // The default keeps 100 works, so work 101 evicts the oldest.
+      for (let i = 1; i <= 101; i++) kept.put(buildExecutionTrace(baseInput({ workId: `w${String(i).padStart(10, "0")}`, attemptId: "a1" })));
+      expect(kept.works()).toHaveLength(100);
+      expect(kept.works()).toContain("w0000000101");
+    }
+  });
 });
 
 describe("failure attribution: one fake-provider fixture per class", () => {
@@ -491,6 +504,26 @@ describe("failure attribution: one fake-provider fixture per class", () => {
       ],
     }));
     expect(classifyFailure(anchored).class).toBe("runtime-fault");
+  });
+
+  test("a successful provider call is not a runtime fault, even when its message starts with \"worker\"", () => {
+    const trace = buildExecutionTrace(baseInput({
+      stopReason: "interrupted",
+      verifierReceipt: null,
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "ok", detail: { message: "worker pool sized to 4" } },
+      ],
+    }));
+    expect(classifyFailure(trace).class).not.toBe("runtime-fault");
+    // The same message on a failed call still is one.
+    const failed = buildExecutionTrace(baseInput({
+      stopReason: "provider_error",
+      verifierReceipt: null,
+      events: [
+        { seq: 1, at: "2026-12-08T00:00:01.000Z", kind: "provider-call", outcome: "error", detail: { message: "worker crashed" } },
+      ],
+    }));
+    expect(classifyFailure(failed).class).toBe("runtime-fault");
   });
 
   test("unknown: no evidence means unknown, never a guess or model blame", () => {
