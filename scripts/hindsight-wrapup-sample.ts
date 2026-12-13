@@ -59,7 +59,9 @@ const KNOWN: Record<string, string[]> = {
 };
 
 const action = process.argv[2];
-if (!action || !(action in KNOWN)) {
+// `Object.hasOwn`, not `in`: `in` follows the prototype chain, so `toString` or `constructor` would
+// pass as an action and then have no flag list to check against.
+if (!action || !Object.hasOwn(KNOWN, action)) {
   console.error(USAGE);
   process.exit(2);
 }
@@ -79,12 +81,24 @@ if (!sample) {
   process.exit(2);
 }
 
-/** A count flag as a number; a missing or non-numeric one is the caller's mistake, reported by `parseSampleRow`. */
-function numberArg(name: string): unknown {
+/**
+ * A count flag as a number; a missing or non-numeric one is the caller's mistake, reported by
+ * `parseSampleRow`. The text must be the number: `Number("")` is `0` and `Number("0x10")` is `16`,
+ * so an unset shell variable or a hex spelling would otherwise be stored as a count nobody entered.
+ */
+function countArg(name: string): unknown {
   const raw = arg(name);
   if (raw === undefined) return undefined;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) ? parsed : raw;
+  if (!/^-?\d+$/.test(raw.trim())) return raw;
+  return Number(raw.trim());
+}
+
+/** A cost flag as a number: it may have a fraction, but it must still be the number it says it is. */
+function costArg(name: string): unknown {
+  const raw = arg(name);
+  if (raw === undefined) return undefined;
+  if (!/^-?\d+(\.\d+)?$/.test(raw.trim())) return raw;
+  return Number(raw.trim());
 }
 
 /** One JSON outcome per run: a failure is a reason and exit 1, never an unwound stack trace. */
@@ -95,11 +109,17 @@ function fail(stage: string, error: unknown): never {
   process.exit(1);
 }
 
+/**
+ * The sample as recorded. Only `record` creates it: a missing file is a mistyped `--sample` path,
+ * which would otherwise print a 0-session report instead of naming the file that is not there.
+ */
 function rows(): WrapupSampleRow[] {
   try {
     return readSampleRows(sample!);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      fail("read", new Error(`no sample at ${sample}: record a row before reporting on it`));
+    }
     fail("read", error);
   }
 }
@@ -116,11 +136,11 @@ if (action === "record") {
     row = parseSampleRow({
       sessionId,
       sampledAt: arg("sampled-at"),
-      ownerCorrectionsInTranscript: numberArg("owner-corrections-in-transcript"),
-      ownerCorrectionsInWrapup: numberArg("owner-corrections-in-wrapup"),
-      decisionsInTranscript: numberArg("decisions-in-transcript"),
-      decisionsInWrapup: numberArg("decisions-in-wrapup"),
-      retainCost: numberArg("retain-cost"),
+      ownerCorrectionsInTranscript: countArg("owner-corrections-in-transcript"),
+      ownerCorrectionsInWrapup: countArg("owner-corrections-in-wrapup"),
+      decisionsInTranscript: countArg("decisions-in-transcript"),
+      decisionsInWrapup: countArg("decisions-in-wrapup"),
+      retainCost: costArg("retain-cost"),
       // Tokens are what the bank reports, so a caller that does not say otherwise means tokens.
       retainCostUnit: arg("retain-cost-unit") ?? "tokens",
       wrapupOutcome: arg("wrapup-outcome"),

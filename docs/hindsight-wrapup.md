@@ -158,12 +158,16 @@ bun scripts/hindsight-wrapup-sample.ts report --sample sample.jsonl
 
 The record refuses what would make the table not recountable rather than storing it: a wrap-up that
 states more corrections or decisions than the session held (a transcription error, and one that
-flatters the wrap-up), a count that is not a whole number, a row with no unit for its cost, a sample
-that mixes units (a total in two units is no total), a duplicated or blank line, and a session id no
-wrap-up could be keyed on. A share is `null`, not `0`, when the sessions held nothing to compare.
+flatters the wrap-up), a count that is not a whole number, an empty count flag (an unset shell
+variable is an unknown, not a `0`), a day the calendar does not have (`2026-02-31` is a typo, not
+3 March), a row with no unit for its cost, a sample that mixes units (a total in two units is no
+total), a duplicated or blank line, and a session id no wrap-up could be keyed on. A share is
+`null`, not `0`, when the sessions held nothing to compare. A rewrite goes through a temporary file
+renamed over the sample, so a run interrupted mid-write leaves the previous rows readable.
 `retainCost` is in `tokens` by default (`--retain-cost-unit usd` for a ledger figure), and it is
 counted for **every** sampled session, landed wrap-up or not: turning transcripts off saves that
-cost whether or not a wrap-up landed.
+cost whether or not a wrap-up landed. `record` creates the file; `report` and `decide` refuse a path that does
+not exist rather than printing a 0-session sample for a mistyped one.
 
 The experiment is `ready` at 20 rows, at least 20 of them `ok`, spanning at least 14 calendar days. A
 `queued` or `error` wrap-up is **not** compared as one: it may not exist, and scoring it as a miss
@@ -179,8 +183,9 @@ gate.
 The decision is reversible, and the agent records it, the numbers behind it and the date in its
 next wrap-up under `Decisions made and why`. `scripts/hindsight-wrapup-sample.ts decide --sample
 <file> --decision off|keep --date <YYYY-MM-DD>` prints that line, with the counts and what is lost;
-it refuses a decision the sample does not support (not yet `ready`) and a date that is not one, and it
-does not itself edit `retainSessions`.
+it refuses a decision the sample does not support (not yet `ready`, judged on the rows' own 14-day
+window rather than on their totals) and a date that is not one, and it does not itself edit
+`retainSessions`.
 
 ## What turning transcripts off loses
 

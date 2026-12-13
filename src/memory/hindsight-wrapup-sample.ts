@@ -1,4 +1,4 @@
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { wrapupDocumentId } from "./hindsight-wrapup";
 
 /**
@@ -23,6 +23,22 @@ export const WRAPUP_SAMPLE_SIZE = 20;
 export const EXPERIMENT_MIN_DAYS = 14;
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * A `YYYY-MM-DD` day the calendar actually has. `Date.parse` is not enough on its own: Bun reads
+ * `2026-02-31` as 3 March rather than refusing it, so a typo would be stored as a different day and
+ * move the 14-day window. Round-tripping the parsed day back to text refuses that.
+ */
+function calendarDay(value: unknown, field: string): string {
+  if (typeof value !== "string" || !DATE.test(value)) {
+    throw new Error(`wrap-up sample: ${field} must be a YYYY-MM-DD date, got ${String(value)}`);
+  }
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed) || new Date(parsed).toISOString().slice(0, 10) !== value) {
+    throw new Error(`wrap-up sample: ${field} must be a day the calendar has, got ${value}`);
+  }
+  return value;
+}
 
 /** A wrap-up write that may not exist is not a wrap-up the comparison can count. */
 const OUTCOMES = new Set<WrapupSampleRow["wrapupOutcome"]>(["ok", "queued", "error"]);
@@ -79,10 +95,7 @@ export function parseSampleRow(input: unknown): WrapupSampleRow {
   } catch {
     throw new Error(`wrap-up sample: sessionId must be a session id, got ${sessionId}`);
   }
-  const sampledAt = raw["sampledAt"];
-  if (typeof sampledAt !== "string" || !DATE.test(sampledAt) || Number.isNaN(Date.parse(sampledAt))) {
-    throw new Error(`wrap-up sample: sampledAt must be a YYYY-MM-DD date, got ${String(sampledAt)}`);
-  }
+  const sampledAt = calendarDay(raw["sampledAt"], "sampledAt");
 
   const ownerCorrectionsInTranscript = nonNegative(raw["ownerCorrectionsInTranscript"], "ownerCorrectionsInTranscript");
   const ownerCorrectionsInWrapup = nonNegative(raw["ownerCorrectionsInWrapup"], "ownerCorrectionsInWrapup");
@@ -157,8 +170,9 @@ export function readSampleRows(path: string): WrapupSampleRow[] {
 /**
  * Record one session's reading. The row is validated first, then written; a session already in the
  * file has its row replaced, so re-reading a session updates the table instead of adding a second
- * count of it. The file stays JSON lines throughout, so a run that is interrupted between writes is
- * still readable.
+ * count of it. The rewrite goes to a temporary file in the same directory and is renamed over the
+ * sample, so the file is JSON lines at every moment and a run interrupted mid-write leaves the
+ * previous rows readable.
  */
 export function appendSampleRow(path: string, row: WrapupSampleRow): WrapupSampleRow[] {
   const checked = parseSampleRow(row);
@@ -172,13 +186,23 @@ export function appendSampleRow(path: string, row: WrapupSampleRow): WrapupSampl
   }
   const kept = existing.filter((r) => r.sessionId !== checked.sessionId);
   kept.push(checked);
+  // The sample is one total, so it is one unit: a row in a second unit would leave `report` and
+  // `decide` unable to read the file at all. Replacing the only row may change the unit.
+  const units = new Set(kept.map((r) => r.retainCostUnit));
+  if (units.size > 1) {
+    throw new Error(
+      `wrap-up sample: the sample is recorded in ${[...units].join(", ")}; a row in another unit would make its total no total`,
+    );
+  }
   if (existing.length === 0) {
     appendFileSync(path, JSON.stringify(checked) + "\n", "utf-8");
     return kept;
   }
-  // Rewrite in place: an append cannot replace the earlier row for the same session, and
-  // `writeFileSync` truncates so the replaced row does not survive beside the new one.
-  writeFileSync(path, kept.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf-8");
+  // Rewrite beside the file and rename over it: an append cannot replace the earlier row for the
+  // same session, and a truncate-then-write would lose every row if the run died in between.
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, kept.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf-8");
+  renameSync(tmp, path);
   return kept;
 }
 
@@ -310,10 +334,9 @@ export interface RetentionDecisionInput {
   summary: WrapupSampleSummary;
   /**
    * The readiness of the sample the summary was computed from. The summary alone cannot show the
-   * 14-day window, so a caller holding the rows passes this; without it the check falls back to the
-   * summary's counts, which is why the CLI always passes it.
+   * 14-day window, so it is required: a decision must not be handed a window no row supports.
    */
-  assessment?: SampleAssessment;
+  assessment: SampleAssessment;
 }
 
 /**
@@ -323,13 +346,16 @@ export interface RetentionDecisionInput {
  * made. It states what is lost and that the change is reversible; it does not itself change a config.
  */
 export function formatRetentionDecision(input: RetentionDecisionInput): string {
-  if (!DATE.test(input.date) || Number.isNaN(Date.parse(input.date))) {
-    throw new Error(`wrap-up sample: the decision date must be YYYY-MM-DD, got ${input.date}`);
-  }
+  calendarDay(input.date, "the decision date");
   if (input.decision !== "off" && input.decision !== "keep") {
     throw new Error(`wrap-up sample: the decision must be "off" or "keep", got ${String(input.decision)}`);
   }
-  const assessment = input.assessment ?? assessWrapupSampleState(input.summary);
+  // Required, so a caller cannot hand in the summary alone: the counts say twenty sessions landed,
+  // not that they span the 14 days, and a window inferred from them would be a fabricated one.
+  const assessment: SampleAssessment | undefined = input.assessment;
+  if (assessment === undefined) {
+    throw new Error("wrap-up sample: the decision needs the assessment of the rows it was computed from, not only the summary");
+  }
   if (!assessment.ready) {
     throw new Error(`wrap-up sample: the experiment is not ready (${assessment.reason}); a decision needs its counts`);
   }
@@ -349,13 +375,3 @@ export function formatRetentionDecision(input: RetentionDecisionInput): string {
   ].join("\n");
 }
 
-/** The summary is enough to judge readiness: it already carries sessions, landed and the counts. */
-function assessWrapupSampleState(summary: WrapupSampleSummary): SampleAssessment {
-  if (summary.sessions < WRAPUP_SAMPLE_SIZE) {
-    return { ready: false, sessions: summary.sessions, landed: summary.landed, windowDays: 0, missing: WRAPUP_SAMPLE_SIZE - summary.sessions, reason: "fewer-sessions" };
-  }
-  if (summary.landed < WRAPUP_SAMPLE_SIZE) {
-    return { ready: false, sessions: summary.sessions, landed: summary.landed, windowDays: 0, missing: 0, reason: "fewer-landed" };
-  }
-  return { ready: true, sessions: summary.sessions, landed: summary.landed, windowDays: EXPERIMENT_MIN_DAYS, missing: 0 };
-}

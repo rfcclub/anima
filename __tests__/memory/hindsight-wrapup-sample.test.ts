@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -192,8 +192,14 @@ describe("assessWrapupSample", () => {
 
 describe("formatRetentionDecision", () => {
   test("names the decision, the date, the counts and the losses in one wrap-up line", () => {
-    const summary = summariseWrapupSample(fullSample());
-    const text = formatRetentionDecision({ decision: "off", date: "2026-12-15", summary });
+    const rows = fullSample();
+    const summary = summariseWrapupSample(rows);
+    const text = formatRetentionDecision({
+      decision: "off",
+      date: "2026-12-15",
+      summary,
+      assessment: assessWrapupSample(rows),
+    });
     expect(text).toContain("turned off");
     expect(text).toContain("2026-12-15");
     expect(text).toContain("40"); // the corrections that were in the transcripts
@@ -206,13 +212,19 @@ describe("formatRetentionDecision", () => {
   });
 
   test("keeps transcript retention described as reversible", () => {
-    const summary = summariseWrapupSample(fullSample());
-    expect(formatRetentionDecision({ decision: "keep", date: "2026-12-15", summary })).toContain("reversible");
+    const rows = fullSample();
+    const summary = summariseWrapupSample(rows);
+    expect(
+      formatRetentionDecision({ decision: "keep", date: "2026-12-15", summary, assessment: assessWrapupSample(rows) }),
+    ).toContain("reversible");
   });
 
   test("refuses a decision before the experiment is ready", () => {
-    const summary = summariseWrapupSample(fullSample().slice(0, 5));
-    expect(() => formatRetentionDecision({ decision: "off", date: "2026-12-15", summary })).toThrow(/not ready/);
+    const rows = fullSample().slice(0, 5);
+    const summary = summariseWrapupSample(rows);
+    expect(() =>
+      formatRetentionDecision({ decision: "off", date: "2026-12-15", summary, assessment: assessWrapupSample(rows) }),
+    ).toThrow(/not ready/);
   });
 
   test("refuses a decision when the rows cover less than the 14-day window, even at 20 landed", () => {
@@ -227,8 +239,11 @@ describe("formatRetentionDecision", () => {
   });
 
   test("refuses a decision date that is not a date", () => {
-    const summary = summariseWrapupSample(fullSample());
-    expect(() => formatRetentionDecision({ decision: "keep", date: "yesterday", summary })).toThrow(/date/);
+    const rows = fullSample();
+    const summary = summariseWrapupSample(rows);
+    expect(() =>
+      formatRetentionDecision({ decision: "keep", date: "yesterday", summary, assessment: assessWrapupSample(rows) }),
+    ).toThrow(/date/);
   });
 });
 
@@ -241,5 +256,63 @@ describe("renderSampleTable", () => {
     expect(lines[0]).toContain("wrapupOutcome");
     expect(table).toContain("sess-a");
     expect(table).toContain("sess-b");
+  });
+});
+
+describe("dates that are not calendar days", () => {
+  test("refuses a day the calendar does not have instead of shifting it", () => {
+    // Bun parses `2026-02-31` as 3 March: stored as-is, the row would move the 14-day window.
+    expect(() => parseSampleRow(row({ sampledAt: "2026-02-31" }))).toThrow(/sampledAt/);
+    expect(() => parseSampleRow(row({ sampledAt: "2026-13-01" }))).toThrow(/sampledAt/);
+    expect(() => parseSampleRow(row({ sampledAt: "2026-04-31" }))).toThrow(/sampledAt/);
+    expect(parseSampleRow(row({ sampledAt: "2026-02-28" })).sampledAt).toBe("2026-02-28");
+    expect(parseSampleRow(row({ sampledAt: "2028-02-29" })).sampledAt).toBe("2028-02-29");
+  });
+
+  test("the decision date is held to the same calendar", () => {
+    const summary = summariseWrapupSample(fullSample());
+    const assessment = assessWrapupSample(fullSample());
+    expect(() => formatRetentionDecision({ decision: "off", date: "2026-02-31", summary, assessment })).toThrow(/date/);
+  });
+});
+
+describe("appendSampleRow keeps the sample countable", () => {
+  test("refuses a row whose retain cost unit differs from the sample's", () => {
+    const path = sampleFile([]);
+    appendSampleRow(path, row({ sessionId: "sess-a" }));
+    // One total cannot be in two units, so the sample that would mix them is refused at the edge
+    // rather than stored and then unreadable by report and decide.
+    expect(() => appendSampleRow(path, row({ sessionId: "sess-b", retainCostUnit: "usd" }))).toThrow(/unit/);
+    expect(readSampleRows(path)).toHaveLength(1);
+  });
+
+  test("a single row may be replaced with another unit, because the sample then still has one", () => {
+    const path = sampleFile([]);
+    appendSampleRow(path, row({ sessionId: "sess-a" }));
+    const stored = appendSampleRow(path, row({ sessionId: "sess-a", retainCostUnit: "usd" }));
+    expect(stored).toHaveLength(1);
+    expect(readSampleRows(path)[0]!.retainCostUnit).toBe("usd");
+  });
+
+  test("a rewrite leaves no temporary file beside the sample", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wrapup-sample-"));
+    const path = join(dir, "sample.jsonl");
+    appendSampleRow(path, row({ sessionId: "sess-a" }));
+    appendSampleRow(path, row({ sessionId: "sess-b" }));
+    appendSampleRow(path, row({ sessionId: "sess-a", ownerCorrectionsInWrapup: 2 }));
+    expect(readdirSync(dir)).toEqual(["sample.jsonl"]);
+  });
+});
+
+describe("formatRetentionDecision needs the rows' assessment", () => {
+  test("does not infer a 14-day window it was not given", () => {
+    // Twenty landed rows read on one day carries no window: the summary alone cannot say, so a
+    // caller that does not pass the assessment is refused rather than handed a fabricated ready.
+    const rows = fullSample().map((r) => ({ ...r, sampledAt: "2026-12-01" }));
+    const summary = summariseWrapupSample(rows);
+    expect(() => formatRetentionDecision({ decision: "off", date: "2026-12-15", summary } as never)).toThrow();
+    expect(() =>
+      formatRetentionDecision({ decision: "off", date: "2026-12-15", summary, assessment: assessWrapupSample(rows) }),
+    ).toThrow(/not ready/);
   });
 });
