@@ -17,6 +17,9 @@
  * - every frame is a projection: only documented ACP fields are forwarded, and
  *   absolute paths in host text are replaced with `<path>`, so nothing private
  *   from a room turn reaches the client;
+ * - the client only ever sees adapter-owned opaque ids (`session-1`, `tool-1`,
+ *   `option-1`); a host session id, tool-call id or option id never reaches a
+ *   frame, so a host that puts a path or a private value in one leaks nothing;
  * - a `session/cancel` settles an outstanding permission prompt with a
  *   `cancelled` outcome and leaves the session usable for the next prompt.
  */
@@ -113,6 +116,13 @@ function redactPaths(text: string): string {
   return text.replace(/(?:[A-Za-z]:)?(?:[\\/][^\s"'`)\]}>,;]*)+/g, "<path>");
 }
 
+/**
+ * The option kinds ACP defines. An option a host offers with any other kind is
+ * not forwarded: the client is only ever shown a choice the protocol names, and
+ * the answer it returns is mapped back to the host's own option id.
+ */
+const PERMISSION_OPTION_KINDS = new Set(["allow_once", "allow_always", "reject_once", "reject_always"]);
+
 /** Prompt content blocks to plain text. Only `text` blocks are used; others are ignored. */
 function promptText(blocks: unknown): string | undefined {
   if (!Array.isArray(blocks)) return undefined;
@@ -128,7 +138,10 @@ function promptText(blocks: unknown): string | undefined {
  * Anything else is dropped: an unknown update must not become a passthrough for
  * whatever the host happened to attach to it.
  */
-function projectUpdate(update: AcpSessionUpdate): AcpSessionUpdate | undefined {
+function projectUpdate(
+  update: AcpSessionUpdate,
+  toolCallId: (hostId: string) => string,
+): AcpSessionUpdate | undefined {
   switch (update.sessionUpdate) {
     case "agent_message_chunk": {
       const content = update.content as { type?: unknown; text?: unknown } | null | undefined;
@@ -141,7 +154,7 @@ function projectUpdate(update: AcpSessionUpdate): AcpSessionUpdate | undefined {
     case "tool_call": {
       const projected: AcpSessionUpdate = {
         sessionUpdate: "tool_call",
-        toolCallId: typeof update.toolCallId === "string" ? update.toolCallId : "",
+        toolCallId: toolCallId(typeof update.toolCallId === "string" ? update.toolCallId : ""),
         title: typeof update.title === "string" ? redactPaths(update.title) : "",
       };
       if (typeof update.kind === "string") projected.kind = update.kind;
@@ -153,19 +166,31 @@ function projectUpdate(update: AcpSessionUpdate): AcpSessionUpdate | undefined {
   }
 }
 
-/** The permission prompt is projected too: the client sees the tool, not its input. */
-function projectPermission(request: AcpPermissionRequest): AcpPermissionRequest {
+/**
+ * The permission prompt is projected too: the client sees the tool, not its
+ * input, and neither the tool-call id nor an option id reaches it verbatim.
+ * Option names are host text, so they go through the same path redaction; the
+ * kind must be one ACP defines. The returned map is how an answer is translated
+ * back to the host's own option id — the client only ever names `option-N`.
+ */
+function projectPermission(
+  request: AcpPermissionRequest,
+  toolCallId: string,
+): { request: AcpPermissionRequest; options: Map<string, string> } {
   const toolCall: AcpPermissionRequest["toolCall"] = {
-    toolCallId: request.toolCall.toolCallId,
+    toolCallId,
     title: redactPaths(request.toolCall.title),
   };
   if (typeof request.toolCall.kind === "string") toolCall.kind = request.toolCall.kind;
-  const options = request.options.map((option) => ({
-    optionId: option.optionId,
-    name: option.name,
-    kind: option.kind,
-  }));
-  return { toolCall, options };
+  const options = new Map<string, string>();
+  const projected: AcpPermissionOption[] = [];
+  for (const option of request.options) {
+    if (!PERMISSION_OPTION_KINDS.has(option.kind)) continue;
+    const optionId = `option-${options.size + 1}`;
+    options.set(optionId, option.optionId);
+    projected.push({ optionId, name: redactPaths(option.name), kind: option.kind });
+  }
+  return { request: { toolCall, options: projected }, options };
 }
 
 /**
@@ -177,14 +202,16 @@ function projectPermission(request: AcpPermissionRequest): AcpPermissionRequest 
  * settled as `cancelled`, which is never an allow. A client therefore cannot
  * widen the existing policy gate by claiming a choice it was never given.
  */
-function permissionAnswer(result: unknown, options: AcpPermissionOption[]): AcpPermissionOutcome {
+function permissionAnswer(result: unknown, options: Map<string, string>): AcpPermissionOutcome {
   const outcome = (result as { outcome?: unknown } | null | undefined)?.outcome as
     | { outcome?: unknown; optionId?: unknown }
     | undefined;
   if (outcome?.outcome !== "selected") return CANCELLED;
   if (typeof outcome.optionId !== "string") return CANCELLED;
-  const offered = options.some((option) => option.optionId === outcome.optionId);
-  return offered ? { outcome: { outcome: "selected", optionId: outcome.optionId } } : CANCELLED;
+  const hostOptionId = options.get(outcome.optionId);
+  // The client answered with an id this request never offered: it never
+  // reaches the host, so it cannot become the host's `allow`.
+  return hostOptionId === undefined ? CANCELLED : { outcome: { outcome: "selected", optionId: hostOptionId } };
 }
 
 interface PendingPermission {
@@ -192,10 +219,15 @@ interface PendingPermission {
 }
 
 interface Session {
+  /** The id the client sees. Adapter-owned, so a host id never reaches a frame. */
   id: string;
+  /** The host's own session id. It stays on the host side of the seam. */
+  hostId: string;
   controller?: AbortController;
   /** Permission prompts the client has not answered yet, settled on cancel. */
   pendingPermissions: Set<PendingPermission>;
+  /** Host tool-call ids already projected, so one tool keeps one client id. */
+  toolCallIds: Map<string, string>;
 }
 
 /** One JSON-RPC message, in or out. Only the fields the prototype uses. */
@@ -216,6 +248,7 @@ export class AcpStdioAdapter {
   private readonly pending = new Map<number | string, (message: RpcMessage) => void>();
   /** Requests still running. `handleLine` never holds a reader on these. */
   private readonly inflight = new Set<Promise<void>>();
+  private sessionCount = 0;
 
   constructor(options: AcpStdioAdapterOptions) {
     this.host = options.host;
@@ -327,10 +360,13 @@ export class AcpStdioAdapter {
       }
     }
     try {
-      const { sessionId } = await this.host.newSession();
-      this.sessions.set(sessionId, { id: sessionId, pendingPermissions: new Set() });
+      const { sessionId: hostId } = await this.host.newSession();
+      // The host's id is opaque to the client: the adapter owns the handle it
+      // returns, so a host that puts a path in its id still sends none.
+      const id = `session-${++this.sessionCount}`;
+      this.sessions.set(id, { id, hostId, pendingPermissions: new Set(), toolCallIds: new Map() });
       // `mcpServers` is ignored: the prototype starts no client-supplied servers.
-      this.writeResult(message.id ?? null, { sessionId });
+      this.writeResult(message.id ?? null, { sessionId: id });
     } catch {
       this.writeError(message.id ?? null, INTERNAL_ERROR, "session could not be created");
     }
@@ -358,11 +394,11 @@ export class AcpStdioAdapter {
     session.controller = controller;
     try {
       const { stopReason } = await this.host.prompt({
-        sessionId: session.id,
+        sessionId: session.hostId,
         prompt,
         signal: controller.signal,
         onUpdate: (update) => {
-          const projected = projectUpdate(update);
+          const projected = projectUpdate(update, (hostId) => this.clientToolCallId(session, hostId));
           if (!projected) return;
           this.writeNotification("session/update", { sessionId: session.id, update: projected });
         },
@@ -398,7 +434,7 @@ export class AcpStdioAdapter {
       this.cancelPendingPermissions(session);
       session.controller?.abort();
       try {
-        await this.host.cancel(session.id);
+        await this.host.cancel(session.hostId);
       } catch {
         // A failing host cancel must not end the read loop or leave the turn stuck.
       }
@@ -415,8 +451,18 @@ export class AcpStdioAdapter {
     for (const permission of outstanding) permission.settle(CANCELLED);
   }
 
+  /** An adapter-owned tool-call id, stable for one host id within a session. */
+  private clientToolCallId(session: Session, hostId: string): string {
+    const existing = session.toolCallIds.get(hostId);
+    if (existing !== undefined) return existing;
+    const id = `tool-${session.toolCallIds.size + 1}`;
+    session.toolCallIds.set(hostId, id);
+    return id;
+  }
+
   private requestPermission(session: Session, request: AcpPermissionRequest): Promise<AcpPermissionOutcome> {
     const id = this.nextRequestId();
+    const projected = projectPermission(request, this.clientToolCallId(session, request.toolCall.toolCallId));
     return new Promise<AcpPermissionOutcome>((resolve, reject) => {
       const pending: PendingPermission = {
         settle: (outcome) => {
@@ -439,9 +485,9 @@ export class AcpStdioAdapter {
         // protocol does not define, a malformed shape — settles as `cancelled`,
         // a non-allow outcome. A client therefore cannot claim an `allow` the
         // existing policy gate never offered.
-        resolve(permissionAnswer(message.result, request.options));
+        resolve(permissionAnswer(message.result, projected.options));
       });
-      this.writeNotification("session/request_permission", { sessionId: session.id, ...projectPermission(request) }, id);
+      this.writeNotification("session/request_permission", { sessionId: session.id, ...projected.request }, id);
     });
   }
 

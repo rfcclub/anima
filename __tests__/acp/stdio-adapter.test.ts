@@ -73,14 +73,16 @@ describe("ACP stdio adapter: the four methods the prototype must answer", () => 
     const { send, out } = harness(host());
     await send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: "/home/user/rooms/agent-a", mcpServers: [] } });
     const reply = out.at(-1) as { result: { sessionId: string } };
-    expect(reply.result.sessionId).toBe("s-1");
+    // The handle is adapter-owned: the host's own id is never forwarded.
+    expect(reply.result.sessionId).toBe("session-1");
+    expect(reply.result.sessionId).not.toBe("s-1");
     expect(JSON.stringify(reply)).not.toContain("/home/user");
   });
 
   test("session/prompt streams one agent_message_chunk and ends the turn", async () => {
     const { send, out } = harness(host());
     await send({ jsonrpc: "2.0", id: 30, method: "session/new", params: {} });
-    await send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "hi" }] } });
+    await send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "hi" }] } });
     const updates = out.filter((line) => line.method === "session/update") as Array<{ params: { update: { sessionUpdate: string } } }>;
     expect(updates.map((line) => line.params.update.sessionUpdate)).toEqual(["agent_message_chunk"]);
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
@@ -104,9 +106,9 @@ describe("ACP stdio adapter: the four methods the prototype must answer", () => 
     await idle();
     // A stdin reader hands each line to the adapter and immediately reads the
     // next one: the prompt line must not hold the reader.
-    dispatch({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    dispatch({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "long" }] } });
     await Bun.sleep(0);
-    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "session-1" } });
     await idle();
     expect(aborted).toBe(true);
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 4, result: { stopReason: "cancelled" } });
@@ -134,16 +136,16 @@ describe("ACP stdio adapter: the four methods the prototype must answer", () => 
     const { dispatch, idle, out } = harness(asking);
     await dispatch({ jsonrpc: "2.0", id: 50, method: "session/new", params: {} });
     await idle();
-    dispatch({ jsonrpc: "2.0", id: 6, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    dispatch({ jsonrpc: "2.0", id: 6, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "edit" }] } });
     await Bun.sleep(0);
     expect(out.some((line) => line.method === "session/request_permission")).toBe(true);
     // The client never answers: the editor shows the prompt and the user hits cancel.
-    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "session-1" } });
     await idle();
     expect(replies).toEqual([{ outcome: { outcome: "cancelled" } }]);
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 6, result: { stopReason: "cancelled" } });
     // The session is usable again after the cancelled turn.
-    await dispatch({ jsonrpc: "2.0", id: 7, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "again" }] } });
+    await dispatch({ jsonrpc: "2.0", id: 7, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "again" }] } });
     await idle();
     expect(out.filter((line) => line.id === 7 && "result" in line)).toHaveLength(1);
   });
@@ -166,18 +168,25 @@ describe("ACP stdio adapter: the four methods the prototype must answer", () => 
     const { dispatch, idle, out, adapter } = harness(asking);
     await dispatch({ jsonrpc: "2.0", id: 51, method: "session/new", params: {} });
     await idle();
-    dispatch({ jsonrpc: "2.0", id: 8, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    dispatch({ jsonrpc: "2.0", id: 8, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "edit" }] } });
     await Bun.sleep(0);
-    const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
+    const ask = out.find((line) => line.method === "session/request_permission") as {
+      id: number;
+      params: { options: Array<{ optionId: string; kind: string }> };
+    };
     expect(ask).toBeDefined();
-    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "reject" } } }));
+    // The client is shown adapter-owned option ids, not the host's.
+    expect(ask.params.options.map((option) => option.optionId)).toEqual(["option-1", "option-2"]);
+    const reject = ask.params.options.find((option) => option.kind === "reject_once")!;
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: reject.optionId } } }));
     await idle();
+    // The host's own option id is what reaches the host.
     expect(replies).toEqual([{ outcome: { outcome: "selected", optionId: "reject" } }]);
   });
 
   test("client file-system and terminal methods are refused, so no local path is served", async () => {
     const { send, out } = harness(host());
-    await send({ jsonrpc: "2.0", id: 9, method: "fs/read_text_file", params: { sessionId: "s-1", path: "/etc/passwd" } });
+    await send({ jsonrpc: "2.0", id: 9, method: "fs/read_text_file", params: { sessionId: "session-1", path: "/etc/passwd" } });
     const reply = out.at(-1) as { error?: { code: number; message: string } };
     expect(reply.error?.code).toBe(-32601);
     expect(JSON.stringify(reply)).not.toContain("/etc/passwd");
@@ -220,7 +229,7 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     });
     const { send, out } = harness(leaky);
     await send({ jsonrpc: "2.0", id: 60, method: "session/new", params: {} });
-    await send({ jsonrpc: "2.0", id: 11, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "go" }] } });
+    await send({ jsonrpc: "2.0", id: 11, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "go" }] } });
     const frames = FRAMES(out);
     expect(frames).not.toContain("SUBSTRATE-FIXTURE-VALUE");
     expect(frames).not.toContain("TOKEN-FIXTURE-VALUE");
@@ -265,7 +274,7 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     const { dispatch, idle, out, adapter } = harness(asking);
     await dispatch({ jsonrpc: "2.0", id: 61, method: "session/new", params: {} });
     await idle();
-    dispatch({ jsonrpc: "2.0", id: 12, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    dispatch({ jsonrpc: "2.0", id: 12, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "edit" }] } });
     await Bun.sleep(0);
     const frames = FRAMES(out);
     expect(frames).not.toContain("SUBSTRATE-FIXTURE-VALUE");
@@ -283,8 +292,11 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     expect(ask.params.options.map((option) => option.kind)).toEqual(["reject_once", "reject_always"]);
 
     // The client rejects the tool; the host had already decided the refusal.
-    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "reject" } } }));
+    const firstReject = (ask.params.options[0] as { optionId: string }).optionId;
+    expect(firstReject).toBe("option-1");
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: firstReject } } }));
     await idle();
+    // The host's own option id is what it receives back.
     expect(answers).toEqual(["reject"]);
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 12, result: { stopReason: "refusal" } });
     expect(out.at(-1)).not.toEqual({ jsonrpc: "2.0", id: 12, result: { stopReason: "end_turn" } });
@@ -305,9 +317,9 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     const { dispatch, idle, out } = harness(broken);
     await dispatch({ jsonrpc: "2.0", id: 62, method: "session/new", params: {} });
     await idle();
-    dispatch({ jsonrpc: "2.0", id: 13, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    dispatch({ jsonrpc: "2.0", id: 13, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "long" }] } });
     await Bun.sleep(0);
-    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "session-1" } });
     await idle();
     // The adapter still answers the turn, and stays usable afterwards.
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 13, result: { stopReason: "cancelled" } });
@@ -333,9 +345,9 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     const { dispatch, idle, out } = harness(rejecting);
     await dispatch({ jsonrpc: "2.0", id: 63, method: "session/new", params: {} });
     await idle();
-    dispatch({ jsonrpc: "2.0", id: 15, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    dispatch({ jsonrpc: "2.0", id: 15, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "long" }] } });
     await Bun.sleep(0);
-    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "session-1" } });
     await idle();
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 15, result: { stopReason: "cancelled" } });
     // The host's failure text is not forwarded, and the session stays usable.
@@ -365,13 +377,13 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     const { dispatch, idle, out } = harness(resolving);
     await dispatch({ jsonrpc: "2.0", id: 65, method: "session/new", params: {} });
     await idle();
-    dispatch({ jsonrpc: "2.0", id: 18, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    dispatch({ jsonrpc: "2.0", id: 18, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "long" }] } });
     await Bun.sleep(0);
-    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s-1" } });
+    dispatch({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "session-1" } });
     await idle();
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 18, result: { stopReason: "cancelled" } });
     // The session stays usable for the next turn.
-    dispatch({ jsonrpc: "2.0", id: 19, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "hi" }] } });
+    dispatch({ jsonrpc: "2.0", id: 19, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "hi" }] } });
     await idle();
     expect(out.filter((line) => line.id === 19 && "result" in line)).toHaveLength(1);
   });
@@ -384,7 +396,7 @@ describe("ACP stdio adapter: client frames carry only projected fields", () => {
     });
     const { send, out } = harness(failing);
     await send({ jsonrpc: "2.0", id: 64, method: "session/new", params: {} });
-    await send({ jsonrpc: "2.0", id: 17, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "hi" }] } });
+    await send({ jsonrpc: "2.0", id: 17, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "hi" }] } });
     const turnReply = out.at(-1) as { result?: unknown; error?: { code: number; message: string } };
     expect(turnReply.result).toBeUndefined();
     expect(turnReply.error?.code).toBe(-32603);
@@ -418,10 +430,10 @@ describe("ACP stdio adapter: a client that breaks the protocol is not read as a 
     const { dispatch, idle, request, out } = harness(slow);
     await request(41, "session/new", {});
     await idle();
-    dispatch({ jsonrpc: "2.0", id: 42, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "long" }] } });
+    dispatch({ jsonrpc: "2.0", id: 42, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "long" }] } });
     await Bun.sleep(0);
     // A client that sends `session/cancel` as a request waits for a reply.
-    dispatch({ jsonrpc: "2.0", id: 43, method: "session/cancel", params: { sessionId: "s-1" } });
+    dispatch({ jsonrpc: "2.0", id: 43, method: "session/cancel", params: { sessionId: "session-1" } });
     await idle();
     const cancelReply = out.find((line) => line.id === 43);
     expect(cancelReply).toBeDefined();
@@ -449,7 +461,7 @@ describe("ACP stdio adapter: a client that breaks the protocol is not read as a 
     const { dispatch, idle, out, adapter } = harness(asking);
     await dispatch({ jsonrpc: "2.0", id: 44, method: "session/new", params: {} });
     await idle();
-    dispatch({ jsonrpc: "2.0", id: 45, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    dispatch({ jsonrpc: "2.0", id: 45, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "edit" }] } });
     await Bun.sleep(0);
     const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
     expect(ask).toBeDefined();
@@ -483,10 +495,14 @@ describe("ACP stdio adapter: a client that breaks the protocol is not read as a 
     const { dispatch, idle, out, adapter } = harness(asking);
     await dispatch({ jsonrpc: "2.0", id: 46, method: "session/new", params: {} });
     await idle();
-    dispatch({ jsonrpc: "2.0", id: 47, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    dispatch({ jsonrpc: "2.0", id: 47, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "edit" }] } });
     await Bun.sleep(0);
-    const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
-    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "reject" } } }));
+    const ask = out.find((line) => line.method === "session/request_permission") as {
+      id: number;
+      params: { options: Array<{ optionId: string; kind: string }> };
+    };
+    const reject = ask.params.options.find((option) => option.kind === "reject_once")!;
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: reject.optionId } } }));
     await idle();
     expect(rejected).toEqual(["reject"]);
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 47, result: { stopReason: "refusal" } });
@@ -518,18 +534,19 @@ describe("ACP stdio adapter: a client that breaks the protocol is not read as a 
     const { dispatch, idle, out, adapter } = harness(asking);
     await dispatch({ jsonrpc: "2.0", id: 80, method: "session/new", params: {} });
     await idle();
-    dispatch({ jsonrpc: "2.0", id: 81, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+    dispatch({ jsonrpc: "2.0", id: 81, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "edit" }] } });
     await Bun.sleep(0);
     const ask = out.find((line) => line.method === "session/request_permission") as { id: number };
     expect(ask).toBeDefined();
-    // Neither of these options was offered.
-    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "allow" } } }));
+    // Neither of these options was offered: no allow id was ever sent to the
+    // client, so an invented `option-9` must not become one on the host side.
+    await adapter.handleLine(JSON.stringify({ jsonrpc: "2.0", id: ask.id, result: { outcome: { outcome: "selected", optionId: "option-9" } } }));
     await idle();
     expect(answers).toEqual(["cancelled"]);
     expect(out.at(-1)).toEqual({ jsonrpc: "2.0", id: 81, result: { stopReason: "refusal" } });
     expect(out.at(-1)).not.toEqual({ jsonrpc: "2.0", id: 81, result: { stopReason: "end_turn" } });
     // The session stays usable for the next prompt.
-    dispatch({ jsonrpc: "2.0", id: 82, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "again" }] } });
+    dispatch({ jsonrpc: "2.0", id: 82, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "again" }] } });
     await idle();
     expect(out.filter((line) => line.id === 82 && "result" in line)).toHaveLength(1);
   });
@@ -558,7 +575,7 @@ describe("ACP stdio adapter: a client that breaks the protocol is not read as a 
       [86, { outcome: "selected" }],
       [87, {}],
     ] as Array<[number, unknown]>) {
-      dispatch({ jsonrpc: "2.0", id: turnId, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: "edit" }] } });
+      dispatch({ jsonrpc: "2.0", id: turnId, method: "session/prompt", params: { sessionId: "session-1", prompt: [{ type: "text", text: "edit" }] } });
       await Bun.sleep(0);
       const ask = out.filter((line) => line.method === "session/request_permission").at(-1) as { id: number };
       expect(ask).toBeDefined();
