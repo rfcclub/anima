@@ -149,6 +149,8 @@ export interface RunFoveaBenchmarkOptions {
   onWorkDir?: (workRoot: string, task: FoveaBenchmarkTask, profile: FoveaBenchmarkProfile) => void;
   /** Optional observer invoked with each `code_map` tool output captured during the run. */
   onCodeMapOutput?: (output: string, workRoot: string, task: FoveaBenchmarkTask) => void;
+  /** Optional clock override for deterministic wall-time testing (defaults to `() => performance.now()`). */
+  now?: () => number;
   providerName?: string;
   model?: string;
   perToolCallMs?: number;
@@ -282,6 +284,7 @@ function collectCodeMapMetrics(
   codeMapOutputs: string[];
 } {
   const callBudgets = new Map<string, number>();
+  const knownHeaders: string[] = [];
   const fallbackBudget =
     typeof defaultTokens === "number" && Number.isInteger(defaultTokens) && defaultTokens >= MIN_CODE_MAP_TOKENS && defaultTokens <= MAX_CODE_MAP_TOKENS
       ? defaultTokens
@@ -289,6 +292,7 @@ function collectCodeMapMetrics(
 
   for (const step of steps) {
     for (const tc of step.tools ?? []) {
+      knownHeaders.push(`\n\n#${tc.id} ${tc.name} `);
       if (tc.name !== "code_map" || callBudgets.has(tc.id)) continue;
       const rawTokens = tc.arguments.tokens;
       const tokens =
@@ -329,8 +333,15 @@ function collectCodeMapMetrics(
         const afterHeader = resultsBlock.indexOf("\n", startIdx);
         if (afterHeader === -1) continue;
         const rest = resultsBlock.slice(afterHeader + 1);
-        const nextSection = rest.search(/\n\n#[^\s]+ /);
-        const reply = (nextSection === -1 ? rest : rest.slice(0, nextSection)).trim();
+        let nextBoundary = -1;
+        for (const marker of knownHeaders) {
+          if (marker === `\n\n${headerPrefix}`) continue;
+          const idx = rest.indexOf(marker);
+          if (idx !== -1 && (nextBoundary === -1 || idx < nextBoundary)) {
+            nextBoundary = idx;
+          }
+        }
+        const reply = (nextBoundary === -1 ? rest : rest.slice(0, nextBoundary)).trim();
 
         seenReplyIds.add(callId);
         codeMapOutputs.push(reply);
@@ -369,6 +380,7 @@ async function runSingleProfile(
     buildCodeMapConfig?: RunFoveaBenchmarkOptions["buildCodeMapConfig"];
     onWorkDir?: RunFoveaBenchmarkOptions["onWorkDir"];
     onCodeMapOutput?: RunFoveaBenchmarkOptions["onCodeMapOutput"];
+    now: () => number;
   },
 ): Promise<FoveaBenchmarkRunRecord> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), `fovea-bm-${task.id}-${profile}-`)));
@@ -457,7 +469,7 @@ async function runSingleProfile(
     });
     if (!reserved.ok) throw new Error(`Could not reserve benchmark session: ${reserved.reason}`);
 
-    const startedAt = performance.now();
+    const startedAt = opts.now();
     const res = await executor.runSession({
       work: store.getWork(work.workId)!,
       session: reserved.session,
@@ -467,7 +479,7 @@ async function runSingleProfile(
       claim: { id: `claim-${task.id}-${profile}`, jobId: `job-${task.id}-${profile}` },
       kind: task.kind ?? "start-work",
     });
-    const wallTimeMs = Math.max(0, Math.round((performance.now() - startedAt) * 100) / 100);
+    const wallTimeMs = Math.max(0, Math.round((opts.now() - startedAt) * 100) / 100);
 
     let filesMatch = true;
     for (const [relPath, expectedContent] of Object.entries(task.expected.files)) {
@@ -537,6 +549,7 @@ export async function runFoveaBenchmark(options: RunFoveaBenchmarkOptions): Prom
 
   const perToolCallMs = options.perToolCallMs ?? 10_000;
   const parentEnv = options.parentEnv ?? { PATH: process.env.PATH };
+  const now = options.now ?? (() => performance.now());
 
   let tempBinDir: string | null = null;
   let foveaBinary = options.foveaBinary;
@@ -561,6 +574,7 @@ export async function runFoveaBenchmark(options: RunFoveaBenchmarkOptions): Prom
         buildCodeMapConfig: options.buildCodeMapConfig,
         onWorkDir: options.onWorkDir,
         onCodeMapOutput: options.onCodeMapOutput,
+        now,
       });
       const withRun = await runSingleProfile(task, "withCodeMap", {
         foveaBinary,
@@ -571,6 +585,7 @@ export async function runFoveaBenchmark(options: RunFoveaBenchmarkOptions): Prom
         buildCodeMapConfig: options.buildCodeMapConfig,
         onWorkDir: options.onWorkDir,
         onCodeMapOutput: options.onCodeMapOutput,
+        now,
       });
 
       runs.push(withoutRun, withRun);
@@ -611,7 +626,31 @@ export async function runFoveaBenchmark(options: RunFoveaBenchmarkOptions): Prom
   };
 }
 
-/** Serialize a benchmark report as deterministic structured JSON. */
-export function formatFoveaBenchmarkReport(report: FoveaBenchmarkReport): string {
+export interface FormatFoveaBenchmarkReportOptions {
+  /** Include live `wallTimeMs` / `wallTimeDeltaMs` measurements (default `true`; set `false` for deterministic golden JSON). */
+  includeWallTime?: boolean;
+}
+
+/**
+ * Serialize a benchmark report as structured JSON.
+ * Wall-time fields reflect `performance.now()` (or `options.now`) unless `includeWallTime: false` is set,
+ * which normalizes wall-time fields to `0` so two runs of the same suite produce byte-identical JSON.
+ */
+export function formatFoveaBenchmarkReport(
+  report: FoveaBenchmarkReport,
+  options: FormatFoveaBenchmarkReportOptions = {},
+): string {
+  if (options.includeWallTime === false) {
+    const normalized: FoveaBenchmarkReport = {
+      ...report,
+      summary: {
+        ...report.summary,
+        totalWallTimeDeltaMs: 0,
+      },
+      runs: report.runs.map((r) => ({ ...r, wallTimeMs: 0 })),
+      deltas: report.deltas.map((d) => ({ ...d, wallTimeDeltaMs: 0 })),
+    };
+    return `${JSON.stringify(normalized, null, 2)}\n`;
+  }
   return `${JSON.stringify(report, null, 2)}\n`;
 }

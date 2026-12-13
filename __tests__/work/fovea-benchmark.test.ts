@@ -285,5 +285,72 @@ sbx("fovea-code-map Slice 2A regression benchmark harness (#278)", () => {
     const parsed = JSON.parse(json) as typeof report;
     expect(parsed.summary).toEqual(report.summary);
     expect(parsed.deltas).toHaveLength(FIXTURE.tasks.length);
+
+    const reportAgain = await runFoveaBenchmark({ suite: FIXTURE });
+    expect(formatFoveaBenchmarkReport(reportAgain, { includeWallTime: false })).toBe(
+      formatFoveaBenchmarkReport(report, { includeWallTime: false }),
+    );
+  }, 20_000);
+
+  test("preserves code_map output containing blank lines followed by # directives or headings", async () => {
+    const fakeBin = join(tempRoot, "fake-fovea-hash.sh");
+    writeFileSync(
+      fakeBin,
+      [
+        "#!/bin/sh",
+        "printf 'header\\n\\n#include <stdio.h>\\n\\n#Title heading\\nend_marker\\n'",
+      ].join("\n"),
+    );
+    chmodSync(fakeBin, 0o755);
+
+    const capturedOutputs: string[] = [];
+    const suite: FoveaBenchmarkSuite = {
+      version: 1,
+      description: "hash-line-preservation",
+      tasks: [
+        {
+          id: "hash-lines-task",
+          kind: "start-work",
+          issue: 27812,
+          goal: "Keep # lines intact when parsing code_map output.",
+          seed: { "README.md": "ok\n" },
+          limits: { maxIterations: 4, deadlineMs: 10000 },
+          codeMapConfig: { tokens: 256, timeoutMs: 5000 },
+          profiles: {
+            withoutCodeMap: [
+              { text: '<DONE reason="ok" />', usage: { input_tokens: 200, output_tokens: 20, cache_read_tokens: 0, cache_write_tokens: 0 } },
+            ],
+            withCodeMap: [
+              {
+                text: "sketch and read",
+                tools: [
+                  { id: "cm-hash", name: "code_map", arguments: { action: "sketch", tokens: 256 } },
+                  { id: "rd-after", name: "read", arguments: { path: "README.md" } },
+                ],
+                usage: { input_tokens: 200, output_tokens: 20, cache_read_tokens: 0, cache_write_tokens: 0 },
+              },
+              {
+                text: '<DONE reason="ok" />',
+                usage: { input_tokens: 200, output_tokens: 20, cache_read_tokens: 0, cache_write_tokens: 0 },
+              },
+            ],
+          },
+          expected: { files: { "README.md": "ok\n" }, expectCodeMapUsed: true },
+        },
+      ],
+    };
+
+    const report = await runFoveaBenchmark({
+      suite,
+      foveaBinary: fakeBin,
+      onCodeMapOutput(out) {
+        capturedOutputs.push(out);
+      },
+    });
+    expect(report.summary.withPassCount).toBe(1);
+    expect(capturedOutputs).toHaveLength(1);
+    expect(capturedOutputs[0]).toContain("#include <stdio.h>");
+    expect(capturedOutputs[0]).toContain("#Title heading");
+    expect(capturedOutputs[0]).toContain("end_marker");
   });
 });
