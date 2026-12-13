@@ -417,6 +417,31 @@ describe("one provided session at a time", () => {
     const next = store.reserveProvidedSession(work.workId, { jobId: "job-2", claimId: "c2" }, caps);
     expect(next.ok).toBe(true);
   });
+
+  test("the last checkpoint is the newest one of the work, not the newest seq of an earlier session", () => {
+    // `seq` is per session, so a later session's first checkpoint has seq 1 while the earlier session already had
+    // seq 2. Ordering by seq alone would hand the next claimer the earlier session's stale head and note.
+    const work = providedWork();
+    const caps = parseProvidedCaps({ maxSilentMs: 60_000, maxSessionsPerWork: 3 });
+    const first = store.reserveProvidedSession(work.workId, { jobId: "job-1", claimId: "c1" }, caps);
+    if (!first.ok) throw new Error("session not reserved");
+    for (const [head, note] of [["a".repeat(40), "a"], ["b".repeat(40), "b"]] as const) {
+      expect(store.recordCheckpoint({
+        workId: work.workId, sessionId: first.session.sessionId, generation: first.session.generation, head, note,
+      })).not.toBeNull();
+    }
+    store.closeSession(first.session.sessionId, { iterations: 0, execMs: 0, stopCause: "out_of_budget" });
+
+    const second = store.reserveProvidedSession(work.workId, { jobId: "job-2", claimId: "c2" }, caps);
+    if (!second.ok) throw new Error("second session not reserved");
+    expect(store.recordCheckpoint({
+      workId: work.workId, sessionId: second.session.sessionId, generation: second.session.generation,
+      head: "c".repeat(40), note: "c",
+    })).not.toBeNull();
+
+    expect(store.lastCheckpoint(work.workId)).toMatchObject({ head: "c".repeat(40), note: "c", seq: 1 });
+    expect(store.listCheckpoints(work.workId).map((checkpoint) => checkpoint.note)).toEqual(["a", "b", "c"]);
+  });
 });
 
 describe("lane boundaries", () => {

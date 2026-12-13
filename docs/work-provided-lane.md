@@ -60,7 +60,9 @@ is `checkpointEveryMs`. The agent names no commit: the host commits and pushes t
 `providedCheckpoint`, then proves the branch on the remote is at that commit, and only then records the checkpoint —
 head and note — as a `provided-checkpoint` event. A checkpoint the host cannot prove is not acknowledged and the
 earlier accepted checkpoint stands, so no work is ever handed on at a head the host cannot open. The last accepted
-checkpoint of a session is the only state the next claimer inherits.
+checkpoint of a work — not of one session — is the only state the next claimer inherits: a checkpoint's `seq` counts
+within its session, so the work-wide order is the order the checkpoints were recorded, which keeps a later session's
+first checkpoint newer than an earlier session's second one.
 
 If the session stops without a further checkpoint — a lease that expired, or an agent that went away — the host treats
 the last checkpoint as its end state: the work returns to the queue at that head with that note attached

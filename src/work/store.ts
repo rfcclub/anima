@@ -1071,15 +1071,23 @@ export class WorkStore {
     })();
   }
 
+  /**
+   * The work's newest checkpoint, whichever session recorded it (anima #741). `seq` counts within one session (the
+   * primary key is work, session, seq), so ordering by it alone compares a later session's first checkpoint against
+   * an earlier session's second one and returns the stale head and note. The work-wide order is the row's insertion
+   * order (`rowid`): rows are never deleted, only an open session may record, and a session is closed before the next
+   * one is reserved, so it orders every checkpoint of the work as it was taken and cannot be skewed by the clock.
+   */
   lastCheckpoint(workId: string): WorkCheckpoint | null {
     const r = this.db.query(
-      "SELECT * FROM work_checkpoints WHERE work_id = ? ORDER BY seq DESC LIMIT 1",
+      "SELECT * FROM work_checkpoints WHERE work_id = ? ORDER BY rowid DESC LIMIT 1",
     ).get(workId) as Row | null;
     return r ? toCheckpoint(r) : null;
   }
 
+  /** Every checkpoint of the work in the order its sessions recorded them (the same work-wide order as the last one). */
   listCheckpoints(workId: string): WorkCheckpoint[] {
-    return (this.db.query("SELECT * FROM work_checkpoints WHERE work_id = ? ORDER BY seq").all(workId) as Row[])
+    return (this.db.query("SELECT * FROM work_checkpoints WHERE work_id = ? ORDER BY rowid").all(workId) as Row[])
       .map(toCheckpoint);
   }
 
