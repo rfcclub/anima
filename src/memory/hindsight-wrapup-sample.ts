@@ -288,8 +288,12 @@ export interface SampleAssessment {
  * experiment, so the window is checked as well as the count.
  */
 export function assessWrapupSample(rows: WrapupSampleRow[]): SampleAssessment {
-  const landed = rows.filter((r) => r.wrapupOutcome === "ok").length;
-  const days = rows.map((r) => Date.parse(r.sampledAt));
+  const landedRows = rows.filter((r) => r.wrapupOutcome === "ok");
+  const landed = landedRows.length;
+  // The window is measured over the rows the comparison actually uses: `summariseWrapupSample`
+  // compares only the landed wrap-ups, so a `queued` or `error` row must not stretch the window on
+  // its own. Otherwise one failed wrap-up sampled weeks later would call a one-day sample ready.
+  const days = landedRows.map((r) => Date.parse(r.sampledAt));
   // Inclusive: a row on 1 December and one on 14 December cover 14 calendar days, which is the
   // window the experiment names. A difference alone would call that 13 and demand a 15th day.
   const windowDays = days.length === 0 ? 0 : Math.floor((Math.max(...days) - Math.min(...days)) / 86_400_000) + 1;

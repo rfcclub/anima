@@ -188,6 +188,26 @@ describe("assessWrapupSample", () => {
     expect(assessed.reason).toBe("fewer-landed");
     expect(assessed.landed).toBe(19);
   });
+
+  test("the window is measured over the landed rows the comparison uses, not the excluded ones", () => {
+    // 20 wrap-ups that landed on one day plus one error row two weeks later: the comparison covers a
+    // single day, so a window stretched by the failed row would call it ready on rows it never sees.
+    const rows = fullSample().map((r) => ({ ...r, sampledAt: "2026-12-01" }));
+    const withLateError = [...rows, row({ sessionId: "sess-late", sampledAt: "2026-12-14", wrapupOutcome: "error" })];
+    const assessed = assessWrapupSample(withLateError);
+    expect(assessed.landed).toBe(WRAPUP_SAMPLE_SIZE);
+    expect(assessed.windowDays).toBe(1);
+    expect(assessed.ready).toBe(false);
+    expect(assessed.reason).toBe("window-too-short");
+
+    // Landed rows that do span 14 days are still a 14-day window with a queued row on one end: the
+    // last session is excluded, the first is not, so the window is unchanged.
+    const spanning = fullSample().map((r, i) =>
+      i === WRAPUP_SAMPLE_SIZE - 1 ? { ...r, wrapupOutcome: "queued" as const } : r,
+    );
+    const stillSpanning = assessWrapupSample(spanning);
+    expect(stillSpanning.windowDays).toBe(EXPERIMENT_MIN_DAYS);
+  });
 });
 
 describe("formatRetentionDecision", () => {
