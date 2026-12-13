@@ -63,8 +63,9 @@ export interface MeshJobsWorkConfig {
   releaseBackoffMs: number;
   reconcileIntervalMs: number;
   /**
-   * The owner's mesh ID: the lane sends its scheduled telemetry report here (rfcclub/anima#715). Absent, the report
-   * is written to the lane log instead — it is never sent anywhere off this machine by any other path.
+   * The owner's mesh ID: the lane sends its scheduled telemetry report here (rfcclub/anima#715). The report is local
+   * work telemetry, so delivery stays on this machine: a recipient on any other machine is refused at the send and
+   * the report is written to the lane log instead. Absent, it goes to the lane log, never over Mesh.
    */
   ownerMeshId?: string;
   perToolCallMs: number;

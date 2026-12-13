@@ -9,6 +9,24 @@ import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../too
 /** How often the scheduled lane report checks its wall-clock slot; it fires at most once a day. */
 const LANE_REPORT_POLL_MS = 5 * 60_000;
 
+/** The machine part of a mesh ID (`<local>@<machine>`), or null when the value is not one. */
+function machineOf(meshId: string): string | null {
+  const at = meshId.lastIndexOf("@");
+  return at > 0 && at < meshId.length - 1 ? meshId.slice(at + 1) : null;
+}
+
+/**
+ * Whether the scheduled lane report may be sent to `ownerMeshId`. The report is this machine's work telemetry, so it
+ * never leaves the machine: the recipient must be enrolled on the same machine as the lane's own worker, whose mesh ID
+ * (`localMeshId`) this process holds. An unreadable local ID, or any other machine, refuses the send — the caller then
+ * keeps the report on the local log instead. This is the enforcement boundary, not the config comment: `ownerMeshId`
+ * is operator config, and a syntactically valid mesh ID says nothing about where it lives.
+ */
+export function isLocalReportRecipient(ownerMeshId: string, localMeshId: string | null): boolean {
+  const local = localMeshId === null ? null : machineOf(localMeshId);
+  return local !== null && machineOf(ownerMeshId) === local;
+}
+
 /** The part of the server's mesh presence the workers need (rfcclub/anima#103). */
 export interface MeshJobsPresence {
   meshId(agent: string): string | null;
@@ -149,12 +167,20 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
     // homedir(), not process.env.HOME: an unset HOME must not write the marker into a literal "~" directory.
     const markerPath = join(homedir(), ".anima", "staging", ".work-lane-report.json");
     const sendLaneReport = async (text: string): Promise<void> => {
-      if (!work.ownerMeshId) {
-        log("info", "work lane telemetry report", { report: text });
+      // The report is this machine's work telemetry and never leaves the machine. A recipient that does not resolve
+      // to the lane's own machine keeps the report on the local log, whatever the config says: `ownerMeshId` is an
+      // operator field and a syntactically valid mesh ID says nothing about where it is enrolled.
+      const owner = work.ownerMeshId;
+      if (!owner || !isLocalReportRecipient(owner, presence.meshId(work.enqueuer))) {
+        if (owner) {
+          log("info", "work lane telemetry report kept local: the owner is not on this machine", { report: text });
+        } else {
+          log("info", "work lane telemetry report", { report: text });
+        }
         return;
       }
       const { runMeshTool } = await import("../mesh-a2a/agent-tools");
-      const answer = await runMeshTool("mesh_send", { to: work.ownerMeshId, content: text }, work.enqueuer);
+      const answer = await runMeshTool("mesh_send", { to: owner, content: text }, work.enqueuer);
       if (answer.startsWith("Error")) throw new Error(answer.slice(0, 200));
     };
     let stopped = false;

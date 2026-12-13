@@ -5,7 +5,8 @@
  * Delivery is injected — the caller supplies how a note reaches the owner — so this module holds no transport and
  * can be tested without one. The gate is the fleet's wall-clock one (`fireDailyIfDue`): state lives on disk keyed by
  * calendar date, so a restart or a redeploy does not re-send the report or skip its slot. The report itself is read
- * from the local work database only; nothing leaves the machine but the aggregates in the text.
+ * from the local work database only, and the caller's `send` keeps it on this machine (the scheduled sender refuses a
+ * recipient enrolled elsewhere and logs the report instead): it is the lane's own telemetry, never a remote disclosure.
  *
  * Nothing here records: a missing database is an empty report, and any failure is logged and never thrown into the
  * runtime that scheduled it.
