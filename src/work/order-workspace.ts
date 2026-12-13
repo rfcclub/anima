@@ -15,6 +15,8 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { WorkOrderQueue } from "./order-queue";
+import { defaultDenyReadRoots, sandboxCommand } from "./sandbox";
+import { treeGit } from "./workspace";
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const ORDER_ID_RE = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -149,6 +151,7 @@ export function ensureSharedObjectStore(input: {
   }
 
   // Ensure origin/<branch> refs stay populated inside the bare object store.
+  runGit(storePath, home, ["config", "gc.pruneExpire", "never"]);
   const fetched = runGit(storePath, home, [
     "fetch", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*",
   ]);
@@ -156,6 +159,62 @@ export function ensureSharedObjectStore(input: {
     throw new Error(`failed to fetch shared object store for ${input.repo}: ${fetched.err || fetched.out}`);
   }
   return storePath;
+}
+
+/**
+ * Makes the order's own repository: its Git directory is `<root>/git` and it borrows objects from the shared store.
+ * Everything a commit or a merge writes is therefore under the order root, the only place the author may write, and
+ * the publisher stages the branch from `<root>/git` as it does for any work.
+ */
+function createOrderTree(args: {
+  input: PrepareOrderWorkspaceInput;
+  base: string;
+  root: string;
+  tree: string;
+  home: string;
+  sharedObjectStore: string;
+}): void {
+  const { input, base, root, tree, home, sharedObjectStore } = args;
+  const sha = (ref: string): string | null => {
+    const found = runGit(sharedObjectStore, home, ["rev-parse", "--verify", "-q", `${ref}^{commit}`]);
+    return found.ok ? found.out : null;
+  };
+  const remote = sha(`refs/remotes/origin/${input.branch}`);
+  if (input.resumeBranch && !remote) {
+    throw new Error(`remote branch origin/${input.branch} not found in shared object store for ${input.repo}`);
+  }
+  const upstream = remote ?? sha(`refs/remotes/origin/${base}`) ?? sha(base);
+  // Progress an earlier order of this chain saved. It wins over an unpushed branch, and over the remote branch only
+  // while it is still ahead of it: once the two have diverged the remote is what the pull request is.
+  const saved = sha(`refs/heads/${input.branch}`);
+  const savedWins = saved !== null && (remote === null
+    || runGit(sharedObjectStore, home, ["merge-base", "--is-ancestor", remote, saved]).ok);
+  const start = savedWins ? saved : upstream;
+  if (!start) throw new Error(`no start commit for ${input.branch} in the shared object store for ${input.repo}`);
+
+  const gitDir = join(root, "git");
+  rmSync(gitDir, { recursive: true, force: true });
+  const step = (cwd: string, gitArgs: string[]): void => {
+    const done = runGit(cwd, home, gitArgs);
+    if (!done.ok) throw new Error(`failed to create worktree for ${input.orderId}: ${done.err || done.out}`);
+  };
+  step(root, ["clone", "-q", "--shared", "--no-checkout", "--separate-git-dir", gitDir, "--", sharedObjectStore, tree]);
+  step(tree, ["fetch", "-q", "--prune", "--no-tags", sharedObjectStore, "+refs/remotes/origin/*:refs/remotes/origin/*"]);
+  step(tree, ["remote", "set-url", "origin", input.source]);
+  step(tree, ["checkout", "-q", "-B", input.branch, start]);
+}
+
+/** Brings one commit of an order's repository into the host-owned store. The order's repository is never trusted. */
+export function saveOrderCommit(input: { sharedObjectStore: string; root: string; home: string; ref: string }): { ok: boolean; err: string } {
+  const argv = sandboxCommand({ writableRoots: [input.sharedObjectStore], denyReadRoots: defaultDenyReadRoots() }, [
+    "git", ...NEUTRAL_GIT, "-c", "protocol.file.allow=always", "-c", "transfer.fsckObjects=true",
+    "fetch", "-q", "--no-tags", "--no-write-fetch-head", join(input.root, "git"), `+HEAD:${input.ref}`,
+  ]);
+  const proc = Bun.spawnSync(argv, {
+    cwd: input.sharedObjectStore,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: input.home, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+  });
+  return { ok: proc.exitCode === 0, err: proc.stderr.toString().trim() };
 }
 
 /**
@@ -187,61 +246,18 @@ export function prepareOrderWorkspace(input: PrepareOrderWorkspaceInput): OrderW
   mkdirSync(sharedPackageStore, { recursive: true, mode: 0o700 });
 
   if (existsSync(tree)) {
-    const headBranch = runGit(tree, home, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    // The author has had this tree, so the host only looks at it from inside the sandbox.
+    const headBranch = treeGit(root, home, ["rev-parse", "--abbrev-ref", "HEAD"], defaultDenyReadRoots());
     if (!headBranch.ok || headBranch.out !== input.branch) {
       throw new Error(
         `existing worktree ${tree} is on "${headBranch.out || "unknown"}", expected "${input.branch}"`,
       );
     }
-    const headCommit = runGit(tree, home, ["rev-parse", "--verify", "HEAD^{commit}"]);
-    if (!headCommit.ok) {
+    if (!treeGit(root, home, ["rev-parse", "--verify", "HEAD^{commit}"], defaultDenyReadRoots()).ok) {
       throw new Error(`existing worktree ${tree} has an unreadable HEAD commit`);
     }
   } else {
-    const remoteBranchRef = `refs/remotes/origin/${input.branch}`;
-    const hasRemoteBranch = runGit(sharedObjectStore, home, ["rev-parse", "--verify", `${remoteBranchRef}^{commit}`]).ok;
-    if (input.resumeBranch && !hasRemoteBranch) {
-      throw new Error(`remote branch origin/${input.branch} not found in shared object store for ${input.repo}`);
-    }
-
-    const startPoint = hasRemoteBranch
-      ? remoteBranchRef
-      : runGit(sharedObjectStore, home, ["rev-parse", "--verify", `refs/remotes/origin/${base}^{commit}`]).ok
-        ? `refs/remotes/origin/${base}`
-        : base;
-
-    const hasLocalBranch = runGit(sharedObjectStore, home, ["rev-parse", "--verify", `refs/heads/${input.branch}^{commit}`]).ok;
-    if (hasLocalBranch) {
-      const targetTip = runGit(sharedObjectStore, home, ["rev-parse", "--verify", `${startPoint}^{commit}`]);
-      const localTip = runGit(sharedObjectStore, home, ["rev-parse", "--verify", `refs/heads/${input.branch}^{commit}`]);
-      let needsFastForward = false;
-      if (targetTip.ok && localTip.ok && targetTip.out !== localTip.out) {
-        const localBehind = runGit(sharedObjectStore, home, ["merge-base", "--is-ancestor", localTip.out, targetTip.out]);
-        const localAhead = runGit(sharedObjectStore, home, ["merge-base", "--is-ancestor", targetTip.out, localTip.out]);
-        if (localBehind.ok) {
-          needsFastForward = true;
-        } else if (!localAhead.ok) {
-          throw new Error(`local branch ${input.branch} diverged from ${startPoint}; refusing to reset`);
-        }
-      }
-      const checkedOut = runGit(sharedObjectStore, home, ["worktree", "add", "--checkout", tree, input.branch]);
-      if (!checkedOut.ok) {
-        throw new Error(`failed to attach worktree for ${input.orderId}: ${checkedOut.err || checkedOut.out}`);
-      }
-      if (needsFastForward) {
-        const updated = runGit(tree, home, ["merge", "--ff-only", startPoint]);
-        if (!updated.ok) {
-          throw new Error(`failed to fast-forward ${input.branch} to ${startPoint}: ${updated.err || updated.out}`);
-        }
-      }
-    } else {
-      const added = runGit(sharedObjectStore, home, [
-        "worktree", "add", "-b", input.branch, tree, startPoint,
-      ]);
-      if (!added.ok) {
-        throw new Error(`failed to create worktree for ${input.orderId}: ${added.err || added.out}`);
-      }
-    }
+    createOrderTree({ input, base, root, tree, home, sharedObjectStore });
   }
 
   if (input.sharedNodeModulesDir) {
@@ -285,34 +301,35 @@ function lstatSafeExists(path: string): boolean {
   }
 }
 
-function checkRefCommit(cwd: string, home: string, ref: string): boolean {
-  return runGit(cwd, home, ["rev-parse", "--verify", `${ref}^{commit}`]).ok;
+function checkRefCommit(root: string, home: string, ref: string): boolean {
+  return treeGit(root, home, ["rev-parse", "--verify", `${ref}^{commit}`], defaultDenyReadRoots()).ok;
 }
 
 function archiveUnpushedIfNeeded(input: {
   orderId: string;
-  tree: string;
+  root: string;
+  store: string;
   home: string;
   baseBranch: string;
   dryRun: boolean;
 }): { ok: true; archiveRef?: string } | { ok: false; reason: string } {
-  const head = runGit(input.tree, input.home, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  const head = treeGit(input.root, input.home, ["rev-parse", "--verify", "HEAD^{commit}"], defaultDenyReadRoots());
   if (!head.ok) return { ok: true };
 
-  const branchRes = runGit(input.tree, input.home, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const branchRes = treeGit(input.root, input.home, ["rev-parse", "--abbrev-ref", "HEAD"], defaultDenyReadRoots());
   const currentBranch = branchRes.ok ? branchRes.out : "HEAD";
 
   let baselineRef: string | null = null;
-  if (currentBranch !== "HEAD" && checkRefCommit(input.tree, input.home, `refs/remotes/origin/${currentBranch}`)) {
+  if (currentBranch !== "HEAD" && checkRefCommit(input.root, input.home, `refs/remotes/origin/${currentBranch}`)) {
     baselineRef = `refs/remotes/origin/${currentBranch}`;
-  } else if (checkRefCommit(input.tree, input.home, `refs/remotes/origin/${input.baseBranch}`)) {
+  } else if (checkRefCommit(input.root, input.home, `refs/remotes/origin/${input.baseBranch}`)) {
     baselineRef = `refs/remotes/origin/${input.baseBranch}`;
-  } else if (checkRefCommit(input.tree, input.home, input.baseBranch)) {
+  } else if (checkRefCommit(input.root, input.home, input.baseBranch)) {
     baselineRef = input.baseBranch;
   }
 
   const rangeArg = baselineRef ? `${baselineRef}..HEAD` : "HEAD";
-  const countRes = runGit(input.tree, input.home, ["rev-list", "--count", rangeArg]);
+  const countRes = treeGit(input.root, input.home, ["rev-list", "--count", rangeArg], defaultDenyReadRoots());
   if (!countRes.ok) {
     return { ok: false, reason: `cannot count unpushed commits (${rangeArg}): ${countRes.err || countRes.out}` };
   }
@@ -325,7 +342,12 @@ function archiveUnpushedIfNeeded(input: {
   if (input.dryRun) {
     return { ok: true, archiveRef };
   }
-  const pushed = runGit(input.tree, input.home, ["push", "origin", `HEAD:refs/heads/${archiveRef}`]);
+  // Pushed from the store, never from the tree: its configuration is the author's.
+  if (!runGit(input.store, input.home, ["cat-file", "-e", `${head.out}^{commit}`]).ok) {
+    const saved = saveOrderCommit({ sharedObjectStore: input.store, root: input.root, home: input.home, ref: `refs/heads/${archiveRef}` });
+    if (!saved.ok) return { ok: false, reason: `failed to keep unpushed commits of ${input.orderId}: ${saved.err}` };
+  }
+  const pushed = runGit(input.store, input.home, ["push", "origin", `${head.out}:refs/heads/${archiveRef}`]);
   if (!pushed.ok) {
     return { ok: false, reason: `failed to push archive branch ${archiveRef}: ${pushed.err || pushed.out}` };
   }
@@ -378,14 +400,14 @@ export function cleanupFinishedOrderWorktrees(deps: {
 
     const orderDir = join(ordersDir, orderId);
     const tree = join(orderDir, "tree");
-    if (order.state === "dropped" && !deps.force && existsSync(tree)) {
-      const status = runGit(tree, sharedHome, ["status", "--porcelain"]);
+    if (!deps.force && existsSync(tree)) {
+      const status = treeGit(orderDir, sharedHome, ["status", "--porcelain"], defaultDenyReadRoots());
       if (!status.ok) {
         errors.push(`${orderId}: cannot inspect worktree status: ${status.err || status.out}`);
         continue;
       }
       if (status.out.length > 0) {
-        errors.push(`${orderId}: dropped worktree has uncommitted changes; pass force to delete`);
+        errors.push(`${orderId}: ${order.state} worktree has uncommitted changes; pass force to delete`);
         continue;
       }
     }
@@ -395,7 +417,8 @@ export function cleanupFinishedOrderWorktrees(deps: {
       if (existsSync(join(storePath, "HEAD"))) {
         const arc = archiveUnpushedIfNeeded({
           orderId,
-          tree,
+          root: orderDir,
+          store: storePath,
           home: sharedHome,
           baseBranch,
           dryRun: Boolean(deps.dryRun),
@@ -415,19 +438,7 @@ export function cleanupFinishedOrderWorktrees(deps: {
 
     try {
       const storePath = sharedObjectStorePath(workRootBase, order.repo);
-      if (existsSync(join(storePath, "HEAD"))) {
-        if (existsSync(tree)) {
-          const removeArgs = deps.force
-            ? ["worktree", "remove", "--force", tree]
-            : ["worktree", "remove", tree];
-          const detach = runGit(storePath, sharedHome, removeArgs);
-          if (!detach.ok) {
-            errors.push(`${orderId}: git worktree remove failed: ${detach.err || detach.out}`);
-            continue;
-          }
-        }
-        touchedStores.add(storePath);
-      }
+      if (existsSync(join(storePath, "HEAD"))) touchedStores.add(storePath);
       rmSync(orderDir, { recursive: true, force: true });
       removed.push(orderId);
     } catch (error) {

@@ -5,8 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { headlessAgent } from "../agents/headless";
 import { AgentLoader } from "../agents/loader";
@@ -43,6 +42,7 @@ import type { OrderSessionOutcome } from "./order-runner";
 import { createPublisher, type Publisher } from "./publish";
 import { createWorkTools } from "./tools";
 import { createHostPublish, sandboxedFetchSpawn } from "./publish-host";
+import { defaultDenyReadRoots } from "./sandbox";
 import { createHostCheckpoint } from "./publish-checkpoint-host";
 import { createHostTestRunner } from "./publish-test-runner";
 import { spawnRun } from "./publish-tests";
@@ -74,15 +74,7 @@ export function selectWorkAdapter(selection: "off" | "low" | undefined, create: 
   return selection === "low" ? create() : undefined;
 }
 
-/** Credentials and state the model's tools must not be able to read, when they exist on this host. */
-export function defaultDenyReadRoots(home = homedir()): string[] {
-  const candidates = [
-    join(home, ".anima", "secrets"), join(home, ".anima", "auth"), join(home, ".anima", "providers.d"),
-    join(home, ".anima", "work.db"), join(home, ".ssh"), join(home, ".config", "gh"), join(home, ".aws"),
-    join(home, ".gnupg"), join(home, ".netrc"), join(home, "Library", "Keychains"),
-  ];
-  return candidates.filter((path) => existsSync(path));
-}
+export { defaultDenyReadRoots };
 
 /** Read-only git in a work tree, under the same sandbox as the author's own tools (see `readTreeGit`). */
 export function gitInTree(cwd: string, args: string[]): string {

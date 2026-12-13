@@ -92,12 +92,13 @@ describe("order-workspace & Backops cleanup (#917)", () => {
     expect(ws1.env.PNPM_STORE_DIR).toContain("pkg-store");
     expect(ws1.env.BUN_INSTALL_CACHE_DIR).toContain("pkg-store");
 
-    // Both trees use a `.git` file pointing back to the shared bare store's worktrees dir (not full clones).
+    // Neither tree is a full clone: each borrows objects from the shared store.
     const gitPointer1 = readFileSync(join(ws1.tree, ".git"), "utf-8");
     const gitPointer2 = readFileSync(join(ws2.tree, ".git"), "utf-8");
     expect(gitPointer1).toContain("gitdir:");
-    expect(gitPointer1).toContain("worktrees");
-    expect(gitPointer2).toContain("worktrees");
+    // Each order's Git directory is its own, inside the order root (the only place the author may write).
+    expect(gitPointer1).toContain(join(ws1.orderId, "git"));
+    expect(gitPointer2).toContain(join(ws2.orderId, "git"));
     expect(lstatSync(join(ws1.tree, "node_modules")).isSymbolicLink()).toBe(true);
     expect(lstatSync(join(ws2.tree, "node_modules")).isSymbolicLink()).toBe(true);
   });
