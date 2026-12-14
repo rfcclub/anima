@@ -30,6 +30,7 @@ export default defineConfig({
           { text: 'Proxy System', link: '/misc/proxy-system' },
           { text: 'Prompt Caching', link: '/misc/prompt-caching' },
           { text: 'Garden System', link: '/misc/garden-system' },
+          { text: 'Shared Knowledge', link: '/misc/shared-knowledge' },
           { text: 'Agent Substrate', link: '/misc/agent-substrate' },
           { text: 'Colony Mesh', link: '/misc/colony-mesh' },
         ]
@@ -178,6 +179,7 @@ export default defineConfig({
             { text: 'Proxy System', link: '/misc/proxy-system' },
             { text: 'Prompt Caching', link: '/misc/prompt-caching' },
             { text: 'Garden System', link: '/misc/garden-system' },
+            { text: 'Shared Knowledge', link: '/misc/shared-knowledge' },
             { text: 'Agent Substrate', link: '/misc/agent-substrate' },
             { text: 'Colony Mesh', link: '/misc/colony-mesh' },
           ]
