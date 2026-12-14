@@ -48,7 +48,7 @@ describe("review message: merge standard", () => {
 const HEAD = "abc1234def5678abc1234def5678abc1234def56";
 const NOW = Date.parse("2026-10-14T01:00:00.000Z");
 
-async function promptFor(reviews: PullRequestReview[]): Promise<string> {
+async function promptFor(reviews: PullRequestReview[] | Error): Promise<string> {
   const claim: MeshClaim = { id: "claim-1", jobId: "job-1", worker: "jade@anima", state: "active", leaseExpiresAt: NOW + 300_000, evidenceRef: null };
   const job: MeshJob = {
     id: "job-1", enqueuer: "poller@mesh", type: "review", target: { repo: "rfcclub/anima", kind: "pr", number: 80, headSha: "abc1234" },
@@ -61,7 +61,10 @@ async function promptFor(reviews: PullRequestReview[]): Promise<string> {
       pullRequest: async () => ({ headSha: HEAD, state: "open", merged: false, title: "Queue", body: "Known limit: LIMIT-TEXT", author: "example-author" }),
       diff: async () => base.diff,
       issue: async () => ({ title: "Intent", body: "INTENT" }),
-      reviews: async () => reviews,
+      reviews: async () => {
+        if (reviews instanceof Error) throw reviews;
+        return reviews;
+      },
     },
     runTurn: async ({ message }) => { prompt = message; return undefined; },
     heartbeatMs: 60_000, turnTimeoutMs: 600_000, now: () => NOW, log: () => {},
@@ -85,6 +88,10 @@ describe("review job: round and description", () => {
     ]);
     expect(prompt).toContain("review round 3 of this pull request");
     expect(prompt).toContain("LIMIT-TEXT");
+  });
+
+  test("unreadable review history still reviews, as round 1", async () => {
+    expect(await promptFor(new Error("gh api exited 1"))).toContain("review round 1 of this pull request");
   });
 
   test("the first head is round 1", async () => {

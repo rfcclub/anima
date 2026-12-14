@@ -445,6 +445,17 @@ export class MeshJobConsumer {
     }
   }
 
+  /** The round only narrows a review, so an unreadable history means a full one (round 1), never a failed job. */
+  private async roundOf(lease: { signal: AbortSignal }, repo: string, number: number, headSha: string): Promise<number> {
+    try {
+      return reviewRoundNumber(await untilAborted(lease.signal, this.options.github.reviews(repo, number)), headSha);
+    } catch (error) {
+      if (lease.signal.aborted) throw error;
+      this.log("info", "review history unreadable", { repo, pr: number, error: redactSecrets(errorText(error)) });
+      return 1;
+    }
+  }
+
   private async runReview(worker: Worker, claim: MeshClaim, job: MeshJob, claimedAt: number): Promise<MeshJobReport | "lease-lost"> {
     const { repo, kind, number, headSha } = job.target;
     if (job.type !== "review" || kind !== "pr" || !headSha) {
@@ -513,7 +524,7 @@ export class MeshJobConsumer {
           diff,
           intent: await untilAborted(lease.signal, this.linkedIntent(repo, pr.body)),
           description: pr.body,
-          round: reviewRoundNumber(await untilAborted(lease.signal, this.options.github.reviews(repo, number)), headSha),
+          round: await this.roundOf(lease, repo, number, headSha),
           readable: Boolean(tree),
           ...(impact ? { impact } : {}),
         });
