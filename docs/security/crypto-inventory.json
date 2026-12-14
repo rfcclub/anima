@@ -502,6 +502,52 @@
       ]
     },
     {
+      "id": "recall-dedup-orientation-key",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of an orientation head's stable key",
+      "purpose": "Key an injected orientation head in the recall dedup state so the same head is not re-injected on a later turn",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one recall pass",
+      "trustBoundary": "developer tooling on one host: a dedup key, never an authorization",
+      "retention": "the dedup state",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "scripts/claude/recall-dedup.ts",
+      "symbols": [
+        "orientationItem"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "orientation-head-key",
+      "category": "non-security-hash",
+      "algorithm": "SHA-256 of a project's canonical orientation content",
+      "purpose": "Give one orientation head a stable key so deduplication recognises the same head across turns without depending on budget or freshness text",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the head it identifies",
+      "trustBoundary": "developer tooling on one host: a dedup key, never an authorization",
+      "retention": "carried with the head and recorded in the dedup state",
+      "externalConstraints": "none",
+      "rotation": "none",
+      "owner": "scripts",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "scripts/claude/orientation.ts",
+      "symbols": [
+        "orientationKey"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "recall-guard-shard",
       "category": "non-security-hash",
       "algorithm": "SHA-256 of a session id, first 32 bits as a shard index",
