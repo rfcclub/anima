@@ -2,8 +2,13 @@ import { Database, type Statement, type SQLQueryBindings } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { GoogleGenerativeAI, TaskType } from "@google/generative-ai";
-import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope } from "./contract";
+import type { AgentMemoryStore, AgentMemoryEntry, RecallOptions, BootstrapOptions, MemoryScope, RecentFilterOptions } from "./contract";
 import { configureMemoryWal } from "./sqlite-wal";
+import { addColumnIfMissing, applyMigrations } from "./schema-version";
+import { embeddingEgressDecision } from "./embedding-egress";
+
+/** Current on-disk schema version for the neuron graph (see `schema-version.ts`). */
+const SCHEMA_VERSION = 1;
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                              */
@@ -51,7 +56,7 @@ const RRF_K = 60;
  * Reciprocal Rank Fusion (RRF). Supports scope/tag/confidence filtering and
  * provides direct CRUD access to the underlying graph structure.
  */
-export class AnimaEntityStore {
+export class AnimaEntityStore implements AgentMemoryStore {
   private db!: Database;
   private stmtCache = new Map<string, Statement>();
   private embeddingClient: GoogleGenerativeAI | null = null;
@@ -80,141 +85,20 @@ export class AnimaEntityStore {
     }
   }
 
+  /**
+   * Bring the on-disk schema to `SCHEMA_VERSION`. Every statement below is
+   * idempotent, so a database from before versioning (version 0) is upgraded
+   * in place; the whole migration, including the FTS rebuild, is one
+   * transaction and a database from a newer binary is refused.
+   */
   private initializeSchema(): void {
     this.db.exec("PRAGMA foreign_keys=ON");
 
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS neurons (
-        id           TEXT PRIMARY KEY,
-        type         TEXT NOT NULL,
-        content      TEXT NOT NULL,
-        metadata     TEXT NOT NULL DEFAULT '{}',
-        access_count INTEGER NOT NULL DEFAULT 0,
-        created_at   TEXT NOT NULL,
-        updated_at   TEXT NOT NULL
-      )
-    `);
-
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS synapses (
-        id         TEXT PRIMARY KEY,
-        source_id  TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
-        target_id  TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
-        type       TEXT NOT NULL,
-        weight     REAL NOT NULL DEFAULT 1.0,
-        metadata   TEXT NOT NULL DEFAULT '{}'
-      )
-    `);
-
-    this.db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS neurons_fts USING fts5(
-        content,
-        content='neurons',
-        content_rowid='rowid',
-        tokenize='trigram'
-      )
-    `);
-
-    // Migration: rebuild FTS index with trigram tokenizer if existing DB uses the old default
-    {
-      const existing = this.db.prepare(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='neurons_fts'"
-      ).get() as { sql: string } | undefined;
-      if (!existing?.sql?.includes("trigram")) {
-        this.db.exec("DROP TRIGGER IF EXISTS neurons_ai");
-        this.db.exec("DROP TRIGGER IF EXISTS neurons_ad");
-        this.db.exec("DROP TRIGGER IF EXISTS neurons_au");
-        this.db.exec("DROP TABLE IF EXISTS neurons_fts");
-        this.db.exec(`
-          CREATE VIRTUAL TABLE neurons_fts USING fts5(
-            content,
-            content='neurons',
-            content_rowid='rowid',
-            tokenize='trigram'
-          )
-        `);
-        this.db.exec("INSERT INTO neurons_fts(neurons_fts) VALUES('rebuild')");
-      }
-    }
-
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS embeddings (
-        neuron_id TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
-        embedding BLOB NOT NULL,
-        model     TEXT NOT NULL,
-        PRIMARY KEY (neuron_id, model)
-      )
-    `);
-
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_synapses_source ON synapses(source_id)
-    `);
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_synapses_target ON synapses(target_id)
-    `);
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_neurons_type ON neurons(type)
-    `);
-
-    // FTS sync triggers
-    this.db.exec(`
-      CREATE TRIGGER IF NOT EXISTS neurons_ai AFTER INSERT ON neurons BEGIN
-        INSERT INTO neurons_fts(rowid, content) VALUES (new.rowid, new.content);
-      END
-    `);
-    this.db.exec(`
-      CREATE TRIGGER IF NOT EXISTS neurons_ad AFTER DELETE ON neurons BEGIN
-        INSERT INTO neurons_fts(neurons_fts, rowid, content) VALUES('delete', old.rowid, old.content);
-      END
-    `);
-    this.db.exec(`
-      CREATE TRIGGER IF NOT EXISTS neurons_au AFTER UPDATE ON neurons BEGIN
-        INSERT INTO neurons_fts(neurons_fts, rowid, content) VALUES('delete', old.rowid, old.content);
-        INSERT INTO neurons_fts(rowid, content) VALUES (new.rowid, new.content);
-      END
-    `);
-
-    // Migration: add scope/tags columns if they don't exist
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN scope TEXT");
-    } catch {
-      // Column already exists
-    }
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'");
-    } catch {
-      // Column already exists
-    }
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN source TEXT");
-    } catch {
-      // Column already exists
-    }
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN confidence REAL NOT NULL DEFAULT 0.5");
-    } catch {
-      // Column already exists
-    }
-    // Migration: add parent_ids and constraints columns for provenance tracking
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN parent_ids TEXT");
-    } catch {
-      // Column already exists
-    }
-    try {
-      this.db.exec("ALTER TABLE neurons ADD COLUMN constraints TEXT");
-    } catch {
-      // Column already exists
-    }
-
-    // Scratchpad table for session-scoped key-value notes
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS scratchpad (
-        key        TEXT PRIMARY KEY,
-        value      TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      )
-    `);
+    applyMigrations(this.db, {
+      dbPath: this.dbPath,
+      version: SCHEMA_VERSION,
+      migrate: (db) => this.migrateSchema(db),
+    });
 
     // Check embedding availability
     const apiKey = process.env.GEMINI_API_KEY;
@@ -228,11 +112,157 @@ export class AnimaEntityStore {
     }
   }
 
+  private migrateSchema(db: Database): void {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS neurons (
+        id           TEXT PRIMARY KEY,
+        type         TEXT NOT NULL,
+        content      TEXT NOT NULL,
+        metadata     TEXT NOT NULL DEFAULT '{}',
+        access_count INTEGER NOT NULL DEFAULT 0,
+        created_at   TEXT NOT NULL,
+        updated_at   TEXT NOT NULL
+      )
+    `);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS synapses (
+        id         TEXT PRIMARY KEY,
+        source_id  TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
+        target_id  TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
+        type       TEXT NOT NULL,
+        weight     REAL NOT NULL DEFAULT 1.0,
+        metadata   TEXT NOT NULL DEFAULT '{}'
+      )
+    `);
+
+    // A legacy database may carry an FTS table built with the old default
+    // tokenizer. Read its definition before touching anything: the rebuild
+    // belongs inside this migration's transaction, not in an unbounded
+    // startup write.
+    const existingFts = db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='neurons_fts'"
+    ).get() as { sql: string } | undefined;
+
+    const needsFtsRebuild = !existingFts?.sql?.includes("trigram");
+    if (needsFtsRebuild) {
+      // The triggers are recreated from scratch below, after the rebuild.
+      db.exec("DROP TRIGGER IF EXISTS neurons_ai");
+      db.exec("DROP TRIGGER IF EXISTS neurons_ad");
+      db.exec("DROP TRIGGER IF EXISTS neurons_au");
+      db.exec("DROP TABLE IF EXISTS neurons_fts");
+    }
+
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS neurons_fts USING fts5(
+        content,
+        content='neurons',
+        content_rowid='rowid',
+        tokenize='trigram'
+      )
+    `);
+
+    // A fresh FTS table starts empty, so an existing neuron table must be
+    // indexed here; on a new database the rebuild is a no-op.
+    if (needsFtsRebuild) {
+      db.exec("INSERT INTO neurons_fts(neurons_fts) VALUES('rebuild')");
+    }
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS embeddings (
+        neuron_id TEXT NOT NULL REFERENCES neurons(id) ON DELETE CASCADE,
+        embedding BLOB NOT NULL,
+        model     TEXT NOT NULL,
+        PRIMARY KEY (neuron_id, model)
+      )
+    `);
+
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_synapses_source ON synapses(source_id)
+    `);
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_synapses_target ON synapses(target_id)
+    `);
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_neurons_type ON neurons(type)
+    `);
+
+    // FTS sync triggers
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS neurons_ai AFTER INSERT ON neurons BEGIN
+        INSERT INTO neurons_fts(rowid, content) VALUES (new.rowid, new.content);
+      END
+    `);
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS neurons_ad AFTER DELETE ON neurons BEGIN
+        INSERT INTO neurons_fts(neurons_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+      END
+    `);
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS neurons_au AFTER UPDATE ON neurons BEGIN
+        INSERT INTO neurons_fts(neurons_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+        INSERT INTO neurons_fts(rowid, content) VALUES (new.rowid, new.content);
+      END
+    `);
+
+    // Legacy databases predate these columns. `addColumnIfMissing` absorbs only
+    // the already-present case: a locked or full database still throws.
+    addColumnIfMissing(db, "neurons", "scope", "TEXT");
+    addColumnIfMissing(db, "neurons", "tags", "TEXT NOT NULL DEFAULT '[]'");
+    addColumnIfMissing(db, "neurons", "source", "TEXT");
+    addColumnIfMissing(db, "neurons", "confidence", "REAL NOT NULL DEFAULT 0.5");
+    // Provenance tracking (parent_ids, constraints).
+    addColumnIfMissing(db, "neurons", "parent_ids", "TEXT");
+    addColumnIfMissing(db, "neurons", "constraints", "TEXT");
+
+    // Scratchpad table for session-scoped key-value notes
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS scratchpad (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+  }
+
   /* ------------------------------------------------------------------ */
   /*  AgentMemoryStore Interface Implementation                          */
   /* ------------------------------------------------------------------ */
 
   async remember(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): Promise<AgentMemoryEntry> {
+    const garbage = this.garbageEntry(entry);
+    if (garbage) return garbage;
+    return this.insertEntry(entry);
+  }
+
+  /**
+   * Atomic idempotent write (#631 review): the tag lookup and the insert run in one immediate
+   * transaction, so two writers that both saw the tag missing cannot both persist.
+   */
+  async rememberOnce(
+    tag: string,
+    entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
+  ): Promise<{ entry: AgentMemoryEntry; wrote: boolean; refused?: boolean }> {
+    return this.db.transaction(() => {
+      const existing = this.findRowByTag(tag);
+      if (existing) return { entry: this.toAgentMemoryEntry(existing), wrote: false };
+      // The garbage filter exists to keep auto-captured transcript noise and tool-call blobs out of
+      // the neuron table. A cross-session summary is generated text with its own source, not a
+      // transcript line, so it is never refused: refusing it would drop a conversation's
+      // continuity summary for good (#631 review).
+      const garbage = entry.source === "cross-session-memory" ? undefined : this.garbageEntry(entry);
+      // A refusal is not "already present": the content was never persisted, so the caller must
+      // not mark its work done (#631 review).
+      if (garbage) return { entry: garbage, wrote: false, refused: true };
+      const tags = entry.tags?.includes(tag) ? entry.tags : [...(entry.tags ?? []), tag];
+      return { entry: this.insertEntry({ ...entry, tags }), wrote: true };
+    }).immediate();
+  }
+
+  /** The no-op entry for content the store refuses to persist, or undefined for real content. */
+  private garbageEntry(
+    entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
+  ): AgentMemoryEntry | undefined {
     const content = entry.content ?? "";
     const stripped = content.trimStart();
     if (
@@ -243,7 +273,11 @@ export class AnimaEntityStore {
       const now = new Date().toISOString();
       return { id: "skipped-garbage", content, scope: entry.scope, tags: entry.tags ?? [], confidence: 0, source: entry.source, createdAt: now, metadata: {} };
     }
+    return undefined;
+  }
 
+  /** Insert one entry and start its embedding/provenance side effects. Synchronous by design. */
+  private insertEntry(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): AgentMemoryEntry {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const tagsJson = JSON.stringify(entry.tags ?? []);
@@ -255,12 +289,7 @@ export class AnimaEntityStore {
       "INSERT INTO neurons (id, type, content, scope, tags, source, confidence, metadata, parent_ids, constraints, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     ).run(id, entry.scope, entry.content, entry.scope, tagsJson, entry.source, entry.confidence ?? 0.5, JSON.stringify(metadata), parentIdsJson, constraintsJson, now, now);
 
-    // Fire-and-forget embedding generation
-    if (this.embeddingsAvailable) {
-      this.storeEmbedding(id, entry.content).catch((err) => {
-        console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
-      });
-    }
+    this.scheduleEmbedding(id, entry.content);
 
     // Auto-create synapses to parent entries (provenance edges)
     if (entry.parentIds && entry.parentIds.length > 0) {
@@ -349,9 +378,61 @@ export class AnimaEntityStore {
     return results.slice(0, maxEntries);
   }
 
+  /**
+   * Most recent records matching a filter, newest first, limited after the
+   * filter. `bootstrap()` samples the whole store, so a caller that needs the
+   * newest records of one kind cannot filter its result without losing records.
+   */
+  async recent(options: RecentFilterOptions): Promise<AgentMemoryEntry[]> {
+    const where: string[] = [];
+    const params: SQLQueryBindings[] = [];
+    if (options.scopes && options.scopes.length > 0) {
+      // Match the scope a record reports, falling back to its type only for
+      // legacy rows that predate the scope column. Testing scope and type
+      // independently would return a record whose (e.g. locked) scope differs
+      // from the requested kind just because its type happens to match.
+      const placeholders = options.scopes.map(() => "?").join(", ");
+      where.push(`(CASE WHEN scope IS NULL OR scope = '' THEN type ELSE scope END) IN (${placeholders})`);
+      params.push(...options.scopes);
+    }
+    if (options.since !== undefined) {
+      where.push("created_at >= ?");
+      params.push(options.since);
+    }
+    const sql = `SELECT * FROM neurons${
+      where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""
+    } ORDER BY created_at DESC, id DESC LIMIT ?`;
+    params.push(options.limit);
+    const rows = this.stmt(sql).all(...params) as Row[];
+    return rows.map((row) => this.toAgentMemoryEntry(row));
+  }
+
   /** Remove an entry by id. No-op if id does not exist. */
   async forget(id: string): Promise<void> {
     this.deleteNeuron(id);
+  }
+
+  /**
+   * Exact tag match — backs idempotent remember() (#631 review).
+   *
+   * The tags are a JSON array on the neuron row, so the match runs through `json_each` rather than
+   * a `LIKE` over the serialized array: a substring match would make `idem:a` hit `idem:ab` and
+   * dedupe the wrong write. Without this method every caller of the contract's dedupe path — the
+   * cross-session summary write included — had to assume "cannot dedupe" and always wrote.
+   */
+  async findByTag(tag: string): Promise<AgentMemoryEntry | undefined> {
+    const row = this.findRowByTag(tag);
+    return row ? this.toAgentMemoryEntry(row) : undefined;
+  }
+
+  /** The raw neuron row carrying an exact tag, or undefined. Backs findByTag/rememberOnce. */
+  private findRowByTag(tag: string): Row | undefined {
+    const row = this.stmt(
+      `SELECT * FROM neurons
+       WHERE EXISTS (SELECT 1 FROM json_each(neurons.tags) WHERE json_each.value = ?)
+       ORDER BY created_at DESC LIMIT 1`,
+    ).get(tag) as Row | null;
+    return row ?? undefined;
   }
 
   close(): void {
@@ -375,12 +456,7 @@ export class AnimaEntityStore {
       "INSERT INTO neurons (id, type, content, metadata, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)",
     ).run(id, type, content, metaJson, now, now);
 
-    // Fire-and-forget embedding generation
-    if (this.embeddingsAvailable) {
-      this.storeEmbedding(id, content).catch((err) => {
-        console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
-      });
-    }
+    this.scheduleEmbedding(id, content);
 
     return id;
   }
@@ -401,20 +477,104 @@ export class AnimaEntityStore {
     this.stmt(
       "INSERT INTO neurons (id, type, content, scope, tags, source, confidence, metadata, access_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
     ).run(id, n.type, n.content, n.scope, JSON.stringify(n.tags), n.source, n.confidence, JSON.stringify(n.metadata), now, now);
-    if (this.embeddingsAvailable) {
-      const pending: Promise<void> = this.storeEmbedding(id, n.content)
-        .catch((err) => {
-          console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
-        })
-        .finally(() => this.pendingEmbeddings.delete(pending));
-      this.pendingEmbeddings.add(pending);
-    }
+    this.scheduleEmbedding(id, n.content);
     return id;
   }
 
-  /** Wait for embeddings started by addNeuronRecord; call before close() or they are written to a closed DB and lost. */
+  /** Wait for in-flight embeddings; call before close() or they are written to a closed DB and lost. */
   async flushEmbeddings(): Promise<void> {
     while (this.pendingEmbeddings.size > 0) await Promise.all([...this.pendingEmbeddings]);
+  }
+
+  /**
+   * Embed every neuron that has no stored embedding yet and return the ids
+   * that were filled. A write-time embedding failure (rate limit, provider
+   * outage) leaves the neuron unreachable by vector search; this is the
+   * backfill that repairs those neurons. FTS recall is unaffected.
+   *
+   * A failed row is logged and skipped rather than thrown: this pass is the
+   * repair job, so one transient provider failure must not abandon the neurons
+   * behind it. They keep their missing embedding and are retried next pass.
+   *
+   * This runs unattended, long after the memory was written, so each row goes
+   * through `embeddingEgressDecision` before its content leaves the process:
+   * a locked scope (column or legacy metadata marker) or an explicit
+   * confidentiality flag keeps the neuron off the provider entirely.
+   *
+   * The scan pages by `(created_at, id)` and reads content only for rows that
+   * are eligible, so an ineligible row neither starves a later eligible one
+   * nor has its content loaded to decide.
+   */
+  async backfillEmbeddings(limit = 100): Promise<string[]> {
+    if (!this.embeddingsAvailable) return [];
+    const batchSize = 100;
+    const filled: string[] = [];
+    let cursor: { createdAt: string; id: string } | null = null;
+
+    while (filled.length < limit) {
+      const pending = this.stmt(
+        `SELECT n.id AS id, n.created_at AS created_at, n.scope AS scope, n.type AS type, n.metadata AS metadata
+         FROM neurons n
+         LEFT JOIN embeddings e ON e.neuron_id = n.id AND e.model = ?
+         WHERE e.neuron_id IS NULL
+           AND (? IS NULL OR n.created_at > ? OR (n.created_at = ? AND n.id > ?))
+         ORDER BY n.created_at ASC, n.id ASC
+         LIMIT ?`,
+      ).all(
+        EMBEDDING_MODEL,
+        cursor?.createdAt ?? null,
+        cursor?.createdAt ?? null,
+        cursor?.createdAt ?? null,
+        cursor?.id ?? null,
+        batchSize,
+      ) as Array<{
+        id: string;
+        created_at: string;
+        scope: string | null;
+        type: string | null;
+        metadata: string | null;
+      }>;
+      if (pending.length === 0) break;
+      cursor = { createdAt: pending[pending.length - 1].created_at, id: pending[pending.length - 1].id };
+
+      for (const row of pending) {
+        if (filled.length >= limit) break;
+        const decision = embeddingEgressDecision({
+          scope: row.scope,
+          type: row.type,
+          metadata: parseMeta(row.metadata ?? undefined),
+        });
+        if (!decision.eligible) continue;
+        // Content is read only for a row that may leave the process.
+        const content = this.stmt("SELECT content FROM neurons WHERE id = ?").get(row.id) as
+          | { content: string }
+          | undefined;
+        if (!content) continue;
+        // One failed row (rate limit, provider outage) must not abandon the
+        // rest of the pass: log it and move on. The neuron keeps no embedding,
+        // so the next pass picks it up again.
+        try {
+          await this.storeEmbedding(row.id, content.content);
+        } catch (err) {
+          console.error(`[anima-entity-store] embedding backfill failed for neuron ${row.id}:`, err);
+          continue;
+        }
+        // storeEmbedding reports success by leaving a row in `embeddings`.
+        if (this.getEmbedding(row.id) !== null) filled.push(row.id);
+      }
+    }
+    return filled;
+  }
+
+  /** Start an embedding for a neuron and track it so `flushEmbeddings()` can await it. */
+  private scheduleEmbedding(neuronId: string, text: string): void {
+    if (!this.embeddingsAvailable) return;
+    const pending: Promise<void> = this.storeEmbedding(neuronId, text)
+      .catch((err) => {
+        console.error(`[anima-entity-store] embedding failed for neuron ${neuronId}:`, err);
+      })
+      .finally(() => this.pendingEmbeddings.delete(pending));
+    this.pendingEmbeddings.add(pending);
   }
 
   /** Run fn in one SQLite transaction: any throw rolls back every write made inside. */
@@ -453,11 +613,7 @@ export class AnimaEntityStore {
       "UPDATE neurons SET content = ?, metadata = ?, updated_at = ?, confidence = COALESCE(?, confidence) WHERE id = ?",
     ).run(newContent, newMeta, now, confidence ?? null, id);
 
-    if (content && this.embeddingsAvailable) {
-      this.storeEmbedding(id, content).catch((err) => {
-        console.error(`[anima-entity-store] embedding failed for neuron ${id}:`, err);
-      });
-    }
+    if (content) this.scheduleEmbedding(id, content);
   }
 
   deleteNeuron(id: string): void {
@@ -785,18 +941,19 @@ export class AnimaEntityStore {
   /*  Internal — Embedding storage                                       */
   /* ------------------------------------------------------------------ */
 
+  /**
+   * Embed `text` and store it. Throws on a provider or write failure so the
+   * caller decides: `scheduleEmbedding` logs and drops it (a later backfill
+   * repairs the neuron), `backfillEmbeddings` logs and continues the pass.
+   */
   private async storeEmbedding(neuronId: string, text: string): Promise<void> {
-    try {
-      const values = await this.generateEmbedding(text);
-      const f32 = new Float32Array(values);
-      const buf = Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
+    const values = await this.generateEmbedding(text);
+    const f32 = new Float32Array(values);
+    const buf = Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
 
-      this.stmt(
-        "INSERT OR REPLACE INTO embeddings (neuron_id, embedding, model) VALUES (?, ?, ?)",
-      ).run(neuronId, buf, EMBEDDING_MODEL);
-    } catch {
-      // Graceful fallback
-    }
+    this.stmt(
+      "INSERT OR REPLACE INTO embeddings (neuron_id, embedding, model) VALUES (?, ?, ?)",
+    ).run(neuronId, buf, EMBEDDING_MODEL);
   }
 
   /* ------------------------------------------------------------------ */

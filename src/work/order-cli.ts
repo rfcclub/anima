@@ -5,7 +5,7 @@
 
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { WorkOrder, WorkOrderLane, WorkOrderQueue, WorkOrderState } from "./order-queue";
+import { normalizeEnqueueInput, type WorkOrder, type WorkOrderKind, type WorkOrderLane, type WorkOrderQueue, type WorkOrderState } from "./order-queue";
 import { migrateBlockedWorksToOrders, type MigrateBlockedWorksResult, type OrderMigrationGitHub } from "./order-migration";
 import { cleanupFinishedOrderWorktrees } from "./order-workspace";
 import type { WorkStore } from "./store";
@@ -19,10 +19,26 @@ export type WorkOrdersCommand =
   | { sub: "drop"; orderId: string; note?: string; json: boolean }
   | { sub: "cleanup"; root?: string; apply: boolean; force: boolean; archive: boolean; json: boolean }
   | { sub: "stats"; json: boolean }
-  | { sub: "migrate"; apply: boolean; json: boolean };
+  | { sub: "migrate"; apply: boolean; json: boolean }
+  /** The orchestrator's write path: one order, created on an agent's behalf when the agent cannot write it (#917). */
+  | {
+      sub: "create";
+      kind: WorkOrderKind;
+      repo: string;
+      issue?: number;
+      prNumber?: number;
+      prHead?: string;
+      reviewRound?: number;
+      assignee?: string;
+      priority?: number;
+      note?: string;
+      json: boolean;
+    };
 
 const USAGE = [
   "usage: anima work orders <subcommand> [options]",
+  "  create --kind implement|resolve-review|review --repo <owner/repo> (--issue <n> | --pr <n> --head <sha>)",
+  "         [--round <n>] [--assignee <id>] [--priority <n>] [--note <text>] [--json]",
   "  list [--agent <id>] [--state open|claimed|done|dropped] [--repo <owner/repo>] [--lane work|review] [--json]",
   "  pull --agent <id> [--lane work|review] [--json]   (no --lane means the work lane)",
   "  claim <orderId> --agent <id> [--lane work|review] [--json]",
@@ -33,6 +49,54 @@ const USAGE = [
   "  stats [--json]",
   "  migrate [--apply] [--json]",
 ].join("\n");
+
+/**
+ * The orchestrator's write path (#917): parse one order creation and refuse anything malformed before a row is
+ * written. It runs the same validation `enqueue` does, so a `create` that parses is a `create` that writes.
+ */
+function parseCreate(
+  kind: string | undefined,
+  repo: string | undefined,
+  issue: number | undefined,
+  prNumber: number | undefined,
+  prHead: string | undefined,
+  reviewRound: number | undefined,
+  assignee: string | undefined,
+  priority: number | undefined,
+  note: string | undefined,
+  positional: readonly string[],
+  json: boolean,
+): Extract<WorkOrdersCommand, { sub: "create" }> {
+  const usage = "usage: anima work orders create --kind implement|resolve-review|review --repo <owner/repo> (--issue <n> | --pr <n> --head <sha>) [--round <n>] [--assignee <id>] [--priority <n>] [--note <text>] [--json]";
+  if (positional.length > 0) throw new Error(usage);
+  if (kind === undefined) throw new Error(usage);
+  if (repo === undefined) throw new Error(usage);
+  // Throws the same RangeError `enqueue` would, so an order that parses here cannot fail to be written below.
+  normalizeEnqueueInput({
+    kind: kind as WorkOrderKind,
+    repo,
+    issue,
+    prNumber,
+    prHead,
+    reviewRound,
+    assignee,
+    priority,
+    handoffNote: note,
+  });
+  return {
+    sub: "create",
+    kind: kind as WorkOrderKind,
+    repo,
+    issue,
+    prNumber,
+    prHead,
+    reviewRound,
+    assignee,
+    priority,
+    note,
+    json,
+  };
+}
 
 function takeValue(args: readonly string[], index: number, flag: string): string {
   const value = args[index + 1];
@@ -60,6 +124,10 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
   let force = false;
   let archive = true;
   let maxDepth: number | undefined;
+  let kind: string | undefined;
+  let issue: number | undefined;
+  let reviewRound: number | undefined;
+  let priority: number | undefined;
   const positional: string[] = [];
 
   for (let i = 2; i < args.length; i++) {
@@ -80,7 +148,8 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
     } else if (token === "--root") {
       root = takeValue(args, i, token);
       i += 1;
-    } else if (token === "--agent") {
+    } else if (token === "--agent" || token === "--assignee") {
+      // `--assignee` is the order's own field name; it writes the same value `--agent` does.
       agent = takeValue(args, i, token);
       i += 1;
     } else if (token === "--state") {
@@ -99,6 +168,28 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
         throw new Error(`invalid lane "${raw}" (expected work|review)`);
       }
       lane = raw;
+      i += 1;
+    } else if (token === "--kind") {
+      const raw = takeValue(args, i, token);
+      if (raw !== "implement" && raw !== "resolve-review" && raw !== "review") {
+        throw new Error(`invalid kind "${raw}" (expected implement|resolve-review|review)`);
+      }
+      kind = raw;
+      i += 1;
+    } else if (token === "--issue") {
+      const n = Number(takeValue(args, i, token));
+      if (!Number.isSafeInteger(n) || n < 1) throw new Error("--issue must be a positive integer");
+      issue = n;
+      i += 1;
+    } else if (token === "--round") {
+      const n = Number(takeValue(args, i, token));
+      if (!Number.isSafeInteger(n) || n < 0) throw new Error("--round must be a non-negative integer");
+      reviewRound = n;
+      i += 1;
+    } else if (token === "--priority") {
+      const n = Number(takeValue(args, i, token));
+      if (!Number.isSafeInteger(n)) throw new Error("--priority must be an integer");
+      priority = n;
       i += 1;
     } else if (token === "--pr") {
       const n = Number(takeValue(args, i, token));
@@ -119,6 +210,8 @@ export function parseWorkOrdersArgs(args: readonly string[]): WorkOrdersCommand 
   }
 
   switch (sub) {
+    case "create":
+      return parseCreate(kind, repo, issue, prNumber, prHead, reviewRound, agent, priority, note, positional, json);
     case "list":
       if (positional.length > 0) throw new Error(USAGE);
       return { sub, agent, state, repo, lane, json };
@@ -166,6 +259,23 @@ function formatOrder(order: WorkOrder): string {
 /** Execute a parsed `anima work orders` command against `queue` and return printable stdout lines. */
 export function runWorkOrdersCommand(queue: WorkOrderQueue, cmd: WorkOrdersCommand): string {
   switch (cmd.sub) {
+    case "create": {
+      // Idempotent by unique key, exactly as the scan is: an orchestrator that retries a write gets the first order
+      // back rather than a duplicate (#917).
+      const res = queue.enqueue({
+        kind: cmd.kind,
+        repo: cmd.repo,
+        issue: cmd.issue,
+        prNumber: cmd.prNumber,
+        prHead: cmd.prHead,
+        reviewRound: cmd.reviewRound,
+        assignee: cmd.assignee,
+        priority: cmd.priority,
+        handoffNote: cmd.note,
+      });
+      if (cmd.json) return JSON.stringify(res, null, 2) + "\n";
+      return `${res.created ? "created" : "exists"} ${formatOrder(res.order)}\n`;
+    }
     case "list": {
       const orders = queue.list({
         ...(cmd.agent !== undefined ? { assignee: cmd.agent } : {}),

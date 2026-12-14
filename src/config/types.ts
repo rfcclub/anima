@@ -69,11 +69,14 @@ export interface ToolPolicy {
   readOnlyRoots?: string[];
   allowedTools?: string[];
   deniedPatterns?: string[];
-  /** Rollout flag for path/pattern enforcement. Default `warn`: log violations, change nothing. */
+  /** Rollout flag for path/pattern enforcement. Default `warn` (#751): log violations, change nothing. */
   enforce?: PolicyEnforceMode;
 }
 
 export type PolicyEnforceMode = "off" | "warn" | "block";
+
+/** The mode a room gets when its `policy` block declares no `enforce` (#751). */
+export const DEFAULT_POLICY_ENFORCE: PolicyEnforceMode = "warn";
 
 export interface SessionConfig {
   defaultMode: PermissionMode;
@@ -92,6 +95,10 @@ export interface SessionConfig {
   resetAfterDream?: boolean;
   /** Idle threshold for that reset; a session with a newer turn is left alone. Default 30 minutes. */
   resetIdleMs?: number;
+  /** Age at which the next `anima talk` closes this agent's open talk session and starts a fresh one. Default one day. */
+  talkRotateAgeMs?: number;
+  /** Turn count at which the next `anima talk` rotates the open talk session. Default 200. */
+  talkRotateTurns?: number;
 }
 
 export interface BootConfig {
@@ -305,6 +312,8 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
       substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
       resetAfterDream: readOptionalBoolean(session, "session.resetAfterDream"),
       resetIdleMs: readNumber(session, "session.resetIdleMs"),
+      talkRotateAgeMs: readNumber(session, "session.talkRotateAgeMs"),
+      talkRotateTurns: readNumber(session, "session.talkRotateTurns"),
     },
     boot: {
       gene,
@@ -585,7 +594,7 @@ function readBudget(value: unknown): BudgetOverrides | undefined {
 
 function readEnforceMode(parent: Record<string, unknown>, path: string): PolicyEnforceMode {
   const value = readAtPath(parent, path);
-  if (value === undefined) return "warn";
+  if (value === undefined) return DEFAULT_POLICY_ENFORCE;
   if (value !== "off" && value !== "warn" && value !== "block") {
     throw new ConfigValidationError(`invalid field: ${path}`);
   }
