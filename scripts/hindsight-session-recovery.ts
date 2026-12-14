@@ -19,10 +19,17 @@
  *   not carry one is reported as unknown rather than guessed from the working directory.
  *
  * Usage: bun scripts/hindsight-session-recovery.ts [--diagnostics <path>] [--transcripts <dir>]
+ *
+ * By default it reads the installed plugin's own paths: its diagnostics at
+ * `~/.hindsight/coding-agents-logs/diag.jsonl`, and its per-session journals, which the plugin
+ * writes under `$TMPDIR/hindsight-<harness>/<session id>.journal.jsonl` (older builds wrote
+ * `<session id>.jsonl`). `--transcripts <dir>` / `HINDSIGHT_TRANSCRIPTS_DIR` restrict the
+ * transcript search to one directory.
+ *
  * Exit code 0 when the report was produced (failures or not), 2 when it could not be read.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
 /** One `retain_failed` diagnostic the plugin wrote, with the timestamp it actually carried. */
@@ -51,19 +58,28 @@ const EVENT_NAMES = new Set(["retain_failed", "retain-failed"]);
 const SESSION = /^[A-Za-z0-9._:-]{1,200}$/;
 const PROJECT = /^[A-Za-z0-9._-]{1,200}$/;
 
-/** Epoch ms from a number (seconds or ms), a numeric string, or a parseable date string. */
+/** The largest value `new Date()` accepts; anything above it is not a usable time. */
+const MAX_EPOCH_MS = 8.64e15;
+
+/**
+ * Epoch ms from a number (seconds or ms), a numeric string, or a parseable date string.
+ * Values outside the range `Date` can represent (a nanosecond timestamp, say) are unusable and
+ * return undefined instead of becoming an Invalid Date that would abort the whole report.
+ */
 function readTimestamp(raw: unknown): number | undefined {
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw > 1e11 ? raw : raw * 1000;
+  if (typeof raw === "number" && Number.isFinite(raw)) return normalizeEpoch(raw);
   if (typeof raw === "string") {
     const trimmed = raw.trim();
-    if (/^\d+(\.\d+)?$/.test(trimmed)) {
-      const numeric = Number(trimmed);
-      return Number.isFinite(numeric) ? (numeric > 1e11 ? numeric : numeric * 1000) : undefined;
-    }
+    if (/^\d+(\.\d+)?$/.test(trimmed)) return normalizeEpoch(Number(trimmed));
     const parsed = Date.parse(trimmed);
     return Number.isFinite(parsed) ? parsed : undefined;
   }
   return undefined;
+}
+
+function normalizeEpoch(value: number): number | undefined {
+  const ms = value > 1e11 ? value : value * 1000;
+  return Number.isFinite(ms) && ms >= 0 && ms <= MAX_EPOCH_MS ? ms : undefined;
 }
 
 function readProject(raw: unknown): string | undefined {
@@ -133,7 +149,11 @@ export function projectFromTranscript(transcript: string): string | undefined {
   return undefined;
 }
 
-const stamp = (at: number | undefined): string => (at === undefined ? "no timestamp" : new Date(at).toISOString());
+const stamp = (at: number | undefined): string => {
+  if (at === undefined) return "no timestamp";
+  const date = new Date(at);
+  return Number.isNaN(date.getTime()) ? "no timestamp" : date.toISOString();
+};
 
 /**
  * The whole report, one line per finding. Sessions that failed more than once are listed once per
@@ -169,23 +189,50 @@ export function reportDiagnostics(deps: ReportDeps): string[] {
 
 // ── CLI ──────────────────────────────────────────────────────────────────────
 
-const DEFAULT_DIAGNOSTICS_PATH = join(homedir(), ".hindsight", "diagnostics.jsonl");
-const DEFAULT_TRANSCRIPTS_DIR = join(homedir(), ".hindsight", "transcripts");
+/** Where the installed plugin writes its diagnostics. */
+const DEFAULT_DIAGNOSTICS_PATH = join(homedir(), ".hindsight", "coding-agents-logs", "diag.jsonl");
 
 function arg(name: string): string | undefined {
   const i = Bun.argv.indexOf(`--${name}`);
   return i >= 0 ? Bun.argv[i + 1] : undefined;
 }
 
+/**
+ * The session's journal file. The plugin keeps it at `$TMPDIR/hindsight-<harness>/<session>.journal.jsonl`
+ * (older builds used `<session>.jsonl`), so both names are tried in every `hindsight-*` directory.
+ * An explicit `--transcripts <dir>` is searched on its own; otherwise the temp directory is scanned.
+ */
+export function findTranscript(sessionId: string, transcriptsDir?: string): string | undefined {
+  const dirs = transcriptsDir === undefined ? pluginJournalDirs() : [transcriptsDir];
+  for (const dir of dirs) {
+    for (const name of [`${sessionId}.journal.jsonl`, `${sessionId}.jsonl`]) {
+      const path = join(dir, name);
+      if (existsSync(path)) return path;
+    }
+  }
+  return undefined;
+}
+
+/** Every `$TMPDIR/hindsight-*` directory the plugin may have used for a harness. */
+function pluginJournalDirs(): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(tmpdir()).filter((name) => name.startsWith("hindsight-"));
+  } catch {
+    return [];
+  }
+  return names.sort().map((name) => join(tmpdir(), name));
+}
+
 if (import.meta.main) {
   const diagnosticsPath = arg("diagnostics") ?? Bun.env.HINDSIGHT_DIAGNOSTICS ?? DEFAULT_DIAGNOSTICS_PATH;
-  const transcriptsDir = arg("transcripts") ?? Bun.env.HINDSIGHT_TRANSCRIPTS_DIR ?? DEFAULT_TRANSCRIPTS_DIR;
+  const transcriptsDir = arg("transcripts") ?? Bun.env.HINDSIGHT_TRANSCRIPTS_DIR;
 
   const deps: ReportDeps = {
     readDiagnostics: () => (existsSync(diagnosticsPath) ? readFileSync(diagnosticsPath, "utf8") : ""),
     readTranscript: (sessionId: string) => {
-      const path = join(transcriptsDir, `${sessionId}.jsonl`);
-      return existsSync(path) ? readFileSync(path, "utf8") : undefined;
+      const path = findTranscript(sessionId, transcriptsDir);
+      return path === undefined ? undefined : readFileSync(path, "utf8");
     },
   };
 

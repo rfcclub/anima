@@ -165,3 +165,34 @@ test("HR-16: the CLI says so when the diagnostics file is missing", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("HR-17: an out-of-range nanosecond timestamp is reported as a problem and does not abort the report", () => {
+  const diagnostics = pluginRow("session-a", 1_700_000_000_000) + pluginRow("session-b", 1.7e18);
+  const report = parseRetainFailures(diagnostics);
+  expect(report.problems).toEqual(["diagnostics line 2: unusable timestamp 1700000000000000000 for session session-b"]);
+  expect(report.failures.map((failure) => failure.sessionId)).toEqual(["session-a", "session-b"]);
+  expect(report.failures[1]!.at).toBeUndefined();
+});
+
+test("HR-18: the CLI finds the plugin's default diagnostics and journals when no flags are given", async () => {
+  const home = mkdtempSync(join(tmpdir(), "hindsight-home-"));
+  const tmp = mkdtempSync(join(tmpdir(), "hindsight-tmp-"));
+  try {
+    Bun.spawnSync(["mkdir", "-p", join(home, ".hindsight", "coding-agents-logs")]);
+    writeFileSync(join(home, ".hindsight", "coding-agents-logs", "diag.jsonl"), pluginRow("session-a", 1_700_000_000_000, { cwd: "/work/orca" }));
+    Bun.spawnSync(["mkdir", "-p", join(tmp, "hindsight-claude-code")]);
+    writeFileSync(join(tmp, "hindsight-claude-code", "session-a.journal.jsonl"), `${JSON.stringify({ role: "user", content: "hi" })}\n`);
+
+    const child = Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, "hindsight-session-recovery.ts")],
+      { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: tmp } },
+    );
+    const stdout = child.stdout.toString();
+    expect(child.exitCode).toBe(0);
+    expect(stdout).toContain("session-a: bank coding-agent::orca");
+    expect(stdout).toContain("1 failed write-back across 1 session; nothing was sent");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
