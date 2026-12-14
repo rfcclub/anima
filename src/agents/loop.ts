@@ -340,8 +340,11 @@ export async function runLoopMode(
         : buildSystemPrompt(agent, {
           mode: (options.permissionMode as never) ?? agent.config.session.defaultMode,
           loop: true,
-          sharedKnowledgeCatalog: sharedKnowledgeCatalogText(provider),
-          provider,
+          // Gate on the provider that receives this turn: a prewalk swap can
+          // replace a local walker with a remote executor between turns, and
+          // the catalog must never follow the initial provider to a remote one.
+          sharedKnowledgeCatalog: sharedKnowledgeCatalogText(activeProvider),
+          provider: activeProvider,
         });
       const skillsSection = !inHandoff ? formatSkillsPromptSection(skillSession) : "";
       const sys = skillsSection ? `${baseSys}\n\n${skillsSection}` : baseSys;
