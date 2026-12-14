@@ -48,6 +48,8 @@ describe("review message: merge standard", () => {
 const HEAD = "abc1234def5678abc1234def5678abc1234def56";
 const NOW = Date.parse("2026-10-14T01:00:00.000Z");
 
+const marked: Array<{ repo: string; pr: number; agent: string }> = [];
+
 async function promptFor(reviews: PullRequestReview[] | Error): Promise<string> {
   const claim: MeshClaim = { id: "claim-1", jobId: "job-1", worker: "jade@anima", state: "active", leaseExpiresAt: NOW + 300_000, evidenceRef: null };
   const job: MeshJob = {
@@ -68,6 +70,7 @@ async function promptFor(reviews: PullRequestReview[] | Error): Promise<string> 
     },
     runTurn: async ({ message }) => { prompt = message; return undefined; },
     heartbeatMs: 60_000, turnTimeoutMs: 600_000, now: () => NOW, log: () => {},
+    markReviewed: async (input) => { marked.push(input); },
   });
   await consumer.tick();
   return prompt;
@@ -75,6 +78,17 @@ async function promptFor(reviews: PullRequestReview[] | Error): Promise<string> 
 
 const review = (commitId: string, body: string, authorType = "Bot"): PullRequestReview =>
   ({ commitId, body, authorType, submittedAt: "2026-10-13T01:00:00Z", url: "https://github.com/rfcclub/anima/pull/80#r" });
+
+describe("review job: the reviewer's mark", () => {
+  test("marks the pull request once the review is on GitHub, and only then", async () => {
+    marked.length = 0;
+    await promptFor([]);
+    expect(marked).toEqual([]);
+
+    await promptFor([{ ...review(HEAD, "Reviewer: jade\nAPPROVE"), submittedAt: "2026-10-14T01:02:00Z" }]);
+    expect(marked).toEqual([{ repo: "rfcclub/anima", pr: 80, agent: "jade" }]);
+  });
+});
 
 describe("review job: round and description", () => {
   test("counts the earlier heads that agent apps reviewed", async () => {
