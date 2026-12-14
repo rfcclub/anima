@@ -1,4 +1,6 @@
-import { checkSkillsConfig, loadWorkConfig, type BudgetConfig, type WorkCaps } from "../work/config";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { checkSkillsConfig, loadWorkConfig, type BudgetConfig, type WorkCaps, type WorkProfiles, type WorkProviderCaps } from "../work/config";
 import type { SkillsConfig } from "../skills/types";
 import { normalizeSafeRelativePath, type FoveaConfig } from "../work/fovea";
 
