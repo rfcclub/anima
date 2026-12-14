@@ -6,6 +6,20 @@ After several restarts in one evening the order lane ran half its slots: the ord
 ## Problem
 A lane claim is renewed by the running session. When the process restarts, nothing renews it and nothing resumes it: the order waits for the stale-claim timeout (the session limit plus a margin, about three hours), and a second timeout drops it.
 
+## Repro steps
+1. Run the order lane until it has orders in progress.
+2. Restart the service.
+3. Read the work orders table a few minutes later.
+
+## Expected
+The unfinished orders are picked up again.
+
+## Actual
+They stay "claimed" with an unchanged claim time and no session, until the stale-claim timeout.
+
+## Environment
+ANIMA order lane, `orderMode` active, current master.
+
 ## Desired outcome
 After a restart the lane takes its own unfinished claims back within minutes.
 
