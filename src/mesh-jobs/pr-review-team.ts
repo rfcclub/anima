@@ -178,6 +178,11 @@ export function prReviewTeam(input: PrReviewTeamInput): string[] {
   // Holders still to look at this head go first and alone; once they have decided, the usual two apply.
   const holders = pending(input, active.filter((row) => row.heldCr).map((row) => row.meshId));
   if (holders.length > 0) return holders;
+  // Anyone else already on this pull request waits while they are full; their place is not given to a third.
+  const full = new Set(active
+    .filter((row) => row.askedHead !== input.head && (input.load[row.meshId] ?? 0) >= PR_REVIEW_QUOTA
+      && reviewerOf(work, row.meshId)?.pool !== false)
+    .map((row) => row.meshId));
   const pool = active.filter((row) => reviewerOf(work, row.meshId)?.pool !== false).map((row) => row.meshId);
   const outside = active.filter((row) => reviewerOf(work, row.meshId)?.pool === false).map((row) => row.meshId);
   const team = pool.slice(0, PR_REVIEW_TEAM_SIZE);
@@ -187,7 +192,7 @@ export function prReviewTeam(input: PrReviewTeamInput): string[] {
       team.push(meshId);
     }
   }
-  return pending(input, [...team, ...outside]);
+  return pending(input, [...team, ...outside]).filter((meshId) => !full.has(meshId));
 }
 
 /** Records that this reviewer now has this head in hand, which counts toward their quota. */
@@ -195,8 +200,9 @@ export function noteAsked(input: PrReviewTeamInput, meshId: string): void {
   const row = input.memory.prReviewers(input.repo, input.number).find((entry) => entry.meshId === meshId);
   if (!row || row.askedHead === input.head) return;
   input.memory.markPrReviewer(input.repo, input.number, meshId, { askedHead: input.head });
-  // A change request they already hold on this pull request is counted once.
-  if (!row.heldCr) input.load[meshId] = (input.load[meshId] ?? 0) + 1;
+  // A change request still standing on this pull request was already counted; one GitHub dismissed was not.
+  const login = reviewerOf(input.work, meshId)?.login.toLowerCase() ?? "";
+  if (opinions(input.reviews).get(login)?.state !== "CHANGES_REQUESTED") input.load[meshId] = (input.load[meshId] ?? 0) + 1;
 }
 
 /** The next reviewer in the queue for one who has been free and silent past the deadline, or null. */

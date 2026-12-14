@@ -215,6 +215,29 @@ describe("the review queue", () => {
   });
 });
 
+describe("the quota on a new head", () => {
+  const held = (name: string, numbers: number[]): Record<number, Pr> => Object.fromEntries(numbers.map((number) => [number, {
+    reviews: [review(name, "CHANGES_REQUESTED", HEAD, 1), review("bea", "APPROVED", HEAD, 2)],
+  }]));
+
+  test("a full reviewer who did not ask for changes waits, and nobody takes a third place", async () => {
+    await dispatch({ 1: {} });
+
+    const asked = await dispatch({ ...held("ann", [11, 12, 13, 14]), 1: { head: NEXT, reviews: [review("ann", "DISMISSED", HEAD, 3)] } });
+
+    expect(asked[1]).toEqual(["bea"]);
+  });
+
+  test("re-reviewing a change request GitHub dismissed still counts toward the four", async () => {
+    await dispatch({ 1: { reviews: [review("ann", "CHANGES_REQUESTED", HEAD, 7)] } });
+
+    const asked = await dispatch({ ...held("ann", [11, 12, 13]), 1: { head: NEXT, reviews: [review("ann", "DISMISSED", HEAD, 7)] }, 99: {} });
+
+    expect(asked[1]).toEqual(["ann"]);
+    expect(asked[99]).not.toContain("ann");
+  });
+});
+
 describe("handing a review on", () => {
   test("after 10 minutes the next in the queue takes over; the old label and change request go", async () => {
     await dispatch({ 1: { reviews: [review("ann", "CHANGES_REQUESTED", HEAD, 7)] } });
