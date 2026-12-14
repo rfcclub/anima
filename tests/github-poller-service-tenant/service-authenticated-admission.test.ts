@@ -219,10 +219,14 @@ describe("authenticated service admission over HTTP", () => {
       { clientId: "poller", surfaceId: "poller", message: "join" },
       bearer(),
     ));
+    // The surface decides the Mesh instance id, so an unbound one would be a second installation
+    // under the same service credential.
+    const wrongSurface = await fetch(joinRequest({ ...serviceJoinBody(), surfaceId: "poller-2" }, bearer()));
 
     expect(wrongClient.status).toBe(400);
     expect(wrongInstallation.status).toBe(400);
     expect(noInstallation.status).toBe(400);
+    expect(wrongSurface.status).toBe(400);
     expect(enrolls).toEqual([]);
     expect(leaseIds(dbPath)).toEqual([]);
     expect(sessionKinds(dbPath)).toEqual([]);
