@@ -271,6 +271,50 @@ describe("order-runner (#917)", () => {
   });
 });
 
+describe("a review order starts only on the current pull request head", () => {
+  const reviewOrder = () => {
+    const seed = join(dir, "seed");
+    gitIn(seed, ["checkout", "-q", "-b", "finn/pr-80"]);
+    writeFileSync(join(seed, "CODE.ts"), "one\n", "utf-8");
+    gitIn(seed, ["add", "CODE.ts"]);
+    gitIn(seed, ["commit", "-qm", "one"]);
+    gitIn(seed, ["push", "-q", originDir, "finn/pr-80"]);
+    const head = gitIn(seed, ["rev-parse", "HEAD"]);
+    queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 80, prHead: head, assignee: "finn" });
+    return head;
+  };
+  const run = (head: string, sessions: string[]) => runNextWorkOrder({
+    agent: "finn",
+    queue,
+    workRootBase,
+    resolveRepoSource: () => originDir,
+    resolveContext: () => ({ branch: "finn/pr-80", head }),
+    runSession: async () => { sessions.push("ran"); return { status: "error", reason: "stop here" }; },
+  });
+
+  hostTest("the session does not run when the tree does not contain the head, and no round is spent", async () => {
+    reviewOrder();
+    const sessions: string[] = [];
+
+    // GitHub already has a newer head than the one this host could fetch.
+    const res = await run("f".repeat(40), sessions);
+
+    expect(sessions).toEqual([]);
+    expect(res.status).toBe("dropped");
+    if (res.status === "dropped") expect(res.reason).toContain("pull request head");
+    expect(queue.resolveReviewRounds({ repo: "org/anima", prNumber: 80 }).count).toBe(0);
+  });
+
+  hostTest("the session runs when the tree contains the head", async () => {
+    const head = reviewOrder();
+    const sessions: string[] = [];
+
+    await run(head, sessions);
+
+    expect(sessions).toEqual(["ran"]);
+  });
+});
+
 describe("a claim another process took over", () => {
   hostTest("the claim is renewed while the order's context is still being resolved", async () => {
     const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 70, assignee: "finn" }).order;

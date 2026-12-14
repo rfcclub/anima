@@ -18,6 +18,7 @@ import { DEFAULT_MAX_HANDOFF_DEPTH, type WorkOrder, type WorkOrderLane, type Wor
 import {
   cleanupFinishedOrderWorktrees,
   orderWorktreeRoot,
+  orderTreeContains,
   prepareOrderWorkspace,
   saveOrderCommit,
   type CleanupWorktreesResult,
@@ -31,6 +32,8 @@ export interface OrderExecutionContext {
   feedback?: string;
   branch?: string;
   base?: string;
+  /** The pull request head read from GitHub for this order; the tree must contain it before a session runs. */
+  head?: string;
   /** GitHub reported that the pull request conflicts with its base. */
   conflicting?: boolean;
 }
@@ -198,6 +201,11 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       resumeBranch: order.kind === "resolve-review",
       sharedNodeModulesDir: deps.sharedNodeModulesDir,
     });
+    // A refresh from GitHub can fail without a trace, leaving the tree behind. Work on it would undo newer commits.
+    // The drop is a preparation failure, so it spends no resolve-review round and the next scan orders it again.
+    if (context.head && !orderTreeContains(workspace, context.head)) {
+      throw new Error(`pull request head ${context.head} is not in the work tree`);
+    }
     renew();
   } catch (error) {
     stopHeartbeat();
