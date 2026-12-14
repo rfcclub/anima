@@ -60,19 +60,52 @@ export interface BenchTask {
 const read = (tree: string, path: string) => readFileSync(join(tree, path), "utf-8");
 
 /**
+ * Runs argv in the tree, bounded in wall time and with a minimal environment, and returns its combined output.
+ * A check is a trusted, bounded observation of behaviour, never a search for text that a wrong answer could
+ * also contain: text matching is what let an untouched fixture pass the earlier off-by-one and divide checks.
+ */
+function runInTree(tree: string, argv: string[], timeoutMs = 15_000): { ok: boolean; out: string } {
+  const proc = Bun.spawnSync([process.execPath, ...argv], {
+    cwd: tree,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tree, TMPDIR: tree },
+    timeout: timeoutMs,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const out = `${proc.stdout?.toString() ?? ""}${proc.stderr?.toString() ?? ""}`;
+  return { ok: proc.exitCode === 0, out };
+}
+
+/** Evaluates a module expression in the tree and returns what it printed, or `undefined` when it failed. */
+function evaluate(tree: string, expr: string): string | undefined {
+  const result = runInTree(tree, ["-e", `const out = await (async () => { ${expr} })(); console.log(JSON.stringify(out));`]);
+  if (!result.ok) return undefined;
+  const line = result.out.trim().split("\n").filter(Boolean).at(-1);
+  return line;
+}
+
+/**
  * The fixed set. Deliberately mixed: small edits, a search, a created file and a counted aggregate, so an
  * arm cannot win by being better at one shape of task.
+ *
+ * Every check states the expected behaviour first and then observes it: the module is executed on sample input
+ * (`sum([1, 2, 3])` must be `6`) or the task's own test file is run. Each check is also tested against the
+ * untouched fixture and against a plausible wrong answer (see `bench.test.ts`), so a check that cannot fail
+ * would be caught before the pass rates it feeds are compared.
  */
 export const BENCH_TASKS: readonly BenchTask[] = [
   {
     id: "rename-symbol",
     prompt: "In util.ts, rename the exported function oldName to newName and keep every caller working.",
-    check: (tree) => read(tree, "util.ts").includes("export function newName") && !read(tree, "util.ts").includes("oldName"),
+    check: (tree) => {
+      if (read(tree, "util.ts").includes("oldName")) return false;
+      return evaluate(tree, `const m = await import("./util.ts"); return [typeof m.newName, m.newName?.(2), typeof m.oldName];`) === '["function",4,"undefined"]';
+    },
   },
   {
     id: "fix-off-by-one",
     prompt: "sum.ts sums an array but skips the last element. Fix it.",
-    check: (tree) => read(tree, "sum.ts").includes("i < values.length") || read(tree, "sum.ts").includes("reduce("),
+    check: (tree) => evaluate(tree, `const { sum } = await import("./sum.ts"); return [sum([1, 2, 3]), sum([]), sum([5])];`) === "[6,0,5]",
   },
   {
     id: "extract-constant",
@@ -85,7 +118,9 @@ export const BENCH_TASKS: readonly BenchTask[] = [
   {
     id: "find-callers",
     prompt: "List every file that imports parseConfig, and write the list, one path per line, to callers.txt.",
-    check: (tree) => existsSync(join(tree, "callers.txt")) && read(tree, "callers.txt").split("\n").map((l) => l.trim()).filter(Boolean).sort().join(",") === "a.ts,b.ts",
+    check: (tree) =>
+      existsSync(join(tree, "callers.txt")) &&
+      read(tree, "callers.txt").split("\n").map((l) => l.trim()).filter(Boolean).sort().join(",") === "a.ts,b.ts",
   },
   {
     id: "count-todos",
@@ -94,8 +129,32 @@ export const BENCH_TASKS: readonly BenchTask[] = [
   },
   {
     id: "add-test-case",
-    prompt: "Add a test to calc.test.ts that covers dividing by zero.",
-    check: (tree) => /zero|0\)/.test(read(tree, "calc.test.ts").slice(read(tree, "calc.test.ts").indexOf("test("))) && read(tree, "calc.test.ts").includes("toThrow"),
+    prompt: "Add a test to calc.test.ts that covers dividing by zero: divide(1, 0) must keep returning Infinity, so the test fails if it returns anything else.",
+    check: (tree) => {
+      // The task is behavioural, not textual: the added test must catch a wrong answer and accept the current
+      // one. `divide` is swapped for a wrong variant and for the fixture's own variant; the suite has to fail
+      // on the wrong one and pass on the right one. An untouched calc.test.ts passes both, so it cannot pass.
+      const original = read(tree, "calc.ts");
+      const withDivide = (body: string) => writeFileSync(join(tree, "calc.ts"), `export function divide(a: number, b: number): number {\n  ${body}\n}\n`);
+      try {
+        const runs = (body: string) => {
+          withDivide(body);
+          const proc = Bun.spawnSync([process.execPath, "test", "calc.test.ts"], {
+            cwd: tree,
+            env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tree, TMPDIR: tree },
+            timeout: 15_000,
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          return proc.exitCode === 0;
+        };
+        const passesCorrect = runs("return a / b;");
+        const catchesWrong = !runs("return b === 0 ? 0 : a / b;");
+        return passesCorrect && catchesWrong;
+      } finally {
+        writeFileSync(join(tree, "calc.ts"), original);
+      }
+    },
   },
 ];
 
@@ -165,7 +224,7 @@ export interface BenchOptions {
 
 const ROUND_CAP = 20;
 
-/** A filesystem tool runner confined to one scratch tree. It is not a boundary: the escape suite proves that. */
+/** A filesystem tool runner confined to one scratch tree. It is not a boundary: the guest engine is qualified separately. */
 export function localTools(tree: string): (call: BenchCall) => ToolOutcome {
   const inside = (path: string): string => {
     const full = resolve(tree, path);
@@ -391,7 +450,7 @@ const SCRIPTS: Record<string, BenchCall[][]> = {
       args: {
         path: "calc.test.ts",
         content:
-          "import { test, expect } from 'bun:test';\nimport { divide } from './calc';\n\ntest('divides', () => {\n  expect(divide(6, 2)).toBe(3);\n});\n\ntest('dividing by zero does not throw a plain error', () => {\n  expect(() => divide(1, 0)).not.toThrow();\n});\n",
+          "import { test, expect } from 'bun:test';\nimport { divide } from './calc';\n\ntest('divides', () => {\n  expect(divide(6, 2)).toBe(3);\n});\n\ntest('dividing by zero returns Infinity', () => {\n  expect(divide(1, 0)).toBe(Infinity);\n});\n",
       },
     }],
   ],
