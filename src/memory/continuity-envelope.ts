@@ -16,11 +16,21 @@ import type { MemoryScope } from "./contract";
 export const CONTINUITY_ENVELOPE_VERSION = 1;
 
 /**
- * Who may see a record. Records are visible to their identity only unless a
- * stricter or explicitly published scope is declared; there is no implicit
- * colony-wide value, so `"colony"` and unknown strings are rejected.
+ * Who may see a record:
+ * - `self`: only the identity that owns the record. The default and strictest.
+ * - `trusted`: other identities the owner explicitly admitted.
+ * - `shared`: intentionally published to a wider audience.
+ *
+ * There is no implicit colony-wide value, so `"colony"` and unknown strings are
+ * rejected.
+ *
+ * These tokens deliberately share nothing with `MemoryScope`. A memory scope
+ * says what a record *is* (`"private"`, `"heartwood"`, ...); a visibility says
+ * who may *read* it. Reusing one string for both invites code to mistake a
+ * storage scope for an access permission: a privately scoped record is stored
+ * with `visibility: "self"`, and nothing here is named `"private"`.
  */
-export const CONTINUITY_VISIBILITIES = ["identity", "private", "heartwood", "shared"] as const;
+export const CONTINUITY_VISIBILITIES = ["self", "trusted", "shared"] as const;
 export type ContinuityVisibility = (typeof CONTINUITY_VISIBILITIES)[number];
 
 /**
@@ -154,6 +164,18 @@ const MEMORY_SCOPES: readonly MemoryScope[] = [
   "skill", "relationship",
 ];
 
+// A scope and a visibility answer different questions, so the same token must
+// never serve as both. Checked at load time, not just in a test, so a future
+// edit that reintroduces an overlap fails loudly instead of quietly granting
+// read access to anything whose storage scope happens to be named the same.
+for (const visibility of CONTINUITY_VISIBILITIES) {
+  if ((MEMORY_SCOPES as readonly string[]).includes(visibility)) {
+    throw new ContinuityEnvelopeError(
+      `visibility ${visibility} must not reuse a memory scope name`,
+    );
+  }
+}
+
 /**
  * Validates an untrusted envelope. Unknown versions and missing actor/provenance
  * are refused rather than guessed; the caller stores nothing on a throw.
@@ -246,17 +268,26 @@ export function collidedRecordKey(idempotencyKey: string, signature: string): st
  */
 export function coalesceExactDuplicates(records: ContinuityEnvelopeV1[]): CoalescedContinuityRecord[] {
   const out: CoalescedContinuityRecord[] = [];
-  const seen = new Map<string, string>();
+  // Every signature seen for one idempotency key, mapped to the record key it was
+  // first assigned. Remembering only the most recent signature would make
+  // coalescing depend on adjacency: in the batch [A, B, A] the second A would be
+  // compared against B, kept as a new event and given a record key that repeats
+  // the first A's. The durable ledger checks *all* signatures for a key, so this
+  // helper must agree with it.
+  const seen = new Map<string, Map<string, string>>();
 
   for (const record of records) {
     const signature = recordSignature(record);
-    const prior = seen.get(record.idempotencyKey);
-    if (prior === signature) continue; // exact duplicate of a canonical record
+    const bySignature = seen.get(record.idempotencyKey);
+    if (bySignature?.has(signature)) continue; // exact duplicate of a canonical record
     // Same derived key but different observable content: keep both, and give the
     // later one a distinct record key instead of silently overwriting.
     const recordKey =
-      prior === undefined ? record.idempotencyKey : collidedRecordKey(record.idempotencyKey, signature);
-    seen.set(record.idempotencyKey, signature);
+      bySignature === undefined
+        ? record.idempotencyKey
+        : collidedRecordKey(record.idempotencyKey, signature);
+    if (bySignature) bySignature.set(signature, recordKey);
+    else seen.set(record.idempotencyKey, new Map([[signature, recordKey]]));
     out.push({ ...record, recordKey });
   }
 
@@ -283,10 +314,16 @@ export function sourceRoot(source: ContinuitySourceRef): string {
  */
 export function independentEvidence(records: ContinuityEnvelopeV1[]): string[] {
   const byKey = new Map<string, ContinuityEnvelopeV1>();
+  // Canonical record keys win: a second event that reuses an idempotency key is
+  // stored under a derived record key, so it must never shadow the canonical
+  // record a parent refers to. Only the first record claiming an idempotency key
+  // may be resolved through it.
   for (const record of records) {
-    byKey.set(record.idempotencyKey, record);
-    const recordKey = (record as Partial<CoalescedContinuityRecord>).recordKey;
-    if (recordKey) byKey.set(recordKey, record);
+    const recordKey = (record as Partial<CoalescedContinuityRecord>).recordKey ?? record.idempotencyKey;
+    byKey.set(recordKey, record);
+  }
+  for (const record of records) {
+    if (!byKey.has(record.idempotencyKey)) byKey.set(record.idempotencyKey, record);
   }
 
   const roots = new Set<string>();

@@ -4,10 +4,12 @@ import {
   ContinuityEnvelopeError,
   assessLesson,
   coalesceExactDuplicates,
+  collidedRecordKey,
   contentFingerprint,
   deriveIdempotencyKey,
   independentEvidence,
   parseContinuityEnvelope,
+  recordSignature,
   type ContinuityEnvelopeV1,
 } from "../../src/memory/continuity-envelope";
 
@@ -16,7 +18,7 @@ function envelope(overrides: Partial<Record<string, unknown>> = {}): Record<stri
     version: CONTINUITY_ENVELOPE_VERSION,
     identity: "pilot",
     actor: "operator",
-    visibility: "identity",
+    visibility: "self",
     source: { kind: "session-turn", id: "sess-1:turn-7", version: "1" },
     sessionId: "sess-1",
     runId: "run-1",
@@ -213,6 +215,73 @@ describe("continuity envelope", () => {
     expect(supported.status).toBe("supported");
     expect(supported.independentSources).toBe(3);
     expect(supported.requiresValidation).toBe(true);
+  });
+
+  test("visibility and memory scope are separate namespaces, so a private scope is not an access label", () => {
+    // Every visibility token would otherwise be plausible as a memory scope.
+    const parsed = parseContinuityEnvelope(envelope({ visibility: "self", scope: "private" }));
+    expect(parsed.scope).toBe("private");
+    expect(parsed.visibility).toBe("self");
+
+    // A memory scope is not accepted as a visibility, so the two cannot be
+    // confused by a caller that passes the wrong field.
+    for (const scope of ["private", "heartwood", "identity"] as const) {
+      expect(() => parseContinuityEnvelope(envelope({ visibility: scope, scope }))).toThrow(ContinuityEnvelopeError);
+    }
+  });
+
+  test("a replay after a colliding event still coalesces, and keeps its first record key", () => {
+    const a = () =>
+      parseContinuityEnvelope(
+        envelope({ kind: "feedback", source: { kind: "review", id: "r-1", version: "1" }, content: "Freeze starts 2026-07-01." }),
+      );
+    const b = () =>
+      parseContinuityEnvelope(
+        envelope({ kind: "feedback", source: { kind: "review", id: "r-1", version: "1" }, content: "Freeze starts 2026-07-02." }),
+      );
+
+    const firstA = a();
+    const firstB = b();
+    const coalesced = coalesceExactDuplicates([firstA, firstB, a(), b()]);
+    expect(coalesced).toHaveLength(2);
+    expect(coalesced[0]!.recordKey).toBe(firstA.idempotencyKey);
+    expect(coalesced[1]!.recordKey).toBe(collidedRecordKey(firstB.idempotencyKey, recordSignature(firstB)));
+    expect(new Set(coalesced.map((r) => r.recordKey)).size).toBe(2);
+  });
+
+  test("a parent key resolves to the canonical record, not a later event that reused the key", () => {
+    const canonical = parseContinuityEnvelope(
+      envelope({
+        kind: "verified_outcome",
+        epistemic: "verified",
+        source: { kind: "task-run", id: "run-8", version: "1" },
+        content: "Deploying on Thursday succeeded.",
+      }),
+    );
+    // A second, different event that reuses the same derived key.
+    const unrelated = parseContinuityEnvelope(
+      envelope({
+        kind: "verified_outcome",
+        epistemic: "verified",
+        source: { kind: "task-run", id: "run-8", version: "1" },
+        content: "An unrelated deployment was abandoned.",
+      }),
+    );
+    const reflection = parseContinuityEnvelope(
+      envelope({
+        kind: "reflection",
+        epistemic: "derived",
+        source: { kind: "dream-deep", id: "episode-9", version: "1" },
+        parents: [canonical.idempotencyKey],
+      }),
+    );
+
+    const coalesced = coalesceExactDuplicates([canonical, unrelated, reflection]);
+    expect(coalesced).toHaveLength(3);
+    // Both colliding events share a source root here, so the count alone cannot
+    // distinguish them; the rule under test is that the parent resolves to the
+    // canonical record and therefore contributes exactly that one root.
+    expect(independentEvidence(coalesced)).toEqual(["task-run:run-8"]);
   });
 
   test("a subagent record keeps the parent run so authority stays with the parent", () => {

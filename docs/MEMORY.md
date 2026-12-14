@@ -163,12 +163,23 @@ Current, already-implemented guarantees (all covered by
 - Hindsight imports are stored with `origin = "hindsight-import"` and get no
   delivery work, so an import cannot echo back out.
 - Delivery has `pending` / `delivered` / `failed` states, retries reuse the same
-  stable document id, and the backend id and version are recorded.
-- `supersede()` is explicit and replay-safe; its audit row carries both parents
-  and no subject, so it never surfaces as current advice.
+  stable document id, and the backend id and version are recorded. An
+  acknowledgement for an unknown outbox id throws instead of silently updating
+  no rows.
+- `supersede()` is explicit and replay-safe: the write decides whether a replay
+  has already applied, so two connections racing one supersession produce one
+  audit row. The audit row carries both parents and no subject, so it never
+  surfaces as current advice.
 - `currentForSubject()` excludes superseded and expired records;
   `history()` still returns them for authorized historical queries, and
   `conflicts()` reports unresolved disagreement instead of picking a winner.
+- Every read names an identity and a visibility allowlist; there is no
+  read-everything mode, and an explicit empty allowlist returns nothing rather
+  than widening to every visibility.
+- `visibility` and `scope` are disjoint vocabularies. A visibility (`self`,
+  `trusted`, `shared`) says who may read a record; a memory scope (`private`,
+  `heartwood`, ...) says what the record is. Nothing is named `"private"` in
+  both, so a storage scope can never be mistaken for an access permission.
 
 Not yet wired: runtime capture hooks, delivery workers, wake/expand context and
 background consolidation. Those are separate phases; this ledger only provides

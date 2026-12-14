@@ -62,7 +62,13 @@ export interface CommitResult {
   delivery?: DeliveryState;
 }
 
-export interface SubjectQuery {
+/**
+ * Authorization for any read of this ledger. Both fields are required by the
+ * type system, so there is no "read everything" mode to accidentally call: a
+ * read either names the identity it serves and the visibilities it may see, or
+ * it does not compile.
+ */
+export interface ContinuityReadQuery {
   /** The identity whose continuity is being read. Required: there is no global read. */
   identity: string;
   /**
@@ -70,6 +76,9 @@ export interface SubjectQuery {
    * an omitted or empty allowlist must never widen into "every visibility".
    */
   visibility: readonly ContinuityVisibility[];
+}
+
+export interface SubjectQuery extends ContinuityReadQuery {
   /** Evaluate expiry at this instant. Defaults to now. */
   at?: string;
 }
@@ -335,24 +344,35 @@ export class ContinuityLedger {
 
   /** The backend outcome is unknown: keep the same document id for the next attempt. */
   deliverUnknown(outboxId: string, error: string, retryAtMs: number = 0): void {
-    this.db
+    const result = this.db
       .query(
         `UPDATE continuity_deliveries
          SET status = 'failed', attempts = attempts + 1, last_error = ?, retry_at = ?, updated_at = ?
          WHERE outbox_id = ?`,
       )
       .run(error.slice(0, 300), retryAtMs, new Date().toISOString(), outboxId);
+    this.requireDelivery(outboxId, result.changes);
   }
 
   /** The backend confirmed the document; record its own id and version for reconciliation. */
   delivered(outboxId: string, result: { backendId: string; version?: string }): void {
-    this.db
+    const written = this.db
       .query(
         `UPDATE continuity_deliveries
          SET status = 'delivered', backend_id = ?, version = ?, last_error = NULL, updated_at = ?
          WHERE outbox_id = ?`,
       )
       .run(result.backendId, result.version ?? null, new Date().toISOString(), outboxId);
+    this.requireDelivery(outboxId, written.changes);
+  }
+
+  /**
+   * An update that matched no delivery row silently "succeeded" and lost the
+   * backend's acknowledgement, so an unknown outbox id is a caller bug worth
+   * throwing on rather than masking.
+   */
+  private requireDelivery(outboxId: string, changes: number): void {
+    if (changes === 0) throw new Error(`unknown delivery: ${outboxId}`);
   }
 
   delivery(recordKey: string): DeliveryState | undefined {
@@ -369,10 +389,20 @@ export class ContinuityLedger {
     return row ? toRecord(row) : undefined;
   }
 
-  records(): ContinuityRecord[] {
+  /**
+   * Every record the caller may read, across subjects. Still scoped: it takes the
+   * same identity and visibility allowlist as a subject read, because a caller
+   * that may not see a row for one subject may not see it here either.
+   */
+  records(query: ContinuityReadQuery): ContinuityRecord[] {
+    if (query.visibility.length === 0) return [];
     return (this.db
-      .query(`SELECT ${COLUMNS} FROM continuity_records ORDER BY ingested_at, record_key`)
-      .all() as RecordRow[]).map(toRecord);
+      .query(
+        `SELECT ${COLUMNS} FROM continuity_records
+         WHERE identity = ? AND visibility IN (${query.visibility.map(() => "?").join(", ")})
+         ORDER BY ingested_at, record_key`,
+      )
+      .all(query.identity, ...query.visibility) as RecordRow[]).map(toRecord);
   }
 
   /**
@@ -387,19 +417,17 @@ export class ContinuityLedger {
   supersede(oldRecordKey: string, newRecordKey: string, reason: string): void {
     const auditKey = `${newRecordKey}:supersedes:${oldRecordKey}`;
     this.db.transaction(() => {
-      if (this.recordByKey(auditKey)) return;
       if (!this.recordByKey(oldRecordKey) || !this.recordByKey(newRecordKey)) {
         throw new Error(`cannot supersede unknown record: ${oldRecordKey} -> ${newRecordKey}`);
       }
 
-      this.db
-        .query("UPDATE continuity_records SET superseded_by = ? WHERE record_key = ?")
-        .run(newRecordKey, oldRecordKey);
-
+      // Decide "already applied" from the write itself rather than a prior read.
+      // Two callers that both saw the audit row as absent cannot both insert:
+      // the primary key admits one, and the loser reads `changes = 0` and stops.
       const now = new Date().toISOString();
-      this.db
+      const audit = this.db
         .query(
-          `INSERT INTO continuity_records (${COLUMNS}, created_at)
+          `INSERT OR IGNORE INTO continuity_records (${COLUMNS}, created_at)
            SELECT ?, ?, identity, actor, visibility, source_kind, source_id, source_version,
                   session_id, run_id, parent_run_id, event_time, ?, 'decision', 'verified', ?,
                   scope, ?, NULL, expires_at, origin, NULL, ?
@@ -414,6 +442,11 @@ export class ContinuityLedger {
           now,
           oldRecordKey,
         );
+      if (audit.changes === 0) return; // a replay: the audit row already exists
+
+      this.db
+        .query("UPDATE continuity_records SET superseded_by = ? WHERE record_key = ?")
+        .run(newRecordKey, oldRecordKey);
     }).immediate();
   }
 
