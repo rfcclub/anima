@@ -2448,6 +2448,31 @@
       "apis": [
         "createHash"
       ]
+    },
+    {
+      "id": "shared-knowledge-content-hash",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Detect that a shared-knowledge document changed since the last refresh, so an unchanged file is not re-indexed",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the document row it belongs to in the local knowledge index",
+      "trustBoundary": "local index only; it detects content change, it does not authenticate a document or admit a caller",
+      "retention": "stored with the document row in the local knowledge index database",
+      "externalConstraints": "none",
+      "rotation": "not applicable: a fingerprint of the document content, not a credential",
+      "owner": "src/shared-knowledge",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the digest is unkeyed: anyone able to write the shared directory can collide a document, but the consequence is only a skipped re-index of that document, never an admission"
+      ],
+      "file": "src/shared-knowledge/knowledge-index.ts",
+      "symbols": [
+        "refreshKnowledgeIndex"
+      ],
+      "apis": [
+        "createHash"
+      ]
     }
   ]
 }

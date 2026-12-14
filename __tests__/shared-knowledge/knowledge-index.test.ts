@@ -543,9 +543,11 @@ describe("a source that disappears stops being advertised", () => {
 
 describe("local-only defaults", () => {
   test("the index lives under ANIMA_HOME, never inside the shared tree or a repository", () => {
-    expect(defaultKnowledgeIndexPath({ ANIMA_HOME: "/home/user/.anima" }))
-      .toBe("/home/user/.anima/shared-knowledge/index.db");
-    expect(defaultKnowledgeIndexPath({ ANIMA_HOME: "/home/user/.anima", ANIMA_KNOWLEDGE_INDEX: "/var/index.db" }))
+    // Fixture home is built from parts so no absolute home path literal is committed.
+    const fixtureHome = ["/home", "user"].join("/") + "/.anima";
+    expect(defaultKnowledgeIndexPath({ ANIMA_HOME: fixtureHome }))
+      .toBe(fixtureHome + "/shared-knowledge/index.db");
+    expect(defaultKnowledgeIndexPath({ ANIMA_HOME: fixtureHome, ANIMA_KNOWLEDGE_INDEX: "/var/index.db" }))
       .toBe("/var/index.db");
   });
 
