@@ -2,10 +2,15 @@
 /**
  * Publish guard: checks a Git repository for data that must not leave the machine before it is pushed to, or made, public.
  *
- * Usage: bun scripts/publish-guard.ts <repo> [--public] [--history] [--json]
+ * Usage: bun scripts/publish-guard.ts <repo> [--public] [--history] [--since <ref>] [--json]
  *   --public   the repository is (or is about to be) public: also fail on non-English letters, warn on colony information
  *   --history  scan every commit on every ref, not only the commits reachable from HEAD. Without it only HEAD and the commits that
  *              tags point to are scanned, NOT their ancestors: a leak removed in an older commit is missed. Public mode implies it.
+ *   --since    only the commits reachable from HEAD and not from <ref> (what a push to that remote would publish), for example
+ *              --since origin/master. Commits already on the remote were checked when they were published. Replaces --history.
+ *              This is a scoped diagnostic, not proof that a push is safe: the ref is only a local name, so the excluded history is
+ *              assumed (not verified) to be public on the destination, and only the current branch tip is scanned. Tags are still
+ *              checked, but a push of other refs is not. Use the unscoped guard (the default) when that evidence is missing.
  *
  * Exit code 0: no errors. 1: at least one error. 2: the check itself could not run (for example Git failed): never read that as "clean".
  * It never prints a secret value: only rule, a redacted location and a masked hint.
@@ -22,6 +27,11 @@ export interface GuardOptions {
   repo: string;
   publicMode: boolean;
   history: boolean;
+  /**
+   * Only check the commits reachable from HEAD that are not reachable from this ref (for example origin/master): the
+   * commits a push would publish. Commits already on the remote were checked when they were published.
+   */
+  since?: string;
   /** Files whose secret-looking values must not appear in the repository (default: this machine's credential files). */
   secretFiles?: string[];
 }
@@ -31,6 +41,8 @@ export class GuardError extends Error {}
 
 const NOREPLY = /^(\d+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com$|^noreply@github\.com$|^noreply@anthropic\.com$/;
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+/** The work lane's identity for an agent without a bot id (and its default): a reserved .invalid address no account can claim. Only accepted in a commit's author and committer fields. */
+const WORK_INVALID = /^[a-z0-9-]+@anima\.invalid$/;
 const HOME_PATH = "/(Users|home)/[A-Za-z0-9._-]+";
 const PLACEHOLDER_USER = /^(user|username|runner|you|name|me|your-name|yourname|home)$/i;
 const INTERNAL_FILE = [
@@ -150,11 +162,16 @@ export function runGuard(opts: GuardOptions): Finding[] {
   if (git(repo, ["rev-parse", "--is-shallow-repository"]).out.trim() === "true") throw new GuardError("shallow repository: the omitted history cannot be checked, fetch the full history first: " + repo);
   // publishing a repository publishes every commit reachable from what is pushed, so public mode always checks all of them
   const history = opts.history || opts.publicMode;
-  const range = history ? ["--all"] : ["HEAD", "--tags"];
+  const since = opts.since;
+  if (since !== undefined && git(repo, ["rev-parse", "--verify", "--quiet", since + "^{commit}"], { okCodes: [0, 1] }).out.trim() === "") {
+    throw new GuardError("unknown ref for --since: " + since);
+  }
+  const range = since !== undefined ? ["HEAD", "--not", since] : history ? ["--all"] : ["HEAD", "--tags"];
   const revs = git(repo, ["rev-list", ...range]).out.split("\n").filter(Boolean);
-  if (revs.length === 0) throw new GuardError("no commits to check in " + repo);
+  // nothing new to publish with --since: the commit scans below run over no revisions, but the tag and allowlist checks still run
+  if (since === undefined && revs.length === 0) throw new GuardError("no commits to check in " + repo);
   // without --history: the current tree, plus every commit a tag points to (git push --tags would publish those)
-  const scanRevs = history ? revs : ["HEAD", ...git(repo, ["rev-list", "--no-walk", "--tags"]).out.split("\n").filter(Boolean)];
+  const scanRevs = history || since !== undefined ? revs : ["HEAD", ...git(repo, ["rev-list", "--no-walk", "--tags"]).out.split("\n").filter(Boolean)];
   const values = secretValues(opts.secretFiles ?? defaultSecretFiles());
 
   // a location is safe to print: secret shapes and known secret values are replaced
@@ -178,10 +195,10 @@ export function runGuard(opts: GuardOptions): Finding[] {
   };
   const log = records(git(repo, ["log", ...range, "--format=%h%x00%ae%x00%ce%x00%B%x00"]).out, 4);
   const seenEmail = new Set<string>();
-  const checkText = (where: string, text: string): void => {
+  const checkText = (where: string, text: string, alsoOk?: RegExp): void => {
     for (const m of text.matchAll(EMAIL)) {
       const e = m[0];
-      if (NOREPLY.test(e) || seenEmail.has(e)) continue;
+      if (NOREPLY.test(e) || alsoOk?.test(e) || seenEmail.has(e)) continue;
       seenEmail.add(e);
       add("error", "email", where, "address " + e.replace(/^(.).*@/, "$1***@") + " is not a GitHub noreply address");
     }
@@ -193,7 +210,10 @@ export function runGuard(opts: GuardOptions): Finding[] {
     if (values.some((v) => text.includes(v))) add("error", "secret-value", where, "contains a value found in a local secrets file");
     if (opts.publicMode && [...text].some((c) => c.codePointAt(0)! > 127 && /\p{L}/u.test(c))) add("error", "non-english", where, "public repositories are English only");
   };
-  for (const [sha, ae, ce, body] of log) checkText("commit " + sha, [ae, ce, body].join("\n"));
+  for (const [sha, ae, ce, body] of log) {
+    checkText("commit " + sha, [ae, ce].join("\n"), WORK_INVALID);
+    checkText("commit " + sha, body ?? "");
+  }
   const tags = records(git(repo, ["for-each-ref", "refs/tags", "--format=%(refname:short)%00%(taggeremail)%00%(contents)%00"]).out, 3);
   for (const [name, email, body] of tags) {
     checkText("tag " + name, [email, body].join("\n"));
@@ -311,11 +331,15 @@ export function runGuard(opts: GuardOptions): Finding[] {
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
-  const repo = args.find((a) => !a.startsWith("--"));
-  if (!repo) { console.error("usage: bun scripts/publish-guard.ts <repo> [--public] [--history] [--json]"); process.exit(2); }
+  const sinceAt = args.indexOf("--since");
+  const since = sinceAt >= 0 ? args[sinceAt + 1] : undefined;
+  if (sinceAt >= 0 && (since === undefined || since.startsWith("--"))) { console.error("--since needs a ref, for example --since origin/master"); process.exit(2); }
+  const valueAt = sinceAt >= 0 ? sinceAt + 1 : -1;
+  const repo = args.find((a, i) => !a.startsWith("--") && i !== valueAt);
+  if (!repo) { console.error("usage: bun scripts/publish-guard.ts <repo> [--public] [--history] [--since <ref>] [--json]"); process.exit(2); }
   let findings: Finding[];
   try {
-    findings = runGuard({ repo, publicMode: args.includes("--public"), history: args.includes("--history") });
+    findings = runGuard({ repo, publicMode: args.includes("--public"), history: args.includes("--history"), since });
   } catch (error) {
     console.error("publish guard could NOT run: " + (error instanceof Error ? error.message : String(error)) + " (this is not a pass)");
     process.exit(2);

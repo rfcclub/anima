@@ -25,6 +25,9 @@ export class OpenAIv1ChatProvider implements Provider {
   readonly name: string;
   readonly sharedSafe: boolean;
 
+  /** Rejected reasoning efforts already warned about, per turn (the turn's abort signal is shared by all of its queries). */
+  private readonly warnedEfforts = new WeakMap<AbortSignal, Set<string>>();
+
   constructor(private readonly config: ProviderDef) {
     this.name = config.id;
     this.sharedSafe = config.sharedSafe ?? false;
@@ -121,12 +124,35 @@ export class OpenAIv1ChatProvider implements Provider {
       ...(req.tools ? { tools: req.tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: 'parameters' in t ? t.parameters : t.input_schema } })) } : {}),
       ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
     };
+    // A request-level reasoning effort wins over extraParams, but only for values the model entry lists:
+    // an unlisted value would be rejected by the endpoint, so it is dropped with one warning.
+    const requestedEffort = req.reasoningEffort?.trim();
+    if (requestedEffort) {
+      if (model.reasoningEfforts?.includes(requestedEffort)) {
+        body.reasoning_effort = requestedEffort;
+      } else {
+        // An explicit request the model cannot take must not fall back to a configured value of the same field.
+        delete body.reasoning_effort;
+        this.warnUnlistedEffort(model.id, requestedEffort, req.signal);
+      }
+    }
     // Streaming needs stream_options.include_usage or the final chunk never
     // carries usage — cost tracking would silently go blind.
     if (body.stream === true && body.stream_options === undefined) {
       body.stream_options = { include_usage: true };
     }
     return body;
+  }
+
+  private warnUnlistedEffort(modelId: string, value: string, turn?: AbortSignal): void {
+    if (turn) {
+      const seen = this.warnedEfforts.get(turn) ?? new Set<string>();
+      const key = `${modelId}\u0000${value}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      this.warnedEfforts.set(turn, seen);
+    }
+    console.warn(`[providers] ${this.config.id}/${modelId}: reasoning_effort "${value}" is not listed in reasoningEfforts; sending the model default`);
   }
 
   private parseOpenAIResponse(parsed: OpenAIChatResponse, sentModel?: string): ProviderResponse {

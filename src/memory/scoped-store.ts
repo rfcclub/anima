@@ -5,6 +5,7 @@ import type {
   BootstrapOptions,
   MemoryScope,
   RecallOptions,
+  RecentFilterOptions,
 } from "./contract";
 
 /** Scopes no cartridge may ever write, regardless of declared policy. */
@@ -56,6 +57,12 @@ export class InvalidMemoryScopeError extends Error {
 export class ScopedMemoryStore implements AgentMemoryStore {
   private readonly allowed: Set<MemoryScope>;
   private readonly audit: ScopeViolation[] = [];
+  /**
+   * Reads pass through untouched. The bounded `recent()` port is only
+   * advertised when the wrapped store has it, so a caller's capability check
+   * stays accurate instead of silently widening to an unfiltered bootstrap.
+   */
+  recent?: (options: RecentFilterOptions) => Promise<AgentMemoryEntry[]>;
 
   constructor(
     private readonly inner: AgentMemoryStore,
@@ -64,6 +71,9 @@ export class ScopedMemoryStore implements AgentMemoryStore {
     // Without a cartridge no policy is declared, so every non-locked scope stays writable.
     const declared = policy.writeScopes ?? (policy.cartridge ? DEFAULT_WRITE_SCOPES : MEMORY_SCOPES);
     this.allowed = new Set(declared.filter((s) => !LOCKED_SCOPES.includes(s)));
+    if (inner.recent) {
+      this.recent = (options) => inner.recent!(options);
+    }
   }
 
   violations(): ScopeViolation[] {
