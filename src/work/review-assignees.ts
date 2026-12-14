@@ -68,6 +68,8 @@ export interface ChooseReviewersInput {
   perPullRequestCap?: number;
   /** Pool reviewers already on this head: a review on it, or a live claim. */
   poolReviewersOnHead?: number;
+  /** Among free reviewers, pick those with the lowest `reviewerLoad` first. */
+  leastLoadedFirst?: boolean;
   /** Source of the random pick; a fixed one makes the selection reproducible. */
   random?: () => number;
 }
@@ -139,7 +141,10 @@ export function chooseReviewers(input: ChooseReviewersInput): ReviewerChoice {
     if (chosen.length >= input.slots) { skipped.push({ ...pick, reason: "no slot left after the other change-request holders" }); continue; }
     chosen.push(pick);
   }
-  const free = shuffle(second, random);
+  // The shuffle before the stable sort settles equals at random.
+  const held = (pick: ReviewerAssignment): number => load.get(pick.meshId.toLowerCase()) ?? 0;
+  const mixed = shuffle(second, random);
+  const free = input.leastLoadedFirst ? mixed.sort((a, b) => held(a) - held(b)) : mixed;
   const capacity = input.slots - chosen.length;
   // At most one slot is ever reserved for a busy change-request holder, and free reviewers fill the remaining slots
   // first: a reservation is kept only when no free reviewer could take every remaining slot (SC-2).

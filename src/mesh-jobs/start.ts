@@ -307,10 +307,12 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
       if (handler) {
         try {
           const { defaultPipelineConfigPath, startPipeline } = await import("./pipeline");
+          const { busyReviewerMeshIds } = await import("../work/runtime");
           // Order mode replaces only the issue dispatch; intent and pull request review jobs keep being dispatched.
           stopPipeline = startPipeline({
             configPath: defaultPipelineConfigPath(), gatewayUrl: config.gatewayUrl, work, presence, log,
             beforeIssueDispatch: reconcile,
+            busyReviewers: busyReviewerMeshIds(work, () => consumerRef?.busyAgents() ?? []),
             ...issueDispatchOptions(work),
           });
         } catch (error) {

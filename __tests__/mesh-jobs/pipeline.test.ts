@@ -1440,25 +1440,25 @@ describe("pull request review dispatch", () => {
       log: () => {},
     });
     expect(count).toBe(1);
-    expect(enqueued).toHaveLength(2);
+    // Nobody new joins a pull request whose change request already has its holder (two reviewers at most).
+    expect(enqueued).toHaveLength(1);
     expect(enqueued[0]).toMatchObject({
       slots: 1, eligible: ["cleo-anima-cab0dbd4@host-1"],
       target: { repo: "rfcclub/anima", kind: "pr", number: 230, headSha: HEAD },
       idempotencyKey: `review:rfcclub/anima#230@${HEAD}:rereview:cleo-anima-cab0dbd4@host-1`,
     });
-    expect(enqueued[1]).toMatchObject({ slots: 1, idempotencyKey: `review:rfcclub/anima#230@${HEAD}` });
-    expect(enqueued[1]!.excluded).toContain("cleo-anima-cab0dbd4@host-1");
   });
 
   test("an earlier approval, or a change request on the current head, adds no extra job", async () => {
-    for (const review of [standing({ state: "APPROVED" }), standing({ commit_id: HEAD })]) {
+    // The approver is asked again with the second reviewer; a holder who already decided on this head is not.
+    for (const [review, slots] of [[standing({ state: "APPROVED" }), 2], [standing({ commit_id: HEAD }), 1]] as const) {
       const enqueued: Array<Record<string, any>> = [];
       await dispatchPrReviews({
         config: CONFIG, work: TWO, store: { listWorks: () => [] },
         mesh: sinkJobs(enqueued), gh: ghWithReviews([review]), log: () => {},
       });
       expect(enqueued).toHaveLength(1);
-      expect(enqueued[0]).toMatchObject({ slots: 2, idempotencyKey: `review:rfcclub/anima#230@${HEAD}` });
+      expect(enqueued[0]).toMatchObject({ slots, idempotencyKey: `review:rfcclub/anima#230@${HEAD}` });
       expect(enqueued[0]!.excluded).not.toContain("cleo-anima-cab0dbd4@host-1");
     }
   });
@@ -1480,9 +1480,9 @@ describe("pull request review dispatch", () => {
           : ghWithReviews([standing()]),
         log: () => {},
       });
-      expect(enqueued).toHaveLength(1);
-      expect(enqueued[0]).toMatchObject({ slots: 2 });
-      expect(enqueued[0]!.excluded).not.toContain("cleo-anima-cab0dbd4@host-1");
+      // Unreadable reviews: the pair is chosen as for a new pull request. A failed targeted job is retried next tick.
+      expect(enqueued).toHaveLength(failure === "reviews" ? 1 : 0);
+      if (failure === "reviews") expect(enqueued[0]).toMatchObject({ slots: 2 });
     }
   });
 
@@ -1506,11 +1506,12 @@ describe("pull request review dispatch", () => {
   test("a PR authored by a configured reviewer excludes that reviewer", async () => {
     const enqueued: Array<Record<string, any>> = [];
     await dispatchPrReviews({
-      config: CONFIG, work: WORK, store: { listWorks: () => [] },
+      config: CONFIG, work: TWO, store: { listWorks: () => [] },
       mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-r", state: "queued", createdAt: Date.now() } as never; } },
       gh: async () => JSON.stringify([pr(230, { author: { login: "cleo-gotako[bot]" } })]),
       log: () => {},
     });
+    expect(enqueued[0]!.eligible).toEqual(["pia-anima-cab0dbd4@host-1"]);
     expect(enqueued[0]!.excluded).toEqual(["finn-anima-cab0dbd4@host-1", "cleo-anima-cab0dbd4@host-1"]);
   });
 
