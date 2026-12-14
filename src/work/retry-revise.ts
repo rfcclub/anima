@@ -17,6 +17,17 @@ export interface RetryRevisionInput {
 }
 
 const FULL_SHA = /^[0-9a-f]{40}$/i;
+
+/**
+ * Whether the work loop config lists this work's author (rfcclub/anima#781). An operator retries any author the lane
+ * carries — the primary one or an extra one — and no other: the retry re-enqueues a revise job eligible only for the
+ * author the work is pinned to, so an agent the config does not list could never run it. Every existing check below
+ * still applies unchanged; this only decides who may ask.
+ */
+function isConfiguredAuthor(config: Pick<MeshJobsWorkConfig, "author" | "extraAuthors">, author: string): boolean {
+  return author === config.author || (config.extraAuthors ?? []).some((extra) => extra.agent === author);
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOGIN = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?(?:\[bot\])?$/i;
 
@@ -40,7 +51,7 @@ export async function requestRevisionRetry(deps: {
   if (!initial) throw new Error(`work ${input.workId} not found`);
   const initialStalled = initial.state === "blocked" && initial.blockedReason === REVISE_STALLED_REASON;
   if ((initial.state !== "checkpointed" && !initialStalled) ||
-      ![deps.config.author, ...(deps.config.extraAuthors ?? []).map((extra) => extra.agent)].includes(initial.author) ||
+      !isConfiguredAuthor(deps.config, initial.author) ||
       initial.prNumber === null || initial.prHead?.toLowerCase() !== head) {
     throw new Error("retry refused: recovered work, author or recorded PR head does not match");
   }
@@ -111,6 +122,32 @@ export async function requestRevisionRetry(deps: {
   } finally {
     lock.release();
   }
+}
+
+/** What the `anima work retry-revise` command needs besides its arguments. */
+export interface RetryRevisionCommandDeps {
+  store: WorkStore;
+  read: TreeRead;
+  github: WorkGitHub;
+  issue: (repo: string, number: number) => Promise<{ title: string; body: string }>;
+  /** The loaded `work` block, or null when the work loop is not configured. */
+  config: Pick<MeshJobsWorkConfig, "author" | "extraAuthors" | "authorActor" | "authorMeshId" | "base" | "repoBases" | "reviewers"> | null;
+  write: (text: string) => void;
+}
+
+/**
+ * The `anima work retry-revise` command itself (rfcclub/anima#781). The author rule lives in
+ * `requestRevisionRetry` — any configured author — and this layer only parses the arguments, insists the loop is
+ * configured, and reports the queued request. It reads no author of its own, so the command cannot narrow the retry
+ * to the primary author behind the checked rule's back.
+ */
+export async function runRetryRevisionCommand(deps: RetryRevisionCommandDeps, args: string[]): Promise<void> {
+  const input = parseRetryRevisionArgs(args);
+  if (!deps.config) throw new Error("retry refused: the work loop is not configured");
+  const result = await requestRevisionRetry({
+    store: deps.store, read: deps.read, github: deps.github, issue: deps.issue, config: deps.config,
+  }, input);
+  deps.write(`Revision retry ${result.inserted ? "requested" : "already requested"}: ${result.key}; the reconciler validates and dispatches it.\n`);
 }
 
 export function parseRetryRevisionArgs(args: string[]): RetryRevisionInput {

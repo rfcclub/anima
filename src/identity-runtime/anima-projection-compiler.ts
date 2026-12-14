@@ -18,6 +18,7 @@ import { executeRetrievalPlan } from "../cartridge/retrieval";
 import type { ExecutionPlan, RetrievedMemory } from "../cartridge/types";
 import { produceIdentitySummary, tierSoul } from "../identity/engine";
 import { DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
+import { untrustedSection } from "../memory/untrusted";
 import type { MemoryAdapter } from "../memory/adapter";
 import { NullMemoryAdapter } from "../memory/null-adapter";
 import type { SessionStore } from "../memory/session-store";
@@ -41,6 +42,12 @@ export interface AnimaProjectionCompilerOptions {
   /** Invocation-scoped read port; it must not be recovered from AgentSession. */
   memoryAdapter?: MemoryAdapter;
   memoryRecall?: { sessionStore?: SessionStore; sessionId?: string };
+  /**
+   * The short shared-knowledge catalog agents are told about (what the colony's
+   * shared directory holds, how much, how fresh, how to query it). Read per
+   * compile so freshness is never a stale constant; empty text omits the section.
+   */
+  sharedKnowledgeCatalog?: () => string;
 }
 
 /**
@@ -105,11 +112,13 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
         currentIdentitySummary,
         trustedMemories,
         unverifiedMemories,
+        sharedKnowledgeCatalog: this.sharedKnowledgeCatalog(),
       })
       : buildSystemPrompt(agent, {
         mode: request.mode,
         recentEvents: this.options.recentEvents ?? [],
         currentIdentitySummary,
+        sharedKnowledgeCatalog: this.sharedKnowledgeCatalog(),
       });
 
     const substrateView = await this.buildSubstrateView(executionPlan);
@@ -135,6 +144,15 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
     };
   }
 
+  /** A catalog failure is never a projection failure: the agent simply sees no catalog. */
+  private sharedKnowledgeCatalog(): string {
+    try {
+      return this.options.sharedKnowledgeCatalog?.() ?? "";
+    } catch {
+      return "";
+    }
+  }
+
   private async resolveExecutionPlan(
     request: ProjectionCompileRequest,
     cartridges: CartridgesConfig,
@@ -155,6 +173,9 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
         identity: request.identity,
         ...planPreferences(cartridges),
         cartridgeOverride: request.cartridgeOverride,
+        // No catalog is passed: the projection is built without the activation tool,
+        // so on-demand stays inlined on this path (fail closed, #685 review P1).
+        model: this.options.agent.config.provider.model,
         recentTasks: recentTasksFromEvents(this.options.recentEvents ?? []),
       },
     );
@@ -207,7 +228,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
       sessionId: this.options.memoryRecall?.sessionId,
     });
     if (recalled.length === 0) return system;
-    return `${system}\n\n[Memory Context]\n${recalled.map((entry) => `- ${entry.content}`).join("\n")}`;
+    return `${system}\n\n${untrustedSection("[Memory Context]", recalled.map((entry) => entry.content))}`;
   }
 }
 
