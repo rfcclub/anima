@@ -156,6 +156,118 @@ describe("evaluate-session-traces.sh", () => {
     expect(result.out).not.toContain("set -euo");
   });
 
+  test("a malformed criterion fails before any trace is touched", () => {
+    const malformed = [
+      "- words >= apples",   // non-numeric expected value
+      "- words >= 2O",       // typo'd letter O
+      "- words >= ",         // missing value
+      "- grok >= 1",         // unknown metric
+      "- words => 1",        // unknown operator
+      "- words >= 1 2",      // trailing junk
+    ];
+    for (const criterion of malformed) {
+      const { root, kai, traces } = fixture(`# Kai gates\n\n${criterion}\n`);
+      writeFileSync(join(traces, "passing.md"), passing);
+
+      const result = run(root);
+      expect(result.code).not.toBe(0);
+      expect(result.err).toContain("GATES.md");
+      expect(readdirSync(traces)).toEqual(["passing.md"]);
+      expect(existsSync(join(kai, "EMBERS.md"))).toBe(false);
+    }
+  });
+
+  test("a final criterion without a trailing newline is still enforced", () => {
+    const { root, kai, traces } = fixture("- words >= 1\n- words >= 100");
+    writeFileSync(join(traces, "short.md"), passing);
+
+    runOk(root);
+    // The failing final gate is enforced: the trace is pruned, not promoted.
+    expect(existsSync(join(kai, "EMBERS.md"))).toBe(false);
+    expect(ledger(traces)).toEqual([{ trace: "short.md", outcome: "pruned", score: 1, criteria: 2 }]);
+    expect(existsSync(join(traces, "pruned", "short.md"))).toBe(true);
+  });
+
+  test("KAI_MIN_CRITERIA below one is rejected", () => {
+    const { root, kai, traces } = fixture("# Kai gates\n\nno criteria here\n");
+    writeFileSync(join(traces, "passing.md"), passing);
+
+    const result = run(root, { KAI_MIN_CRITERIA: "0" });
+    expect(result.code).not.toBe(0);
+    expect(readdirSync(traces)).toEqual(["passing.md"]);
+    expect(existsSync(join(kai, "EMBERS.md"))).toBe(false);
+  });
+
+  test("has_<term> matches the term literally, not as a regex", () => {
+    const { root, kai, traces } = fixture("# Kai gates\n\n- has_. == 1\n");
+    writeFileSync(join(traces, "plain.md"), "# Trace\n\n## Summary\n\ntext\n");
+
+    runOk(root);
+    // `has_.` is a literal term: it matches no heading, so the trace is pruned.
+    expect(existsSync(join(kai, "EMBERS.md"))).toBe(false);
+    expect(existsSync(join(traces, "pruned", "plain.md"))).toBe(true);
+
+    // The literal term still matches a heading that contains it, case-insensitively.
+    const literal = fixture("# Kai gates\n\n- has_summary == 1\n");
+    writeFileSync(join(literal.traces, "headed.md"), "# Trace\n\n## SUMMARY\n\nno\n");
+    runOk(literal.root);
+    expect(readFileSync(join(literal.kai, "EMBERS.md"), "utf8")).toContain("## headed");
+  });
+
+  test("an unreadable trace fails instead of scoring zero", () => {
+    const { root, kai, traces } = fixture();
+    writeFileSync(join(traces, "good.md"), passing);
+    // A broken symlink is never a readable regular file.
+    Bun.spawnSync(["ln", "-s", "/nonexistent-trace-target", join(traces, "broken.md")]);
+
+    const result = run(root);
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain("unreadable trace");
+    expect(readdirSync(traces).sort()).toEqual(["broken.md", "good.md"]);
+    expect(existsSync(join(kai, "EMBERS.md"))).toBe(false);
+    expect(existsSync(join(traces, "evaluations.jsonl"))).toBe(false);
+  });
+
+  test("name collisions never overwrite an earlier promoted or pruned trace", () => {
+    const { root, kai, traces } = fixture();
+    mkdirSync(join(traces, "promoted"), { recursive: true });
+    mkdirSync(join(traces, "pruned"), { recursive: true });
+    const oldPromoted = "old promoted content\n";
+    const oldPruned = "old pruned content\n";
+    writeFileSync(join(traces, "promoted", "same.md"), oldPromoted);
+    writeFileSync(join(traces, "pruned", "same.md"), oldPruned);
+
+    writeFileSync(join(traces, "same.md"), passing);
+    runOk(root);
+    expect(readFileSync(join(traces, "promoted", "same.md"), "utf8")).toBe(oldPromoted);
+    expect(readFileSync(join(traces, "promoted", "same~1.md"), "utf8")).toBe(passing);
+    expect(readFileSync(join(kai, "EMBERS.md"), "utf8")).toContain("## same~1");
+
+    writeFileSync(join(traces, "same.md"), failing);
+    const second = runOk(root);
+    expect(second.out).toContain("same.md");
+    expect(readFileSync(join(traces, "pruned", "same.md"), "utf8")).toBe(oldPruned);
+    expect(readFileSync(join(traces, "pruned", "same~1.md"), "utf8")).toBe(failing);
+  });
+
+  test("quotes and backslashes in a trace name keep the ledger valid JSONL", () => {
+    const { root, traces } = fixture("# Kai gates\n\n- words >= 1\n");
+    const names = ['trace"x.md', "back\\slash.md"];
+    for (const name of names) writeFileSync(join(traces, name), passing + "\n");
+
+    runOk(root);
+    const entries = ledger(traces);
+    expect(entries.map((entry) => entry.trace).sort()).toEqual([...names].sort());
+    expect(entries.every((entry) => entry.outcome === "promoted")).toBe(true);
+
+    // A re-scored trace keeps one escaped line instead of accumulating duplicates.
+    const held = fixture("# Kai gates\n\n- words >= 1\n- sections >= 1\n- has_hello == 1\n- words >= 100\n");
+    writeFileSync(join(held.traces, 'q"uote.md'), "## hello\ntwo three\n");
+    runOk(held.root);
+    runOk(held.root);
+    expect(ledger(held.traces)).toEqual([{ trace: 'q"uote.md', outcome: "borderline", score: 3, criteria: 4 }]);
+  });
+
   test("an empty pending set is a no-op success", () => {
     const { root, kai, traces } = fixture();
     expect(run(root).code).toBe(0);

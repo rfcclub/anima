@@ -8,8 +8,9 @@
 #   - leaves it pending                          (borderline: the owner decides)
 #
 # Separation from pulse-kai-session-trace-cleanup.sh: this script decides, the
-# cleanup script archives. Nothing here is deleted, and no raw trace is relocated
-# outside the decision folders (promoted/ and pruned/).
+# cleanup script archives. Nothing here is deleted or overwritten: when a trace
+# lands in promoted/ or pruned/ under a name that already exists, it is stored
+# under a suffixed name (`<name>~1.md`, `<name>~2.md`, ...) instead.
 #
 # Every run scores the whole pending set, so a trace left pending is re-scored
 # once the owner completes it. Each trace keeps exactly one line in
@@ -23,8 +24,11 @@
 #   - has_summary == 1
 #   - has_decisions == 1
 #
+# Every criterion is validated before any trace is touched: an unknown metric or
+# operator, a missing field or a non-numeric value fails the run with exit 1.
+#
 # Metrics: `words` (wc -w), `sections` (count of `## ` headings) and
-# `has_<term>` (1 when a heading contains <term>, case-insensitive).
+# `has_<term>` (1 when a heading contains <term> literally, case-insensitive).
 # Ops: >= <= == != > <
 #
 # Usage: evaluate-session-traces.sh [--dry-run]
@@ -34,10 +38,10 @@
 #   KAI_GATES              criteria file (default: $KAI_DIR/GATES.md)
 #   KAI_EMBERS             embers file (default: $KAI_DIR/EMBERS.md)
 #   KAI_BORDERLINE_RATIO   >= this ratio stays pending, below it is pruned (default: 0.75)
-#   KAI_MIN_CRITERIA       refuse to run without at least this many criteria (default: 1)
+#   KAI_MIN_CRITERIA       refuse to run with fewer criteria (default: 1, minimum: 1)
 #
 # Exit codes: 0 success, 1 the check could not run (missing GATES.md/criteria,
-# invalid threshold, unreadable trace), 2 usage error.
+# malformed criteria, invalid threshold, unreadable trace), 2 usage error.
 set -euo pipefail
 
 DRY_RUN=0
@@ -63,15 +67,18 @@ MIN_CRITERIA="${KAI_MIN_CRITERIA:-1}"
 
 fail() { echo "evaluate-session-traces.sh: $*" >&2; exit 1; }
 
+NUMERIC='^-?[0-9]+(\.[0-9]+)?$'
+
 [[ "$BORDERLINE_RATIO" =~ ^[0-9]+(\.[0-9]+)?$ ]] || fail "invalid KAI_BORDERLINE_RATIO: $BORDERLINE_RATIO"
 [[ "$MIN_CRITERIA" =~ ^[0-9]+$ ]] || fail "invalid KAI_MIN_CRITERIA: $MIN_CRITERIA"
+(( MIN_CRITERIA >= 1 )) || fail "invalid KAI_MIN_CRITERIA: $MIN_CRITERIA (must be >= 1)"
 [[ -f "$GATES_FILE" ]] || fail "no GATES.md at $GATES_FILE — refusing to score traces without gate criteria"
 [[ -d "$TRACE_DIR" ]] || fail "no pending trace directory at $TRACE_DIR"
 
 # ── Criteria ──────────────────────────────────────────────────────────────────
 
 CRITERIA=()
-while IFS= read -r line; do
+while IFS= read -r line || [[ -n "$line" ]]; do
   line="${line#"${line%%[![:space:]]*}"}"
   line="${line%"${line##*[![:space:]]}"}"
   [[ "$line" == "- "* ]] || continue
@@ -81,23 +88,44 @@ done < "$GATES_FILE"
 COUNT="${#CRITERIA[@]}"
 (( COUNT >= MIN_CRITERIA )) || fail "no gate criteria (>= $MIN_CRITERIA) found in GATES.md at $GATES_FILE"
 
+# Validate every criterion up front, so a malformed GATES.md fails the run before
+# any trace is scored or moved.
+for criterion in "${CRITERIA[@]}"; do
+  read -r name op expected rest <<< "$criterion" || true
+  [[ -n "${name:-}" && -n "${op:-}" && -n "${expected:-}" && -z "${rest:-}" ]] \
+    || fail "malformed criterion in GATES.md: $criterion"
+  case "$name" in
+    words|sections) ;;
+    has_?*) ;;
+    *) fail "unknown gate metric in GATES.md: $name" ;;
+  esac
+  case "$op" in
+    ">="|"<="|"=="|"!="|">"|"<") ;;
+    *) fail "unknown gate operator in GATES.md: $op" ;;
+  esac
+  [[ "$expected" =~ $NUMERIC ]] || fail "non-numeric criterion value in GATES.md: $criterion"
+done
+
 # ── Scoring ───────────────────────────────────────────────────────────────────
 
 metric() {
   local name="$1" value
   case "$name" in
-    words) value=$(wc -w < "$2" | tr -d ' '); echo "$((value))" ;;
-    sections) value=$(grep -c '^## ' "$2" || true); echo "$((value))" ;;
-    has_*) term="${name#has_}"
-      if grep -qiE "^#+ .*${term}" "$2"; then echo 1; else echo 0; fi ;;
+    words) wc -w < "$2" | tr -d ' ' ;;
+    sections) grep -c '^## ' "$2" || true ;;
+    has_*)
+      # Literal, case-insensitive substring match against the heading text.
+      awk -v t="${name#has_}" '
+        BEGIN { t = tolower(t) }
+        /^#/ && index(tolower($0), t) > 0 { found = 1; exit }
+        END { print (found ? 1 : 0) }' "$2" ;;
     *) return 1 ;;
   esac
 }
 
 # compare <actual> <op> <expected>; numeric comparison via awk (portable, no bc).
-# Exit 0 when the comparison holds, 1 when it does not; the caller validates the
-# operator separately because awk cannot be asked "unknown operator?" and
-# "comparison false?" at the same time.
+# Exit 0 when the comparison holds, 1 when it does not. The caller validates the
+# operator (and that expected is numeric) before calling.
 compare() {
   awk -v a="$1" -v op="$2" -v b="$3" 'BEGIN {
     if (op == ">=" ) exit !(a + 0 >= b + 0)
@@ -105,8 +133,7 @@ compare() {
     if (op == "==" ) exit !(a + 0 == b + 0)
     if (op == "!=" ) exit !(a + 0 != b + 0)
     if (op == ">"  ) exit !(a + 0 >  b + 0)
-    if (op == "<"  ) exit !(a + 0 <  b + 0)
-    exit !(a + 0 >= b + 0)
+    exit !(a + 0 <  b + 0)
   }'
 }
 
@@ -115,9 +142,7 @@ score_trace() {
   SCORE=0
   for criterion in "${CRITERIA[@]}"; do
     read -r name op expected _ <<< "$criterion" || true
-    [[ -n "${name:-}" && -n "${op:-}" && -n "${expected:-}" ]] || fail "malformed criterion in GATES.md: $criterion"
-    actual=$(metric "$name" "$file") || fail "unknown gate metric in GATES.md: $name"
-    case "$op" in ">="|"<="|"=="|"!="|">"|"<") ;; *) fail "unknown gate operator in GATES.md: $op" ;; esac
+    actual=$(metric "$name" "$file") || fail "cannot read gate metric $name from $file"
     if compare "$actual" "$op" "$expected"; then SCORE=$((SCORE + 1)); fi
   done
 }
@@ -127,12 +152,38 @@ ratio_meets() {
   awk -v s="$1" -v n="$2" -v r="$3" 'BEGIN { exit !(n > 0 && s / n >= r + 0) }'
 }
 
+# json_escape <string> -> the string with JSON string metacharacters escaped
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+# move_unique <file> <dir>: move without ever clobbering an existing file.
+# Prints the basename the trace was stored under.
+move_unique() {
+  local src="$1" dir="$2" base name i=1
+  base="$(basename "$src")"
+  name="$base"
+  while [[ -e "$dir/$name" ]]; do
+    name="${base%.md}~$i.md"
+    i=$((i + 1))
+  done
+  mv "$src" "$dir/$name"
+  printf '%s\n' "$name"
+}
+
 # ── Decision ──────────────────────────────────────────────────────────────────
 
 shopt -s nullglob
 pending=()
 for file in "$TRACE_DIR"/*.md; do
   [[ "$(basename "$file")" == "EMBERS.md" ]] && continue
+  [[ -f "$file" && -r "$file" ]] || fail "unreadable trace: $file"
   pending+=("$file")
 done
 
@@ -148,11 +199,14 @@ promoted=0; pruned=0; held=0
 # One line per trace: a trace that stays pending is scored again on the next run,
 # so its previous line is replaced instead of accumulating.
 record() {
+  local trace outcome="$2" score="$3" escaped
+  escaped="$(json_escape "$1")"
   if [[ -f "$LEDGER" ]]; then
-    grep -Fv "\"trace\":\"$1\"" "$LEDGER" > "$LEDGER.next" || true
+    grep -Fv "\"trace\":\"$escaped\"" "$LEDGER" > "$LEDGER.next" || true
     mv "$LEDGER.next" "$LEDGER"
   fi
-  printf '{"trace":"%s","outcome":"%s","score":%d,"criteria":%d}\n' "$1" "$2" "$3" "$COUNT" >> "$LEDGER"
+  printf '{"trace":"%s","outcome":"%s","score":%d,"criteria":%d}\n' \
+    "$escaped" "$outcome" "$score" "$COUNT" >> "$LEDGER"
 }
 
 if (( DRY_RUN == 0 )); then
@@ -192,16 +246,17 @@ for file in "${pending[@]}"; do
           echo
         } > "$EMBERS_FILE"
       fi
+      stored="$(move_unique "$file" "$TRACE_DIR/promoted")"
       {
-        echo "## ${name%.md}"
+        echo "## ${stored%.md}"
         echo
-        cat "$file"
+        cat "$TRACE_DIR/promoted/$stored"
         echo
       } >> "$EMBERS_FILE"
-      mv "$file" "$TRACE_DIR/promoted/$name"
+      name="$stored"
       promoted=$((promoted + 1)) ;;
     pruned)
-      mv "$file" "$TRACE_DIR/pruned/$name"
+      name="$(move_unique "$file" "$TRACE_DIR/pruned")"
       pruned=$((pruned + 1)) ;;
     *)
       held=$((held + 1)) ;;
