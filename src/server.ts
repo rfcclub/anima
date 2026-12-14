@@ -1212,7 +1212,9 @@ if (import.meta.main) {
             MemoryHealthRegistry.getInstance().getAll(),
             (agent, error) => log("error", "embedding backfill failed for agent", { agent, error: error.message }),
           );
-          if (result.filled > 0) log("info", "embedding backfill filled neurons", result);
+          if (result.filled > 0) {
+            log("info", "embedding backfill filled neurons", { agents: result.agents, filled: result.filled });
+          }
         } catch (err) {
           log("error", "embedding backfill job failed", { error: String(err) });
         }

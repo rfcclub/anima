@@ -151,6 +151,9 @@ export class SessionManager {
         .catch((err) => {
           console.error("[session-manager] onEnd hook failed:", err);
         })
+        // The handler's result is not ours to use, and `pendingEnds` holds
+        // `Promise<void>`: normalise the chain so the tracked element type matches.
+        .then(() => undefined)
         .finally(() => this.pendingEnds.delete(pending)),
     );
     this.pendingEnds.add(pending);

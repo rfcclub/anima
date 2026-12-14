@@ -74,7 +74,9 @@ export async function closeOpenSessions(options: CloseOpenSessionsOptions): Prom
         continue;
       }
       if (onEnd) {
-        let outcome: SessionEndResult | void | typeof DRAIN_TIMEOUT;
+        // Widened to `symbol`, not `typeof DRAIN_TIMEOUT`: the raced value is a
+        // plain symbol, which is not assignable to a unique-symbol type.
+        let outcome: SessionEndResult | void | symbol;
         try {
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
