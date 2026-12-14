@@ -278,20 +278,30 @@ async function runOnce(
           if (next === DEADLINE) return timedOut(observedModel);
           if (next.done) break;
           const chunk = next.value;
+          // A provider-reported error chunk is treated like any other stream
+          // failure: the run is unfinished, not a measurement.
+          if (chunk.type === "error") return timedOut(observedModel);
           if (chunk.usage?.model) observedModel = chunk.usage.model;
           if (chunk.type === "tool_call" || chunk.type === "tool_use") {
-            // Nothing after the first complete tool call is read.
-            return {
-              outcome: classify(chunk.tool_call ?? chunk.tool_use, subject),
-              ...(observedModel ? { observedModel } : {}),
-            };
+            // The first tool call decides the outcome, but we must keep reading
+            // until the deadline or the end of the stream so a trailing usage
+            // chunk (provider-internal model fallback) is not lost.
+            const outcome = classify(chunk.tool_call ?? chunk.tool_use, subject);
+            for (;;) {
+              const tail = await Promise.race([iterator.next(), deadline.expired]);
+              if (tail === DEADLINE) return { outcome, ...(observedModel ? { observedModel } : {}) };
+              if (tail.done) break;
+              const tailChunk = tail.value;
+              if (tailChunk.usage?.model) observedModel = tailChunk.usage.model;
+            }
+            return { outcome, ...(observedModel ? { observedModel } : {}) };
           }
         }
       } catch (err) {
         // A read that fails because the deadline fired or the caller cancelled is an
         // unfinished run, not a measurement; anything else is a real provider error.
         if (deadline.signal.aborted) return timedOut(observedModel);
-        throw err;
+        return timedOut(observedModel);
       } finally {
         // The stream is abandoned either way: close it so the provider can release it.
         // Never awaited: a generator suspended on a read that never settles would

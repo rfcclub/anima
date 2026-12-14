@@ -568,6 +568,62 @@ describe("skill activation eval runner", () => {
 
     expect(await snapshot(root)).toEqual(before);
   });
+
+  test("a streamed provider error after the deadline aborts the run without crashing the eval", async () => {
+    // The streamed path must treat a read error the same as a non-streamed rejection:
+    // the run is unfinished and reported as timed out, never a measurement.
+    const provider: Provider = {
+      name: "streaming-error",
+      query() {
+        return (async function* () {
+          yield { type: "text" as const, content: "answer" };
+          throw new Error("stream boom");
+        })();
+      },
+    };
+
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [{ query: "what did we decide", should_trigger: true }],
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 1,
+    });
+
+    expect(report.queries[0]).toMatchObject({ timed_out: 1, pass: false });
+    expect(report.passed).toBe(false);
+  });
+
+  test("a streamed activation followed by a usage chunk still reports model_mismatch", async () => {
+    // Provider-internal substitution can trail the first complete tool call: the
+    // runner must read the whole stream to catch the model, even after activation.
+    const provider: Provider = {
+      name: "streaming",
+      query() {
+        return (async function* () {
+          yield {
+            type: "tool_call" as const,
+            tool_call: { id: "c1", name: ACTIVATE_TOOL, arguments: JSON.stringify({ name: SKILL.name }) },
+          };
+          yield { type: "text" as const, content: "", usage: { input_tokens: 1, output_tokens: 1, model: "fallback-model" } };
+        })();
+      },
+    };
+
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [{ query: "what did we decide", should_trigger: true }],
+      provider,
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 1,
+    });
+
+    expect(report.model_mismatch).toBe(true);
+    expect(report.observed_models).toEqual(["fallback-model"]);
+    expect(report.passed).toBe(false);
+  });
 });
 
 async function snapshot(root: string): Promise<Array<[string, string]>> {
