@@ -136,17 +136,6 @@ describe("a real session whose tools return nothing", () => {
 
   /** The prepared workspace, without running Git: this test is about the session, not the clone. */
   const prepared = async () => ({ root: work.root, tree, gitDir: join(tree, ".git"), tmp: join(dir, "tmp"), home: join(dir, "home"), branch: work.branch, created: true });
-  /** Tools whose every call returns empty output: the degenerate model#883 describes. */
-  const emptyTools = () => ({
-    definitions: [
-      { name: "bash", description: "run", parameters: { type: "object", properties: {}, required: [] } },
-      { name: "read", description: "read", parameters: { type: "object", properties: {}, required: [] } },
-    ],
-    execute: async () => "",
-    executeWithOutcome: async () => ({ text: "", ok: true }),
-    stopAll: async () => ({ proven: true, swept: [], survivors: [] }),
-  });
-
   test("is a tool fault, leaves the work open, and the next session runs on the fallback provider", async () => {
     const primary = emptyToolProvider("agnes");
     const fallback = doneProvider("yolo");
@@ -192,6 +181,76 @@ describe("a real session whose tools return nothing", () => {
   }, 60_000);
 });
 
+describe("a prewalk work whose walker faulted", () => {
+  let source: string;
+  let tree: string;
+  let sessions: SessionStore;
+  let manager: SessionManager;
+  let work: WorkRecord;
+
+  /** The same work, but with a walker model, so the session would start in the prewalk walker phase. */
+  const prewalkWork = (): WorkRecord => store.createWork({
+    repo: "rfcclub/anima", issue: 883, approvedDigest: DIGEST,
+    config: loadWorkConfig({ walker: { provider: "strong-walk", model: "walk-opus" } }),
+  }).work;
+
+  beforeEach(() => {
+    source = join(dir, "source");
+    tree = join(dir, "tree");
+    mkdirSync(source);
+    mkdirSync(tree);
+    git(source, "init", "-q", "-b", "main");
+    writeFileSync(join(source, "README.md"), "hello\n");
+    writeFileSync(join(source, "empty.txt"), "");
+    git(source, "add", ".");
+    git(source, "commit", "-q", "-m", "first");
+    sessions = new SessionStore(join(dir, "sessions.db"));
+    manager = new SessionManager({ store: sessions, maxTokens: 200_000 });
+    work = prewalkWork();
+  });
+  afterEach(() => sessions.close());
+
+  test("runs the whole fallback session on the fallback, never the pinned or walker model again", async () => {
+    // Both the walker and the executor model are broken: only the fallback can answer.
+    const pinned = emptyToolProvider("agnes");
+    const walker = emptyToolProvider("walk");
+    const fallback = doneProvider("yolo");
+    let fallbackBuilds = 0;
+    const created: string[] = [];
+    const executor = createSessionExecutor({
+      store, sessionStore: sessions, sessionManager: manager,
+      createProvider: async (w) => { created.push(w.model); return w.model === "walk-opus" ? walker : pinned; },
+      fallbackProvider: async () => { fallbackBuilds += 1; return { provider: fallback, model: "yolo-1", type: "yolo" }; },
+      loadIdentity: async () => ({ name: "finn", label: "Finn" }),
+      issue: async () => ({ title: "T", body: BODY }),
+      cloneSource: () => source,
+      ready: () => ({ ok: true as const }),
+      prepare: (async () => ({ root: work.root, tree, gitDir: join(tree, ".git"), tmp: join(dir, "tmp"), home: join(dir, "home"), branch: work.branch, created: true })) as never,
+      createTools: emptyTools as never,
+      perToolCallMs: 10_000,
+      parentEnv: { PATH: process.env.PATH },
+      handoffTurns: 0,
+    } satisfies ExecutorDeps);
+
+    // The previous session of this work stopped on a tool fault (rfcclub/anima#883), so this one is owed the fallback.
+    store.appendEvent(work.workId, "tool-fault-retry", { sessionId: "earlier", next: "fallback" });
+
+    const handler = handlerFor(executor);
+    await handler.run({ worker: "finn", claim: { id: "claim-2", jobId: "job-1" }, job: job(work), jobs } as never);
+
+    // The fallback answered, and neither the walker nor the pinned executor was built or called again: prewalk's
+    // walker phase and its swap would have handed the session back to the model that faulted (rfcclub/anima#883).
+    expect(fallbackBuilds).toBe(1);
+    expect(fallback.requests.length).toBeGreaterThan(0);
+    expect(created).toEqual([]);
+    expect(walker.requests).toHaveLength(0);
+    expect(pinned.requests).toHaveLength(0);
+    const events = store.listEvents(work.workId);
+    expect(events.some((event) => event.kind === "prewalk-fallback-executor")).toBe(true);
+    expect(events.some((event) => event.kind === "prewalk-swap")).toBe(false);
+  }, 60_000);
+});
+
 function git(cwd: string, ...args: string[]): string {
   const r = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@t", ...args], {
     cwd, env: { PATH: process.env.PATH ?? "", HOME: dir, GIT_CONFIG_GLOBAL: "/dev/null" },
@@ -201,6 +260,19 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 const call = (id: string, name: string, args: Record<string, unknown>): ProviderToolCall => ({ id, name, arguments: JSON.stringify(args) });
+
+/** Tools whose every call returns empty output: the degenerate model#883 describes. */
+function emptyTools() {
+  return {
+    definitions: [
+      { name: "bash", description: "run", parameters: { type: "object", properties: {}, required: [] } },
+      { name: "read", description: "read", parameters: { type: "object", properties: {}, required: [] } },
+    ],
+    execute: async () => "",
+    executeWithOutcome: async () => ({ text: "", ok: true }),
+    stopAll: async () => ({ proven: true, swept: [], survivors: [] }),
+  };
+}
 
 /** A model whose every turn asks for two tools that return nothing, so every call has an empty result. */
 function emptyToolProvider(name: string): Provider & { requests: ProviderRequest[] } {

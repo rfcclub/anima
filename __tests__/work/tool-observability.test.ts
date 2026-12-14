@@ -153,6 +153,22 @@ describe("work tool observability", () => {
     expect(result.exitReason).toBe("blocked");
   });
 
+  test("a blocker that merely mentions a tool and a separate empty-output phrase still blocks", async () => {
+    const tools: LoopHostTools = { definitions: [], async execute() { return "ok"; } };
+    for (const reason of [
+      "blocked: the edit command is blocked, no output from CI",
+      "blocked: the fixture file is missing; write command needs blank output",
+    ]) {
+      const blocked = { name: "fake", async query() {
+        return { message: { role: "assistant", content: `<DONE reason="${reason}" />` } };
+      } } as Provider;
+      const result = await runLoopMode(agent(), "goal", blocked, manager, sessions, {
+        host: host(tools), maxIterations: 2, cleanWorkPrompt: { full: "prompt", staticPrefix: "p", staticHash: "h" },
+      });
+      expect(result.exitReason).toBe("blocked");
+    }
+  });
+
   test("an event write failure rolls back its marker and does not invoke the tool", async () => {
     const db = new Database(dbPath);
     db.run("CREATE TRIGGER fail_tool_event BEFORE INSERT ON work_events WHEN NEW.kind = 'tool-started' BEGIN SELECT RAISE(ABORT, 'event unavailable'); END");

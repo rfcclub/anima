@@ -83,10 +83,11 @@ const EMPTY_TOOL_RESULT_STREAK = 5;
 
 /**
  * A worker that says its own tools return nothing is describing a tool/provider fault, not a blocked task
- * (rfcclub/anima#883). A tool word must appear near the empty-result phrase, so a genuine blocker ("the fixture the
- * test needs does not exist") is never reclassified.
+ * (rfcclub/anima#883). The tool word must be the subject of the empty-result clause — `tools return empty results`,
+ * `tool results are empty` — so a genuine blocker that merely mentions a tool and a separate `no output`
+ * ("the edit command is blocked, no output from CI") still blocks.
  */
-const REPORTED_EMPTY_TOOL_RESULTS = /\b(?:tools?|commands?|bash|read|write|edit)\b[^.]{0,80}(?:\b(?:return|returns|returned|returning|give|gives|gave|produce|produces|produced|are|is)\b[^.]{0,40}\b(?:empty|nothing|blank)\b|\b(?:empty|no|blank)\s+(?:results?|output)\b)/i;
+const REPORTED_EMPTY_TOOL_RESULTS = /\b(?:tool|command)s?(?:\s+(?:results?|outputs?))?\s+(?:is|are|was|were|return|returns|returned|returning|produce|produces|produced|give|gives|gave)\s+(?:empty|nothing|blank|no\s+(?:results?|outputs?))\b/i;
 
 function capToolResult(text: string): string {
   return text.length > TOOL_RESULT_CAP ? `${text.slice(0, TOOL_RESULT_CAP)}\n…[truncated ${text.length - TOOL_RESULT_CAP} characters]` : text;

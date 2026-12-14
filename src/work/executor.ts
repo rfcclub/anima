@@ -293,13 +293,6 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         const priorSwap = priorEvents.some((e) => e.kind === "prewalk-swap");
         const priorPlan = [...priorEvents].reverse().find((e) => e.kind === "prewalk-plan")?.detail as PrewalkPlan | undefined;
         const rewalkRequested = input.kind === "revise" && needsRewalkFromFeedback(feedback);
-        const initialPhase: "walker" | "executor" | undefined = hasPrewalk
-          ? (input.kind === "revise" ? (rewalkRequested ? "walker" : "executor") : (priorSwap ? "executor" : "walker"))
-          : undefined;
-        currentPhase = initialPhase;
-        if (hasPrewalk && initialPhase === "executor" && input.kind === "revise") {
-          deps.store.appendEvent(work.workId, "prewalk-revise-executor", { provider: work.provider, model: work.model });
-        }
         // A previous session of this work stopped on a provider/tool fault: this one runs on the configured fallback
         // (rfcclub/anima#883), so a broken model is retried elsewhere before the work is ever blocked.
         fallbackTurn = useFallbackProvider(deps, work) ? await deps.fallbackProvider!(work) : undefined;
@@ -307,6 +300,28 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
           deps.store.appendEvent(work.workId, "tool-fault-fallback-session", {
             sessionId: session.sessionId, from: { provider: work.provider, model: work.model },
             to: { provider: fallbackTurn.type, model: fallbackTurn.model },
+          });
+        }
+        // The fallback gets this whole session: prewalk's walker phase and its swap both build the pinned provider, so
+        // a prewalk session would run the faulting model again and never give the fallback a real try (rfcclub/anima#883).
+        const initialPhase: "walker" | "executor" | undefined = hasPrewalk
+          ? fallbackTurn
+            ? "executor"
+            : (input.kind === "revise" ? (rewalkRequested ? "walker" : "executor") : (priorSwap ? "executor" : "walker"))
+          : undefined;
+        currentPhase = initialPhase;
+        if (hasPrewalk && initialPhase === "executor" && input.kind === "revise") {
+          // Names the model that actually serves the phase: a fallback session does not run the pinned executor.
+          deps.store.appendEvent(work.workId, "prewalk-revise-executor", {
+            provider: fallbackTurn ? fallbackTurn.type : work.provider,
+            model: fallbackTurn ? fallbackTurn.model : work.model,
+          });
+        }
+        if (hasPrewalk && fallbackTurn) {
+          deps.store.appendEvent(work.workId, "prewalk-fallback-executor", {
+            sessionId: session.sessionId,
+            walker: { provider: work.walkerProvider, model: work.walkerModel },
+            fallback: { provider: fallbackTurn.type, model: fallbackTurn.model },
           });
         }
         const initialProvider = fallbackTurn
