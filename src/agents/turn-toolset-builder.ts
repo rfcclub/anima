@@ -1,7 +1,9 @@
 import type { McpServerConfig } from "../config/types";
-import type { ProviderTool } from "../providers/interface";
+import type { ProviderTool, ProviderToolDefinition } from "../providers/interface";
+import type { SkillSessionManager } from "../skills";
 import { buildToolDefinitions } from "../tools/definitions";
 import type { RunAgentSessionOptions } from "./session";
+import { ACTIVATE_SKILL_DEFINITION } from "./skill-tool";
 
 export type McpManagerLike = {
   start(signal?: AbortSignal): Promise<void>;
@@ -12,7 +14,9 @@ export type McpManagerLike = {
 
 /** Start only the allowed MCP servers and tear them down if preparation is aborted. */
 export async function buildTurnToolset(
-  options: RunAgentSessionOptions, mcpManagerFactory: (configs: McpServerConfig[]) => McpManagerLike,
+  options: RunAgentSessionOptions,
+  mcpManagerFactory: (configs: McpServerConfig[]) => McpManagerLike,
+  skillSession?: SkillSessionManager,
 ) {
   options.signal?.throwIfAborted();
   const mcpManager = !options.disableTools && options.agent.config.mcp?.servers.length
@@ -27,7 +31,14 @@ export async function buildTurnToolset(
     throw error;
   }
 
-  const tools = options.disableTools ? [] : buildToolDefinitions(options.agent.config.policy.allowedTools ?? []);
+  const allowedTools = options.agent.config.policy.allowedTools;
+  const tools: Array<ProviderToolDefinition | ProviderTool> = options.disableTools
+    ? []
+    : buildToolDefinitions(allowedTools ?? []);
   const mcpTools = mcpManager?.getTools() ?? [];
-  return { mcpManager, tools: [...tools, ...mcpTools] };
+  const toolsExplicitlyEmpty = Array.isArray(allowedTools) && allowedTools.length === 0;
+  const skillTools = !options.disableTools && !toolsExplicitlyEmpty && skillSession && skillSession.getCatalog().length > 0
+    ? [ACTIVATE_SKILL_DEFINITION]
+    : [];
+  return { mcpManager, tools: [...tools, ...mcpTools, ...skillTools] };
 }

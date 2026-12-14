@@ -3,6 +3,8 @@ import { headlessCacheKey } from "../cartridge/headless-profile";
 import type { Provider, ProviderToolCall, ProviderToolDefinition, WorkCallLink } from "../providers/interface";
 import type { SessionManager } from "../session/manager";
 import { buildSystemPrompt } from "./prompter";
+import { sharedKnowledgeCatalogText } from "../shared-knowledge/composition";
+
 import { buildSessionMessagesFromTurns } from "./messages";
 import type { ProviderChunk, ProviderResponse } from "../providers/interface";
 import type { TurnRecord } from "../memory/session-store";
@@ -10,6 +12,14 @@ import type { SessionTurn } from "../session/types";
 import { Compactor } from "../session/compactor";
 import type { SessionStore } from "../memory/session-store";
 import { STALE_AFTER_MS, buildResumeMessage, classifyStopError, goalHash, type RunCheckpoint, type StepOutcome, type StopReason } from "./run-checkpoint";
+import type { SkillSessionManager } from "../skills";
+import {
+  ACTIVATE_SKILL_DEFINITION,
+  ACTIVATE_SKILL_TOOL_NAME,
+  executeActivateSkillTool,
+  formatSkillsPromptSection,
+  resolveSkillSessionFromConfig,
+} from "./skill-tool";
 
 function responseContent(r: ProviderResponse): string {
   const c = r.message.content;
@@ -132,6 +142,8 @@ export interface LoopRunOptions {
     compactOnSettle?: boolean;
     onSettleCompactionError?(error: unknown): void;
   };
+  /** Optional Agent Skills session manager (persists activated skills across loop iterations and compaction). */
+  skillSession?: SkillSessionManager;
 }
 
 export interface LoopRunResult {
@@ -157,6 +169,13 @@ export async function runLoopMode(
   const max = options.maxIterations ?? 10;
   const now = options.now ?? Date.now;
   const hash = goalHash(goal);
+  const resolvedSkills = options.skillSession
+    ? undefined
+    : await resolveSkillSessionFromConfig(agent.config.skills);
+  const skillSession = options.skillSession ?? resolvedSkills?.session;
+  if (skillSession) {
+    await skillSession.activateFromUserText(goal);
+  }
   let currentMessage = goal;
   let interrupted = false;
   let interruptionSource: LoopRunResult["interruptionSource"];
@@ -294,21 +313,41 @@ export async function runLoopMode(
     }
     const inHandoff = handoffFrom !== undefined;
     const baseTools = inHandoff ? options.handoff!.tools : options.host?.tools;
-    const turnTools = !inHandoff && baseTools && activePhase === "walker" && options.prewalk?.walkerTools?.length
+    let turnTools = !inHandoff && baseTools && activePhase === "walker" && options.prewalk?.walkerTools?.length
       ? { ...baseTools, definitions: [...baseTools.definitions, ...options.prewalk.walkerTools] }
       : baseTools;
+    if (!inHandoff && skillSession && skillSession.getCatalog().length > 0) {
+      if (turnTools) {
+        if (!turnTools.definitions.some((d) => d.name === ACTIVATE_SKILL_TOOL_NAME)) {
+          turnTools = { ...turnTools, definitions: [...turnTools.definitions, ACTIVATE_SKILL_DEFINITION] };
+        }
+      } else {
+        turnTools = {
+          definitions: [ACTIVATE_SKILL_DEFINITION],
+          execute: async (call) => (await executeActivateSkillTool(skillSession, call.arguments)).text,
+          executeWithOutcome: (call) => executeActivateSkillTool(skillSession, call.arguments),
+        };
+      }
+    }
     const turns = sessionManager.getTurns(sessionId);
 
     let output: string;
     let stepId: string | undefined;
     const toolCalls: ProviderToolCall[] = [];
     try {
-      const { full: sys, staticPrefix, staticHash } = options.cleanWorkPrompt !== undefined
+      const { full: baseSys, staticPrefix, staticHash } = options.cleanWorkPrompt !== undefined
         ? options.cleanWorkPrompt
         : buildSystemPrompt(agent, {
           mode: (options.permissionMode as never) ?? agent.config.session.defaultMode,
           loop: true,
+          // Gate on the provider that receives this turn: a prewalk swap can
+          // replace a local walker with a remote executor between turns, and
+          // the catalog must never follow the initial provider to a remote one.
+          sharedKnowledgeCatalog: sharedKnowledgeCatalogText(activeProvider),
+          provider: activeProvider,
         });
+      const skillsSection = !inHandoff ? formatSkillsPromptSection(skillSession) : "";
+      const sys = skillsSection ? `${baseSys}\n\n${skillsSection}` : baseSys;
       if (options.host) stepId = options.host.beginStep({ seq: i, kind: "provider", sessionId });
       const callLink = options.host?.link
         ? { ...options.host.link, ...(activePhase ? { phase: activePhase } : {}) }
@@ -367,6 +406,21 @@ export async function runLoopMode(
         }
         let toolStep: string | undefined;
         let text: string;
+        if (!inHandoff && skillSession && toolCall.name === ACTIVATE_SKILL_TOOL_NAME) {
+          try {
+            toolStep = options.host?.beginStep({ seq: i, kind: "tool", sessionId, toolName: toolCall.name });
+            const outcome = await executeActivateSkillTool(skillSession, toolCall.arguments);
+            text = outcome.text;
+            if (toolStep) options.host!.endStep(toolStep, "completed");
+          } catch (error) {
+            text = `Error: ${error instanceof Error ? error.message : String(error)}`;
+            if (toolStep) {
+              try { options.host!.endStep(toolStep, "unknown"); } catch { /* left open */ }
+            }
+          }
+          sections.push(`#${toolCall.id} ${toolCall.name} ${toolCall.arguments.slice(0, 300)}\n${text}`);
+          continue;
+        }
         const preDecision = !inHandoff && activePhase ? options.prewalk?.beforeToolCall?.(toolCall, activePhase) : undefined;
         if (preDecision?.handleText !== undefined) {
           try {

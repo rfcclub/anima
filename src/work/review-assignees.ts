@@ -139,6 +139,7 @@ export function chooseReviewers(input: ChooseReviewersInput): ReviewerChoice {
     if (chosen.length >= input.slots) { skipped.push({ ...pick, reason: "no slot left after the other change-request holders" }); continue; }
     chosen.push(pick);
   }
+  // The shuffle before the stable sort settles equals at random.
   const free = shuffle(second, random);
   const capacity = input.slots - chosen.length;
   // At most one slot is ever reserved for a busy change-request holder, and free reviewers fill the remaining slots

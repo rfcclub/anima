@@ -9,11 +9,13 @@ import { headlessAgent } from "./agents/headless";
 import { AutoModeNotEnabledError } from "./agents/session";
 import { createAutoGuard } from "./agents/auto-guard";
 import { buildSystemPrompt } from "./agents/prompter";
+import { sharedKnowledgeCatalogText } from "./shared-knowledge/composition";
 import { buildSessionMessages, buildSessionMessagesFromTurns } from "./agents/messages";
 import { runLoopMode } from "./agents/loop";
 import { createTalkProvider, runTalkToolLoop, type TalkProviderDeps } from "./agents/talk-runtime";
 import { buildToolDefinitions } from "./tools/definitions";
 import type { ExecuteToolOptions } from "./tools/executor";
+
 export { buildSessionMessages } from "./agents/messages";
 import { resolveTalkMessage } from "./utils/talk-message";
 import type { ModeMap, PermissionMode, ProviderDef, ProviderType, TaskMode } from "./config/types";
@@ -28,6 +30,8 @@ import { ProviderError, type Provider, type ProviderMessage, type ProviderRespon
 import { ProviderRegistry } from "./providers/registry";
 import { Compactor } from "./session/compactor";
 import { SessionManager } from "./session/manager";
+import { buildSessionEndHandler } from "./session/cross-session-memory";
+import { rotateTalkSession } from "./session/rotate-talk-session";
 import type { SessionContext } from "./session/types";
 import type { TurnRecord } from "./memory/session-store";
 import { MeetingRoom } from "./meeting/room";
@@ -135,20 +139,21 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       const { WorkStore } = await import("./work/store");
       const { gitInRecoveryTree } = await import("./work/production");
       if (rest[0] === "retry-revise") {
-        const { parseRetryRevisionArgs, requestRevisionRetry } = await import("./work/retry-revise");
-        const input = parseRetryRevisionArgs(rest);
+        const { parseRetryRevisionArgs, runRetryRevisionCommand } = await import("./work/retry-revise");
+        // Parse before opening the store or spawning `gh`: a malformed invocation must not touch either.
+        parseRetryRevisionArgs(rest);
         const { defaultMeshJobsConfigPath, loadMeshJobsConfig } = await import("./mesh-jobs/config");
-        const config = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work;
-        if (!config) throw new Error("retry refused: the work loop is not configured");
+        const config = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work ?? null;
         const { ghReader, spawnGh } = await import("./mesh-jobs/github");
         const { ghWorkGitHub } = await import("./work/gh-adapter");
+        if (!config) throw new Error("retry refused: the work loop is not configured");
         const gh = spawnGh();
         const store = WorkStore.open();
         try {
-          const result = await requestRevisionRetry({
+          await runRetryRevisionCommand({
             store, read: gitInRecoveryTree, github: ghWorkGitHub(gh), issue: ghReader(gh).issue, config,
-          }, input);
-          process.stdout.write(`Revision retry ${result.inserted ? "requested" : "already requested"}: ${result.key}; the reconciler validates and dispatches it.\n`);
+            write: (text) => process.stdout.write(text),
+          }, rest);
         } finally {
           store.close();
         }
@@ -265,6 +270,22 @@ async function talk(args: ParsedArgs): Promise<void> {
 
   // Only ordinary talk uses the resettable talk channel; loops use their own
   // `loop`/work session and headless reviews use the `review` channel.
+  // A talk session has a bounded life (#631): when it is older than the age limit or holds more
+  // turns than the limit, this call closes it — running the session-end summary first — and opens
+  // a fresh one, so pulse stages and mesh talks cannot grow one context for weeks.
+  if (!headlessReview && !loopMode) {
+    const onEnd = agent.memoryStore
+      ? buildSessionEndHandler(agent.memoryStore, provider, sessionStore, modelOverride ?? agent.config.provider.model, agent.roomDir)
+      : undefined;
+    await rotateTalkSession({
+      store: sessionStore,
+      agent: agent.name,
+      maxAgeMs: agent.config.session.talkRotateAgeMs,
+      maxTurns: agent.config.session.talkRotateTurns,
+      onEnd,
+      log: structuredLog,
+    });
+  }
   const foreground = !headlessReview && !loopMode ? sessionManager.beginForegroundTurn(agent.name, "talk") : null;
   const session = foreground?.session ?? (headlessReview ? sessionStore.createSession(agent.name, "review") : sessionManager.openSession(agent.name, "talk"));
   try {
@@ -357,7 +378,14 @@ async function talk(args: ParsedArgs): Promise<void> {
     const memoryRecall = headlessReview ? [] : await recallTalkMemory(agent, message, sessionStore, sessionId);
     const toolDefinitions = buildToolDefinitions(agent.config.policy.allowedTools ?? []);
     const prompt = () => {
-      if (!headlessReview) return buildSystemPrompt(agent, { mode: effectiveMode, memoryRecall });
+      if (!headlessReview) {
+        return buildSystemPrompt(agent, {
+          mode: effectiveMode,
+          memoryRecall,
+          sharedKnowledgeCatalog: sharedKnowledgeCatalogText(provider),
+          provider,
+        });
+      }
       return buildHeadlessPromptParts({ name: agent.name, label: agent.label, repo: reviewRepo as string, profile: "review" });
     };
     const { full: system, staticPrefix, staticHash } = prompt();
@@ -1153,14 +1181,14 @@ function usage(): never {
     '  anima work budget list [--agent <agent>]',
     '  Budget decisions use /work-budget in the authenticated Mesh work-loop inbox.',
     '  anima work retry-revise <workId> --job <failed-job-id> --head <full-sha> [--reviewer <login> ...]',
-    '  anima work orders <list|pull|claim|complete|handoff|drop|cleanup|migrate> [options]',
+    '  anima work orders <create|list|pull|claim|complete|handoff|drop|cleanup|stats|migrate> [options]',
     '  anima seed <agent> <path>',
     '  anima restart [--dev-only]',
   ].join("\n") + "\n");
   process.exit(1);
 }
 
-function structuredLog(level: "info" | "error", msg: string, fields: Record<string, unknown> = {}): void {
+function structuredLog(level: "info" | "warn" | "error", msg: string, fields: Record<string, unknown> = {}): void {
   console.error(JSON.stringify({ level, ts: new Date().toISOString(), msg, ...fields }));
 }
 

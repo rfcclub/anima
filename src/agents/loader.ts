@@ -21,7 +21,8 @@ import { createBunContextEngine, type BunContextEngine } from "../memory/context
 import { loadInvariants, type InvariantsFile } from "../evaluation/invariants";
 import { CartridgeRegistry } from "../cartridge/registry";
 import { CARTRIDGE_CATEGORIES } from "../cartridge/loader";
-import { withHandoffContext } from "../session/handoff";
+import { handoffPath, withHandoffContext } from "../session/handoff";
+import { stampOf, stampSources, type SourceStamp } from "./source-stamps";
 import { MappedFilesystemAdapter } from "../substrate/mapped-filesystem-adapter";
 import { DefaultSubstrateViewLayer } from "../substrate/default-view-layer";
 import type { SubstrateAdapter, SubstrateViewLayer } from "../substrate/substrate-adapter";
@@ -70,6 +71,28 @@ export interface LoadedAgent {
   substrateAdapter?: SubstrateAdapter;
   /** Substrate view layer used to assemble scoped context per turn. */
   substrateViewLayer?: SubstrateViewLayer;
+  /**
+   * Every file this load read its identity material from (config, boot files, session
+   * context, handoff, substrate map). A long-lived holder of this object can stat them to
+   * tell whether the projection it compiles is stale (rfcclub/anima#829).
+   */
+  sourceFiles?: string[];
+  /**
+   * Stamps of `sourceFiles` taken *before* they were read, so they describe the content this
+   * load actually saw. Stamping after the read would hide an edit made during the load
+   * (rfcclub/anima#829).
+   */
+  sourceStamps?: Record<string, SourceStamp | undefined>;
+}
+
+export interface ReloadIdentityOptions {
+  /**
+   * Re-read only the identity material (config, boot files, session context, handoff, substrate
+   * map) of an agent already loaded from `previous`, reusing its memory adapter, stores and
+   * context engine. A long-lived projection holder uses this when its `sourceFiles` changed, so
+   * an edited identity file is picked up without restarting the process (rfcclub/anima#829).
+   */
+  reuseFrom?: LoadedAgent;
 }
 
 export class RoomNotFoundError extends Error {
@@ -149,7 +172,7 @@ export class AgentLoader {
     return { name: identity.name, label: identity.label };
   }
 
-  async load(name: string): Promise<LoadedAgent> {
+  async load(name: string, options: ReloadIdentityOptions = {}): Promise<LoadedAgent> {
     const roomDir = join(this.roomsDir, name);
     const configPath = join(roomDir, "config.yaml");
 
@@ -157,8 +180,19 @@ export class AgentLoader {
       throw new RoomNotFoundError(name);
     }
 
+    // Stamped before the read: a stamp taken afterwards would describe a file that was
+    // edited while it was being read (rfcclub/anima#829).
+    const configStamp = stampOf(configPath);
     const config = await this.readConfig(name, configPath);
     await this.validateCartridgeReferences(config, name);
+    // Recorded for a long-lived holder of this agent: a changed stamp means the compiled
+    // projection is stale (rfcclub/anima#829). Every candidate path is stamped before any of
+    // them is read, because the load below reads all of them.
+    const sourceFiles = this.sourceFilesFor(name, roomDir, configPath, config);
+    const sourceStamps: Record<string, SourceStamp | undefined> = {
+      ...stampSources(sourceFiles.filter((path) => path !== configPath)),
+      [configPath]: configStamp,
+    };
     const geneContent = await this.readBootFile(name, roomDir, config.boot.gene);
     const soulContent = config.boot.soul
       ? await this.readBootFile(name, roomDir, config.boot.soul)
@@ -170,7 +204,11 @@ export class AgentLoader {
     // conversation; it comes first so continuity survives the truncation of the boot context.
     const sessionContextFiles = await withHandoffContext(roomDir, bootContextFiles);
     const additionalSessionContext = await this.readAdditionalSessionContext(name, roomDir, config);
-    const extraActionResults = await this.runExtraActions(config, roomDir);
+    // A reload keeps the boot action results it already has: those actions are shell commands
+    // with side effects and a timeout, not identity text (rfcclub/anima#829).
+    const extraActionResults = options.reuseFrom
+      ? options.reuseFrom.extraActionResults
+      : await this.runExtraActions(config, roomDir);
     const additionalContent = await Promise.all(
       (config.boot.additional ?? []).map(async (path) => ({
         name: path.split("/").at(-1) ?? path,
@@ -178,6 +216,31 @@ export class AgentLoader {
         content: await this.readBootFile(name, roomDir, path),
       })),
     );
+
+    if (options.reuseFrom) {
+      const previous = options.reuseFrom;
+      return {
+        name: config.identity.name,
+        label: config.identity.label,
+        roomDir,
+        config,
+        geneContent,
+        soulPath: config.boot.soul,
+        soulContent,
+        sessionContextFiles,
+        additionalSessionContext,
+        extraActionResults,
+        additionalContent,
+        memoryAdapter: previous.memoryAdapter,
+        memoryStore: previous.memoryStore,
+        bootstrapContent: previous.bootstrapContent,
+        contextEngine: previous.contextEngine,
+        sessionStore: previous.sessionStore,
+        ...(await this.loadSubstrate(name, roomDir)),
+        sourceFiles,
+        sourceStamps,
+      };
+    }
 
     const baseMemoryAdapter = await this.loadMemoryAdapter(name, roomDir, config);
 
@@ -210,7 +273,7 @@ export class AgentLoader {
     const contextEngine = await createBunContextEngine(config.identity.name);
 
     // Load agent substrate map if present; otherwise synthesize a minimal one from SOUL boot file.
-    const { substrateAdapter, substrateViewLayer } = await this.loadSubstrate(name, roomDir);
+    const { substrateAdapter, substrateViewLayer } = await this.loadSubstrate(name, roomDir, memoryStore);
 
     return {
       name: config.identity.name,
@@ -230,12 +293,45 @@ export class AgentLoader {
       contextEngine,
       substrateAdapter,
       substrateViewLayer,
+      sourceFiles,
+      sourceStamps,
     };
+  }
+
+  /**
+   * Every file a load reads identity material from, in a stable order. Paths that do not exist
+   * yet are included: a handoff or a higher-priority substrate map written later also makes the
+   * projection stale, so the reloader has to see it appear (rfcclub/anima#829).
+   */
+  private sourceFilesFor(name: string, roomDir: string, configPath: string, config: RoomConfig): string[] {
+    const bootPaths = [
+      config.boot.soul,
+      ...(config.boot.sessionContext ?? []).map((item) => (typeof item === "string" ? item : item.path)),
+      ...(config.boot.additionalSessionContext ?? []).map((item) => (typeof item === "string" ? item : item.path)),
+      ...(config.boot.additional ?? []),
+    ].filter((path): path is string => typeof path === "string" && path.length > 0);
+    const files = [
+      configPath,
+      expandHomePath(config.boot.gene, roomDir),
+      ...bootPaths.map((path) => expandHomePath(path, roomDir)),
+      handoffPath(roomDir),
+      ...this.substrateMapCandidates(name, roomDir),
+    ];
+    return [...new Set(files)];
+  }
+
+  private substrateMapCandidates(name: string, roomDir: string): string[] {
+    return [
+      join(roomDir, "substrate.map.yaml"),
+      join(this.agentSourceDir, name, "substrate.map.yaml"),
+      name === "bruno" ? join(this.substrateDir, "substrate.map.yaml") : "",
+    ].filter(Boolean);
   }
 
   private async loadSubstrate(
     name: string,
     roomDir: string,
+    memoryStore?: AgentMemoryStore,
   ): Promise<{ substrateAdapter?: SubstrateAdapter; substrateViewLayer?: SubstrateViewLayer }> {
     // Source-of-truth maps live in the agent source tree (agora/familia or substrate).
     // Room maps are optional deployment overrides.
@@ -244,18 +340,13 @@ export class AgentLoader {
       return {};
     }
 
-    const candidates = [
-      join(roomDir, "substrate.map.yaml"),
-      join(this.agentSourceDir, name, "substrate.map.yaml"),
-      name === "bruno" ? join(this.substrateDir, "substrate.map.yaml") : "",
-    ].filter(Boolean);
-
-    const mapPath = candidates.find((p) => existsSync(p));
+    const mapPath = this.substrateMapCandidates(name, roomDir).find((p) => existsSync(p));
     if (mapPath) {
       try {
         const raw = await protectedBootRead(mapPath, "utf-8");
         const mapContent = JSON.stringify(loadYaml(raw));
-        const adapter = new MappedFilesystemAdapter(mapContent);
+        // `type: memory` sources read this store; file-only maps ignore it.
+        const adapter = new MappedFilesystemAdapter(mapContent, { mapPath, memoryStore });
         return { substrateAdapter: adapter, substrateViewLayer: new DefaultSubstrateViewLayer() };
       } catch (err) {
         this.log("warn", "failed to load substrate map; continuing without substrate view", { agent: name, error: String(err) });
