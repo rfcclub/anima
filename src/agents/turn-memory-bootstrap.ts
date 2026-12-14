@@ -7,6 +7,7 @@ import type { MemoryAdapter } from "../memory/adapter";
 import type { AgentMemoryStore, MemoryScope } from "../memory/contract";
 import type { JsonlEvent } from "../memory/jsonl-store";
 import { NullMemoryAdapter } from "../memory/null-adapter";
+import { untrustedSection } from "../memory/untrusted";
 import type { RunAgentSessionOptions } from "./session";
 
 export interface TurnPreparationHooks {
@@ -115,8 +116,9 @@ export async function appendTurnMemory(
     });
   }
   if (recallEntries.length > 0) {
-    const memorySection = "[Memory Context]\n" + recallEntries.map((c) => `- ${c}`).join("\n");
-    system = `${system}\n\n${memorySection}`;
+    // Recalled text is reference data: it may have been written from untrusted
+    // input, so it is fenced instead of replayed as plain system-role lines.
+    system = `${system}\n\n${untrustedSection("[Memory Context]", recallEntries)}`;
   }
 
   const allowedToolsSet = new Set(options.agent.config.policy.allowedTools ?? []);
@@ -128,8 +130,7 @@ export async function appendTurnMemory(
         maxEntries: 8,
       });
       if (bootstrapEntries.length > 0) {
-        const memorySection = "[Memory Context]\n" + bootstrapEntries.map((e) => `- ${e.content}`).join("\n");
-        system = `${system}\n\n${memorySection}`;
+        system = `${system}\n\n${untrustedSection("[Memory Context]", bootstrapEntries.map((e) => e.content))}`;
       }
     } catch (err) {
       log("error", "before_turn memory bootstrap failed — continuing", { error: String(err) });
