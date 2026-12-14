@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkOrderQueue } from "../../src/work/order-queue";
 import { buildOrderHandoffNote, resolveOrderBranch, runNextWorkOrder } from "../../src/work/order-runner";
+import { SANDBOX_BINARY } from "../../src/work/sandbox";
+
+// The host runs git on an order tree only inside the write sandbox, so these need it (macOS), like the executor tests.
+const hostTest = test.skipIf(!existsSync(SANDBOX_BINARY));
 
 let dir: string;
 let originDir: string;
@@ -62,7 +66,7 @@ describe("order-runner (#917)", () => {
     expect(res).toEqual({ status: "empty" });
   });
 
-  test("executes an implement order, verifies PR completion, marks done, and cleans worktree", async () => {
+  hostTest("executes an implement order, verifies PR completion, marks done, and cleans worktree", async () => {
     const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 11, assignee: "finn" }).order;
     const res = await runNextWorkOrder({
       agent: "finn",
@@ -91,7 +95,7 @@ describe("order-runner (#917)", () => {
     }
   });
 
-  test("turns limit stop into child handoff order with bounded host note, archives commits, and respects depth cap", async () => {
+  hostTest("turns limit stop into child handoff order with bounded host note, archives commits, and respects depth cap", async () => {
     const first = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 22, assignee: "finn" }).order;
     let firstBranch = "";
 
@@ -151,7 +155,7 @@ describe("order-runner (#917)", () => {
     expect(queue.pullAndClaim("finn")).toBeNull();
   });
 
-  test("resolveOrderBranch keeps multi-hop handoff chains on the root branch and claim heartbeat refreshes claimedAt", async () => {
+  hostTest("resolveOrderBranch keeps multi-hop handoff chains on the root branch and claim heartbeat refreshes claimedAt", async () => {
     const r0 = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 55, assignee: "finn" }).order;
     queue.claim(r0.orderId, "finn");
     const h1 = queue.handoff(r0.orderId, "finn", "step 1");
@@ -188,7 +192,7 @@ describe("order-runner (#917)", () => {
     }
   });
 
-  test("resumes existing PR branch for resolve-review and keeps unverified done outcomes in handoff", async () => {
+  hostTest("resumes existing PR branch for resolve-review and keeps unverified done outcomes in handoff", async () => {
     const seedClone = join(dir, "pr-seed");
     gitIn(dir, ["clone", originDir, seedClone]);
     gitIn(seedClone, ["checkout", "-b", "finn/pr-77"]);
@@ -246,7 +250,7 @@ describe("order-runner (#917)", () => {
     expect(note.endsWith("...")).toBe(true);
   });
 
-  test("hard session error drops order cleanly and leaves no stale workspace behind", async () => {
+  hostTest("hard session error drops order cleanly and leaves no stale workspace behind", async () => {
     const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 33, assignee: "finn" }).order;
     const res = await runNextWorkOrder({
       agent: "finn",
@@ -265,4 +269,97 @@ describe("order-runner (#917)", () => {
       expect(existsSync(join(workRootBase, "orders", ord.orderId))).toBe(false);
     }
   });
+});
+
+describe("a review order starts only on the current pull request head", () => {
+  const reviewOrder = () => {
+    const seed = join(dir, "seed");
+    gitIn(seed, ["checkout", "-q", "-b", "finn/pr-80"]);
+    writeFileSync(join(seed, "CODE.ts"), "one\n", "utf-8");
+    gitIn(seed, ["add", "CODE.ts"]);
+    gitIn(seed, ["commit", "-qm", "one"]);
+    gitIn(seed, ["push", "-q", originDir, "finn/pr-80"]);
+    const head = gitIn(seed, ["rev-parse", "HEAD"]);
+    queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 80, prHead: head, assignee: "finn" });
+    return head;
+  };
+  const run = (head: string, sessions: string[]) => runNextWorkOrder({
+    agent: "finn",
+    queue,
+    workRootBase,
+    resolveRepoSource: () => originDir,
+    resolveContext: () => ({ branch: "finn/pr-80", head }),
+    runSession: async () => { sessions.push("ran"); return { status: "error", reason: "stop here" }; },
+  });
+
+  hostTest("the session does not run when the tree does not contain the head, and no round is spent", async () => {
+    reviewOrder();
+    const sessions: string[] = [];
+
+    // GitHub already has a newer head than the one this host could fetch.
+    const res = await run("f".repeat(40), sessions);
+
+    expect(sessions).toEqual([]);
+    expect(res.status).toBe("dropped");
+    if (res.status === "dropped") expect(res.reason).toContain("pull request head");
+    expect(queue.resolveReviewRounds({ repo: "org/anima", prNumber: 80 }).count).toBe(0);
+  });
+
+  hostTest("the session runs when the tree contains the head", async () => {
+    const head = reviewOrder();
+    const sessions: string[] = [];
+
+    await run(head, sessions);
+
+    expect(sessions).toEqual(["ran"]);
+  });
+});
+
+describe("a claim another process took over", () => {
+  hostTest("the claim is renewed while the order's context is still being resolved", async () => {
+    const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 70, assignee: "finn" }).order;
+    let before = "";
+    let during = "";
+    await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      claimSource: "lane:one",
+      claimHeartbeatMs: 5,
+      resolveRepoSource: () => originDir,
+      resolveContext: async () => {
+        before = queue.get(ord.orderId)!.claimedAt!;
+        await new Promise((r) => setTimeout(r, 60));
+        during = queue.get(ord.orderId)!.claimedAt!;
+        return {};
+      },
+      runSession: async () => ({ status: "error", reason: "stop here" }),
+    });
+
+    expect(during > before).toBe(true);
+  });
+
+  for (const status of ["done", "limit", "error"] as const) {
+    hostTest(`a session that ends ${status} after its claim was taken over settles nothing and keeps the workspace`, async () => {
+      const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 71, assignee: "finn" }).order;
+      const res = await runNextWorkOrder({
+        agent: "finn",
+        queue,
+        workRootBase,
+        claimSource: "lane:old",
+        resolveRepoSource: () => originDir,
+        runSession: async () => {
+          await new Promise((r) => setTimeout(r, 30));
+          queue.releaseOrphanedLaneClaims("lane:new", 10);
+          queue.pullAndClaim("finn", "work", "lane:new");
+          return status === "done" ? { status, prNumber: 5, prHead: "a".repeat(40) } : { status, reason: "late" };
+        },
+      });
+
+      expect(res.status).toBe("superseded");
+      expect(queue.get(ord.orderId)!.state).toBe("claimed");
+      expect(queue.list().length).toBe(1);
+      expect(existsSync(join(workRootBase, "orders", ord.orderId))).toBe(true);
+    });
+  }
 });

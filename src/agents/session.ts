@@ -7,6 +7,8 @@ import { TurnRunner, type TurnContext } from "./turn-runner";
 import { bootstrapTurnMemory } from "./turn-memory-bootstrap";
 import { assembleTurnMessages, assembleTurnPrompt } from "./turn-prompt-assembler";
 import { buildTurnToolset, type McpManagerLike } from "./turn-toolset-builder";
+import { ACTIVATE_SKILL_TOOL_NAME, resolveSkillSessionFromConfig } from "./skill-tool";
+import type { SkillSessionManager } from "../skills";
 export { PRIOR_HISTORY_TOKEN_BUDGET } from "./turn-prompt-assembler";
 import type { LoadedAgent } from "./loader";
 import type { PermissionMode } from "../config/types";
@@ -20,6 +22,7 @@ import { CartridgeLoader } from "../cartridge/loader";
 import { CartridgeRegistry } from "../cartridge/registry";
 import type { EvaluationPipeline, EvalOutput } from "../evaluation/pipeline";
 import type { TrustDomain } from "../evaluation/trust-system";
+import { ACTIVATE_TOOL, activationToolDefinition, createSkillCatalogBuilder, type SkillCatalog } from "../skills/activation";
 import { McpManager } from "../mcp/manager";
 import { guardMemoryStore, DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import type { ScopedMemoryStore } from "../memory/scoped-store";
@@ -34,6 +37,8 @@ import type { ContextEngine } from "@anima/context-engine";
 import type { AgentMemoryStore } from "../memory/contract";
 
 const MAX_TOOL_ITERATIONS = 64;
+const MAX_SKILL_SESSIONS = 64;
+const SKILL_REHYDRATE_EVENT_SCAN = 200;
 type LogFields = Record<string, unknown>;
 
 export interface AgentSessionOptions {
@@ -93,6 +98,8 @@ export interface RunAgentSessionOptions {
   continuityDbPath?: string;
   /** Opt-in remote runtime client. The ANIMA surface never receives the authority or raw store. */
   identityRuntime?: IdentityRuntimeJoinClient;
+  /** Optional Agent Skills session manager (persists activated skills across turns and compaction). */
+  skillSession?: SkillSessionManager;
 }
 
 export interface AgentSessionResult {
@@ -112,6 +119,9 @@ interface PreparedTurnContext {
   mcpManager: McpManagerLike | undefined;
   autoGuard: AutoGuard | undefined;
   tools: Array<ProviderToolDefinition | ProviderTool>;
+  /** The skills served as catalog lines this turn; present only when the turn can activate them. */
+  skillCatalog?: SkillCatalog;
+  skillSession?: SkillSessionManager;
   /** Phase 0 (`continuity-ports`): present only when `continuity.incarnationPort` is on. */
   manifest?: ProjectionManifest;
   leaseId?: string;
@@ -163,6 +173,7 @@ export class AgentSession {
   private readonly webChatClient?: WebChatClient;
   private readonly mcpManagerFactory: (configs: McpServerConfig[]) => McpManagerLike;
   private readonly log: (level: "info" | "error", msg: string, fields?: LogFields) => void;
+  private readonly skillSessions = new Map<string, SkillSessionManager>();
   private sessionEvents: JsonlEvent[] = [];
 
   constructor(options: AgentSessionOptions) {
@@ -310,7 +321,10 @@ export class AgentSession {
       ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       system: ctx.system, cachePrefix: ctx.staticPrefix, staticHash: ctx.staticHash,
       signal: options.signal, memoryStore: ctx.memoryStore, contextEngine: options.contextEngine,
-      webChatClient: this.webChatClient, guard: ctx.autoGuard?.handler, mcpManager: ctx.mcpManager,
+      webChatClient: this.webChatClient,
+      ...(ctx.skillSession ? { skillSession: ctx.skillSession } : {}),
+      guard: ctx.autoGuard?.handler, mcpManager: ctx.mcpManager,
+      skillCatalog: ctx.skillCatalog,
       limits: { maxIterations: MAX_TOOL_ITERATIONS },
       onEvent: (event) => {
         if (event.type !== "tool-result" || event.blocked) return;
@@ -323,6 +337,21 @@ export class AgentSession {
             type: "memory_tool_call" as JsonlEvent["type"],
             sessionId: ctx.sessionId, tool: event.call.name,
           } as unknown as JsonlEvent);
+        }
+        if (event.call.name === ACTIVATE_SKILL_TOOL_NAME && event.result.startsWith("<skill ")) {
+          try {
+            const parsed = JSON.parse(event.call.arguments) as Record<string, unknown>;
+            const skillName = typeof parsed.name === "string" ? parsed.name.trim() : "";
+            if (skillName) {
+              this.append(options.agent.name, {
+                type: "skill_activated",
+                sessionId: ctx.sessionId,
+                skillName,
+              });
+            }
+          } catch {
+            // Malformed arguments already produced an Error result.
+          }
         }
       },
     };
@@ -482,19 +511,77 @@ export class AgentSession {
     if (runtimeEnabled && incarnationPortEnabled) {
       throw new Error("identityRuntime and incarnationPort cannot both be enabled");
     }
-    const hooks = { log: this.log, append: this.append.bind(this), cartridgeLoader: this.cartridgeLoader, cartridgeRegistry: this.cartridgeRegistry };
-    const memory = await bootstrapTurnMemory(options, { mode, sessionId, recentEvents, runtimeEnabled }, hooks);
+    // A skill is only served as a catalog line when this turn can answer the
+    // activation tool for it: the builder collects the lines the expansion serves.
+    const skillCatalogBuilder = createSkillCatalogBuilder();
+    const turnModel = options.modelOverride ?? options.agent.config.provider.model;
+    // Provider identity for the on-demand gate: a stored eval is keyed by provider too,
+    // since two providers may expose the same model name.
+    const turnProvider = options.agent.config.provider.type;
+    const hooks = {
+      log: this.log,
+      append: this.append.bind(this),
+      cartridgeLoader: this.cartridgeLoader,
+      cartridgeRegistry: this.cartridgeRegistry,
+      provider: this.provider,
+    };
+    const memory = await bootstrapTurnMemory(options, {
+      mode,
+      sessionId,
+      recentEvents,
+      runtimeEnabled,
+      model: turnModel,
+      provider: turnProvider,
+      catalog: skillCatalogBuilder,
+    }, hooks);
     const { adapter, guardEntry, executionPlan } = memory;
+    // The activation tool is offered by the turn itself when a catalog line was
+    // served, never by the room's policy list; in auto mode that tool must not be
+    // blocked as undeclared. Other undeclared tools stay blocked.
     const autoGuard = mode === "auto" ? createAutoGuard(
       (event) => this.append(options.agent.name, { ...event, sessionId }),
-      options.agent.config.policy.allowedTools,
+      skillCatalogBuilder.empty
+        ? (options.agent.config.policy.allowedTools ?? [])
+        : [...(options.agent.config.policy.allowedTools ?? []), ACTIVATE_TOOL],
       (stats) => this.log("info", "auto execution complete", {
         type: "auto_execution_complete", agent: options.agent.name, sessionId, ...stats,
       }),
     ) : undefined;
     const memoryStore = runtimeEnabled ? undefined : guardMemoryStore(options.memoryStore, guardEntry);
+    let skillSession = options.skillSession;
+    if (!skillSession && options.agent.config.skills?.enabled === true) {
+      skillSession = this.skillSessions.get(sessionId);
+      if (skillSession) {
+        this.cacheSkillSession(sessionId, skillSession);
+      } else {
+        const resolved = await resolveSkillSessionFromConfig(options.agent.config.skills);
+        if (resolved) {
+          for (const warning of resolved.warnings) {
+            this.log("info", "agent skill warning", { agent: options.agent.name, sessionId, ...warning });
+          }
+          for (const collision of resolved.collisions) {
+            this.log("info", "agent skill collision", { agent: options.agent.name, sessionId, ...collision });
+          }
+          skillSession = resolved.session;
+          await this.rehydrateActivatedSkills(options.agent.name, sessionId, skillSession);
+          this.cacheSkillSession(sessionId, skillSession);
+        }
+      }
+    }
+    if (skillSession) {
+      const activated = await skillSession.activateFromUserText(options.message);
+      for (const result of activated) {
+        if (result.ok && !result.alreadyActive && result.skill) {
+          this.append(options.agent.name, {
+            type: "skill_activated",
+            sessionId,
+            skillName: result.skill.name,
+          });
+        }
+      }
+    }
     const { system, staticPrefix, staticHash, substrateView } = await assembleTurnPrompt(options, {
-      mode, sessionId, recentEvents, runtimeEnabled, incarnationPortEnabled, memory, memoryStore,
+      mode, sessionId, recentEvents, runtimeEnabled, incarnationPortEnabled, memory, memoryStore, skillSession,
     }, hooks);
     const messages = assembleTurnMessages(options, this.log);
 
@@ -530,8 +617,13 @@ export class AgentSession {
       mode,
       body: options.message,
     });
-    const toolset = await buildTurnToolset(options, this.mcpManagerFactory);
-    return { sessionId, mode, system, staticPrefix, staticHash, messages, memoryStore, adapter, autoGuard, ...toolset, manifest, leaseId };
+    // A catalog line is only ever served together with the tool that loads its body.
+    const skillCatalog = skillCatalogBuilder.build();
+    const toolset = await buildTurnToolset(options, this.mcpManagerFactory, skillSession, skillCatalog);
+    return {
+      sessionId, mode, system, staticPrefix, staticHash, messages, memoryStore, adapter, autoGuard,
+      ...toolset, skillSession, skillCatalog, manifest, leaseId,
+    };
   }
 
   private async initializeTurn(options: RunAgentSessionOptions): Promise<{ mode: PermissionMode; sessionId: string }> {
@@ -594,6 +686,34 @@ export class AgentSession {
         error: String(err),
       });
       return null; // fail-open: allow action on pipeline error
+    }
+  }
+
+  private cacheSkillSession(sessionId: string, manager: SkillSessionManager): void {
+    if (this.skillSessions.has(sessionId)) {
+      this.skillSessions.delete(sessionId);
+    }
+    this.skillSessions.set(sessionId, manager);
+    while (this.skillSessions.size > MAX_SKILL_SESSIONS) {
+      const oldestKey = this.skillSessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.skillSessions.delete(oldestKey);
+    }
+  }
+
+  private async rehydrateActivatedSkills(
+    agentName: string,
+    sessionId: string,
+    skillSession: SkillSessionManager,
+  ): Promise<void> {
+    const events = this.store.readRecent(agentName, SKILL_REHYDRATE_EVENT_SCAN);
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i] as unknown as Record<string, unknown>;
+      if (e.type === "skill_activated" && e.sessionId === sessionId && typeof e.skillName === "string") {
+        if (!skillSession.isActivated(e.skillName)) {
+          await skillSession.activate(e.skillName, "tool");
+        }
+      }
     }
   }
 

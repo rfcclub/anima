@@ -5,12 +5,12 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { headlessAgent } from "../agents/headless";
 import { AgentLoader } from "../agents/loader";
 import { runLoopMode, type LoopHostTools } from "../agents/loop";
+import { resolveSkillSessionFromConfig } from "../agents/skill-tool";
 import { buildHeadlessPromptParts } from "../cartridge/headless-profile";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
 import { MeshJobsClient, MeshJobsOfflineError } from "../mesh-jobs/client";
@@ -28,7 +28,7 @@ import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./a
 import { createLowAdapter } from "./adapter-low";
 import { workAuthorIdentity } from "./author-identity";
 import { createContainerRunner } from "./container-runner";
-import { authorActorsByAgent } from "./evidence";
+import { laneAgents } from "./lane-agents";
 import { ghOrderScannerGitHub, ghWorkGitHub } from "./gh-adapter";
 import { createGhIssueClaimPort } from "./issue-claims";
 import {
@@ -38,10 +38,12 @@ import {
   startWorkOrderWorkerTick,
 } from "./order-production";
 import type { WorkOrderQueue } from "./order-queue";
+import { formatUnresolvedThreads } from "./order-threads";
 import type { OrderSessionOutcome } from "./order-runner";
 import { createPublisher, type Publisher } from "./publish";
 import { createWorkTools } from "./tools";
 import { createHostPublish, sandboxedFetchSpawn } from "./publish-host";
+import { defaultDenyReadRoots } from "./sandbox";
 import { createHostCheckpoint } from "./publish-checkpoint-host";
 import { createHostTestRunner } from "./publish-test-runner";
 import { spawnRun } from "./publish-tests";
@@ -52,7 +54,9 @@ import { WorkStore } from "./store";
 import { readRecoveryTreeGit, readTreeGit } from "./workspace";
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
-import { createWorkProvider } from "./provider-fallback";
+import { createProviderErrorLog, defaultProviderErrorLogPath } from "./provider-error-log";
+import { createWorkProvider, providerErrorText } from "./provider-fallback";
+import { LANE_PROVIDERS_ENV, parseLaneProviders, unknownLaneProvider } from "./lane-providers";
 import type { BudgetEvidence, StopRecord, WorkRecord } from "./store";
 
 export interface ProductionWorkInput {
@@ -73,15 +77,7 @@ export function selectWorkAdapter(selection: "off" | "low" | undefined, create: 
   return selection === "low" ? create() : undefined;
 }
 
-/** Credentials and state the model's tools must not be able to read, when they exist on this host. */
-export function defaultDenyReadRoots(home = homedir()): string[] {
-  const candidates = [
-    join(home, ".anima", "secrets"), join(home, ".anima", "auth"), join(home, ".anima", "providers.d"),
-    join(home, ".anima", "work.db"), join(home, ".ssh"), join(home, ".config", "gh"), join(home, ".aws"),
-    join(home, ".gnupg"), join(home, ".netrc"), join(home, "Library", "Keychains"),
-  ];
-  return candidates.filter((path) => existsSync(path));
-}
+export { defaultDenyReadRoots };
 
 /** Read-only git in a work tree, under the same sandbox as the author's own tools (see `readTreeGit`). */
 export function gitInTree(cwd: string, args: string[]): string {
@@ -234,6 +230,9 @@ export function shouldContinueAfterLimit(store: WorkStore, input: PublishFallbac
   return readLimitHandoff(store, input.work) !== undefined;
 }
 
+/** The provider's own words go to a capped file; the server log keeps the short line. */
+const recordProviderError = createProviderErrorLog(defaultProviderErrorLogPath());
+
 export async function createProductionWorkRuntime(input: ProductionWorkInput): Promise<WorkRuntime> {
   const { config, log } = input;
   const store = WorkStore.open(undefined, config.budget ? { budget: config.budget } : {});
@@ -259,7 +258,10 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
       work: { provider: work.provider, model: work.model },
       ...(config.fallback ? { fallback: config.fallback } : {}),
       create: (cfg) => createProviderForType(cfg as never),
-      onFallback: (error) => log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code }),
+      onFallback: (error) => {
+        log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code });
+        recordProviderError({ workId: work.workId, provider: work.provider, code: error.code, error: providerErrorText(error) });
+      },
       onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
     }),
     treeGit: gitInTree,
@@ -287,9 +289,18 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
       work: { provider: work.provider, model: work.model },
       ...(config.fallback ? { fallback: config.fallback } : {}),
       create: (cfg) => createProviderForType(cfg as never),
-      onFallback: (error) => log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code }),
+      onFallback: (error) => {
+        log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code });
+        recordProviderError({ workId: work.workId, provider: work.provider, code: error.code, error: providerErrorText(error) });
+      },
       onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
     }),
+    // A session that follows a classified provider/tool fault runs on the configured fallback (rfcclub/anima#883).
+    ...(config.fallback ? { fallbackProvider: async () => ({
+      provider: await createProviderForType({ type: config.fallback!.provider, model: config.fallback!.model } as never),
+      model: config.fallback!.model,
+      type: config.fallback!.provider,
+    }) } : {}),
     loadIdentity: (name) => loader.loadIdentity(name),
     issue: (work) => github.issue(work.repo, work.issue),
     reviewFeedback: reviewFeedback(workGithub, config, store),
@@ -303,6 +314,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
     parentEnv: process.env,
     ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
     ...(config.codeMap ? { codeMap: config.codeMap } : {}),
+    ...(config.skills ? { skills: config.skills } : {}),
     ...(adapter ? { adapter: {
       kind: adapter.kind,
       run: async (input) => {
@@ -394,17 +406,27 @@ export function meshSendTargetStatus(reply: unknown, meshId: string): string | n
 
 const ORDER_PUBLISH_DEFINITION: ProviderToolDefinition = {
   name: "publish",
-  description: "Publish your work. action 'push' pushes the order branch; action 'open_pr' opens the pull request.",
+  description: "Publish your work. action 'push' pushes the order branch; 'open_pr' opens the pull request. On your pull request, 'review_threads' lists unresolved threads with their thread and comment ids, 'review_reply' answers a comment (comment, body) and 'review_resolve' resolves a thread (thread).",
   parameters: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["push", "open_pr"] },
+      action: { type: "string", enum: ["push", "open_pr", "review_threads", "review_reply", "review_resolve"] },
       title: { type: "string" },
       body: { type: "string" },
+      comment: { type: "integer" },
+      thread: { type: "string" },
     },
     required: ["action"],
   },
 };
+
+/** The model plan allows four sessions at once (owner, 2026-12-13); the order worker used to run exactly one. */
+export const DEFAULT_ORDER_CONCURRENCY = 4;
+
+export function orderConcurrencyFromEnv(env: Record<string, string | undefined> = process.env): number {
+  const n = Number(env.ANIMA_WORK_ORDER_CONCURRENCY);
+  return Number.isSafeInteger(n) && n >= 1 ? n : DEFAULT_ORDER_CONCURRENCY;
+}
 
 /**
  * Starts the pull-based work order consumer loop (`orderMode === "active"`) wired to live
@@ -417,6 +439,8 @@ export async function createProductionOrderWorker(input: {
   log: ConsumerLog;
   intervalMs?: number;
   maxHandoffDepth?: number;
+  /** Agents that may run an order at once; default `ANIMA_WORK_ORDER_CONCURRENCY` or 4. */
+  concurrency?: number;
 }): Promise<() => Promise<void>> {
   const { config, queue, log } = input;
   const sessionStore = new SessionStore(join(defaultStateDir(), "sessions.db"));
@@ -433,14 +457,26 @@ export async function createProductionOrderWorker(input: {
     base: config.base,
     ...(config.repoBases ? { repoBases: config.repoBases } : {}),
     denyReadRoots,
+    reviewThreads: true,
   });
   const providerName = config.provider ?? DEFAULT_AUTHOR.provider;
   const modelName = config.model ?? DEFAULT_AUTHOR.model;
   const wallMs = config.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs;
   const maxIterations = config.caps?.maxIterationsPerSession ?? DEFAULT_CAPS.maxIterationsPerSession;
-  const agents = [config.author, ...(config.extraAuthors ?? []).map((extra) => extra.agent)];
-  const actors = authorActorsByAgent(config);
-  const readOrderFeedback = reviewFeedback(workGithub, config);
+  const { agents, actors } = laneAgents(config);
+  const parsedLanes = parseLaneProviders(process.env[LANE_PROVIDERS_ENV]);
+  if (parsedLanes && "error" in parsedLanes) {
+    log("error", "order lane providers ignored; using the work config provider", { env: LANE_PROVIDERS_ENV, error: parsedLanes.error });
+  }
+  let lanes = parsedLanes && "lanes" in parsedLanes ? parsedLanes.lanes : undefined;
+  const unknown = lanes ? await unknownLaneProvider(lanes, (cfg) => createProviderForType(cfg as never)) : null;
+  if (unknown) {
+    log("error", "order lane providers ignored; using the work config provider", { env: LANE_PROVIDERS_ENV, error: `unknown provider "${unknown}"` });
+    lanes = undefined;
+  }
+  if (lanes) log("info", "order lane providers", { slots: lanes.map((l) => `${l.provider}/${l.model}=${l.slots}`).join(",") });
+  const readOrderFeedback = reviewFeedback(workGithub, config, undefined, actors);
+  log("info", "order lane agents", { agents: agents.join(",") });
 
   const stopTick = startWorkOrderWorkerTick({
     queue,
@@ -450,6 +486,8 @@ export async function createProductionOrderWorker(input: {
     baseBranch: config.base,
     ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
     ...(input.maxHandoffDepth !== undefined ? { maxHandoffDepth: input.maxHandoffDepth } : {}),
+    concurrency: input.concurrency ?? orderConcurrencyFromEnv(),
+    ...(lanes ? { lanes } : {}),
     verifyDone: createOrderDoneVerifier({
       listOpenPrs: scannerGh.listOpenPrs,
       readPrFeedback: scannerGh.readPrFeedback,
@@ -466,25 +504,45 @@ export async function createProductionOrderWorker(input: {
       if (order.kind === "resolve-review" && order.prNumber !== null) {
         const prs = await scannerGh.listOpenPrs(order.repo);
         const pr = prs.find((p) => p.number === order.prNumber);
-        const branch = pr?.headRefName;
-        const feedback = await readOrderFeedback({
+        if (!pr) throw new Error(`pull request #${order.prNumber} is not open`);
+        const branch = pr.headRefName;
+        const standing = await readOrderFeedback({
           author: order.assignee ?? config.author,
           repo: order.repo,
           prNumber: order.prNumber,
           prHead: order.prHead ?? pr?.headSha ?? null,
         });
-        return { ...(branch ? { branch } : {}), feedback, base };
+        // An order made for unresolved threads has no standing change request: put the threads in the prompt.
+        let threadText = "";
+        try {
+          const threads = workGithub.unresolvedThreadTexts ? await workGithub.unresolvedThreadTexts(order.repo, order.prNumber) : [];
+          threadText = formatUnresolvedThreads(threads);
+        } catch (error) {
+          log("error", "work order could not read review threads for the prompt", {
+            orderId: order.orderId, error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        const feedback = [standing, threadText].filter((part) => part.trim()).join("\n\n");
+        // Only a hint for the prompt: a failed read must not fail the order.
+        const conflicting = await workGithub.pullRequest(order.repo, order.prNumber)
+          .then((open) => open.mergeable === false, () => false);
+        return { ...(branch ? { branch } : {}), head: pr.headSha, feedback, base, ...(conflicting ? { conflicting } : {}) };
       }
       return { base };
     },
-    runSession: async ({ order, workspace, context }): Promise<OrderSessionOutcome> => {
+    runSession: async ({ order, workspace, context, lane }): Promise<OrderSessionOutcome> => {
       const agentName = order.assignee ?? config.author;
+      const use = { provider: lane?.provider ?? providerName, model: lane?.model ?? modelName };
+      log("info", "work order session", { orderId: order.orderId, agent: agentName, ...use });
       const identity = await loader.loadIdentity(agentName);
       const provider = await createWorkProvider({
-        work: { provider: providerName, model: modelName },
+        work: use,
         ...(config.fallback ? { fallback: config.fallback } : {}),
         create: (cfg) => createProviderForType(cfg as never),
-        onFallback: (error) => log("info", "order provider fell back", { orderId: order.orderId, code: error.code }),
+        onFallback: (error) => {
+          log("info", "order provider fell back", { orderId: order.orderId, provider: use.provider, code: error.code });
+          recordProviderError({ orderId: order.orderId, provider: use.provider, code: error.code, error: providerErrorText(error) });
+        },
         onUnavailable: (error) => log("error", "order fallback provider unavailable", { orderId: order.orderId, error: String(error) }),
       });
       const workTools = createWorkTools({
@@ -504,8 +562,8 @@ export async function createProductionOrderWorker(input: {
         issue: order.issue ?? 0,
         approvedDigest: "0".repeat(12),
         author: agentName,
-        provider: providerName,
-        model: modelName,
+        provider: use.provider,
+        model: use.model,
         state: "running",
         generation: 1,
         branch: workspace.branch,
@@ -538,7 +596,7 @@ export async function createProductionOrderWorker(input: {
       };
       const agent = headlessAgent(identity, {
         identity,
-        provider: { type: providerName, model: modelName },
+        provider: { type: use.provider, model: use.model },
         policy: { allowedRoots: [workspace.root], readOnlyRoots: [], allowedTools: ["bash", "read", "write", "edit", "publish"] },
         session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },
         boot: { gene: "", sessionContext: [] },
@@ -549,6 +607,15 @@ export async function createProductionOrderWorker(input: {
         repo: order.repo,
         profile: order.kind === "resolve-review" ? "revise" : "work",
       });
+      const resolvedSkills = await resolveSkillSessionFromConfig(config.skills, { cleanProfile: true });
+      if (resolvedSkills) {
+        for (const warning of resolvedSkills.warnings) {
+          log("info", "agent skill warning", { agent: agentName, orderId: order.orderId, ...warning });
+        }
+        for (const collision of resolvedSkills.collisions) {
+          log("info", "agent skill collision", { agent: agentName, orderId: order.orderId, ...collision });
+        }
+      }
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), wallMs);
       let conversationSessionId: string | undefined;
@@ -557,8 +624,9 @@ export async function createProductionOrderWorker(input: {
         const res = await runLoopMode(agent, goal, provider, sessionManager, sessionStore, {
           maxIterations,
           signal: ac.signal,
-          model: modelName,
+          model: use.model,
           cleanWorkPrompt,
+          ...(resolvedSkills ? { skillSession: resolvedSkills.session } : {}),
           host: {
             workId: order.orderId,
             beginStep: ({ seq }) => `${order.orderId}:${seq}`,

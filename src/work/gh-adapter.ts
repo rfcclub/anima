@@ -5,6 +5,7 @@
  */
 
 import type { GhRunner } from "../mesh-jobs/github";
+import type { UnresolvedThread } from "./order-threads";
 import { readReviews, type PullRequestInfo, type ReviewCommentInfo, type ReviewInfo, type WorkGitHub } from "./evidence";
 import type { OrderMigrationGitHub } from "./order-migration";
 import type { ApprovedIssueCandidate, OpenPrCandidate, OrderScannerGitHub, PrFeedbackSummary } from "./order-scanner";
@@ -147,6 +148,37 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
       throw new Error("review threads exceeded the pagination cap; refusing to guess the unresolved count");
     },
 
+    async unresolvedThreadTexts(repo, number) {
+      checkRepo(repo);
+      if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
+      const [owner, name] = repo.split("/") as [string, string];
+      const fields = "pageInfo{hasNextPage endCursor} nodes{isResolved path line comments(first:1){nodes{body author{login}}} latest:comments(last:20){nodes{createdAt author{login}}}}";
+      const found: UnresolvedThread[] = [];
+      let cursor = "";
+      for (let page = 0; page < 20; page++) {
+        const query = cursor
+          ? `query($owner:String!,$name:String!,$number:Int!,$cursor:String!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$cursor){${fields}}}}}`
+          : `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100){${fields}}}}}`;
+        const out = await run(["api", "graphql", "-f", `query=${query}`, "-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${number}`, ...(cursor ? ["-f", `cursor=${cursor}`] : [])]);
+        const threads = (JSON.parse(out) as any)?.data?.repository?.pullRequest?.reviewThreads;
+        if (!Array.isArray(threads?.nodes)) throw new Error("GitHub returned an incomplete review-thread snapshot");
+        for (const thread of threads.nodes) {
+          if (thread?.isResolved === true) continue;
+          found.push({
+            path: String(thread.path ?? ""),
+            line: Number.isSafeInteger(thread.line) ? thread.line : null,
+            author: String(thread.comments?.nodes?.[0]?.author?.login ?? ""),
+            body: String(thread.comments?.nodes?.[0]?.body ?? ""),
+            latest: (thread.latest?.nodes ?? []).map((c: any) => ({ author: String(c?.author?.login ?? ""), createdAt: String(c?.createdAt ?? "") })),
+          });
+        }
+        if (!threads.pageInfo?.hasNextPage) return found;
+        cursor = String(threads.pageInfo.endCursor ?? "");
+        if (!cursor) break;
+      }
+      throw new Error("review threads exceeded the pagination cap; refusing to list a partial set");
+    },
+
     async merge(repo, number, head) {
       checkRepo(repo);
       if (!Number.isInteger(number) || number <= 0) throw new RangeError(`not a pull request number: ${number}`);
@@ -164,6 +196,9 @@ export function ghWorkGitHub(run: GhRunner): WorkGitHub {
     },
   };
 }
+
+/** `gh pr list` writes a GitHub App author as `app/<slug>`; the REST API and the configured actors use `<slug>[bot]`. */
+const restLogin = (login: string): string => (login.startsWith("app/") ? `${login.slice(4)}[bot]` : login);
 
 const BRANCH_ISSUE_RE = /^[a-z0-9][a-z0-9._-]*\/(\d+)(?:-|$)/i;
 const GH_LIST_LIMIT = 500;
@@ -245,11 +280,18 @@ export function ghOrderScannerGitHub(
     // Only an explicit `false` is a conflict: `null` means GitHub has not computed it yet.
     const conflicting = pr.mergeable === false;
     const reviewRound = changesOnHead > 0 ? changesOnHead : unresolvedComments > 0 || conflicting ? 1 : 0;
+    const actor = (login: string): string => login.toLowerCase().replace(/\[bot\]$/, "");
+    const threads = unresolvedComments > 0 ? await workGh.unresolvedThreadTexts!(repo, number) : [];
+    const written = [
+      ...reviews.filter((r) => r.state === "CHANGES_REQUESTED").map((r) => ({ author: r.authorLogin, createdAt: r.submittedAt })),
+      ...threads.flatMap((t) => t.latest ?? []),
+    ].filter((c) => actor(c.author) !== actor(pr.authorLogin)).map((c) => Date.parse(c.createdAt)).filter(Number.isFinite);
     return {
       headSha: pr.headSha,
       state: pr.state,
       merged: pr.merged,
       authorLogin: pr.authorLogin,
+      ...(written.length > 0 ? { newestFeedbackAt: new Date(Math.max(...written)).toISOString() } : {}),
       changeRequests,
       unresolvedComments,
       ...(conflicting ? { conflicting: true } : {}),
@@ -326,7 +368,7 @@ export function ghOrderScannerGitHub(
           headSha: String(p.headRefOid),
           ...(typeof p.headRefName === "string" && p.headRefName.trim() ? { headRefName: p.headRefName.trim() } : {}),
           closingIssues: collectIssueNumbersFromPr(p),
-          authorLogin: String(p.author?.login ?? ""),
+          authorLogin: restLogin(String(p.author?.login ?? "")),
           state: "open" as const,
           merged: false,
           labels: Array.isArray(p.labels) ? p.labels.map((l) => String(l?.name ?? "")).filter(Boolean) : [],
