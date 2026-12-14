@@ -1,0 +1,1 @@
+Slice 2 of #935: `startWorkOrderWorkerTick` takes `concurrency` (default 1 in the function, 4 in production through `ANIMA_WORK_ORDER_CONCURRENCY`); the loop starts up to that many agents at once and refills freed slots.

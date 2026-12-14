@@ -20,6 +20,7 @@ import type {
   MemoryScope,
   RecallOptions,
   BootstrapOptions,
+  RecentFilterOptions,
 } from "./contract";
 import { MemoryWriteError } from "./errors";
 
@@ -206,6 +207,26 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
   async remember(
     entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
   ): Promise<AgentMemoryEntry> {
+    return this.insertEntry(entry);
+  }
+
+  /**
+   * Atomic idempotent write (#631 review): the tag lookup and the insert run in one immediate
+   * transaction, so two writers that both saw the tag missing cannot both persist.
+   */
+  async rememberOnce(
+    tag: string,
+    entry: Omit<AgentMemoryEntry, "id" | "createdAt">,
+  ): Promise<{ entry: AgentMemoryEntry; wrote: boolean }> {
+    return this.db.transaction(() => {
+      const existing = this.findRowByTag(tag);
+      if (existing) return { entry: this.rowToEntry(existing), wrote: false };
+      const tags = entry.tags?.includes(tag) ? entry.tags : [...(entry.tags ?? []), tag];
+      return { entry: this.insertEntry({ ...entry, tags }), wrote: true };
+    }).immediate();
+  }
+
+  private insertEntry(entry: Omit<AgentMemoryEntry, "id" | "createdAt">): AgentMemoryEntry {
     const now = new Date().toISOString();
     const confidence = entry.confidence ?? 0.8;
     const tagsJson = JSON.stringify(entry.tags ?? []);
@@ -275,6 +296,34 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
     return rows.map((row) => this.rowToEntry(row));
   }
 
+  /**
+   * Most recent records matching a filter, newest first, limited after the
+   * filter. `bootstrap()` ranks the whole store by confidence, so a caller that
+   * needs the newest records of one kind cannot filter its result without
+   * losing records.
+   */
+  async recent(options: RecentFilterOptions): Promise<AgentMemoryEntry[]> {
+    const where = ["is_active = 1"];
+    const params: Array<string | number> = [];
+    if (options.scopes && options.scopes.length > 0) {
+      const scopeFilter = scopeFilterSql(options.scopes);
+      where.push(scopeFilter.sql);
+      params.push(...scopeFilter.params);
+    }
+    if (options.since !== undefined) {
+      where.push("created_at >= ?");
+      params.push(options.since);
+    }
+    params.push(options.limit);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memories WHERE ${where.join(" AND ")}
+         ORDER BY created_at DESC, id DESC LIMIT ?`,
+      )
+      .all(...params) as MemoryRow[];
+    return rows.map((row) => this.rowToEntry(row));
+  }
+
   async forget(id: string): Promise<void> {
     const numId = Number.parseInt(id, 10);
     if (Number.isNaN(numId)) return;
@@ -285,6 +334,12 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
 
   /** Exact tag match — backs idempotent remember(). */
   async findByTag(tag: string): Promise<AgentMemoryEntry | undefined> {
+    const row = this.findRowByTag(tag);
+    return row ? this.rowToEntry(row) : undefined;
+  }
+
+  /** The raw active row carrying an exact tag, or undefined. Backs findByTag/rememberOnce. */
+  private findRowByTag(tag: string): MemoryRow | undefined {
     const row = this.db
       .prepare(
         `SELECT * FROM memories
@@ -297,7 +352,7 @@ export class DedicatedEpisodicStore implements AgentMemoryStore {
          ORDER BY created_at DESC LIMIT 1`,
       )
       .get(tag, JSON.stringify(tag), JSON.stringify(tag), JSON.stringify(tag)) as MemoryRow | null;
-    return row ? this.rowToEntry(row) : undefined;
+    return row ?? undefined;
   }
 
   // ── Tool-surface extras (anima_stats/diagnose/export/import) ─────────────
