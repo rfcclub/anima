@@ -333,6 +333,8 @@ export function ensureWorkOrdersSchema(db: Database): void {
   if (!cols.has("claimed_at")) db.run("ALTER TABLE work_orders ADD COLUMN claimed_at TEXT");
   if (!cols.has("done_at")) db.run("ALTER TABLE work_orders ADD COLUMN done_at TEXT");
   if (!cols.has("claim_reclaims")) db.run("ALTER TABLE work_orders ADD COLUMN claim_reclaims INTEGER NOT NULL DEFAULT 0");
+  // Which lane process holds a claim; NULL for a claim taken by hand (no heartbeat).
+  if (!cols.has("claim_source")) db.run("ALTER TABLE work_orders ADD COLUMN claim_source TEXT");
   // Enforce uniqueness only on active ('open' | 'claimed') orders so dropped/done orders
   // do not permanently wedge re-creation when an issue or PR later still needs work.
   db.run(
@@ -515,7 +517,7 @@ export class WorkOrderQueue {
       const ts = this.stamp();
       const res = this.db.run(
         `UPDATE work_orders
-         SET state = 'claimed', assignee = ?, claimed_at = ?, updated_at = ?
+         SET state = 'claimed', assignee = ?, claimed_at = ?, updated_at = ?, claim_source = NULL
          WHERE order_id = ? AND state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?))`,
         [claimant, ts, ts, orderId, claimant],
       );
@@ -535,7 +537,7 @@ export class WorkOrderQueue {
    * `priority DESC, created_at ASC, rowid ASC`. Only orders whose kind belongs to `lane` are considered; the lane
    * defaults to `work` so a caller that names no lane can never be handed a review order (#935).
    */
-  pullAndClaim(agent: string, lane: WorkOrderLane = "work"): WorkOrder | null {
+  pullAndClaim(agent: string, lane: WorkOrderLane = "work", source?: string): WorkOrder | null {
     const claimant = normalizeRequiredAgent(agent);
     const kinds = laneKindsSql(assertLane(lane));
     return this.db.transaction((): WorkOrder | null => {
@@ -556,9 +558,9 @@ export class WorkOrderQueue {
       const pullTs = this.stamp();
       const res = this.db.run(
         `UPDATE work_orders
-         SET state = 'claimed', assignee = ?, claimed_at = ?, updated_at = ?
+         SET state = 'claimed', assignee = ?, claimed_at = ?, updated_at = ?, claim_source = ?
          WHERE order_id = ? AND state = 'open' AND (assignee IS NULL OR lower(assignee) = lower(?))`,
-        [claimant, pullTs, pullTs, orderId, claimant],
+        [claimant, pullTs, pullTs, source ?? null, orderId, claimant],
       );
       return res.changes > 0 ? this.get(orderId) : null;
     }).immediate();
@@ -621,16 +623,25 @@ export class WorkOrderQueue {
   }
 
   /** Refreshes `claimed_at` while an agent actively works a claimed order so scans do not reclaim it mid-session. */
-  renewClaim(orderId: string, agent: string): boolean {
+  renewClaim(orderId: string, agent: string, source?: string): boolean {
     const actor = normalizeRequiredAgent(agent);
     const ts = this.stamp();
     const res = this.db.run(
       `UPDATE work_orders
        SET claimed_at = ?, updated_at = ?
-       WHERE order_id = ? AND state = 'claimed' AND lower(assignee) = lower(?)`,
-      [ts, ts, orderId, actor],
+       WHERE order_id = ? AND state = 'claimed' AND lower(assignee) = lower(?)
+         AND (? IS NULL OR claim_source = ?)`,
+      [ts, ts, orderId, actor, source ?? null, source ?? null],
     );
     return res.changes > 0;
+  }
+
+  /** The lane process the order's latest claim belongs to; null when it was released or claimed by hand. */
+  claimSource(orderId: string): string | null {
+    const row = this.db.query("SELECT claim_source FROM work_orders WHERE order_id = ?").get(orderId) as
+      | { claim_source: string | null }
+      | null;
+    return row?.claim_source ?? null;
   }
 
   /**
@@ -717,6 +728,21 @@ export class WorkOrderQueue {
       );
       return { ok: true, previous: this.get(orderId)!, next: this.get(nextId)! };
     }).immediate();
+  }
+
+  /**
+   * Returns to `open` the claims of a lane process other than `current` that nothing has renewed for `olderThanMs`:
+   * that process is gone (restart, crash), so its sessions will never settle. The assignee is kept and no reclaim is
+   * counted, since the order did not fail. Claims taken by hand carry no source and are left to the stale-claim rule.
+   */
+  releaseOrphanedLaneClaims(current: string, olderThanMs: number): number {
+    const cutoff = new Date(this.now() - olderThanMs).toISOString();
+    return this.db.run(
+      `UPDATE work_orders
+       SET state = 'open', claimed_at = NULL, claim_source = NULL, updated_at = ?
+       WHERE state = 'claimed' AND claim_source IS NOT NULL AND claim_source != ? AND claimed_at < ?`,
+      [this.stamp(), current, cutoff],
+    ).changes;
   }
 
   /**

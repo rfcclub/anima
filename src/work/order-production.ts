@@ -7,6 +7,7 @@
 
 import { dirname } from "node:path";
 import type { WorkOrder, WorkOrderQueue } from "./order-queue";
+import { createWorkOpaqueId } from "./store";
 import {
   runNextWorkOrder,
   type OrderCheckpointResult,
@@ -214,6 +215,8 @@ export interface StartWorkOrderWorkerTickOptions {
    * Entries are filled in the order listed.
    */
   lanes?: readonly LaneProvider[];
+  /** How long a claim of another lane process may go unrenewed before it is taken back. Default 90 s (three heartbeats). */
+  orphanClaimMs?: number;
   runOnStart?: boolean;
   resolveContext?: RunNextWorkOrderDeps["resolveContext"];
   runSession: (input: Parameters<RunNextWorkOrderDeps["runSession"]>[0] & { lane?: LaneProvider }) => ReturnType<RunNextWorkOrderDeps["runSession"]>;
@@ -238,6 +241,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
     : Number.isFinite(requested) && requested >= 1 ? requested : 1;
   const busy = lanes?.map(() => 0) ?? [];
   const running = new Map<string, Promise<void>>();
+  const laneId = createWorkOpaqueId("lane_");
   let stopped = false;
   let cursor = 0;
 
@@ -252,6 +256,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
       try {
         const res = await runNextWorkOrder({
           agent,
+          claimSource: laneId,
           queue: options.queue,
           workRootBase: options.workRootBase,
           resolveRepoSource: options.resolveRepoSource,
@@ -294,8 +299,22 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
     }
   };
 
-  if (options.runOnStart) fill();
-  const timer = setInterval(() => fill(), intervalMs);
+  // A restart leaves the previous process's claims "claimed" with nobody running them; take them back each pass.
+  const releaseOrphans = (): void => {
+    try {
+      const count = options.queue.releaseOrphanedLaneClaims(laneId, options.orphanClaimMs ?? 90_000);
+      if (count > 0) options.log?.("info", "work order claims of an earlier lane process released", { count });
+    } catch (error) {
+      options.log?.("error", "work order orphaned claim release failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+  const pass = (): void => {
+    releaseOrphans();
+    fill();
+  };
+
+  if (options.runOnStart) pass();
+  const timer = setInterval(pass, intervalMs);
   return async () => {
     stopped = true;
     clearInterval(timer);

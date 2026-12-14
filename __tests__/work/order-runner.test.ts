@@ -270,3 +270,52 @@ describe("order-runner (#917)", () => {
     }
   });
 });
+
+describe("a claim another process took over", () => {
+  hostTest("the claim is renewed while the order's context is still being resolved", async () => {
+    const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 70, assignee: "finn" }).order;
+    let before = "";
+    let during = "";
+    await runNextWorkOrder({
+      agent: "finn",
+      queue,
+      workRootBase,
+      claimSource: "lane:one",
+      claimHeartbeatMs: 5,
+      resolveRepoSource: () => originDir,
+      resolveContext: async () => {
+        before = queue.get(ord.orderId)!.claimedAt!;
+        await new Promise((r) => setTimeout(r, 60));
+        during = queue.get(ord.orderId)!.claimedAt!;
+        return {};
+      },
+      runSession: async () => ({ status: "error", reason: "stop here" }),
+    });
+
+    expect(during > before).toBe(true);
+  });
+
+  for (const status of ["done", "limit", "error"] as const) {
+    hostTest(`a session that ends ${status} after its claim was taken over settles nothing and keeps the workspace`, async () => {
+      const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 71, assignee: "finn" }).order;
+      const res = await runNextWorkOrder({
+        agent: "finn",
+        queue,
+        workRootBase,
+        claimSource: "lane:old",
+        resolveRepoSource: () => originDir,
+        runSession: async () => {
+          await new Promise((r) => setTimeout(r, 30));
+          queue.releaseOrphanedLaneClaims("lane:new", 10);
+          queue.pullAndClaim("finn", "work", "lane:new");
+          return status === "done" ? { status, prNumber: 5, prHead: "a".repeat(40) } : { status, reason: "late" };
+        },
+      });
+
+      expect(res.status).toBe("superseded");
+      expect(queue.get(ord.orderId)!.state).toBe("claimed");
+      expect(queue.list().length).toBe(1);
+      expect(existsSync(join(workRootBase, "orders", ord.orderId))).toBe(true);
+    });
+  }
+});
