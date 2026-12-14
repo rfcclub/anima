@@ -498,7 +498,8 @@ export async function createProductionOrderWorker(input: {
       if (order.kind === "resolve-review" && order.prNumber !== null) {
         const prs = await scannerGh.listOpenPrs(order.repo);
         const pr = prs.find((p) => p.number === order.prNumber);
-        const branch = pr?.headRefName;
+        if (!pr) throw new Error(`pull request #${order.prNumber} is not open`);
+        const branch = pr.headRefName;
         const standing = await readOrderFeedback({
           author: order.assignee ?? config.author,
           repo: order.repo,
@@ -519,7 +520,7 @@ export async function createProductionOrderWorker(input: {
         // Only a hint for the prompt: a failed read must not fail the order.
         const conflicting = await workGithub.pullRequest(order.repo, order.prNumber)
           .then((open) => open.mergeable === false, () => false);
-        return { ...(branch ? { branch } : {}), feedback, base, ...(conflicting ? { conflicting } : {}) };
+        return { ...(branch ? { branch } : {}), head: pr.headSha, feedback, base, ...(conflicting ? { conflicting } : {}) };
       }
       return { base };
     },

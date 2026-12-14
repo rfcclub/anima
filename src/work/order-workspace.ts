@@ -247,6 +247,12 @@ export function saveOrderCommit(input: { sharedObjectStore: string; root: string
   return { ok: proc.exitCode === 0, err: proc.stderr.toString().trim() };
 }
 
+/** Whether the commit `sha` is in the history of the order tree's HEAD. An unreadable or unknown commit is not. */
+export function orderTreeContains(workspace: Pick<OrderWorkspace, "root" | "home">, sha: string): boolean {
+  if (!/^[0-9a-f]{40}$/i.test(sha)) return false;
+  return treeGit(workspace.root, workspace.home, ["merge-base", "--is-ancestor", sha, "HEAD"], defaultDenyReadRoots()).ok;
+}
+
 /**
  * Creates (or reuses) a lightweight git worktree backed by the repo's shared object store
  * and configured with a shared package store path/symlink (#917).
