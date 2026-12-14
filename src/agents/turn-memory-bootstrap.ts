@@ -7,6 +7,8 @@ import type { MemoryAdapter } from "../memory/adapter";
 import type { AgentMemoryStore, MemoryScope } from "../memory/contract";
 import type { JsonlEvent } from "../memory/jsonl-store";
 import { NullMemoryAdapter } from "../memory/null-adapter";
+import { untrustedSection } from "../memory/untrusted";
+import type { SkillCatalogBuilder } from "../skills/activation";
 import type { RunAgentSessionOptions } from "./session";
 
 export interface TurnPreparationHooks {
@@ -30,10 +32,18 @@ function recentTasksFromEvents(events: JsonlEvent[]): string[] {
 /** Resolve local cartridge memory policy; the runtime-owned prompt skips local activation. */
 export async function bootstrapTurnMemory(
   options: RunAgentSessionOptions,
-  input: { mode: PermissionMode; sessionId: string; recentEvents: JsonlEvent[]; runtimeEnabled: boolean },
+  input: {
+    mode: PermissionMode; sessionId: string; recentEvents: JsonlEvent[]; runtimeEnabled: boolean;
+    /** The turn's model, so a stored skill eval can be checked (on-demand gate). */
+    model?: string;
+    /** The turn's provider; a stored eval is keyed by provider too when known. */
+    provider?: string;
+    /** Where a served catalog line is recorded; without it nothing goes on-demand. */
+    catalog?: SkillCatalogBuilder;
+  },
   deps: TurnPreparationHooks & { cartridgeLoader?: CartridgeLoader; cartridgeRegistry?: CartridgeRegistry },
 ) {
-  const { mode, sessionId, recentEvents, runtimeEnabled } = input;
+  const { mode, sessionId, recentEvents, runtimeEnabled, model, provider, catalog } = input;
   const { log, append } = deps;
   let activation: Awaited<ReturnType<typeof resolveActivation>> = { base: [], events: [] };
   let executionPlan: Awaited<ReturnType<typeof resolveExecutionPlan>> | null = null;
@@ -56,6 +66,9 @@ export async function bootstrapTurnMemory(
           mode,
           message: options.message,
           identity: options.agent.name,
+          model,
+          provider,
+          catalog,
           ...planPreferences(cartridgesConfig),
           cartridgeOverride: options.cartridgeOverride,
           recentTasks: recentTasksFromEvents(recentEvents),
@@ -70,6 +83,9 @@ export async function bootstrapTurnMemory(
           loader: cartridgeLoader,
           mode,
           message: options.message,
+          model,
+          provider,
+          catalog,
           cartridgeOverride: options.cartridgeOverride,
           ...legacyActivationPreferences(cartridgesConfig),
         });
@@ -115,8 +131,9 @@ export async function appendTurnMemory(
     });
   }
   if (recallEntries.length > 0) {
-    const memorySection = "[Memory Context]\n" + recallEntries.map((c) => `- ${c}`).join("\n");
-    system = `${system}\n\n${memorySection}`;
+    // Recalled text is reference data: it may have been written from untrusted
+    // input, so it is fenced instead of replayed as plain system-role lines.
+    system = `${system}\n\n${untrustedSection("[Memory Context]", recallEntries)}`;
   }
 
   const allowedToolsSet = new Set(options.agent.config.policy.allowedTools ?? []);
@@ -128,8 +145,7 @@ export async function appendTurnMemory(
         maxEntries: 8,
       });
       if (bootstrapEntries.length > 0) {
-        const memorySection = "[Memory Context]\n" + bootstrapEntries.map((e) => `- ${e.content}`).join("\n");
-        system = `${system}\n\n${memorySection}`;
+        system = `${system}\n\n${untrustedSection("[Memory Context]", bootstrapEntries.map((e) => e.content))}`;
       }
     } catch (err) {
       log("error", "before_turn memory bootstrap failed — continuing", { error: String(err) });
