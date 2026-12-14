@@ -1,0 +1,234 @@
+#!/usr/bin/env bun
+/**
+ * Read-only adapter comparison metrics for the work adapter trial (rfcclub/anima#420).
+ *
+ * Reads a scratch snapshot of the work database and an injected read-only PR/review port. Session metrics are
+ * attributed to the adapter stored on each session; work-level PR/review outcomes are attributed once per work,
+ * with explicit `unknown` and `mixed` buckets. No actor names, raw issue/PR text, repository paths or
+ * credential-shaped values are emitted.
+ */
+
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import type { WorkGitHub } from "../src/work/evidence";
+
+/** Read-only remote port: the report never receives a merge, push or review-writing capability. */
+export type AdapterReportGitHub = Pick<WorkGitHub, "pullRequest" | "reviews">;
+
+export interface AdapterReportOptions {
+  /** A scratch copy of the work database. The report opens it read-only and never writes to it. */
+  dbPath: string;
+  github: AdapterReportGitHub;
+  now?: () => number;
+}
+
+export interface AdapterMetrics {
+  sessions: number;
+  iterations: number;
+  execMs: number;
+  stopReasons: Record<string, number>;
+}
+
+export interface WorkOutcome {
+  works: number;
+  openedPrs: number;
+  mergedPrs: number;
+  reviewRounds: number;
+  requestedChanges: number;
+  /** Works whose recorded PR could not be read from the remote port. */
+  unknownEvidence: number;
+}
+
+export interface AdapterComparisonReport {
+  generatedAt: string;
+  snapshotHash: string;
+  works: number;
+  sessions: number;
+  adapterMetrics: Record<string, AdapterMetrics>;
+  workOutcomes: Record<string, WorkOutcome>;
+}
+
+function emptyMetrics(): AdapterMetrics {
+  return { sessions: 0, iterations: 0, execMs: 0, stopReasons: Object.create(null) as Record<string, number> };
+}
+
+function emptyOutcome(): WorkOutcome {
+  return { works: 0, openedPrs: 0, mergedPrs: 0, reviewRounds: 0, requestedChanges: 0, unknownEvidence: 0 };
+}
+
+function snapshotHash(path: string): string {
+  if (!existsSync(path)) throw new Error(`work db not found: ${path}`);
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** Adapter labels are identifiers, never free text: unknown and malformed historical values share `unknown`. */
+function adapterKey(adapter: unknown): string {
+  if (typeof adapter !== "string") return "unknown";
+  const value = adapter.trim();
+  return /^[a-z][a-z0-9_-]{0,31}$/i.test(value) ? value : "unknown";
+}
+
+function stopKey(stop: unknown): string {
+  if (typeof stop !== "string") return "unknown";
+  const value = stop.trim();
+  return /^[a-z][a-z0-9_-]{0,31}$/i.test(value) ? value : "unknown";
+}
+
+/** One work-level outcome bucket: a single adapter when every session agrees, otherwise `mixed` or `unknown`. */
+function workAdapterBucket(sessionAdapters: unknown[]): string {
+  const keys = sessionAdapters.map(adapterKey);
+  const known = new Set(keys.filter((key) => key !== "unknown"));
+  if (known.size === 0) return "unknown";
+  if (known.size > 1 || keys.some((key) => key === "unknown")) return "mixed";
+  return [...known][0]!;
+}
+
+function sortedEntries<T>(record: Record<string, T>): Array<[string, T]> {
+  return Object.entries(record).sort(([a], [b]) => a.localeCompare(b));
+}
+
+/**
+ * A review round is a distinct reviewed head with eligible review evidence. Eligible evidence is a verdict by
+ * someone other than the PR author: approvals, change requests and dismissals count; comments and pending reviews
+ * do not. Requested changes counts the change-request verdicts in that evidence.
+ */
+function reviewMetrics(
+  reviews: Array<{ state: string; commitId: string; authorLogin: string }>,
+  prAuthorLogin: string,
+): { reviewRounds: number; requestedChanges: number } {
+  const author = prAuthorLogin.toLowerCase();
+  const eligible = reviews.filter((review) =>
+    review.commitId.length > 0
+    && review.authorLogin.toLowerCase() !== author
+    && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state),
+  );
+  return {
+    reviewRounds: new Set(eligible.map((review) => review.commitId.toLowerCase())).size,
+    requestedChanges: eligible.filter((review) => review.state === "CHANGES_REQUESTED").length,
+  };
+}
+
+export function formatAdapterReport(report: AdapterComparisonReport): string {
+  const lines = [
+    `adapter comparison: ${report.generatedAt}`,
+    `works=${report.works} sessions=${report.sessions} snapshotHash=${report.snapshotHash}`,
+    "",
+    "adapter              sessions  iterations  exec_ms  stop_reasons",
+  ];
+  for (const [adapter, metrics] of sortedEntries(report.adapterMetrics)) {
+    lines.push([
+      adapter.padEnd(20),
+      String(metrics.sessions).padStart(8),
+      String(metrics.iterations).padStart(10),
+      String(metrics.execMs).padStart(8),
+      stableStringify(metrics.stopReasons),
+    ].join("  "));
+  }
+  lines.push("", "work outcomes by adapter: works  opened_prs  merged_prs  review_rounds  requested_changes  unknown_evidence");
+  for (const [adapter, outcome] of sortedEntries(report.workOutcomes)) {
+    lines.push([
+      adapter.padEnd(20),
+      String(outcome.works).padStart(5),
+      String(outcome.openedPrs).padStart(10),
+      String(outcome.mergedPrs).padStart(10),
+      String(outcome.reviewRounds).padStart(14),
+      String(outcome.requestedChanges).padStart(17),
+      String(outcome.unknownEvidence).padStart(16),
+    ].join("  "));
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export async function buildAdapterComparisonReport(options: AdapterReportOptions): Promise<AdapterComparisonReport> {
+  const beforeHash = snapshotHash(options.dbPath);
+  const db = new Database(options.dbPath, { readonly: true, strict: true });
+  try {
+    db.run("PRAGMA query_only = ON");
+    const works = db.query("SELECT * FROM works").all() as Array<Record<string, unknown>>;
+    const sessions = db.query("SELECT * FROM work_sessions").all() as Array<Record<string, unknown>>;
+    const adapterMetrics = Object.create(null) as Record<string, AdapterMetrics>;
+    const sessionsByWork = new Map<string, Array<Record<string, unknown>>>();
+
+    for (const session of sessions) {
+      const workId = String(session.work_id);
+      const key = adapterKey(session.adapter);
+      const metrics = adapterMetrics[key] ??= emptyMetrics();
+      metrics.sessions += 1;
+      metrics.iterations += Number(session.iterations ?? 0);
+      metrics.execMs += Number(session.exec_ms ?? 0);
+      const stop = stopKey(session.stop_cause);
+      metrics.stopReasons[stop] = (metrics.stopReasons[stop] ?? 0) + 1;
+      const list = sessionsByWork.get(workId) ?? [];
+      list.push(session);
+      sessionsByWork.set(workId, list);
+    }
+
+    const workOutcomes = Object.create(null) as Record<string, WorkOutcome>;
+    for (const work of works) {
+      const workId = String(work.work_id);
+      const bucket = workAdapterBucket((sessionsByWork.get(workId) ?? []).map((session) => session.adapter));
+      const outcome = workOutcomes[bucket] ??= emptyOutcome();
+      outcome.works += 1;
+
+      const prNumber = typeof work.pr_number === "number" ? work.pr_number : null;
+      if (prNumber === null) continue;
+      outcome.openedPrs += 1;
+      try {
+        const repo = String(work.repo);
+        const [pr, reviews] = await Promise.all([
+          options.github.pullRequest(repo, prNumber),
+          options.github.reviews(repo, prNumber),
+        ]);
+        if (pr.number !== prNumber || pr.repo.toLowerCase() !== repo.toLowerCase()) {
+          throw new Error("pull request identity mismatch");
+        }
+        if (pr.merged) outcome.mergedPrs += 1;
+        const measured = reviewMetrics(reviews, pr.authorLogin);
+        outcome.reviewRounds += measured.reviewRounds;
+        outcome.requestedChanges += measured.requestedChanges;
+      } catch {
+        // The host recorded a PR but the remote evidence is unavailable: count it, never invent review data.
+        outcome.unknownEvidence += 1;
+      }
+    }
+
+    const afterHash = snapshotHash(options.dbPath);
+    if (beforeHash !== afterHash) throw new Error("read-only report mutated the source snapshot");
+    return {
+      generatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
+      snapshotHash: afterHash,
+      works: works.length,
+      sessions: sessions.length,
+      adapterMetrics,
+      workOutcomes,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+if (import.meta.main) {
+  const dbPath = process.argv[2];
+  if (!dbPath) {
+    console.error("usage: bun scripts/work-adapter-report.ts <work.db>");
+    process.exit(2);
+  }
+  const report = await buildAdapterComparisonReport({
+    dbPath,
+    github: {
+      pullRequest: async () => { throw new Error("no remote reader configured"); },
+      reviews: async () => { throw new Error("no remote reader configured"); },
+    },
+  });
+  process.stdout.write(formatAdapterReport(report));
+}
