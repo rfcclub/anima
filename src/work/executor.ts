@@ -9,7 +9,9 @@
 
 import { join, resolve } from "node:path";
 import { runLoopMode, type LoopHostTools } from "../agents/loop";
+import { resolveSkillSessionFromConfig } from "../agents/skill-tool";
 import { headlessAgent } from "../agents/headless";
+import type { SkillsConfig } from "../skills";
 import { buildHeadlessPromptParts } from "../cartridge/headless-profile";
 import type { SessionStore } from "../memory/session-store";
 import type { SessionManager } from "../session/manager";
@@ -83,6 +85,8 @@ export interface ExecutorDeps {
   fallbackProvider?: (work: WorkRecord) => Promise<{ provider: Provider; model: string; type: string }>;
   /** Builds the session's tools. Defaults to the sandboxed work tools; an override is for tests and keeps the boundary. */
   createTools?: typeof createWorkTools;
+  /** Optional opt-in Agent Skills (agentskills.io) configuration (rfcclub/anima#274). Clean profile by default. */
+  skills?: SkillsConfig;
 }
 
 const PUBLISH_DEFINITION: ProviderToolDefinition = {
@@ -413,10 +417,20 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         };
         const profile = input.kind === "revise" ? "work-revise" : "work-engineer";
         const cleanWorkPrompt = buildHeadlessPromptParts({ ...identity, repo: work.repo, profile: input.kind === "revise" ? "revise" : "work" });
+        const resolvedSkills = await resolveSkillSessionFromConfig(deps.skills, { cleanProfile: true });
+        if (resolvedSkills) {
+          for (const warning of resolvedSkills.warnings) {
+            deps.log?.("info", "agent skill warning", { agent: work.author, workId: work.workId, ...warning });
+          }
+          for (const collision of resolvedSkills.collisions) {
+            deps.log?.("info", "agent skill collision", { agent: work.author, workId: work.workId, ...collision });
+          }
+        }
         result = await runLoopMode(agent, goal, initialProvider, deps.sessionManager, deps.sessionStore, {
           maxIterations: input.maxIterations, signal, checkpoints: true, resume: true, host, now,
           model: initialModel,
           cleanWorkPrompt,
+          ...(resolvedSkills ? { skillSession: resolvedSkills.session } : {}),
           ...(prewalkOptions ? { prewalk: prewalkOptions } : {}),
           windDown: (iteration, last) => {
             const elapsed = Math.max(0, now() - startedAt);

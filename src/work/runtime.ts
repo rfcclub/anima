@@ -69,6 +69,8 @@ export interface WorkRuntimeDeps {
   random?: () => number;
   /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label writes. */
   issueClaims?: IssueClaimPort;
+  /** When true (`orderMode === "active"`), skips legacy crash/checkpoint recovery (#917). */
+  skipLegacyRecovery?: boolean;
   log: ConsumerLog;
   now?: () => number;
 }
@@ -79,16 +81,20 @@ export interface WorkRuntime {
 }
 
 export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDeps): WorkRuntime {
-  // A process that died mid-session leaves it open. Charge it in full before anything new can start.
+  // Always settle any open crashed legacy sessions once on startup so stale `running` rows
+  // do not remain wedged across cutover (#917); only skip in-place limit-checkpoint adoption
+  // when pull-based orderMode is active.
   const recovered = deps.store.recoverOpenSessions();
   if (recovered.length > 0) deps.log("info", "work sessions left open by a restart were charged in full", { sessions: recovered.length });
   if (deps.treeRead) {
     const interrupted = recordInterruptedStops(deps.store);
     if (interrupted.length > 0) deps.log("info", "interrupted sessions recorded after a restart", { sessions: interrupted.length });
-    // A host that died between the checkpoint commit and its record left a moved tree: finish or refuse it now.
-    const reconciled = reconcileLimitCheckpoints(deps.store, deps.treeRead);
-    if (reconciled.adopted.length + reconciled.refused.length > 0) {
-      deps.log("info", "limit checkpoint adoption reconciled after a restart", reconciled);
+    if (!deps.skipLegacyRecovery) {
+      // A host that died between the checkpoint commit and its record left a moved tree: finish or refuse it now.
+      const reconciled = reconcileLimitCheckpoints(deps.store, deps.treeRead);
+      if (reconciled.adopted.length + reconciled.refused.length > 0) {
+        deps.log("info", "limit checkpoint adoption reconciled after a restart", reconciled);
+      }
     }
   }
 
@@ -105,12 +111,19 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
         [config.author]: config.authorMeshId,
         ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
       },
-      reviewers: config.reviewers,
+      // An outside reviewer (its login is an external reviewer) is not part of the pool the load caps count (#823).
+      reviewers: config.reviewers.map((reviewer) => (config.externalReviewers ?? []).some(
+        (login) => login.toLowerCase() === reviewer.login.toLowerCase())
+        ? { ...reviewer, pool: false as const }
+        : reviewer),
+      ...(config.reviewerLoadCap !== undefined ? { reviewerLoadCap: config.reviewerLoadCap } : {}),
+      ...(config.reviewersPerPullRequestCap !== undefined ? { reviewersPerPullRequestCap: config.reviewersPerPullRequestCap } : {}),
       externalReviewers: config.externalReviewers,
       ...(config.ownerMeshId ? { ownerMeshId: config.ownerMeshId } : {}),
       ...(config.rereviewFirstDeadlineMs !== undefined ? { rereviewFirstDeadlineMs: config.rereviewFirstDeadlineMs } : {}),
       ...(config.rereviewSecondDeadlineMs !== undefined ? { rereviewSecondDeadlineMs: config.rereviewSecondDeadlineMs } : {}),
       staleChangeRequestMs: config.staleChangeRequestMs,
+      reviseStallMs: config.reviseStallMs,
       retryBackoffMs: config.releaseBackoffMs * 2,
     },
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
@@ -243,10 +256,11 @@ export function reviewFeedback(
   github: WorkGitHub,
   config: RevisionConfig,
   store?: Pick<WorkStore, "listEvents">,
+  actors: Record<string, string> = authorActorsByAgent(config),
 ): (work: { workId?: string; author?: string; repo: string; prNumber: number | null; prHead: string | null }) => Promise<string> {
   return async (work) => {
     if (work.prNumber === null || !work.prHead) return "";
-    const authorActor = authorActorFor(authorActorsByAgent(config), work.author);
+    const authorActor = authorActorFor(actors, work.author);
     if (!authorActor) return ""; // the pinned author has no actor: nothing is known to be a reviewer's finding
     const reviewers = authorizedExtraReviewers(work, store);
     const reading = readReviews(await github.reviews(work.repo, work.prNumber), {

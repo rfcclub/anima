@@ -160,8 +160,9 @@ policy:
 
 - **`allowedRoots`** *(required, string[])* — File system roots the agent is permitted to access. All other paths are denied.
 - **`readOnlyRoots`** *(optional, string[])* — Subset of allowedRoots that are read-only. Writes to these paths are denied even in edit mode.
-- **`allowedTools`** *(optional, string[])* — Required when `autoModeOptIn: true`. Whitelist of permitted tools in auto mode. Valid tools: `read`, `write`, `edit`, `grep`, `glob`, `bash`, `web_search`, `web_fetch`, etc.
+- **`allowedTools`** *(optional, string[])* — Required when `autoModeOptIn: true`. Whitelist of permitted tools in auto mode. Valid tools: `read`, `write`, `edit`, `grep`, `glob`, `bash`, `web_search`, `web_fetch`, `anima_exec` (Code Mode), etc.
 - **`deniedPatterns`** *(optional, string[])* — Shell command patterns to block. Each entry is a regular expression matched against the whole command line; a pattern that does not compile is a config error and the room refuses to load.
+- **`anima_exec`** *(optional tool)* — Code Mode, off unless listed in `allowedTools`. One call runs a bounded JSON program of read-only steps (`read`, `grep`, `glob` — each also listed in `allowedTools`), plus `pick`/`join` steps, and returns the derived value with a per-step trace. Every step runs through the same executor and `ToolPolicy` as a direct call; the serialized arguments are capped at 16,000 characters, at most 32 steps, `pick.where` is a literal line match (leading `^`/trailing `$` anchor it) of at most 256 characters, a cumulative 500,000-character materialization budget is charged before substitution/filtering/joining, saved and returned values are cut at the same 8,000-character cap, and a refused step is listed under `refused` (with `ok: false`) and saves nothing, so its error text never becomes `result`. See `openspec/changes/code-mode-anima-exec/design.md`.
 
 ### Mode Behavior
 
@@ -183,6 +184,8 @@ session:
   maxTokens: 16000            # optional — max response tokens
   resetAfterDream: true       # default: true — reset idle sessions after the nightly consolidation
   resetIdleMs: 1800000        # default: 1800000 — idle threshold for that reset (ms)
+  talkRotateAgeMs: 86400000   # default: 86400000 — rotate an open talk session older than this (ms)
+  talkRotateTurns: 200        # default: 200 — rotate an open talk session with more turns than this
 ```
 
 - **`defaultMode`** — The initial permission mode for new sessions.  
@@ -191,6 +194,25 @@ session:
 - **`maxTokens`** — Cap on response tokens from the provider.  
 - **`resetAfterDream`** — Whether the nightly consolidation ends this agent's idle `talk` and `ui` sessions. Shared ambient conversations are not reset by this feature. Default `true`.
 - **`resetIdleMs`** — Idle threshold for that reset. Sessions with recent activity or an open foreground turn are left alone. Default 30 minutes.
+- **`talkRotateAgeMs`** — Age at which the next `anima talk` closes this agent's open `talk` session and opens a fresh one. Default one day.
+- **`talkRotateTurns`** — Turn count at which the next `anima talk` rotates the open `talk` session. Default 200.
+
+### Talk session rotation
+
+Every `anima talk` for an agent used to reuse one open `talk` session, which review jobs, pulse
+stages and mesh talks all fed, so the context never ended. Now the next talk closes a session that
+is older than `talkRotateAgeMs` or has more turns than `talkRotateTurns` and opens a fresh one. The
+session-end handler runs first, so the cross-session summary is still written before the
+replacement starts; the rotation is logged with the old and new session ids and the reason
+(`age` or `turns`). The limits are strict: a session exactly at the limit is still reused, and only
+an older session or one with more turns is rotated. A session with an open foreground turn is never
+rotated under it, and `castle`, Telegram and work sessions are not affected.
+
+Rotation takes a claim on the session before the summary runs, so two concurrent talk calls cannot
+summarize the same conversation: the second waits for the replacement and uses it. While a session
+is claimed no new turn can join it (a foreground turn opens a fresh session instead), and the
+summary write is keyed on the session id, so a rotation that is retried after a crash reuses the
+summary it already wrote instead of paying for a second one.
 
 ### Session reset after consolidation
 

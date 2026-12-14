@@ -261,3 +261,40 @@ test("the runtime hands the process's busy agents to the reconciler, so a review
   expect(free.detail.chosen.find((c) => c.meshId === "cleo-anima-1@mac")).toMatchObject({ level: 1 });
   expect(free.detail.chosen.find((c) => c.meshId === "cleo-anima-1@mac")!.reserved).toBeUndefined();
 });
+
+test("the runtime hands the configured stall limit to the reconciler, which parks a silent revise job (#781)", async () => {
+  let clock = 1_700_000_000_000;
+  const store = WorkStore.open(":memory:", { rootBase: "/w", now: () => clock });
+  const head = "a".repeat(40);
+  const w = store.createWork({ repo: "a/x", issue: 5, approvedDigest: "d7d7d7d7d7d7", config: loadWorkConfig({ author: "finn" }) }).work;
+  store.recordPullRequest(w.workId, { number: 12, head, url: "u" });
+  // The form the reconciler leaves a work in when a standing change request has queued and dispatched its revise job.
+  const key = `revise:${w.workId}@${head}`;
+  store.enqueueOutbox({ key, workId: w.workId, purpose: "revise", payload: { repo: w.repo, number: 12, head, reviews: [1] } });
+  store.completeOutbox(key);
+  store.setState(w.workId, "revising");
+  store.appendEvent(w.workId, "revise-dispatched", { jobId: "job-silent", head, number: 12 });
+  clock += 90_000;
+  const pr = {
+    repo: w.repo, number: 12, url: "u", state: "open" as const, merged: false, headSha: head,
+    headRef: w.branch, baseRef: "master", body: "Closes #5", authorLogin: "finn-gotako[bot]", mergeable: true,
+  };
+  const deps = {
+    ...fakes(store),
+    workGithub: {
+      findPullRequest: async () => pr,
+      pullRequest: async () => pr,
+      // A standing change request whose revise job never came back.
+      reviews: async () => [{
+        id: 1, state: "CHANGES_REQUESTED", commitId: head, authorLogin: "cleo-gotako[bot]",
+        authorType: "Bot", url: "u", submittedAt: "2026-12-06T00:00:00Z", body: "please fix",
+      }],
+    },
+    now: () => clock,
+  } as never;
+  // Under the two-hour default this is still in progress; only a limit the config actually carries parks it.
+  const { reconciler } = buildWorkRuntime({ ...config, reviseStallMs: 60_000 }, deps);
+  await reconciler.tick();
+  expect(store.getWork(w.workId)!.state).toBe("blocked");
+  store.close();
+});
