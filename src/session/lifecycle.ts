@@ -8,6 +8,7 @@ import { LightNap, parseBeamEntries } from "../dream/light-nap";
 import type { JsonlEvent, Store } from "../memory/jsonl-store";
 import { NullMemoryAdapter } from "../memory/null-adapter";
 import type { MemoryAdapter } from "../memory/adapter";
+import { frameUntrustedMemory, untrustedSection } from "../memory/untrusted";
 
 type LogFields = Record<string, unknown>;
 type LogFn = (level: "info" | "error", msg: string, fields?: LogFields) => void;
@@ -101,7 +102,7 @@ export class SessionLifecycle {
         .filter((r: { exitCode: number; stdout: string }) => r.exitCode === 0 && r.stdout.length > 0)
         .map((r: { label: string; stdout: string }) => `[${r.label}]\n${r.stdout}`)
         .join('\n\n');
-      if (recallSection) sections.push('[Memory Recall]\n' + recallSection);
+      if (recallSection) sections.push('[Memory Recall]\n' + frameUntrustedMemory(recallSection));
     }
 
     try {
@@ -135,7 +136,7 @@ export class SessionLifecycle {
           }
         }
         if (summaries.length > 0) {
-          sections.push("[Dream Context]\n" + summaries.slice(-10).map((s) => `- ${s}`).join("\n"));
+          sections.push(untrustedSection("[Dream Context]", summaries.slice(-10)));
         }
       }
     } catch (err) {
@@ -154,7 +155,7 @@ export class SessionLifecycle {
         topK: 5,
       });
       if (recalled.length > 0) {
-        sections.push("[Memory Context]\n" + recalled.map((entry) => `- ${entry.content}`).join("\n"));
+        sections.push(untrustedSection("[Memory Context]", recalled.map((entry) => entry.content)));
       }
     } catch (err) {
       this.log("error", "lifecycle entity recall failed", {
