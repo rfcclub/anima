@@ -85,7 +85,8 @@ function fakeStore() {
         }
         if (row.head === head && row.reviewer !== reviewer) headReviewers.add(row.reviewer);
       }
-      const counts: ReviewClaimCounts = { otherOpenReviews: others.size, otherReviewersOnHead: headReviewers.size };
+      const held = [...rows.values()].some((row) => row.reviewer === reviewer && row.repo === repo && row.number === input.number);
+      const counts: ReviewClaimCounts = { otherOpenReviews: others.size, otherReviewersOnHead: headReviewers.size, holdsTarget: held };
       if (!input.admit(counts)) return { kind: "refused" as const };
       rows.set(input.claimId, { reviewer, repo, number: input.number, head, state: "claimed" });
       return { kind: "reserved" as const };
@@ -182,6 +183,21 @@ describe("reviewLoadGuard", () => {
     expect(reviewLoadGuard({ store: conflicting, reviewers: POOL, limits: { maxReviewersPerPr: 2 } })
       .reserve({ agent: "cleo", claimId: "c2", job: jobAt("rfcclub/anima", 2) })).not.toBeNull();
     expect(store.rows.size).toBe(0); // nothing was reserved, so nothing is left behind
+  });
+
+  test("a reviewer already above the cap may still re-review a pull request it holds, and takes nothing new", () => {
+    const store = fakeStore();
+    // The cutover state: five open pull requests already held, no rows in the new table yet, and the cap now two.
+    for (const number of [1, 2, 3, 4, 5]) {
+      store.rows.set(`held-${number}`, { reviewer: "cleo@anima", repo: "rfcclub/anima", number, head: HEAD, state: "done" });
+    }
+    const guard = reviewLoadGuard({ store, reviewers: POOL, limits: { maxOpenReviewsPerReviewer: 2 } });
+    // A sixth pull request is refused...
+    expect(guard.reserve({ agent: "cleo", claimId: "sixth", job: jobAt("rfcclub/anima", 6) })).toMatchObject({ limit: "open-reviews" });
+    // ...while the new head of one cleo already holds is admitted, and stays one open pull request.
+    const movedHead = { target: { repo: "rfcclub/anima", number: 3, headSha: "b".repeat(40) } };
+    expect(guard.reserve({ agent: "cleo", claimId: "head-b-3", job: movedHead })).toBeNull();
+    expect(store.rows.has("sixth")).toBe(false);
   });
 
   test("a released claim frees the slot at once, without waiting for the pull request to close", () => {
