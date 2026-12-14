@@ -659,13 +659,17 @@ export class PromotionLedger {
         );
         throw error;
       }
-      this.db.run(
-        "UPDATE promotion_effects SET status = 'done', done_at = ? WHERE seq = ? AND status = 'claimed'",
-        [this.now(), seq],
-      );
-      this.record({
-        kind: "effect-delivered", outcome: "accepted", moduleId: effect.moduleId, version: effect.version,
-        from: null, to: effect.stage, reason: null,
+      // The done-mark and its audit row commit together: a crash between them would otherwise leave a delivered
+      // effect with no delivery record, and a throwing audit insert would fail a drain whose effect is done.
+      this.transaction(() => {
+        this.db.run(
+          "UPDATE promotion_effects SET status = 'done', done_at = ? WHERE seq = ? AND status = 'claimed'",
+          [this.now(), seq],
+        );
+        this.record({
+          kind: "effect-delivered", outcome: "accepted", moduleId: effect.moduleId, version: effect.version,
+          from: null, to: effect.stage, reason: null,
+        });
       });
       delivered.push(effect.key);
     }

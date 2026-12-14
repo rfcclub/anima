@@ -551,6 +551,25 @@ describe("the effect outbox applies in decision order and never repeats an exter
       expect(port.committed.size).toBe(1);
     } finally { ledger.close(); }
   });
+
+  test("a delivered effect and its delivery audit row commit together", () => {
+    const ledger = open();
+    try {
+      ledger.submit(CANDIDATE, issue());
+      ledger.advance(CANDIDATE.moduleId, "shadow", null);
+      ledger.advance(CANDIDATE.moduleId, "rollout", APPROVAL);
+      ledger.advance(CANDIDATE.moduleId, "active", APPROVAL);
+      expect(ledger.deliverEffects()).toEqual({ delivered: [`${CANDIDATE.moduleId}:${CANDIDATE.version}:active`] });
+      // Exactly one delivery row, naming the delivered effect: the done-mark never lands without its audit.
+      const delivered = ledger.audit().filter((entry) => entry.kind === "effect-delivered");
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toMatchObject({
+        outcome: "accepted", moduleId: CANDIDATE.moduleId, version: CANDIDATE.version, to: "active",
+      });
+      expect(ledger.deliverEffects()).toEqual({ delivered: [] });
+      expect(ledger.audit().filter((entry) => entry.kind === "effect-delivered")).toHaveLength(1);
+    } finally { ledger.close(); }
+  });
 });
 
 describe("a module can promote more than once", () => {
