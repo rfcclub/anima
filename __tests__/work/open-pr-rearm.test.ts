@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadWorkConfig } from "../../src/work/config";
 import { Reconciler, type MeshEnqueuer, type ReconcilerConfig } from "../../src/work/reconciler";
+import { intentRevision, ownerGrantLabelMarker } from "../../src/mesh-jobs/intent-quorum";
 import { WorkStore } from "../../src/work/store";
 import type { CheckInfo, PullRequestInfo, ReviewInfo, WorkGitHub } from "../../src/work/evidence";
 import type { TreeRead } from "../../src/work/stops";
@@ -750,9 +751,18 @@ describe("author scheduling after reconciliation", () => {
       store,
       mesh: { enqueue: async (input: unknown) => { enqueued.push(input); return { id: "job-new", state: "queued", createdAt: Date.now() } as never; } },
       gh: async (args: string[]) => {
+        const listed = [{ number: 8, title: "new approved work", body: "approved body", createdAt: "2026-11-01T00:00:00Z", labels: [{name:"orca:intent"},{name:"orca:approved"}] }];
         // The dispatcher re-reads one issue's labels right before the first enqueue (fail closed when unreadable).
         if (args[0] === "api" && /^repos\/.+\/issues\/\d+$/.test(args[1] ?? "")) return JSON.stringify(["orca:intent", "orca:approved"]);
-        return JSON.stringify([{ number: 8, title: "new approved work", body: "approved body", createdAt: "2026-11-01T00:00:00Z", labels: [{name:"orca:intent"},{name:"orca:approved"}] }]);
+        // The approval label names no text, so it authorises work only with evidence bound to the revision: the owner's
+        // hand label as the installed workflow records it (#780).
+        if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+          return JSON.stringify({
+            id: 900, user: { login: "github-actions[bot]" }, html_url: "u",
+            body: `The owner applied the approval label to this revision by hand.\n\n${ownerGrantLabelMarker(intentRevision("new approved work", "approved body"))}`,
+          });
+        }
+        return JSON.stringify(listed);
       },
       log: (_level: string, message: string) => { logs.push(message); }, now: () => 1_000_000,
       beforeIssueDispatch,

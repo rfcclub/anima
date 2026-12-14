@@ -3,6 +3,9 @@ import { describe, expect, test } from "bun:test";
 import {
   approvedLogins,
   approvalMarker,
+  eligibleRoster,
+  evaluateRevision,
+  joinRosters,
   objectionMarker,
   noteMarker,
   approvalRecord,
@@ -462,6 +465,65 @@ describe("work admission: the label must name this revision (#780)", () => {
   test("no label, no work, whatever the evidence", () => {
     const comments = [approvalOf(REV_A, REVIEWERS[0]!), approvalOf(REV_A, REVIEWERS[1]!)];
     expect(workApproved({ ...base, comments, revision: REV_A, labelled: false })).toBe(false);
+  });
+});
+
+describe("one decision rule for dispatch and label reconciliation (#780 review)", () => {
+  const base = {
+    label: "orca:approved", authorLogin: "rfcclub", reviewers: REVIEWERS,
+    title: "Intent", body: "BODY",
+  };
+
+  test("an eligible first not-ready ends the revision in both paths", () => {
+    const comments = [verdict(REV_A, REVIEWERS[0]!)];
+    // The dispatcher spends nobody else, and reconciliation applies no label: one rule, not two.
+    expect(nextIntentReviewer({
+      reviewers: REVIEWERS.map((login, i) => ({ login, meshId: `r${i}` })), authorLogin: "rfcclub", comments, revision: REV_A,
+    })).toBeNull();
+    expect(labelAction({ ...base, labels: ["orca:intent"], comments, revision: REV_A }))
+      .toEqual({ action: "none", reason: "objection" });
+  });
+
+  test("a not-ready by a login outside the roster ends nothing in either path", () => {
+    const comments = [verdict(REV_A, "stranger[bot]")];
+    expect(nextIntentReviewer({
+      reviewers: REVIEWERS.map((login, i) => ({ login, meshId: `r${i}` })), authorLogin: "rfcclub", comments, revision: REV_A,
+    })?.login).toBe(REVIEWERS[0]!);
+    expect(labelAction({ ...base, labels: ["orca:intent"], comments, revision: REV_A }))
+      .toEqual({ action: "none", reason: "no-quorum" });
+  });
+
+  test("the owner's own grant outranks a later not-ready, its veto outranks a quorum", () => {
+    const note = (marker: string): IntentComment => ({ id: 21, author: BOT, body: `note\n\n${marker}` });
+    const objection = verdict(REV_A, REVIEWERS[0]!);
+    expect(labelAction({ ...base, labels: ["orca:approved"], comments: [note(ownerGrantLabelMarker(REV_A)), objection], revision: REV_A }))
+      .toEqual({ action: "none", reason: "owner-label" });
+  });
+});
+
+describe("one canonical eligible roster (#780 review)", () => {
+  test("the author is removed once, and a login outside the roster approves or objects nothing", () => {
+    // The owner is on both rosters; it never counts, and its own "not ready" is no reviewer's objection.
+    const comments = [verdict(REV_A, "rfcclub"), approvalOf(REV_A, "stranger[bot]")];
+    const decision = evaluateRevision({ comments, revision: REV_A, authorLogin: "rfcclub", reviewers: ["rfcclub", ...REVIEWERS] });
+    expect(decision.status).toBe("waiting");
+    expect(decision.approvals).toEqual([]);
+  });
+
+  test("the roster is de-duplicated by case and joined from runtime and default-branch lists", () => {
+    expect(eligibleRoster(["jade-gotako[bot]", "JADE-gotako[Bot]", "rfcclub"], "rfcclub")).toEqual(["jade-gotako[bot]"]);
+    const joined = joinRosters(["jade-gotako[bot]", "rfcclub"], ["pia-gotako[bot]", "rfcclub"], "rfcclub");
+    expect(joined.roster).toEqual(["pia-gotako[bot]", "jade-gotako[bot]"]);
+    expect(joined.onlyRuntime).toEqual(["jade-gotako[bot]"]);
+    expect(joined.onlyBranch).toEqual(["pia-gotako[bot]"]);
+  });
+
+  test("a roster that differs between runtime and default branch still decides on the union", () => {
+    // Each side counted only its own list before, so a login approving on the branch side was invisible to the runtime
+    // side and a revision with its quorum never started. The union counts both; the difference is reported, not silent.
+    const joined = joinRosters(["jade-gotako[bot]"], ["pia-gotako[bot]"], "rfcclub");
+    const comments = [approvalOf(REV_A, "jade-gotako[bot]"), approvalOf(REV_A, "pia-gotako[bot]")];
+    expect(evaluateRevision({ comments, revision: REV_A, authorLogin: "rfcclub", reviewers: joined.roster }).status).toBe("approved");
   });
 });
 

@@ -915,6 +915,43 @@ describe("intent review dispatch", () => {
     expect(enqueued[0]!.excluded).toEqual(["finn-anima-cab0dbd4@host-1", "cleo-anima-cab0dbd4@host-1"]);
   });
 
+  test("decides against the union of the runtime roster and the default-branch actor list (#780 review)", async () => {
+    // The lane's configured reviewer list and `openspec/actors.yaml` on the default branch are read in different
+    // places. Each side counted only its own list before, so a login approving on one side was invisible to the other.
+    const enqueued: Array<Record<string, any>> = [];
+    const logs: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+    const TWO = { ...WORK, reviewers: [
+      ...WORK.reviewers,
+      { agent: "pia", meshId: "pia-anima-cab0dbd4@host-1", login: "pia-gotako[bot]" },
+    ] };
+    const approval = (login: string) => JSON.stringify({
+      id: 1, user: { login }, html_url: "u",
+      body: `Approved.\n\n<!-- anima-approval:${intentRevision("issue 7", "body")} -->`,
+    });
+    const gh = async (args: string[]) => {
+      if (args[0] === "api" && args[1]?.includes("/contents/")) {
+        return "reviewers:\n  - login: cleo-gotako[bot]\n  - login: jade-gotako[bot]\n";
+      }
+      if (args[0] === "api" && /\/issues\/\d+\/comments/.test(args[1] ?? "")) {
+        // cleo is configured and on the branch; jade is only on the branch.
+        return `${approval("cleo-gotako[bot]")}\n${approval("jade-gotako[bot]")}`;
+      }
+      return JSON.stringify([issue(7, "body", ["orca:intent"])]);
+    };
+    const count = await dispatchIntentReviews({
+      config: CONFIG, work: TWO, store: { listWorks: () => [] },
+      mesh: { enqueue: async (input) => { enqueued.push(input as Record<string, any>); return { id: "job-i", state: "queued", createdAt: Date.now() } as never; } },
+      gh, log: (_level, message, fields) => logs.push({ message, fields }),
+    });
+    // The two approvals are a quorum on the joined roster, so no further reviewer is spent, even though the runtime
+    // roster alone sees only one of them.
+    expect(count).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(logs.some((line) => line.message === "intent review finished for this revision")).toBe(true);
+    const mismatch = logs.find((line) => line.message === "intent reviewer roster differs from the default branch");
+    expect(mismatch?.fields).toMatchObject({ configuredOnly: ["pia-gotako[bot]"], branchOnly: ["jade-gotako[bot]"] });
+  });
+
   test("does not re-review an already approved intent", async () => {
     const enqueued: unknown[] = [];
     const count = await dispatchIntentReviews({

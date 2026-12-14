@@ -344,6 +344,23 @@ describe("orca issue workflow: events and safety", () => {
     expect(port.labels).toEqual(["orca:intent"]);
     expect(port.writes.filter((write) => write.startsWith("remove:"))).toEqual([]);
   });
+
+  test("a standing not-ready refuses the label even beside an approval: one decision rule (#780 review)", async () => {
+    // The dispatcher spends nobody once a reviewer said "not ready", so reconciliation applies no label for the same
+    // text either: the two paths cannot disagree about whether a revision was decided.
+    const issue = issueOf();
+    const revision = revisionOf(issue);
+    const port = new FakePort(issue, [
+      approvalOf(revision, "cleo-gotako[bot]"),
+      {
+        id: 3, author: "pia-gotako[bot]",
+        body: `Not ready: the scope is still open.\n\n${revisionMarker(revision)}\n${objectionMarker(revision)}`,
+      },
+    ]);
+    await runOrcaIssue(port, opened(), OPTIONS);
+    expect(port.labels).not.toContain(LABEL);
+    expect(port.writes.filter((write) => write.startsWith("add:"))).toEqual([]);
+  });
 });
 
 describe("orca issue workflow: the owner's hand label transitions", () => {

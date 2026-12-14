@@ -188,6 +188,41 @@ export function objection(
 /** A reviewer slot the dispatcher may spend, and the login whose approval would count. */
 export interface IntentReviewer { meshId: string; login: string }
 
+/**
+ * The one eligible roster a revision is decided against: the given logins, de-duplicated by case, with the intent's
+ * author removed. `evaluateRevision` and `nextIntentReviewer` both read it, so "who may approve" and "who is spent
+ * next" cannot diverge (rfcclub/anima#780 review).
+ */
+export function eligibleRoster(reviewers: readonly string[], authorLogin: string): string[] {
+  const author = authorLogin.trim().toLowerCase();
+  const out: string[] = [];
+  for (const login of reviewers) {
+    const trimmed = login.trim();
+    if (!trimmed || trimmed.toLowerCase() === author) continue;
+    if (out.some((seen) => seen.toLowerCase() === trimmed.toLowerCase())) continue;
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * The roster two sources of reviewer identity agree on (rfcclub/anima#780 review). The runtime roster is the lane's
+ * own configuration; the branch roster is `openspec/actors.yaml` on the default branch, which the repository workflow
+ * counts. The two are read separately, so the union is the eligible set: every login either side would count, minus
+ * the author. `onlyRuntime` / `onlyBranch` name the difference so the caller can report it — a mismatch must be
+ * visible, never a silent stall with nobody eligible.
+ */
+export function joinRosters(
+  runtime: readonly string[], branch: readonly string[], authorLogin: string,
+): { roster: string[]; onlyRuntime: string[]; onlyBranch: string[] } {
+  const covered = (list: readonly string[], other: readonly string[]): string[] => list.filter(
+    (login) => !other.some((seen) => seen.toLowerCase() === login.trim().toLowerCase()));
+  const author = authorLogin.trim().toLowerCase();
+  const onlyRuntime = covered(runtime, branch).filter((login) => login.trim().toLowerCase() !== author);
+  const onlyBranch = covered(branch, runtime).filter((login) => login.trim().toLowerCase() !== author);
+  return { roster: eligibleRoster([...branch, ...runtime], authorLogin), onlyRuntime, onlyBranch };
+}
+
 /** The one shared decision rule: what a revision's recorded decisions amount to. */
 export interface RevisionDecision {
   /** Independent approving logins of the roster on this revision (never its author). */
@@ -213,21 +248,19 @@ export function evaluateRevision(input: {
   authorLogin: string;
   reviewers: readonly string[];
 }): RevisionDecision {
-  const author = input.authorLogin.trim().toLowerCase();
+  // One canonical roster, shared with `nextIntentReviewer`: the author is removed once, here, so a login that is never
+  // dispatched for review also never approves and never objects (rfcclub/anima#780 review).
+  const reviewers = eligibleRoster(input.reviewers, input.authorLogin);
   const roster = new Map<string, string>();
-  for (const login of input.reviewers) roster.set(login.toLowerCase(), login);
+  for (const login of reviewers) roster.set(login.toLowerCase(), login);
   const approvals = approvedLogins(input.comments, input.revision)
-    .filter((login) => roster.has(login.toLowerCase()) && login.toLowerCase() !== author)
+    .filter((login) => roster.has(login.toLowerCase()))
     .map((login) => roster.get(login.toLowerCase())!);
-  // The author is on the roster (openspec/actors.yaml lists the owner), but it is never dispatched for review and its
-  // approval never counts, so its "not ready" comment is no reviewer's objection: it must not end the revision and
-  // spend the one reviewer the text is entitled to (#780 review).
-  const reviewers = input.reviewers.filter((login) => login.toLowerCase() !== author);
   const found = objection(input.comments, input.revision, reviewers);
   const objectionBy = found ? found.author : null;
   if (found) return { approvals, objectionBy, objectionComment: found, status: "not-ready", reason: "objection" };
   if (approvals.length >= INTENT_QUORUM) return { approvals, objectionBy: null, objectionComment: null, status: "approved", reason: "quorum" };
-  const anyInRoster = input.reviewers.some((login) => login.toLowerCase() !== author);
+  const anyInRoster = reviewers.length > 0;
   return {
     approvals, objectionBy: null, objectionComment: null, status: "waiting",
     reason: anyInRoster ? null : "author-only",
@@ -247,11 +280,24 @@ export function nextIntentReviewer(input: {
   authorLogin: string;
   comments: readonly IntentComment[];
   revision: string;
+  /**
+   * The eligible roster the decision is taken against, when it is wider than the dispatch slots: the dispatcher joins
+   * the lane's reviewers with the default-branch actor list, but only a lane reviewer can be sent a job, so the
+   * quorum is read from the joined roster while the next reviewer is chosen among claimable slots
+   * (rfcclub/anima#780 review). Defaults to the slots' own logins.
+   */
+  roster?: readonly string[];
 }): IntentReviewer | null {
   const { reviewers, authorLogin, comments, revision } = input;
-  const decision = evaluateRevision({ comments, revision, authorLogin, reviewers: reviewers.map((r) => r.login) });
+  const decision = evaluateRevision({
+    comments, revision, authorLogin, reviewers: input.roster ?? reviewers.map((r) => r.login),
+  });
+  // One decision rule, one roster: the objection that stops `labelAction` from applying the label stops the dispatcher
+  // from spending another reviewer, so a revision cannot be dispatched for review after it was rejected
+  // (rfcclub/anima#780 review).
   if (decision.status !== "waiting") return null;
-  return reviewers.find((reviewer) => reviewer.login.toLowerCase() !== authorLogin.trim().toLowerCase()
+  const eligible = new Set(eligibleRoster(reviewers.map((r) => r.login), authorLogin).map((login) => login.toLowerCase()));
+  return reviewers.find((reviewer) => eligible.has(reviewer.login.toLowerCase())
     && reviewerDecision(comments, revision, reviewer.login) === null) ?? null;
 }
 
@@ -345,8 +391,13 @@ export function workApproved(input: {
   if (!input.labelled) return false;
   if (ownerVetoed(input.comments, input.revision)) return false;
   if (ownerGranted(input.comments, input.revision)) return true;
+  const decision = evaluateRevision(input);
+  // One decision rule: an objection standing on this text ends the revision, so it refuses work exactly as it refuses
+  // a further reviewer. A label the workflow applied before the reviewer said "not ready" does not outrank the
+  // reviewer who withdrew the approval it was applied for (rfcclub/anima#780 review).
+  if (decision.status === "not-ready") return false;
   if (workflowApplied(input.comments, input.revision)) return true;
-  if (evaluateRevision(input).status === "approved") return true;
+  if (decision.status === "approved") return true;
   // Nothing else admits work. A label is not evidence by itself: it names no text, and the comments that would say
   // who approved what can be removed, so falling back to "the label is on and nothing contradicts it" would let a
   // label with no review evidence at all start work — and let whoever can touch a label or a comment forge an
@@ -371,7 +422,7 @@ export type LabelAction =
   | { action: "withdraw"; revision: string; previous: string }
   | {
     action: "none";
-    reason: "no-quorum" | "already-approved" | "owner-label" | "owner-veto" | "withdrawn";
+    reason: "no-quorum" | "already-approved" | "owner-label" | "owner-veto" | "withdrawn" | "objection";
   };
 
 export function labelAction(input: {
@@ -396,6 +447,10 @@ export function labelAction(input: {
   // The owner's own choices come first, in both directions, and they are recorded per revision.
   if (last?.kind === "veto") return { action: "none", reason: "owner-veto" };
   if (last?.kind === "grant") return { action: "none", reason: "owner-label" };
+  // One decision rule, both paths: a "not ready" standing on this text ends the revision here exactly as it stops the
+  // dispatcher from spending another reviewer, so reconciliation can never apply the label to text a reviewer rejected
+  // (rfcclub/anima#780 review). The owner's own choices above still win.
+  if (decision.status === "not-ready") return { action: "none", reason: "objection" };
   if (decision.status === "approved") {
     if (!labelled) return { action: "apply", revision, approvers: decision.approvals };
     // The quorum alone says nothing about the label that is on: a label is this revision's own only when the last

@@ -14,8 +14,8 @@ import { join } from "node:path";
 
 import { MeshJobsClient } from "./client";
 import {
-  evaluateRevision, INTENT_QUORUM, intentRevision as reviewIntentRevision, nextIntentReviewer,
-  workApproved, type IntentComment,
+  eligibleRoster, evaluateRevision, intentRevision as reviewIntentRevision, joinRosters, nextIntentReviewer,
+  parseActorLogins, workApproved, type IntentComment,
 } from "./intent-quorum";
 import { spawnGh, type GhRunner } from "./github";
 import type { ConsumerLog } from "./consumer";
@@ -322,13 +322,53 @@ async function readIssueComments(gh: GhRunner, repo: string, number: number): Pr
   });
 }
 
+/** The reviewer list a repository workflow reads on its default branch (`openspec/actors.yaml`). */
+export const ACTORS_PATH = "openspec/actors.yaml";
+
+/**
+ * The reviewer logins on a repository's default branch, or null when the file cannot be read. The workflow counts this
+ * roster, so the dispatcher reads it too: a login that approves on one side must be able to approve on the other
+ * (rfcclub/anima#780 review).
+ */
+async function readBranchRoster(gh: GhRunner, repo: string): Promise<string[] | null> {
+  try {
+    const raw = await gh([
+      "api", `repos/${repo}/contents/${ACTORS_PATH}`, "-H", "Accept: application/vnd.github.raw",
+    ]);
+    return parseActorLogins(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The eligible roster an intent on `repo` is decided against: the lane's configured reviewers joined with the
+ * default-branch actor list, minus the intent's author. The two are read in different places, so joining them here is
+ * what keeps the dispatcher and the workflow on one rule; a difference is logged, because a login one side counts and
+ * the other does not would otherwise look like a revision that simply never reaches its quorum (#780 review).
+ */
+async function eligibleRosterFor(
+  gh: GhRunner, repo: string, runtimeLogins: readonly string[], authorLogin: string, log: ConsumerLog,
+): Promise<string[]> {
+  const branch = await readBranchRoster(gh, repo);
+  if (branch === null) {
+    log("info", "intent reviewer roster: the default-branch actor list is unreadable", { repo, roster: "runtime" });
+    return eligibleRoster(runtimeLogins, authorLogin);
+  }
+  const joined = joinRosters(runtimeLogins, branch, authorLogin);
+  if (joined.onlyRuntime.length > 0 || joined.onlyBranch.length > 0) {
+    log("info", "intent reviewer roster differs from the default branch", {
+      repo, configuredOnly: joined.onlyRuntime, branchOnly: joined.onlyBranch,
+    });
+  }
+  return joined.roster;
+}
+
 /** Why this revision is no longer dispatched: the workflow's label is already on, or the decisions ended it. */
 function reviewOutcome(
-  comments: readonly IntentComment[], revision: string, authorLogin: string, reviewers: ReadonlyArray<{ login: string }>,
+  comments: readonly IntentComment[], revision: string, authorLogin: string, reviewers: readonly string[],
 ): "approved" | "not-ready" | "waiting" {
-  const decision = evaluateRevision({
-    comments, revision, authorLogin, reviewers: reviewers.map((reviewer) => reviewer.login),
-  });
+  const decision = evaluateRevision({ comments, revision, authorLogin, reviewers });
   if (decision.status === "not-ready") return "not-ready";
   return decision.status;
 }
@@ -970,7 +1010,10 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       // cover (rfcclub/anima#780).
       const approved = workApproved({
         comments: evidence, revision: currentRevision, authorLogin: String(issue.author?.login ?? ""),
-        reviewers: work.reviewers.map((reviewer) => reviewer.login),
+        // The same joined roster the intent poll and the repository workflow decide against: a quorum the workflow
+        // applied for this revision must admit the work here too (rfcclub/anima#780 review).
+        reviewers: await eligibleRosterFor(gh, repo, work.reviewers.map((reviewer) => reviewer.login),
+          String(issue.author?.login ?? ""), log),
         labelled: (issue.labels ?? []).some((label) => label?.name === config.issueLabel),
       });
       if (!approved) {
@@ -1131,10 +1174,19 @@ export async function dispatchIntentReviews(deps: IssueDispatchDeps): Promise<nu
       log("error", "intent review decision read failed", { repo, issue: issue.number, error: errorText(error) });
       continue;
     }
-    const next = nextIntentReviewer({ reviewers: work.reviewers, authorLogin, comments, revision });
+    // The dispatcher decides against the same roster the repository workflow counts: the lane's reviewers joined with
+    // the default-branch actor list, minus the intent's author. Reading them separately let a login count on one side
+    // and not the other, which stalls a revision that already has its quorum (rfcclub/anima#780 review).
+    const roster = await eligibleRosterFor(gh, repo, work.reviewers.map((reviewer) => reviewer.login), authorLogin, log);
+    const next = nextIntentReviewer({
+      // Only a lane reviewer can be sent a review job, so the dispatch side stays the configured slots; the decision
+      // it takes is against the joined roster, so a quorum that includes a branch-only login ends the review here
+      // instead of spending another reviewer (rfcclub/anima#780 review).
+      reviewers: work.reviewers, roster, authorLogin, comments, revision,
+    });
     if (!next) {
       log("info", "intent review finished for this revision", {
-        repo, issue: issue.number, revision, reason: reviewOutcome(comments, revision, authorLogin, work.reviewers),
+        repo, issue: issue.number, revision, reason: reviewOutcome(comments, revision, authorLogin, roster),
       });
       continue;
     }

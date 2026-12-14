@@ -18,6 +18,11 @@
       `__tests__/work/intent-approval-claim.test.ts`.
 - [x] Check the review turn's evidence against the reviewer's own decision for the revision it read
       (`src/mesh-jobs/consumer.ts`).
+- [x] Share one canonical eligible roster between the dispatcher and the workflow: `eligibleRoster`, `joinRosters`,
+      `labelAction` honouring an objection, and `nextIntentReviewer` taking the joined roster as the decision's roster
+      (`src/mesh-jobs/intent-quorum.ts`, `src/mesh-jobs/pipeline.ts`), with failing tests in
+      `__tests__/mesh-jobs/intent-quorum.test.ts`, `__tests__/mesh-jobs/pipeline.test.ts` and
+      `__tests__/runtime/orca-issue-workflow.test.ts`.
 - [x] Reproduce the six-review cause and keep it from returning: the base built one job offered to the whole roster,
       keyed by revision alone, and the dispatcher read no existing decisions.
 - [x] Run the focused suites, the wider Mesh/work/tools suites and the review-loop eligibility suite; record results.
@@ -28,8 +33,12 @@
 ## Checks run
 
 - `bun test __tests__/mesh-jobs/intent-quorum.test.ts __tests__/runtime/orca-issue-workflow.test.ts
-  __tests__/tools/github-app.test.ts __tests__/work/intent-approval-claim.test.ts __tests__/mesh-jobs/consumer.test.ts
-  __tests__/mesh-jobs/pipeline.test.ts __tests__/tools/review-budget-process.test.ts` — 342 pass, 0 fail.
+  __tests__/tools/github-app.test.ts __tests__/tools/github-mcp.test.ts __tests__/work/intent-approval-claim.test.ts
+  __tests__/mesh-jobs/consumer.test.ts __tests__/mesh-jobs/pipeline.test.ts __tests__/mesh-jobs/lane-label.test.ts
+  __tests__/mesh-jobs/limit-continuation.test.ts __tests__/work/open-pr-rearm.test.ts
+  __tests__/tools/review-budget-process.test.ts` — 486 pass, 0 fail.
+- `bun test __tests__/work/pinned-job-eligibility.test.ts` — 16 pass; the two heartbeat/socket cases that bind a local
+  port fail identically on the unmodified base in this sandbox.
 - `bun test __tests__/review-loop/eligibility.test.ts` — passes; the review-path policy is unchanged.
 - `bun run typecheck` cannot run in this sandbox: `TS2688: Cannot find type definition file for 'bun-types'` because
   `node_modules` is absent. This predates the branch. The changed files were read by hand instead.

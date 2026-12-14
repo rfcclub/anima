@@ -7,6 +7,19 @@ revision, authorLogin, reviewers})` returns `approved` (a quorum of independent 
 objection) or `waiting`, plus which logins approved and who objected. The author and any login outside the roster are
 excluded there, once, so the review tool, the dispatcher, the label reconciliation and the work lane cannot disagree.
 
+`eligibleRoster` is that one roster: the given logins de-duplicated by case, with the intent's author removed, and both
+`evaluateRevision` and `nextIntentReviewer` read it, so "who may approve" and "who is spent next" cannot diverge.
+
+### Two rosters, one eligible set
+
+The lane's configured reviewers (`work.reviewers`) and the default-branch actor list (`openspec/actors.yaml`, which the
+workflow counts) are read in different places. Counting only one side let a login approve on the workflow's side and be
+invisible to the dispatcher, so a revision with its quorum never started. The dispatcher therefore reads the actor list
+too, and `joinRosters` unions the two minus the author (`eligibleRosterFor` in `src/mesh-jobs/pipeline.ts`). Only a lane
+reviewer can be sent a review job, so `nextIntentReviewer` takes the joined roster as the decision's `roster` but picks
+the next slot among the configured `reviewers`. A difference between the two lists is logged with `configuredOnly` /
+`branchOnly`: a mismatch is visible, never a silent stall with nobody eligible.
+
 ### Decisions are each reviewer's own record
 
 A verdict is a comment GitHub attributes to the reviewer's own account, carrying a hidden marker naming the revision
@@ -55,10 +68,14 @@ writes into every marker — so decisions that already exist stay readable.
 ### Sequential reviewing that stops early
 
 A review job is keyed by revision *and* reviewer and offered to that one reviewer, so the next reviewer is a new job
-while a replay of a reviewer that has not answered is the same job. `nextIntentReviewer` returns the first roster entry
-that has not answered for this revision and is not the author, or null when the revision is decided (quorum or
-objection). The dispatcher asks it before enqueuing, which is what stops a second reviewer from ever being spent on a
-revision that already has a "not ready".
+while a replay of a reviewer that has not answered is the same job. `nextIntentReviewer` returns the first eligible
+roster entry that has not answered for this revision and is not the author, or null when the revision is decided
+(quorum or objection). The dispatcher asks it before enqueuing, which is what stops a second reviewer from ever being
+spent on a revision that already has a "not ready".
+
+One rule, both paths: `labelAction` and `workApproved` take the same `evaluateRevision` decision, so a "not ready"
+standing on the current text stops the label being applied and stops work starting exactly as it stops another
+reviewer from being spent. The owner's own grant and veto are read first in both and still win.
 
 ### The six reviews on #779
 
