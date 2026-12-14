@@ -52,11 +52,13 @@ die() {
 [[ -d "$SCENT_DIR" && -r "$SCENT_DIR" ]] ||
   die "SCENT directory not found or unreadable: $SCENT_DIR"
 
-trim() {
+# Set REPLY to the argument with leading and trailing whitespace removed. Using a
+# global avoids forking a command substitution for every line; callers copy
+# REPLY before the next call.
+trim_into() {
   local s="$1"
   s="${s#"${s%%[![:space:]]*}"}"
-  s="${s%"${s##*[![:space:]]}"}"
-  printf '%s' "$s"
+  REPLY="${s%"${s##*[![:space:]]}"}"
 }
 
 # Follow a chain of symlinks without depending on GNU/BSD realpath flags.
@@ -119,23 +121,32 @@ if [[ -e "$REPORT_FILE" ]]; then
   unset existing_residues residue_file
 fi
 
-# Find every MEMORY.md entry for a topic. Sets MEM_LINES and MEM_TEXTS (empty
-# when the topic was never recorded).
-memory_lookup() {
-  local topic="$1" line body n=0
-  MEM_LINES=()
-  MEM_TEXTS=()
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    n=$((n + 1))
-    body="$(trim "$line")"
-    [[ "$body" == [-*]\ * ]] || continue
-    body="$(trim "${body:2}")"
-    if [[ "$body" == "$topic:"* ]]; then
-      MEM_LINES+=("$n")
-      MEM_TEXTS+=("$(trim "${body#"$topic:"}")")
-    fi
-  done < "$MEMORY_FILE"
-}
+# Parse MEMORY.md once into parallel arrays: MEM_TOPICS, MEM_LINES (1-based line
+# number) and MEM_TEXTS (entry text after "topic:"). Topics are looked up by
+# scanning MEM_TOPICS, which keeps the script bash 3.2 compatible (no
+# associative arrays) while reading the file only once and forking nothing per
+# line: trim_into writes REPLY instead of a command substitution.
+MEM_TOPICS=()
+MEM_LINES=()
+MEM_TEXTS=()
+mem_lineno=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+  mem_lineno=$((mem_lineno + 1))
+  trim_into "$line"
+  body="$REPLY"
+  [[ "$body" == [-*]\ * ]] || continue
+  trim_into "${body:2}"
+  body="$REPLY"
+  [[ "$body" == *:* ]] || continue
+  trim_into "${body%%:*}"
+  topic="$REPLY"
+  [[ -n "$topic" ]] || continue
+  trim_into "${body#*:}"
+  MEM_TOPICS+=("$topic")
+  MEM_LINES+=("$mem_lineno")
+  MEM_TEXTS+=("$REPLY")
+done < "$MEMORY_FILE"
+unset line body topic mem_lineno
 
 # A residue is consistent with a MEMORY.md entry when it equals the entry text
 # or is a whole-word prefix of it. Substring containment is deliberately not
@@ -163,22 +174,34 @@ for file in ${residue_files[@]+"${residue_files[@]}"}; do
   n=0
   while IFS= read -r line || [[ -n "$line" ]]; do
     n=$((n + 1))
-    body="$(trim "$line")"
+    trim_into "$line"
+    body="$REPLY"
     [[ "$body" == "# "* ]] || continue
-    body="$(trim "${body:2}")"
+    trim_into "${body:2}"
+    body="$REPLY"
     [[ "$body" == *:* ]] || continue
-    topic="$(trim "${body%%:*}")"
-    residue="$(trim "${body#*:}")"
+    trim_into "${body%%:*}"
+    topic="$REPLY"
+    trim_into "${body#*:}"
+    residue="$REPLY"
     [[ -n "$topic" && -n "$residue" ]] || continue
 
-    memory_lookup "$topic"
+    # Every entry for the topic, in MEMORY.md order.
+    MEM_MATCH_LINES=()
+    MEM_MATCH_TEXTS=()
+    for i in ${MEM_TOPICS[@]+"${!MEM_TOPICS[@]}"}; do
+      if [[ "${MEM_TOPICS[$i]}" == "$topic" ]]; then
+        MEM_MATCH_LINES+=("${MEM_LINES[$i]}")
+        MEM_MATCH_TEXTS+=("${MEM_TEXTS[$i]}")
+      fi
+    done
 
     kind=""
-    if [[ "${#MEM_LINES[@]}" -eq 0 ]]; then
+    if [[ "${#MEM_MATCH_LINES[@]}" -eq 0 ]]; then
       kind="missing"
     else
       matched=""
-      for mem_text in "${MEM_TEXTS[@]}"; do
+      for mem_text in ${MEM_MATCH_TEXTS[@]+"${MEM_MATCH_TEXTS[@]}"}; do
         if residue_matches "$mem_text" "$residue"; then
           matched=1
           break
@@ -194,13 +217,14 @@ for file in ${residue_files[@]+"${residue_files[@]}"}; do
     if [[ "$kind" == "missing" ]]; then
       details+=("  - memory: no \`$topic\` entry in MEMORY.md")
     else
-      for i in "${!MEM_TEXTS[@]}"; do
-        details+=("  - memory: $(basename "$MEMORY_FILE"):${MEM_LINES[$i]}: ${MEM_TEXTS[$i]}")
+      for i in ${MEM_MATCH_LINES[@]+"${!MEM_MATCH_LINES[@]}"}; do
+        details+=("  - memory: $(basename "$MEMORY_FILE"):${MEM_MATCH_LINES[$i]}: ${MEM_MATCH_TEXTS[$i]}")
       done
     fi
     details+=("")
   done < "$file"
 done
+unset MEM_MATCH_LINES MEM_MATCH_TEXTS line body topic residue mem_text
 
 mkdir -p "$(dirname "$REPORT_FILE")"
 
