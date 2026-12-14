@@ -123,6 +123,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       ...(config.rereviewFirstDeadlineMs !== undefined ? { rereviewFirstDeadlineMs: config.rereviewFirstDeadlineMs } : {}),
       ...(config.rereviewSecondDeadlineMs !== undefined ? { rereviewSecondDeadlineMs: config.rereviewSecondDeadlineMs } : {}),
       staleChangeRequestMs: config.staleChangeRequestMs,
+      reviseStallMs: config.reviseStallMs,
       retryBackoffMs: config.releaseBackoffMs * 2,
     },
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
