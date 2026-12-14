@@ -655,7 +655,8 @@ async function handleAnimaMemoryTool(
       try {
         // The shared agent-write boundary: an already-guarded store keeps its
         // cartridge policy, a raw one (CLI `talk`) gets the default policy, so
-        // locked scopes are refused at every entry point.
+        // locked scopes are refused on the tool write path here (the other
+        // mutating `anima_*` handlers are covered separately — see #986).
         const entry = await guardAgentWrites(store).remember({
           content: String(args.content ?? ""),
           scope,

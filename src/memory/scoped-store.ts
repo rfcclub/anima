@@ -116,9 +116,11 @@ export class ScopedMemoryStore implements AgentMemoryStore {
  * With a cartridge the decorated store keeps the narrow cartridge policy; with
  * none the raw store is returned unchanged, so a session without a cartridge
  * keeps every capability its backend offers (stats, listing, scratchpad, …).
- * The locked scopes and the scope-value check still hold for every agent write,
- * because the agent-write boundary (`anima_remember`) applies the default policy
- * itself when the store it was handed is not already guarded.
+ * The locked scopes and the scope-value check still hold for the tool write
+ * path, because the agent-write boundary (`anima_remember`) applies the default
+ * policy itself when the store it was handed is not already guarded. The other
+ * mutating `anima_*` handlers (`forget`, `update`, `import`, `invalidate`) still
+ * reach the raw store unguarded — see #986.
  */
 export function guardMemoryStore(
   store: AgentMemoryStore | undefined,
@@ -135,7 +137,9 @@ export function guardMemoryStore(
  * The store agent writes must go through. An already-guarded store keeps its
  * cartridge policy; anything else (a raw `agent.memoryStore`, as the CLI `talk`
  * path supplies) gets the default no-cartridge policy, so a valid-but-locked
- * scope is refused at every entry point, not only inside `AgentSession`.
+ * scope is refused by `anima_remember` too, not only inside `AgentSession`.
+ * This deliberately does not cover the store's other mutating ports; widening it
+ * to `forget`/`update`/`import`/`invalidate` is tracked in #986.
  */
 export function guardAgentWrites(store: AgentMemoryStore): AgentMemoryStore {
   return store instanceof ScopedMemoryStore ? store : new ScopedMemoryStore(store, {});
