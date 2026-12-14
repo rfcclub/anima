@@ -1,7 +1,10 @@
 import type { McpServerConfig } from "../config/types";
-import type { ProviderTool } from "../providers/interface";
+import type { ProviderTool, ProviderToolDefinition } from "../providers/interface";
+import type { SkillSessionManager } from "../skills";
+import { activationToolDefinition, type SkillCatalog } from "../skills/activation";
 import { buildToolDefinitions } from "../tools/definitions";
 import type { RunAgentSessionOptions } from "./session";
+import { ACTIVATE_SKILL_DEFINITION } from "./skill-tool";
 
 export type McpManagerLike = {
   start(signal?: AbortSignal): Promise<void>;
@@ -10,9 +13,19 @@ export type McpManagerLike = {
   callTool(name: string, input: Record<string, unknown>): Promise<unknown>;
 };
 
-/** Start only the allowed MCP servers and tear them down if preparation is aborted. */
+/**
+ * Start only the allowed MCP servers and tear them down if preparation is aborted.
+ *
+ * `skillSession` is the discovered Agent Skills session (gated by the room's
+ * policy). `skillCatalog` holds the cartridge skills this turn served as catalog
+ * lines: those are offered by the turn itself, exactly because a line without a
+ * way to load its body would be inert.
+ */
 export async function buildTurnToolset(
-  options: RunAgentSessionOptions, mcpManagerFactory: (configs: McpServerConfig[]) => McpManagerLike,
+  options: RunAgentSessionOptions,
+  mcpManagerFactory: (configs: McpServerConfig[]) => McpManagerLike,
+  skillSession?: SkillSessionManager,
+  skillCatalog?: SkillCatalog,
 ) {
   options.signal?.throwIfAborted();
   const mcpManager = !options.disableTools && options.agent.config.mcp?.servers.length
@@ -27,7 +40,20 @@ export async function buildTurnToolset(
     throw error;
   }
 
-  const tools = options.disableTools ? [] : buildToolDefinitions(options.agent.config.policy.allowedTools ?? []);
+  const allowedTools = options.agent.config.policy.allowedTools;
+  const tools: Array<ProviderToolDefinition | ProviderTool> = options.disableTools
+    ? []
+    : buildToolDefinitions(allowedTools ?? []);
   const mcpTools = mcpManager?.getTools() ?? [];
-  return { mcpManager, tools: [...tools, ...mcpTools] };
+  const toolsExplicitlyEmpty = Array.isArray(allowedTools) && allowedTools.length === 0;
+  const skillTools = !options.disableTools && !toolsExplicitlyEmpty && skillSession && skillSession.getCatalog().length > 0
+    ? [ACTIVATE_SKILL_DEFINITION]
+    : [];
+  // One tool name, one definition: when discovered Agent Skills already offer
+  // `activate_skill`, its definition covers both catalogs (the turn runner falls
+  // through to the cartridge catalog for names the session does not know).
+  const catalogTools = !options.disableTools && skillCatalog && skillTools.length === 0
+    ? [activationToolDefinition(skillCatalog)]
+    : [];
+  return { mcpManager, tools: [...tools, ...mcpTools, ...skillTools, ...catalogTools] };
 }

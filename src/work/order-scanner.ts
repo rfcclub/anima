@@ -48,6 +48,9 @@ export interface OpenPrCandidate {
   labels?: string[];
 }
 
+/** How many ended resolve-review attempts a pull request can have before it is left for a person. */
+export const MAX_RESOLVE_ROUNDS = 2;
+
 export interface PrFeedbackSummary {
   headSha: string;
   state: "open" | "closed";
@@ -60,6 +63,8 @@ export interface PrFeedbackSummary {
    * covers a clean pull request and one whose mergeability is not computed yet: neither is a reason to act.
    */
   conflicting?: boolean;
+  /** When the newest change request or open-thread comment not written by the author was posted. */
+  newestFeedbackAt?: string;
   /** Deterministic counter distinguishing separate review rounds on the same head. */
   reviewRound: number;
 }
@@ -76,6 +81,8 @@ export interface ScanWorkOrdersDeps {
   repos: readonly string[];
   /** Known agent IDs in the colony; orders assigned to removed agents are dropped. */
   knownAgents: ReadonlySet<string>;
+  /** Agents whose `assigned:`/`claimed:` label does not hold an issue; default `knownAgents`. */
+  labelAgents?: Iterable<string>;
   /** Maps GitHub PR author logins (any case) to internal agent assignees. */
   actorToAgent?: Readonly<Record<string, string>>;
   /** Fallback priority for normal orders (high-priority label adds +100). */
@@ -95,6 +102,8 @@ export interface ScanWorkOrdersResult {
   skippedLegacy: number;
   dropped: WorkOrder[];
   requeued: WorkOrder[];
+  /** Pull requests whose finished order did not fix them: flagged for a person, no new order is created. */
+  blocked: Array<{ repo: string; prNumber: number; headSha: string }>;
   errors: string[];
 }
 
@@ -134,12 +143,16 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   const basePriority = deps.defaultPriority ?? 0;
   const knownAgents = new Set(Array.from(deps.knownAgents, (a) => a.trim().toLowerCase()).filter(Boolean));
   const actorMap = normalizeActorMap(deps.actorToAgent);
+  const labelAgents = deps.labelAgents
+    ? new Set(Array.from(deps.labelAgents, (a) => a.trim().toLowerCase()).filter(Boolean))
+    : knownAgents;
 
   const created: WorkOrder[] = [];
   const dropped: WorkOrder[] = [];
   const requeued: WorkOrder[] = [];
   const errors: string[] = [];
   let skippedDuplicates = 0;
+  const blocked: ScanWorkOrdersResult["blocked"] = [];
   let skippedLegacy = 0;
 
   // Fail closed when roster could not be loaded (empty knownAgents): never wipe active orders.
@@ -203,6 +216,20 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
       const liveLegacyCheck = deps.hasLiveLegacyWork ?? ((r: string, n: number) => deps.queue.hasLiveLegacyWork(r, n));
       for (const issue of approvedIssues) {
         openIssueSet.add(issue.number);
+        // An `assigned:` or `claimed:` label naming someone outside the lane means the issue is theirs: no order, and
+        // one nobody has taken yet is withdrawn.
+        const holder = issueAssigneeFromLabels(issue.labels);
+        if (holder !== null && labelAgents.size > 0 && !labelAgents.has(holder.toLowerCase())) {
+          for (const order of deps.queue.list({ state: ["open"], kind: "implement", repo })) {
+            if (order.issue !== issue.number) continue;
+            const res = deps.queue.drop(order.orderId, `dropped: issue held by ${holder}`);
+            if (res.ok) {
+              dropped.push(res.order);
+              droppedIds.add(order.orderId);
+            }
+          }
+          continue;
+        }
         if (issue.hasOpenPr) continue;
         if (liveLegacyCheck(repo, issue.number)) {
           skippedLegacy += 1;
@@ -281,6 +308,17 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
           continue;
         }
 
+        // An order is a working prompt, and a pull request gets at most MAX_RESOLVE_ROUNDS of them. After one has
+        // ended, only something new earns the next: feedback written since, or a conflict with the base. Feedback
+        // without a timestamp counts as old.
+        const rounds = deps.queue.resolveReviewRounds({ repo, prNumber: pr.number });
+        const somethingNew = feedback.conflicting === true
+          || Date.parse(feedback.newestFeedbackAt ?? "") > Date.parse(rounds.latestAt ?? "");
+        if (rounds.count >= MAX_RESOLVE_ROUNDS || (rounds.count > 0 && !somethingNew)) {
+          blocked.push({ repo, prNumber: pr.number, headSha: feedback.headSha });
+          continue;
+        }
+
         const enq = deps.queue.enqueue({
           kind: "resolve-review",
           repo,
@@ -316,6 +354,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
     skippedLegacy,
     dropped,
     requeued,
+    blocked,
     errors,
   };
 }
@@ -336,6 +375,7 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
   const intervalMs = Math.max(100, options.intervalMs ?? ORDER_SCAN_INTERVAL_MS);
   let inFlight: Promise<void> | null = null;
   let stopped = false;
+  const reportedBlocked = new Set<string>();
 
   const runOnce = (): Promise<void> => {
     if (inFlight || stopped) return inFlight ?? Promise.resolve();
@@ -343,6 +383,14 @@ export function startWorkOrderScanner(options: StartWorkOrderScannerOptions): ()
       try {
         const res = await scanWorkOrders(options);
         if (stopped) return;
+        for (const item of res.blocked) {
+          const key = item.repo + "#" + item.prNumber + "@" + item.headSha;
+          if (reportedBlocked.has(key)) continue;
+          reportedBlocked.add(key);
+          options.log?.("error", "work order blocked: a finished order did not fix the pull request, a person must look", {
+            repo: item.repo, prNumber: item.prNumber, head: item.headSha,
+          });
+        }
         if (res.created.length > 0 || res.dropped.length > 0 || res.requeued.length > 0 || res.skippedLegacy > 0) {
           options.log?.("info", "work order scan completed", {
             created: res.created.length,

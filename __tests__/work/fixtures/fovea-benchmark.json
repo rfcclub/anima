@@ -1,0 +1,237 @@
+{
+  "version": 1,
+  "description": "Fixed offline fake-provider benchmark task set comparing withoutCodeMap vs withCodeMap under identical limits (#278 Slice 2A).",
+  "tasks": [
+    {
+      "id": "explore-symbol-focus",
+      "kind": "start-work",
+      "issue": 27801,
+      "goal": "Locate computeTax callers and update src/tax.ts to export rate = 0.08.",
+      "seed": {
+        "README.md": "billing app\n",
+        "src/tax.ts": "export const rate = 0.05;\nexport const computeTax = (n: number) => n * rate;\n",
+        "src/invoice.ts": "import { computeTax } from \"./tax\";\nexport const total = (n: number) => n + computeTax(n);\n",
+        "openspec/changes/noise.md": "ignored change note\n",
+        "node_modules/pkg/index.js": "module.exports = {};\n",
+        ".harness/state.json": "{}\n"
+      },
+      "limits": {
+        "maxIterations": 8,
+        "deadlineMs": 30000
+      },
+      "codeMapConfig": {
+        "tokens": 600,
+        "timeoutMs": 5000,
+        "useDefaultIgnoreProfile": true
+      },
+      "profiles": {
+        "withoutCodeMap": [
+          {
+            "text": "list files first",
+            "tools": [
+              { "id": "b1", "name": "bash", "arguments": { "command": "ls src" } }
+            ],
+            "usage": { "input_tokens": 900, "output_tokens": 110, "cache_read_tokens": 0, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "read tax and invoice",
+            "tools": [
+              { "id": "r1", "name": "read", "arguments": { "path": "src/tax.ts" } },
+              { "id": "r2", "name": "read", "arguments": { "path": "src/invoice.ts" } }
+            ],
+            "usage": { "input_tokens": 1400, "output_tokens": 140, "cache_read_tokens": 200, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "update tax rate",
+            "tools": [
+              { "id": "e1", "name": "edit", "arguments": { "path": "src/tax.ts", "old_string": "0.05", "new_string": "0.08" } }
+            ],
+            "usage": { "input_tokens": 1200, "output_tokens": 130, "cache_read_tokens": 300, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "<DONE reason=\"updated rate\" />",
+            "usage": { "input_tokens": 700, "output_tokens": 80, "cache_read_tokens": 300, "cache_write_tokens": 0 }
+          }
+        ],
+        "withCodeMap": [
+          {
+            "text": "focus computeTax via code_map",
+            "tools": [
+              { "id": "cm1", "name": "code_map", "arguments": { "action": "focus", "query": "computeTax", "tokens": 600 } }
+            ],
+            "usage": { "input_tokens": 900, "output_tokens": 90, "cache_read_tokens": 0, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "update tax rate directly",
+            "tools": [
+              { "id": "e1", "name": "edit", "arguments": { "path": "src/tax.ts", "old_string": "0.05", "new_string": "0.08" } }
+            ],
+            "usage": { "input_tokens": 1000, "output_tokens": 100, "cache_read_tokens": 250, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "<DONE reason=\"updated rate\" />",
+            "usage": { "input_tokens": 600, "output_tokens": 70, "cache_read_tokens": 250, "cache_write_tokens": 0 }
+          }
+        ]
+      },
+      "expected": {
+        "files": {
+          "src/tax.ts": "export const rate = 0.08;\nexport const computeTax = (n: number) => n * rate;\n"
+        },
+        "expectCodeMapUsed": true
+      }
+    },
+    {
+      "id": "ignore-profile-silhouette",
+      "kind": "start-work",
+      "issue": 27802,
+      "goal": "Sketch repository structure and add src/health.ts returning ok.",
+      "seed": {
+        "README.md": "service\n",
+        "src/index.ts": "export const name = \"svc\";\n",
+        "openspec/changes/draft.md": "ignored\n",
+        "node_modules/dep/index.js": "ignored\n",
+        "dist/out.js": "ignored\n"
+      },
+      "limits": {
+        "maxIterations": 8,
+        "deadlineMs": 30000
+      },
+      "codeMapConfig": {
+        "tokens": 512,
+        "timeoutMs": 5000,
+        "useDefaultIgnoreProfile": true,
+        "ignorePaths": ["dist"]
+      },
+      "profiles": {
+        "withoutCodeMap": [
+          {
+            "text": "scan files",
+            "tools": [
+              { "id": "b1", "name": "bash", "arguments": { "command": "find src -maxdepth 2" } }
+            ],
+            "usage": { "input_tokens": 850, "output_tokens": 100, "cache_read_tokens": 0, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "read index",
+            "tools": [
+              { "id": "r1", "name": "read", "arguments": { "path": "src/index.ts" } }
+            ],
+            "usage": { "input_tokens": 1100, "output_tokens": 120, "cache_read_tokens": 150, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "write health",
+            "tools": [
+              { "id": "w1", "name": "write", "arguments": { "path": "src/health.ts", "content": "export const ok = true;\n" } }
+            ],
+            "usage": { "input_tokens": 1000, "output_tokens": 110, "cache_read_tokens": 200, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "<DONE reason=\"added health\" />",
+            "usage": { "input_tokens": 600, "output_tokens": 60, "cache_read_tokens": 200, "cache_write_tokens": 0 }
+          }
+        ],
+        "withCodeMap": [
+          {
+            "text": "sketch tree",
+            "tools": [
+              { "id": "cm1", "name": "code_map", "arguments": { "action": "sketch", "tokens": 512 } }
+            ],
+            "usage": { "input_tokens": 850, "output_tokens": 85, "cache_read_tokens": 0, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "write health",
+            "tools": [
+              { "id": "w1", "name": "write", "arguments": { "path": "src/health.ts", "content": "export const ok = true;\n" } }
+            ],
+            "usage": { "input_tokens": 900, "output_tokens": 95, "cache_read_tokens": 200, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "<DONE reason=\"added health\" />",
+            "usage": { "input_tokens": 550, "output_tokens": 60, "cache_read_tokens": 200, "cache_write_tokens": 0 }
+          }
+        ]
+      },
+      "expected": {
+        "files": {
+          "src/health.ts": "export const ok = true;\n"
+        },
+        "expectCodeMapUsed": true
+      }
+    },
+    {
+      "id": "impact-review-slice",
+      "kind": "revise",
+      "issue": 27803,
+      "goal": "Revise src/guard.ts so empty strings fail validation.",
+      "feedback": "Reject empty strings in isValid.",
+      "seed": {
+        "src/guard.ts": "export const isValid = (s: string) => s.length >= 0;\n"
+      },
+      "limits": {
+        "maxIterations": 6,
+        "deadlineMs": 30000
+      },
+      "codeMapConfig": {
+        "tokens": 400,
+        "timeoutMs": 5000,
+        "useDefaultIgnoreProfile": true
+      },
+      "profiles": {
+        "withoutCodeMap": [
+          {
+            "text": "check git diff",
+            "tools": [
+              { "id": "b1", "name": "bash", "arguments": { "command": "git status --short" } }
+            ],
+            "usage": { "input_tokens": 800, "output_tokens": 90, "cache_read_tokens": 0, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "read guard",
+            "tools": [
+              { "id": "r1", "name": "read", "arguments": { "path": "src/guard.ts" } }
+            ],
+            "usage": { "input_tokens": 1000, "output_tokens": 100, "cache_read_tokens": 150, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "update guard",
+            "tools": [
+              { "id": "e1", "name": "edit", "arguments": { "path": "src/guard.ts", "old_string": ">= 0", "new_string": "> 0" } }
+            ],
+            "usage": { "input_tokens": 950, "output_tokens": 95, "cache_read_tokens": 200, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "<DONE reason=\"updated guard\" />",
+            "usage": { "input_tokens": 550, "output_tokens": 60, "cache_read_tokens": 200, "cache_write_tokens": 0 }
+          }
+        ],
+        "withCodeMap": [
+          {
+            "text": "check impact against HEAD",
+            "tools": [
+              { "id": "cm1", "name": "code_map", "arguments": { "action": "impact", "base": "HEAD", "tokens": 400 } }
+            ],
+            "usage": { "input_tokens": 800, "output_tokens": 80, "cache_read_tokens": 0, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "update guard",
+            "tools": [
+              { "id": "e1", "name": "edit", "arguments": { "path": "src/guard.ts", "old_string": ">= 0", "new_string": "> 0" } }
+            ],
+            "usage": { "input_tokens": 850, "output_tokens": 85, "cache_read_tokens": 200, "cache_write_tokens": 0 }
+          },
+          {
+            "text": "<DONE reason=\"updated guard\" />",
+            "usage": { "input_tokens": 500, "output_tokens": 55, "cache_read_tokens": 200, "cache_write_tokens": 0 }
+          }
+        ]
+      },
+      "expected": {
+        "files": {
+          "src/guard.ts": "export const isValid = (s: string) => s.length > 0;\n"
+        },
+        "expectCodeMapUsed": true
+      }
+    }
+  ]
+}

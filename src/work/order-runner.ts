@@ -2,7 +2,7 @@
  * Pull-based work order execution runner for ANIMA (#917).
  *
  * Implements the agent order loop without in-place resumption or supervisor state machines:
- * 1. Pull and atomically claim the next open order (`queue.pullAndClaim(agent)`).
+ * 1. Pull and atomically claim the next open order of the worker's lane (`queue.pullAndClaim(agent, lane)`).
  * 2. Provision a lightweight shared-store worktree (`prepareOrderWorkspace`).
  * 3. Run one bounded session in that worktree.
  * 4. Apply deterministic host settlement:
@@ -14,11 +14,13 @@
  */
 
 import { rmSync } from "node:fs";
-import { DEFAULT_MAX_HANDOFF_DEPTH, type WorkOrder, type WorkOrderQueue } from "./order-queue";
+import { DEFAULT_MAX_HANDOFF_DEPTH, type WorkOrder, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
 import {
   cleanupFinishedOrderWorktrees,
   orderWorktreeRoot,
+  orderTreeContains,
   prepareOrderWorkspace,
+  saveOrderCommit,
   type CleanupWorktreesResult,
   type OrderWorkspace,
 } from "./order-workspace";
@@ -30,6 +32,10 @@ export interface OrderExecutionContext {
   feedback?: string;
   branch?: string;
   base?: string;
+  /** The pull request head read from GitHub for this order; the tree must contain it before a session runs. */
+  head?: string;
+  /** GitHub reported that the pull request conflicts with its base. */
+  conflicting?: boolean;
 }
 
 export type OrderSessionOutcome =
@@ -45,12 +51,18 @@ export interface OrderCheckpointResult {
 
 export type RunNextWorkOrderResult =
   | { status: "empty" }
+  /** Another process released or re-claimed the order while this one ran it, so nothing was settled here. */
+  | { status: "superseded"; order: WorkOrder }
   | { status: "completed"; order: WorkOrder; cleanup?: CleanupWorktreesResult }
   | { status: "handed-off"; previous: WorkOrder; next: WorkOrder; cleanup?: CleanupWorktreesResult }
   | { status: "dropped"; order: WorkOrder; reason: string; capReached?: boolean; cleanup?: CleanupWorktreesResult };
 
 export interface RunNextWorkOrderDeps {
   agent: string;
+  /** The lane this worker serves (#935). Defaults to `work`: a work worker is never handed a review order. */
+  lane?: WorkOrderLane;
+  /** Marks the claim as this lane process's, so a later process can tell it from a claim taken by hand. */
+  claimSource?: string;
   queue: WorkOrderQueue;
   workRootBase: string;
   resolveRepoSource: (repo: string) => string;
@@ -149,14 +161,36 @@ function runOrderCleanup(
  * Unfinished attempts never resume in place: they become fresh child orders carrying a handoff note.
  */
 export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextWorkOrderResult> {
-  const order = deps.queue.pullAndClaim(deps.agent);
+  const order = deps.queue.pullAndClaim(deps.agent, deps.lane ?? "work", deps.claimSource);
   if (!order) return { status: "empty" };
+
+  const takenOver = (): boolean =>
+    deps.claimSource !== undefined && deps.queue.claimSource(order.orderId) !== deps.claimSource;
+  const superseded = (): RunNextWorkOrderResult => {
+    deps.log?.("info", "work order claim taken over; nothing settled", { orderId: order.orderId, agent: deps.agent });
+    return { status: "superseded", order: deps.queue.get(order.orderId) ?? order };
+  };
+  const renew = (): void => {
+    try {
+      deps.queue.renewClaim(order.orderId, deps.agent, deps.claimSource);
+    } catch {
+      // Best-effort heartbeat; runner still settles cleanly if queue closed.
+    }
+  };
+  // Started before preparation: an unrenewed claim is taken for one whose process is gone.
+  const heartbeatMs = deps.claimHeartbeatMs === undefined ? 30_000 : deps.claimHeartbeatMs;
+  const heartbeatTimer = heartbeatMs > 0 ? setInterval(renew, heartbeatMs) : null;
+  const stopHeartbeat = (): void => {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+  };
 
   let workspace: OrderWorkspace | null = null;
   let context: OrderExecutionContext = {};
   try {
     context = deps.resolveContext ? await deps.resolveContext(order) : {};
     const branch = resolveOrderBranch(order, context.branch, deps.queue);
+    // Cloning blocks the event loop, so no timer fires while it runs.
+    renew();
     workspace = prepareOrderWorkspace({
       workRootBase: deps.workRootBase,
       orderId: order.orderId,
@@ -167,8 +201,15 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       resumeBranch: order.kind === "resolve-review",
       sharedNodeModulesDir: deps.sharedNodeModulesDir,
     });
-    deps.queue.renewClaim(order.orderId, deps.agent);
+    // A refresh from GitHub can fail without a trace, leaving the tree behind. Work on it would undo newer commits.
+    // The drop is a preparation failure, so it spends no resolve-review round and the next scan orders it again.
+    if (context.head && !orderTreeContains(workspace, context.head)) {
+      throw new Error(`pull request head ${context.head} is not in the work tree`);
+    }
+    renew();
   } catch (error) {
+    stopHeartbeat();
+    if (takenOver()) return superseded();
     const reason = error instanceof Error ? error.message : String(error);
     const dropped = deps.queue.drop(order.orderId, `dropped: workspace preparation failed: ${reason}`);
     const cleanup =
@@ -187,16 +228,6 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     };
   }
 
-  const heartbeatMs = deps.claimHeartbeatMs === undefined ? 30_000 : deps.claimHeartbeatMs;
-  const heartbeatTimer = heartbeatMs > 0
-    ? setInterval(() => {
-        try {
-          deps.queue.renewClaim(order.orderId, deps.agent);
-        } catch {
-          // Best-effort heartbeat; runner still settles cleanly if queue closed.
-        }
-      }, heartbeatMs)
-    : null;
   try {
     let outcome: OrderSessionOutcome;
     try {
@@ -223,6 +254,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         }
       }
       if (outcome.status === "done") {
+        if (takenOver()) return superseded();
         const doneRes = deps.queue.complete(order.orderId, deps.agent, { prNumber, prHead });
         const cleanup = deps.cleanupOnFinish !== false ? runOrderCleanup(deps, false) : undefined;
         if (!doneRes.ok) {
@@ -238,6 +270,8 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       }
     }
 
+    if (takenOver()) return superseded();
+
     if (outcome.status === "limit") {
       let checkpoint: OrderCheckpointResult = { committed: false };
       let checkpointError: string | undefined;
@@ -248,6 +282,14 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
           checkpointError = error instanceof Error ? error.message : String(error);
         }
       }
+      // The continuation order makes a repository of its own, so this one's commits have to reach the shared store.
+      const kept = saveOrderCommit({
+        sharedObjectStore: workspace.sharedObjectStore,
+        root: workspace.root,
+        home: workspace.home,
+        ref: `refs/heads/${workspace.branch}`,
+      });
+      if (!kept.ok) checkpointError = [checkpointError, `progress not kept: ${kept.err}`].filter(Boolean).join("; ");
       const reasonParts = [outcome.reason?.trim() || "session limit reached"];
       if (checkpointError) reasonParts.push(`checkpoint error: ${checkpointError}`);
       const note = buildOrderHandoffNote({
@@ -256,6 +298,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         headSha: checkpoint.sha,
         changedFiles: checkpoint.changedFiles,
       });
+      if (takenOver()) return superseded();
       const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
         maxDepth: deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH,
       });
@@ -299,6 +342,6 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       ...(cleanup ? { cleanup } : {}),
     };
   } finally {
-    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    stopHeartbeat();
   }
 }

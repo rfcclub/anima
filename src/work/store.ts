@@ -350,6 +350,19 @@ function toStop(r: Row): StopRecord {
 
 export type RereviewNoticeKind = "review" | "offer" | "owner";
 
+export interface PrReviewerRecord {
+  meshId: string;
+  replaced: boolean;
+  coveredHead: string | null;
+  offeredHead: string | null;
+  /** True while their change request on this pull request is unanswered by an approval, even if GitHub dismissed it. */
+  heldCr: boolean;
+  /** The head they were last asked about. */
+  askedHead: string | null;
+  /** When they were last seen busy elsewhere, which restarts the handover clock. */
+  waitingSince: number | null;
+}
+
 export interface RereviewJobRecord {
   jobId: string;
   repo: string;
@@ -376,6 +389,9 @@ function toOutbox(r: Row): OutboxEntry {
 }
 
 const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "revising"]);
+
+/** The tool names the store accepts from a provider: anything else is recorded as `unknown`. */
+const KNOWN_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "record_plan"]);
 
 /**
  * A block written when a work reached a lane limit; only such a block may be continued.
@@ -588,6 +604,33 @@ export class WorkStore {
       )
     `);
     this.db.run("CREATE INDEX IF NOT EXISTS idx_rereview_notices_head ON rereview_notices(repo, number, head)");
+    // Who a pull request outside the work loop was given to: they stay with it across heads.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS pr_reviewers (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        mesh_id TEXT NOT NULL,
+        assigned_at INTEGER NOT NULL,
+        replaced INTEGER NOT NULL DEFAULT 0,
+        covered_head TEXT,
+        offered_head TEXT,
+        PRIMARY KEY (repo, number, mesh_id)
+      )
+    `);
+    const reviewerColumns = (this.db.query("PRAGMA table_info(pr_reviewers)").all() as Array<{ name: string }>).map((c) => c.name);
+    for (const column of ["held_cr INTEGER NOT NULL DEFAULT 0", "asked_head TEXT", "waiting_since INTEGER"]) {
+      if (!reviewerColumns.includes(column.split(" ")[0]!)) this.db.run(`ALTER TABLE pr_reviewers ADD COLUMN ${column}`);
+    }
+    this.db.run("CREATE TABLE IF NOT EXISTS pr_review_queue (mesh_id TEXT PRIMARY KEY, position INTEGER NOT NULL)");
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS pr_review_heads (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        first_asked_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, number, head)
+      )
+    `);
     // A notice is recorded before it is sent (`delivered_at` null) and marked delivered only once the mesh took it,
     // so a send that failed is retried on a later tick instead of being lost (rfcclub/anima#730).
     const noticeColumns = (this.db.query("PRAGMA table_info(rereview_notices)").all() as Array<{ name: string }>).map((c) => c.name);
@@ -2115,8 +2158,7 @@ export class WorkStore {
     );
     if (step.kind === "tool") {
       // Never persist a provider-supplied tool name unless it is one of the host's known tools.
-      const tool = step.toolName === "bash" || step.toolName === "read" || step.toolName === "write" ||
-        step.toolName === "edit" || step.toolName === "publish" || step.toolName === "record_plan" ? step.toolName : "unknown";
+      const tool = step.toolName !== undefined && KNOWN_TOOLS.has(step.toolName) ? step.toolName : "unknown";
       this.db.transaction(() => {
         insert();
         this.writeEvent(step.workId, "tool-started", {
@@ -2128,6 +2170,22 @@ export class WorkStore {
       insert();
     }
     return stepId;
+  }
+
+  /**
+   * Records the result of one tool call (rfcclub/anima#883): its outcome and duration, never its arguments or output.
+   * A session whose calls keep returning nothing is then visible from the work store alone.
+   */
+  recordToolResult(input: {
+    workId: string; toolName: string; outcome: "ok" | "error" | "empty"; durationMs: number;
+    stepId?: string; conversationSessionId?: string; workSessionId?: string;
+  }): void {
+    const tool = KNOWN_TOOLS.has(input.toolName) ? input.toolName : "unknown";
+    this.writeEvent(input.workId, "tool-result", {
+      stepId: input.stepId ?? null, conversationSessionId: input.conversationSessionId ?? null,
+      workSessionId: input.workSessionId ?? null,
+      tool, outcome: input.outcome, durationMs: Math.max(0, Math.round(input.durationMs)),
+    });
   }
 
   /** `completed` closes the step for good; `unknown` keeps it open until `resolveSteps`. A finished step never reopens. */
@@ -2304,6 +2362,68 @@ export class WorkStore {
       [key, input.repo.toLowerCase(), input.number, input.head.toLowerCase(), input.login.toLowerCase(), input.kind, this.now()],
     );
     return r.changes > 0;
+  }
+
+  /** Everyone this pull request was ever given to, oldest first. */
+  prReviewers(repo: string, number: number): PrReviewerRecord[] {
+    const rows = this.db.query(
+      `SELECT mesh_id, replaced, covered_head, offered_head, held_cr, asked_head, waiting_since
+         FROM pr_reviewers WHERE repo = ? AND number = ? ORDER BY assigned_at, rowid`,
+    ).all(repo.toLowerCase(), number) as Array<{
+      mesh_id: string; replaced: number; covered_head: string | null; offered_head: string | null;
+      held_cr: number; asked_head: string | null; waiting_since: number | null;
+    }>;
+    return rows.map((row) => ({
+      meshId: row.mesh_id, replaced: row.replaced === 1, coveredHead: row.covered_head, offeredHead: row.offered_head,
+      heldCr: row.held_cr === 1, askedHead: row.asked_head, waitingSince: row.waiting_since,
+    }));
+  }
+
+  addPrReviewer(repo: string, number: number, meshId: string, offeredHead: string | null = null): void {
+    this.db.run(
+      "INSERT OR IGNORE INTO pr_reviewers (repo, number, mesh_id, assigned_at, offered_head) VALUES (?, ?, ?, ?, ?)",
+      [repo.toLowerCase(), number, meshId, this.now(), offeredHead],
+    );
+  }
+
+  /** Someone else was asked in this reviewer's place for this head; `replaced` also drops them from later heads. */
+  coverPrReviewer(repo: string, number: number, meshId: string, head: string, replaced: boolean): void {
+    this.db.run(
+      "UPDATE pr_reviewers SET covered_head = ?, replaced = MAX(replaced, ?) WHERE repo = ? AND number = ? AND mesh_id = ?",
+      [head, replaced ? 1 : 0, repo.toLowerCase(), number, meshId],
+    );
+  }
+
+  /** What the queue learns about one reviewer of one pull request; an omitted field is left as it was. */
+  markPrReviewer(repo: string, number: number, meshId: string, mark: { heldCr?: boolean; askedHead?: string; waitingSince?: number }): void {
+    this.db.run(
+      `UPDATE pr_reviewers SET held_cr = COALESCE(?, held_cr), asked_head = COALESCE(?, asked_head),
+         waiting_since = COALESCE(?, waiting_since) WHERE repo = ? AND number = ? AND mesh_id = ?`,
+      [mark.heldCr === undefined ? null : mark.heldCr ? 1 : 0, mark.askedHead ?? null, mark.waitingSince ?? null,
+        repo.toLowerCase(), number, meshId],
+    );
+  }
+
+  reviewQueue(): Record<string, number> {
+    const rows = this.db.query("SELECT mesh_id, position FROM pr_review_queue").all() as Array<{ mesh_id: string; position: number }>;
+    return Object.fromEntries(rows.map((row) => [row.mesh_id, row.position]));
+  }
+
+  moveReviewerToBack(meshId: string): void {
+    this.db.run(
+      `INSERT INTO pr_review_queue (mesh_id, position) VALUES (?, (SELECT COALESCE(MAX(position), 0) + 1 FROM pr_review_queue))
+         ON CONFLICT(mesh_id) DO UPDATE SET position = excluded.position`,
+      [meshId],
+    );
+  }
+
+  /** When this head was first put to a reviewer; records it on the first call. */
+  prHeadFirstAsked(repo: string, number: number, head: string): number {
+    const key = [repo.toLowerCase(), number, head.toLowerCase()];
+    this.db.run("INSERT OR IGNORE INTO pr_review_heads (repo, number, head, first_asked_at) VALUES (?, ?, ?, ?)", [...key, this.now()]);
+    const row = this.db.query("SELECT first_asked_at FROM pr_review_heads WHERE repo = ? AND number = ? AND head = ?")
+      .get(...key) as { first_asked_at: number };
+    return row.first_asked_at;
   }
 
   /** True once the mesh took this notice, so it is never sent again. */

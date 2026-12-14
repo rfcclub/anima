@@ -5,15 +5,20 @@
  * read adapters), bounded handoff prompt formatting, and non-overlapping worker ticks.
  */
 
+import { dirname } from "node:path";
 import type { WorkOrder, WorkOrderQueue } from "./order-queue";
+import { createWorkOpaqueId } from "./store";
 import {
   runNextWorkOrder,
   type OrderCheckpointResult,
   type OrderExecutionContext,
   type RunNextWorkOrderDeps,
 } from "./order-runner";
+import type { LaneProvider } from "./lane-providers";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
 import type { OrderWorkspace } from "./order-workspace";
+import { defaultDenyReadRoots, WORK_COMMIT_IDENTITY } from "./sandbox";
+import { treeGit } from "./workspace";
 import { HANDOFF_MAX_CHARS } from "./work-order";
 
 /** Default worker polling cadence (30 seconds) when `work.orderMode === "active"`. */
@@ -25,32 +30,14 @@ export type OrderGitRunner = (
   args: string[],
 ) => { ok: boolean; out: string; err: string };
 
-const NEUTRAL_GIT = [
-  "-c", "core.hooksPath=/dev/null",
-  "-c", "core.fsmonitor=false",
-  "-c", "protocol.ext.allow=never",
-];
-
+/**
+ * The order's tree and its Git configuration belong to the author, so the host runs git there only inside the same
+ * write sandbox as the author's tools (see `treeGit`). The commit identity is the work lane's.
+ */
 function defaultGitRunner(cwd: string, home: string, args: string[]): { ok: boolean; out: string; err: string } {
-  const proc = Bun.spawnSync(["git", ...NEUTRAL_GIT, ...args], {
-    cwd,
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      HOME: home,
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_AUTHOR_NAME: "ANIMA Host Checkpoint",
-      GIT_AUTHOR_EMAIL: "host@anima.local",
-      GIT_COMMITTER_NAME: "ANIMA Host Checkpoint",
-      GIT_COMMITTER_EMAIL: "host@anima.local",
-    },
-  });
-  return {
-    ok: proc.exitCode === 0,
-    out: proc.stdout.toString().trim(),
-    err: proc.stderr.toString().trim(),
-  };
+  return treeGit(dirname(cwd), home, [
+    "-c", `user.name=${WORK_COMMIT_IDENTITY.name}`, "-c", `user.email=${WORK_COMMIT_IDENTITY.email}`, ...args,
+  ], defaultDenyReadRoots());
 }
 
 /**
@@ -150,6 +137,15 @@ export function createOrderDoneVerifier(deps: {
       if (order.prHead && fb.headSha.toLowerCase() === order.prHead.toLowerCase()) {
         return { ok: false, reason: `PR #${order.prNumber} head unchanged (${fb.headSha}); push a new commit` };
       }
+      if (fb.unresolvedComments > 0) {
+        return {
+          ok: false,
+          reason: `PR #${order.prNumber} still has ${fb.unresolvedComments} unresolved review thread(s); reply to each one and resolve it`,
+        };
+      }
+      if (fb.conflicting === true) {
+        return { ok: false, reason: `PR #${order.prNumber} still conflicts with its base; merge or rebase the base and push` };
+      }
       return { ok: true, prNumber: order.prNumber, prHead: fb.headSha };
     }
 
@@ -182,8 +178,14 @@ export function buildPullOrderPrompt(
   if (order.kind === "resolve-review") {
     // The order exists because the pull request cannot merge as it stands: answering a review is only one cause.
     lines.push(
-      "Goal: leave this pull request mergeable. Fix and resolve every unresolved review thread, and if it conflicts with the base branch, rebase or merge the base and resolve the conflict. Push the result as a new head.",
+      "Goal: leave this pull request mergeable. Fix every unresolved review thread, push, then list them with publish review_threads, reply to each with review_reply and close it with review_resolve. If it conflicts with the base branch, merge the base into it and resolve the conflict (do not rebase: a force push is refused). Push the result as a new head.",
     );
+    if (context.conflicting) {
+      const base = context.base ?? "master";
+      lines.push(
+        `This pull request currently conflicts with ${base}. \`origin/${base}\` in this tree was refreshed for this order: run \`git merge origin/${base}\`, resolve every conflict, commit and push. The order is not done while the conflict remains.`,
+      );
+    }
   }
   if (order.handoffNote && order.handoffNote.length <= HANDOFF_MAX_CHARS) {
     const safe = JSON.stringify({ text: order.handoffNote, trust: "untrusted" })
@@ -202,63 +204,120 @@ export interface StartWorkOrderWorkerTickOptions {
   baseBranch?: string;
   maxHandoffDepth?: number;
   intervalMs?: number;
+  /**
+   * How many agents may run an order at the same time (#935). Default 1, the old sequential behavior; a value
+   * below 1 or not a number is treated as 1. An agent never runs two orders at once.
+   */
+  concurrency?: number;
+  /**
+   * Provider slots (#969). When given, `concurrency` is ignored: the lane runs at most the sum of the slots, each
+   * running order holds one and its session is told which, so no provider gets more orders than it has slots.
+   * Entries are filled in the order listed.
+   */
+  lanes?: readonly LaneProvider[];
+  /** How long a claim of another lane process may go unrenewed before it is taken back. Default 90 s (three heartbeats). */
+  orphanClaimMs?: number;
   runOnStart?: boolean;
   resolveContext?: RunNextWorkOrderDeps["resolveContext"];
-  runSession: RunNextWorkOrderDeps["runSession"];
+  runSession: (input: Parameters<RunNextWorkOrderDeps["runSession"]>[0] & { lane?: LaneProvider }) => ReturnType<RunNextWorkOrderDeps["runSession"]>;
   verifyDone?: RunNextWorkOrderDeps["verifyDone"];
   checkpointCommit?: RunNextWorkOrderDeps["checkpointCommit"];
   log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
 
 /**
- * Starts a non-overlapping worker poll loop for configured author agents and returns
- * an async stop function awaiting any in-flight tick.
+ * Starts the worker poll loop for the configured author agents and returns an async stop function that waits for
+ * every order still running. Up to `concurrency` agents run an order at the same time, each agent at most one; a slot
+ * freed by a finished order is refilled at once instead of waiting for the next interval (#935). With the default
+ * concurrency of 1 the loop is sequential, as before.
  */
 export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOptions): () => Promise<void> {
   const intervalMs = Math.max(100, options.intervalMs ?? ORDER_WORKER_TICK_MS);
-  const agents = options.agents.map((a) => a.trim()).filter(Boolean);
-  let inFlight: Promise<void> | null = null;
+  const agents = [...new Set(options.agents.map((a) => a.trim()).filter(Boolean))];
+  const requested = Math.floor(Number(options.concurrency ?? 1));
+  const lanes = options.lanes?.length ? options.lanes : undefined;
+  const concurrency = lanes
+    ? lanes.reduce((sum, lane) => sum + lane.slots, 0)
+    : Number.isFinite(requested) && requested >= 1 ? requested : 1;
+  const busy = lanes?.map(() => 0) ?? [];
+  const running = new Map<string, Promise<void>>();
+  const laneId = createWorkOpaqueId("lane_");
   let stopped = false;
+  let cursor = 0;
 
-  const runOnce = (): Promise<void> => {
-    if (inFlight || stopped || agents.length === 0) return inFlight ?? Promise.resolve();
-    const task = (async () => {
+  // `tried` holds the agents that had nothing to pull in this pass, so the slot goes to the next one at once instead
+  // of waiting a tick for each; the pass ends when every agent has been asked.
+  const startAgent = (agent: string, tried: Set<string>): void => {
+    // There is always a free entry here: an order only starts while fewer orders run than there are slots.
+    const slot = lanes ? lanes.findIndex((lane, i) => busy[i]! < lane.slots) : -1;
+    const lane = lanes?.[slot];
+    if (lane) busy[slot]! += 1;
+    const run = (async (): Promise<boolean> => {
       try {
-        for (const agent of agents) {
-          if (stopped) break;
-          await runNextWorkOrder({
-            agent,
-            queue: options.queue,
-            workRootBase: options.workRootBase,
-            resolveRepoSource: options.resolveRepoSource,
-            ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
-            ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
-            ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
-            runSession: options.runSession,
-            ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
-            ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
-            ...(options.log ? { log: options.log } : {}),
-          });
-        }
+        const res = await runNextWorkOrder({
+          agent,
+          claimSource: laneId,
+          queue: options.queue,
+          workRootBase: options.workRootBase,
+          resolveRepoSource: options.resolveRepoSource,
+          ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
+          ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
+          ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
+          runSession: (input) => options.runSession({ ...input, ...(lane ? { lane } : {}) }),
+          ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
+          ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
+          ...(options.log ? { log: options.log } : {}),
+        });
+        return res.status !== "empty";
       } catch (error) {
         if (!stopped) {
           options.log?.("error", "work order worker tick failed", {
+            agent,
             error: error instanceof Error ? error.message : String(error),
           });
         }
-      } finally {
-        inFlight = null;
+        return true;
       }
-    })();
-    inFlight = task;
-    return task;
+    })().then((didWork) => {
+      running.delete(agent);
+      if (lane) busy[slot]! -= 1;
+      if (stopped) return;
+      // An agent that found nothing is not asked again in this pass, so the queue is never polled in a tight loop.
+      if (didWork) fill();
+      else fill(tried.add(agent));
+    });
+    running.set(agent, run);
   };
 
-  if (options.runOnStart) void runOnce();
-  const timer = setInterval(() => { void runOnce(); }, intervalMs);
+  const fill = (tried: Set<string> = new Set()): void => {
+    if (stopped || agents.length === 0) return;
+    const first = cursor;
+    cursor = (cursor + 1) % agents.length;
+    for (let i = 0; i < agents.length && running.size < concurrency; i++) {
+      const agent = agents[(first + i) % agents.length]!;
+      if (!running.has(agent) && !tried.has(agent)) startAgent(agent, tried);
+    }
+  };
+
+  // A restart leaves the previous process's claims "claimed" with nobody running them; take them back each pass.
+  const releaseOrphans = (): void => {
+    try {
+      const count = options.queue.releaseOrphanedLaneClaims(laneId, options.orphanClaimMs ?? 90_000);
+      if (count > 0) options.log?.("info", "work order claims of an earlier lane process released", { count });
+    } catch (error) {
+      options.log?.("error", "work order orphaned claim release failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+  const pass = (): void => {
+    releaseOrphans();
+    fill();
+  };
+
+  if (options.runOnStart) pass();
+  const timer = setInterval(pass, intervalMs);
   return async () => {
     stopped = true;
     clearInterval(timer);
-    if (inFlight) await inFlight;
+    while (running.size > 0) await Promise.all([...running.values()]);
   };
 }
