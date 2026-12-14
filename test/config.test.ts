@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { ConfigValidationError, loadRoomConfig } from "../src/config/types";
 
 const validConfig = `
@@ -13,7 +15,6 @@ policy:
   readOnlyRoots: ["/home/user/work/anima/rooms/cleo/mount"]
 session:
   defaultMode: edit
-  idleTimeoutMs: 300000
   maxTokens: 4096
 boot:
   gene: SOUL.md
@@ -40,6 +41,20 @@ test("loadRoomConfig should parse custom compact threshold", () => {
   const config = loadRoomConfig(validConfig.replace("maxTokens: 4096", "maxTokens: 4096\n  compactThreshold: 30000"));
 
   expect(config.session.compactThreshold).toBe(30000);
+});
+
+test("loadRoomConfig should parse the talk rotation limits", () => {
+  const config = loadRoomConfig(validConfig.replace("maxTokens: 4096", "maxTokens: 4096\n  talkRotateAgeMs: 3600000\n  talkRotateTurns: 40"));
+
+  expect(config.session.talkRotateAgeMs).toBe(3600000);
+  expect(config.session.talkRotateTurns).toBe(40);
+});
+
+test("loadRoomConfig leaves the talk rotation limits unset so defaults apply", () => {
+  const config = loadRoomConfig(validConfig);
+
+  expect(config.session.talkRotateAgeMs).toBeUndefined();
+  expect(config.session.talkRotateTurns).toBeUndefined();
 });
 
 test("loadRoomConfig should parse MCP servers", () => {
@@ -76,7 +91,6 @@ policy:
   readOnlyRoots: ["/home/user/work/anima/rooms/cleo/mount"]
 session:
   defaultMode: edit
-  idleTimeoutMs: 300000
   maxTokens: 4096
 boot:
   additional: ["banter.md"]
@@ -191,4 +205,27 @@ memory:
 `;
   expect(() => loadRoomConfig(yamlText)).toThrow(ConfigValidationError);
   expect(() => loadRoomConfig(yamlText)).toThrow("memory.dedicatedStore.dbPath");
+});
+
+// ── dead idle-timeout config (#752) ──────────────────────────────────────
+
+test("session.idleTimeoutMs is not a config key, because no idle timer exists", () => {
+  const config = loadRoomConfig(validConfig);
+
+  expect("idleTimeoutMs" in config.session).toBe(false);
+});
+
+test("session idle timeout is not presented as a feature in the docs", () => {
+  const docs = [
+    "README.md",
+    "docs/ROOM_CONFIG.md",
+    "docs/INTERFACES.md",
+    "docs/DEVELOPER_GUIDE.md",
+    "docs-site/agents/config.md",
+  ];
+  const mentions = docs.filter((path) =>
+    readFileSync(resolve(import.meta.dir, "..", path), "utf8").includes("idleTimeoutMs"),
+  );
+
+  expect(mentions).toEqual([]);
 });

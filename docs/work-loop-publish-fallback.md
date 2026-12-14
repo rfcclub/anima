@@ -20,8 +20,19 @@ The fallback then publishes only if every one of these holds:
   ahead of the base ref;
 - for a **revise**: the branch has a head different from the reviewed head (`work.prHead`).
 
-If any check fails, nothing is published and the skip reason is logged. An existing pull request is left to the
-normal flow, which collects the evidence, instead of a second one being created.
+A dirty tree is normally declined: uncommitted work is not the host's to guess at. If any check fails, nothing is
+published and the skip reason is logged. An existing pull request is left to the normal flow, which collects the
+evidence, instead of a second one being created.
+
+Two stops are the exception to the clean-tree check, because they would otherwise end with the edits stranded in
+the work tree and nothing pushed:
+
+- a **start-work** at a limit stop that ends the work (`deadline` or `max_reached` with a spent agent budget);
+- a **revise** that stopped `done` (rfcclub/anima#841). Its edits are uncommitted, so the pull request head is still
+  the reviewed commit; handing them to the host publish commits and pushes them onto the open pull request, so the
+  round does not finish as done with the review unanswered. When the host publish is not configured or refuses, the
+  work blocks with `dirty tree at done` rather than the misleading `no verified pull request`; the round then counts
+  as a stalled one, as any round without a new head does.
 
 ## What it does
 

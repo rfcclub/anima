@@ -35,7 +35,7 @@ export interface HostPublishDeps {
 
 export interface HostPublishInput {
   work: WorkRecord;
-  stopCause: "deadline" | "max_reached";
+  stopCause: "deadline" | "max_reached" | "done";
   issue: { title: string; body: string };
   /**
    * A start-work commits on the recorded base and opens the draft pull request; a revise commits on the recorded pull
@@ -184,9 +184,7 @@ export function createHostPublish(deps: HostPublishDeps): (input: HostPublishInp
           workId: work.workId,
           stopCause: input.stopCause,
           execMsUsed: work.execMsUsed,
-          workWallMs: work.caps.workWallMs,
           sessionsUsed: work.sessionsUsed,
-          maxSessions: work.caps.maxSessions,
           testCommand,
         };
       },

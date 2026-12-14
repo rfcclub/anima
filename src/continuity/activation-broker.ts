@@ -16,13 +16,18 @@ export interface ActivationBrokerOptions {
   store?: ActivationStore;
   budget?: ActivationBudget;
   executor?: ActivationExecutor;
+  /**
+   * How many mesh sessions may run at once across the colony; one agent never runs two. A backlog then drains at
+   * this pace instead of starting all at once. Absent means no limit.
+   */
+  meshConcurrency?: number;
 }
 
 export interface ActivationCandidateSource {
   candidates(agentId?: string): readonly ActivationCandidate[];
 }
 
-export type ClaimedActivation = { ok: true; candidate: ActivationCandidate; leaseId: string; grant: BudgetGrant } | { ok: false; reason: "empty" | "already-leased" | "agent-budget" | "colony-budget" | "not-configured" };
+export type ClaimedActivation = { ok: true; candidate: ActivationCandidate; leaseId: string; grant: BudgetGrant } | { ok: false; reason: "empty" | "busy" | "already-leased" | "agent-budget" | "colony-budget" | "not-configured" };
 export type ActivationRun = (claim: Extract<ClaimedActivation, { ok: true }>) => Promise<string>;
 
 /** Provider-free due queue; lease/budget execution is added by the composition root. */
@@ -31,6 +36,8 @@ export class ActivationBroker {
   private readonly suppressionExpiry = new Map<string, number>();
   private readonly pendingWakes = new Set<string>();
   private readonly serviceCount = new Map<string, number>();
+  /** Mesh sessions in progress in this process: lease ID to agent. */
+  private readonly running = new Map<string, string>();
   private armedAt: number | null = null;
 
   constructor(private readonly options: ActivationBrokerOptions) {}
@@ -149,6 +156,7 @@ export class ActivationBroker {
     const store = this.options.store;
     const budget = this.options.budget;
     if (!store || !budget) return { ok: false, reason: "not-configured" };
+    if (this.blocked(candidate)) return { ok: false, reason: "busy" };
     const quietUntil = this.options.quietUntil?.(now);
     if (quietUntil && quietUntil > now && candidate.urgency < (this.options.criticalUrgency ?? 8)) {
       this.candidates.set(candidate.key!, { ...candidate, dueAt: quietUntil });
@@ -194,6 +202,11 @@ export class ActivationBroker {
       this.options.store?.releaseLease(claimed.leaseId, now);
       return { ok: false, reason: "not-configured" };
     }
+    // Recorded before the first await, so the next claim already sees this session.
+    if (claimed.candidate.executor === "mesh-session") {
+      this.running.set(claimed.leaseId, claimed.candidate.agentId);
+      this.drive();
+    }
     let result: ExecutionResult;
     try {
       result = await this.options.executor.execute({
@@ -205,6 +218,8 @@ export class ActivationBroker {
       // A throwing run must not strand its lease until the expiry sweep.
       this.options.store?.releaseLease(claimed.leaseId, now);
       throw error;
+    } finally {
+      if (this.running.delete(claimed.leaseId)) this.drive();
     }
     if (result.ok) {
       this.options.store?.completeLease(claimed.leaseId, now);
@@ -224,7 +239,7 @@ export class ActivationBroker {
 
   /** Priority bands lead; least-served agent wins deterministically inside a band. */
   private nextEligible(now: number): ActivationCandidate | undefined {
-    const due = [...this.candidates.values()].filter((candidate) => candidate.dueAt <= now);
+    const due = [...this.candidates.values()].filter((candidate) => candidate.dueAt <= now && !this.blocked(candidate));
     if (due.length === 0) return undefined;
     const highestUrgency = Math.max(...due.map((candidate) => candidate.urgency));
     const band = due.filter((candidate) => candidate.urgency === highestUrgency);
@@ -242,8 +257,27 @@ export class ActivationBroker {
     return stored;
   }
 
+  private blocked(candidate: ActivationCandidate): boolean {
+    const limit = this.options.meshConcurrency;
+    if (limit === undefined || candidate.executor !== "mesh-session") return false;
+    return this.running.size >= limit || [...this.running.values()].includes(candidate.agentId);
+  }
+
+  /**
+   * Arms the timer again for whatever can start now. Without it a timer that already fired is not re-armed while
+   * the earliest due time stays the same, and the queue stands still.
+   */
+  private drive(): void {
+    if (this.options.meshConcurrency === undefined) return;
+    this.armedAt = null;
+    this.rearm();
+  }
+
   private rearm(): void {
-    const next = this.nextDueAt();
+    const next = this.options.meshConcurrency === undefined
+      ? this.nextDueAt()
+      : [...this.candidates.values()].filter((candidate) => !this.blocked(candidate))
+        .reduce<number | null>((min, candidate) => (min === null || candidate.dueAt < min ? candidate.dueAt : min), null);
     if (next === this.armedAt) return;
     this.armedAt = next;
     this.options.armTimer(next);
