@@ -8,6 +8,7 @@ import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../too
 import { createReviewerImpact, reviewPoster, reviewTreePreparer } from "./review-tree";
 import { formatReviewHead, REVIEW_HEAD_ENV } from "../tools/review-head";
 import { reviewStdoutText } from "./review-text";
+import { reviewerMarker } from "./pr-review-team";
 import { reviewVerdictRetainer } from "./verdict-retain";
 
 /**
@@ -180,6 +181,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
         }),
       } : {}),
       postReview: reviewPoster(),
+      ...(config.work ? { markReviewed: reviewerMarker(config.work.reviewers, spawnGh()) } : {}),
       // A landed review's verdict also reaches her own Hindsight bank and the colony bank (#664), gated per agent
       // on `memory.hindsightBank`: a room that did not opt in makes no network call.
       retainReviewVerdict: reviewVerdictRetainer(roomsDir, { log: (level, msg, fields) => log(level === "info" ? "info" : "error", msg, fields) }),
