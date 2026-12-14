@@ -677,7 +677,9 @@ async function handleAnimaMemoryTool(
       // A filter that cannot be honoured narrows nothing: reject it instead of
       // dropping the invalid values (an empty filter array would match everything).
       let scopes: MemoryScope[] | undefined;
-      if (args.scopes !== undefined) {
+      // An explicit null is a provider's way of saying "not supplied"; treat it
+      // like an omitted filter rather than rejecting it as a malformed array.
+      if (args.scopes != null) {
         if (!Array.isArray(args.scopes)) {
           return JSON.stringify({ status: "error", message: "scopes must be an array of memory scopes" });
         }

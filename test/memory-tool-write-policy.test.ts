@@ -89,6 +89,13 @@ describe("anima_recall scope filtering", () => {
     expect(recalled).toHaveLength(0);
   });
 
+  test("an explicitly null scope filter is treated as omitted", async () => {
+    const { store, recalled } = rawStore();
+    JSON.parse(await call("anima_recall", { query: "deploy", scopes: null }, store));
+    expect(recalled).toHaveLength(1);
+    expect(recalled[0]?.scopes).toBeUndefined();
+  });
+
   test("an omitted scope filter queries without scopes", async () => {
     const { store, recalled } = rawStore();
     JSON.parse(await call("anima_recall", { query: "deploy" }, store));
