@@ -2002,8 +2002,11 @@ export class Reconciler {
     if (!recovery) return false;
     if (events.some((event) => event.kind === "session-reserved" && event.seq > recovery.seq)) return false;
     const head = work.prHead?.toLowerCase();
-    const dispatched = events.filter((event) => event.kind === "revise-dispatched" &&
-      ((event.detail as { head?: unknown } | null)?.head ?? "").toLowerCase() === head).at(-1);
+    const dispatched = events.filter((event) => {
+      if (event.kind !== "revise-dispatched") return false;
+      const detail = event.detail as { head?: unknown } | null;
+      return typeof detail?.head === "string" && detail.head.toLowerCase() === head;
+    }).at(-1);
     return !dispatched || dispatched.seq < recovery.seq;
   }
 
@@ -2054,8 +2057,11 @@ export class Reconciler {
       return null;
     }
     const last = store.listEvents(work.workId)
-      .filter((event) => event.kind === "revise-dispatched" &&
-        ((event.detail as { head?: unknown } | null)?.head ?? "").toLowerCase() === head)
+      .filter((event) => {
+        if (event.kind !== "revise-dispatched") return false;
+        const detail = event.detail as { head?: unknown } | null;
+        return typeof detail?.head === "string" && detail.head.toLowerCase() === head;
+      })
       .at(-1);
     if (!last) return null;
     const detail = last.detail as { jobId?: unknown; outboxKey?: unknown } | null;
