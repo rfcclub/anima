@@ -17,7 +17,7 @@ No key, base URL or account is read from this value: it names providers already 
 
 ## Success Criteria
 - A provider never has more running orders than its slots.
-- Unset: behaviour is unchanged. A value that cannot be read is refused as a whole, logged, and behaviour is unchanged.
+- Unset: behaviour is unchanged. A value that cannot be read, or that names a provider the host does not have, is refused as a whole, logged, and behaviour is unchanged.
 
 ## Non-goals
 The work-consumer lane (issue #740). Changing the configured fallback: a fallback call is not counted against any slot.

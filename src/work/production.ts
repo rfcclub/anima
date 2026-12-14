@@ -55,7 +55,7 @@ import { readRecoveryTreeGit, readTreeGit } from "./workspace";
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
 import { createWorkProvider } from "./provider-fallback";
-import { LANE_PROVIDERS_ENV, parseLaneProviders } from "./lane-providers";
+import { LANE_PROVIDERS_ENV, parseLaneProviders, unknownLaneProvider } from "./lane-providers";
 import type { BudgetEvidence, StopRecord, WorkRecord } from "./store";
 
 export interface ProductionWorkInput {
@@ -452,7 +452,12 @@ export async function createProductionOrderWorker(input: {
   if (parsedLanes && "error" in parsedLanes) {
     log("error", "order lane providers ignored; using the work config provider", { env: LANE_PROVIDERS_ENV, error: parsedLanes.error });
   }
-  const lanes = parsedLanes && "lanes" in parsedLanes ? parsedLanes.lanes : undefined;
+  let lanes = parsedLanes && "lanes" in parsedLanes ? parsedLanes.lanes : undefined;
+  const unknown = lanes ? await unknownLaneProvider(lanes, (cfg) => createProviderForType(cfg as never)) : null;
+  if (unknown) {
+    log("error", "order lane providers ignored; using the work config provider", { env: LANE_PROVIDERS_ENV, error: `unknown provider "${unknown}"` });
+    lanes = undefined;
+  }
   if (lanes) log("info", "order lane providers", { slots: lanes.map((l) => `${l.provider}/${l.model}=${l.slots}`).join(",") });
   const readOrderFeedback = reviewFeedback(workGithub, config, undefined, actors);
   log("info", "order lane agents", { agents: agents.join(",") });

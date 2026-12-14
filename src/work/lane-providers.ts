@@ -37,3 +37,18 @@ export function parseLaneProviders(raw: string | undefined): { lanes: LaneProvid
   if (total > MAX_LANE_SLOTS) return { error: `${total} slots in all; the limit is ${MAX_LANE_SLOTS}` };
   return { lanes };
 }
+
+/** The first provider the host cannot create, or null. A typo would otherwise fail every order given that slot. */
+export async function unknownLaneProvider(
+  lanes: readonly LaneProvider[],
+  create: (config: { type: string; model: string }) => Promise<unknown>,
+): Promise<string | null> {
+  for (const lane of lanes) {
+    try {
+      await create({ type: lane.provider, model: lane.model });
+    } catch {
+      return lane.provider;
+    }
+  }
+  return null;
+}

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseLaneProviders } from "../../src/work/lane-providers";
+import { parseLaneProviders, unknownLaneProvider } from "../../src/work/lane-providers";
 
 describe("parseLaneProviders", () => {
   test("unset or blank means no lane providers", () => {
@@ -22,4 +22,20 @@ describe("parseLaneProviders", () => {
       expect(parseLaneProviders(raw)).toEqual({ error: expect.any(String) });
     },
   );
+});
+
+describe("unknownLaneProvider", () => {
+  const lanes = [{ provider: "provider-a", model: "m1", slots: 1 }, { provider: "typo", model: "m2", slots: 1 }];
+  const create = async ({ type }: { type: string; model: string }) => {
+    if (type !== "provider-a") throw new Error("unsupported provider type: " + type);
+    return {};
+  };
+
+  test("names the first provider the host cannot create", async () => {
+    expect(await unknownLaneProvider(lanes, create)).toBe("typo");
+  });
+
+  test("is null when every provider can be created", async () => {
+    expect(await unknownLaneProvider(lanes.slice(0, 1), create)).toBeNull();
+  });
 });
