@@ -7,10 +7,13 @@ The order lane kept falling back to the second model and nobody could say why.
 A fallback is logged with its error code only. An overload, a concurrency limit and an outage all read SERVER_ERROR.
 
 ## Change
-The three fallback log lines carry what the provider said: one line, at most 300 characters, endpoints and secrets removed. The order lane line also names the provider.
+What the provider said is written to its own file, provider-errors.log: one line, at most 300 characters, endpoints and secrets removed. The file is capped at 1 MB and keeps one previous file, so at most 2 MB are on disk. The server log keeps its short line, and the order lane line now names the provider.
+
+## Constraints
+Logging must not add to disk wear or fail a turn.
 
 ## Success Criteria
-After a fallback the server log shows the provider's message.
+After a fallback provider-errors.log shows the provider's message and never holds more than 2 MB.
 
 ## Non-goals
 No change to when a fallback happens.
