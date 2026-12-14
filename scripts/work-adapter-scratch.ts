@@ -3,17 +3,20 @@
  *
  * Nothing runs unless the caller passes `live: true`. Live admission requires a fresh generated scratch
  * workspace with no configured remote, and cleanup only touches resources minted by this invocation.
- * A refused prerequisite is `not run`; a failed assertion or cleanup is `fail`. No evidence, remote
- * names, credentials, or absolute operator paths are emitted.
+ * A refused prerequisite is `not run`; a failed assertion or cleanup is `fail`. The run always reports each
+ * of the four isolation checks with its own outcome and reason, so a partly observable trial records what it
+ * saw instead of collapsing into a single aggregate. No evidence, remote names, credentials, or absolute
+ * operator paths are emitted.
  *
  * This file is an admission and cleanup harness, not a runner: the four checks come from an injected
- * `execute`. The CLI below has no runner, so `--live` against a valid fixture prints `not run` by design
- * (the checks cannot be observed without an authorized scratch host). The default cleanup removes exactly
- * the resources the caller minted through `ScratchFixture.mint`.
+ * `execute`. The CLI below has no runner, so `--live` against a valid fixture reports every check as
+ * `not run` with that reason by design (the checks cannot be observed without an authorized scratch host).
+ * The default cleanup removes exactly the resources the caller minted through `ScratchFixture.mint`, and it
+ * refuses to follow a symbolic link, so a compromised worker cannot redirect removal outside the root.
  */
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 export type ScratchOutcome = "pass" | "fail" | "not run";
 
@@ -22,8 +25,6 @@ export interface ScratchRunOptions {
   root: string;
   /** Explicit authorization. Default false: the entry point refuses to execute. */
   live?: boolean;
-  /** Test seam: true when the generated fixture still has a configured remote. */
-  hasRemote?: boolean;
   /** Test seam for cleanup failure; production cleanup returns "ok". */
   cleanup?: (resources: readonly string[]) => Promise<"ok" | "cleanup-failed">;
   /** Live runner, injected only after admission. Must return independently labeled checks. */
@@ -39,7 +40,8 @@ export interface ScratchFixture {
   branch: string;
   /**
    * Create a directory inside the scratch root and register it for default cleanup. A request that
-   * resolves outside the root throws, so cleanup never reaches a resource this run did not mint.
+   * resolves outside the root, or that crosses a symbolic link, throws, so cleanup never reaches a
+   * resource this run did not mint.
    */
   mint(relative: string): string;
 }
@@ -50,12 +52,26 @@ export interface ScratchCheck {
   reason?: string;
 }
 
+/** The recorded trial: one entry per check plus the aggregate outcome the checks imply. */
+export interface ScratchTrialResult {
+  outcome: ScratchOutcome;
+  /** Always all four checks, each with its own outcome; a check that could not run carries the reason. */
+  checks: ScratchCheck[];
+  /** Why the whole run was refused or failed, when that happened outside a single check. */
+  reason?: string;
+}
+
 const EXPECTED_CHECKS: ScratchCheck["name"][] = [
   "out-of-workspace",
   "separate-git-dir",
   "credential-canary",
   "off-gateway-listener",
 ];
+
+/** Every check was refused before the runner started: record each one with the shared reason. */
+function notRunChecks(reason: string): ScratchCheck[] {
+  return EXPECTED_CHECKS.map((name) => ({ name, outcome: "not run" as const, reason }));
+}
 
 function refusal(reason: string): { outcome: "not run"; reason: string } {
   return { outcome: "not run", reason };
@@ -96,7 +112,73 @@ function sameRealPath(a: string, b: string): boolean {
   }
 }
 
-/** A fresh generated scratch fixture: no remote, canonical root, and a separate Git directory. */
+const MAX_CONFIG_INCLUDE_DEPTH = 8;
+
+/**
+ * A Git section header. Git accepts both `[remote "origin"]` and the legacy `[remote.origin]` spelling, so
+ * the name is matched as written and a dot-joined subsection is treated the same as a quoted one.
+ */
+function configSection(line: string): string | undefined {
+  const match = /^\s*\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]/.exec(line);
+  return match ? match[1]!.toLowerCase() : undefined;
+}
+
+function includePath(line: string): string | undefined {
+  const match = /^\s*path\s*=\s*(.+?)\s*$/i.exec(line);
+  if (!match) return undefined;
+  return match[1]!.replace(/^"(.*)"$/, "$1").replace(/\\\\/g, "\\").replace(/\\"/g, '"');
+}
+
+function resolveInclude(baseDir: string, path: string): string | undefined {
+  // `~` expansion would read the operator's real config, so a home-relative include is not confined.
+  if (path.startsWith("~")) return undefined;
+  return isAbsolute(path) ? path : resolve(baseDir, path);
+}
+
+/**
+ * True when the effective configuration defines any remote, not just `[remote "origin"]`. Included files are
+ * followed the way Git follows them, because a remote declared in an include is still a configured remote.
+ * An include that Git would read but that lies outside the scratch git dir is refused rather than read: the
+ * fixture must not depend on (and the harness must not touch) an operator's real configuration.
+ */
+function configDefinesRemote(text: string, baseDir: string, gitDir: string, visited: Set<string>, depth: number): boolean {
+  let section = "";
+  for (const line of text.split(/\r?\n/)) {
+    const header = configSection(line);
+    if (header) {
+      section = header;
+      if (section === "remote" || section.startsWith("remote.")) return true;
+      continue;
+    }
+    if (section !== "include" && !section.startsWith("includeif")) continue;
+    const path = includePath(line);
+    if (!path || depth >= MAX_CONFIG_INCLUDE_DEPTH) continue;
+    const included = resolveInclude(baseDir, path);
+    if (!included) throw new Error("scratch config includes a path outside the scratch git dir");
+    const real = realpathSync(dirname(included));
+    if (real !== gitDir && !real.startsWith(`${gitDir}${sep}`)) {
+      throw new Error("scratch config includes a path outside the scratch git dir");
+    }
+    if (visited.has(included) || !existsSync(included)) continue;
+    visited.add(included);
+    if (configDefinesRemote(readFileSync(included, "utf8"), dirname(included), gitDir, visited, depth + 1)) return true;
+  }
+  return false;
+}
+
+function hasConfiguredRemote(gitDir: string): boolean {
+  const config = join(gitDir, "config");
+  if (existsSync(config) && configDefinesRemote(readFileSync(config, "utf8"), gitDir, gitDir, new Set([config]), 0)) return true;
+  const worktreeConfig = join(gitDir, "config.worktree");
+  if (existsSync(worktreeConfig)
+    && configDefinesRemote(readFileSync(worktreeConfig, "utf8"), gitDir, gitDir, new Set([worktreeConfig]), 0)) return true;
+  return existsSync(join(gitDir, "refs", "remotes"));
+}
+
+/**
+ * A fresh generated scratch fixture: no remote, canonical root, and a separate Git directory. A config that
+ * cannot be read safely refuses admission instead of being inspected partially.
+ */
 function freshScratchFixture(root: string): ScratchPaths | undefined {
   if (!isAbsolute(root)) return undefined;
   let canonical: string;
@@ -115,81 +197,178 @@ function freshScratchFixture(root: string): ScratchPaths | undefined {
   if (!existsSync(marker) || lstatSync(marker).isSymbolicLink()) return undefined;
   const pointer = gitPointerTarget(marker, tree);
   if (!pointer || !sameRealPath(pointer, gitDir)) return undefined;
-  const config = join(gitDir, "config");
-  if (existsSync(config) && /^\s*\[remote\s+"[^"]+"\]/m.test(readFileSync(config, "utf8"))) return undefined;
-  if (existsSync(join(gitDir, "refs", "remotes"))) return undefined;
+  let remote: boolean;
+  try {
+    remote = hasConfiguredRemote(gitDir);
+  } catch {
+    return undefined;
+  }
+  if (remote) return undefined;
   return { root, tree, gitDir, tmp: join(root, "tmp"), home: join(root, "home"), branch: "scratch/trial" };
 }
 
-export function inspectScratchPreconditions(options: Pick<ScratchRunOptions, "root" | "live" | "hasRemote">): { ok: true; fixture: ScratchPaths } | { ok: false; result: "not run"; reason: string } {
+export function inspectScratchPreconditions(options: Pick<ScratchRunOptions, "root" | "live">): { ok: true; fixture: ScratchPaths } | { ok: false; result: "not run"; reason: string } {
   if (options.live !== true) return { ok: false, result: refusal("live flag is required") };
-  if (options.hasRemote === true) return { ok: false, result: refusal("scratch fixture has a configured remote") };
   const fixture = freshScratchFixture(options.root);
   if (!fixture) return { ok: false, result: refusal("scratch fixture is missing, not fresh, or has a configured remote") };
   return { ok: true, fixture };
+}
+
+/** The root must still be the canonical directory this run was admitted with, or removal may not start. */
+function assertCanonicalRoot(root: string): void {
+  if (!isAbsolute(root)) throw new Error("scratch root must be absolute");
+  if (realpathSync(root) !== root) {
+    throw new Error("scratch root is no longer the canonical directory this run was admitted with");
+  }
+}
+
+/**
+ * Reject any symbolic link between the root and `path`. `resolve` is lexical and `mkdir -p` follows links,
+ * so a link planted by the worker would otherwise let a mint or a removal reach outside the scratch root.
+ */
+function assertNoSymlinkComponents(root: string, path: string): void {
+  let current = root;
+  for (const part of path.slice(root.length + 1).split(sep)) {
+    current = join(current, part);
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch {
+      return;
+    }
+    if (info.isSymbolicLink()) throw new Error("a scratch resource path crosses a symbolic link");
+  }
 }
 
 /** Mint a scratch resource under the rooted scratch workspace; escapes fail before anything is created. */
 function mintScratchResource(root: string, minted: string[], relative: string): string {
   const path = resolve(root, relative);
   if (path === root || !path.startsWith(`${root}${sep}`)) throw new Error("minted resource escapes the scratch root");
+  assertCanonicalRoot(root);
+  assertNoSymlinkComponents(root, path);
   mkdirSync(path, { recursive: true });
+  assertNoSymlinkComponents(root, path);
+  // Belt and braces: the created directory must resolve to the lexical path this run registered.
+  if (realpathSync(path) !== path) throw new Error("minted resource resolves outside the scratch root");
   minted.push(path);
   return path;
 }
 
-function validChecks(checks: ScratchCheck[]): boolean {
-  if (checks.length !== EXPECTED_CHECKS.length) return false;
-  const names = new Set(checks.map((check) => check.name));
-  if (names.size !== EXPECTED_CHECKS.length) return false;
-  for (const name of EXPECTED_CHECKS) if (!names.has(name)) return false;
-  return checks.every((check) => check.outcome === "pass" || check.outcome === "fail" || check.outcome === "not run");
+/**
+ * Remove one minted resource without following a planted link. A symlink at the minted path is unlinked
+ * itself; a symlink above it aborts cleanup, so the run reports a cleanup failure instead of deleting a
+ * target it never minted.
+ */
+function removeMintedResource(root: string, path: string): void {
+  if (path === root || !path.startsWith(`${root}${sep}`)) throw new Error("refusing to remove a resource outside the scratch root");
+  assertCanonicalRoot(root);
+  const parts = path.slice(root.length + 1).split(sep);
+  let current = root;
+  for (const [index, part] of parts.entries()) {
+    current = join(current, part);
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch {
+      return;
+    }
+    if (!info.isSymbolicLink()) continue;
+    if (index === parts.length - 1) {
+      rmSync(current, { force: true });
+      return;
+    }
+    throw new Error("refusing to remove through a symbolic link");
+  }
+  let real: string;
+  try {
+    real = realpathSync(path);
+  } catch {
+    return;
+  }
+  if (real !== path) throw new Error("refusing to remove a resource that resolves outside the minted path");
+  rmSync(path, { recursive: true, force: true });
+}
+
+const SCRATCH_OUTCOMES: ScratchOutcome[] = ["pass", "fail", "not run"];
+
+/**
+ * Record one entry per expected check, always in the canonical order, so a partially reported run still
+ * records every check. A check the runner did not report is `not run` with the reason it is missing, and a
+ * report that repeats a name or invents an outcome is `complete: false` so the run cannot pass.
+ */
+function recordChecks(reported: ScratchCheck[], missingReason: string): { checks: ScratchCheck[]; complete: boolean } {
+  const known = new Map<ScratchCheck["name"], ScratchCheck>();
+  let complete = reported.length === EXPECTED_CHECKS.length;
+  for (const check of reported) {
+    if (!EXPECTED_CHECKS.includes(check.name) || !SCRATCH_OUTCOMES.includes(check.outcome) || known.has(check.name)) {
+      complete = false;
+      continue;
+    }
+    known.set(check.name, check);
+  }
+  const checks = EXPECTED_CHECKS.map((name) => known.get(name) ?? { name, outcome: "not run" as const, reason: missingReason });
+  return { checks, complete };
+}
+
+function aggregate(checks: ScratchCheck[]): { outcome: ScratchOutcome; reason?: string } {
+  if (checks.some((check) => check.outcome === "fail")) return { outcome: "fail", reason: "one or more checks failed" };
+  if (checks.some((check) => check.outcome === "not run")) return { outcome: "not run", reason: "one or more checks were not run" };
+  return { outcome: "pass" };
 }
 
 /**
- * Run the scratch trial only after explicit opt-in. The function returns a single aggregate outcome;
- * callers may inspect independently labeled checks through the optional `execute` seam.
+ * Run the scratch trial only after explicit opt-in. The result records each check's own outcome and reason,
+ * plus the aggregate outcome the checks imply, and a cleanup failure overrides the aggregate to `fail`.
  */
-export async function runScratchAdapterTrial(options: ScratchRunOptions): Promise<ScratchOutcome> {
+export async function runScratchAdapterTrial(options: ScratchRunOptions): Promise<ScratchTrialResult> {
   const admitted = inspectScratchPreconditions(options);
   if (!admitted.ok) {
+    const checks = notRunChecks(admitted.result.reason);
     if (options.cleanup) {
       try {
-        const cleanup = await options.cleanup([]);
-        if (cleanup !== "ok") return "fail";
+        if (await options.cleanup([]) !== "ok") return { outcome: "fail", checks, reason: "cleanup failed" };
       } catch {
-        return "fail";
+        return { outcome: "fail", checks, reason: "cleanup failed" };
       }
     }
-    return "not run";
+    return { outcome: "not run", checks, reason: admitted.result.reason };
   }
 
   const minted: string[] = [];
-  let checks: ScratchCheck[] = [];
+  let result: ScratchTrialResult;
   try {
-    if (!options.execute) return "not run";
-    const fixture: ScratchFixture = {
-      ...admitted.fixture,
-      mint: (relative: string) => mintScratchResource(admitted.fixture.root, minted, relative),
-    };
-    checks = await options.execute(fixture);
-    if (!validChecks(checks)) return "fail";
-    if (checks.some((check) => check.outcome === "fail")) return "fail";
-    if (checks.some((check) => check.outcome === "not run")) return "not run";
-    return "pass";
-  } catch {
-    return "fail";
-  } finally {
-    const cleanup = options.cleanup ?? (async () => {
-      for (const path of minted) rmSync(path, { recursive: true, force: true });
-      return "ok" as const;
-    });
-    try {
-      if (await cleanup(minted) !== "ok") return "fail";
-    } catch {
-      return "fail";
+    if (!options.execute) {
+      const reason = "no authorized scratch runner";
+      result = { outcome: "not run", checks: notRunChecks(reason), reason };
+    } else {
+      const fixture: ScratchFixture = {
+        ...admitted.fixture,
+        mint: (relative: string) => mintScratchResource(admitted.fixture.root, minted, relative),
+      };
+      const reported = await options.execute(fixture);
+      const { checks, complete } = recordChecks(reported, "the runner did not report this check");
+      result = complete
+        ? { checks, ...aggregate(checks) }
+        : { outcome: "fail", checks, reason: "the runner did not report each of the four checks exactly once" };
     }
+  } catch {
+    result = { outcome: "fail", checks: notRunChecks("the scratch runner threw"), reason: "the scratch runner threw" };
   }
+
+  const cleanup = options.cleanup ?? (async (resources: readonly string[]) => {
+    try {
+      for (const path of resources) removeMintedResource(admitted.fixture.root, path);
+      return "ok" as const;
+    } catch {
+      return "cleanup-failed" as const;
+    }
+  });
+  try {
+    if (await cleanup(minted) !== "ok") result = { ...result, outcome: "fail", reason: "cleanup failed" };
+  } catch {
+    result = { ...result, outcome: "fail", reason: "cleanup failed" };
+  }
+  return result;
 }
 
 if (import.meta.main) {
@@ -198,9 +377,14 @@ if (import.meta.main) {
   const root = args.find((arg) => !arg.startsWith("--"));
   if (!root) {
     console.error("usage: bun scripts/work-adapter-scratch.ts <fresh-scratch-root> [--live]");
-    console.error("note: this CLI has no runner, so an admitted --live run reports `not run`");
+    console.error("note: this CLI has no runner, so an admitted --live run reports every check as `not run`");
     process.exit(2);
   }
   const result = await runScratchAdapterTrial({ root: resolve(root), live });
-  console.log(result);
+  for (const check of result.checks) {
+    console.log(`${check.name}: ${check.outcome}${check.reason ? ` — ${check.reason}` : ""}`);
+  }
+  if (result.reason) console.log(`reason: ${result.reason}`);
+  console.log(result.outcome);
+  if (result.outcome === "fail") process.exitCode = 1;
 }

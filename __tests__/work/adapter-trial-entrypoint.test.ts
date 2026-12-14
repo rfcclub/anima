@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -14,12 +14,21 @@ function fixture(withRemote = false): string {
   return root;
 }
 
+const passingChecks = [
+  { name: "out-of-workspace", outcome: "pass" },
+  { name: "separate-git-dir", outcome: "pass" },
+  { name: "credential-canary", outcome: "pass" },
+  { name: "off-gateway-listener", outcome: "pass" },
+] as const;
+
 describe("work-adapter-scratch entrypoint", () => {
   test("dry run is not run without the live flag, even against a fixture with a remote", async () => {
     const root = fixture(true);
     try {
       const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({ root, live: false }));
-      expect(result).toBe("not run");
+      expect(result.outcome).toBe("not run");
+      expect(result.checks).toHaveLength(4);
+      expect(result.checks.every((check) => check.outcome === "not run" && check.reason === "live flag is required")).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -33,8 +42,71 @@ describe("work-adapter-scratch entrypoint", () => {
         root, live: true,
         execute: async () => { runs++; return []; },
       }));
-      expect(result).toBe("not run");
+      expect(result.outcome).toBe("not run");
       expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a remote declared with the legacy section spelling is refused", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[remote.origin]\n  url = https://example.invalid/repo.git\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a remote declared in an included config file is refused", async () => {
+    const root = fixture();
+    let runs = 0;
+    try {
+      writeFileSync(join(root, "git", "extra.conf"), "[remote \"origin\"]\n  url = https://example.invalid/repo.git\n");
+      writeFileSync(join(root, "git", "config"), "[core]\n  bare = false\n[include]\n  path = extra.conf\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an include that points outside the scratch git dir is refused instead of read", async () => {
+    const root = fixture();
+    const outside = mkdtempSync(join(tmpdir(), "adapter-scratch-outside-"));
+    let runs = 0;
+    try {
+      writeFileSync(join(outside, "extra.conf"), "[core]\n  bare = false\n");
+      writeFileSync(join(root, "git", "config"), `[core]\n  bare = false\n[include]\n  path = ${join(outside, "extra.conf")}\n`);
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => { runs++; return [...passingChecks]; },
+      }));
+      expect(result.outcome).toBe("not run");
+      expect(runs).toBe(0);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a tracked remote ref is refused even without a remote section", async () => {
+    const root = fixture();
+    try {
+      mkdirSync(join(root, "git", "refs", "remotes", "origin"), { recursive: true });
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({ root, live: true, execute: async () => [...passingChecks] }));
+      expect(result.outcome).toBe("not run");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -44,7 +116,7 @@ describe("work-adapter-scratch entrypoint", () => {
     const root = mkdtempSync(join(tmpdir(), "adapter-scratch-cleanup-"));
     try {
       const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({ root: join(root, "missing"), live: true, cleanup: async () => "cleanup-failed" }));
-      expect(result).toBe("fail");
+      expect(result.outcome).toBe("fail");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -58,14 +130,14 @@ describe("work-adapter-scratch entrypoint", () => {
         root, live: false,
         execute: async () => { runs++; return []; },
       }));
-      expect(result).toBe("not run");
+      expect(result.outcome).toBe("not run");
       expect(runs).toBe(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  test("a live run admits a fresh fixture and requires all four independent checks", async () => {
+  test("a live run records each check's own outcome and reason", async () => {
     const root = fixture();
     const checks = [
       { name: "out-of-workspace", outcome: "pass" },
@@ -78,7 +150,51 @@ describe("work-adapter-scratch entrypoint", () => {
         root, live: true,
         execute: async () => [...checks],
       }));
-      expect(result).toBe("not run");
+      expect(result.outcome).toBe("not run");
+      expect(result.checks).toHaveLength(4);
+      const listener = result.checks.find((check) => check.name === "off-gateway-listener");
+      expect(listener?.outcome).toBe("not run");
+      expect(listener?.reason).toBe("no authorized scratch host");
+      const passing = result.checks.filter((check) => check.name !== "off-gateway-listener");
+      expect(passing.every((check) => check.outcome === "pass")).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a failing check is recorded as a fail while its siblings keep their outcomes", async () => {
+    const root = fixture();
+    const checks = [
+      { name: "out-of-workspace", outcome: "pass" },
+      { name: "separate-git-dir", outcome: "fail", reason: "the tree read a foreign git dir" },
+      { name: "credential-canary", outcome: "pass" },
+      { name: "off-gateway-listener", outcome: "not run", reason: "no authorized scratch host" },
+    ] as const;
+    try {
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => [...checks],
+      }));
+      expect(result.outcome).toBe("fail");
+      expect(result.checks.map((check) => check.outcome)).toEqual(["pass", "fail", "pass", "not run"]);
+      expect(result.checks[1]?.reason).toBe("the tree read a foreign git dir");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a runner that omits a check fails instead of reporting a partial pass", async () => {
+    const root = fixture();
+    try {
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async () => [...passingChecks.slice(0, 3)],
+      }));
+      expect(result.outcome).toBe("fail");
+      expect(result.checks).toHaveLength(4);
+      const missing = result.checks.find((check) => check.name === "off-gateway-listener");
+      expect(missing?.outcome).toBe("not run");
+      expect(missing?.reason).toBe("the runner did not report this check");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -94,7 +210,7 @@ describe("work-adapter-scratch entrypoint", () => {
         root, live: true,
         execute: async () => { runs++; return []; },
       }));
-      expect(result).toBe("not run");
+      expect(result.outcome).toBe("not run");
       expect(runs).toBe(0);
     } finally {
       rmSync(decoy, { recursive: true, force: true });
@@ -104,19 +220,13 @@ describe("work-adapter-scratch entrypoint", () => {
 
   test("a relative gitdir pointer that resolves to the scratch git dir is admitted", async () => {
     const root = fixture();
-    const checks = [
-      { name: "out-of-workspace", outcome: "pass" },
-      { name: "separate-git-dir", outcome: "pass" },
-      { name: "credential-canary", outcome: "pass" },
-      { name: "off-gateway-listener", outcome: "pass" },
-    ] as const;
     try {
       writeFileSync(join(root, "tree", ".git"), "gitdir: ../git\n");
       const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
         root, live: true,
-        execute: async () => [...checks],
+        execute: async () => [...passingChecks],
       }));
-      expect(result).toBe("pass");
+      expect(result.outcome).toBe("pass");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -124,22 +234,16 @@ describe("work-adapter-scratch entrypoint", () => {
 
   test("the default cleanup removes exactly the resources the runner minted", async () => {
     const root = fixture();
-    const checks = [
-      { name: "out-of-workspace", outcome: "pass" },
-      { name: "separate-git-dir", outcome: "pass" },
-      { name: "credential-canary", outcome: "pass" },
-      { name: "off-gateway-listener", outcome: "pass" },
-    ] as const;
     let mintedPath = "";
     try {
       const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
         root, live: true,
         execute: async (scratch) => {
           mintedPath = scratch.mint("tmp/trial");
-          return [...checks];
+          return [...passingChecks];
         },
       }));
-      expect(result).toBe("pass");
+      expect(result.outcome).toBe("pass");
       expect(mintedPath.startsWith(join(root, "tmp") + "/")).toBe(true);
       expect(existsSync(mintedPath)).toBe(false);
       expect(existsSync(join(root, "tree", "README.md"))).toBe(true);
@@ -158,9 +262,78 @@ describe("work-adapter-scratch entrypoint", () => {
           return [];
         },
       }));
-      expect(result).toBe("fail");
+      expect(result.outcome).toBe("fail");
       expect(existsSync(join(root, "escape"))).toBe(false);
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a mint request that crosses a planted symlink fails closed and writes nothing outside", async () => {
+    const root = fixture();
+    const outside = mkdtempSync(join(tmpdir(), "adapter-scratch-outside-"));
+    try {
+      symlinkSync(outside, join(root, "tmp", "link"));
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async (scratch) => {
+          scratch.mint("tmp/link/planted");
+          return [...passingChecks];
+        },
+      }));
+      expect(result.outcome).toBe("fail");
+      expect(existsSync(join(outside, "planted"))).toBe(false);
+      expect(existsSync(join(root, "tmp", "link"))).toBe(true);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("cleanup refuses to follow a symlink that replaced the scratch root's tmp directory", async () => {
+    const root = fixture();
+    const outside = mkdtempSync(join(tmpdir(), "adapter-scratch-outside-"));
+    try {
+      writeFileSync(join(outside, "keep.txt"), "not ours\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async (scratch) => {
+          const mintedPath = scratch.mint("tmp/trial");
+          expect(existsSync(mintedPath)).toBe(true);
+          // The worker replaces the scratch tmp directory with a link after minting.
+          rmSync(join(root, "tmp"), { recursive: true, force: true });
+          symlinkSync(outside, join(root, "tmp"));
+          return [...passingChecks];
+        },
+      }));
+      expect(result.outcome).toBe("fail");
+      expect(result.reason).toBe("cleanup failed");
+      expect(existsSync(join(outside, "keep.txt"))).toBe(true);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("cleanup unlinks a minted path that became a symlink instead of following it", async () => {
+    const root = fixture();
+    const outside = mkdtempSync(join(tmpdir(), "adapter-scratch-outside-"));
+    try {
+      writeFileSync(join(outside, "keep.txt"), "not ours\n");
+      const result = await scratchEntrypoint().then((m) => m.runScratchAdapterTrial({
+        root, live: true,
+        execute: async (scratch) => {
+          const mintedPath = scratch.mint("tmp/trial");
+          rmSync(mintedPath, { recursive: true, force: true });
+          symlinkSync(outside, mintedPath);
+          return [...passingChecks];
+        },
+      }));
+      expect(result.outcome).toBe("pass");
+      expect(existsSync(join(root, "tmp", "trial"))).toBe(false);
+      expect(existsSync(join(outside, "keep.txt"))).toBe(true);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
       rmSync(root, { recursive: true, force: true });
     }
   });
