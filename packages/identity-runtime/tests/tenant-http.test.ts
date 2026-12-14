@@ -219,6 +219,89 @@ describe("tenant identity runtime HTTP", () => {
     runtime.close();
   });
 
+  test("direct-recall rejects an unreal calendar day instead of dropping the filter", async () => {
+    root = mkdtempSync(join(tmpdir(), "tenant-http-"));
+    const policyCalls: Array<{ query: string; filters?: unknown }> = [];
+    const runtime = new TenantIdentityRuntime({
+      dbPath: join(root, "runtime.db"),
+      tenants: new Map([
+        ["bruno", {
+          continuity: continuity("bruno"),
+          recallPolicy: { recall: async (query, filters) => { policyCalls.push({ query, filters }); return []; } },
+        }],
+      ]),
+      now: () => 100,
+    });
+    server = startTenantIdentityRuntimeHttp(runtime, "127.0.0.1", 0);
+    const base = "http://" + server.hostname + ":" + server.port;
+    const bruno = await joinTenant(base, "bruno");
+    const call = (since: string) => fetch(base + "/identity-runtime/continuity/direct-recall", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        leaseId: bruno.leaseId,
+        clientId: "cli",
+        sessionToken: bruno.sessionToken,
+        stateHash: bruno.stateHash,
+        query: "lantern protocol",
+        since,
+      }),
+    });
+
+    for (const unreal of ["2026-13-01", "2026-02-30", "yesterday"]) {
+      const response = await call(unreal);
+      expect(response.status).toBe(400);
+      expect(JSON.stringify(await response.json())).toContain("calendar day");
+    }
+    // Never reaches the reader with the predicate dropped.
+    expect(policyCalls).toEqual([]);
+
+    const real = await call("2026-01-01");
+    expect(real.status).toBe(200);
+    expect(policyCalls).toEqual([{ query: "lantern protocol", filters: { since: "2026-01-01" } }]);
+    runtime.close();
+  });
+
+  test("direct-recall answers 400, never 500, for a blank or over-long kind", async () => {
+    root = mkdtempSync(join(tmpdir(), "tenant-http-"));
+    const policyCalls: Array<{ query: string; filters?: unknown }> = [];
+    const runtime = new TenantIdentityRuntime({
+      dbPath: join(root, "runtime.db"),
+      tenants: new Map([
+        ["bruno", {
+          continuity: continuity("bruno"),
+          recallPolicy: { recall: async (query, filters) => { policyCalls.push({ query, filters }); return []; } },
+        }],
+      ]),
+      now: () => 100,
+    });
+    server = startTenantIdentityRuntimeHttp(runtime, "127.0.0.1", 0);
+    const base = "http://" + server.hostname + ":" + server.port;
+    const bruno = await joinTenant(base, "bruno");
+    const call = (kind: unknown) => fetch(base + "/identity-runtime/continuity/direct-recall", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        leaseId: bruno.leaseId,
+        clientId: "cli",
+        sessionToken: bruno.sessionToken,
+        stateHash: bruno.stateHash,
+        query: "lantern protocol",
+        kind,
+      }),
+    });
+
+    for (const kind of ["   ", "notes".repeat(64), 42]) {
+      const response = await call(kind);
+      expect(response.status).toBe(400);
+      const body = await response.json() as { error: string };
+      expect(body.error === "kind must be a non-empty string" || body.error === "kind is too long").toBe(true);
+    }
+    // A rejected filter never reaches the reader.
+    expect(policyCalls).toEqual([]);
+    runtime.close();
+  });
+
   test("optional UUID bearer admission rejects before any tenant compiler runs", async () => {
     root = mkdtempSync(join(tmpdir(), "tenant-http-"));
     const eli = continuity("eli");

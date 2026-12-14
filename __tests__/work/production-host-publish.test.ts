@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { authorSubstrateView, buildHostPublish, hostBaseSha } from "../../src/work/production";
+import { authorSubstrateView, buildHostCheckpoint, buildHostPublish, hostBaseSha } from "../../src/work/production";
 import { MappedFilesystemAdapter } from "../../src/substrate/mapped-filesystem-adapter";
 import { DefaultSubstrateViewLayer } from "../../src/substrate/default-view-layer";
 import type { Publisher } from "../../src/work/publish";
@@ -18,6 +18,12 @@ describe("buildHostPublish", () => {
 
   test("is a function when work.hostPublish is true", () => {
     expect(typeof buildHostPublish({ hostPublish: true }, publisher)).toBe("function");
+  });
+});
+
+describe("buildHostCheckpoint", () => {
+  test("is bound whether or not work.hostPublish is on: a limit stop checkpoints even with the host publish off", () => {
+    expect(typeof buildHostCheckpoint()).toBe("function");
   });
 });
 

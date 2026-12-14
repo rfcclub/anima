@@ -1,0 +1,9 @@
+scenarios:
+  - scenario: bounded-reservation-lookup-large-input
+    test: __tests__/substrate/default-prompt-assembler.test.ts
+    assertion: 'reservationIndex > finding the reserved candidates reads each block a bounded number of times'
+    status: passing
+  - scenario: bounded-reservation-lookup-same-result-as-a-direct-scan
+    test: __tests__/substrate/default-prompt-assembler.test.ts
+    assertion: 'reservationIndex > returns the same cheapest fitting cost as a direct scan'
+    status: passing
