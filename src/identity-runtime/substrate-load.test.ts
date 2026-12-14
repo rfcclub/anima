@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mappedSubstrateLoader, type SubstrateLoaderPort } from "./substrate-load";
 
+/** Every scope the fixture map declares, for tests that are not about authorization. */
+const ALL_SCOPES = ["identity_core", "current_state", "relationship"];
+
 let roots: string[] = [];
 
 afterEach(() => {
@@ -29,6 +32,15 @@ function makeSubstrate(): { root: string; outside: string; loader: SubstrateLoad
   // Declared by the map, but resolves outside the substrate root: must be refused.
   rmSync(join(root, "0_SOUL", "escape.md"));
   symlinkSync(outside, join(root, "0_SOUL", "escape.md"));
+  // Declared by the identity_core glob, but its target is undeclared: the
+  // symlink must not make an undeclared file readable.
+  symlinkSync("../secret.md", join(root, "0_SOUL", "private-link.md"));
+  // Declared by current_state, but the target is declared only by
+  // identity_core: a symlink must not cross the scope boundary either.
+  symlinkSync("../0_SOUL/axioms.md", join(root, "state", "axioms-link.md"));
+  // A dangling symlink must not be listed, and its failure must not carry a
+  // host path back to the client.
+  symlinkSync("missing-target.md", join(root, "state", "dangling.md"));
 
   const map = {
     version: 1,
@@ -61,7 +73,7 @@ describe("substrate virtual mapping", () => {
   test("lists only files the substrate map declares, as agent-relative virtual ids", async () => {
     const { root, loader } = makeSubstrate();
 
-    const mapping = await loader.mapping();
+    const mapping = await loader.mapping(ALL_SCOPES);
 
     expect(mapping.map((entry) => entry.id)).toEqual([
       "bruno/0_SOUL/axioms.md",
@@ -73,14 +85,33 @@ describe("substrate virtual mapping", () => {
     // Neither the declared-but-escaping symlink nor an undeclared file is part of the mapping.
     expect(mapping.map((entry) => entry.id)).not.toContain("bruno/0_SOUL/escape.md");
     expect(mapping.map((entry) => entry.id)).not.toContain("bruno/secret.md");
+    expect(mapping.map((entry) => entry.id)).not.toContain("bruno/0_SOUL/private-link.md");
+    expect(mapping.map((entry) => entry.id)).not.toContain("bruno/state/axioms-link.md");
+    expect(mapping.map((entry) => entry.id)).not.toContain("bruno/state/dangling.md");
     // The mapping never carries a real path, not even the substrate root.
     expect(JSON.stringify(mapping)).not.toContain(root);
+  });
+
+  test("lists nothing and grants nothing without an explicit scope grant", async () => {
+    const { loader } = makeSubstrate();
+
+    await expect(loader.mapping([])).resolves.toEqual([]);
+    await expect(loader.load("bruno/1_EGO/self.md", [])).rejects.toThrow(/not granted/);
+  });
+
+  test("lists and loads only the scopes granted to the caller", async () => {
+    const { loader } = makeSubstrate();
+
+    const mapping = await loader.mapping(["current_state"]);
+
+    expect(mapping.map((entry) => entry.id)).toEqual(["bruno/state/operational.md"]);
+    await expect(loader.load("bruno/0_SOUL/axioms.md", ["current_state"])).rejects.toThrow(/not granted/);
   });
 
   test("loads a declared file by its virtual id", async () => {
     const { loader } = makeSubstrate();
 
-    await expect(loader.load("bruno/1_EGO/self.md")).resolves.toMatchObject({
+    await expect(loader.load("bruno/1_EGO/self.md", ALL_SCOPES)).resolves.toMatchObject({
       id: "bruno/1_EGO/self.md",
       content: "# Self\n\nI am a fixture.\n",
     });
@@ -91,27 +122,50 @@ describe("substrate load containment", () => {
   test("refuses a traversal virtual id", async () => {
     const { loader } = makeSubstrate();
 
-    await expect(loader.load("bruno/0_SOUL/../../outside.md")).rejects.toThrow(/not declared/);
-    await expect(loader.load("../outside.md")).rejects.toThrow(/not declared/);
-    await expect(loader.load("bruno/../../../etc/passwd")).rejects.toThrow(/not declared/);
+    await expect(loader.load("bruno/0_SOUL/../../outside.md", ALL_SCOPES)).rejects.toThrow(/not declared/);
+    await expect(loader.load("../outside.md", ALL_SCOPES)).rejects.toThrow(/not declared/);
+    await expect(loader.load("bruno/../../../etc/passwd", ALL_SCOPES)).rejects.toThrow(/not declared/);
   });
 
   test("refuses a declared path that is a symlink out of the substrate root", async () => {
     const { loader } = makeSubstrate();
 
-    await expect(loader.load("bruno/0_SOUL/escape.md")).rejects.toThrow(/substrate root/);
+    await expect(loader.load("bruno/0_SOUL/escape.md", ALL_SCOPES)).rejects.toThrow(/substrate root/);
   });
 
   test("refuses a file the map does not declare", async () => {
     const { loader } = makeSubstrate();
 
-    await expect(loader.load("bruno/secret.md")).rejects.toThrow(/not declared/);
-    await expect(loader.load("bruno/0_SOUL/missing.md")).rejects.toThrow(/not declared/);
+    await expect(loader.load("bruno/secret.md", ALL_SCOPES)).rejects.toThrow(/not declared/);
+    await expect(loader.load("bruno/0_SOUL/missing.md", ALL_SCOPES)).rejects.toThrow(/not declared/);
+  });
+
+  test("refuses a declared symlink whose target is not itself declared", async () => {
+    const { loader } = makeSubstrate();
+
+    await expect(loader.load("bruno/0_SOUL/private-link.md", ALL_SCOPES))
+      .rejects.toThrow(/^substrate file is not declared: bruno\/0_SOUL\/private-link\.md$/);
+  });
+
+  test("refuses a declared symlink whose target is declared only in another scope", async () => {
+    const { loader } = makeSubstrate();
+
+    await expect(loader.load("bruno/state/axioms-link.md", ALL_SCOPES))
+      .rejects.toThrow(/^substrate file is not declared: bruno\/state\/axioms-link\.md$/);
+  });
+
+  test("does not list a dangling symlink or leak its host path", async () => {
+    const { loader } = makeSubstrate();
+
+    const mapping = await loader.mapping(ALL_SCOPES);
+    expect(mapping.map((entry) => entry.id)).not.toContain("bruno/state/dangling.md");
+    await expect(loader.load("bruno/state/dangling.md", ALL_SCOPES))
+      .rejects.toThrow(/^substrate file is not declared: bruno\/state\/dangling\.md$/);
   });
 
   test("refuses a virtual id belonging to another agent", async () => {
     const { loader } = makeSubstrate();
 
-    await expect(loader.load("eli/0_SOUL/axioms.md")).rejects.toThrow(/not declared/);
+    await expect(loader.load("eli/0_SOUL/axioms.md", ALL_SCOPES)).rejects.toThrow(/not declared/);
   });
 });

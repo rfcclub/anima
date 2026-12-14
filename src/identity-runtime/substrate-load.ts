@@ -1,4 +1,4 @@
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { glob } from "glob";
 import { load as parseYaml } from "js-yaml";
@@ -31,10 +31,13 @@ export interface SubstrateFile {
 }
 
 export interface SubstrateLoaderPort {
-  /** The virtual mapping: declared files only, no absolute path, no root. */
-  mapping(): Promise<SubstrateMappingEntry[]>;
-  /** One declared file by virtual id, after a containment check. */
-  load(id: string): Promise<SubstrateFile>;
+  /**
+   * The virtual mapping: declared files in the granted scopes only, no
+   * absolute path, no root. An empty grant lists nothing (default deny).
+   */
+  mapping(allowedScopes: readonly string[]): Promise<SubstrateMappingEntry[]>;
+  /** One declared file by virtual id, after containment and a scope grant. */
+  load(id: string, allowedScopes: readonly string[]): Promise<SubstrateFile>;
 }
 
 export interface MappedSubstrateLoaderOptions {
@@ -66,7 +69,7 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
   const root = resolve(options.rootOverride ?? resolveHome(map.root));
   const realRoot = safeRealpath(root);
   const declared = declaredPaths(map);
-  const mappingCache = new Map<string, { scope: string; trust: TrustLevel }>();
+  const mappingCache = new Map<string, { scope: string; trust: TrustLevel; real: string }>();
   /** Declared paths whose resolved target leaves the root: named, but never listed or served. */
   const escaped = new Set<string>();
 
@@ -79,43 +82,90 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
     if (isAbsolute(pattern) || hasTraversal(pattern)) return [];
     const absolute = join(root, pattern);
     const target = GLOB_CHARS.test(pattern) ? absolute : expandDirectory(absolute);
-    return glob.sync(target, { nodir: true, absolute: true })
-      .map((matched) => ({ matched, real: safeRealpath(matched) }));
+    try {
+      return glob.sync(target, { nodir: true, absolute: true })
+        .map((matched) => ({ matched, real: safeRealpath(matched) }));
+    } catch {
+      // An unreadable or malformed declared path resolves to nothing; the
+      // error may name a host path, which must not reach the client.
+      return [];
+    }
   };
 
   const refreshMapping = (): void => {
     mappingCache.clear();
     escaped.clear();
+    const matches: Array<{
+      id: string;
+      scope: string;
+      trust: TrustLevel;
+      real: string;
+      canonical: string;
+    }> = [];
     for (const entry of declared) {
       for (const { matched, real } of expand(entry.pattern)) {
         const matchedRelative = relativeTo(matched, root);
         if (!matchedRelative) continue;
-        const id = `${agentId}/${matchedRelative}`;
-        if (!isInside(real, realRoot)) {
-          // A declared path that resolves outside the root (`..` through a
-          // symlink, a mount): record it so load() refuses loudly instead of
-          // reporting it as merely undeclared.
-          escaped.add(id);
-          continue;
-        }
-        // A file declared by several scopes keeps the first (map order) scope, the highest trust.
-        const existing = mappingCache.get(id);
-        mappingCache.set(id, existing
-          ? { scope: existing.scope, trust: higherTrust(existing.trust, entry.trust) }
-          : { scope: entry.scope, trust: entry.trust });
+        matches.push({
+          id: `${agentId}/${matchedRelative}`,
+          scope: entry.scope,
+          trust: entry.trust,
+          real,
+          // What the matched path would be if no component were a symlink.
+          canonical: join(realRoot, matchedRelative),
+        });
       }
+    }
+    // A symlink may only serve a target that is itself declared, without a
+    // symlink, in the same scope. Scope is the authorization boundary, so a
+    // symlink in a granted scope must not reach a file declared only in a
+    // scope the lease does not hold.
+    const declaredReals = new Map<string, Set<string>>();
+    for (const match of matches) {
+      if (match.real !== match.canonical) continue;
+      const reals = declaredReals.get(match.scope) ?? new Set<string>();
+      reals.add(match.real);
+      declaredReals.set(match.scope, reals);
+    }
+    for (const { id, scope, trust, real } of matches) {
+      if (!isInside(real, realRoot)) {
+        // A declared path that resolves outside the root (`..` through a
+        // symlink, a mount): record it so load() refuses loudly instead of
+        // reporting it as merely undeclared.
+        escaped.add(id);
+        continue;
+      }
+      if (!existsSync(real) || !declaredReals.get(scope)?.has(real)) {
+        // Inside the root, but the real file is undeclared (`link.md ->
+        // ../private.env`), declared only by another scope, or gone (a
+        // dangling symlink): the name is not a declared file in its own right,
+        // so it is not listed and cannot be loaded.
+        continue;
+      }
+      // A file declared by several scopes keeps the first (map order) scope, the highest trust.
+      const existing = mappingCache.get(id);
+      mappingCache.set(id, existing
+        ? { scope: existing.scope, trust: higherTrust(existing.trust, trust), real: existing.real }
+        : { scope, trust, real });
     }
   };
 
+  /** Authorized and declared files only; every host path stays on this side. */
+  const listing = (allowedScopes: readonly string[]): SubstrateMappingEntry[] => {
+    refreshMapping();
+    const granted = new Set(allowedScopes);
+    return [...mappingCache.entries()]
+      .filter(([, meta]) => granted.has(meta.scope))
+      .map(([id, meta]) => ({ id, scope: meta.scope, trust: meta.trust, size: sizeOf(meta.real) }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+  };
+
   return {
-    async mapping() {
-      refreshMapping();
-      return [...mappingCache.entries()]
-        .map(([id, meta]) => ({ id, scope: meta.scope, trust: meta.trust, size: sizeOf(join(realRoot, id.slice(agentId.length + 1))) }))
-        .sort((a, b) => a.id.localeCompare(b.id));
+    async mapping(allowedScopes) {
+      return listing(allowedScopes);
     },
 
-    async load(id) {
+    async load(id, allowedScopes) {
       refreshMapping();
       const meta = mappingCache.get(id);
       if (!meta) {
@@ -124,13 +174,24 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
         if (escaped.has(id)) throw new Error(`substrate file escapes the substrate root: ${id}`);
         throw new Error(`substrate file is not declared: ${id}`);
       }
-      const absolute = safeRealpath(join(realRoot, id.slice(agentId.length + 1)));
-      if (!isInside(absolute, realRoot)) throw new Error(`substrate file escapes the substrate root: ${id}`);
-      const size = sizeOf(absolute);
+      if (!allowedScopes.includes(meta.scope)) {
+        throw new Error(`substrate read is not granted: ${id}`);
+      }
+      const size = sizeOf(meta.real);
       if (size > MAX_SUBSTRATE_LOAD_BYTES) {
         throw new Error(`substrate file exceeds ${MAX_SUBSTRATE_LOAD_BYTES} bytes: ${id}`);
       }
-      return { id, scope: meta.scope, trust: meta.trust, content: await Bun.file(absolute).text() };
+      // Read failures (deleted between mapping and read, EACCES) are reported by
+      // virtual id only: an absolute host path must never reach the client.
+      let content: string;
+      try {
+        content = await Bun.file(meta.real).text();
+      } catch {
+        throw new Error(existsSync(meta.real)
+          ? `substrate file is unreadable: ${id}`
+          : `substrate file is not declared: ${id}`);
+      }
+      return { id, scope: meta.scope, trust: meta.trust, content };
     },
   };
 }
@@ -149,8 +210,9 @@ export function buildPathRewriter(
   loader: SubstrateLoaderPort,
   agentId: string,
   substrateRoot: string,
+  allowedScopes: readonly string[],
 ): Promise<SubstratePathRewriter> {
-  return loader.mapping().then((entries) => {
+  return loader.mapping(allowedScopes).then((entries) => {
     const realRoot = safeRealpath(resolve(substrateRoot));
     const byPath = new Map(entries.map((entry) => [
       safeRealpath(join(realRoot, entry.id.slice(agentId.length + 1))),

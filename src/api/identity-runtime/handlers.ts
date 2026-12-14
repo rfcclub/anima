@@ -165,6 +165,7 @@ function parseActiveJoinIntent(value: Record<string, unknown>): ActiveJoinIntent
     message: stringField(value, "message"),
     cartridgeOverride: optionalNullableString(value, "cartridgeOverride"),
     hostContext: optionalStringArray(value, "hostContext"),
+    ...(typeof value.substrateLoading === "boolean" ? { substrateLoading: value.substrateLoading } : {}),
   };
 }
 

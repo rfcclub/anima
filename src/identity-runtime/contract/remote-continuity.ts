@@ -10,6 +10,12 @@ export interface ActiveJoinIntent {
   message: string;
   cartridgeOverride?: string | null;
   hostContext?: string[];
+  /**
+   * Server-owned fact, set by the runtime that hosts the substrate, never by a
+   * client: whether this join may actually load substrate on demand. The
+   * compiled core only advertises the loader when the host will serve it.
+   */
+  substrateLoading?: boolean;
 }
 
 /** ANIMA-to-Incarnation result; this is never the Windows-facing response. */

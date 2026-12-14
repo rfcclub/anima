@@ -303,6 +303,8 @@ function statusFor(error: unknown): number {
   if (error.message === "tenant substrate loader is unavailable") return 404;
   if (error.message === "substrate-load stateHash is stale") return 409;
   if (error.message.startsWith("substrate file is not declared:")) return 404;
+  if (error.message.startsWith("substrate file is unreadable:")) return 403;
+  if (error.message.startsWith("substrate read is not granted:")) return 403;
   if (error.message.startsWith("substrate file escapes the substrate root:")) return 403;
   if (error.message.startsWith("substrate file exceeds ")) return 413;
   if (error.message === "shared room read is unavailable") return 404;

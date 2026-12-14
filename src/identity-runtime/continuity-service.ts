@@ -73,8 +73,14 @@ export class AnimaContinuityService implements RemoteContinuityPort {
     }
     const compiled = await this.options.compileProjection(intent);
     // Every tenant's compile carries the core section: it is the one part of
-    // the identity a client must always hold, and it points at the loader.
-    const projection = { ...compiled, prompt: withCoreIdentity(compiled.prompt, this.options.identity) };
+    // the identity a client must always hold. The loader pointer is added only
+    // when the hosting runtime says this join can actually reach a loader.
+    const projection = {
+      ...compiled,
+      prompt: withCoreIdentity(compiled.prompt, this.options.identity, {
+        substrateLoading: intent.substrateLoading === true,
+      }),
+    };
     const issuedAt = this.now();
     const grant = {
       grantId: this.generateId(),

@@ -2,7 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RemoteContinuityPort } from "../../../src/identity-runtime/contract/remote-continuity.ts";
+import type {
+  ActiveJoinIntent,
+  RemoteContinuityPort,
+} from "../../../src/identity-runtime/contract/remote-continuity.ts";
 import { mappedSubstrateLoader } from "../../../src/identity-runtime/substrate-load.ts";
 import { handleTenantRuntimeRequest } from "../src/tenant-http.ts";
 import { TenantIdentityRuntime } from "../src/tenant-runtime.ts";
@@ -27,6 +30,12 @@ function makeSubstrate(base: string, agentId: string): { root: string; mapConten
   writeFileSync(join(substrateRoot, "secret.md"), "# Secret\n");
   // Declared by the map below, but resolves outside the substrate root: never listed, never served.
   symlinkSync(outside, join(substrateRoot, "0_SOUL", "escape.md"));
+  // Declared by the identity_core glob, but its target is undeclared: the
+  // symlink must not make the undeclared file readable.
+  symlinkSync("../secret.md", join(substrateRoot, "0_SOUL", "private-link.md"));
+  // A dangling symlink must not be listed, and its failure must not carry a
+  // host path back to the client.
+  symlinkSync("missing-target.md", join(substrateRoot, "state", "dangling.md"));
   return {
     root: substrateRoot,
     mapContent: JSON.stringify({
@@ -66,10 +75,12 @@ describe("TenantIdentityRuntime.loadSubstrate", () => {
         ["eli", {
           continuity: continuity("eli"),
           substrateLoader: mappedSubstrateLoader({ mapContent: eli.mapContent, rootOverride: eli.root }),
+          substrateReadScopes: ["identity_core", "current_state"],
         }],
         ["bruno", {
           continuity: continuity("bruno"),
           substrateLoader: mappedSubstrateLoader({ mapContent: bruno.mapContent, rootOverride: bruno.root }),
+          substrateReadScopes: ["identity_core", "current_state"],
         }],
       ]),
       now: () => 100,
@@ -122,6 +133,7 @@ describe("TenantIdentityRuntime.loadSubstrate", () => {
       tenants: new Map([["eli", {
         continuity: continuity("eli"),
         substrateLoader: mappedSubstrateLoader({ mapContent: eli.mapContent, rootOverride: eli.root }),
+        substrateReadScopes: ["identity_core", "current_state"],
       }]]),
       now: () => 100,
     });
@@ -146,6 +158,94 @@ describe("TenantIdentityRuntime.loadSubstrate", () => {
     await expect(load("bruno/0_SOUL/axioms.md")).rejects.toThrow(/not declared/);
     // Same guard as recall/remember: the caller must hold the lease's current projection state.
     await expect(load("eli/0_SOUL/axioms.md", "stale")).rejects.toThrow("substrate-load stateHash is stale");
+    runtime.close();
+  });
+
+  test("grants only the scopes the tenant explicitly opted into", async () => {
+    root = mkdtempSync(join(tmpdir(), "substrate-load-runtime-scope-"));
+    const eli = makeSubstrate(root, "eli");
+    const runtime = new TenantIdentityRuntime({
+      dbPath: join(root, "runtime.db"),
+      tenants: new Map([["eli", {
+        continuity: continuity("eli"),
+        substrateLoader: mappedSubstrateLoader({ mapContent: eli.mapContent, rootOverride: eli.root }),
+        substrateReadScopes: ["current_state"],
+      }]]),
+      now: () => 100,
+    });
+    const joined = await runtime.join("eli", joinInput());
+
+    const mapping = await runtime.loadSubstrate({
+      agentId: "eli",
+      leaseId: joined.leaseId,
+      clientId: "cli",
+      sessionToken: joined.sessionToken,
+      stateHash: joined.stateHash,
+    });
+    expect((mapping as Array<{ id: string }>).map((entry) => entry.id)).toEqual([
+      "eli/state/operational.md",
+    ]);
+
+    // A declared file in a scope the lease did not opt into is not readable.
+    await expect(runtime.loadSubstrate({
+      agentId: "eli",
+      leaseId: joined.leaseId,
+      clientId: "cli",
+      sessionToken: joined.sessionToken,
+      stateHash: joined.stateHash,
+      path: "eli/0_SOUL/axioms.md",
+    })).rejects.toThrow("substrate read is not granted: eli/0_SOUL/axioms.md");
+    runtime.close();
+  });
+
+  test("defaults to no substrate access when the tenant has a loader but no explicit grant", async () => {
+    root = mkdtempSync(join(tmpdir(), "substrate-load-runtime-default-deny-"));
+    const eli = makeSubstrate(root, "eli");
+    const runtime = new TenantIdentityRuntime({
+      dbPath: join(root, "runtime.db"),
+      tenants: new Map([["eli", {
+        continuity: continuity("eli"),
+        substrateLoader: mappedSubstrateLoader({ mapContent: eli.mapContent, rootOverride: eli.root }),
+      }]]),
+      now: () => 100,
+    });
+    const joined = await runtime.join("eli", joinInput());
+
+    const mapping = await runtime.loadSubstrate({
+      agentId: "eli",
+      leaseId: joined.leaseId,
+      clientId: "cli",
+      sessionToken: joined.sessionToken,
+      stateHash: joined.stateHash,
+    });
+    expect(mapping).toEqual([]);
+    runtime.close();
+  });
+
+  test("advertises the loader only when the host enabled it for this join", async () => {
+    root = mkdtempSync(join(tmpdir(), "substrate-load-runtime-capability-"));
+    const eli = makeSubstrate(root, "eli");
+    const compileInputs: ActiveJoinIntent[] = [];
+    const runtime = new TenantIdentityRuntime({
+      dbPath: join(root, "runtime.db"),
+      tenants: new Map([
+        ["eli", {
+          continuity: continuity("eli", (input) => compileInputs.push(input)),
+          substrateLoader: mappedSubstrateLoader({ mapContent: eli.mapContent, rootOverride: eli.root }),
+          substrateReadScopes: ["identity_core"],
+        }],
+        ["bruno", {
+          continuity: continuity("bruno", (input) => compileInputs.push(input)),
+          substrateLoader: mappedSubstrateLoader({ mapContent: eli.mapContent, rootOverride: eli.root }),
+        }],
+      ]),
+      now: () => 100,
+    });
+
+    await runtime.join("eli", joinInput());
+    await runtime.join("bruno", joinInput());
+
+    expect(compileInputs.map((input) => input.substrateLoading)).toEqual([true, false]);
     runtime.close();
   });
 
@@ -178,6 +278,7 @@ describe("substrate-load route", () => {
       tenants: new Map([["eli", {
         continuity: continuity("eli"),
         substrateLoader: mappedSubstrateLoader({ mapContent: eli.mapContent, rootOverride: eli.root }),
+        substrateReadScopes: ["identity_core", "current_state"],
       }]]),
       now: () => 100,
     });
@@ -209,6 +310,12 @@ describe("substrate-load route", () => {
     // Containment refusals are HTTP statuses, not a leaked path or an empty body.
     expect((await call({ ...session, path: "eli/0_SOUL/../../outside.md" })).status).toBe(404);
     expect((await call({ ...session, path: "eli/0_SOUL/escape.md" })).status).toBe(403);
+    const symlink = await call({ ...session, path: "eli/0_SOUL/private-link.md" });
+    expect(symlink.status).toBe(404);
+    expect(await symlink.text()).not.toContain(eli.root);
+    const dangling = await call({ ...session, path: "eli/state/dangling.md" });
+    expect(dangling.status).toBe(404);
+    expect(await dangling.text()).not.toContain(eli.root);
     expect((await call({ ...session, path: "eli/secret.md" })).status).toBe(404);
     expect((await call({ ...session, stateHash: "stale" })).status).toBe(409);
     // The agent is named in the path, never the body.
@@ -221,35 +328,41 @@ function joinInput() {
   return { clientId: "cli", surfaceId: "remote-harness", message: "hello" };
 }
 
-function continuity(identity: string): RemoteContinuityPort {
+function continuity(
+  identity: string,
+  onCompile?: (input: ActiveJoinIntent) => void,
+): RemoteContinuityPort {
   return {
-    compile: async (input) => ({
-      projection: {
-        prompt: identity + " projection",
-        promptStaticHash: "static",
-        kernelVersion: "kernel",
-        cartridgeVersions: {},
-        substrateViewVersion: "view",
-        readScopes: ["episode", "observation"],
-        writeScopes: ["scent"],
-        proposalScopes: [],
-        declaredSubstrateScopes: ["episodic_memory"],
-        scopeDeclarationStatus: "implemented" as const,
-      },
-      grant: {
-        grantId: identity + "-grant",
-        identity,
-        surfaceId: input.surfaceId,
-        projectionId: identity + "-projection",
-        stateHash: identity + "-state",
-        writeScopes: ["scent"],
-        readScopes: ["episode", "observation"],
-        declaredSubstrateScopes: ["episodic_memory"],
-        scopeDeclarationStatus: "implemented" as const,
-        issuedAt: 1,
-        expiresAt: 1_000_000,
-      },
-    }),
+    compile: async (input) => {
+      onCompile?.(input);
+      return {
+        projection: {
+          prompt: identity + " projection",
+          promptStaticHash: "static",
+          kernelVersion: "kernel",
+          cartridgeVersions: {},
+          substrateViewVersion: "view",
+          readScopes: ["episode", "observation"],
+          writeScopes: ["scent"],
+          proposalScopes: [],
+          declaredSubstrateScopes: ["episodic_memory"],
+          scopeDeclarationStatus: "implemented" as const,
+        },
+        grant: {
+          grantId: identity + "-grant",
+          identity,
+          surfaceId: input.surfaceId,
+          projectionId: identity + "-projection",
+          stateHash: identity + "-state",
+          writeScopes: ["scent"],
+          readScopes: ["episode", "observation"],
+          declaredSubstrateScopes: ["episodic_memory"],
+          scopeDeclarationStatus: "implemented" as const,
+          issuedAt: 1,
+          expiresAt: 1_000_000,
+        },
+      };
+    },
     remember: async () => ({ id: "memory", createdAt: "now" }),
     recall: async () => ({
       resolution: {
