@@ -160,8 +160,9 @@ policy:
 
 - **`allowedRoots`** *(required, string[])* — File system roots the agent is permitted to access. All other paths are denied.
 - **`readOnlyRoots`** *(optional, string[])* — Subset of allowedRoots that are read-only. Writes to these paths are denied even in edit mode.
-- **`allowedTools`** *(optional, string[])* — Required when `autoModeOptIn: true`. Whitelist of permitted tools in auto mode. Valid tools: `read`, `write`, `edit`, `grep`, `glob`, `bash`, `web_search`, `web_fetch`, etc.
+- **`allowedTools`** *(optional, string[])* — Required when `autoModeOptIn: true`. Whitelist of permitted tools in auto mode. Valid tools: `read`, `write`, `edit`, `grep`, `glob`, `bash`, `web_search`, `web_fetch`, `anima_exec` (Code Mode), etc.
 - **`deniedPatterns`** *(optional, string[])* — Shell command patterns to block. Each entry is a regular expression matched against the whole command line; a pattern that does not compile is a config error and the room refuses to load.
+- **`anima_exec`** *(optional tool)* — Code Mode, off unless listed in `allowedTools`. One call runs a bounded JSON program of read-only steps (`read`, `grep`, `glob` — each also listed in `allowedTools`), plus `pick`/`join` steps, and returns the derived value with a per-step trace. Every step runs through the same executor and `ToolPolicy` as a direct call; the serialized arguments are capped at 16,000 characters, at most 32 steps, `pick.where` is a literal line match (leading `^`/trailing `$` anchor it) of at most 256 characters, a cumulative 500,000-character materialization budget is charged before substitution/filtering/joining, saved and returned values are cut at the same 8,000-character cap, and a refused step is listed under `refused` (with `ok: false`) and saves nothing, so its error text never becomes `result`. See `openspec/changes/code-mode-anima-exec/design.md`.
 
 ### Mode Behavior
 
@@ -204,6 +205,46 @@ even when the handoff turn fails or writes nothing. A foreground turn holds a ma
 provider has stopped and its session writes are complete. An open marker always prevents the
 idle reset, even if its process crashed; an old marker is logged for investigation and is not
 cleared automatically. Town and CLI session databases are both checked when they differ.
+
+---
+
+## `budget` — Daily Spend Cap (optional)
+
+```yaml
+budget:
+  dailyUsd: 5           # cap for one operator-local day, in USD
+  warnAt: 0.8           # fraction of the cap that sends a warning notice (default 0.8)
+  onExceed: request     # request | pause | downgrade (default request)
+  downgradeTo:          # models you accept at the cap; used only by downgrade
+    - mid-model@provider
+  timeZone: America/New_York   # whose midnight starts the day (default America/New_York)
+```
+
+Every field is optional in a room. A field the room leaves out comes from the colony default
+(see [Server Operations: Daily budget caps](SERVER_OPS.md#daily-budget-caps)); with no `dailyUsd`
+in either place the agent has no cap.
+
+- **`dailyUsd`** — The agent's estimated spend for the day is read from the cost ledger
+  (`~/.anima/cost.db`, priced with the same table as the `/cost` page) before each autonomous
+  provider call: reflection ticks, expeditions and shared meetings and encounters.
+- **`warnAt`** — At this fraction of the cap the server logs a `budget warning` and sends a
+  notice. The agent gets at most one warning notice and one cap notice per day, and one more cap
+  notice each time an approval raises the cap.
+- **`onExceed`** — What happens at the cap. In every case direct chat with the owner keeps working.
+  - `request` (default): the agent's autonomous model calls stop and the cap notice asks the owner
+    to approve more budget for the day with `anima budget approve <agent> <usd>`. The approval
+    raises that day's cap and the agent resumes on its next call, with no restart. The agent never
+    switches to a cheaper model on its own.
+  - `pause`: the agent's autonomous model calls stop until the next day. An approval still raises
+    the cap.
+  - `downgrade`: the agent keeps going only on the models listed in `downgradeTo`, so it never drops
+    to a model you have not vouched for. Only listed models in the call's own route (the primary
+    model and its fallback chain) are used, cheapest first, the other listed ones behind it as
+    fallback. If none of the route's models is listed, the call is refused. With no `downgradeTo`
+    list, `downgrade` acts as `request` and logs `budget downgrade has no downgradeTo list`.
+- **`downgradeTo`** — A list of `model@provider` refs, as in the provider config.
+- **`timeZone`** — An IANA zone. The day runs from local midnight to the next local midnight, so a
+  daylight-saving day is 23 or 25 hours.
 
 ---
 

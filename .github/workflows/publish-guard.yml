@@ -1,0 +1,29 @@
+name: Publish guard
+# Runs on every push to a branch other than master, so a leak on a feature branch is flagged before a pull request exists.
+# It scans only the commits the branch adds over master plus the current tree, in public mode. The check needs only Bun and
+# Git: the script has no dependencies, so nothing is installed and no secret is used. The colony names file is not available
+# here, so colony-information warnings cover only the generic patterns; the full list is checked on the owner's machine.
+on:
+  push:
+    branches-ignore: [master]
+permissions:
+  contents: read
+concurrency:
+  group: publish-guard-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  publish-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Fetch master for the range
+        run: git fetch --no-tags origin master:refs/remotes/origin/master
+      - name: Scan the commits this branch adds
+        run: bun scripts/publish-guard.ts . --public --since origin/master

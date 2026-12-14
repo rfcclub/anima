@@ -17,6 +17,7 @@ import { chooseReviewers, type ReviewerAssignment, type ReviewerChoice } from ".
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
+import type { IssueClaimPort } from "./issue-claims";
 import { checkRecoveryCheckpoint } from "./recover";
 import { DEFAULT_REVISE_STALL_MS, LEGACY_ALLOWANCE_BLOCK_REASON, LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, REVISE_STALLED_REASON, latestReviseProgressMs, type OutboxEntry, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { TreeRead } from "./stops";
@@ -71,7 +72,14 @@ export interface ReconcilerConfig {
    * pinned to. A pinned author missing from the map fails closed.
    */
   authorActorByAgent: Record<string, string>;
-  reviewers: Array<{ agent: string; meshId: string; login: string }>;
+  reviewers: Array<{ agent: string; meshId: string; login: string; pool?: boolean }>;
+  /**
+   * How many open pull requests one pool reviewer may hold at a time (rfcclub/anima#823); absent means no cap.
+   * Counted from the work store and the review job rows, never from an extra GitHub call.
+   */
+  reviewerLoadCap?: number;
+  /** How many pool reviewers may work one pull request head (rfcclub/anima#823); absent means no cap. */
+  reviewersPerPullRequestCap?: number;
   /** The mesh ID told once when a review job stayed unclaimed past both deadlines; unset means log it instead. */
   ownerMeshId?: string;
   /** How long a lane review job may sit unclaimed before one other reviewer is offered it. */
@@ -124,6 +132,8 @@ export interface ReconcilerDeps {
    * so an inbox that was not registered yet when the runtime was built is used once it is (rfcclub/anima#734 review).
    */
   ownerMeshId?: string | (() => string | null | undefined);
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label removal. */
+  issueClaims?: IssueClaimPort;
 }
 
 const DAY_MS = 24 * 3_600_000;
@@ -853,7 +863,7 @@ export class Reconciler {
    * pull request leaves the work blocked; the same block is written once, not on every tick.
    */
   private async settle(work: WorkRecord, pr: PullRequestInfo, eventSeq: number): Promise<void> {
-    const { store, github, config } = this.deps;
+    const { store, github, config, issueClaims } = this.deps;
     const reviews = pr.merged ? await github.reviews(work.repo, work.prNumber!) : [];
     const authorActor = this.requireAuthorActor(work);
     const reviewerLogins = config.reviewers.map((r) => r.login);
@@ -873,11 +883,22 @@ export class Reconciler {
     const decision = pr.merged && laneBlocked && decided.kind === "blocked"
       ? { kind: "accepted" as const, approvals: [] }
       : decided;
+    const alreadySameBlock = decision.kind === "blocked" && work.state === "blocked" && work.blockedReason === decision.reason;
+    let settled = false;
     if (decision.kind === "blocked") {
-      store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha }, decision });
+      settled = store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha }, decision });
     } else if (decision.kind === "accepted") {
-      store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha },
+      settled = store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha },
         decision: { kind: "accepted", approvals: decision.approvals.map((r) => r.id) } });
+    }
+    if (settled && !alreadySameBlock && issueClaims) {
+      try {
+        await issueClaims.releaseIssueClaim({ repo: work.repo, issue: work.issue, author: work.author });
+      } catch (error) {
+        this.log("error", "could not release issue claim after settling pull request", {
+          workId: work.workId, repo: work.repo, issue: work.issue, author: work.author, error: errorText(error),
+        });
+      }
     }
   }
 
@@ -937,15 +958,8 @@ export class Reconciler {
           current.prHead?.toLowerCase() !== pr.headSha.toLowerCase()) return;
       const checkpoint = checkRecoveryCheckpoint({ store, read }, current, null);
       if (!checkpoint.ok) {
-        // The same refusal on the same head is final until the tree or the head moves: report it once, not every poll.
-        const lastRefusal = store.listEvents(work.workId).filter((event) => event.kind === "re-arm-refused").at(-1)?.detail as
-          { head?: unknown, reason?: unknown } | undefined;
-        if (lastRefusal?.head !== pr.headSha || lastRefusal?.reason !== checkpoint.reason) {
-          this.log("info", "blocked work not re-armed: its tree fails the recovery checks", {
-            workId: work.workId, reason: checkpoint.reason,
-          });
-          store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
-        }
+        this.recordRearmRefusal(work.workId, pr.headSha, checkpoint.reason,
+          "blocked work not re-armed: its tree fails the recovery checks");
         return;
       }
       const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
@@ -1008,10 +1022,8 @@ export class Reconciler {
           current.blockedReason !== work.blockedReason || current.prHead?.toLowerCase() !== pr.headSha.toLowerCase()) return;
       const checkpoint = checkRecoveryCheckpoint({ store, read }, current, null);
       if (!checkpoint.ok) {
-        this.log("info", "limit block not lifted: its tree fails the recovery checks", {
-          workId: work.workId, reason: checkpoint.reason,
-        });
-        store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
+        this.recordRearmRefusal(work.workId, pr.headSha, checkpoint.reason,
+          "limit block not lifted: its tree fails the recovery checks");
         return;
       }
       const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
@@ -1022,6 +1034,21 @@ export class Reconciler {
     } finally {
       lock.release();
     }
+  }
+
+  /**
+   * Records that a re-arm or a limit-block lift was refused by the recovery checks, once per head and reason
+   * (rfcclub/anima#800). A refusal is final until someone cleans the tree or the pull request head moves, so the
+   * same triple carries no new information: appending it every poll grows the database without bound and hides real
+   * events in `work_events`. A new head or a new reason is new information and is recorded, with its log line.
+   */
+  private recordRearmRefusal(workId: string, head: string, reason: string, message: string): void {
+    const { store } = this.deps;
+    const lastRefusal = store.listEvents(workId).filter((event) => event.kind === "re-arm-refused").at(-1)?.detail as
+      { head?: unknown, reason?: unknown } | undefined;
+    if (lastRefusal?.head === head && lastRefusal?.reason === reason) return;
+    this.log("info", message, { workId, reason });
+    store.appendEvent(workId, "re-arm-refused", { head, reason });
   }
 
   private pinnedRearmSession(): PinnedMesh {
@@ -1218,6 +1245,13 @@ export class Reconciler {
       const choice: ReviewerChoice = persisted.length > 0
         ? { chosen: persisted, skipped: payload.skipped ?? [] }
         : await this.chooseReviewers(work, payload, payload.exclude ?? [], payload.excludeReasons ?? {});
+      // One line per reviewer a load cap refused, naming the limit that applied (#823): the job stays pending and
+      // is retried on the next slide, so a refusal is never silent and never drops the review.
+      for (const refused of choice.skipped.filter((entry) => entry.reason.startsWith("limit:"))) {
+        this.log("info", "review claim refused by a load limit", {
+          workId: work.workId, number: payload.number, head: payload.head, reviewer: refused.meshId, limit: refused.reason,
+        });
+      }
       const chosen = choice.chosen.map((assignment) => assignment.meshId);
       if (chosen.length === 0) throw new Error("no reviewer is free to review this head yet");
       if (persisted.length === 0) {
@@ -1592,13 +1626,35 @@ export class Reconciler {
    */
   private async chooseReviewers(
     work: WorkRecord,
-    payload: { number: number; slots?: number },
+    payload: { number: number; head: string; slots?: number },
     exclude: Iterable<string> = [],
     excludeReasons: Record<string, string> = {},
   ): Promise<ReviewerChoice> {
     const { github, config } = this.deps;
     const authorActor = this.requireAuthorActor(work);
     const reviews = await github.reviews(work.repo, payload.number);
+    const pool = config.reviewers.filter((reviewer) => reviewer.pool !== false);
+    // The pull request being chosen for is not part of anyone's load: a reviewer already on it is not taking a
+    // third pull request by rereviewing this one's new head (rfcclub/anima#823 review).
+    const load = this.reviewerLoad(`${work.repo.toLowerCase()}#${payload.number}`);
+    // The pool reviewers already on this head: a review on it, or a live review job for it (#823). Reviews of an
+    // earlier head do not count, and neither does a reviewer outside the pool.
+    const onHead = new Set<string>();
+    for (const review of reviews) {
+      // Keyed by Mesh ID, the one space the live assignments below use, so one reviewer is never counted twice.
+      const login = review.authorLogin.toLowerCase();
+      const reviewer = review.commitId.toLowerCase() === payload.head.toLowerCase()
+        ? pool.find((entry) => entry.login.toLowerCase() === login)
+        : undefined;
+      if (reviewer) onHead.add(reviewer.meshId.toLowerCase());
+    }
+    for (const job of this.deps.store.dueRereviewJobs()) {
+      if (job.repo.toLowerCase() !== work.repo.toLowerCase() || job.number !== payload.number
+        || job.head.toLowerCase() !== payload.head.toLowerCase()) continue;
+      for (const meshId of this.assignedReviewers(job.jobId)) {
+        if (pool.some((reviewer) => reviewer.meshId.toLowerCase() === meshId)) onHead.add(meshId);
+      }
+    }
     return chooseReviewers({
       reviewers: config.reviewers,
       slots: Math.min(payload.slots ?? 2, config.reviewers.length),
@@ -1610,8 +1666,52 @@ export class Reconciler {
       busy: (await this.deps.busyReviewers?.()) ?? [],
       exclude,
       excludeReasons,
+      ...(config.reviewerLoadCap !== undefined ? { loadCap: config.reviewerLoadCap } : {}),
+      reviewerLoad: load,
+      ...(config.reviewersPerPullRequestCap !== undefined ? { perPullRequestCap: config.reviewersPerPullRequestCap } : {}),
+      poolReviewersOnHead: onHead.size,
       ...(this.deps.random ? { random: this.deps.random } : {}),
     });
+  }
+
+  /** The reviewers an open review job was handed to, from its recorded assignment; none when it was not recorded. */
+  private assignedReviewers(jobId: string): string[] {
+    const out: string[] = [];
+    for (const work of this.deps.store.listWorks()) {
+      for (const event of this.deps.store.listEvents(work.workId)) {
+        if (event.kind !== "review-assignment") continue;
+        const detail = event.detail as { jobId?: string; chosen?: ReviewerAssignment[] } | null;
+        if (detail?.jobId !== jobId) continue;
+        for (const assignment of detail.chosen ?? []) out.push(assignment.meshId.toLowerCase());
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The open reviews each pool reviewer holds right now (#823): one count per distinct pull request that is still
+   * open in the store (its work not accepted). A finished review still counts while its pull request stays open,
+   * which is the owner's rule ("takes no new one until those are closed"); the count drops when the work is accepted
+   * after the pull request closes or merges. No GitHub call is made. A review posted outside the service is not seen.
+   */
+  private reviewerLoad(currentPr: string): Map<string, number> {
+    const prs = new Map<string, Set<string>>();
+    for (const work of this.deps.store.listWorks()) {
+      if (work.state === "accepted" || work.prNumber === null) continue;
+      const pr = `${work.repo.toLowerCase()}#${work.prNumber}`;
+      if (pr === currentPr) continue;
+      for (const event of this.deps.store.listEvents(work.workId)) {
+        if (event.kind !== "review-assignment") continue;
+        const detail = event.detail as { chosen?: ReviewerAssignment[] } | null;
+        for (const assignment of detail?.chosen ?? []) {
+          const id = assignment.meshId.toLowerCase();
+          const held = prs.get(id) ?? new Set<string>();
+          held.add(pr);
+          prs.set(id, held);
+        }
+      }
+    }
+    return new Map([...prs].map(([id, held]) => [id, held.size]));
   }
 
   /**
