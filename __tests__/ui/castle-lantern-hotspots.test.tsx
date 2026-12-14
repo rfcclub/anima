@@ -4,7 +4,7 @@ import { hotspotView, nameplatePosition, placeOfAgent, nextHotspotFocus, activeH
 import { COMMON_ROOM_SPRITES, WING_SPRITES } from "../../src/ui/features/castle/lib/map-sprites";
 import { WEST_WING_CHAMBERS } from "../../src/ui/features/castle/lib/west-wing-chambers";
 import { EAST_WING_CHAMBERS } from "../../src/ui/features/castle/lib/east-wing-chambers";
-import { MapHotspotLayer } from "../../src/ui/features/castle/components/MapHotspotLayer";
+import { MapHotspotLayer, TokenView } from "../../src/ui/features/castle/components/MapHotspotLayer";
 import { RegionLabels } from "../../src/ui/features/castle/components/RegionLabels";
 import { WestWingChambers } from "../../src/ui/features/castle/components/WestWingChambers";
 import { EastWingChambers } from "../../src/ui/features/castle/components/EastWingChambers";
@@ -237,6 +237,20 @@ describe("a portrait token falls back to the agent's own colour", () => {
     }
     expect(contrast(themeColor("castle-muted"), themeColor("castle-ink"))).toBeGreaterThanOrEqual(4.5);
   });
+
+  test("the rendered error state keeps the initial legible on Kai, Dana and an unknown agent", () => {
+    for (const [agentId, background] of [["kai", "kai"], ["dana", "dana"], ["jade", "castle-muted"]] as const) {
+      const fallback = renderToStaticMarkup(
+        <TokenView token={{ agentId, role: "guest" }} failed={true} onPortraitError={() => {}} />,
+      );
+      expect(fallback).toContain(`data-token="${agentId}"`);
+      expect(fallback).toContain(`bg-${background}`);
+      expect(fallback).toContain("text-castle-ink");
+      expect(fallback).toContain(`>${agentId.charAt(0).toUpperCase()}<`);
+      expect(fallback).not.toContain("<img");
+      expect(contrast(themeColor(background), themeColor("castle-ink"))).toBeGreaterThanOrEqual(4.5);
+    }
+  });
 });
 
 /** The hex an `--color-<name>` @theme token declares. */
@@ -274,6 +288,14 @@ describe("the fallback utilities are in the shipped stylesheet", () => {
           presence={{ hall: [agentId] }}
           items={[{ sprite: hall, placeIds: ["hall"] }]}
         />,
+      ),
+    ),
+    // The state that matters after a portrait error: the initial on its
+    // backing. Compile these too so the shipped CSS is proven for the classes
+    // that actually render in the fallback, including an unknown agent.
+    ...[...TOKEN_AGENT_IDS, "jade"].map((agentId) =>
+      renderToStaticMarkup(
+        <TokenView token={{ agentId, role: "guest" }} failed={true} onPortraitError={() => {}} />,
       ),
     ),
   ];

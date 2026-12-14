@@ -144,6 +144,12 @@ function PresenceTokens({ rect, tokens, more, talking }: { rect: MapSprite["rect
  *  room. Parchment ring: a guest. */
 function Token({ token }: { token: HotspotToken }) {
   const [failed, setFailed] = useState(false);
+  return <TokenView token={token} failed={failed} onPortraitError={() => setFailed(true)} />;
+}
+
+/** The token's markup, split from the state transition so the fallback the
+ *  portrait error reveals can be rendered and checked directly. */
+export function TokenView({ token, failed, onPortraitError }: { token: HotspotToken; failed: boolean; onPortraitError: () => void }) {
   const ring = token.role === "guest" ? "border-castle-parchment" : "border-castle-lantern";
   // The initial sits on the agent's own colour, so it needs the dark ink
   // foreground: parchment would all but vanish on the pale tokens.
@@ -153,7 +159,7 @@ function Token({ token }: { token: HotspotToken }) {
       {failed ? (
         token.agentId.charAt(0).toUpperCase()
       ) : (
-        <img src={portraitUrl(token.agentId, "neutral")} alt="" className="size-full object-cover object-top" onError={() => setFailed(true)} />
+        <img src={portraitUrl(token.agentId, "neutral")} alt="" className="size-full object-cover object-top" onError={onPortraitError} />
       )}
     </span>
   );
