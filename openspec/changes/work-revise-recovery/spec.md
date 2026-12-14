@@ -1,0 +1,5 @@
+## Acceptance Criteria
+
+- AC-1: WHEN a revising work has no job progress event within reviseStallMs and no open session THEN the reconciler parks it as blocked with reason "revise job stalled" and a revise-stalled event naming jobId, head, and elapsedMs without queueing a second revise job, and the dispatcher's reviseWaiting releases so the next approved issue starts on the next poll
+- AC-2: WHEN a stalled work's revise job later reports on Mesh or arrives as a late revise claim THEN a revise-late-report event is recorded idempotently across ticks and restarts without reviving the parked work silently
+- AC-3: WHEN an operator retries a work with work retry-revise for any configured author (primary or extra author) on a checkpointed work or a work blocked specifically with reason "revise job stalled" THEN it is accepted if all existing checkpoint, tree, digest, PR provenance, standing review, and terminal prior-job checks hold (including expired prior jobs with no active, reported, or foreign claims), and refused otherwise (including blocked works with any other reason or queued prior jobs without a failed claim)

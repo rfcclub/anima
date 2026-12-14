@@ -4,12 +4,27 @@ import { dirname, join } from "node:path";
 import { LucidDream } from "./lucid-dream";
 import type { Provider } from "../providers/interface";
 import type { AgentMemoryStore } from "../memory/contract";
+import { retainConclusion, type RetainConclusionOptions, type RetainConclusionResult } from "../memory/hindsight-retain";
 
 export interface LucidDreamSweepState {
   startedAt: string;
   completedAgents: string[];
   currentAgent: string;
+  /** Agents whose reflection failed in this run; the run moves on and they are retried by the next run. */
+  failedAgents?: string[];
+  /** Consecutive failing runs per agent as of the previous run (carried so the next streak can be computed). */
+  previousStreak?: Record<string, number>;
 }
+
+/**
+ * An unfinished run older than this is dropped instead of resumed. It must be clearly shorter than the weekly
+ * schedule period: the next scheduled slot fires about a week after an interrupted run, and that slot must always
+ * start fresh and retry every agent, not resume or skip depending on a few minutes of timer jitter. Resuming is only
+ * meant for a prompt manual re-run on the same day.
+ */
+const STALE_RUN_MS = 2 * 24 * 3600 * 1000;
+/** Warn when an agent has failed to reflect this many runs in a row. */
+const STREAK_WARN_AT = 2;
 
 export interface LucidDreamSweepOptions {
   roomsDir: string;
@@ -18,6 +33,20 @@ export interface LucidDreamSweepOptions {
    *  directly via AgentMemoryStore.remember(). Omitting it keeps the sweep
    *  file-only, same as before this was added. */
   resolveMemoryStore?: (roomDir: string) => Promise<AgentMemoryStore | undefined>;
+  /** Optional — the agent's own Hindsight bank, read per agent. It is only ever the bank the room
+   *  consented to outbound retaining to (`memory.hindsightRetain: true` with her exact
+   *  `anima-<agent>` bank). Absent or undefined keeps the reflection out of Hindsight: no network
+   *  call is made at all, so a recall-only room behaves exactly as before. */
+  resolveHindsightBank?: (roomDir: string) => Promise<string | undefined>;
+  /** Where the retain sends the conclusion and how it reports it; read per call, never logged. */
+  hindsight?: {
+    configPath?: string;
+    timeoutMs?: number;
+    fetchFn?: typeof fetch;
+    log?: RetainConclusionOptions["log"];
+  };
+  /** Overridable for tests. */
+  retainConclusionFn?: typeof retainConclusion;
   prompt: string;
 }
 
@@ -35,12 +64,14 @@ export interface LucidDreamSweepOptions {
  */
 export class LucidDreamSweep {
   async run(options: LucidDreamSweepOptions): Promise<void> {
-    const { roomsDir, resolveProvider, resolveMemoryStore, prompt } = options;
+    const { roomsDir, resolveProvider, resolveMemoryStore, resolveHindsightBank, hindsight } = options;
+    const { prompt } = options;
     try {
       const stagingDir = join(roomsDir, "staging");
       await mkdir(stagingDir, { recursive: true });
       const statePath = join(stagingDir, ".lucid-sweep-state.json");
 
+      const previousStreak = await this.loadStreak(statePath);
       let state = await this.loadState(statePath);
       const agents = await this.listAgents(roomsDir);
 
@@ -49,24 +80,31 @@ export class LucidDreamSweep {
           startedAt: new Date().toISOString(),
           completedAgents: [],
           currentAgent: agents[0] || "",
+          failedAgents: [],
+          previousStreak,
         };
       }
+      state.failedAgents ??= [];
 
-      const completedSet = new Set(state.completedAgents);
+      const completedSet = new Set([...state.completedAgents, ...state.failedAgents]);
       const lucidDream = new LucidDream();
 
       for (const agent of agents) {
         if (completedSet.has(agent)) continue;
         state.currentAgent = agent;
-        await this.saveState(statePath, state);
+        await this.checkpoint(statePath, state, agent);
 
+        let reflected = false;
         try {
           const roomDir = join(roomsDir, agent);
           const provider = await resolveProvider(roomDir);
           const memoryStore = await resolveMemoryStore?.(roomDir);
-          await lucidDream.run({ roomDir, roomsDir, agentName: agent, userPrompt: prompt, provider, memoryStore });
-          state.completedAgents.push(agent);
-          await this.saveState(statePath, state);
+          const result = await lucidDream.run({ roomDir, roomsDir, agentName: agent, userPrompt: prompt, provider, memoryStore });
+          reflected = true;
+          // The agent's conclusion, not the transcript, goes into her own bank. Only a finished
+          // reflection that actually stated a conclusion is retained, and a retain failure can
+          // never change the reflection outcome.
+          await this.retainReflection(options, agent, result.conclusion);
         } catch (err) {
           console.error(
             JSON.stringify({
@@ -77,14 +115,42 @@ export class LucidDreamSweep {
               error: String(err),
             }),
           );
-          break; // stop processing — resume from this agent next run
         }
+        // One failing agent must not block the rest of the colony (a single provider error used to stall the
+        // sweep for weeks): record the outcome and move on; the next weekly run retries failed agents.
+        (reflected ? state.completedAgents : state.failedAgents).push(agent);
+        // A checkpoint write error is not a reflection outcome: it is reported on its own and never turns a
+        // finished reflection into a second (failed) record for the same agent.
+        await this.checkpoint(statePath, state, agent);
       }
 
-      if (agents.length > 0 && state.completedAgents.length === agents.length) {
+      // Judge completion against the CURRENT roster: a persisted outcome for an agent that has since been removed must
+      // neither block finalization nor appear in the failure summary.
+      const outcomes = new Set([...state.completedAgents, ...state.failedAgents]);
+      const failedNow = state.failedAgents.filter((a) => agents.includes(a));
+      if (agents.length > 0 && agents.every((a) => outcomes.has(a))) {
+        const failureStreak: Record<string, number> = {};
+        for (const agent of failedNow) {
+          failureStreak[agent] = (state.previousStreak?.[agent] ?? 0) + 1;
+          if (failureStreak[agent] >= STREAK_WARN_AT) {
+            console.error(
+              JSON.stringify({
+                level: "warn",
+                ts: new Date().toISOString(),
+                msg: "lucid dream sweep: agent has not reflected for consecutive runs",
+                agent,
+                runs: failureStreak[agent],
+              }),
+            );
+          }
+        }
         await writeFile(
           statePath,
-          JSON.stringify({ completed: true, completedAt: new Date().toISOString() }, null, 2),
+          JSON.stringify(
+            { completed: true, completedAt: new Date().toISOString(), failedAgents: failedNow, failureStreak },
+            null,
+            2,
+          ),
           "utf-8",
         );
       }
@@ -94,6 +160,71 @@ export class LucidDreamSweep {
           level: "error",
           ts: new Date().toISOString(),
           msg: "lucid dream sweep run failed",
+          error: String(err),
+        }),
+      );
+    }
+  }
+
+  /**
+   * Retain one reflection conclusion to the agent's own Hindsight bank (rfcclub/anima#664).
+   *
+   * Opt-in per agent: without a configured bank nothing is called, so no network call is made and a
+   * room that has not opted in behaves exactly as before. `retainConclusion` never throws and refuses
+   * a bank that belongs to another agent or to a repository, so an outage or a misconfigured room
+   * cannot fail the sweep and cannot move one agent's learning into someone else's bank.
+   *
+   * Only the reflection's own conclusion is eligible. A reflection that stated none fails closed
+   * here — the raw answer may echo private context, so it is never sent instead.
+   */
+  private async retainReflection(
+    options: LucidDreamSweepOptions,
+    agent: string,
+    conclusion: string,
+  ): Promise<RetainConclusionResult | undefined> {
+    let bank: string | undefined;
+    try {
+      bank = await options.resolveHindsightBank?.(join(options.roomsDir, agent));
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: "warn",
+          ts: new Date().toISOString(),
+          msg: "lucid dream sweep: hindsight bank could not be resolved",
+          agent,
+          error: String(err),
+        }),
+      );
+      return undefined;
+    }
+    if (!bank) return undefined;
+    // Fail closed on a reflection that stated no conclusion: an empty conclusion is not a
+    // conclusion, and the raw answer (which may echo private context) is never a substitute.
+    if (conclusion.trim() === "") return undefined;
+    return (options.retainConclusionFn ?? retainConclusion)({
+      agent,
+      bank,
+      content: conclusion,
+      context: "lucid dream reflection",
+      tags: ["lucid-dream"],
+      ...options.hindsight,
+    });
+  }
+
+  /**
+   * Persist progress. A write error here is a checkpoint problem, reported on its own: it must never abort the sweep
+   * or be mistaken for a reflection outcome (the in-memory state still carries the run to its end).
+   */
+  private async checkpoint(statePath: string, state: LucidDreamSweepState, agent: string): Promise<void> {
+    try {
+      await this.saveState(statePath, state);
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          ts: new Date().toISOString(),
+          msg: "lucid dream sweep checkpoint write failed",
+          agent,
           error: String(err),
         }),
       );
@@ -129,9 +260,24 @@ export class LucidDreamSweep {
       ) {
         return null;
       }
+      // An unparseable or future start time (hand-edited state, clock stepped back) is as unusable as a stale one.
+      const startedMs = Date.parse(parsed.startedAt);
+      if (!Number.isFinite(startedMs) || startedMs > Date.now() || Date.now() - startedMs > STALE_RUN_MS) return null;
       return parsed as LucidDreamSweepState;
     } catch {
       return null; // corrupt or unreadable — start fresh
+    }
+  }
+
+  /** Consecutive failing runs per agent recorded by the previous run (empty when unknown or unreadable). */
+  private async loadStreak(statePath: string): Promise<Record<string, number>> {
+    try {
+      if (!existsSync(statePath)) return {};
+      const parsed = JSON.parse(await readFile(statePath, "utf-8"));
+      const raw = parsed.completed ? parsed.failureStreak : parsed.previousStreak;
+      return raw && typeof raw === "object" ? (raw as Record<string, number>) : {};
+    } catch {
+      return {};
     }
   }
 
