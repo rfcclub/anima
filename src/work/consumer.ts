@@ -163,6 +163,26 @@ const ISSUE_GONE = /could not resolve to an issue or pull request with the numbe
 /** GitHub's own answer for a pull request number that does not exist; anything vaguer may be an outage in disguise. */
 const PR_GONE = /could not resolve to a pull ?request with the number/i;
 /**
+ * Positive-match list of texts that indicate a transport-level failure. Only these are retried as transient remote
+ * reads; an unrecognised error is a verdict on the work, not an outage (rfcclub/anima#426). A permanent condition
+ * that happens to match one of these strings would be released up to `MAX_TRANSIENT_RELEASES` times and then blocked.
+ */
+const TRANSIENT_ERROR_PATTERNS = [
+  /error connecting to api\.github\.com/i,
+  /getaddrinfo/i,
+  /ENOTFOUND/i,
+  /EAI_AGAIN/i,
+  /ECONNREFUSED/i,
+  /ECONNRESET/i,
+  /ETIMEDOUT/i,
+  /ENETUNREACH/i,
+  /socket hang up/i,
+  /request timed out/i,
+];
+function isTransientRemoteError(text: string): boolean {
+  return TRANSIENT_ERROR_PATTERNS.some((re) => re.test(text));
+}
+/**
  * Consecutive releases for one work after a temporary remote failure (about two hours at the default backoff) before the
  * claim is reported failed. A transient outage and a permanent misconfiguration (a mistyped API base URL, a service that
  * never listens) look the same at the transport layer, so only the count separates them: after the bound the work is
@@ -462,6 +482,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
               log("info", "revision refused: the pull request no longer exists", { workId: work.workId });
               return failed;
             }
+            // Only a transport-level failure is an outage; any other error is a verdict on the job (a rejected
+            // request, a bug in the reader) and is reported failed, as before (rfcclub/anima#426 review).
+            if (!isTransientRemoteError(text)) {
+              log("error", "pull request lookup failed; reporting the claim failed", { workId: work.workId, error: text.slice(0, 200) });
+              return failed;
+            }
             return releaseAfterRemoteFailure(work.workId, "pull request lookup", error);
           }
           remoteReadSucceeded(work.workId, "pull request lookup");
@@ -476,8 +502,14 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           try {
             feedback = await deps.validateRevision?.(current);
           } catch (error) {
+            const text = errorText(error);
+            if (!isTransientRemoteError(text)) {
+              log("error", "revision feedback check failed; reporting the claim failed", { workId: work.workId, error: text.slice(0, 200) });
+              return failed;
+            }
             return releaseAfterRemoteFailure(work.workId, "revision feedback check", error);
           }
+          remoteReadSucceeded(work.workId, "revision feedback check");
           if (feedback && !feedback.ok) {
             log("info", "revision refused: review feedback changed", { workId: work.workId, reason: feedback.reason });
             return failed;

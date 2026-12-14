@@ -466,6 +466,38 @@ describe("a remote read before the session (#426)", () => {
     expect(work.blockedReason).toBe("pull request lookup kept failing");
   });
 
+  test("a non-transient pull-request error is reported failed, not released", async () => {
+    const { handler } = handlerWith({
+      github: { ...github, pullRequest: async () => { throw new Error("GraphQL: Resource not accessible by integration"); } },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "report", report: { outcome: "failed" } });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a successful feedback check after a failed one resets the consecutive-failure count", async () => {
+    // The counter must count consecutive failures: a work whose feedback read failed once per revision and then
+    // answered every time must never accumulate its way into the bound (rfcclub/anima#426 review).
+    let fail = true;
+    const { handler } = handlerWith({
+      validateRevision: async () => { if (fail) throw new Error("error connecting to api.github.com"); return { ok: true }; },
+    });
+    const revise = revising();
+    const retries = () => store.countEventsSince("wabc1234ef0",
+      "remote-lookup-retry:revision feedback check", "remote-lookup-recovered:revision feedback check");
+    expect((await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() })).kind).toBe("release");
+    expect(retries()).toBe(1);
+    fail = false;
+    await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(retries()).toBe(0);
+    fail = true;
+    for (let i = 0; i < 5; i++) {
+      expect((await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() })).kind).toBe("release");
+    }
+    expect(retries()).toBe(5);
+  });
+
   test("a connection error thrown after the session is never turned into a release", async () => {
     // The session already ran and closed: releasing here would re-run the whole start-work turn (#426 review).
     const executor = new FakeExecutor();
