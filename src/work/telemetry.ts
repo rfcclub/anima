@@ -51,16 +51,33 @@ export function sessionCostReader(
       const tables = (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>)
         .map((t) => t.name);
       if (!tables.includes("provider_calls") || !tables.includes("token_usage")) return null;
+      // The ledger's `coverage` is what decides whether a call's usage is known at all. A call counts as fully
+      // measured only when it is `complete` *and* its detail rows carry every count: a call marked complete whose
+      // usage row is missing, or holds a NULL count, still has usage nobody observed, so it is incomplete too.
       const parents = db
         .query(
-          `SELECT COUNT(*) AS calls, COALESCE(SUM(latency_ms), 0) AS modelMs,
-                  COALESCE(SUM(coverage <> 'complete'), 0) AS incomplete
-           FROM provider_calls WHERE work_id = ? AND session_no = ?`,
+          `SELECT COUNT(*) AS calls, COALESCE(SUM(p.latency_ms), 0) AS modelMs,
+                  COALESCE(SUM(CASE WHEN p.coverage <> 'complete' OR u.call_id IS NULL OR u.missing > 0 THEN 1 ELSE 0 END), 0)
+                    AS incomplete
+           FROM provider_calls p
+           LEFT JOIN (
+             SELECT call_id,
+                    SUM(CASE WHEN input_tokens IS NULL OR output_tokens IS NULL
+                              OR cache_read_tokens IS NULL OR cache_write_tokens IS NULL THEN 1 ELSE 0 END) AS missing
+             FROM token_usage GROUP BY call_id
+           ) u ON u.call_id = p.call_id
+           WHERE p.work_id = ? AND p.session_no = ?`,
         )
         .get(workId, sessionNo) as { calls: number; modelMs: number; incomplete: number } | null;
       if (!parents || parents.calls === 0) return null;
-      // A detail row is left-joined so a call that reported no usage is still counted; a session with any such call
-      // has no complete total, so its tokens and cost are unknown instead of the sum of the calls that did report.
+      if (parents.incomplete !== 0) {
+        // Nothing is summed at all here: a subtotal of the calls that did report would pass for the session's own
+        // total in a mixed session. Latency and the call count are measured either way, so they stay.
+        return {
+          complete: false, modelMs: parents.modelMs, modelCalls: parents.calls,
+          inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null, costUsd: null,
+        };
+      }
       const rows = db
         .query(
           `SELECT u.provider, u.model, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens
@@ -71,7 +88,6 @@ export function sessionCostReader(
           provider: string | null; model: string | null; input_tokens: number | null; output_tokens: number | null;
           cache_read_tokens: number | null; cache_write_tokens: number | null;
         }>;
-      const complete = parents.incomplete === 0;
       const pricer = createPricer(loadPricing);
       let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost = 0;
       for (const r of rows) {
@@ -80,12 +96,9 @@ export function sessionCostReader(
         cost += pricer.cost(i, o, cr, cw, r.provider ?? "unknown", r.model ?? "unknown");
       }
       return {
-        complete, modelMs: parents.modelMs, modelCalls: parents.calls,
-        inputTokens: complete ? input : null,
-        outputTokens: complete ? output : null,
-        cacheReadTokens: complete ? cacheRead : null,
-        cacheWriteTokens: complete ? cacheWrite : null,
-        costUsd: complete ? Math.round(cost * 10000) / 10000 : null,
+        complete: true, modelMs: parents.modelMs, modelCalls: parents.calls,
+        inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite,
+        costUsd: Math.round(cost * 10000) / 10000,
       };
     } catch {
       return null;
@@ -237,16 +250,17 @@ export interface LaneAggregate {
   wallMs: number;
   modelMs: number;
   modelCalls: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  costUsd: number;
   /**
-   * Sessions in the group whose usage the ledger could not state (no ledger row, or a `partial` / `unknown` call). The
-   * token and dollar totals above cover only the measured rows, so a group with any of these must not read as a
-   * definite total.
+   * Usage totals for the group; `null` when any session in it had usage the ledger could not state (no ledger row, or
+   * a `partial` / `unknown` call). A subtotal of the measured sessions must never read as the group's own total, so an
+   * incomplete group states no total at all rather than a definite number that is too low.
    */
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  costUsd: number | null;
+  /** Sessions in the group whose usage the ledger could not state; non-zero exactly when the totals above are null. */
   unknownCostSessions: number;
   /** Share of the group's sessions that ended at the deadline, 0 when the group has none. */
   deadlineShare: number;
@@ -322,10 +336,14 @@ function aggregate(sessions: SessionTelemetry[], keyOf: (r: SessionTelemetry) =>
       // `null` is an unobserved cost (a missing ledger, or a call whose usage was not complete), not a measured zero.
       if (r.costUsd === null) unknownCostSessions++;
     }
+    // An incomplete group has no total: the sums below cover only the sessions that reported usage, so they are
+    // withheld rather than presented as the group's own.
+    const known = unknownCostSessions === 0;
     return {
       key, sessions: rows.length, works: new Set(rows.map((r) => r.workId)).size, wallMs, modelMs, modelCalls,
-      inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite,
-      costUsd: Math.round(cost * 10000) / 10000, unknownCostSessions,
+      inputTokens: known ? input : null, outputTokens: known ? output : null,
+      cacheReadTokens: known ? cacheRead : null, cacheWriteTokens: known ? cacheWrite : null,
+      costUsd: known ? Math.round(cost * 10000) / 10000 : null, unknownCostSessions,
       deadlineShare: rows.length === 0 ? 0 : Math.round(((stopCauses.deadline ?? 0) / rows.length) * 10000) / 10000,
       stopCauses,
     };
@@ -417,7 +435,7 @@ function unknownText(unknown: number, what: string, because: string): string {
  */
 function costText(row: LaneAggregate): string {
   const unknown = row.unknownCostSessions;
-  return unknown === 0 ? `$${row.costUsd.toFixed(4)}` : unknownText(unknown, "cost", "a complete ledger");
+  return row.costUsd === null ? unknownText(unknown, "cost", "a complete ledger") : `$${row.costUsd.toFixed(4)}`;
 }
 
 /**
@@ -426,9 +444,9 @@ function costText(row: LaneAggregate): string {
  */
 function tokenText(row: LaneAggregate): string {
   const unknown = row.unknownCostSessions;
-  return unknown === 0
-    ? `${row.inputTokens} in / ${row.outputTokens} out tokens`
-    : unknownText(unknown, "tokens", "complete usage");
+  return row.inputTokens === null || row.outputTokens === null
+    ? unknownText(unknown, "tokens", "complete usage")
+    : `${row.inputTokens} in / ${row.outputTokens} out tokens`;
 }
 
 /** The report as plain text, for the CLI and for a scheduled note to the owner. */

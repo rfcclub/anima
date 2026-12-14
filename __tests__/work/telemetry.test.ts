@@ -652,6 +652,25 @@ describe("a session's cost is unknown when the ledger is not complete (AC-1, AC-
     expect(cost.costUsd).toBeNull();
   });
 
+  test("a call marked complete that left no usage row is still unknown, never a measured zero", () => {
+    const l = new TokenLedger(new Database(costPath));
+    // `complete` says the ledger settled the call; with no detail row, what it used was still never observed.
+    call(l, "c1", "complete", 900, []);
+    const cost = sessionCostReader(costPath, () => PRICES)(WORK, 1)!;
+    expect(cost).toMatchObject({ complete: false, modelCalls: 1, modelMs: 900, costUsd: null });
+    expect(cost.inputTokens).toBeNull();
+    expect(cost.outputTokens).toBeNull();
+  });
+
+  test("a complete call whose usage row holds a NULL count is unknown, not zero", () => {
+    const l = new TokenLedger(new Database(costPath));
+    call(l, "c1", "complete", 900, [{ ...detail, cacheReadTokens: null }]);
+    const cost = sessionCostReader(costPath, () => PRICES)(WORK, 1)!;
+    expect(cost.complete).toBe(false);
+    expect(cost.cacheReadTokens).toBeNull();
+    expect(cost.costUsd).toBeNull();
+  });
+
   test("a complete ledger reports complete totals, so an observed zero stays an observed zero", () => {
     ledger();
     expect(sessionCostReader(costPath, () => PRICES)(WORK, 1)).toMatchObject({
@@ -690,6 +709,10 @@ describe("a session's cost is unknown when the ledger is not complete (AC-1, AC-
     // The one measured call's 400/80 is not the group's usage: the other call never reported what it used.
     expect(text).not.toContain("400 in / 80 out tokens");
     expect(text).toContain("tokens unknown (1 session without complete usage)");
+    // The structured aggregate withholds the totals too, so a JSON consumer cannot read a subtotal as definite.
+    expect(report.perAdapter[0]).toMatchObject({
+      sessions: 1, unknownCostSessions: 1, inputTokens: null, outputTokens: null, costUsd: null,
+    });
   });
 
   test("a group with a complete ledger still prints its measured cost", () => {
