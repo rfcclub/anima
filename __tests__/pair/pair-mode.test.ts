@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -1093,6 +1102,207 @@ describe("Pair mode (rfcclub/anima#275)", () => {
       expect(ev.verified).toBe(false);
       expect(ev.protectedViolations).toContain("secret/trap.fifo");
       expect(ev.treeDigest).toMatch(/^[a-f0-9]{64}$/);
+    }
+  });
+
+  test("round-3 regressions: fail-closed git/null-HEAD, >1MiB + symlink hash, sanitized check env, grandchild timeout", async () => {
+    // (a) Non-git directory and corrupt .git fail closed (verified === false);
+    // unborn empty repo committing post-inspect rejects approve().
+    {
+      const nonGitDir = mkdtempSync(join(tmpdir(), "anima-pair-nongit-"));
+      tempDirs.push(nonGitDir);
+      const evNonGit = await verifyHostEvidence({ cwd: nonGitDir });
+      expect(evNonGit.verified).toBe(false);
+      expect(evNonGit.headCommit).toBeNull();
+      expect(evNonGit.reasons.some((r) => /rev-parse --git-dir/i.test(r))).toBe(true);
+
+      // Corrupt .git/config fails closed (rev-parse --git-dir or git config probe).
+      const { repoDir: corruptConfigRepo } = createTempGitRepo();
+      writeFileSync(join(corruptConfigRepo, ".git", "config"), "[broken\n\tnot valid ini\n");
+      const evCorruptConfig = await verifyHostEvidence({ cwd: corruptConfigRepo, baseBranch: "main" });
+      expect(evCorruptConfig.verified).toBe(false);
+      expect(
+        evCorruptConfig.reasons.some((r) =>
+          /git repository check failed|git config probe failed/i.test(r),
+        ),
+      ).toBe(true);
+
+      // Corrupt .git/HEAD fails closed.
+      const { repoDir: corruptHeadRepo } = createTempGitRepo();
+      writeFileSync(join(corruptHeadRepo, ".git", "HEAD"), "not-a-valid-ref\n");
+      const evCorruptHead = await verifyHostEvidence({ cwd: corruptHeadRepo, baseBranch: "main" });
+      expect(evCorruptHead.verified).toBe(false);
+      expect(
+        evCorruptHead.reasons.some((r) => /rev-parse --git-dir|rev-parse HEAD/i.test(r)),
+      ).toBe(true);
+
+      // Unborn empty git repo (headCommit === null) committing post-inspect rejects approve().
+      const unbornDir = mkdtempSync(join(tmpdir(), "anima-pair-unborn-"));
+      tempDirs.push(unbornDir);
+      Bun.spawnSync(["git", "init", "-b", "main"], { cwd: unbornDir });
+      Bun.spawnSync(["git", "config", "user.email", "test@anima.invalid"], { cwd: unbornDir });
+      Bun.spawnSync(["git", "config", "user.name", "ANIMA Test"], { cwd: unbornDir });
+
+      const noopBackend: PairBackend = {
+        kind: "mock",
+        async run(): Promise<PairBackendResult> {
+          return { state: "done", sessionId: "unborn-sess", summary: "noop on unborn repo" };
+        },
+      };
+      const controller = new PairController({
+        backends: { mock: noopBackend },
+        candidates: [{ backend: "mock", provider: "test", model: "m" }],
+      });
+      try {
+        await controller.dispatch({ prompt: "unborn check", cwd: unbornDir, baseBranch: "main" });
+        const report = await controller.waitForReport(5000);
+        expect(report.evidence.verified).toBe(true);
+        expect(report.evidence.headCommit).toBeNull();
+
+        // Now make the first commit after inspection.
+        writeFileSync(join(unbornDir, "first.txt"), "hello\n");
+        Bun.spawnSync(["git", "add", "first.txt"], { cwd: unbornDir });
+        Bun.spawnSync(["git", "commit", "-m", "initial commit"], { cwd: unbornDir });
+
+        await expect(
+          controller.decide({ action: "approve", checkpointHash: report.evidence.checkpointHash }),
+        ).rejects.toThrow(/HEAD changed since report inspection/i);
+      } finally {
+        controller.dispose();
+      }
+    }
+
+    // (b) >1 MiB protected file edited past 1 MiB at identical size (even with --assume-unchanged)
+    // AND retargeted protected symlink are detected in protectedViolations and treeDigest.
+    {
+      const { repoDir } = createTempGitRepo();
+      const bigFilePath = join(repoDir, "big-protected.bin");
+      const fileSize = 1024 * 1024 + 65_536; // 1 MiB + 64 KiB
+      const initialBuf = Buffer.alloc(fileSize, 0x41); // 'A'
+      writeFileSync(bigFilePath, initialBuf);
+
+      writeFileSync(join(repoDir, "target-a.txt"), "target A\n");
+      writeFileSync(join(repoDir, "target-b.txt"), "target B\n");
+      const linkPath = join(repoDir, "protected-link");
+      symlinkSync("target-a.txt", linkPath);
+
+      Bun.spawnSync(["git", "add", "big-protected.bin", "target-a.txt", "target-b.txt", "protected-link"], {
+        cwd: repoDir,
+      });
+      Bun.spawnSync(["git", "commit", "-m", "add large protected file and symlink"], { cwd: repoDir });
+
+      const protect = ["big-protected.bin", "protected-link"];
+      const baseline = captureProtectedBaseline(repoDir, protect);
+      const evBefore = await verifyHostEvidence({
+        cwd: repoDir,
+        baseBranch: "main",
+        protect,
+        protectedBaseline: baseline,
+      });
+      expect(evBefore.verified).toBe(true);
+
+      // Hide big-protected.bin from git status via --assume-unchanged and flip a single byte past 1 MiB.
+      Bun.spawnSync(["git", "update-index", "--assume-unchanged", "big-protected.bin"], { cwd: repoDir });
+      const mutatedBuf = Buffer.from(initialBuf);
+      mutatedBuf[1024 * 1024 + 12_345] = 0x42; // 'B', identical file size
+      writeFileSync(bigFilePath, mutatedBuf);
+
+      const evAfterBigEdit = await verifyHostEvidence({
+        cwd: repoDir,
+        baseBranch: "main",
+        protect,
+        protectedBaseline: baseline,
+      });
+      expect(evAfterBigEdit.verified).toBe(false);
+      expect(evAfterBigEdit.protectedViolations).toContain("big-protected.bin");
+      expect(evAfterBigEdit.treeDigest).not.toBe(evBefore.treeDigest);
+
+      // Restore big-protected.bin and retarget the protected symlink without touching targets.
+      writeFileSync(bigFilePath, initialBuf);
+      Bun.spawnSync(["git", "update-index", "--no-assume-unchanged", "big-protected.bin"], { cwd: repoDir });
+      unlinkSync(linkPath);
+      symlinkSync("target-b.txt", linkPath);
+
+      const evAfterSymlinkRetarget = await verifyHostEvidence({
+        cwd: repoDir,
+        baseBranch: "main",
+        protect,
+        protectedBaseline: baseline,
+      });
+      expect(evAfterSymlinkRetarget.verified).toBe(false);
+      expect(evAfterSymlinkRetarget.protectedViolations).toContain("protected-link");
+      expect(evAfterSymlinkRetarget.treeDigest).not.toBe(evBefore.treeDigest);
+    }
+
+    // (c) Host secrets in process.env are stripped from runHostCheck unless listed in allowEnv;
+    // explicit check.env and isolated HOME/TMPDIR are applied.
+    {
+      const { repoDir } = createTempGitRepo();
+      const secretKey = "ANIMA_PAIR_TEST_HOST_SECRET";
+      const allowedKey = "ANIMA_PAIR_TEST_ALLOWED_VAR";
+      const prevSecret = process.env[secretKey];
+      const prevAllowed = process.env[allowedKey];
+      process.env[secretKey] = "super-secret-value";
+      process.env[allowedKey] = "allowed-value";
+
+      try {
+        const inspectEnvScript =
+          "console.log(JSON.stringify({ secret: process.env.ANIMA_PAIR_TEST_HOST_SECRET ?? null, allowed: process.env.ANIMA_PAIR_TEST_ALLOWED_VAR ?? null, explicit: process.env.EXPLICIT_CHECK_VAR ?? null, home: process.env.HOME ?? null }))";
+        const ev = await verifyHostEvidence({
+          cwd: repoDir,
+          baseBranch: "main",
+          checks: [
+            {
+              name: "env-isolation",
+              command: [process.execPath, "-e", inspectEnvScript],
+              allowEnv: [allowedKey],
+              env: { EXPLICIT_CHECK_VAR: "explicit-ok" },
+            },
+          ],
+        });
+        expect(ev.verified).toBe(true);
+        expect(ev.checks).toHaveLength(1);
+        const parsed = JSON.parse(ev.checks[0]!.output) as {
+          secret: string | null;
+          allowed: string | null;
+          explicit: string | null;
+          home: string | null;
+        };
+        expect(parsed.secret).toBeNull();
+        expect(parsed.allowed).toBe("allowed-value");
+        expect(parsed.explicit).toBe("explicit-ok");
+        expect(parsed.home).not.toBe(process.env.HOME);
+        expect(parsed.home).toContain("anima-pair-check-");
+      } finally {
+        if (prevSecret === undefined) delete process.env[secretKey];
+        else process.env[secretKey] = prevSecret;
+        if (prevAllowed === undefined) delete process.env[allowedKey];
+        else process.env[allowedKey] = prevAllowed;
+      }
+    }
+
+    // (d) Check spawning a sleeping grandchild holding stdout open times out and resolves within ~500ms.
+    {
+      const { repoDir } = createTempGitRepo();
+      // Leader exits immediately while sleeping grandchild holds stdout FD open.
+      const t0 = Date.now();
+      const evGrandchild = await verifyHostEvidence({
+        cwd: repoDir,
+        baseBranch: "main",
+        checks: [
+          {
+            name: "grandchild-stdout-hold",
+            command: ["sh", "-c", "sleep 30 & echo spawned-grandchild"],
+            timeoutMs: 120,
+          },
+        ],
+      });
+      const elapsed = Date.now() - t0;
+      expect(evGrandchild.verified).toBe(false);
+      expect(evGrandchild.checks[0]?.passed).toBe(false);
+      expect(evGrandchild.checks[0]?.exitCode).toBe(124);
+      expect(evGrandchild.checks[0]?.output).toContain("timed out after 120ms");
+      expect(elapsed).toBeLessThan(600);
     }
   });
 });

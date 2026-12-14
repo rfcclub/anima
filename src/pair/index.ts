@@ -16,7 +16,11 @@ export {
   type VerifyHostEvidenceOptions,
 } from "./controller";
 
-export { killWithEscalation, type KillableChild } from "./process";
+export {
+  killWithEscalation,
+  type KillWithEscalationOptions,
+  type KillableChild,
+} from "./process";
 
 export {
   buildLowEnv,

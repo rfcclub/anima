@@ -24,6 +24,10 @@ export interface HostVerificationCheck {
   name: string;
   command: string[];
   timeoutMs?: number;
+  /** Parent environment keys explicitly allowed through `sanitizedEnv` for this check. */
+  allowEnv?: string[];
+  /** Explicit environment overrides injected into this check's isolated environment. */
+  env?: Record<string, string>;
 }
 
 export interface HostCheckResult {

@@ -12,8 +12,10 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   readSync,
   rmSync,
+  type Stats,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,6 +43,8 @@ const QUOTA_ERROR_PATTERN = /\b(429|quota|rate[- ]?limit|too many requests|exhau
 export const DEFAULT_HOST_CHECK_TIMEOUT_MS = 30_000;
 const GIT_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_FILE_READ_BYTES = 1024 * 1024;
+const HASH_CHUNK_BYTES = 64 * 1024;
+const POST_KILL_STREAM_GRACE_MS = 200;
 
 const BASE_NEUTRAL_GIT_ARGS = [
   "-c",
@@ -77,8 +81,53 @@ interface PorcelainEntry {
   untracked: boolean;
 }
 
-function sha256Hex(data: string | Uint8Array): string {
-  return createHash("sha256").update(data).digest("hex");
+function sha256Hex(data: string | Uint8Array | Iterable<Uint8Array>): string {
+  const hash = createHash("sha256");
+  if (typeof data === "string" || data instanceof Uint8Array) {
+    hash.update(data);
+  } else {
+    for (const chunk of data) {
+      hash.update(chunk);
+    }
+  }
+  return hash.digest("hex");
+}
+
+function describeNonRegularStat(stat: Stats): string {
+  return stat.isFIFO()
+    ? "fifo"
+    : stat.isSymbolicLink()
+      ? "symlink"
+      : stat.isSocket()
+        ? "socket"
+        : stat.isDirectory()
+          ? "directory"
+          : stat.isCharacterDevice()
+            ? "char_device"
+            : stat.isBlockDevice()
+              ? "block_device"
+              : "non_regular";
+}
+
+function* iterRegularFileChunks(
+  fullPath: string,
+  chunkSize = HASH_CHUNK_BYTES,
+): Generator<Buffer> {
+  const fd = openSync(fullPath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(chunkSize);
+    while (true) {
+      const bytesRead = readSync(fd, buf, 0, chunkSize, null);
+      if (bytesRead <= 0) break;
+      yield buf.subarray(0, bytesRead);
+    }
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close error.
+    }
+  }
 }
 
 /**
@@ -98,20 +147,7 @@ export function safeReadRegularFile(
   }
 
   if (!stat.isFile()) {
-    const detail = stat.isFIFO()
-      ? "fifo"
-      : stat.isSymbolicLink()
-        ? "symlink"
-        : stat.isSocket()
-          ? "socket"
-          : stat.isDirectory()
-            ? "directory"
-            : stat.isCharacterDevice()
-              ? "char_device"
-              : stat.isBlockDevice()
-                ? "block_device"
-                : "non_regular";
-    return { kind: "non_regular", detail };
+    return { kind: "non_regular", detail: describeNonRegularStat(stat) };
   }
 
   if (stat.size > maxBytes) {
@@ -254,10 +290,12 @@ function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string } {
   return { ok: res.ok, stdout: res.stdout.trim() };
 }
 
-function checkExecutableGitConfig(cwd: string): "filter" | "command" | null {
+function checkExecutableGitConfig(
+  cwd: string,
+): { risk: "filter" | "command" | null; ok: boolean } {
   const res = runGitRaw(cwd, ["config", "--list", "--null"], { includeDiffNeutral: false });
-  if (!res.ok) return null;
-  return executableGitConfig(res.stdout);
+  if (!res.ok) return { risk: null, ok: false };
+  return { risk: executableGitConfig(res.stdout), ok: true };
 }
 
 function normalizeRepoPath(p: string): string {
@@ -365,27 +403,45 @@ function expandPathFiles(cwd: string, repoPath: string): string[] {
 }
 
 function snapshotFile(cwd: string, repoPath: string): ProtectedFileSnapshotEntry | null {
-  const readRes = safeReadRegularFile(join(cwd, repoPath));
-  if (readRes.kind === "missing") return null;
-  if (readRes.kind === "non_regular") {
+  const fullPath = join(cwd, repoPath);
+  let stat: Stats;
+  try {
+    stat = lstatSync(fullPath);
+  } catch {
+    return null;
+  }
+
+  if (stat.isSymbolicLink()) {
+    let target: string;
+    try {
+      target = readlinkSync(fullPath);
+    } catch {
+      return null;
+    }
+    return {
+      mtimeMs: stat.mtimeMs,
+      size: -1,
+      sha256: sha256Hex(`symlink:${target}`),
+    };
+  }
+
+  if (!stat.isFile()) {
     return {
       mtimeMs: 0,
       size: -1,
-      sha256: sha256Hex(`non_regular:${readRes.detail}`),
+      sha256: sha256Hex(`non_regular:${describeNonRegularStat(stat)}`),
     };
   }
-  if (readRes.kind === "too_large") {
+
+  try {
     return {
-      mtimeMs: readRes.mtimeMs,
-      size: readRes.size,
-      sha256: sha256Hex(Buffer.concat([Buffer.from(`too_large:${readRes.size}:`), readRes.data])),
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      sha256: sha256Hex(iterRegularFileChunks(fullPath)),
     };
+  } catch {
+    return null;
   }
-  return {
-    mtimeMs: readRes.mtimeMs,
-    size: readRes.size,
-    sha256: sha256Hex(readRes.data),
-  };
 }
 
 function scanProtectedFilesOnDisk(cwd: string, protect: string[]): ProtectedBaselineSnapshot {
@@ -466,18 +522,12 @@ function resolveBaseBranch(
 }
 
 function appendSafeFileDigest(chunks: Buffer[], prefix: string, cwd: string, filePath: string): void {
-  chunks.push(Buffer.from(`\0${prefix}:${filePath}\0`));
-  const res = safeReadRegularFile(join(cwd, filePath));
-  if (res.kind === "ok") {
-    chunks.push(res.data);
-  } else if (res.kind === "too_large") {
-    chunks.push(Buffer.from(`<too_large:${res.size}>`));
-    chunks.push(res.data);
-  } else if (res.kind === "non_regular") {
-    chunks.push(Buffer.from(`<non_regular:${res.detail}>`));
-  } else {
-    chunks.push(Buffer.from("<missing>"));
+  const meta = snapshotFile(cwd, filePath);
+  if (!meta) {
+    chunks.push(Buffer.from(`\0${prefix}:${filePath}\0<missing>`));
+    return;
   }
+  chunks.push(Buffer.from(`\0${prefix}:${filePath}\0${meta.size}:${meta.sha256}`));
 }
 
 function computeTreeDigest(
@@ -486,37 +536,44 @@ function computeTreeDigest(
   protectedBaseline?: ProtectedBaselineSnapshot,
 ): string {
   const chunks: Buffer[] = [];
-  const gitConfigRisk = checkExecutableGitConfig(cwd);
+  const gitDirRes = runGit(cwd, ["rev-parse", "--git-dir"]);
 
-  if (gitConfigRisk) {
-    chunks.push(Buffer.from(`executable-git-config:${gitConfigRisk}\0`));
+  if (!gitDirRes.ok) {
+    chunks.push(Buffer.from("git-dir-failed\0"));
   } else {
-    const statusRes = runGitRaw(cwd, ["status", "--porcelain=v1", "-z", "-uall"]);
-    const diffIndexRes = runGitRaw(cwd, ["diff-index", "--raw", "-z", "HEAD"]);
-    chunks.push(
-      Buffer.from("status\0"),
-      statusRes.raw,
-      Buffer.from("\0diff-index\0"),
-      diffIndexRes.raw,
-    );
+    const gitConfigCheck = checkExecutableGitConfig(cwd);
+    if (!gitConfigCheck.ok) {
+      chunks.push(Buffer.from("git-config-probe-failed\0"));
+    } else if (gitConfigCheck.risk) {
+      chunks.push(Buffer.from(`executable-git-config:${gitConfigCheck.risk}\0`));
+    } else {
+      const statusRes = runGitRaw(cwd, ["status", "--porcelain=v1", "-z", "-uall"]);
+      const diffIndexRes = runGitRaw(cwd, ["diff-index", "--raw", "-z", "HEAD"]);
+      chunks.push(
+        Buffer.from(`status:${statusRes.ok ? 1 : 0}\0`),
+        statusRes.raw,
+        Buffer.from(`\0diff-index:${diffIndexRes.ok ? 1 : 0}\0`),
+        diffIndexRes.raw,
+      );
 
-    const filesToHash = new Set<string>();
-    if (statusRes.ok && statusRes.stdout) {
-      for (const entry of parsePorcelainZ(statusRes.stdout)) {
-        if (entry.ignored) continue;
-        if (entry.untracked) {
-          for (const filePath of expandPathFiles(cwd, entry.path)) {
-            filesToHash.add(filePath);
+      const filesToHash = new Set<string>();
+      if (statusRes.ok && statusRes.stdout) {
+        for (const entry of parsePorcelainZ(statusRes.stdout)) {
+          if (entry.ignored) continue;
+          if (entry.untracked) {
+            for (const filePath of expandPathFiles(cwd, entry.path)) {
+              filesToHash.add(filePath);
+            }
+          } else {
+            filesToHash.add(entry.path);
+            if (entry.origPath) filesToHash.add(entry.origPath);
           }
-        } else {
-          filesToHash.add(entry.path);
-          if (entry.origPath) filesToHash.add(entry.origPath);
         }
       }
-    }
 
-    for (const filePath of [...filesToHash].sort()) {
-      appendSafeFileDigest(chunks, "tree", cwd, filePath);
+      for (const filePath of [...filesToHash].sort()) {
+        appendSafeFileDigest(chunks, "tree", cwd, filePath);
+      }
     }
   }
 
@@ -540,41 +597,154 @@ function computeTreeDigest(
   return sha256Hex(Buffer.concat(chunks));
 }
 
-async function runHostCheck(cwd: string, check: HostVerificationCheck): Promise<HostCheckResult> {
-  const timeoutMs = check.timeoutMs ?? DEFAULT_HOST_CHECK_TIMEOUT_MS;
-  const child = Bun.spawn(check.command, {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+async function drainStreamWithAbort(
+  stream: ReadableStream<Uint8Array> | null,
+  signal: AbortSignal,
+  onChunk?: (text: string) => void,
+): Promise<string> {
+  if (!stream) return "";
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let output = "";
 
-  let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let killPromise: Promise<void> | undefined;
-  if (timeoutMs > 0) {
-    timer = setTimeout(() => {
-      timedOut = true;
-      killPromise = killWithEscalation(child);
-    }, timeoutMs);
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal.aborted) {
+    onAbort();
+    reader.releaseLock();
+    return "";
   }
+  signal.addEventListener("abort", onAbort, { once: true });
 
   try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const text = decoder.decode(value, { stream: true });
+      output += text;
+      if (text.length > 0) onChunk?.(text);
+    }
+    const tail = decoder.decode();
+    if (tail.length > 0) {
+      output += tail;
+      onChunk?.(tail);
+    }
+  } catch {
+    // Stream cancelled or closed on timeout.
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    reader.releaseLock();
+  }
+  return output;
+}
+
+async function runHostCheck(
+  cwd: string,
+  check: HostVerificationCheck,
+  parentEnv: Record<string, string | undefined> = process.env,
+): Promise<HostCheckResult> {
+  const timeoutMs = check.timeoutMs ?? DEFAULT_HOST_CHECK_TIMEOUT_MS;
+  const root = mkdtempSync(join(tmpdir(), "anima-pair-check-"));
+  const home = join(root, "home");
+  const tmp = join(root, "tmp");
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let capTimer: ReturnType<typeof setTimeout> | undefined;
+  const streamAbort = new AbortController();
+
+  try {
+    mkdirSync(home, { recursive: true });
+    mkdirSync(tmp, { recursive: true });
+
+    const env = sanitizedEnv(parentEnv, { home, tmp });
+    for (const key of check.allowEnv ?? []) {
+      const value = parentEnv[key];
+      if (value !== undefined) {
+        env[key] = value;
+      }
+    }
+    for (const [key, value] of Object.entries(check.env ?? {})) {
+      env[key] = value;
+    }
+
+    const useProcessGroup = process.platform !== "win32";
+    const child = Bun.spawn(check.command, {
+      cwd,
+      env,
+      detached: useProcessGroup,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    let stdoutBuf = "";
+    let stderrBuf = "";
+    const stdoutPromise = drainStreamWithAbort(
+      child.stdout as ReadableStream<Uint8Array> | null,
+      streamAbort.signal,
+      (chunk) => {
+        stdoutBuf += chunk;
+      },
+    );
+    const stderrPromise = drainStreamWithAbort(
+      child.stderr as ReadableStream<Uint8Array> | null,
+      streamAbort.signal,
+      (chunk) => {
+        stderrBuf += chunk;
+      },
+    );
+
+    let timedOut = false;
+    let killPromise: Promise<void> | undefined;
+    let resolveTimeoutCap: (() => void) | undefined;
+    const timeoutCapPromise = new Promise<void>((resolve) => {
+      resolveTimeoutCap = resolve;
+    });
+
+    if (timeoutMs > 0) {
+      const graceMs = Math.min(250, Math.max(50, timeoutMs));
+      timer = setTimeout(() => {
+        timedOut = true;
+        killPromise = killWithEscalation(child, {
+          graceMs,
+          processGroup: useProcessGroup,
+        }).finally(() => {
+          streamAbort.abort();
+          capTimer = setTimeout(() => resolveTimeoutCap?.(), POST_KILL_STREAM_GRACE_MS);
+        });
+      }, timeoutMs);
+    }
+
+    const completion = Promise.all([stdoutPromise, stderrPromise, child.exited]);
+    const result = await Promise.race([
+      completion.then(([stdout, stderr, exitCode]) => ({
+        completed: true as const,
+        stdout,
+        stderr,
+        exitCode,
+      })),
+      timeoutCapPromise.then(() => ({
+        completed: false as const,
+        stdout: stdoutBuf,
+        stderr: stderrBuf,
+        exitCode: 124,
+      })),
     ]);
     if (killPromise) await killPromise;
-    const combined = `${stdout}${stderr}`.trim();
+
+    const combined = `${result.stdout}${result.stderr}`.trim();
     return {
       name: check.name,
       command: check.command,
-      passed: !timedOut && exitCode === 0,
-      exitCode: timedOut ? 124 : exitCode,
+      passed: !timedOut && result.completed && result.exitCode === 0,
+      exitCode: timedOut ? 124 : result.exitCode,
       output: timedOut ? `${combined}\n[timed out after ${timeoutMs}ms]`.trim() : combined,
     };
   } finally {
     if (timer) clearTimeout(timer);
+    if (capTimer) clearTimeout(capTimer);
+    streamAbort.abort();
+    rmSync(root, { recursive: true, force: true });
   }
 }
 
@@ -587,6 +757,8 @@ export interface VerifyHostEvidenceOptions {
   checks?: HostVerificationCheck[];
   workerState?: PairReportState;
   claimedVerified?: boolean;
+  /** Parent environment source used with `sanitizedEnv` for host checks (defaults to `process.env`). */
+  parentEnv?: Record<string, string | undefined>;
 }
 
 /**
@@ -597,90 +769,122 @@ export async function verifyHostEvidence(
   options: VerifyHostEvidenceOptions,
 ): Promise<HostVerificationEvidence> {
   const { baseBranch, baseCommit } = resolveBaseBranch(options.cwd, options.baseBranch);
-  const headRes = runGit(options.cwd, ["rev-parse", "HEAD"]);
-  const headCommit = headRes.ok && headRes.stdout ? headRes.stdout : null;
-
-  const gitConfigRisk = checkExecutableGitConfig(options.cwd);
   const protect = options.protect ?? [];
+  const reasons: string[] = [];
 
-  const compareRefs: string[] = [];
-  if (baseCommit && headCommit && baseCommit !== headCommit) {
-    const mergeBaseRes = runGit(options.cwd, ["merge-base", baseBranch, "HEAD"]);
-    compareRefs.push(mergeBaseRes.ok && mergeBaseRes.stdout ? mergeBaseRes.stdout : baseBranch);
-  }
-  if (
-    options.startingHead &&
-    headCommit &&
-    options.startingHead !== headCommit &&
-    !compareRefs.includes(options.startingHead)
-  ) {
-    compareRefs.push(options.startingHead);
-  }
-
+  const gitDirRes = runGit(options.cwd, ["rev-parse", "--git-dir"]);
+  let headCommit: string | null = null;
   const commitSet = new Set<string>();
   const changedSet = new Set<string>();
 
-  if (!gitConfigRisk) {
-    for (const compareRef of compareRefs) {
-      if (!headCommit || compareRef === headCommit) continue;
-      const logRes = runGit(options.cwd, ["log", "--format=%H", `${compareRef}..HEAD`]);
-      if (logRes.ok && logRes.stdout) {
-        for (const sha of logRes.stdout.split("\n").filter(Boolean)) {
-          commitSet.add(sha);
-        }
-      }
+  if (!gitDirRes.ok) {
+    reasons.push("git repository check failed: rev-parse --git-dir failed");
+  } else {
+    const gitConfigCheck = checkExecutableGitConfig(options.cwd);
+    if (!gitConfigCheck.ok) {
+      reasons.push("git config probe failed: unable to inspect executable git config");
+    } else if (gitConfigCheck.risk) {
+      reasons.push(
+        `executable git config detected (${gitConfigCheck.risk}): refusing working-tree diff`,
+      );
+    }
 
-      const diffRes = runGitRaw(options.cwd, [
-        "diff",
-        "--name-status",
-        "-z",
-        "-M",
-        "-C",
-        "--no-ext-diff",
-        "--no-textconv",
-        `${compareRef}..HEAD`,
-      ]);
-      if (diffRes.ok && diffRes.stdout) {
-        for (const p of parseDiffNameStatusZ(diffRes.stdout)) {
-          changedSet.add(p);
-        }
+    const headRes = runGit(options.cwd, ["rev-parse", "HEAD"]);
+    headCommit = headRes.ok && headRes.stdout ? headRes.stdout : null;
+    if (!headRes.ok) {
+      const symRefRes = runGit(options.cwd, ["symbolic-ref", "--quiet", "HEAD"]);
+      const showRefRes = runGit(options.cwd, ["show-ref"]);
+      const isUnbornEmptyRepo = symRefRes.ok && !showRefRes.ok && showRefRes.stdout === "";
+      if (!isUnbornEmptyRepo) {
+        reasons.push("git HEAD check failed: rev-parse HEAD failed");
       }
     }
 
-    const statusRes = runGitRaw(options.cwd, [
-      "status",
-      "--porcelain=v1",
-      "-z",
-      "-uall",
-      "--ignored",
-    ]);
-    if (statusRes.ok && statusRes.stdout) {
-      for (const entry of parsePorcelainZ(statusRes.stdout)) {
-        if (entry.ignored) {
-          if (!protect.length) continue;
-          for (const filePath of expandPathFiles(options.cwd, entry.path)) {
-            if (!protect.some((pattern) => matchesProtectedPath(filePath, pattern))) continue;
-            if (!isUnchangedInBaseline(options.cwd, filePath, options.protectedBaseline)) {
+    const compareRefs: string[] = [];
+    if (baseCommit && headCommit && baseCommit !== headCommit) {
+      const mergeBaseRes = runGit(options.cwd, ["merge-base", baseBranch, "HEAD"]);
+      compareRefs.push(mergeBaseRes.ok && mergeBaseRes.stdout ? mergeBaseRes.stdout : baseBranch);
+    }
+    if (
+      options.startingHead &&
+      headCommit &&
+      options.startingHead !== headCommit &&
+      !compareRefs.includes(options.startingHead)
+    ) {
+      compareRefs.push(options.startingHead);
+    }
+
+    if (gitConfigCheck.ok && !gitConfigCheck.risk) {
+      for (const compareRef of compareRefs) {
+        if (!headCommit || compareRef === headCommit) continue;
+        const logRes = runGit(options.cwd, ["log", "--format=%H", `${compareRef}..HEAD`]);
+        if (!logRes.ok) {
+          reasons.push(`git log failed for ${compareRef}..HEAD`);
+        } else if (logRes.stdout) {
+          for (const sha of logRes.stdout.split("\n").filter(Boolean)) {
+            commitSet.add(sha);
+          }
+        }
+
+        const diffRes = runGitRaw(options.cwd, [
+          "diff",
+          "--name-status",
+          "-z",
+          "-M",
+          "-C",
+          "--no-ext-diff",
+          "--no-textconv",
+          `${compareRef}..HEAD`,
+        ]);
+        if (!diffRes.ok) {
+          reasons.push(`git diff failed for ${compareRef}..HEAD`);
+        } else if (diffRes.stdout) {
+          for (const p of parseDiffNameStatusZ(diffRes.stdout)) {
+            changedSet.add(p);
+          }
+        }
+      }
+
+      const statusRes = runGitRaw(options.cwd, [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+        "--ignored",
+      ]);
+      if (!statusRes.ok) {
+        reasons.push("git status failed");
+      } else if (statusRes.stdout) {
+        for (const entry of parsePorcelainZ(statusRes.stdout)) {
+          if (entry.ignored) {
+            if (!protect.length) continue;
+            for (const filePath of expandPathFiles(options.cwd, entry.path)) {
+              if (!protect.some((pattern) => matchesProtectedPath(filePath, pattern))) continue;
+              if (!isUnchangedInBaseline(options.cwd, filePath, options.protectedBaseline)) {
+                changedSet.add(filePath);
+              }
+            }
+            continue;
+          }
+
+          if (entry.untracked) {
+            for (const filePath of expandPathFiles(options.cwd, entry.path)) {
+              const isProtected = protect.some((pattern) => matchesProtectedPath(filePath, pattern));
+              if (
+                isProtected &&
+                isUnchangedInBaseline(options.cwd, filePath, options.protectedBaseline)
+              ) {
+                continue;
+              }
               changedSet.add(filePath);
             }
+            continue;
           }
-          continue;
-        }
 
-        if (entry.untracked) {
-          for (const filePath of expandPathFiles(options.cwd, entry.path)) {
-            const isProtected = protect.some((pattern) => matchesProtectedPath(filePath, pattern));
-            if (isProtected && isUnchangedInBaseline(options.cwd, filePath, options.protectedBaseline)) {
-              continue;
-            }
-            changedSet.add(filePath);
+          changedSet.add(entry.path);
+          if (entry.origPath) {
+            changedSet.add(entry.origPath);
           }
-          continue;
-        }
-
-        changedSet.add(entry.path);
-        if (entry.origPath) {
-          changedSet.add(entry.origPath);
         }
       }
     }
@@ -710,14 +914,11 @@ export async function verifyHostEvidence(
   );
 
   const checks: HostCheckResult[] = [];
+  const parentEnv = options.parentEnv ?? process.env;
   for (const check of options.checks ?? []) {
-    checks.push(await runHostCheck(options.cwd, check));
+    checks.push(await runHostCheck(options.cwd, check, parentEnv));
   }
 
-  const reasons: string[] = [];
-  if (gitConfigRisk) {
-    reasons.push(`executable git config detected (${gitConfigRisk}): refusing working-tree diff`);
-  }
   if (options.workerState && options.workerState !== "done") {
     reasons.push(`worker reported non-done state: ${options.workerState}`);
   }
@@ -765,6 +966,8 @@ export interface PairControllerConfig {
   watchdogPollMs?: number;
   onEvent?: (event: PairEvent) => void;
   now?: () => number;
+  /** Parent environment source used with `sanitizedEnv` for host verification checks (defaults to `process.env`). */
+  parentEnv?: Record<string, string | undefined>;
 }
 
 export class PairController {
@@ -774,6 +977,7 @@ export class PairController {
   private readonly watchdogPollMs: number;
   private readonly onEvent?: (event: PairEvent) => void;
   private readonly now: () => number;
+  private readonly parentEnv?: Record<string, string | undefined>;
   private readonly latch = new PairInboxLatch();
 
   private status: PairControllerStatus = "idle";
@@ -809,6 +1013,7 @@ export class PairController {
       config.watchdogPollMs ?? Math.min(1000, Math.max(10, Math.floor(this.stallTimeoutMs / 4)));
     this.onEvent = config.onEvent;
     this.now = config.now ?? (() => Date.now());
+    this.parentEnv = config.parentEnv;
   }
 
   getStatus(): PairControllerStatus {
@@ -890,14 +1095,12 @@ export class PairController {
       }
 
       const expectedHead = evidence.headCommit;
-      if (expectedHead !== null) {
-        const headRes = runGit(this.activeRequest.cwd, ["rev-parse", "HEAD"]);
-        const currentHead = headRes.ok && headRes.stdout ? headRes.stdout : null;
-        if (currentHead !== expectedHead) {
-          throw new Error(
-            `Workspace HEAD changed since report inspection: expected ${expectedHead}, found ${currentHead ?? "<unknown>"}`,
-          );
-        }
+      const headRes = runGit(this.activeRequest.cwd, ["rev-parse", "HEAD"]);
+      const currentHead = headRes.ok && headRes.stdout ? headRes.stdout : null;
+      if (currentHead !== expectedHead) {
+        throw new Error(
+          `Workspace HEAD changed since report inspection: expected ${expectedHead ?? "<none>"}, found ${currentHead ?? "<none>"}`,
+        );
       }
 
       const currentTreeDigest = computeTreeDigest(
@@ -1100,6 +1303,7 @@ export class PairController {
           checks: request.checks,
           workerState: result.state,
           claimedVerified: result.claimedVerified,
+          parentEnv: this.parentEnv,
         });
 
         if (this.turnGeneration !== generation) return;
