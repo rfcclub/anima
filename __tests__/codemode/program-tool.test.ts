@@ -102,11 +102,32 @@ live("with the flag on", () => {
   test("a write outside the work root is refused exactly as a direct call is", async () => {
     make({ enabled: true });
     const direct = await run("write", { path: join(base, "outside.txt"), content: "x" });
-    const viaProgram = await run("program", { script: "const r = await write('../outside.txt', 'x')\nreturn r.text" });
-    expect(direct).not.toContain("wrote 1 bytes");
+    // The positional form must reach the direct tool (not arrive as `{}`), or this test would pass vacuously.
+    const viaProgram = await run("program", { script: "const r = await write('../outside.txt', 'x')\nreturn r" });
+    expect(direct).toMatch(/^Error:/);
+    expect(viaProgram).toContain('"ok":false');
     expect(viaProgram).not.toContain("wrote 1 bytes");
     expect(existsSync(join(base, "outside.txt"))).toBe(false);
   }, 30_000);
+
+  // A request line larger than the socket buffer is written in several pieces; without the drain handling it is
+  // truncated on the wire and the program only ends at its deadline.
+  test("a write of 1 MB, and of 1 MB of a multi-byte character, arrive whole", async () => {
+    make({ enabled: true });
+    const out = await run("program", {
+      script: [
+        "const a = await write('big.txt', 'x'.repeat(1000000))",
+        "const b = await write('wide.txt', '\u00e9'.repeat(500000))",
+        "return { a: a.ok, b: b.ok }",
+      ].join("\n"),
+    });
+    expect(out).toContain('"a":true');
+    expect(out).toContain('"b":true');
+    expect(out).toMatch(/\[2 tool calls\]/);
+    const sizes = await run("bash", { command: "wc -c < big.txt; wc -c < wide.txt" });
+    expect(sizes).toContain("1000000");
+    expect(sizes).toContain(String(Buffer.byteLength("\u00e9".repeat(500_000))));
+  }, 60_000);
 
   test("a runaway program is stopped at its deadline and the host is unaffected", async () => {
     make({ enabled: true });
