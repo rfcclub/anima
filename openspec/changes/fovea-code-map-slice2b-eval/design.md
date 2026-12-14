@@ -7,7 +7,7 @@
    - Parses flags (`--json`, `--fovea <absolute path>`, `--suite <file>`), loads the suite, runs `runFoveaBenchmark`, formats the result.
    - Live providers are refused before any session runs (the same `assertFakeBenchmarkProvider` guard the harness uses).
    - A `--json` flag emits the structured JSON report (`formatFoveaBenchmarkReport`); otherwise a plain text table is printed.
-   - Exit codes: `0` the corpus was measured (the report says whether either arm passed), `2` the evaluation itself could not be performed (live provider, unreadable suite, missing binary, harness failure); `2` is never read as a pass.
+   - Exit codes: `0` the corpus was measured and at least one run passed, `1` the corpus was measured but no run passed in either arm (an unavailable sandbox or a broken `fovea` binary fails everything, so an exit-code-only caller must not see success), `2` the evaluation itself could not be performed (live provider, unreadable suite, missing binary, harness failure); `1` and `2` are never read as a pass.
 
 2. **Test (`__tests__/work/code-map-eval.test.ts`)**:
    - Covers CLI parsing (valid flags, unknown flags, missing values, absolute-binary enforcement), live-provider refusal, unreadable suite handling, harness failure handling, text/JSON formatting, and the CLI's `--json` passthrough.

@@ -32,6 +32,8 @@ recorded. A live provider, an unreadable suite or a refused binary exits 2 with 
   directory the caller did not choose.
 - Exit code 2 means the evaluation could not be performed (the same convention as `scripts/crypto-inventory.ts` and
   `scripts/harness-evolution.ts`); it is never reported as a clean result.
+- Exit code 1 means the corpus was measured but no run passed in either arm, so a caller checking only the exit code
+  cannot read an all-failing run (an unavailable sandbox, a broken `fovea` binary) as a pass.
 - The end-to-end case needs the work sandbox; on a host where the sandbox probe fails it is skipped with the probe's
   own reason rather than silently passing.
 
@@ -45,6 +47,7 @@ recorded. A live provider, an unreadable suite or a refused binary exits 2 with 
   reason names what was refused, with no report.
 - WHEN a working sandbox is available THEN the shipped corpus is measured end to end with a fake `fovea` binary and
   the result is exit 0 with a report.
+- WHEN a measured run passes nothing in either arm THEN the exit code is 1 while the report still records the numbers.
 
 ## Intent Approval
 

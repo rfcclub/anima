@@ -23,6 +23,11 @@ The `scripts/evaluate-code-map.ts` runner SHALL execute the fixed fake-provider 
 - **WHEN** `runCodeMapEvaluation` is called with a valid suite and fake provider
 - **THEN** it returns `{ code: 0, report, text }` and `JSON.parse(formatCodeMapEvaluation(report, { json: true }))` equals the report
 
+#### Scenario: EV-8 a measured run where every run failed is exit 1
+- **WHEN** `runCodeMapEvaluation` returns a report whose `withoutPassCount` and `withPassCount` are both `0`
+- **THEN** it returns `{ code: 1, report, text }` — the report is still returned and printed, but the exit code is not `0`
+- **AND** a report with at least one pass in either arm still returns `{ code: 0 }`
+
 ### Requirement: Boundary doc for the code-map process
 A boundary document (`docs/work/code-map-boundary.md`) SHALL describe the enforced guarantees of the `fovea` runner and the remaining unmeasurable gaps, so an operator can decide whether the host qualifies for Slice 2 supply-chain provisioning.
 

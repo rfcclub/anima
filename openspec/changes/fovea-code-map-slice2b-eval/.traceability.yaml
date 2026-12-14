@@ -27,6 +27,10 @@ scenarios:
     test: __tests__/work/code-map-eval.test.ts
     assertion: '[EV-7] the shipped corpus is measured end to end with a fake fovea binary'
     status: passing
+  - scenario: run-the-fixed-code-map-corpus-and-report-what-it-cost-ev-8-measured-but-all-failed
+    test: __tests__/work/code-map-eval.test.ts
+    assertion: '[EV-8] a measured run where every run failed in both arms is exit 1, never a pass'
+    status: passing
   - scenario: boundary-doc-s1-names-guarantees-and-gaps
     test: docs/work/code-map-boundary.md
     assertion: 'S1 the boundary doc names the guarantees and the gaps'

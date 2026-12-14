@@ -12,8 +12,10 @@
  *
  * Usage: bun scripts/evaluate-code-map.ts [--json] [--fovea <absolute path>] [--suite <file>]
  *
- * Exit codes: 0 the corpus was measured (the report says whether either arm passed), 2 the evaluation itself
- * could not be performed — a live provider, an unreadable suite or a refused binary — never read as a pass.
+ * Exit codes: 0 the corpus was measured and at least one run passed, 1 the corpus was measured but no run passed in
+ * either arm — a broken `fovea` binary or an unavailable sandbox makes every run fail, so a caller that only checks
+ * the exit code cannot read that as a pass — and 2 the evaluation itself could not be performed: a live provider, an
+ * unreadable suite or a refused binary.
  */
 
 import { readFileSync } from "node:fs";
@@ -65,8 +67,11 @@ export interface RunCodeMapEvaluationOptions {
 }
 
 export interface CodeMapEvaluationResult {
-  /** 0 when the corpus was measured, 2 when the evaluation could not be performed. */
-  code: 0 | 2;
+  /**
+   * 0 when the corpus was measured and at least one run passed, 1 when it was measured but every run failed in both
+   * arms, 2 when the evaluation could not be performed at all.
+   */
+  code: 0 | 1 | 2;
   text: string;
   report?: FoveaBenchmarkReport;
 }
@@ -140,7 +145,10 @@ export async function runCodeMapEvaluation(options: RunCodeMapEvaluationOptions 
         ...(options.perToolCallMs !== undefined ? { perToolCallMs: options.perToolCallMs } : {}),
         ...(options.parentEnv ? { parentEnv: options.parentEnv } : {}),
       });
-    return { code: 0, text: formatCodeMapEvaluation(report, { ...(options.json ? { json: true } : {}) }), report };
+    // A measured run where every run failed in both arms is not a result a caller can act on: an unavailable sandbox
+    // or a broken `fovea` binary makes both arms fail everywhere, so the exit code must not read as success.
+    const measured = report.summary.withoutPassCount + report.summary.withPassCount > 0 ? 0 : 1;
+    return { code: measured, text: formatCodeMapEvaluation(report, { ...(options.json ? { json: true } : {}) }), report };
   } catch (error) {
     return { code: 2, text: `code-map evaluation could not run: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -193,9 +201,11 @@ if (import.meta.main) {
     ...(args.foveaBinary ? { foveaBinary: args.foveaBinary } : {}),
     ...(args.suitePath ? { suitePath: args.suitePath } : {}),
   });
-  if (result.code !== 0) {
+  if (result.code === 2) {
     console.error(result.text);
-    process.exit(result.code);
+    process.exit(2);
   }
+  // A measured-but-every-run-failed report still prints its numbers; only the exit code marks it as a failure.
   process.stdout.write(result.text);
+  if (result.code === 1) process.exit(1);
 }

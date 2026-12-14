@@ -165,6 +165,38 @@ describe("code-map evaluation entry point (#278 Slice 2B)", () => {
     expect(JSON.parse(asJson.text)).toEqual(JSON.parse(JSON.stringify(report)));
   });
 
+  test("[EV-8] a measured run where every run failed in both arms is exit 1, never a pass", async () => {
+    // A host without a sandbox, or a broken `fovea` binary, fails every run in both arms: the report is real, but a
+    // caller that only checks the exit code must not see success.
+    const allFailed: FoveaBenchmarkReport = {
+      ...syntheticReport(),
+      summary: { ...syntheticReport().summary, withoutPassCount: 0, withPassCount: 0 },
+      runs: syntheticReport().runs.map((run) => ({ ...run, passed: false })),
+    };
+    const result = await runCodeMapEvaluation({ suite: oneTaskSuite(), runBenchmark: async () => allFailed });
+    expect(result.code).toBe(1);
+    expect(result.report).toEqual(allFailed);
+    expect(result.text).toContain("without 0/");
+    expect(result.text).toContain("with 0/");
+
+    // The JSON form is unchanged: the exit code carries the failure, the report still records what ran.
+    const asJson = await runCodeMapEvaluation({ suite: oneTaskSuite(), json: true, runBenchmark: async () => allFailed });
+    expect(asJson.code).toBe(1);
+    expect(JSON.parse(asJson.text)).toEqual(JSON.parse(JSON.stringify(allFailed)));
+
+    // One passing run in either arm is enough to make the measurement itself usable.
+    for (const passing of [
+      { withoutPassCount: 1, withPassCount: 0 },
+      { withoutPassCount: 0, withPassCount: 1 },
+    ]) {
+      const partial = await runCodeMapEvaluation({
+        suite: oneTaskSuite(),
+        runBenchmark: async () => ({ ...allFailed, summary: { ...allFailed.summary, ...passing } }),
+      });
+      expect(partial.code).toBe(0);
+    }
+  });
+
   test("[EV-6] a harness that throws is exit 2, never a clean report", async () => {
     const failed = await runCodeMapEvaluation({
       suite: oneTaskSuite(),
