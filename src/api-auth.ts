@@ -19,6 +19,16 @@ export const API_SESSION_COOKIE = "anima_api";
 const SESSION_TTL_MS = 3_600_000;
 const MAX_SESSIONS = 16;
 
+/**
+ * Failed-credential throttle. Only a presented wrong token or session counts: a request with no
+ * credentials is already refused, and counting those would let ordinary unauthenticated traffic
+ * lock the operator out. Once the window fills, the listener refuses every credential (valid ones
+ * too) until the lockout expires, so online guessing is bounded to a handful of tries per minute.
+ */
+const FAILURE_LIMIT = 10;
+const FAILURE_WINDOW_MS = 60_000;
+const LOCKOUT_MS = 60_000;
+
 type Env = Record<string, string | undefined>;
 
 const LOOPBACK = /^(?:127(?:\.\d{1,3}){3}|localhost|::1|\[::1\])$/i;
@@ -53,8 +63,18 @@ function sameSecret(given: string, expected: Buffer): boolean {
   return timingSafeEqual(digest(given), expected);
 }
 
-function cookieHeader(session: string, maxAgeSeconds: number): string {
-  return `${API_SESSION_COOKIE}=${session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}`;
+/**
+ * `Secure` is opt-in: the default transport is plain HTTP on loopback, where a `Secure` cookie
+ * would simply not be stored by the browser. An operator behind a TLS-terminating proxy turns it
+ * on with `ANIMA_API_COOKIE_SECURE=1` (or `true`), so the session cookie is never sent in clear.
+ */
+function secureCookie(env: Env): boolean {
+  const value = env.ANIMA_API_COOKIE_SECURE?.trim().toLowerCase();
+  return value === "1" || value === "true";
+}
+
+function cookieHeader(session: string, maxAgeSeconds: number, secure = false): string {
+  return `${API_SESSION_COOKIE}=${session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}${secure ? "; Secure" : ""}`;
 }
 
 function sessionCookie(req: Request): string | undefined {
@@ -71,11 +91,19 @@ export class ApiAuth {
   private readonly expected: Buffer | null;
   private readonly sessions = new Map<string, number>();
   private readonly now: () => number;
+  private readonly secureCookie: boolean;
+  private failures = 0;
+  private failureWindowStartedAt = 0;
+  private lockedUntil = 0;
 
-  constructor(token: string | undefined, options: { now?: () => number } = {}) {
+  constructor(
+    token: string | undefined,
+    options: { now?: () => number; env?: Env } = {},
+  ) {
     const trimmed = token?.trim();
     this.expected = trimmed ? digest(trimmed) : null;
     this.now = options.now ?? Date.now;
+    this.secureCookie = secureCookie(options.env ?? {});
   }
 
   /** False when no token is configured: the middleware then lets every request through. */
@@ -100,14 +128,55 @@ export class ApiAuth {
     return "wrong";
   }
 
+  private throttled(): boolean {
+    return this.now() < this.lockedUntil;
+  }
+
+  private retryAfterSeconds(): number {
+    return Math.max(1, Math.ceil((this.lockedUntil - this.now()) / 1000));
+  }
+
+  /** Record a wrong presented credential; reaching the limit locks the listener for a minute. */
+  private recordFailure(): void {
+    const now = this.now();
+    if (now < this.lockedUntil) return;
+    if (now - this.failureWindowStartedAt >= FAILURE_WINDOW_MS) {
+      this.failureWindowStartedAt = now;
+      this.failures = 0;
+    }
+    this.failures += 1;
+    if (this.failures >= FAILURE_LIMIT) this.lockedUntil = now + LOCKOUT_MS;
+  }
+
+  private clearFailures(): void {
+    this.failures = 0;
+    this.failureWindowStartedAt = 0;
+    this.lockedUntil = 0;
+  }
+
+  private tooManyAttempts(): Response {
+    return Response.json({ error: "too_many_attempts" }, {
+      status: 429,
+      headers: { "retry-after": String(this.retryAfterSeconds()), "cache-control": "no-store" },
+    });
+  }
+
   /** Returns a 401 refusal, or null when the request may reach the route. */
   authorize(req: Request): Response | null {
     if (!this.required) return null;
     const verdict = this.check(req);
-    if (verdict === "ok") return null;
+    if (verdict === "ok") {
+      this.clearFailures();
+      return null;
+    }
+    if (verdict === "wrong") {
+      // A valid operator is never locked out by someone else's failed guesses.
+      if (this.throttled()) return this.tooManyAttempts();
+      this.recordFailure();
+    }
     return Response.json({ error: verdict === "missing" ? "api_token_required" : "api_token_invalid" }, {
       status: 401,
-      headers: { "www-authenticate": 'Bearer realm="anima"' },
+      headers: { "www-authenticate": 'Bearer realm="anima"', "cache-control": "no-store" },
     });
   }
 
@@ -125,8 +194,15 @@ export class ApiAuth {
       return Response.json({ error: "token_required" }, { status: 400 });
     }
     if (!sameSecret(token, this.expected!)) {
-      return Response.json({ error: "api_token_invalid" }, { status: 401 });
+      // As with bearer auth, only wrong guesses are throttled; a valid login still works.
+      if (this.throttled()) return this.tooManyAttempts();
+      this.recordFailure();
+      return Response.json({ error: "api_token_invalid" }, {
+        status: 401,
+        headers: { "cache-control": "no-store" },
+      });
     }
+    this.clearFailures();
     this.prune();
     if (this.sessions.size >= MAX_SESSIONS) {
       return Response.json({ error: "session_limit_reached" }, { status: 429 });
@@ -135,7 +211,7 @@ export class ApiAuth {
     const expiresAt = this.now() + SESSION_TTL_MS;
     this.sessions.set(session, expiresAt);
     return Response.json({ expiresAt }, {
-      headers: { "set-cookie": cookieHeader(session, SESSION_TTL_MS / 1000), "cache-control": "no-store" },
+      headers: { "set-cookie": cookieHeader(session, SESSION_TTL_MS / 1000, this.secureCookie), "cache-control": "no-store" },
     });
   }
 
@@ -145,7 +221,9 @@ export class ApiAuth {
     if (session !== undefined) {
       for (const id of this.sessions.keys()) if (sameSecret(session, digest(id))) this.sessions.delete(id);
     }
-    return Response.json({ loggedOut: true }, { headers: { "set-cookie": cookieHeader("", 0), "cache-control": "no-store" } });
+    return Response.json({ loggedOut: true }, {
+      headers: { "set-cookie": cookieHeader("", 0, this.secureCookie), "cache-control": "no-store" },
+    });
   }
 }
 

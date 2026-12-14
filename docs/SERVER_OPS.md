@@ -79,6 +79,7 @@ dispatch.
 |----------|---------|
 | `ANIMA_BIND` | Shared bind address for both servers (default `127.0.0.1`); the per-server variables override it |
 | `ANIMA_API_TOKEN` | Bearer token for `/api/*` on both servers, and the token the SPA login exchanges for an HttpOnly cookie. Required whenever a listener binds to a non-loopback address |
+| `ANIMA_API_COOKIE_SECURE` | Set to `1` or `true` to add `Secure` to the login session cookie (default off, because loopback serves plain HTTP); enable it behind the documented TLS-terminating reverse proxy |
 | `ANIMA_CORE_HOST` | Address the core API binds to (default `ANIMA_BIND` or `127.0.0.1`) |
 | `ANIMA_CORE_ALLOWED_ORIGINS` | Comma-separated origins (for example `https://core.example.com`) that may call the core API besides loopback; also the trusted `Host` names for a reverse proxy or tunnel |
 | `ANIMA_UI_HOST` | Address the Web UI binds to (default `ANIMA_BIND` or `127.0.0.1`) |
@@ -95,7 +96,15 @@ login cookie. Only three exemptions exist: `GET /health` and `GET /api/health`
 Web UI listener keeps every `/api/*` route behind the token; its SPA shell and
 static assets stay public so the login page can load. The token is compared
 through SHA-256 digests with `timingSafeEqual`, so neither its content nor its
-length leaks.
+length leaks. Wrong bearer tokens and wrong `POST /api/login` attempts are
+throttled: ten failures inside a minute pause further wrong guesses for one
+minute (`429` with `Retry-After`). A valid token and a successful login are
+never locked out, and requests that present no credentials do not count, so
+background unauthenticated traffic cannot deny the operator access.
+
+Behind a TLS-terminating proxy, set `ANIMA_API_COOKIE_SECURE=1` so the session
+cookie is marked `Secure`. It stays off by default because the default transport
+is plain HTTP on loopback, where a `Secure` cookie would not be stored.
 
 The Host/Origin guard is not client authentication and not bearer
 authentication; the token is. Keep both. Telegram polling needs no inbound

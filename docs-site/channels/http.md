@@ -87,10 +87,15 @@ three exemptions exist:
 
 Without a token (the loopback default) the gate is off and local callers keep
 working unchanged. The Web UI exchanges the token at `POST /api/login` for an
-`HttpOnly; SameSite=Strict` cookie so `EventSource` keeps working. In-repo
-clients send the header themselves: the desktop apps store a per-origin token,
-and the identity/eli/bruno runtimes pass `ANIMA_API_TOKEN` to their continuity
-client. See the README's *Remote access* section.
+`HttpOnly; SameSite=Strict` cookie so `EventSource` keeps working. Behind a
+TLS-terminating proxy, set `ANIMA_API_COOKIE_SECURE=1` to add `Secure` to that
+cookie; it is off by default because loopback serves plain HTTP. Wrong bearer
+tokens and login attempts are throttled (ten failures per minute pauses further
+wrong guesses for a minute, `429` with `Retry-After`) while a valid token or
+successful login is never locked out. In-repo clients send the header
+themselves: the desktop apps store a per-origin token, and the
+identity/eli/bruno runtimes pass `ANIMA_API_TOKEN` to their continuity client.
+See the README's *Remote access* section.
 
 ### Logs
 

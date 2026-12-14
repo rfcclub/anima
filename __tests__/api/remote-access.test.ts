@@ -98,6 +98,51 @@ describe("API token middleware", () => {
     expect((await new ApiAuth(undefined).login(loginRequest(TOKEN))).status).toBe(404);
   });
 
+  test("Secure is opt-in for TLS-terminating deployments", async () => {
+    const plain = await new ApiAuth(TOKEN).login(loginRequest(TOKEN));
+    expect(plain.headers.get("set-cookie") ?? "").not.toContain("Secure");
+
+    for (const value of ["1", "true", "TRUE"]) {
+      const secured = await new ApiAuth(TOKEN, { env: { ANIMA_API_COOKIE_SECURE: value } }).login(loginRequest(TOKEN));
+      expect(secured.headers.get("set-cookie") ?? "").toContain("; Secure");
+    }
+    const off = await new ApiAuth(TOKEN, { env: { ANIMA_API_COOKIE_SECURE: "0" } }).login(loginRequest(TOKEN));
+    expect(off.headers.get("set-cookie") ?? "").not.toContain("Secure");
+  });
+
+  test("repeated wrong credentials are throttled, then recover after the lockout", async () => {
+    let now = 1_000;
+    const auth = new ApiAuth(TOKEN, { now: () => now });
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      expect(auth.authorize(apiRequest("/api/colony", { authorization: "Bearer wrong" }))!.status).toBe(401);
+    }
+    const locked = auth.authorize(apiRequest("/api/colony", { authorization: "Bearer wrong" }));
+    expect(locked!.status).toBe(429);
+    expect(Number(locked!.headers.get("retry-after"))).toBeGreaterThan(0);
+    // The throttle blocks further wrong guesses without locking out the real operator.
+    expect(auth.authorize(apiRequest("/api/colony", { authorization: `Bearer ${TOKEN}` }))).toBeNull();
+    expect((await auth.login(loginRequest(TOKEN))).status).toBe(200);
+
+    now += 60_001;
+    expect(auth.authorize(apiRequest("/api/colony", { authorization: `Bearer ${TOKEN}` }))).toBeNull();
+    expect((await auth.login(loginRequest(TOKEN))).status).toBe(200);
+  });
+
+  test("a successful login clears earlier failures", async () => {
+    let now = 1_000;
+    const auth = new ApiAuth(TOKEN, { now: () => now });
+    for (let attempt = 0; attempt < 9; attempt += 1) {
+      expect((await auth.login(loginRequest("wrong"))).status).toBe(401);
+    }
+    expect((await auth.login(loginRequest(TOKEN))).status).toBe(200);
+    // The counter restarts from zero rather than tripping on the next typo.
+    for (let attempt = 0; attempt < 9; attempt += 1) {
+      expect((await auth.login(loginRequest("wrong"))).status).toBe(401);
+    }
+    expect((await auth.login(loginRequest("wrong"))).status).toBe(401);
+    expect((await auth.login(loginRequest("wrong"))).status).toBe(429);
+  });
+
   test("an expired session cookie is refused", async () => {
     let now = 1_000;
     const auth = new ApiAuth(TOKEN, { now: () => now });

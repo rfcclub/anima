@@ -26,7 +26,7 @@ export function startUIServer(deps?: UIServerDeps): ReturnType<typeof Bun.serve>
   // non-loopback bind requires ANIMA_API_TOKEN, and /api/* then needs that token.
   const hostname = resolveBind(Bun.env.ANIMA_UI_HOST, Bun.env.ANIMA_BIND);
   assertBindAllowed(hostname, Bun.env);
-  const auth = new ApiAuth(Bun.env.ANIMA_API_TOKEN);
+  const auth = new ApiAuth(Bun.env.ANIMA_API_TOKEN, { env: Bun.env });
 
   // Built on the first request, once the bound port is known.
   let guard: GuardConfig | undefined;

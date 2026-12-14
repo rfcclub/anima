@@ -25,7 +25,7 @@ export function coreHandler(
   handler: CoreHandler,
   { port, env, auth }: { port: number; env: CoreEnv; auth?: ApiAuth },
 ): CoreHandler {
-  const sessions = auth ?? new ApiAuth(env.ANIMA_API_TOKEN);
+  const sessions = auth ?? new ApiAuth(env.ANIMA_API_TOKEN, { env });
   return withCoreGuard(withAuth(handler, sessions, coreAccessPolicy), coreGuardConfig(port, env));
 }
 
@@ -42,7 +42,7 @@ export function startCoreHttpServer(
 ): ReturnType<typeof Bun.serve> {
   const hostname = resolveBind(env.ANIMA_CORE_HOST, env.ANIMA_BIND);
   assertBindAllowed(hostname, env);
-  const auth = new ApiAuth(env.ANIMA_API_TOKEN);
+  const auth = new ApiAuth(env.ANIMA_API_TOKEN, { env });
   let guarded: CoreHandler | undefined;
   const server: ReturnType<typeof Bun.serve> = Bun.serve({
     port,

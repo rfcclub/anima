@@ -185,6 +185,7 @@ The `ModeRouter` resolves `type@model` references from room config `modeMap` ent
 | `ANIMA_UI_ENABLED` | Set to `"true"` to start the Agent Town Web UI alongside the server |
 | `ANIMA_BIND` | Shared bind address for both servers (default `127.0.0.1`). `ANIMA_UI_HOST` / `ANIMA_CORE_HOST` override it; a non-loopback value requires `ANIMA_API_TOKEN` |
 | `ANIMA_API_TOKEN` | Bearer token required on every core route except the health probes and the self-authenticated Telegram webhook, and on every Web UI `/api/*` route (it is also the token the SPA login exchanges for an HttpOnly cookie). Required whenever either server binds to a non-loopback address |
+| `ANIMA_API_COOKIE_SECURE` | Set to `1` or `true` to add `Secure` to the login session cookie. Off by default because loopback serves plain HTTP; turn it on behind the documented TLS-terminating reverse proxy |
 | `ANIMA_UI_HOST` | Address the Web UI binds to (default `ANIMA_BIND` or `127.0.0.1`; a non-loopback value requires `ANIMA_API_TOKEN`) |
 | `ANIMA_UI_ALLOWED_ORIGINS` | Comma-separated origins (for example `http://host.example.com:3000`) that may call the Web UI API besides loopback; also the trusted `Host` names |
 | `ANIMA_CORE_HOST` | Address the core API binds to (default `ANIMA_BIND` or `127.0.0.1`; a non-loopback value requires `ANIMA_API_TOKEN`) |
@@ -302,7 +303,15 @@ refused with 403 before the token is even checked.
 Browser clients: open the Web UI, which shows a token prompt and exchanges it at
 `POST /api/login` for an `HttpOnly; SameSite=Strict` session cookie (one hour,
 cleared by `POST /api/logout`). `EventSource` cannot send headers, so that
-cookie is what keeps the live streams working.
+cookie is what keeps the live streams working. Behind a TLS-terminating proxy,
+set `ANIMA_API_COOKIE_SECURE=1` so the cookie also carries `Secure` and is never
+sent over plain HTTP.
+
+Wrong bearer tokens and login attempts are throttled: ten failures inside a
+minute pause further wrong guesses for a minute (`429` with `Retry-After`).
+A valid token or a successful login is never locked out, so an attacker cannot
+use the throttle to deny the operator access. Missing credentials are simply
+refused and do not count toward the limit.
 
 Three supported shapes:
 

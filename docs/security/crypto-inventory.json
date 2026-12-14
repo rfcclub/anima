@@ -1166,7 +1166,8 @@
       "file": "src/memory/anima-entity-store.ts",
       "symbols": [
         "AnimaEntityStore",
-        "AnimaEntityStore.remember"
+        "AnimaEntityStore.remember",
+        "AnimaEntityStore.insertEntry"
       ],
       "apis": [
         "randomUUID"
@@ -2386,13 +2387,13 @@
       "lifetime": "1 hour, at most 16 concurrent sessions",
       "trustBoundary": "a same-origin browser session; the cookie alone admits /api/* requests, so it is a bearer capability",
       "retention": "in-memory map only; no cookie value is logged",
-      "externalConstraints": "the cookie is not Secure because the default transport is plain HTTP on loopback; TLS is a proxy's or tailnet's job",
+      "externalConstraints": "the cookie is HttpOnly; SameSite=Strict and Secure only when ANIMA_API_COOKIE_SECURE=1 (or true), because the default transport is plain HTTP on loopback; TLS is a proxy's or tailnet's job",
       "rotation": "log in again; POST /api/logout drops the session, and a restart drops all of them",
       "owner": "src/api-auth",
       "impact": "moderate",
       "urgency": "P2",
       "unknowns": [
-        "a remote deployment over plain HTTP would expose the cookie on the wire; terminate TLS at a proxy or Tailscale"
+        "a remote deployment over plain HTTP would expose the cookie on the wire; terminate TLS at a proxy or Tailscale and set ANIMA_API_COOKIE_SECURE=1"
       ],
       "file": "src/api-auth.ts",
       "symbols": [
