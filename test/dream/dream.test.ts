@@ -2,9 +2,11 @@ import { beforeEach, afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { Database } from "bun:sqlite";
 import { LightNap } from "../../src/dream/light-nap";
 import { DeepDream } from "../../src/dream/deep-dream";
 import { LucidDream } from "../../src/dream/lucid-dream";
+import { DedicatedEpisodicStore } from "../../src/memory/dedicated-episodic-store";
 import type { Provider, ProviderRequest, ProviderResponse } from "../../src/providers/interface";
 
 let tempDir: string;
@@ -398,4 +400,118 @@ test("lucid dream stores result file", async () => {
   expect(content).toContain("Lucid Dream");
   expect(content).toContain("cleo");
   expect(content).toContain("stored reflection");
+});
+
+/* ------------------------------------------------------------------ */
+/*  Deep Dream — dedicated episodic store routing                      */
+/* ------------------------------------------------------------------ */
+
+test("deep dream reads a routed agent's neurons from its dedicated store, never memory.db", async () => {
+  const roomsDir = join(tempDir, "rooms");
+  const roomDir = join(roomsDir, "cleo");
+  mkdirSync(roomDir, { recursive: true });
+  const date = new Date().toISOString().slice(0, 10);
+
+  const dedicatedDb = join(tempDir, "episodic", "cleo.db");
+  writeFileSync(
+    join(roomDir, "config.yaml"),
+    `identity:\n  name: cleo\n  label: Cleo\nmemory:\n  crossSessionBootstrap: true\n  dedicatedStore:\n    agent: cleo\n    dbPath: ${dedicatedDb}\n`,
+  );
+
+  const store = new DedicatedEpisodicStore({ dbPath: dedicatedDb, agentName: "cleo" });
+  await store.remember({
+    content: "insight recorded in the dedicated store",
+    scope: "observation",
+    tags: ["insight"],
+    confidence: 0.9,
+    source: "pulse",
+  });
+  store.close();
+
+  // A stale per-agent store holds a different insight — it must be ignored.
+  const legacyDir = join(tempDir, "agents", "cleo");
+  mkdirSync(legacyDir, { recursive: true });
+  const legacy = new Database(join(legacyDir, "memory.db"));
+  legacy.exec(`CREATE TABLE neurons (
+    id TEXT PRIMARY KEY, content TEXT, scope TEXT, tags TEXT,
+    confidence REAL, created_at TEXT
+  )`);
+  legacy
+    .prepare("INSERT INTO neurons (id, content, scope, tags, confidence, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .run("legacy-1", "insight recorded in the obsolete per-agent store", "observation", "[]", 0.5, new Date().toISOString());
+  legacy.close();
+
+  await new DeepDream().run(roomsDir);
+
+  const report = readFileSync(join(roomsDir, "staging", "dreams", `${date}.md`), "utf-8");
+  expect(report).toContain("insight recorded in the dedicated store");
+  expect(report).not.toContain("obsolete per-agent store");
+});
+
+test("deep dream skips a forgotten memory in the dedicated store", async () => {
+  const roomsDir = join(tempDir, "rooms");
+  const roomDir = join(roomsDir, "cleo");
+  mkdirSync(roomDir, { recursive: true });
+  const date = new Date().toISOString().slice(0, 10);
+
+  const dedicatedDb = join(tempDir, "episodic", "cleo.db");
+  writeFileSync(
+    join(roomDir, "config.yaml"),
+    `identity:\n  name: cleo\n  label: Cleo\nmemory:\n  crossSessionBootstrap: true\n  dedicatedStore:\n    agent: cleo\n    dbPath: ${dedicatedDb}\n`,
+  );
+
+  const store = new DedicatedEpisodicStore({ dbPath: dedicatedDb, agentName: "cleo" });
+  const kept = await store.remember({
+    content: "insight that stays in recall",
+    scope: "observation",
+    tags: [],
+    confidence: 0.9,
+    source: "pulse",
+  });
+  const forgotten = await store.remember({
+    content: "insight that was forgotten",
+    scope: "observation",
+    tags: [],
+    confidence: 0.9,
+    source: "pulse",
+  });
+  await store.forget(forgotten.id);
+  store.close();
+
+  await new DeepDream().run(roomsDir);
+
+  const report = readFileSync(join(roomsDir, "staging", "dreams", `${date}.md`), "utf-8");
+  expect(report).toContain(kept.content);
+  expect(report).not.toContain("insight that was forgotten");
+});
+
+test("deep dream never reads memory.db when a dedicated config is unreadable", async () => {
+  const roomsDir = join(tempDir, "rooms");
+  const roomDir = join(roomsDir, "cleo");
+  mkdirSync(roomDir, { recursive: true });
+  writeFileSync(
+    join(roomDir, "config.yaml"),
+    `memory:\n  dedicatedStore: [unclosed\n`,
+  );
+
+  const legacyDir = join(tempDir, "agents", "cleo");
+  mkdirSync(legacyDir, { recursive: true });
+  const legacy = new Database(join(legacyDir, "memory.db"));
+  legacy.exec(`CREATE TABLE neurons (
+    id TEXT PRIMARY KEY, content TEXT, scope TEXT, tags TEXT,
+    confidence REAL, created_at TEXT
+  )`);
+  legacy
+    .prepare("INSERT INTO neurons (id, content, scope, tags, confidence, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .run("legacy-1", "insight from the obsolete per-agent store", "observation", "[]", 0.5, new Date().toISOString());
+  legacy.close();
+
+  await new DeepDream().run(roomsDir);
+
+  // A declared-but-unreadable routing config must not silently fall back.
+  const report = readFileSync(
+    join(roomsDir, "staging", "dreams", `${new Date().toISOString().slice(0, 10)}.md`),
+    "utf-8",
+  );
+  expect(report).not.toContain("obsolete per-agent store");
 });

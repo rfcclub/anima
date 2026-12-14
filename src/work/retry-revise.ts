@@ -1,9 +1,10 @@
 import { join } from "node:path";
 import { issueDigest12 } from "./approval";
 import { baseForRepo } from "./config";
-import { readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { authorActorFor, authorActorsByAgent, readReviews, verifyPullRequest, type WorkGitHub } from "./evidence";
+import { isCleanStopStatus } from "./generated-excludes";
 import { verifyRecoveryTree } from "./recovery-tree";
-import type { WorkStore } from "./store";
+import { REVISE_STALLED_REASON, type WorkStore } from "./store";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 import type { MeshJobsWorkConfig } from "../mesh-jobs/config";
@@ -25,7 +26,7 @@ export async function requestRevisionRetry(deps: {
   read: TreeRead;
   github: WorkGitHub;
   issue: (repo: string, number: number) => Promise<{ title: string; body: string }>;
-  config: Pick<MeshJobsWorkConfig, "author" | "authorActor" | "authorMeshId" | "base" | "repoBases" | "reviewers">;
+  config: Pick<MeshJobsWorkConfig, "author" | "extraAuthors" | "authorActor" | "authorMeshId" | "base" | "repoBases" | "reviewers">;
 }, input: RetryRevisionInput): Promise<{ key: string; inserted: boolean }> {
   if (!FULL_SHA.test(input.head)) throw new Error("retry requires the full PR head SHA");
   if (!UUID.test(input.failedJobId)) throw new Error("retry requires the failed Mesh job UUID");
@@ -37,22 +38,27 @@ export async function requestRevisionRetry(deps: {
   if (reviewers.length !== input.reviewers.length) throw new Error("retry reviewer was specified more than once");
   const initial = deps.store.getWork(input.workId);
   if (!initial) throw new Error(`work ${input.workId} not found`);
-  if (initial.state !== "checkpointed" || initial.author !== deps.config.author || initial.prNumber === null ||
-      initial.prHead?.toLowerCase() !== head) {
+  const initialStalled = initial.state === "blocked" && initial.blockedReason === REVISE_STALLED_REASON;
+  if ((initial.state !== "checkpointed" && !initialStalled) ||
+      ![deps.config.author, ...(deps.config.extraAuthors ?? []).map((extra) => extra.agent)].includes(initial.author) ||
+      initial.prNumber === null || initial.prHead?.toLowerCase() !== head) {
     throw new Error("retry refused: recovered work, author or recorded PR head does not match");
   }
   const lock = acquireWorkLock(initial.root);
   if (!lock) throw new Error("retry refused: another supervisor holds the work lock");
   try {
     const work = deps.store.getWork(initial.workId);
-    if (!work || work.state !== "checkpointed" || work.root !== initial.root || work.generation !== initial.generation ||
-        work.prNumber !== initial.prNumber || work.prHead?.toLowerCase() !== head) {
+    const workStalled = work?.state === "blocked" && work.blockedReason === REVISE_STALLED_REASON;
+    if (!work || (work.state !== "checkpointed" && !workStalled) || work.state !== initial.state ||
+        work.blockedReason !== initial.blockedReason || work.root !== initial.root ||
+        work.generation !== initial.generation || work.prNumber !== initial.prNumber ||
+        work.prHead?.toLowerCase() !== head) {
       throw new Error("retry refused: work or recorded PR head changed");
     }
     const session = deps.store.latestEndedSession(work.workId);
     const stop = session && deps.store.getStop(session.sessionId);
     if (!session || !stop || !stop.trusted || stop.cessation !== "proven" || stop.interrupted ||
-        stop.head.toLowerCase() !== head || stop.status.trim() !== "") {
+        stop.head.toLowerCase() !== head || !isCleanStopStatus(stop.status)) {
       throw new Error("retry refused: no matching trusted stopped checkpoint");
     }
     const tree = join(work.root, "tree");
@@ -72,20 +78,32 @@ export async function requestRevisionRetry(deps: {
       throw new Error("retry refused: issue approval digest changed");
     }
     const pr = await deps.github.pullRequest(work.repo, work.prNumber!);
-    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(deps.config.repoBases, deps.config.base, work.repo), authorActor: deps.config.authorActor });
+    const authorActor = authorActorFor(authorActorsByAgent(deps.config), work.author);
+    if (!authorActor) throw new Error(`retry refused: the work's author ${work.author} has no GitHub actor`);
+    const verdict = verifyPullRequest(work, pr, { base: baseForRepo(deps.config.repoBases, deps.config.base, work.repo), authorActor });
     if (!verdict.ok || pr.number !== work.prNumber || pr.state !== "open" || pr.merged || pr.headSha.toLowerCase() !== head) {
       throw new Error("retry refused: pull request provenance or head changed");
     }
     const reading = readReviews(await deps.github.reviews(work.repo, pr.number), {
-      head, authorActor: deps.config.authorActor,
+      head, authorActor,
       reviewerLogins: [...deps.config.reviewers.map((reviewer) => reviewer.login), ...reviewers],
     });
     const standing = new Set(reading.standingChanges.map((review) => review.authorLogin.toLowerCase()));
     if (standing.size === 0 || reviewers.some((reviewer) => !standing.has(reviewer))) {
       throw new Error("retry refused: requested reviewer has no standing change request on this head");
     }
-    const recovery = deps.store.listEvents(work.workId).filter((event) => event.kind === "operator-recovery").at(-1);
-    if (!recovery) throw new Error("retry refused: no operator recovery recorded");
+    const anchorKind = workStalled ? "revise-stalled" : "operator-recovery";
+    const recovery = deps.store.listEvents(work.workId).filter((event) => event.kind === anchorKind).at(-1);
+    if (!recovery) {
+      throw new Error(workStalled ? "retry refused: no revise-stalled event recorded" : "retry refused: no operator recovery recorded");
+    }
+    if (workStalled) {
+      const detail = recovery.detail as { head?: unknown; jobId?: unknown } | null;
+      if (typeof detail?.head !== "string" || detail.head.toLowerCase() !== head ||
+          typeof detail?.jobId !== "string" || detail.jobId.toLowerCase() !== input.failedJobId.toLowerCase()) {
+        throw new Error("retry refused: failed job does not match the stalled revision");
+      }
+    }
     return deps.store.enqueueRecoveredRevision({
       workId: work.workId, root: work.root, generation: work.generation, number: pr.number, head,
       recoverySeq: recovery.seq, failedJobId: input.failedJobId.toLowerCase(), reviewers,

@@ -14,8 +14,9 @@ const HEAD = "a".repeat(40);
 const JOB = "52a16701-2060-4ab5-9afd-920e45131d44";
 const BODY = "approved intent";
 const DIGEST = issueDigest12(BODY);
-const config: ReconcilerConfig = {
-  base: "master", authorActor: "finn-gotako[bot]", authorMeshIds: ["finn@anima"],
+/** The reconciler's config, plus the author fields the revision reads take from the work-loop config. */
+const config: ReconcilerConfig & { author: string; authorActor: string } = {
+  base: "master", author: "finn", authorActor: "finn-gotako[bot]", authorActorByAgent: { finn: "finn-gotako[bot]" }, authorMeshIds: ["finn@anima"],
   reviewers: [{ agent: "cleo", meshId: "cleo@anima", login: "cleo-gotako[bot]" }], retryBackoffMs: 60_000,
 };
 let store: WorkStore;
@@ -55,11 +56,63 @@ function enqueueRetry() {
 }
 
 describe("operator retry of a recovered revision", () => {
-  test.each(["open session", "untrusted stop", "exhausted budget"] as const)(
+  async function retryForPool(input: { jobEnqueuer: string; sessionEnqueuer?: string; noSession?: boolean }) {
+    store.close();
+    store = WorkStore.open(":memory:", { rootBase: root });
+    const work = store.createWork({ repo: "test/anima", issue: 7, approvedDigest: DIGEST,
+      config: loadWorkConfig({ author: "jade" }) }).work;
+    workId = work.workId;
+    pr.headRef = work.branch;
+    pr.authorLogin = "jade-gotako[bot]"; // jade's own actor carries its pull request
+    store.recordPullRequest(workId, { number: 12, head: HEAD, url: pr.url });
+    store.setState(workId, "checkpointed");
+    enqueueRetry();
+
+    const old = { ...priorJob(), enqueuer: input.jobEnqueuer, eligible: ["jade@anima"],
+      claims: [{ id: "claim", jobId: JOB, worker: "jade@anima", state: "failed" }] };
+    const sent: Record<string, unknown>[] = [];
+    const enqueue = async (job: Record<string, unknown>) => { sent.push(job); return { id: "new" }; };
+    const mesh = {
+      getJob: async () => old, enqueue, confirm: async () => {},
+      ...(input.noSession ? {} : { retrySession: () => ({
+        enqueuer: input.sessionEnqueuer, getJob: async () => old, enqueue,
+      }) }),
+    };
+    const poolConfig: ReconcilerConfig = { ...config,
+      authorMeshIds: ["finn@anima", "jade@anima"],
+      authorMeshIdByAgent: { finn: "finn@anima", jade: "jade@anima" },
+      authorActorByAgent: { finn: "finn-gotako[bot]", jade: "jade-gotako[bot]" },
+    };
+    await new Reconciler({ store, github: github(), mesh, config: poolConfig, now: () => 1_000_000 }).tick();
+    return { sent, outbox: store.listOutbox(workId)[0]! };
+  }
+
+  test("a distinct authenticated producer can retry the pinned author's failed revision", async () => {
+    const result = await retryForPool({ jobEnqueuer: "queue@anima", sessionEnqueuer: "queue@anima" });
+    expect(result.sent).toHaveLength(1);
+    expect(result.sent[0]).toMatchObject({ eligible: ["jade@anima"], workRef: `${workId}.${DIGEST}`,
+      idempotencyKey: `revise-retry:${workId}@${HEAD}:recovery:23` });
+    expect(result.outbox.status).toBe("done");
+  });
+
+  test.each([
+    { jobEnqueuer: "attacker@anima", sessionEnqueuer: "queue@anima" },
+    { jobEnqueuer: "jade@anima", sessionEnqueuer: "queue@anima" },
+    { jobEnqueuer: "jade@anima", sessionEnqueuer: undefined },
+    { jobEnqueuer: "jade@anima", noSession: true },
+  ])("a retry without the job's authenticated producer stays pending: %j", async (input) => {
+    const result = await retryForPool(input);
+    expect(result.sent).toHaveLength(0);
+    expect(result.outbox.status).toBe("pending");
+  });
+
+  // A work carries no per-work allowance any more (#776), so a spent one is no reason to refuse a retry; the
+  // checkpoint itself is what the retry is bound to.
+  test.each(["open session", "untrusted stop"] as const)(
     "retry refuses a recovered work with %s",
     (problem) => {
       const work = store.createWork({ repo: "test/anima", issue: 8, approvedDigest: DIGEST,
-        config: loadWorkConfig({ caps: { maxSessions: problem === "exhausted budget" ? 1 : 3 } }) }).work;
+        config: loadWorkConfig({}) }).work;
       store.recordPullRequest(work.workId, { number: 12, head: HEAD, url: pr.url });
       const session = store.reserveSession(work.workId, { jobId: "old", claimId: "claim" });
       if (!session.ok) throw new Error("fixture session was not reserved");
@@ -73,7 +126,7 @@ describe("operator retry of a recovered revision", () => {
       store.appendEvent(work.workId, "operator-recovery", {});
       const recovery = store.listEvents(work.workId).at(-1)!;
       expect(() => store.enqueueRecoveredRevision({ workId: work.workId, root: work.root, generation: session.session.generation,
-        number: 12, head: HEAD, recoverySeq: recovery.seq, failedJobId: JOB, reviewers: [] })).toThrow(/checkpoint|budget/i);
+        number: 12, head: HEAD, recoverySeq: recovery.seq, failedJobId: JOB, reviewers: [] })).toThrow(/checkpoint/i);
       expect(store.listOutbox(work.workId)).toHaveLength(0);
     },
   );
@@ -87,6 +140,20 @@ describe("operator retry of a recovered revision", () => {
     expect(sent[0]).toMatchObject({ type: "revise", target: { repo: "test/anima", kind: "pr", number: 12, headSha: HEAD },
       eligible: ["finn@anima"], workRef: `${workId}.${DIGEST}` });
     expect(sent[0]!.idempotencyKey).toBe(`revise-retry:${workId}@${HEAD}:recovery:23`);
+  });
+
+  test("a work paused during the last pull request read is not retried", async () => {
+    enqueueRetry();
+    const sent: Record<string, unknown>[] = [];
+    const mesh = { getJob: async () => priorJob(), enqueue: async (input: Record<string, unknown>) => { sent.push(input); return { id: "new" }; }, confirm: async () => {} };
+    // An operator blocks the work while the second pull request read is in flight. Nothing may be enqueued after
+    // the final state check, so that check has to come after every remote read, the priority label included.
+    let reads = 0;
+    const slow = { ...github(), pullRequest: async () => { reads += 1; if (reads === 2) store.setState(workId, "blocked", "operator pause"); return pr; } };
+    await new Reconciler({ store, github: slow, mesh, config, now: () => 1_000_000 }).tick();
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(sent).toHaveLength(0);
+    expect(store.listOutbox(workId)[0]!.status).toBe("pending");
   });
 
   test.each(["active", "reported", "weird", "queued", "", null] as const)(
@@ -185,6 +252,7 @@ describe("operator retry of a recovered revision", () => {
       enqueue: async () => { throw new Error("rotating capability used"); },
       confirm: async () => {},
       retrySession: () => ({
+        enqueuer: "finn@anima",
         getJob: async () => priorJob(),
         enqueue: async () => { usedSnapshot = true; return { id: "new" }; },
       }),
@@ -233,7 +301,7 @@ describe("operator retry of a recovered revision", () => {
         { reviewId: 2, commitId: "b".repeat(40), authorLogin: "rfcclub", path: "x", line: 1, body: "stale inline" },
       ],
     };
-    const read = (reviewFeedback as any)(source, { authorActor: config.authorActor, reviewers: config.reviewers }, store);
+    const read = (reviewFeedback as any)(source, { author: config.author, authorActor: config.authorActor, reviewers: config.reviewers }, store);
     const text: string = await read(store.getWork(workId)!);
     expect(text).toContain("fix bootout");
     expect(text).toContain("verify dispatcher readiness");
@@ -255,7 +323,9 @@ describe("operator retry of a recovered revision", () => {
   });
 
   test("a changed live PR head is refused before reserving a revision session", async () => {
+    store.appendEvent(workId, "revise-dispatched", { jobId: JOB, head: HEAD, number: 12 });
     let ran = false;
+    let checkedPr = false;
     const handler = createWorkHandler({
       store, heartbeatMs: 60_000,
       executor: {
@@ -267,7 +337,7 @@ describe("operator retry of a recovered revision", () => {
       },
       github: {
         issue: async () => ({ title: "issue", body: BODY }),
-        pullRequest: async () => ({ headSha: "b".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }),
+        pullRequest: async () => { checkedPr = true; return { headSha: "b".repeat(40), state: "open", merged: false, title: "PR", body: "", author: "author" }; },
         diff: async () => "", reviews: async () => [],
       },
       collectEvidence: async () => ({ ok: false, reason: "not reached" }),
@@ -276,6 +346,7 @@ describe("operator retry of a recovered revision", () => {
     const job = { ...priorJob(), expiresAt: Date.now() + 60_000, createdAt: Date.now() } as any;
     const jobs = { heartbeat: async () => claim } as any;
     await handler.run({ worker: "finn", claim, job, jobs });
+    expect(checkedPr).toBe(true);
     expect(ran).toBe(false);
     expect(store.getWork(workId)!.sessionsUsed).toBe(0);
   });
@@ -286,7 +357,9 @@ describe("operator retry of a recovered revision", () => {
     { state: "open", merged: true },
     { state: "unknown", merged: false },
   ])("a closed or merged PR ($state, merged=$merged) is refused before session reservation", async ({ state, merged }) => {
+    store.appendEvent(workId, "revise-dispatched", { jobId: JOB, head: HEAD, number: 12 });
     let ran = false;
+    let checkedPr = false;
     const handler = createWorkHandler({
       store, heartbeatMs: 60_000,
       executor: {
@@ -298,7 +371,7 @@ describe("operator retry of a recovered revision", () => {
       },
       github: {
         issue: async () => ({ title: "issue", body: BODY }),
-        pullRequest: async () => ({ headSha: HEAD, state, merged, title: "PR", body: "", author: "author" }),
+        pullRequest: async () => { checkedPr = true; return { headSha: HEAD, state, merged, title: "PR", body: "", author: "author" }; },
         diff: async () => "", reviews: async () => [],
       },
       collectEvidence: async () => ({ ok: false, reason: "not reached" }),
@@ -306,12 +379,15 @@ describe("operator retry of a recovered revision", () => {
     const claim = { id: "claim", jobId: JOB, worker: "finn@anima", state: "active", leaseExpiresAt: Date.now() + 60_000, evidenceRef: null } as const;
     const job = { ...priorJob(), expiresAt: Date.now() + 60_000, createdAt: Date.now() } as any;
     await handler.run({ worker: "finn", claim, job, jobs: { heartbeat: async () => claim } as any });
+    expect(checkedPr).toBe(true);
     expect(ran).toBe(false);
     expect(store.getWork(workId)!.sessionsUsed).toBe(0);
   });
 
   test("withdrawn revision feedback is refused before reserving a session", async () => {
+    store.appendEvent(workId, "revise-dispatched", { jobId: JOB, head: HEAD, number: 12 });
     let ran = false;
+    let validated = false;
     const handler = createWorkHandler({
       store, heartbeatMs: 60_000,
       executor: {
@@ -326,12 +402,13 @@ describe("operator retry of a recovered revision", () => {
         pullRequest: async () => ({ headSha: HEAD, state: "open", merged: false, title: "PR", body: "", author: "author" }),
         diff: async () => "", reviews: async () => [],
       },
-      validateRevision: async () => ({ ok: false, reason: "review withdrawn" }),
+      validateRevision: async () => { validated = true; return { ok: false, reason: "review withdrawn" }; },
       collectEvidence: async () => ({ ok: false, reason: "not reached" }),
     } as any);
     const claim = { id: "claim", jobId: JOB, worker: "finn@anima", state: "active", leaseExpiresAt: Date.now() + 60_000, evidenceRef: null } as const;
     const job = { ...priorJob(), expiresAt: Date.now() + 60_000, createdAt: Date.now() } as any;
     await handler.run({ worker: "finn", claim, job, jobs: { heartbeat: async () => claim } as any });
+    expect(validated).toBe(true);
     expect(ran).toBe(false);
     expect(store.getWork(workId)!.sessionsUsed).toBe(0);
   });

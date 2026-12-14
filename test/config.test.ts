@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { ConfigValidationError, loadRoomConfig } from "../src/config/types";
 
 const validConfig = `
@@ -13,7 +15,6 @@ policy:
   readOnlyRoots: ["/home/user/work/anima/rooms/cleo/mount"]
 session:
   defaultMode: edit
-  idleTimeoutMs: 300000
   maxTokens: 4096
 boot:
   gene: SOUL.md
@@ -76,7 +77,6 @@ policy:
   readOnlyRoots: ["/home/user/work/anima/rooms/cleo/mount"]
 session:
   defaultMode: edit
-  idleTimeoutMs: 300000
   maxTokens: 4096
 boot:
   additional: ["banter.md"]
@@ -147,4 +147,71 @@ contextManagement:
   mode: invalid
 `;
   expect(() => loadRoomConfig(yamlText)).toThrow(ConfigValidationError);
+});
+
+// ── memory.dedicatedStore ────────────────────────────────────────────────
+
+test("memory.dedicatedStore is undefined when absent", () => {
+  const config = loadRoomConfig(`${validConfig}
+memory:
+  crossSessionBootstrap: true
+`);
+  expect(config.memory?.dedicatedStore).toBeUndefined();
+});
+
+test("memory.dedicatedStore parses agent and dbPath", () => {
+  const config = loadRoomConfig(`${validConfig}
+memory:
+  crossSessionBootstrap: true
+  dedicatedStore:
+    agent: fixture-agent
+    dbPath: /var/lib/anima/episodic/fixture-agent.db
+`);
+  expect(config.memory?.dedicatedStore).toEqual({
+    agent: "fixture-agent",
+    dbPath: "/var/lib/anima/episodic/fixture-agent.db",
+  });
+});
+
+test("memory.dedicatedStore rejects a block missing agent", () => {
+  const yamlText = `${validConfig}
+memory:
+  dedicatedStore:
+    dbPath: /var/lib/anima/episodic/fixture-agent.db
+`;
+  expect(() => loadRoomConfig(yamlText)).toThrow(ConfigValidationError);
+  expect(() => loadRoomConfig(yamlText)).toThrow("memory.dedicatedStore.agent");
+});
+
+test("memory.dedicatedStore rejects a block missing dbPath", () => {
+  const yamlText = `${validConfig}
+memory:
+  dedicatedStore:
+    agent: fixture-agent
+`;
+  expect(() => loadRoomConfig(yamlText)).toThrow(ConfigValidationError);
+  expect(() => loadRoomConfig(yamlText)).toThrow("memory.dedicatedStore.dbPath");
+});
+
+// ── dead idle-timeout config (#752) ──────────────────────────────────────
+
+test("session.idleTimeoutMs is not a config key, because no idle timer exists", () => {
+  const config = loadRoomConfig(validConfig);
+
+  expect("idleTimeoutMs" in config.session).toBe(false);
+});
+
+test("session idle timeout is not presented as a feature in the docs", () => {
+  const docs = [
+    "README.md",
+    "docs/ROOM_CONFIG.md",
+    "docs/INTERFACES.md",
+    "docs/DEVELOPER_GUIDE.md",
+    "docs-site/agents/config.md",
+  ];
+  const mentions = docs.filter((path) =>
+    readFileSync(resolve(import.meta.dir, "..", path), "utf8").includes("idleTimeoutMs"),
+  );
+
+  expect(mentions).toEqual([]);
 });

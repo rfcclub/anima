@@ -1,0 +1,4 @@
+- [x] RED tests CC-1..CC-7 in `__tests__/work/order-concurrency.test.ts` (CC-1 and CC-3 fail first)
+- [x] Concurrent loop in `src/work/order-production.ts`
+- [x] Production wiring and env setting in `src/work/production.ts`
+- [ ] Run order-* tests and typecheck, draft PR with bot assignee and auto-merge

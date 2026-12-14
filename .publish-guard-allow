@@ -1,0 +1,2 @@
+# Publish-guard exceptions. One entry per line: <rule> <path-pattern> # <reason>.
+non-english __tests__/cartridge/trigger-boundaries.test.ts # Deliberate Russian test strings: the test checks that the trigger matcher handles non-English messages.
