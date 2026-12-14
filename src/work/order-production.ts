@@ -7,6 +7,7 @@
 
 import { dirname } from "node:path";
 import type { WorkOrder, WorkOrderQueue } from "./order-queue";
+import { createWorkOpaqueId } from "./store";
 import {
   runNextWorkOrder,
   type OrderCheckpointResult,
@@ -240,7 +241,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
     : Number.isFinite(requested) && requested >= 1 ? requested : 1;
   const busy = lanes?.map(() => 0) ?? [];
   const running = new Map<string, Promise<void>>();
-  const laneId = `lane:${crypto.randomUUID()}`;
+  const laneId = createWorkOpaqueId("lane_");
   let stopped = false;
   let cursor = 0;
 

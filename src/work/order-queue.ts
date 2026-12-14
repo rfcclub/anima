@@ -623,16 +623,25 @@ export class WorkOrderQueue {
   }
 
   /** Refreshes `claimed_at` while an agent actively works a claimed order so scans do not reclaim it mid-session. */
-  renewClaim(orderId: string, agent: string): boolean {
+  renewClaim(orderId: string, agent: string, source?: string): boolean {
     const actor = normalizeRequiredAgent(agent);
     const ts = this.stamp();
     const res = this.db.run(
       `UPDATE work_orders
        SET claimed_at = ?, updated_at = ?
-       WHERE order_id = ? AND state = 'claimed' AND lower(assignee) = lower(?)`,
-      [ts, ts, orderId, actor],
+       WHERE order_id = ? AND state = 'claimed' AND lower(assignee) = lower(?)
+         AND (? IS NULL OR claim_source = ?)`,
+      [ts, ts, orderId, actor, source ?? null, source ?? null],
     );
     return res.changes > 0;
+  }
+
+  /** The lane process the order's latest claim belongs to; null when it was released or claimed by hand. */
+  claimSource(orderId: string): string | null {
+    const row = this.db.query("SELECT claim_source FROM work_orders WHERE order_id = ?").get(orderId) as
+      | { claim_source: string | null }
+      | null;
+    return row?.claim_source ?? null;
   }
 
   /**

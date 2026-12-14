@@ -48,6 +48,8 @@ export interface OrderCheckpointResult {
 
 export type RunNextWorkOrderResult =
   | { status: "empty" }
+  /** Another process released or re-claimed the order while this one ran it, so nothing was settled here. */
+  | { status: "superseded"; order: WorkOrder }
   | { status: "completed"; order: WorkOrder; cleanup?: CleanupWorktreesResult }
   | { status: "handed-off"; previous: WorkOrder; next: WorkOrder; cleanup?: CleanupWorktreesResult }
   | { status: "dropped"; order: WorkOrder; reason: string; capReached?: boolean; cleanup?: CleanupWorktreesResult };
@@ -159,11 +161,33 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
   const order = deps.queue.pullAndClaim(deps.agent, deps.lane ?? "work", deps.claimSource);
   if (!order) return { status: "empty" };
 
+  const takenOver = (): boolean =>
+    deps.claimSource !== undefined && deps.queue.claimSource(order.orderId) !== deps.claimSource;
+  const superseded = (): RunNextWorkOrderResult => {
+    deps.log?.("info", "work order claim taken over; nothing settled", { orderId: order.orderId, agent: deps.agent });
+    return { status: "superseded", order: deps.queue.get(order.orderId) ?? order };
+  };
+  const renew = (): void => {
+    try {
+      deps.queue.renewClaim(order.orderId, deps.agent, deps.claimSource);
+    } catch {
+      // Best-effort heartbeat; runner still settles cleanly if queue closed.
+    }
+  };
+  // Started before preparation: an unrenewed claim is taken for one whose process is gone.
+  const heartbeatMs = deps.claimHeartbeatMs === undefined ? 30_000 : deps.claimHeartbeatMs;
+  const heartbeatTimer = heartbeatMs > 0 ? setInterval(renew, heartbeatMs) : null;
+  const stopHeartbeat = (): void => {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+  };
+
   let workspace: OrderWorkspace | null = null;
   let context: OrderExecutionContext = {};
   try {
     context = deps.resolveContext ? await deps.resolveContext(order) : {};
     const branch = resolveOrderBranch(order, context.branch, deps.queue);
+    // Cloning blocks the event loop, so no timer fires while it runs.
+    renew();
     workspace = prepareOrderWorkspace({
       workRootBase: deps.workRootBase,
       orderId: order.orderId,
@@ -174,8 +198,10 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       resumeBranch: order.kind === "resolve-review",
       sharedNodeModulesDir: deps.sharedNodeModulesDir,
     });
-    deps.queue.renewClaim(order.orderId, deps.agent);
+    renew();
   } catch (error) {
+    stopHeartbeat();
+    if (takenOver()) return superseded();
     const reason = error instanceof Error ? error.message : String(error);
     const dropped = deps.queue.drop(order.orderId, `dropped: workspace preparation failed: ${reason}`);
     const cleanup =
@@ -194,16 +220,6 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
     };
   }
 
-  const heartbeatMs = deps.claimHeartbeatMs === undefined ? 30_000 : deps.claimHeartbeatMs;
-  const heartbeatTimer = heartbeatMs > 0
-    ? setInterval(() => {
-        try {
-          deps.queue.renewClaim(order.orderId, deps.agent);
-        } catch {
-          // Best-effort heartbeat; runner still settles cleanly if queue closed.
-        }
-      }, heartbeatMs)
-    : null;
   try {
     let outcome: OrderSessionOutcome;
     try {
@@ -230,6 +246,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         }
       }
       if (outcome.status === "done") {
+        if (takenOver()) return superseded();
         const doneRes = deps.queue.complete(order.orderId, deps.agent, { prNumber, prHead });
         const cleanup = deps.cleanupOnFinish !== false ? runOrderCleanup(deps, false) : undefined;
         if (!doneRes.ok) {
@@ -244,6 +261,8 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         return { status: "completed", order: doneRes.order, ...(cleanup ? { cleanup } : {}) };
       }
     }
+
+    if (takenOver()) return superseded();
 
     if (outcome.status === "limit") {
       let checkpoint: OrderCheckpointResult = { committed: false };
@@ -271,6 +290,7 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
         headSha: checkpoint.sha,
         changedFiles: checkpoint.changedFiles,
       });
+      if (takenOver()) return superseded();
       const handed = deps.queue.handoff(order.orderId, deps.agent, note, {
         maxDepth: deps.maxHandoffDepth ?? DEFAULT_MAX_HANDOFF_DEPTH,
       });
@@ -314,6 +334,6 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
       ...(cleanup ? { cleanup } : {}),
     };
   } finally {
-    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    stopHeartbeat();
   }
 }
