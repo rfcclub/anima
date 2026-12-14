@@ -16,6 +16,7 @@ import type { Provider } from "../providers/interface";
 import { Compactor } from "./compactor";
 import type { SessionTurn } from "./types";
 import { LightNap } from "../dream/light-nap";
+import { frameUntrustedMemory } from "../memory/untrusted";
 
 /**
  * Outcome of one session end (#631).
@@ -482,5 +483,7 @@ export function sessionBeamsKey(sessionId: string, lastTurnId: number): string {
  */
 export function formatBootstrapContent(entries: string): string {
   if (!entries || entries.trim().length === 0) return "";
-  return `## Bootstrap Memory\n\n${entries.trim()}`;
+  // Bootstrap entries are memory text (agent-authored or summarized): fence them
+  // so replaying them cannot act as a system-role instruction.
+  return `## Bootstrap Memory\n\n${frameUntrustedMemory(entries.trim())}`;
 }
