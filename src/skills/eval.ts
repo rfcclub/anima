@@ -307,12 +307,12 @@ async function runOnce(
     const pending = answer as Promise<ProviderResponse>;
     // A late rejection must not become an unhandled rejection once the race is over.
     pending.catch(() => {});
-    const response = await Promise.race([
+    const response = (await Promise.race([
       // A rejection (the provider errored) is an unfinished run, exactly like a
       // deadline: catching it here keeps one failed call from aborting the eval.
-      pending.then((value) => value, () => DEADLINE),
+      pending.then((value: ProviderResponse) => value, () => DEADLINE),
       deadline.expired,
-    ]);
+    ])) as ProviderResponse | Deadline;
     if (response === DEADLINE) return timedOut(undefined);
     // Only the first call is classified, exactly like the streamed path.
     return {
@@ -324,7 +324,7 @@ async function runOnce(
   }
 }
 
-const DEADLINE = Symbol("deadline");
+const DEADLINE = Symbol.for("anima.eval.deadline") as unique symbol;
 type Deadline = typeof DEADLINE;
 
 /** An interrupted run: reported, never counted as an activation or a pass. */
