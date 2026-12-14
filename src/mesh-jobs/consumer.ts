@@ -445,6 +445,17 @@ export class MeshJobConsumer {
     }
   }
 
+  /** The round only narrows a review, so an unreadable history means a full one (round 1), never a failed job. */
+  private async roundOf(lease: { signal: AbortSignal }, repo: string, number: number, headSha: string): Promise<number> {
+    try {
+      return reviewRoundNumber(await untilAborted(lease.signal, this.options.github.reviews(repo, number)), headSha);
+    } catch (error) {
+      if (lease.signal.aborted) throw error;
+      this.log("info", "review history unreadable", { repo, pr: number, error: redactSecrets(errorText(error)) });
+      return 1;
+    }
+  }
+
   private async runReview(worker: Worker, claim: MeshClaim, job: MeshJob, claimedAt: number): Promise<MeshJobReport | "lease-lost"> {
     const { repo, kind, number, headSha } = job.target;
     if (job.type !== "review" || kind !== "pr" || !headSha) {
@@ -512,6 +523,8 @@ export class MeshJobConsumer {
           agent: worker.agent, repo, pr: number, headSha, title: pr.title, author: pr.author,
           diff,
           intent: await untilAborted(lease.signal, this.linkedIntent(repo, pr.body)),
+          description: pr.body,
+          round: await this.roundOf(lease, repo, number, headSha),
           readable: Boolean(tree),
           ...(impact ? { impact } : {}),
         });
@@ -856,6 +869,13 @@ function sameHead(full: string, prefix: string): boolean {
  * trailer convention). Agents review through GitHub Apps, so a review submitted
  * by a person is never evidence, even with a signature line.
  */
+/** The review round of this head: one more than the earlier heads an agent App wrote a review on. */
+function reviewRoundNumber(reviews: PullRequestReview[], headSha: string): number {
+  const earlier = reviews.filter((review) =>
+    review.authorType === "Bot" && Boolean(review.body?.trim()) && !sameHead(review.commitId, headSha));
+  return new Set(earlier.map((review) => review.commitId)).size + 1;
+}
+
 export function findReview(reviews: PullRequestReview[], agent: string, headSha: string, claimedAt: number): PullRequestReview | null {
   const since = Math.floor(claimedAt / 1000) * 1000;
   const name = agent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
