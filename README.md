@@ -108,7 +108,7 @@ For a temporary local Mesh override in a disposable development checkout, run `b
 
 Each agent lives in a room directory containing a `config.yaml`. Key sections:
 
-If a room omits `policy.enforce`, its path and shell-pattern checks default to `warn`: a violating tool call is logged and still runs. At startup, the server logs a `tool_policy_default_warn` warning listing the rooms that inherit this default. `block` refuses the call; `off` skips these checks. The separate guard for GitHub App secret paths stays active even with `off`. Shell pattern matching is not a sandbox. See [Tool Policy](docs-site/tools/policy.md) for the exact rules and limits.
+A room that does not set `policy.enforce` inherits `warn`: a violating path or shell-pattern check is logged and the tool still runs. Declare the mode explicitly in every room; at startup the server logs one `tool_policy_default_warn` line naming the rooms that inherit this default. `block` refuses the call; `off` skips these checks. The separate guard for GitHub App secret paths stays active even with `off`. Shell pattern matching is not a sandbox. See [Tool Policy](docs-site/tools/policy.md) for the exact rules and limits.
 
 ```yaml
 identity:
@@ -126,7 +126,7 @@ provider:
       - anthropic@claude-sonnet-4-6
 
 policy:
-  enforce: warn           # off | warn | block; warn logs and still runs
+  enforce: warn           # off | warn | block; a room that omits it inherits warn
   allowedRoots:            # directories the agent can access
     - /home/user/workspace
   readOnlyRoots: []        # roots where only read tools are allowed
