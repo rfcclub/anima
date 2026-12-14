@@ -74,10 +74,40 @@ runtimes about 0.2 ms; per call of a granted synchronous function about 2.5-3.7 
 resident growth about 46 MB over the whole measurement. These are interpreter costs, no model is involved. The saving
 the program tool is for is model rounds, which this change does not measure.
 
+## Measurement harness (item 4, harness only)
+
+`src/codemode/bench.ts` fixes the task set, the arms and the metrics **before** any arm runs, so the program tool
+cannot pick a task set that flatters its own arm. It ships no product code for either later arm and needs no model to
+be exercised.
+
+- **Task set:** six tasks in `BENCH_TASKS` — a rename, an off-by-one fix, extracting a constant, a search whose
+  answer is written to a file, a counted aggregate, and a failing-test addition. Each has a hidden check over the
+  finished tree; the check text is never part of the prompt.
+- **Behavioural, bounded checks.** A check states the expected behaviour first and then observes it. `fix-off-by-one`
+  imports the module and requires `sum([1, 2, 3]) === 6` (and `sum([]) === 0`, `sum([5]) === 5`), rather than looking
+  for a substring that the untouched fixture already contains. `add-test-case` runs the task's own test file twice,
+  once against the fixture's `divide` and once against a wrong variant that returns `0` for a zero divisor, and
+  requires the suite to pass the first and fail the second; the prompt states the contract (`divide(1, 0)` stays
+  `Infinity`) so a correct test asserts it. Every check is tested against the untouched fixture and against a
+  plausible wrong answer, so a check that cannot fail is caught before it feeds a pass rate.
+- **Arms:** `direct-tools` (one call at a time), `program-tool` (one model-written program calling the same tools) and
+  `assistant-code-mode` (the owner's own code mode, where applicable). The two later arms report `skipped` with a
+  reason until their product code exists — never a stand-in number.
+- **Same model for every arm**, recorded with the result, and several runs per arm (`--runs`, default 3).
+- **Metrics:** model rounds, wall time, tokens and pass rate, per run and per arm. Tokens are recorded when a provider
+  reports them and shown as `not reported` otherwise, never estimated.
+- **One command:** `bun src/codemode/bench.ts --runs 3` prints the table for every arm and run.
+
+The harness's only offline planner is `scripted`, a fixed replay of the calls each task needs. It proves the harness
+end to end and fixes the round count a correct direct-tools run needs, but it has no provider: its tokens are
+`not reported` and its 100% pass rate measures the harness, not a model. Still-unproven: the **measured** direct-tools
+baseline, which needs a provider-backed planner and a reachable model service this environment does not have, and the
+program-tool arm, which has no product code yet. `baseline.md` names exactly what that slice must record.
+
 ## What this change does not do
 
 - No program tool, no decision store, no remote transport, no change to the direct tools or the sandbox.
-- **No measurement of model rounds and no direct-tools baseline (item 4 of the direction).** That needs a task set
-  with hidden checks and a provider-backed run; it is a follow-up and this change does not close #427.
+- **No measurement of model rounds and no measured direct-tools baseline (item 4 of the direction).** The harness and
+  its fixed, behavioural task set ship here; a provider-backed run is a follow-up and this change does not close #427.
 - No dependency reachable from the server or the CLI: psychoscript is imported only under `src/codemode` and
   `__tests__/codemode`.

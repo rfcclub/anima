@@ -7,9 +7,13 @@
  */
 
 import { test, expect, describe } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import {
   ARMS,
   BENCH_TASKS,
+  FIXTURE,
   formatReport,
   localTools,
   runBench,
@@ -114,5 +118,52 @@ describe("local tools", () => {
     const run = localTools("/tmp/codemode-bench-a");
     expect(run({ name: "read", args: { path: "../etc/hosts" } }).ok).toBe(false);
     expect(run({ name: "read", args: { path: "/etc/hosts" } }).ok).toBe(false);
+  });
+});
+
+/** Materialises the fixture (or a patched copy of it) in a scratch tree and returns a session over it. */
+function treeWith(patches: Record<string, string> = {}): { tree: string; check: (id: string) => boolean; done: () => void } {
+  const base = mkdtempSync(join(tmpdir(), "codemode-check-"));
+  for (const [path, text] of Object.entries({ ...FIXTURE, ...patches })) {
+    mkdirSync(dirname(join(base, path)), { recursive: true });
+    writeFileSync(join(base, path), text);
+  }
+  return {
+    tree: base,
+    check: (id) => BENCH_TASKS.find((task) => task.id === id)!.check(base),
+    done: () => rmSync(base, { recursive: true, force: true }),
+  };
+}
+
+describe("the checks reject known-wrong work", () => {
+  test("every check rejects the untouched fixture, so a do-nothing arm cannot score a task", () => {
+    const session = treeWith();
+    try {
+      for (const task of BENCH_TASKS) expect({ id: task.id, passed: task.check(session.tree) }).toEqual({ id: task.id, passed: false });
+    } finally {
+      session.done();
+    }
+  });
+
+  test("a sum that still skips an element is rejected, not accepted for looking fixed", () => {
+    // The old text check accepted the untouched file because `i < values.length - 1` contains `i < values.length`.
+    const skipping = "export function sum(values: number[]): number {\n  let total = 0;\n  for (let i = 0; i < values.length - 1; i += 1) total += values[i]!;\n  return total;\n}\n";
+    const session = treeWith({ "sum.ts": skipping });
+    try {
+      expect(session.check("fix-off-by-one")).toBe(false);
+    } finally {
+      session.done();
+    }
+  });
+
+  test("a divide test that accepts the wrong answer is rejected", () => {
+    // Asserting `not.toThrow()` passes for a wrong divide too, so it does not cover dividing by zero.
+    const weak = "import { test, expect } from 'bun:test';\nimport { divide } from './calc';\n\ntest('divides', () => {\n  expect(divide(6, 2)).toBe(3);\n});\n\ntest('dividing by zero does not throw', () => {\n  expect(() => divide(1, 0)).not.toThrow();\n});\n";
+    const session = treeWith({ "calc.test.ts": weak });
+    try {
+      expect(session.check("add-test-case")).toBe(false);
+    } finally {
+      session.done();
+    }
   });
 });
