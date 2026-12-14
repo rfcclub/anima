@@ -19,14 +19,19 @@ export interface SessionManagerOptions {
   store: SessionStore;
   compaction?: Partial<CompactionConfig>;
   maxTokens?: number;
-  onEnd?: (sessionId: string, agent: string) => Promise<void>;
+  /**
+   * Session-end hook. Its return value is ignored here: a handler that reports `"incomplete"`
+   * (`SessionEndResult`) is only meaningful to a caller that decides whether to end the session —
+   * the talk rotation. `/new` and an agent switch end the session regardless.
+   */
+  onEnd?: (sessionId: string, agent: string) => Promise<unknown>;
 }
 
 export class SessionManager {
   private readonly store: SessionStore;
   private readonly compaction: CompactionConfig;
   private readonly maxTokens: number;
-  private readonly onEnd?: (sessionId: string, agent: string) => Promise<void>;
+  private readonly onEnd?: (sessionId: string, agent: string) => Promise<unknown>;
   private activeSessions = new Map<string, string>();
 
   constructor(options: SessionManagerOptions) {

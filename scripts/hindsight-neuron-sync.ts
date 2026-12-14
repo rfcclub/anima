@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { AnimaEntityStore } from "../src/memory/anima-entity-store";
 import { DedicatedEpisodicStore } from "../src/memory/dedicated-episodic-store";
 import { createDedicatedHindsightSink } from "../src/memory/hindsight-dedicated-sink";
-import { syncHindsightBank, hindsightSourcesForBank, HindsightSyncError, type SyncSink } from "../src/memory/hindsight-neuron-sync";
+import { syncHindsightBank, hindsightSourcesForBank, isRetainTargetBank, HindsightSyncError, type SyncSink } from "../src/memory/hindsight-neuron-sync";
 import { resolveHindsightRoute, HindsightRouteError } from "./hindsight-route";
 
 function arg(name: string): string | undefined {
@@ -57,6 +57,11 @@ try {
   process.exit(2);
 }
 
+if (isRetainTargetBank(bank, route.config?.memory)) {
+  console.error(`refusing sync: bank "${bank}" is configured as a retain target for agent "${agent}"`);
+  process.exit(1);
+}
+
 const dbPath = route.dbPath;
 let sink: SyncSink;
 let closeStore: () => Promise<void> | void;
@@ -82,7 +87,17 @@ if (route.dedicated) {
 }
 
 try {
-  const report = await syncHindsightBank({ bank, agent, apiUrl, apiToken, sink, apply, factType: arg("fact-type"), fetchFn: fetch });
+  const report = await syncHindsightBank({
+    bank,
+    agent,
+    apiUrl,
+    apiToken,
+    sink,
+    apply,
+    factType: arg("fact-type"),
+    fetchFn: fetch,
+    memoryConfig: route.config?.memory,
+  });
   console.log(JSON.stringify({ bank, agent, db: dbPath, dedicated: route.dedicated, ...report }));
 } catch (err) {
   console.error(err instanceof HindsightSyncError ? err.message : `sync failed: ${err instanceof Error ? err.name : "error"}`);

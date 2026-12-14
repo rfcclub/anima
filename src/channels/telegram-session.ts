@@ -10,6 +10,13 @@ import { TrustSystem, TRUST_DOMAINS, type TrustDomain } from "../evaluation/trus
 import { EscalationSystem } from "../evaluation/escalation";
 import { ProviderRegistry } from "../providers/registry";
 import type { InlineKeyboard } from "./telegram-gateway";
+import {
+  channelActionReceipt,
+  classifyIngress,
+  frameIngress,
+  type IngressContentOrigin,
+  type IngressTrustDecision,
+} from "./ingress-trust";
 import { join } from "node:path";
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
@@ -20,6 +27,19 @@ type LogFn = (level: "info" | "error", msg: string, fields?: Record<string, unkn
 export type TelegramSessionChannel = Pick<TelegramChannel,
   "parseMention" | "parseCommand" | "observe" | "handleInbound" | "modelOverride" | "providerTypeOverride"
 >;
+
+/**
+ * Channel metadata that travels with an inbound message. It comes from the channel's
+ * own authenticated fields, never from the message body, so trust is decided from it.
+ */
+export interface IngressEnvelope {
+  /** Stable inbound channel message id (Telegram message_id). Part of the action receipt. */
+  messageId?: string;
+  /** Channel update id, for correlation when a message id is not enough. */
+  updateId?: number;
+  /** Forward/quote provenance reported by the channel. */
+  origin?: IngressContentOrigin;
+}
 
 export interface TelegramSessionOptions {
   channel?: TelegramSessionChannel;
@@ -33,6 +53,12 @@ export interface TelegramSessionOptions {
   onEnd?: (sessionId: string, agent: string) => Promise<void>;
   /** Default agent to route to when no participants are in session. */
   defaultAgent?: string;
+  /**
+   * Owner-configured allowlist of authenticated sender ids (trust mode). When set,
+   * a message from one of these senders that is addressed to an agent is delivered
+   * as an owner instruction; every other message keeps the untrusted frame.
+   */
+  ownerSenderIds?: string[];
 }
 
 export class TelegramMeetingSession {
@@ -46,6 +72,7 @@ export class TelegramMeetingSession {
   private readonly lifecycle: SessionLifecycle;
   private readonly onEnd?: (chatId: string) => void;
   private readonly log: LogFn;
+  private readonly ownerSenderIds: string[];
   private showThinkTags = false;
   private modelOverride: string | null = null;
   private providerTypeOverride: string | null = null;
@@ -64,6 +91,7 @@ export class TelegramMeetingSession {
     });
     this.onEnd = undefined; // set by TelegramSessionStore
     this.log = options.log ?? (() => {});
+    this.ownerSenderIds = options.ownerSenderIds ?? [];
     this.defaultAgent = options.defaultAgent;
     this.channel = options.channel ?? new TelegramChannel({
       reply: async () => {},
@@ -85,15 +113,23 @@ export class TelegramMeetingSession {
   async process(
     text: string,
     userId?: string,
+    envelope: IngressEnvelope = {},
   ): Promise<{ reply: string | null; observed: string[]; inlineKeyboard?: import("./telegram-gateway").InlineKeyboard }> {
     this.resetInactivityTimer();
     this.channel.modelOverride = this.modelOverride ?? undefined;
     this.channel.providerTypeOverride = this.providerTypeOverride ?? undefined;
 
-    // Check for session-level commands
+    // Check for session-level commands. With trust mode on, only a verified owner may run
+    // them: a command from any other sender must not bypass the trust decision.
     const cmd = this.channel.parseCommand(text);
     if (cmd) {
+      const gate = this.commandGate(userId, envelope);
+      if (gate.refusal !== undefined) {
+        return { reply: gate.refusal, observed: [] };
+      }
       const result = await this.handleCommand(cmd);
+      // The action ran: record which inbound message and authenticated sender authorized it.
+      this.recordActionReceipt(`/${cmd.command}`, gate.decision, envelope);
       if (typeof result === "string") return { reply: result, observed: [] };
       return { reply: result.text, observed: [], inlineKeyboard: result.inlineKeyboard };
     }
@@ -101,9 +137,10 @@ export class TelegramMeetingSession {
     const mentioned = this.channel.parseMention(text);
 
     if (mentioned.isAll) {
-      // @all — observe for all participants, no agent responds
+      // @all — observe for all participants, no agent responds. The message names every
+      // participant, so each observer is an addressee of it.
       for (const name of this.participants) {
-        this.channel.observe(name, this.chatId, text);
+        this.observeIngress(name, text, userId, envelope, true);
       }
       return { reply: `_${[...this.participants].join(", ")} noted_`, observed: [...this.participants] };
     }
@@ -121,15 +158,16 @@ export class TelegramMeetingSession {
       const firstAgent = mentioned.agentNames[0];
       const others = mentioned.agentNames.slice(1);
 
-      // Other mentioned agents observe
+      // Other mentioned agents observe. They are named in the message, so it is
+      // addressed to them too, even though only the first mentioned agent responds.
       for (const name of others) {
-        this.channel.observe(name, this.chatId, text);
+        this.observeIngress(name, text, userId, envelope, true);
       }
 
-      // Unmentioned participants observe
+      // Unmentioned participants observe: the message does not address them.
       for (const name of this.participants) {
         if (!mentioned.agentNames.includes(name)) {
-          this.channel.observe(name, this.chatId, text);
+          this.observeIngress(name, text, userId, envelope, false);
         }
       }
 
@@ -140,6 +178,8 @@ export class TelegramMeetingSession {
           text,
           this.participants,
           userId,
+          // An explicit @mention names the agent that acts, so the message is addressed.
+          this.decideIngress(userId, true, envelope),
         );
         const observedAll = new Set([...mentioned.agentNames, ...this.participants]);
         return { reply: this.applyThinkFilter(result.text || null), observed: [...observedAll] };
@@ -159,9 +199,14 @@ export class TelegramMeetingSession {
     // No @mention — first participant responds, others observe
     if (this.participants.size > 0) {
       const first = [...this.participants][0];
+      // With one agent in the session the message can only be for it; with several, routing to
+      // the first participant is a fallback, not an addressee, so the message is not addressed.
+      const addressedToThisAgent = this.participants.size === 1;
       const others = [...this.participants].slice(1);
       for (const name of others) {
-        this.channel.observe(name, this.chatId, text);
+        // Routing to the first participant is a fallback, not an addressee: the others
+        // are not addressed by the message.
+        this.observeIngress(name, text, userId, envelope, false);
       }
       try {
         const result = await this.channel.handleInbound(
@@ -169,6 +214,7 @@ export class TelegramMeetingSession {
           `@${first} ${text}`,
           this.participants,
           userId,
+          this.decideIngress(userId, addressedToThisAgent, envelope),
         );
         return { reply: this.applyThinkFilter(result.text || null), observed: [...this.participants] };
       } catch (err) {
@@ -192,7 +238,8 @@ export class TelegramMeetingSession {
       await this.lifecycle.onOpen(name, this.chatId, text);
       this.log("info", "agent joined session (default)", { type: "telegram_agent_join", chatId: this.chatId, agent: name });
       try {
-        const result = await this.channel.handleInbound(this.chatId, `@${name} ${text}`, this.participants, userId);
+        // The default agent is the only agent in the session, so the message is addressed to it.
+        const result = await this.channel.handleInbound(this.chatId, `@${name} ${text}`, this.participants, userId, this.decideIngress(userId, true, envelope));
         return { reply: this.applyThinkFilter(result.text || null), observed: [name] };
       } catch (err) {
         const errMsg = err instanceof Error ? `${err.message}\n${err.stack}` : String(err);
@@ -202,6 +249,129 @@ export class TelegramMeetingSession {
       }
     }
     return { reply: null, observed: [] };
+  }
+
+  /**
+   * The trust decision for one inbound message and one addressee. Undefined when trust
+   * mode is off, so the channel keeps its previous behaviour exactly.
+   */
+  private classify(
+    userId: string | undefined,
+    addressedTo: boolean,
+    envelope: IngressEnvelope = {},
+  ): IngressTrustDecision | undefined {
+    if (this.ownerSenderIds.length === 0) return undefined;
+    return classifyIngress({
+      channel: "telegram",
+      senderId: userId,
+      ownerSenderIds: this.ownerSenderIds,
+      addressedTo,
+      origin: envelope.origin,
+    });
+  }
+
+  /**
+   * Store a message for an agent that observes it without acting.
+   *
+   * An observer reads the same untrusted content as the agent that acts, so the same
+   * ingress decision applies: with trust mode on, a message from anyone other than the
+   * verified owner is stored with the untrusted frame, exactly as it would have been
+   * delivered. Addressed owner messages are stored as written.
+   */
+  private observeIngress(
+    agent: string,
+    text: string,
+    userId: string | undefined,
+    envelope: IngressEnvelope,
+    addressedTo: boolean,
+  ): void {
+    // Classify without logging: the acting turn already logs this message, and an
+    // observer is not a second inbound message.
+    const decision = this.classify(userId, addressedTo, envelope);
+    this.channel.observe(agent, this.chatId, decision === undefined ? text : frameIngress(text, decision));
+  }
+
+  /**
+   * Trust mode is an owner-configured setting: with no owner allowlist the channel
+   * keeps its previous behaviour and no message is relabelled. With trust mode on,
+   * trust is decided by the authenticated sender id and by the addressee, never by
+   * arrival timing, and every routed turn records its decision so a receipt exists.
+   */
+  private decideIngress(
+    userId: string | undefined,
+    addressedTo: boolean,
+    envelope: IngressEnvelope = {},
+  ): IngressTrustDecision | undefined {
+    const decision = this.classify(userId, addressedTo, envelope);
+    if (decision === undefined) return undefined;
+    this.log("info", "channel ingress classified", {
+      type: "channel_ingress",
+      channel: "telegram",
+      chatId: this.chatId,
+      // The receipt for an irreversible action needs the specific message, not only the sender.
+      messageId: envelope.messageId ?? "(none)",
+      senderId: userId ?? "(none)",
+      addressedTo,
+      trust: decision.trust,
+      ...(decision.trust === "untrusted" ? { reason: decision.reason } : {}),
+      ...(decision.trust === "untrusted" && decision.reason === "forwarded-content"
+        ? { forwardedFrom: decision.forwardedFrom }
+        : {}),
+    });
+    return decision;
+  }
+
+  /**
+   * With trust mode off commands work as before; with it on only a verified owner may run
+   * them. Returns the refusal text when the command must not run, together with the trust
+   * decision so a performed command can be receipted against the message that authorized it.
+   */
+  private commandGate(
+    userId: string | undefined,
+    envelope: IngressEnvelope,
+  ): { refusal?: string; decision?: IngressTrustDecision } {
+    if (this.ownerSenderIds.length === 0) return {};
+    // A command is typed at the session, not at a named agent, so it counts as addressed to
+    // this session: addressing decides which agent acts on a message, and a command's
+    // addressee is the chat it was typed in.
+    const decision = classifyIngress({
+      channel: "telegram",
+      senderId: userId,
+      ownerSenderIds: this.ownerSenderIds,
+      addressedTo: true,
+      origin: envelope.origin,
+    });
+    if (decision.trust === "owner") return { decision };
+    this.log("info", "channel command refused for untrusted sender", {
+      type: "channel_ingress_refused",
+      channel: "telegram",
+      chatId: this.chatId,
+      messageId: envelope.messageId ?? "(none)",
+      senderId: userId ?? "(none)",
+      reason: decision.reason,
+    });
+    return {
+      decision,
+      refusal: decision.reason === "forwarded-content"
+        ? "Forwarded content is not authenticated, so channel commands are not available. Send your own message instead."
+        : "This sender is not on the owner allowlist, so channel commands are not available. Send a normal message instead.",
+    };
+  }
+
+  /**
+   * Receipt of a performed action: which inbound message, from which authenticated sender,
+   * authorized it. Written only after the action ran and only when the trust decision names
+   * a verified owner and an inbound message id, so a receipt never vouches for an action
+   * that no message can be pointed at.
+   */
+  private recordActionReceipt(
+    action: string,
+    decision: IngressTrustDecision | undefined,
+    envelope: IngressEnvelope,
+  ): void {
+    const receipt = channelActionReceipt("telegram", action, { decision, messageId: envelope.messageId });
+    if (receipt === undefined) return;
+    this.log("info", "channel action receipt", { ...receipt, chatId: this.chatId });
   }
 
   /** End the session now. */
@@ -470,6 +640,8 @@ export class TelegramMeetingSession {
         editKeyboard: null, // remove keyboard
         answerText: `Selected: ${modelId} @ ${providerId}`,
         text: `✅ Model set to *${modelId}* @ *${providerId}*`,
+        // A performed action: the gateway receipts it against the presser and the message.
+        action: `callback:model:select:${providerId}/${modelId}`,
       };
     }
 
@@ -481,6 +653,7 @@ export class TelegramMeetingSession {
         editKeyboard: null,
         answerText: "Model reset to config default",
         text: "✅ Model reset to config default",
+        action: "callback:model:reset",
       };
     }
 
@@ -532,6 +705,11 @@ export interface CallbackResult {
   text?: string;
   editKeyboard?: import("./telegram-gateway").InlineKeyboard | null;
   answerText?: string;
+  /**
+   * Set only when the press performed an action (a model change, for example). Paging a
+   * keyboard changes nothing, so it writes no action receipt.
+   */
+  action?: string;
 }
 
 /** Singleton storage of per-chat sessions. */
