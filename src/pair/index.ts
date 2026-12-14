@@ -1,0 +1,41 @@
+/**
+ * Public exports for ANIMA Pair mode (rfcclub/anima#275).
+ */
+
+export {
+  DEFAULT_HOST_CHECK_TIMEOUT_MS,
+  PairController,
+  PairInboxLatch,
+  captureProtectedBaseline,
+  verifyHostEvidence,
+  type PairControllerConfig,
+  type ProtectedBaselineSnapshot,
+  type ProtectedFileSnapshotEntry,
+  type VerifyHostEvidenceOptions,
+} from "./controller";
+
+export { killWithEscalation, type KillableChild } from "./process";
+
+export {
+  buildLowEnv,
+  createLowBackend,
+  mapLowExitCode,
+  type LowBackendConfig,
+} from "./low-backend";
+
+export type {
+  HostCheckResult,
+  HostVerificationCheck,
+  HostVerificationEvidence,
+  PairBackend,
+  PairBackendResult,
+  PairBackendRunOptions,
+  PairControllerStatus,
+  PairDecision,
+  PairEvent,
+  PairReport,
+  PairReportState,
+  PairTaskRequest,
+  ProviderCandidate,
+  WatchdogState,
+} from "./types";

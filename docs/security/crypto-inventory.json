@@ -2423,6 +2423,52 @@
       "apis": [
         "randomBytes"
       ]
+    },
+    {
+      "id": "pair-controller-sha256",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Compute deterministic host-verification checkpointHash, live working-tree digest, and protected-file baseline content hashes for Pair mode",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the active Pair mode assignment and review checkpoint",
+      "trustBoundary": "local host verification gate; detects workspace and report drift between inspection and approval",
+      "retention": "in memory only",
+      "externalConstraints": "none",
+      "rotation": "recomputed on every verification and approval check",
+      "owner": "src/pair",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/pair/controller.ts",
+      "symbols": [
+        "sha256Hex"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "uuid-src-pair-controller-ts",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Generate a local Pair mode task id when none is provided",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the active Pair mode task",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "in memory only",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/pair",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/pair/controller.ts",
+      "symbols": [
+        "PairController.dispatch"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
     }
   ]
 }
