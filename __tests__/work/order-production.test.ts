@@ -232,6 +232,60 @@ describe("order-production & cutover config (#917)", () => {
     expect(peak.get("p2")).toBe(1);
   });
 
+  test("an order an earlier lane process left claimed is run again; a hand claim is left alone", async () => {
+    queue.enqueue({ kind: "implement", repo: "org/anima", issue: 60, assignee: "a1" });
+    const left = queue.pullAndClaim("a1", "work", "lane:earlier")!;
+    queue.enqueue({ kind: "implement", repo: "org/anima", issue: 61, assignee: "a2" });
+    const hand = queue.pullAndClaim("a2")!;
+    await new Promise((r) => setTimeout(r, 30));
+    const ran: string[] = [];
+    const stop = startWorkOrderWorkerTick({
+      queue,
+      agents: ["a1", "a2"],
+      concurrency: 2,
+      orphanClaimMs: 10,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: async ({ order }) => {
+        ran.push(order.orderId);
+        return { status: "done", prNumber: 92, prHead: "f".repeat(40) };
+      },
+    });
+    for (let i = 0; i < 200 && ran.length < 1; i++) await new Promise((r) => setTimeout(r, 10));
+    await stop();
+
+    expect(ran).toEqual([left.orderId]);
+    expect(queue.get(hand.orderId)?.state).toBe("claimed");
+  });
+
+  test("the tick marks what it claims, so a later process can tell it from a hand claim", async () => {
+    queue.enqueue({ kind: "implement", repo: "org/anima", issue: 62, assignee: "a1" });
+    let release: () => void = () => {};
+    let started = false;
+    const stop = startWorkOrderWorkerTick({
+      queue,
+      agents: ["a1"],
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: async () => {
+        started = true;
+        await new Promise<void>((r) => { release = r; });
+        return { status: "done", prNumber: 92, prHead: "f".repeat(40) };
+      },
+    });
+    for (let i = 0; i < 300 && !started; i++) await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 30));
+    const released = queue.releaseOrphanedLaneClaims("lane:next-process", 10);
+    release();
+    await stop();
+
+    expect(released).toBe(1);
+  });
+
   test("buildPullOrderPrompt escapes untrusted handoff and startWorkOrderWorkerTick processes agents non-overlapping", async () => {
     const ord = queue.enqueue({
       kind: "implement",
