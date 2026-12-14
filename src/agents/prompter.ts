@@ -1,12 +1,34 @@
 import type { LoadedAgent } from "./loader";
+import { frameUntrustedList, frameUntrustedMemory } from "../memory/untrusted";
 import type { PermissionMode } from "../config/types";
 import type { CartridgeBlock, ExecutionPlan, IdentitySummary, RetrievedMemory } from "../cartridge/types";
 import { LOOP_DIRECTIVE } from "./loop";
 import { formatBootstrapContent } from "../session/cross-session-memory";
+import { sharedKnowledgeMayReachProvider } from "../shared-knowledge/boundary";
 
 const MAX_FILE_CHARS = 4_000;
 
 const CARTRIDGE_SCOPE_RANK: Record<string, number> = { shared: 0, agent: 1 };
+
+/**
+ * The catalog text this recipient may receive, or "" to omit the section. The
+ * boundary is the only one that can be established here: a provider that
+ * positively declares itself local, or the owner's explicit opt-in. There is no
+ * "already gated upstream" shortcut: a path that pre-gates its catalog (a
+ * continuity recipient, for example) can only ever produce a non-empty catalog
+ * when that same opt-in is set, so it passes this gate too.
+ */
+function gatedSharedKnowledgeCatalog(
+  options: Pick<SystemPromptOptions, "sharedKnowledgeCatalog" | "provider">,
+  env: Record<string, string | undefined> = Bun.env,
+): string {
+  const catalog = options.sharedKnowledgeCatalog?.trim();
+  if (!catalog) return "";
+  // Fail closed: an omitted or unknown recipient is not evidence of a local one,
+  // so source metadata is withheld unless the recipient or the owner says so.
+  if (!sharedKnowledgeMayReachProvider(options.provider, env)) return "";
+  return catalog;
+}
 
 export interface SystemPromptOptions {
   mode?: PermissionMode;
@@ -19,6 +41,21 @@ export interface SystemPromptOptions {
   activeCartridge?: CartridgeBlock;
   /** Pre-synthesized Current Identity Summary (SOUL + substrate + relationship). Overrides raw soulContent. */
   currentIdentitySummary?: string;
+  /**
+   * Short generated catalog of the colony's shared-knowledge sources (what exists,
+   * how many documents, how fresh, how to query it). Volatile, so it lives after
+   * the cache boundary and never perturbs the cacheable prefix.
+   */
+  sharedKnowledgeCatalog?: string;
+  /**
+   * The recipient of this prompt. Passing it gates the catalog here as well as
+   * at the composition that renders it, so a caller that forgets cannot leak
+   * source metadata: only a recipient that positively declares itself local
+   * receives the shared-knowledge section, plus the owner's explicit opt-in. An
+   * omitted or unknown recipient is remote, never evidence of prior gating:
+   * absence is not proof, so the catalog is withheld.
+   */
+  provider?: { localOnly?: boolean };
 }
 
 export interface StructuredPrompt {
@@ -109,6 +146,11 @@ export function buildSystemPrompt(
   const bootstrap = formatBootstrapContent(loadedAgent.bootstrapContent ?? "");
   if (bootstrap) {
     dynamicSections.push(bootstrap);
+  }
+
+  const sharedKnowledgeCatalog = gatedSharedKnowledgeCatalog(options);
+  if (sharedKnowledgeCatalog) {
+    dynamicSections.push(sharedKnowledgeCatalog);
   }
 
   const dynamicSuffix = dynamicSections.length > 0
@@ -223,14 +265,21 @@ export function buildSystemPromptFromPlan(
   const dynamicSections: string[] = [];
   dynamicSections.push(`Date: ${new Date().toISOString().slice(0, 10)}`);
 
-  // Trusted Memory and Unverified Candidates from substrate retrieval
+  // Trusted Memory and Unverified Candidates from substrate retrieval. The
+  // retrieval layer's `trusted` bit is a ranking/confidence threshold, not proof
+  // of owner authorship, so neither branch may carry instructions into the
+  // system prompt: both are fenced as reference data.
   if (options.trustedMemories && options.trustedMemories.length > 0) {
-    const lines = options.trustedMemories.map(m => `- [${m.scope}] ${m.content}`).join("\n");
-    dynamicSections.push("## Trusted Memory", lines);
+    dynamicSections.push(
+      "## Trusted Memory",
+      frameUntrustedList(options.trustedMemories.map((m) => `[${m.scope}] ${m.content}`)),
+    );
   }
   if (options.unverifiedMemories && options.unverifiedMemories.length > 0) {
-    const lines = options.unverifiedMemories.map(m => `- [${m.scope}] ${m.content}`).join("\n");
-    dynamicSections.push("## Unverified Candidates", lines);
+    dynamicSections.push(
+      "## Unverified Candidates",
+      frameUntrustedList(options.unverifiedMemories.map((m) => `[${m.scope}] ${m.content}`)),
+    );
   }
 
   const memoryRecall = formatMemoryRecall(loadedAgent, options.memoryRecall);
@@ -241,6 +290,11 @@ export function buildSystemPromptFromPlan(
   const bootstrap = formatBootstrapContent(loadedAgent.bootstrapContent ?? "");
   if (bootstrap) {
     dynamicSections.push(bootstrap);
+  }
+
+  const sharedKnowledgeCatalog = gatedSharedKnowledgeCatalog(options);
+  if (sharedKnowledgeCatalog) {
+    dynamicSections.push(sharedKnowledgeCatalog);
   }
 
   const dynamicSuffix = dynamicSections.length > 0
@@ -284,7 +338,10 @@ function formatMemoryRecall(loadedAgent: LoadedAgent, dynamicRecall: string[] = 
     return undefined;
   }
 
-  return sections.join("\n\n");
+  // Recall text and extra-action stdout are replayed data: an agent can store
+  // arbitrary text with `anima_remember`, and stdout carries whatever the action
+  // read. Fence it so it cannot act as a system-role instruction.
+  return frameUntrustedMemory(sections.join("\n\n"));
 }
 
 function modeDirective(mode: PermissionMode): string {

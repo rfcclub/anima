@@ -22,6 +22,7 @@ import { CartridgeLoader } from "../cartridge/loader";
 import { CartridgeRegistry } from "../cartridge/registry";
 import type { EvaluationPipeline, EvalOutput } from "../evaluation/pipeline";
 import type { TrustDomain } from "../evaluation/trust-system";
+import { ACTIVATE_TOOL, activationToolDefinition, createSkillCatalogBuilder, type SkillCatalog } from "../skills/activation";
 import { McpManager } from "../mcp/manager";
 import { guardMemoryStore, DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import type { ScopedMemoryStore } from "../memory/scoped-store";
@@ -118,6 +119,8 @@ interface PreparedTurnContext {
   mcpManager: McpManagerLike | undefined;
   autoGuard: AutoGuard | undefined;
   tools: Array<ProviderToolDefinition | ProviderTool>;
+  /** The skills served as catalog lines this turn; present only when the turn can activate them. */
+  skillCatalog?: SkillCatalog;
   skillSession?: SkillSessionManager;
   /** Phase 0 (`continuity-ports`): present only when `continuity.incarnationPort` is on. */
   manifest?: ProjectionManifest;
@@ -321,6 +324,7 @@ export class AgentSession {
       webChatClient: this.webChatClient,
       ...(ctx.skillSession ? { skillSession: ctx.skillSession } : {}),
       guard: ctx.autoGuard?.handler, mcpManager: ctx.mcpManager,
+      skillCatalog: ctx.skillCatalog,
       limits: { maxIterations: MAX_TOOL_ITERATIONS },
       onEvent: (event) => {
         if (event.type !== "tool-result" || event.blocked) return;
@@ -507,12 +511,38 @@ export class AgentSession {
     if (runtimeEnabled && incarnationPortEnabled) {
       throw new Error("identityRuntime and incarnationPort cannot both be enabled");
     }
-    const hooks = { log: this.log, append: this.append.bind(this), cartridgeLoader: this.cartridgeLoader, cartridgeRegistry: this.cartridgeRegistry };
-    const memory = await bootstrapTurnMemory(options, { mode, sessionId, recentEvents, runtimeEnabled }, hooks);
+    // A skill is only served as a catalog line when this turn can answer the
+    // activation tool for it: the builder collects the lines the expansion serves.
+    const skillCatalogBuilder = createSkillCatalogBuilder();
+    const turnModel = options.modelOverride ?? options.agent.config.provider.model;
+    // Provider identity for the on-demand gate: a stored eval is keyed by provider too,
+    // since two providers may expose the same model name.
+    const turnProvider = options.agent.config.provider.type;
+    const hooks = {
+      log: this.log,
+      append: this.append.bind(this),
+      cartridgeLoader: this.cartridgeLoader,
+      cartridgeRegistry: this.cartridgeRegistry,
+      provider: this.provider,
+    };
+    const memory = await bootstrapTurnMemory(options, {
+      mode,
+      sessionId,
+      recentEvents,
+      runtimeEnabled,
+      model: turnModel,
+      provider: turnProvider,
+      catalog: skillCatalogBuilder,
+    }, hooks);
     const { adapter, guardEntry, executionPlan } = memory;
+    // The activation tool is offered by the turn itself when a catalog line was
+    // served, never by the room's policy list; in auto mode that tool must not be
+    // blocked as undeclared. Other undeclared tools stay blocked.
     const autoGuard = mode === "auto" ? createAutoGuard(
       (event) => this.append(options.agent.name, { ...event, sessionId }),
-      options.agent.config.policy.allowedTools,
+      skillCatalogBuilder.empty
+        ? (options.agent.config.policy.allowedTools ?? [])
+        : [...(options.agent.config.policy.allowedTools ?? []), ACTIVATE_TOOL],
       (stats) => this.log("info", "auto execution complete", {
         type: "auto_execution_complete", agent: options.agent.name, sessionId, ...stats,
       }),
@@ -587,8 +617,13 @@ export class AgentSession {
       mode,
       body: options.message,
     });
-    const toolset = await buildTurnToolset(options, this.mcpManagerFactory, skillSession);
-    return { sessionId, mode, system, staticPrefix, staticHash, messages, memoryStore, adapter, autoGuard, ...toolset, skillSession, manifest, leaseId };
+    // A catalog line is only ever served together with the tool that loads its body.
+    const skillCatalog = skillCatalogBuilder.build();
+    const toolset = await buildTurnToolset(options, this.mcpManagerFactory, skillSession, skillCatalog);
+    return {
+      sessionId, mode, system, staticPrefix, staticHash, messages, memoryStore, adapter, autoGuard,
+      ...toolset, skillSession, skillCatalog, manifest, leaseId,
+    };
   }
 
   private async initializeTurn(options: RunAgentSessionOptions): Promise<{ mode: PermissionMode; sessionId: string }> {

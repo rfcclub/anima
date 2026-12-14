@@ -88,6 +88,8 @@ export type ReviewFailureReason =
 export type ConsumerLog = (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
 
 export interface MeshJobConsumerOptions {
+  /** Called once a pull request review is on GitHub. */
+  markReviewed?: (input: { repo: string; pr: number; agent: string }) => Promise<void>;
   workers: Array<{ agent: string; jobs: JobsPort; provider?: string; model?: string }>;
   github: GitHubReader;
   runTurn: TurnRunner;
@@ -495,7 +497,7 @@ export class MeshJobConsumer {
         }
         // Every read in the lifecycle is bounded by the same deadline as the turn: a stalled GitHub call must not keep
         // the claim heartbeating past it (rfcclub/anima#729 review).
-        const diff = await untilAborted(lease.signal, this.options.github.diff(repo, number));
+        const diff = await this.readDiffWithRetry(worker, claim, repo, number, lease);
         // The diff, the checkout and the prompt name one revision: if the pull request moved while the diff was
         // fetched, this job's head is stale and a review written now would describe code that is no longer there
         // (#725).
@@ -561,6 +563,7 @@ export class MeshJobConsumer {
       }
       if (evidence) {
         await this.retainLandedReview(worker, repo, number, evidence.body);
+        await this.markLanded(worker, repo, number);
         return { outcome: "done", evidenceRef: evidence.url };
       }
 
@@ -610,6 +613,7 @@ export class MeshJobConsumer {
       }
       if (posted) {
         await this.retainLandedReview(worker, repo, number, posted.body);
+        await this.markLanded(worker, repo, number);
         return { outcome: "done", evidenceRef: posted.url };
       }
       return failed("review-not-posted", { posted: "review tool accepted the text but no review is on the head" });
@@ -630,7 +634,37 @@ export class MeshJobConsumer {
     }
   }
 
+  /** Retry bounded reads of the PR diff once for transient GitHub availability failures before the lifecycle gives up. */
+  private async readDiffWithRetry(worker: Worker, claim: MeshClaim, repo: string, pr: number, lease: LeaseWatch): Promise<string> {
+    const attempt = async (attempts: number): Promise<string> => {
+      try {
+        return await untilAborted(lease.signal, this.options.github.diff(repo, pr));
+      } catch (error) {
+        if (attempts <= 0 || lease.signal.aborted) throw error;
+        const text = errorText(error);
+        const transient = /HTTP 50\d|temporarily unavailable|heavy server load|Gateway Timeout/i.test(text);
+        if (!transient) throw error;
+        this.log("info", "mesh job diff retry", { agent: worker.agent, claimId: claim.id, repo, pr, attempts, error: redactSecrets(text) });
+        // The backoff is under the same deadline as the read it follows: a lease lost or a deadline that passes
+        // while we wait ends the retry instead of sleeping it out and starting one more diff read (#729 review).
+        await untilAborted(lease.signal, Bun.sleep(DIFF_RETRY_BACKOFF_MS));
+        if (lease.signal.aborted) throw error;
+        return attempt(attempts - 1);
+      }
+    };
+    return attempt(1);
+  }
+
   /** The verdict parsed out of a landed change review's body, retained as a `change` review (#664). */
+  /** Marks the pull request as reviewed by this agent; a failed mark never turns a landed review into a failed job. */
+  private async markLanded(worker: Worker, repo: string, pr: number): Promise<void> {
+    try {
+      await this.options.markReviewed?.({ repo, pr, agent: worker.agent });
+    } catch (error) {
+      this.log("error", "could not mark the pull request as reviewed", { agent: worker.agent, repo, pr, error: redactSecrets(errorText(error)) });
+    }
+  }
+
   private async retainLandedReview(worker: Worker, repo: string, pr: number, body: string): Promise<void> {
     const parsed = parseReviewText(body, worker.agent);
     if (!parsed) return;
@@ -889,6 +923,9 @@ export function findReview(reviews: PullRequestReview[], agent: string, headSha:
     && Date.parse(review.submittedAt) >= since,
   ) ?? null;
 }
+
+/** How long a transient diff read waits before its one retry; a one-shot retry needs no exponential schedule. */
+const DIFF_RETRY_BACKOFF_MS = 500;
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

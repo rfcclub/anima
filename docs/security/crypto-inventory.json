@@ -2520,6 +2520,56 @@
       "apis": [
         "createHash"
       ]
+    },
+    {
+      "id": "shared-knowledge-content-hash",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Detect that a shared-knowledge document changed since the last refresh, so an unchanged file is not re-indexed",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the document row it belongs to in the local knowledge index",
+      "trustBoundary": "local index only; it detects content change, it does not authenticate a document or admit a caller",
+      "retention": "stored with the document row in the local knowledge index database",
+      "externalConstraints": "none",
+      "rotation": "not applicable: a fingerprint of the document content, not a credential",
+      "owner": "src/shared-knowledge",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the digest is unkeyed: anyone able to write the shared directory can collide a document, but the consequence is only a skipped re-index of that document, never an admission"
+      ],
+      "file": "src/shared-knowledge/knowledge-index.ts",
+      "symbols": [
+        "refreshKnowledgeIndex"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "skill-eval-description-hash",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Tie a stored skill-activation eval result to the exact description text it measured, so a passed eval only keeps a skill on-demand while the description is unchanged",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the stored eval result for that skill and model",
+      "trustBoundary": "local skill cartridge state only; it detects a description change, it does not authenticate a caller or authorize activation by itself (the passed flag and model key must also match)",
+      "retention": "stored as description_hash beside the skill in its eval result file",
+      "externalConstraints": "none",
+      "rotation": "not applicable: a fingerprint of the description text, not a credential; a description edit yields a new digest and the stored result stops matching",
+      "owner": "src/skills",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the digest is unkeyed: anyone able to write the eval result file could forge a match, but the consequence is only keeping a skill on-demand that was measured for a different description, never an admission"
+      ],
+      "file": "src/skills/eval.ts",
+      "symbols": [
+        "hashDescription"
+      ],
+      "apis": [
+        "createHash"
+      ]
     }
   ]
 }

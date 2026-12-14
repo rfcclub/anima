@@ -9,11 +9,13 @@ import { headlessAgent } from "./agents/headless";
 import { AutoModeNotEnabledError } from "./agents/session";
 import { createAutoGuard } from "./agents/auto-guard";
 import { buildSystemPrompt } from "./agents/prompter";
+import { sharedKnowledgeCatalogText } from "./shared-knowledge/composition";
 import { buildSessionMessages, buildSessionMessagesFromTurns } from "./agents/messages";
 import { runLoopMode } from "./agents/loop";
 import { createTalkProvider, runTalkToolLoop, type TalkProviderDeps } from "./agents/talk-runtime";
 import { buildToolDefinitions } from "./tools/definitions";
 import type { ExecuteToolOptions } from "./tools/executor";
+
 export { buildSessionMessages } from "./agents/messages";
 import { resolveTalkMessage } from "./utils/talk-message";
 import type { ModeMap, PermissionMode, ProviderDef, ProviderType, TaskMode } from "./config/types";
@@ -40,6 +42,7 @@ import { buildHeadlessPromptParts, headlessCacheKey } from "./cartridge/headless
 import { readReviewTree, reviewTurnPolicy } from "./mesh-jobs/review-policy";
 import { reviewRound, reviewThread, type ReviewRound } from "./mesh-jobs/review-thread";
 import { runCartridgeCli } from "./cartridge/cli";
+import { runSkillsCli } from "./skills/cli";
 import { runMeshTool } from "./mesh-a2a/agent-tools";
 import { rotateBearerToken } from "./services/abel-mem";
 import { appendBeamEntries, type BeamEntry } from "./dream/light-nap";
@@ -196,6 +199,9 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       return;
     case "cartridge":
       process.exitCode = await runCartridgeCli(rest);
+      break;
+    case "skills":
+      process.exitCode = await runSkillsCli(rest);
       break;
     case "seed":
       await seed(rest);
@@ -376,7 +382,14 @@ async function talk(args: ParsedArgs): Promise<void> {
     const memoryRecall = headlessReview ? [] : await recallTalkMemory(agent, message, sessionStore, sessionId);
     const toolDefinitions = buildToolDefinitions(agent.config.policy.allowedTools ?? []);
     const prompt = () => {
-      if (!headlessReview) return buildSystemPrompt(agent, { mode: effectiveMode, memoryRecall });
+      if (!headlessReview) {
+        return buildSystemPrompt(agent, {
+          mode: effectiveMode,
+          memoryRecall,
+          sharedKnowledgeCatalog: sharedKnowledgeCatalogText(provider),
+          provider,
+        });
+      }
       return buildHeadlessPromptParts({ name: agent.name, label: agent.label, repo: reviewRepo as string, profile: "review" });
     };
     const { full: system, staticPrefix, staticHash } = prompt();
@@ -1172,6 +1185,8 @@ function usage(): never {
     '  anima work budget list [--agent <agent>]',
     '  Budget decisions use /work-budget in the authenticated Mesh work-loop inbox.',
     '  anima work retry-revise <workId> --job <failed-job-id> --head <full-sha> [--reviewer <login> ...]',
+    '  anima cartridge <validate|expand <name>|list|preview <agent> [--message <text>] [--mode <plan|edit|auto>]>',
+    '  anima skills eval <skill> --eval-set <path> --agent <room> [--runs N] [--budget N] [--tool <name>] [--description <text>] [--dry-run]',
     '  anima work orders <create|list|pull|claim|complete|handoff|drop|cleanup|stats|migrate> [options]',
     '  anima seed <agent> <path>',
     '  anima restart [--dev-only]',

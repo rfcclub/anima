@@ -2,9 +2,10 @@ import type {
   Provider, ProviderChunk, ProviderMessage, ProviderPermissionHandler, ProviderRequest,
   ProviderResponse, ProviderTool, ProviderToolCall, ProviderToolDefinition,
 } from "../providers/interface";
+import type { SkillCatalog } from "../skills/activation";
+import type { SkillSessionManager } from "../skills";
 import { isAsyncGenerator } from "../utils/async-generator";
 import { executeTool, type ExecuteToolOptions } from "../tools/executor";
-import type { SkillSessionManager } from "../skills";
 import { ACTIVATE_SKILL_TOOL_NAME, executeActivateSkillTool } from "./skill-tool";
 
 export type TurnEvent =
@@ -34,6 +35,8 @@ export interface TurnContext {
   staticHash?: string;
   signal?: AbortSignal;
   memoryStore?: ExecuteToolOptions["memoryStore"];
+  /** Skills this turn served as catalog lines; the executor answers their activation. */
+  skillCatalog?: SkillCatalog;
   contextEngine?: ExecuteToolOptions["contextEngine"];
   webChatClient?: ExecuteToolOptions["webChatClient"];
   skillSession?: SkillSessionManager;
@@ -50,6 +53,18 @@ export interface TurnContext {
   /** Trusted legacy talk adapter seam. Production callers use the real executor below. */
   execute?: (call: ProviderToolCall) => Promise<string>;
   onEvent?: (event: TurnEvent) => void;
+}
+
+/** The skill name an activation call asks for, or undefined when the arguments are unusable. */
+function skillNameArg(raw: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+    const name = (parsed as Record<string, unknown>).name;
+    return typeof name === "string" && name.trim().length > 0 ? name.trim() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** One sequential execution loop for response, stream and CLI talk adapters. */
@@ -97,7 +112,14 @@ export class TurnRunner {
           if (context.signal?.aborted) break;
           yield emit({ type: "tool-call", call, iteration });
           if (context.signal?.aborted) break;
-          if (context.skillSession && !toolsDisabled && activateSkillOffered && call.name === ACTIVATE_SKILL_TOOL_NAME) {
+          const requestedSkill = call.name === ACTIVATE_SKILL_TOOL_NAME ? skillNameArg(call.arguments) : undefined;
+          const servedBySession = Boolean(
+            context.skillSession && requestedSkill && context.skillSession.hasSkill(requestedSkill),
+          );
+          // A served catalog line whose body the executor can read stays for the
+          // executor; only names the discovered session knows are answered here.
+          if (context.skillSession && !toolsDisabled && activateSkillOffered && call.name === ACTIVATE_SKILL_TOOL_NAME
+            && (servedBySession || !context.skillCatalog || !requestedSkill)) {
             const outcome = await executeActivateSkillTool(context.skillSession, call.arguments);
             yield emit({ type: "tool-result", call, result: outcome.text, iteration, blocked: false });
             messages.push({ role: "tool", tool_call_id: call.id, content: outcome.text });
@@ -125,6 +147,7 @@ export class TurnRunner {
               cwd: context.cwd, agentName: context.agentName, sessionId: context.sessionId,
               signal: context.signal, webChatClient: context.webChatClient,
               memoryStore: context.memoryStore, contextEngine: context.contextEngine, policy: context.policy,
+              skillCatalog: context.skillCatalog,
             });
           }
           yield emit({ type: "tool-result", call, result, iteration, blocked: false });
