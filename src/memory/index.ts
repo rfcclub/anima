@@ -20,7 +20,8 @@ export type {
 
 // Core agent memory backends
 export { AbelMemAdapter } from "./abel-mem-adapter";
-export { AbelMemBunAdapter, createAbelMemBunAdapter } from "./abel-mem-bun-adapter";
+export { DedicatedEpisodicStore, expandHomePath } from "./dedicated-episodic-store";
+export type { DedicatedEpisodicStoreOptions } from "./dedicated-episodic-store";
 export { BrunoEntityAdapter } from "./bruno-entity-adapter";
 export { createBrunoEntityAdapter } from "./bruno-entity-adapter";
 export type { ExecFn, ExecResult, BrunoEntityAdapterOptions } from "./bruno-entity-adapter";

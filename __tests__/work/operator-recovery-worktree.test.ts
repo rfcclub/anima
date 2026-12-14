@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -10,7 +10,7 @@ import { createStopRecorder } from "../../src/work/stops";
 import { WorkStore } from "../../src/work/store";
 import { prepareWorkspace } from "../../src/work/workspace";
 
-seatbeltTest.each(["clean", "worktree", "gitdir", "filter", "filter-clean", "stat", "ignored", "replace", "object", "missing-base", "wrong-base", "commit-ahead"] as const)(
+seatbeltTest.each(["clean", "generated", "worktree", "gitdir", "filter", "filter-clean", "stat", "ignored", "replace", "object", "missing-base", "wrong-base", "commit-ahead"] as const)(
   "recovery checks Git %s and preserves the ledger on refusal",
   async (kind) => {
     const root = mkdtempSync(join(tmpdir(), "recover-redirect-"));
@@ -54,10 +54,20 @@ seatbeltTest.each(["clean", "worktree", "gitdir", "filter", "filter-clean", "sta
         cessation: "proven", leaseHeld: true, generationCurrent: true,
       });
       expect([stop.trusted, stop.status]).toEqual([true, ""]);
+      // A session that ran a type check or an install leaves only reproducible host output behind.
+      const generated = ["tsconfig.tsbuildinfo", "node_modules/x/package.json", "__pycache__/a.pyc", "src/a.pyc", ".venv/x", ".DS_Store"];
+      if (kind === "generated") {
+        mkdirSync(join(ws.tree, "node_modules", "x"), { recursive: true });
+        mkdirSync(join(ws.tree, "__pycache__"), { recursive: true });
+        mkdirSync(join(ws.tree, ".venv"), { recursive: true });
+        mkdirSync(join(ws.tree, "src"), { recursive: true });
+        for (const path of generated) writeFileSync(join(ws.tree, path), "build output\n");
+        expect(git(ws.tree, "status", "--porcelain", "--untracked-files=all")).toContain("?? tsconfig.tsbuildinfo");
+      }
       store.setState(work.workId, "blocked", "sessions exhausted");
       const before = store.getWork(work.workId);
       const events = store.listEvents(work.workId);
-      if (kind === "clean" || kind === "missing-base" || kind === "wrong-base" || kind === "commit-ahead") {
+      if (kind === "clean" || kind === "generated" || kind === "missing-base" || kind === "wrong-base" || kind === "commit-ahead") {
         // An unchanged tree with binary, executable, symlink and unusual paths remains recoverable.
       } else if (kind === "worktree") {
         const decoy = join(work.root, "decoy");
@@ -126,6 +136,16 @@ seatbeltTest.each(["clean", "worktree", "gitdir", "filter", "filter-clean", "sta
       if (kind === "clean") {
         expect({ exit: p.exitCode, stderr: p.stderr.toString() }).toEqual({ exit: 0, stderr: "" });
         expect(store.getWork(work.workId)!.state).toBe("checkpointed");
+        return;
+      }
+      if (kind === "generated") {
+        // Generated output is reproducible, so recovery removes it instead of trusting bytes no checkpoint established.
+        expect({ exit: p.exitCode, stderr: p.stderr.toString() }).toEqual({ exit: 0, stderr: "" });
+        expect(store.getWork(work.workId)!.state).toBe("checkpointed");
+        for (const path of generated) expect([path, existsSync(join(ws.tree, path))]).toEqual([path, false]);
+        const recovery = store.listEvents(work.workId).filter((event) => event.kind === "operator-recovery").at(-1)!;
+        // The audit event names what it removed; Git may also report a generated directory instead of its files.
+        for (const path of generated) expect((recovery.detail as { removedGenerated: string[] }).removedGenerated).toContain(path);
         return;
       }
       expect(p.exitCode).not.toBe(0);
