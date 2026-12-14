@@ -49,9 +49,10 @@ export interface SystemPromptOptions {
   /**
    * The recipient of this prompt. Passing it gates the catalog here as well as
    * at the composition that renders it, so a caller that forgets cannot leak
-   * source metadata: a recipient that declares itself non-local receives no
-   * shared-knowledge section (unless the owner opted in). An omitted recipient
-   * means the catalog was already gated upstream (e.g. a continuity recipient).
+   * source metadata: only a recipient that positively declares itself local
+   * receives the shared-knowledge section, plus the owner's explicit opt-in. An
+   * omitted or unknown recipient is remote, never evidence of prior gating:
+   * absence is not proof, so the catalog is withheld.
    */
   provider?: { localOnly?: boolean };
 }

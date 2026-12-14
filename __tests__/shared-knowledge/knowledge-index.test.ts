@@ -12,6 +12,7 @@ import {
   isWithinKnowledgeRoot,
   knowledgeCatalog,
   queryKnowledge,
+  readDocumentWithinRoot,
   refreshKnowledgeIndex,
   type KnowledgePassage,
 } from "../../src/shared-knowledge/knowledge-index";
@@ -278,42 +279,42 @@ describe("symlinks never reach content outside the shared directory", () => {
 });
 
 describe("a directory swapped for a symlink between the check and the read is never indexed", () => {
-  test("the opened file's own identity decides, not the path that was resolved earlier", async () => {
-    // A writer replaces the already-checked `notes` directory with a link to the
-    // outside tree after realpath resolved a document inside it. Re-opening that
-    // resolved path follows the swapped component, so only verifying the opened
+  test("the opened file's own identity decides, not the path that was resolved earlier", () => {
+    // A writer replaces the already-walked `notes` directory with a link to the
+    // outside tree after the walk resolved a document inside it. Re-opening that
+    // path follows the swapped component, so only verifying the opened
     // descriptor's identity before reading can keep the index inside the root.
+    // The swap is sequenced by the test itself (after the walk, before the
+    // read) rather than raced from another process, so the window is exact.
     const outside = mkdtempSync(join(tmpdir(), "shared-knowledge-race-outside-"));
     const raceRoot = mkdtempSync(join(tmpdir(), "shared-knowledge-race-"));
-    const raceIndex = `${raceRoot}.db`;
     try {
       // The outside file deliberately shares the name of the inside document, so
       // only the opened file's identity (not its path) can tell them apart.
       writeFileSync(join(outside, "kept.md"), "credential material from outside the tree");
       mkdirSync(join(raceRoot, "notes"), { recursive: true });
       writeFileSync(join(raceRoot, "notes", "kept.md"), "A note about the compost schedule.");
+
+      // Before the swap the same call reads the real inside document.
+      expect(readDocumentWithinRoot(raceRoot, "notes/kept.md")?.content)
+        .toContain("compost schedule");
+
+      // The swap: the checked directory becomes a link to the outside tree.
+      rmSync(join(raceRoot, "notes"), { recursive: true, force: true });
+      symlinkSync(outside, join(raceRoot, "notes"));
+
+      // The opened descriptor names the outside file, so the read is refused.
+      expect(readDocumentWithinRoot(raceRoot, "notes/kept.md")).toBeNull();
+
+      // An end-to-end refresh over the swapped tree never indexes outside content.
       mkdirSync(join(raceRoot, "digests"), { recursive: true });
       writeFileSync(join(raceRoot, "digests", "week.md"), "The compost schedule for the week.");
-      const proc = Bun.spawn(
-        [process.execPath, join(import.meta.dir, "fixtures", "knowledge-symlink-race.ts"), raceRoot, outside, raceIndex],
-        { env: { PATH: process.env.PATH ?? "", HOME: raceRoot, NODE_ENV: "test" }, stdout: "pipe", stderr: "pipe" },
-      );
-      const deadline = setTimeout(() => proc.kill(), 10_000);
-      let exit: number, stdout: string, stderr: string;
-      try {
-        [exit, stdout, stderr] = await Promise.all([
-          proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
-        ]);
-      } finally {
-        clearTimeout(deadline);
-      }
-      expect({ exit, stderr }).toEqual({ exit: 0, stderr: "" });
-      // The swap happened (the race was actually exercised) and the outside file
-      // was never indexed, while the rest of the tree still was.
-      expect(JSON.parse(stdout)).toEqual({ swapped: true, leaked: [], inside: ["digests/week.md"] });
+      refreshKnowledgeIndex({ root: raceRoot, index: indexPath() });
+      expect(queryKnowledge({ index: indexPath(), query: "credential material", topK: 5 })).toEqual([]);
+      expect(paths(queryKnowledge({ index: indexPath(), query: "compost schedule", topK: 5 })))
+        .toEqual(["digests/week.md"]);
     } finally {
       rmSync(raceRoot, { recursive: true, force: true });
-      rmSync(`${raceRoot}.db`, { force: true });
       rmSync(outside, { recursive: true, force: true });
     }
   });

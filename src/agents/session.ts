@@ -507,7 +507,13 @@ export class AgentSession {
     if (runtimeEnabled && incarnationPortEnabled) {
       throw new Error("identityRuntime and incarnationPort cannot both be enabled");
     }
-    const hooks = { log: this.log, append: this.append.bind(this), cartridgeLoader: this.cartridgeLoader, cartridgeRegistry: this.cartridgeRegistry };
+    const hooks = {
+      log: this.log,
+      append: this.append.bind(this),
+      cartridgeLoader: this.cartridgeLoader,
+      cartridgeRegistry: this.cartridgeRegistry,
+      provider: this.provider,
+    };
     const memory = await bootstrapTurnMemory(options, { mode, sessionId, recentEvents, runtimeEnabled }, hooks);
     const { adapter, guardEntry, executionPlan } = memory;
     const autoGuard = mode === "auto" ? createAutoGuard(

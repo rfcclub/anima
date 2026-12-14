@@ -31,7 +31,7 @@ import {
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { isCalendarDay } from "./calendar.ts";
 
 /** A cited passage: where it came from, when and by whom, and the matched text. */
@@ -265,12 +265,16 @@ function openedFilePath(fd: number): string | null {
  *   that object must live inside the resolved root. A swapped parent component
  *   shows up here as an outside file and is rejected before anything is read.
  *
+ * Exported so the race can be exercised deterministically: a test swaps the
+ * directory after the walk and before this call, which is exactly the window a
+ * writer races.
+ *
  * On a platform without a descriptor filesystem the check falls back to
  * resolving the path after the open and requiring both containment and the same
  * identity as the descriptor. That platform (Windows) only creates symlinks with
  * elevated privileges, so the fallback keeps indexing working there.
  */
-function readDocumentWithinRoot(
+export function readDocumentWithinRoot(
   root: string,
   relativePath: string,
 ): { content: string; mtimeMs: number } | null {
@@ -372,7 +376,9 @@ export function refreshKnowledgeIndex(input: { root: string; index: string }): K
   const result: KnowledgeRefreshResult = { indexed: 0, updated: 0, removed: 0, unchanged: 0 };
   if (!existsSync(input.root)) return result;
   try {
-    mkdirSync(join(input.index, ".."), { recursive: true });
+    // A fresh home has no `shared-knowledge` directory yet: create the path this
+    // index was configured at before SQLite opens it for writing.
+    mkdirSync(dirname(input.index), { recursive: true });
   } catch {
     // If we cannot create the parent directory, degrade gracefully: nothing to index.
     return result;
