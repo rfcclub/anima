@@ -7,8 +7,9 @@ import { defaultContinuityDbPath } from "../memory/continuity-adapter";
 import { createAgentMemoryStore } from "../memory/store-registry";
 import { RuntimeEventStore } from "./contract/runtime-events.ts";
 import { createAnimaProjectionCompiler } from "./anima-projection-compiler";
+import { sharedKnowledgeCatalogForContinuityRecipient, sharedKnowledgeReaderForContinuityRecipient } from "../shared-knowledge/composition";
 import { AnimaContinuityService, type AnimaContinuityServiceOptions } from "./continuity-service";
-import { storeDirectRecall } from "./direct-recall";
+import { combineDirectRecall, storeDirectRecall } from "./direct-recall";
 import { idempotentRemember } from "./idempotent-remember";
 import { ProjectionGrantStore } from "./projection-grant-store";
 
@@ -42,6 +43,11 @@ export async function createAgentContinuityService(
     agent,
     cartridgeRegistry: new CartridgeRegistry({ projectRoot: options.projectRoot ?? resolve(options.roomsDir, "..") }),
     cartridgeLoader: new CartridgeLoader(),
+    // A continuity recipient carries no proof that it runs on this machine, so this
+    // gate is fail-closed: the catalog is empty unless the owner sets
+    // `ANIMA_SHARED_KNOWLEDGE_SHARE=1`. Local agents are told about shared
+    // knowledge through their own provider prompt (`sharedKnowledgeCatalogText`).
+    sharedKnowledgeCatalog: () => sharedKnowledgeCatalogForContinuityRecipient(),
   });
 
   const stateHash = () => hash(`${agent.name}:${events.revision(agent.name)}`);
@@ -68,7 +74,12 @@ export async function createAgentContinuityService(
     },
     remember: idempotentRemember(rawStore),
     recall: async ({ query }, scopes) => rawStore.recall(query, { scopes: [...scopes] }),
-    directRecall: storeDirectRecall(rawStore, `${agent.name}_memory`),
+    // Fail-closed: a joining runtime receives no shared-knowledge passages unless
+    // the owner explicitly shares them with `ANIMA_SHARED_KNOWLEDGE_SHARE=1`.
+    directRecall: combineDirectRecall(
+      storeDirectRecall(rawStore, `${agent.name}_memory`),
+      sharedKnowledgeReaderForContinuityRecipient(),
+    ),
   });
 }
 
