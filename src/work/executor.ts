@@ -294,6 +294,12 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         ...(deps.plugins ? { plugins: deps.plugins } : {}),
         ...(deps.codeMap ? { codeMap: deps.codeMap } : {}),
         ...(exec ? { exec } : {}),
+        // Each call a script makes is an audit event of this work, named with the tool it ran and whether the
+        // direct call it stands for allowed it, so a nested call is as visible as a direct one.
+        execStep: (record) => deps.store.appendEvent(work.workId, "exec-call", {
+          sessionId: session.sessionId, index: record.index, tool: record.tool, ok: record.ok, chars: record.chars,
+        }),
+        logLine: (line) => deps.log?.("info", line, { workId: work.workId }),
       });
       const rawTools: RepairableHostTools = deps.publish
         ? {

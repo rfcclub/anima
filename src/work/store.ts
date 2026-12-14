@@ -360,7 +360,7 @@ function toOutbox(r: Row): OutboxEntry {
 const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "revising"]);
 
 /** The tool names the store accepts from a provider: anything else is recorded as `unknown`. */
-const KNOWN_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "record_plan"]);
+const KNOWN_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "record_plan", "exec"]);
 
 /**
  * A block written when a work reached a lane limit; only such a block may be continued.

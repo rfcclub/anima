@@ -566,6 +566,8 @@ export async function createProductionOrderWorker(input: {
         },
         onUnavailable: (error) => log("error", "order fallback provider unavailable", { orderId: order.orderId, error: String(error) }),
       });
+      // Read once: the tool list and the agent's policy must agree on whether `exec` exists.
+      const execConfig = execConfigFromEnv(process.env);
       const workTools = createWorkTools({
         root: workspace.root,
         tree: workspace.tree,
@@ -576,10 +578,12 @@ export async function createProductionOrderWorker(input: {
         parentEnv: process.env,
         agent: agentName,
         ...(config.codeMap ? { codeMap: config.codeMap } : {}),
-        ...(() => {
-          const exec = execConfigFromEnv(process.env);
-          return exec ? { exec } : {};
-        })(),
+        ...(execConfig ? { exec: execConfig } : {}),
+        // An order session has no work store: each nested call is one structured log line naming its parent script.
+        execStep: (record) => log("info", "order exec call", {
+          orderId: order.orderId, index: record.index, tool: record.tool, ok: record.ok, chars: record.chars,
+        }),
+        logLine: (line) => log("info", line, { orderId: order.orderId }),
       });
       const workEnvelope: WorkRecord = {
         workId: order.orderId,
@@ -627,7 +631,7 @@ export async function createProductionOrderWorker(input: {
           allowedTools: [
             "bash", "read", "write", "edit", "publish",
             // The tool is offered only when the operator turned it on, so the model's surface is unchanged by default.
-            ...(execConfigFromEnv(process.env)?.enabled ? ["exec"] : []),
+            ...(execConfig?.enabled ? ["exec"] : []),
           ],
         },
         session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },

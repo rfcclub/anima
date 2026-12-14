@@ -30,18 +30,29 @@ mkdir -p "$ANIMA_HOME/state"
 cat > "$ANIMA_HOME/state/version.json" << EOF
 {"version":"$BUILD_VERSION","builtAt":"$BUILD_AT"}
 EOF
+# `typescript` is external: it is a peer dependency the exec tool loads only when it is first used, so the
+# bundle must not inline an 8 MB compiler into every server process (rfcclub/anima#273).
 bun build src/server.ts \
   --outfile "$ANIMA_HOME/dist/server.js" \
   --target bun \
   --format esm \
-  --sourcemap=inline
+  --sourcemap=inline \
+  --external typescript
 
 # Also build CLI
 bun build src/cli.ts \
   --outfile "$ANIMA_HOME/dist/cli.js" \
   --target bun \
   --format esm \
-  --minify
+  --minify \
+  --external typescript
+
+# The exec tool's guest entry (rfcclub/anima#273): a separate process spawned as a file, so the bundle
+# cannot inline it. It sits beside server.js, where the exec tool resolves it.
+bun build src/codemode/exec-child.ts \
+  --outfile "$ANIMA_HOME/dist/exec-child.js" \
+  --target bun \
+  --format esm
 
 # Optional web-chat bridge workers. Building does not activate accounts or launch a browser.
 bun build src/web-chat/worker.ts \

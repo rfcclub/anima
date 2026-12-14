@@ -24,9 +24,9 @@ import {
   formatTypeErrors,
   guestSource,
   typeCheckScript,
+  compilerResolvable,
   type GrantedToolSignature,
 } from "./typecheck";
-
 
 export const EXEC_TOOL = "exec";
 
@@ -93,7 +93,19 @@ export interface ExecResult {
   error?: string;
 }
 
-const CHILD = fileURLToPath(new URL("./exec-child.ts", import.meta.url));
+/**
+ * The guest entry, next to this module. From source that is `exec-child.ts`; in the deployed bundle it is the
+ * `exec-child.js` the build emits beside `server.js`, because a bundle carries no TypeScript sources. The first
+ * entry that exists wins, so the same code works from `src/` and from `~/.anima/dist/`.
+ */
+const CHILD_CANDIDATES = ["./exec-child.ts", "./exec-child.js"].map(
+  (relative) => fileURLToPath(new URL(relative, import.meta.url)),
+);
+
+/** The guest entry that exists in this build, or the source path when none does (so the reason names it). */
+function childEntry(): string {
+  return CHILD_CANDIDATES.find((path) => existsSync(path)) ?? CHILD_CANDIDATES[0]!;
+}
 
 /** True when every part of a release number is at least the matching part of `min`, compared as numbers. */
 export function atLeast(version: string, min: readonly number[] = [1, 4, 0]): boolean {
@@ -112,7 +124,10 @@ export function atLeast(version: string, min: readonly number[] = [1, 4, 0]): bo
  */
 export function execRuntimeProblem(version: string = Bun.version): string | null {
   if (!atLeast(version)) return `the exec tool needs Bun 1.4 or newer (this runtime is ${version})`;
-  if (!existsSync(CHILD)) return "the exec tool's guest entry is missing from this build";
+  if (!existsSync(childEntry())) return "the exec tool's guest entry is missing from this build";
+  // The checker is the kernel: without the compiler a script could not be checked before it runs, which is the one
+  // property the tool exists for. Offering it anyway would run unchecked model code.
+  if (!compilerResolvable()) return "the exec tool needs the TypeScript compiler, which this build does not carry";
   return null;
 }
 
@@ -217,8 +232,13 @@ export async function runExec(options: RunExecOptions): Promise<ExecResult> {
   if (script.trim() === "") return failed("script is empty");
 
   // A type error is reported before the guest is started, so no tool runs on a script that cannot work.
-  const check = typeCheckScript(script, options.grants.map((grant) => grant.signature));
-  if (!check.ok) return failed(`the script has a type error and nothing ran:\n${formatTypeErrors(check.errors)}`);
+  const check = await typeCheckScript(script, options.grants.map((grant) => grant.signature));
+  if (!check.ok) {
+    // A missing compiler is a limitation of this build, not a mistake in the script: say which, so the model does
+    // not rewrite a correct script to fix a tool that cannot run here.
+    if (!check.unavailable) return failed(`the script has a type error and nothing ran:\n${formatTypeErrors(check.errors)}`);
+    return failed(`exec cannot run here: ${check.errors[0]?.message ?? "the TypeScript compiler is not available"}`);
+  }
 
   const timeoutMs = clamp(options.config.timeoutMs ?? EXEC_TIMEOUT_MS, 1_000, 300_000);
   const maxCalls = clamp(options.config.maxInnerCalls ?? MAX_INNER_CALLS, 1, 500);
@@ -229,7 +249,7 @@ export async function runExec(options: RunExecOptions): Promise<ExecResult> {
   // A line over the bound is dropped, not buffered: the host must not hold what one child can make it hold.
 
   let handle: SessionHandle;
-  const argv = [process.execPath, CHILD];
+  const argv = [process.execPath, childEntry()];
   try {
     handle = spawnSession({
       argv: options.spawnArgv

@@ -11,7 +11,38 @@
  * the run. Both wrappers put the same body at a known line, which is what maps a diagnostic back to the script.
  */
 
-import ts from "typescript";
+import type ts from "typescript";
+
+/**
+ * The compiler is loaded on first use, not at import: it is a peer dependency of the host, and a default-off tool must
+ * not pull an 8 MB compiler into every server bundle or fail to load when it is absent. The module is cached after the
+ * first successful load; a missing compiler is reported to the model as a tool result, never thrown here.
+ */
+let compiler: typeof ts | null = null;
+let compilerProblem: string | null = null;
+
+async function loadCompiler(): Promise<typeof ts | null> {
+  if (compiler) return compiler;
+  if (compilerProblem) return null;
+  try {
+    compiler = (await import("typescript")) as unknown as typeof ts;
+    return compiler;
+  } catch (error) {
+    compilerProblem = `the TypeScript compiler is not installed (${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
+    return null;
+  }
+}
+
+/** True when the compiler can be resolved from this build, checked without loading it. */
+export function compilerResolvable(): boolean {
+  if (compiler) return true;
+  try {
+    Bun.resolveSync("typescript", import.meta.dir);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** What one inner tool call gives the script: a structured value, not only text. */
 export const TOOL_RESULT_DECLARATION = "type ToolResult = { ok: boolean; text: string };\n";
@@ -86,19 +117,21 @@ export interface TypeCheckError {
 export interface TypeCheckResult {
   ok: boolean;
   errors: TypeCheckError[];
+  /** Set when the checker itself could not run (the compiler is absent), not when the script has an error. */
+  unavailable?: true;
 }
 
 /** A compiler host over the one in-memory file; the TypeScript libs come from the installed package. */
-function createHost(files: Map<string, string>, options: ts.CompilerOptions): ts.CompilerHost {
-  const base = ts.createCompilerHost(options, true);
-  const readFile = (fileName: string): string | undefined => files.get(fileName) ?? ts.sys.readFile(fileName);
+function createHost(tsm: typeof ts, files: Map<string, string>, options: ts.CompilerOptions): ts.CompilerHost {
+  const base = tsm.createCompilerHost(options, true);
+  const readFile = (fileName: string): string | undefined => files.get(fileName) ?? tsm.sys.readFile(fileName);
   return {
     ...base,
-    fileExists: (fileName) => files.has(fileName) || ts.sys.fileExists(fileName),
+    fileExists: (fileName) => files.has(fileName) || tsm.sys.fileExists(fileName),
     readFile,
     getSourceFile: (fileName, languageVersion) => {
       const text = readFile(fileName);
-      return text === undefined ? undefined : ts.createSourceFile(fileName, text, languageVersion, true);
+      return text === undefined ? undefined : tsm.createSourceFile(fileName, text, languageVersion, true);
     },
     getDefaultLibFileName: () => "lib.es2023.d.ts",
     writeFile: () => {},
@@ -110,11 +143,15 @@ function createHost(files: Map<string, string>, options: ts.CompilerOptions): ts
  * Check the script against the granted tools and report only diagnostics that belong to the script. No tool is
  * called and nothing is spawned here: a type error is reported before any side effect.
  */
-export function typeCheckScript(script: string, tools: readonly GrantedToolSignature[]): TypeCheckResult {
+export async function typeCheckScript(script: string, tools: readonly GrantedToolSignature[]): Promise<TypeCheckResult> {
+  const tsm = await loadCompiler();
+  if (!tsm) {
+    return { ok: false, unavailable: true, errors: [{ line: 1, column: 1, message: compilerProblem ?? "the TypeScript compiler is not available", code: 0 }] };
+  }
   const options: ts.CompilerOptions = {
-    target: ts.ScriptTarget.ES2023,
-    module: ts.ModuleKind.ESNext,
-    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    target: tsm.ScriptTarget.ES2023,
+    module: tsm.ModuleKind.ESNext,
+    moduleResolution: tsm.ModuleResolutionKind.Bundler,
     strict: true,
     noEmit: true,
     skipLibCheck: true,
@@ -123,7 +160,7 @@ export function typeCheckScript(script: string, tools: readonly GrantedToolSigna
     lib: ["lib.es2023.d.ts"],
   };
   const files = new Map<string, string>([[CHECKED_FILE, checkedSource(script, tools)]]);
-  const program = ts.createProgram({ rootNames: [CHECKED_FILE], options, host: createHost(files, options) });
+  const program = tsm.createProgram({ rootNames: [CHECKED_FILE], options, host: createHost(tsm, files, options) });
   const source = program.getSourceFile(CHECKED_FILE);
   if (!source) return { ok: false, errors: [{ line: 1, column: 1, message: "the checker could not read the script", code: 0 }] };
   const bodyStart = checkedBodyStartLine(tools);
@@ -137,7 +174,7 @@ export function typeCheckScript(script: string, tools: readonly GrantedToolSigna
       // A diagnostic inside the wrapper (never the case for a script-owned error) is reported at line 1.
       line: Math.max(1, position.line + 1 - (bodyStart - 1)),
       column: position.character + 1,
-      message: ts.flattenDiagnosticMessageText(diagnostic.messageText, " "),
+      message: tsm.flattenDiagnosticMessageText(diagnostic.messageText, " "),
       code: diagnostic.code,
     };
   });

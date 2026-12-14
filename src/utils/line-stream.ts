@@ -3,8 +3,7 @@
  *
  * Both ends speak one JSON value per line. A line longer than the bound is dropped whole and reported with its head,
  * including when it has no newline yet, so a peer can neither make the host buffer without bound nor leave the other
- * end waiting for an answer it will never get. The writer flushes every line, because the guest's answer must reach
- * the wire before the process exits.
+ * end waiting for an answer it will never get.
  */
 
 export interface LineStream {
@@ -77,42 +76,6 @@ export function makeLineStream(options: { maxChars: number; onOverflow?: (head: 
       if (lines.length > 0) return Promise.resolve(lines.shift()!);
       if (ended) return Promise.resolve(null);
       return new Promise((resolve) => { waiting.push(resolve); deliver(); });
-    },
-  };
-}
-
-/** The part of Bun's `FileSink` this module uses. */
-export interface Sink {
-  write(data: string): number;
-  flush(): number | Promise<number>;
-}
-
-export interface LineWriter {
-  /** Queues one line. Never throws: a peer that has gone away is reported by the reader ending. */
-  write(line: string): void;
-  /** Resolves once every queued line has been handed to the OS, or after `ms`. */
-  flush(ms: number): Promise<void>;
-}
-
-/**
- * Writes whole lines to a child's standard input. Every line is followed by a flush, so an answer is on the wire
- * before the child can act on it, and a peer that stops reading cannot make the host queue without bound.
- */
-export function makeLineWriter(sink: Sink): LineWriter {
-  let tail: Promise<void> = Promise.resolve();
-  return {
-    write(line: string) {
-      tail = tail.then(async () => {
-        try {
-          sink.write(`${line}\n`);
-          await sink.flush();
-        } catch {
-          // The child is gone; its exit is what the caller reports.
-        }
-      });
-    },
-    async flush(ms: number) {
-      await Promise.race([tail, new Promise<void>((resolve) => setTimeout(resolve, ms).unref?.())]);
     },
   };
 }
