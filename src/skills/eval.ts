@@ -297,10 +297,10 @@ async function runOnce(
             return { outcome, ...(observedModel ? { observedModel } : {}) };
           }
         }
-      } catch (err) {
-        // A read that fails because the deadline fired or the caller cancelled is an
-        // unfinished run, not a measurement; anything else is a real provider error.
-        if (deadline.signal.aborted) return timedOut(observedModel);
+      } catch {
+        // A read that fails is an unfinished run, not a measurement: a provider error
+        // mid-stream, a deadline that fired or a caller cancellation all leave the run
+        // unfinished, exactly like a non-streamed rejection. Nothing crashes the eval.
         return timedOut(observedModel);
       } finally {
         // The stream is abandoned either way: close it so the provider can release it.
