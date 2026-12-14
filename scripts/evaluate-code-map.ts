@@ -206,6 +206,7 @@ if (import.meta.main) {
     process.exit(2);
   }
   // A measured-but-every-run-failed report still prints its numbers; only the exit code marks it as a failure.
+  // `exitCode` rather than `process.exit(1)` so the report is fully flushed to a pipe before the process ends.
+  if (result.code === 1) process.exitCode = 1;
   process.stdout.write(result.text);
-  if (result.code === 1) process.exit(1);
 }
