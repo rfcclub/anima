@@ -94,6 +94,8 @@ test("RH-8: the foreign-manager matcher catches chained and bare commands", () =
     "chained-and": "bun run prepare && npm run build",
     "chained-or": "bun run prepare || yarn build",
     "chained-semicolon": "bun run prepare; pnpm build",
+    "chained-publish": "bun run build && npm publish",
+    "chained-cd": "cd x && yarn build",
     "piped": "bun run prepare | npm run build",
     "bare": "npm",
     "leading": "npm run build",
