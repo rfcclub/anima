@@ -20,7 +20,9 @@ import type { MeshJobsWorkConfig } from "./config";
 import { DEFAULT_REVISE_STALL_MS, LIMIT_BLOCK_REASON, WorkStore, latestReviseProgressMs, type WorkRecord, type WorkState } from "../work/store";
 import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
 import { ghWorkGitHub } from "../work/gh-adapter";
-import { notifyStandingReviewers, standingOnEarlierHeads, type RereviewNotify } from "../work/rereview";
+import { notifyStandingReviewers, rereviewMessageId, rereviewNoticeKey, standingOnEarlierHeads, type RereviewNotify } from "../work/rereview";
+import type { ReviewInfo } from "../work/evidence";
+import { prReviewOverdue, prReviewStandIn, prReviewTeam, transientPrReviewMemory, type PrReviewMemory, type PrReviewTeamInput } from "./pr-review-team";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
 import { ASSIGNED_LABEL, DEFAULT_STALE_CLAIM_MS, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, parseClaimedAgent } from "../work/approval";
@@ -303,8 +305,12 @@ export interface IssueDispatchDeps {
   /** Overrides `config.staleClaimMs` for stale `claimed:<agent>` release (default 24h). */
   staleClaimMs?: number;
   now?: () => number;
+  /** Mesh IDs of reviewers working right now; they are not picked for a new pull request. */
+  busyReviewers?: () => Iterable<string> | Promise<Iterable<string>>;
   /** Refresh work states before deciding which author has a runnable revision. */
   beforeIssueDispatch?: () => Promise<void>;
+  /** Source of the random pick among equally loaded reviewers. */
+  random?: () => number;
   /**
    * Per-repository backoff for the outside-lane re-review poll (rfcclub/anima#730): a failing `gh` call is retried
    * with a growing delay instead of on every tick. The pipeline owns one map for its lifetime.
@@ -1225,6 +1231,29 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
   return told;
 }
 
+function isPrReviewMemory(store: IssueDispatchDeps["store"]): store is IssueDispatchDeps["store"] & PrReviewMemory {
+  return typeof (store as Partial<PrReviewMemory>).prReviewers === "function";
+}
+
+/** One notice to the owner for a head nobody has taken. */
+async function tellOwnerUnclaimed(deps: IssueDispatchDeps, repo: string, number: number, head: string): Promise<void> {
+  const { store, work, notify, log } = deps;
+  const notice = { repo, number, head, kind: "owner" as const, login: "unclaimed-review" };
+  if (!store.recordRereviewNotice || !store.markRereviewNoticeSent) return;
+  if (store.rereviewNoticeSent?.(notice)) return;
+  const first = store.recordRereviewNotice(notice);
+  if (!work.ownerMeshId || !notify) {
+    if (first) log("error", "nobody has taken a review and no owner inbox is configured", { repo, pr: number });
+    return;
+  }
+  try {
+    await notify({ target: work.ownerMeshId, text: `No reviewer has taken ${repo}#${number} at ${head.slice(0, 9)}.`, messageId: rereviewMessageId(rereviewNoticeKey(notice)) });
+    store.markRereviewNoticeSent(notice);
+  } catch (error) {
+    log("error", "unclaimed review notice failed", { repo, pr: number, error: errorText(error) });
+  }
+}
+
 /**
  * One poll for open pull requests outside the work loop: a non-draft PR created after the cutoff, not already
  * tracked by a work, gets one review job per current head for the independent reviewers. Work-loop PRs are
@@ -1234,12 +1263,18 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
   const { config, work, mesh, gh, log } = deps;
   const now = deps.now ?? Date.now;
   const startedAt = now();
-  const reviewerMeshIds = work.reviewers.map((reviewer) => reviewer.meshId);
   const workPrs = new Set(deps.store.listWorks()
     .filter((record) => record.prNumber !== null)
     .map((record) => `${record.repo.toLowerCase()}#${record.prNumber}`));
   let dispatched = 0;
   const github = ghWorkGitHub(gh);
+  const memory: PrReviewMemory = isPrReviewMemory(deps.store) ? deps.store : transientPrReviewMemory();
+  let busy: string[] = [];
+  try {
+    busy = [...(await deps.busyReviewers?.()) ?? []];
+  } catch (error) {
+    log("error", "PR review dispatch could not read who is busy", { error: errorText(error) });
+  }
 
   const assigneeMode = config.dispatchMode === "assignee";
   if (assigneeMode && (!config.laneAssignee || !config.allowedAssigners?.length)) {
@@ -1303,68 +1338,84 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
       // A reviewer never reviews its own pull request.
       ...work.reviewers.filter((reviewer) => reviewer.login.toLowerCase() === authorLogin).map((reviewer) => reviewer.meshId),
     ])];
-    // GitHub keeps a change request until that same reviewer reviews again, so each one standing on an earlier
-    // head gets a job only that reviewer can take. A job any reviewer may take could be filled by two others.
-    const standing: string[] = [];
-    let targetedFresh = false;
+    let reviews: ReviewInfo[] = [];
+    let standing: string[] = [];
     try {
-      const changes = standingOnEarlierHeads(await github.reviews(repo, pr.number), {
+      reviews = await github.reviews(repo, pr.number);
+      // GitHub keeps a change request until that same reviewer reviews again. A dismissal ends it: GitHub does not
+      // go back to an older one, so neither does this.
+      const last = new Map<string, string>();
+      for (const review of [...reviews].sort((a, b) => a.id - b.id)) {
+        if (review.state !== "COMMENTED" && review.state !== "PENDING") last.set(review.authorLogin.toLowerCase(), review.state);
+      }
+      standing = standingOnEarlierHeads(reviews.filter((review) => last.get(review.authorLogin.toLowerCase()) !== "DISMISSED"), {
         head: pr.headRefOid!, authorActor: authorLogin, reviewerLogins: work.reviewers.map((reviewer) => reviewer.login),
-      }).filter((review) => review.state === "CHANGES_REQUESTED");
-      for (const review of changes) {
-        const reviewer = work.reviewers.find((entry) => entry.login.toLowerCase() === review.login.toLowerCase());
-        if (!reviewer || excluded.includes(reviewer.meshId)) continue;
+      }).filter((review) => review.state === "CHANGES_REQUESTED")
+        .flatMap((review) => work.reviewers.filter((entry) => entry.login.toLowerCase() === review.login.toLowerCase()))
+        .map((reviewer) => reviewer.meshId);
+    } catch (error) {
+      log("error", "PR review dispatch could not read the reviews", { repo, pr: pr.number, error: errorText(error) });
+    }
+    const team: PrReviewTeamInput = {
+      work, memory, repo, number: pr.number, head: pr.headRefOid!, authorLogin, reviews, standing, excluded,
+      busy, now: now(), ...(deps.random ? { random: deps.random } : {}),
+    };
+    let fresh = false;
+    let taken = false;
+    const asked = prReviewTeam(team);
+    // Change-request holders and stand-ins each get a job only they can take; the rest of the team shares one.
+    const standIns = new Set(memory.prReviewers(repo, pr.number).filter((row) => row.offeredHead !== null).map((row) => row.meshId));
+    const own = (meshId: string) => ({
+      meshIds: [meshId], excluded: [work.authorMeshId],
+      suffix: `:${standing.includes(meshId) ? "rereview" : "reviewer"}:${meshId.toLowerCase()}`,
+    });
+    const alone = asked.filter((meshId) => standing.includes(meshId) || standIns.has(meshId));
+    const together = asked.filter((meshId) => !alone.includes(meshId));
+    const offers = [
+      ...alone.map(own),
+      ...(together.length > 0 ? [{ meshIds: together, excluded: [...excluded, ...standing], suffix: "" }] : []),
+    ];
+    // The list grows when a silent reviewer gets a stand-in.
+    for (let i = 0; i < offers.length; i++) {
+      const offer = offers[i]!;
+      try {
         const job = await mesh.enqueue({
           type: "review",
           target: { repo, kind: "pr", number: pr.number, headSha: pr.headRefOid },
-          slots: 1,
-          eligible: [reviewer.meshId],
-          excluded: [work.authorMeshId],
+          slots: offer.meshIds.length,
+          eligible: offer.meshIds,
+          excluded: offer.excluded,
           ...(hasHighPriority(pr.labels) ? { priority: HIGH_PRIORITY } : {}),
           expiresAt: now() + DAY_MS,
-          idempotencyKey: `review:${repo}#${pr.number}@${pr.headRefOid}:rereview:${reviewer.meshId.toLowerCase()}`,
+          idempotencyKey: `review:${repo}#${pr.number}@${pr.headRefOid}${offer.suffix}`,
         });
-        standing.push(reviewer.meshId);
+        memory.prHeadFirstAsked(repo, pr.number, pr.headRefOid!);
         if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt)) {
-          targetedFresh = true;
-          log("info", "PR re-review dispatched", { repo, pr: pr.number, jobId: job.id, reviewer: reviewer.agent });
+          fresh = true;
+          log("info", "PR review dispatched", { repo, pr: pr.number, jobId: job.id, reviewers: offer.meshIds.map((meshId) => meshId.split("-")[0]) });
+          if (assigneeMode && assignedBy) {
+            await postDispatchCommentBestEffort(
+              gh, log, repo, pr.number,
+              `Dispatched review job \`${job.id}\` for head \`${pr.headRefOid!.slice(0, 8)}\` (assigned by \`${assignedBy}\`).`,
+            );
+          }
         }
+        if (!mesh.getJob || job.state !== "queued") { taken = true; continue; }
+        if (freshJob(job, startedAt)) continue;
+        const took = new Set((await mesh.getJob(job.id)).claims
+          .filter((claim) => claim.state === "active" || claim.state === "reported")
+          .map((claim) => claim.worker.toLowerCase()));
+        if (took.size > 0) taken = true;
+        for (const meshId of offer.meshIds.filter((id) => !took.has(id.toLowerCase()))) {
+          const standIn = prReviewStandIn(team, meshId, job.createdAt);
+          if (standIn && !offers.some((known) => known.meshIds.includes(standIn))) offers.push(own(standIn));
+        }
+      } catch (error) {
+        log("error", "PR review dispatch enqueue failed", { repo, pr: pr.number, error: errorText(error) });
       }
-    } catch (error) {
-      log("error", "PR re-review dispatch failed", { repo, pr: pr.number, error: errorText(error) });
     }
-    const generalExcluded = [...excluded, ...standing];
-    const remaining = reviewerMeshIds.filter((meshId) => !generalExcluded.includes(meshId));
-    if (standing.length > 0 && remaining.length === 0) {
-      if (targetedFresh) dispatched += 1;
-      continue;
-    }
-    try {
-      const job = await mesh.enqueue({
-        type: "review",
-        target: { repo, kind: "pr", number: pr.number, headSha: pr.headRefOid },
-        // With targeted jobs out, one fresh reviewer fewer is needed, but never none.
-        slots: standing.length > 0
-          ? Math.min(remaining.length, Math.max(1, 2 - standing.length))
-          : Math.min(2, reviewerMeshIds.length),
-        eligible: reviewerMeshIds,
-        excluded: generalExcluded,
-        ...(hasHighPriority(pr.labels) ? { priority: HIGH_PRIORITY } : {}),
-        expiresAt: now() + DAY_MS,
-        idempotencyKey: `review:${repo}#${pr.number}@${pr.headRefOid}`,
-      });
-      const acceptedFresh = (job.state === "queued" || job.state === "reported") && freshJob(job, startedAt);
-      if (acceptedFresh || targetedFresh) dispatched += 1;
-      log("info", "PR review dispatched", { repo, pr: pr.number, jobId: job.id });
-      if (acceptedFresh && assigneeMode && assignedBy) {
-        await postDispatchCommentBestEffort(
-          gh, log, repo, pr.number,
-          `Dispatched review job \`${job.id}\` for head \`${pr.headRefOid!.slice(0, 8)}\` (assigned by \`${assignedBy}\`).`,
-        );
-      }
-    } catch (error) {
-      log("error", "PR review dispatch enqueue failed", { repo, pr: pr.number, error: errorText(error) });
-    }
+    if (fresh) dispatched += 1;
+    if (asked.length > 0 && !taken && prReviewOverdue(team)) await tellOwnerUnclaimed(deps, repo, pr.number, pr.headRefOid!);
   }
   return dispatched;
 }
@@ -1387,6 +1438,8 @@ export interface StartPipelineOptions {
   beforeIssueDispatch?: () => Promise<void>;
   /** Start work from approved issues. Off when the pull-based order lane owns that; the review dispatches stay on. Default true. */
   issueDispatch?: boolean;
+  /** Mesh IDs of reviewers working right now; they are not picked for a new pull request. */
+  busyReviewers?: () => Iterable<string> | Promise<Iterable<string>>;
 }
 
 /**
@@ -1449,6 +1502,7 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
           config, work, store, mesh, gh, issueClaims, log,
           now: options.now,
           beforeIssueDispatch: options.beforeIssueDispatch,
+          ...(options.busyReviewers ? { busyReviewers: options.busyReviewers } : {}),
           ...(options.reviseStallMs !== undefined ? { reviseStallMs: options.reviseStallMs } : {}),
           ...(options.staleClaimMs !== undefined ? { staleClaimMs: options.staleClaimMs } : {}),
           ...(notify ? { notify } : {}),
