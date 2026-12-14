@@ -3,16 +3,24 @@ import { homedir } from "node:os";
 import { promises as dns } from "node:dns";
 import type { ProviderToolCall } from "../providers/interface";
 import { runMeshTool } from "../mesh-a2a/agent-tools";
-import type { AgentMemoryStore } from "../memory/contract";
+import type { AgentMemoryStore, MemoryScope } from "../memory/contract";
+import { isMemoryScope } from "../memory/scope";
 import type { AnimaEntityStore } from "../memory/anima-entity-store";
+import {
+  guardAgentWrites,
+  InvalidMemoryScopeError,
+  MemoryScopeViolationError,
+} from "../memory/scoped-store";
 import type { ContextEngine } from "@anima/context-engine";
 import { DEFAULT_POLICY_ENFORCE, type ToolPolicy } from "../config/types";
+import { activateSkill, ACTIVATE_TOOL, type SkillCatalog } from "../skills/activation";
 import { checkBroadScan, checkPolicy, checkSecretsPath, type PolicyRule } from "./policy-enforcer";
 import { handleWebChatTool } from "../web-chat/tool";
 import type { WebChatClient } from "../web-chat/client";
 import { currentToolBoundary, sandboxToolCommand, sandboxToolEnvironment } from "../web-chat/tool-boundary";
 import { handleGithubTool } from "./github-app";
 import { redactSecrets } from "../work/publish-secrets";
+import { codeModeCall } from "./code-mode";
 
 const MAX_OUTPUT_CHARS = 110_000;
 /** Default limit for a bash or grep tool call; `ANIMA_TOOL_COMMAND_TIMEOUT_MS` overrides it. */
@@ -60,6 +68,8 @@ export interface ExecuteToolOptions {
   logCommand?: (record: ToolCommandRecord) => void;
   /** Limit for a bash or grep call, after which the command and everything it started are stopped. */
   commandTimeoutMs?: number;
+  /** The skills this turn served as catalog lines; only these can be activated. */
+  skillCatalog?: SkillCatalog;
 }
 
 /** Option, then `ANIMA_TOOL_COMMAND_TIMEOUT_MS`, then the default; only a finite positive value counts. */
@@ -195,8 +205,13 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
 
   try {
     switch (call.name) {
+      case ACTIVATE_TOOL:
+        return await activateSkill(opts.skillCatalog, args);
       case "anima_web_chat":
         return await handleWebChatTool(args, opts);
+      case "anima_exec":
+        // Code Mode (rfcclub/anima#70): one bounded program, every step through this same executor.
+        return await codeModeCall(call, opts);
       case "bash":
         return await runBash(String(args.command ?? ""), timeoutMs, cwd);
       case "read":
@@ -636,21 +651,55 @@ async function handleAnimaMemoryTool(
 
   switch (toolName) {
     case "anima_remember": {
-      const entry = await store.remember({
-        content: String(args.content ?? ""),
-        scope: (args.scope as string | undefined) as never ?? "fact",
-        confidence: typeof args.confidence === "number" ? args.confidence : 0.8,
-        tags: Array.isArray(args.tags) ? args.tags as string[] : [],
-        source: String(args.source ?? "agent-tool"),
-        parentIds: Array.isArray(args.parent_ids) ? args.parent_ids as string[] : undefined,
-        constraints: Array.isArray(args.constraints) ? args.constraints as string[] : undefined,
-      });
-      return JSON.stringify({ id: entry.id, createdAt: entry.createdAt });
+      // Providers that emit explicit nulls for omitted optional args must still
+      // get the default scope, so only an absent/null value falls back to "fact".
+      const scope = args.scope ?? "fact";
+      if (!isMemoryScope(scope)) {
+        return JSON.stringify({ status: "error", message: `unknown memory scope: ${String(scope)}` });
+      }
+      try {
+        // The shared agent-write boundary: an already-guarded store keeps its
+        // cartridge policy, a raw one (CLI `talk`) gets the default policy, so
+        // locked scopes are refused on the tool write path here (the other
+        // mutating `anima_*` handlers are covered separately — see #986).
+        const entry = await guardAgentWrites(store).remember({
+          content: String(args.content ?? ""),
+          scope,
+          confidence: typeof args.confidence === "number" ? args.confidence : 0.8,
+          tags: Array.isArray(args.tags) ? args.tags as string[] : [],
+          source: String(args.source ?? "agent-tool"),
+          parentIds: Array.isArray(args.parent_ids) ? args.parent_ids as string[] : undefined,
+          constraints: Array.isArray(args.constraints) ? args.constraints as string[] : undefined,
+        });
+        return JSON.stringify({ id: entry.id, createdAt: entry.createdAt });
+      } catch (err) {
+        if (err instanceof MemoryScopeViolationError || err instanceof InvalidMemoryScopeError) {
+          return JSON.stringify({ status: "error", message: err.message });
+        }
+        throw err;
+      }
     }
     case "anima_recall": {
+      // A filter that cannot be honoured narrows nothing: reject it instead of
+      // dropping the invalid values (an empty filter array would match everything).
+      let scopes: MemoryScope[] | undefined;
+      // An explicit null is a provider's way of saying "not supplied"; treat it
+      // like an omitted filter rather than rejecting it as a malformed array.
+      if (args.scopes != null) {
+        if (!Array.isArray(args.scopes)) {
+          return JSON.stringify({ status: "error", message: "scopes must be an array of memory scopes" });
+        }
+        const invalid = args.scopes.filter((scope) => !isMemoryScope(scope));
+        if (invalid.length > 0) {
+          return JSON.stringify({ status: "error", message: `unknown memory scope: ${invalid.map(String).join(", ")}` });
+        }
+        scopes = args.scopes as MemoryScope[];
+        // An explicit empty list asks for nothing; it is not an omitted filter.
+        if (scopes.length === 0) return JSON.stringify([]);
+      }
       const entries = await store.recall(String(args.query ?? ""), {
         topK: typeof args.top_k === "number" ? args.top_k : 5,
-        scopes: Array.isArray(args.scopes) ? args.scopes as never[] : undefined,
+        scopes,
         minConfidence: typeof args.min_confidence === "number" ? args.min_confidence : 0,
       });
       return JSON.stringify(entries.map((e) => ({ id: e.id, content: e.content, scope: e.scope, confidence: e.confidence })));

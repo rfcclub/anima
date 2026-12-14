@@ -108,7 +108,7 @@ For a temporary local Mesh override in a disposable development checkout, run `b
 
 Each agent lives in a room directory containing a `config.yaml`. Key sections:
 
-A room that does not set `policy.enforce` inherits `warn`: a violating path or shell-pattern check is logged and the tool still runs. `block` refuses the call; `off` skips these checks. Declare the mode explicitly in every room; the server logs one `policy_enforce_default` line at startup naming the rooms that inherit it. The separate guard for GitHub App secret paths stays active even with `off`. Shell pattern matching is not a sandbox. See [Tool Policy](docs-site/tools/policy.md) for the exact rules and limits.
+A room that does not set `policy.enforce` inherits `warn`: a violating path or shell-pattern check is logged and the tool still runs. Declare the mode explicitly in every room; at startup the server logs one `tool_policy_default_warn` line naming the rooms that inherit this default. `block` refuses the call; `off` skips these checks. The separate guard for GitHub App secret paths stays active even with `off`. Shell pattern matching is not a sandbox. See [Tool Policy](docs-site/tools/policy.md) for the exact rules and limits.
 
 ```yaml
 identity:
@@ -126,7 +126,7 @@ provider:
       - anthropic@claude-sonnet-4-6
 
 policy:
-  enforce: warn           # off | warn | block; omit it and the room inherits warn
+  enforce: warn           # off | warn | block; a room that omits it inherits warn
   allowedRoots:            # directories the agent can access
     - /home/user/workspace
   readOnlyRoots: []        # roots where only read tools are allowed
@@ -185,6 +185,8 @@ The `ModeRouter` resolves `type@model` references from room config `modeMap` ent
 | `ANIMA_UI_ENABLED` | Set to `"true"` to start the Agent Town Web UI alongside the server |
 | `ANIMA_UI_HOST` | Address the Web UI binds to (default `127.0.0.1`; `0.0.0.0` exposes it to the network and trusts network clients, it is not authentication) |
 | `ANIMA_UI_ALLOWED_ORIGINS` | Comma-separated origins (for example `http://host.example.com:3000`) that may call the Web UI API besides loopback; also the trusted `Host` names |
+| `ANIMA_CORE_HOST` | Address the core API binds to (default `127.0.0.1`; any other value exposes it to the network and trusts network clients, it is not authentication) |
+| `ANIMA_CORE_ALLOWED_ORIGINS` | Comma-separated origins (for example `https://core.example.com`) that may call the core API besides loopback; also the trusted `Host` names |
 | `PORT` | HTTP server port (default: `3700`) |
 | `ANIMA_TELEGRAM_BOT_TOKEN` | Telegram bot token from @BotFather |
 | `ANIMA_TELEGRAM_WEBHOOK_SECRET` | Secret token for webhook validation |
@@ -292,7 +294,7 @@ Only the optional graph report remains tracked. Package installation uses Bun lo
 
 The identity-client recall hook has [bounded per-session recall deduplication](docs/recall-session-dedup.md), including its privacy limits and decision budget.
 
-A session can write its wrap-up to Hindsight as [one structured document](docs/hindsight-wrapup.md) instead of leaving the record to transcript extraction. That is the manual writer only: transcript retention is unchanged, and the 20-session comparison that decides whether it is still needed (#674) is still to gather.
+A session can write its wrap-up to Hindsight as [one structured document](docs/hindsight-wrapup.md) instead of leaving the record to transcript extraction. That is the manual writer and the recorder for the 20-session comparison that decides whether transcript retention is still needed (#674); transcript retention is unchanged, and the comparison has no counts yet.
 
 ### Native identity watcher integration tests
 
