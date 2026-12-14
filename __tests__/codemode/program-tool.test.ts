@@ -1,0 +1,129 @@
+/**
+ * anima #901: the `program` work tool. One model-written script on psychoscript, in a supervised child, with every
+ * inner call running through the same direct tool path.
+ *
+ * Off unless the operator turns it on; the definition is absent when it is off. The rest needs psychoscript and Bun
+ * 1.4, so it is skipped with a printed reason where either is missing (the repository pins 1.4.4 in `.bun-version`).
+ */
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PROGRAM_DEFINITION, atLeast, programConfigFromEnv, programRuntimeProblem } from "../../src/codemode/program";
+import { createWorkTools, type WorkTools } from "../../src/work/tools";
+import { SANDBOX_BINARY } from "../../src/work/sandbox";
+
+const havePsychoscript = existsSync(new URL("../../node_modules/psychoscript/package.json", import.meta.url));
+const runnable = havePsychoscript && atLeast(Bun.version) && existsSync(SANDBOX_BINARY);
+const why = !havePsychoscript
+  ? "psychoscript is not installed"
+  : !atLeast(Bun.version)
+    ? `psychoscript needs Bun 1.4 or newer (this runtime is ${Bun.version})`
+    : `${SANDBOX_BINARY} is not present on this platform`;
+if (!runnable) console.warn(`program tool tests skipped: ${why}`);
+const live = runnable ? describe : describe.skip;
+
+let base: string;
+let root: string;
+let tree: string;
+let tools: WorkTools | undefined;
+const lines: string[] = [];
+
+beforeEach(() => {
+  base = realpathSync(mkdtempSync(join(tmpdir(), "work-program-")));
+  root = join(base, "root");
+  tree = join(root, "tree");
+  for (const d of [tree, join(root, "tmp"), join(root, "home")]) mkdirSync(d, { recursive: true });
+  lines.length = 0;
+  tools = undefined;
+});
+afterEach(async () => {
+  await tools?.stopAll();
+  rmSync(base, { recursive: true, force: true });
+});
+
+const make = (program: { enabled: boolean } | undefined) => {
+  tools = createWorkTools({
+    root, tree, tmp: join(root, "tmp"), home: join(root, "home"), denyReadRoots: [],
+    perCallMs: 10_000, parentEnv: { PATH: process.env.PATH }, agent: "author",
+    ...(program ? { program } : {}),
+    logLine: (line) => { lines.push(line); },
+  });
+  return tools;
+};
+
+const run = (name: string, args: Record<string, unknown>) =>
+  tools!.execute({ id: "t", name, arguments: JSON.stringify(args) });
+
+describe("the switch", () => {
+  test("the tool is off unless the operator turns it on, and then the list is unchanged", () => {
+    expect(programConfigFromEnv({})).toBeUndefined();
+    expect(programConfigFromEnv({ ANIMA_WORK_PROGRAM: "0" })).toBeUndefined();
+    expect(programConfigFromEnv({ ANIMA_WORK_PROGRAM: "1" })).toEqual({ enabled: true });
+    expect(make(undefined).definitions.map((d) => d.name)).toEqual(["bash", "read", "write", "edit"]);
+    expect(make({ enabled: false }).definitions.map((d) => d.name)).toEqual(["bash", "read", "write", "edit"]);
+  });
+
+  test("an old runtime makes the tool unavailable and says why in one line", () => {
+    expect(atLeast("1.4.4")).toBe(true);
+    expect(atLeast("1.10.0")).toBe(true);
+    expect(atLeast("1.3.14")).toBe(false);
+    expect(programRuntimeProblem("1.4.4")).toBeNull();
+    expect(programRuntimeProblem("1.3.14")).toContain("Bun 1.4");
+  });
+
+  test("the definition asks for one script and names the numeric sort and the regular-expression limit", () => {
+    expect(PROGRAM_DEFINITION.name).toBe("program");
+    expect((PROGRAM_DEFINITION.parameters as { required: string[] }).required).toEqual(["script"]);
+    expect(PROGRAM_DEFINITION.description).toContain("sort() is numeric");
+    expect(PROGRAM_DEFINITION.description).toMatch(/regular expressions may answer false/);
+  });
+});
+
+live("with the flag on", () => {
+  test("a script calls each of the four functions and returns a value", async () => {
+    make({ enabled: true });
+    expect(tools!.definitions.map((d) => d.name)).toEqual(["bash", "read", "write", "edit", "program"]);
+    const out = await run("program", {
+      script: [
+        "const w = await write('a.txt', 'hello\\n')",
+        "const r = await read('a.txt')",
+        "const e = await edit('a.txt', 'hello', 'bye')",
+        "const b = await bash('cat a.txt')",
+        "return { wrote: w.ok, first: r.text, edited: e.ok, seen: b.text }",
+      ].join("\n"),
+    });
+    expect(out).toContain('"first":"hello\\n"');
+    expect(out).toContain('"seen":"bye\\n"');
+    expect(out).toMatch(/\[4 tool calls\]/);
+  }, 30_000);
+
+  test("a write outside the work root is refused exactly as a direct call is", async () => {
+    make({ enabled: true });
+    const direct = await run("write", { path: join(base, "outside.txt"), content: "x" });
+    const viaProgram = await run("program", { script: "const r = await write('../outside.txt', 'x')\nreturn r.text" });
+    expect(direct).not.toContain("wrote 1 bytes");
+    expect(viaProgram).not.toContain("wrote 1 bytes");
+    expect(existsSync(join(base, "outside.txt"))).toBe(false);
+  }, 30_000);
+
+  test("a runaway program is stopped at its deadline and the host is unaffected", async () => {
+    make({ enabled: true });
+    const out = await run("program", { script: "let xs = []; for (;;) xs.push(new Array(100000).fill(1))" });
+    expect(out).toMatch(/timed out|failed/);
+    expect(await run("bash", { command: "echo still-here" })).toContain("still-here");
+  }, 30_000);
+
+  test("more inner calls than the limit stops the program", async () => {
+    tools = createWorkTools({
+      root, tree, tmp: join(root, "tmp"), home: join(root, "home"), denyReadRoots: [],
+      perCallMs: 10_000, parentEnv: { PATH: process.env.PATH }, program: { enabled: true, maxInnerCalls: 2 },
+    });
+    const out = await run("program", {
+      script: "for (let i = 0; i < 5; i += 1) await bash('true')\nreturn 'done'",
+    });
+    expect(out).toMatch(/more than 2 tool calls/);
+    expect(out).not.toContain("done");
+  }, 30_000);
+});

@@ -23,6 +23,7 @@ import { assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 import type { SessionExecutor, SessionResult, StopCause } from "./consumer";
 import { probeSandbox, probeWorkUnixSockets } from "./sandbox";
 import { createWorkTools } from "./tools";
+import { programConfigFromEnv, type ProgramConfig } from "../codemode/program";
 import type { WorkPluginsConfig } from "../plugins/runner";
 import type { FoveaConfig } from "./fovea";
 import { isDirty, prepareWorkspace, WorkspacePreparationStopped, type Workspace } from "./workspace";
@@ -80,6 +81,8 @@ export interface ExecutorDeps {
   codeMap?: FoveaConfig;
   /** Optional opt-in Agent Skills (agentskills.io) configuration (rfcclub/anima#274). Clean profile by default. */
   skills?: SkillsConfig;
+  /** Optional opt-in program tool (anima #414): one model-written script on psychoscript, off unless enabled. */
+  program?: ProgramConfig;
 }
 
 const PUBLISH_DEFINITION: ProviderToolDefinition = {
@@ -206,6 +209,17 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
         ...(deps.plugins ? { plugins: deps.plugins } : {}),
         ...(deps.codeMap ? { codeMap: deps.codeMap } : {}),
+        ...(() => {
+          const program = deps.program ?? programConfigFromEnv(deps.parentEnv ?? process.env);
+          return program ? { program } : {};
+        })(),
+        logLine: (line) => deps.log?.("info", line, { workId: work.workId }),
+        programStep: (inner) => {
+          const step = deps.store.beginStep({
+            workId: work.workId, sessionId: session.sessionId, seq: 0, kind: "tool", toolName: inner.name,
+          });
+          return (ok) => deps.store.endStep(step, ok ? "completed" : "unknown");
+        },
       });
       const rawTools: RepairableHostTools = deps.publish
         ? {
@@ -280,6 +294,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
             allowedTools: [
               "bash", "read", "write", "edit", "publish",
               ...(deps.codeMap?.enabled ? ["code_map"] : []),
+              ...((deps.program ?? programConfigFromEnv(deps.parentEnv ?? process.env))?.enabled ? ["program"] : []),
               ...(initialPhase === "walker" ? ["record_plan"] : []),
             ],
           },
