@@ -1,10 +1,18 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   drainBackgroundWrites,
   pendingBackgroundWrites,
   resetBackgroundWrites,
   trackBackgroundWrite,
 } from "../../src/session/background-writes";
+
+// The tracker is a process-wide Set, so a full-suite run can hand this file a
+// still-pending write from an earlier file. Start each test from a drained
+// baseline and assert deltas rather than absolute counts.
+beforeEach(async () => {
+  await drainBackgroundWrites(1_000);
+  resetBackgroundWrites();
+});
 
 afterEach(() => {
   resetBackgroundWrites();
@@ -13,12 +21,13 @@ afterEach(() => {
 describe("background write tracker", () => {
   test("drainBackgroundWrites waits for a tracked write", async () => {
     let finished = false;
+    const baseline = pendingBackgroundWrites();
     trackBackgroundWrite(Bun.sleep(20).then(() => { finished = true; }));
 
-    expect(pendingBackgroundWrites()).toBe(1);
+    expect(pendingBackgroundWrites() - baseline).toBe(1);
     expect(await drainBackgroundWrites()).toBe(true);
     expect(finished).toBe(true);
-    expect(pendingBackgroundWrites()).toBe(0);
+    expect(pendingBackgroundWrites()).toBe(baseline);
   });
 
   test("a write started while draining is awaited too", async () => {

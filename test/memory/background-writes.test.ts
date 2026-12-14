@@ -1,9 +1,18 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionStore } from "../../src/memory/session-store";
 import { SessionManager } from "../../src/session/manager";
 import { closeOpenSessions } from "../../src/session/close-open-sessions";
+import { drainBackgroundWrites, resetBackgroundWrites } from "../../src/session/background-writes";
+
+// These SessionManager and closeOpenSessions hooks register process-wide
+// tracked writes. Drain and drop them after each test so a still-pending write
+// from this file cannot leak into another file's tracker assertions.
+afterEach(async () => {
+  await drainBackgroundWrites(1_000);
+  resetBackgroundWrites();
+});
 
 function makeStore() {
   return new SessionStore(join(tmpdir(), `test-bg-writes-${Date.now()}-${Math.random()}.db`));
