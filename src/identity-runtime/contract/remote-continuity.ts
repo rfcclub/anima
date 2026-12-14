@@ -1,5 +1,6 @@
 import type { AgentMemoryEntry } from "../../memory/contract.ts";
 import type { RuntimeProjection } from "./runtime-projection.ts";
+import { isCalendarDay } from "../../shared-knowledge/calendar.ts";
 import type { ProjectionGrant } from "./projection-grant.ts";
 import type { IdentityRuntimeRecallResponse } from "./scope-mapper.ts";
 
@@ -57,6 +58,10 @@ export interface RemoteDirectRecallRequest {
   grantId: string;
   stateHash: string;
   query: string;
+  /** Optional: restrict shared-knowledge results to one source kind (a top-level directory). */
+  kind?: string;
+  /** Optional: keep shared-knowledge documents dated on or after this `YYYY-MM-DD` day. */
+  since?: string;
 }
 
 export type RemoteDirectRecallResult = Array<{ source: string; content: string }>;
@@ -149,6 +154,12 @@ export function assertRemoteDirectRecallRequest(input: RemoteDirectRecallRequest
   if (!input.grantId) throw new Error("remote direct-recall grantId is required");
   if (!input.stateHash) throw new Error("remote direct-recall stateHash is required");
   if (!input.query?.trim()) throw new Error("remote direct-recall query is required");
+  if (input.kind !== undefined && (typeof input.kind !== "string" || !input.kind.trim())) {
+    throw new Error("remote direct-recall kind must be a non-empty string");
+  }
+  if (input.since !== undefined && !isCalendarDay(input.since)) {
+    throw new Error("remote direct-recall since must be a YYYY-MM-DD calendar day");
+  }
   return input;
 }
 

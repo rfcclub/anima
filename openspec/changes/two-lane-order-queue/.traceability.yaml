@@ -1,0 +1,33 @@
+scenarios:
+  - scenario: orders-belong-to-exactly-one-lane-by-kind-ln-1-lane-of-a-kind
+    test: __tests__/work/order-lanes.test.ts
+    assertion: '[LN-1] every kind belongs to exactly one lane'
+    status: passing
+  - scenario: orders-belong-to-exactly-one-lane-by-kind-ln-2-unknown-lane-is-refused
+    test: __tests__/work/order-lanes.test.ts
+    assertion: '[LN-2] an unknown lane is refused and changes nothing'
+    status: passing
+  - scenario: a-pull-only-returns-orders-of-its-lane-ln-3-work-pull-never-returns-a-review-order
+    test: __tests__/work/order-lanes.test.ts
+    assertion: '[LN-3] a work pull, with or without a lane, never returns a review order'
+    status: passing
+  - scenario: a-pull-only-returns-orders-of-its-lane-ln-4-review-pull-never-returns-a-work-order
+    test: __tests__/work/order-lanes.test.ts
+    assertion: '[LN-4] a review pull never returns a work order'
+    status: passing
+  - scenario: a-pull-only-returns-orders-of-its-lane-ln-5-assignment-and-ordering-are-kept-inside-the-lane
+    test: __tests__/work/order-lanes.test.ts
+    assertion: '[LN-5] assignment and priority order hold inside the lane'
+    status: passing
+  - scenario: claim-by-id-can-be-fenced-to-a-lane-ln-6-wrong-lane-claim-is-refused
+    test: __tests__/work/order-lanes.test.ts
+    assertion: '[LN-6] a claim by id fenced to the wrong lane is refused'
+    status: passing
+  - scenario: listing-and-statistics-are-reported-per-lane-ln-7-per-lane-list-and-stats
+    test: __tests__/work/order-lanes.test.ts
+    assertion: '[LN-7] list and stats are reported per lane'
+    status: passing
+  - scenario: the-worker-tick-and-the-cli-name-their-lane-ln-8-runner-and-cli-honor-the-lane
+    test: __tests__/work/order-lanes.test.ts
+    assertion: '[LN-8] the runner and the CLI honor the lane'
+    status: passing
