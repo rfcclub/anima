@@ -28,7 +28,7 @@ import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./a
 import { createLowAdapter } from "./adapter-low";
 import { workAuthorIdentity } from "./author-identity";
 import { createContainerRunner } from "./container-runner";
-import { authorActorsByAgent } from "./evidence";
+import { laneAgents } from "./lane-agents";
 import { ghOrderScannerGitHub, ghWorkGitHub } from "./gh-adapter";
 import { createGhIssueClaimPort } from "./issue-claims";
 import {
@@ -446,9 +446,9 @@ export async function createProductionOrderWorker(input: {
   const modelName = config.model ?? DEFAULT_AUTHOR.model;
   const wallMs = config.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs;
   const maxIterations = config.caps?.maxIterationsPerSession ?? DEFAULT_CAPS.maxIterationsPerSession;
-  const agents = [config.author, ...(config.extraAuthors ?? []).map((extra) => extra.agent)];
-  const actors = authorActorsByAgent(config);
-  const readOrderFeedback = reviewFeedback(workGithub, config);
+  const { agents, actors } = laneAgents(config);
+  const readOrderFeedback = reviewFeedback(workGithub, config, undefined, actors);
+  log("info", "order lane agents", { agents: agents.join(",") });
 
   const stopTick = startWorkOrderWorkerTick({
     queue,
