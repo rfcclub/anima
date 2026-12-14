@@ -14,6 +14,8 @@ export const PR_REVIEW_TEAM_SIZE = 2;
 export const PR_REVIEW_QUOTA = 4;
 export const PR_REVIEW_HANDOVER_MS = 10 * 60_000;
 export const PR_REVIEW_LABEL_PREFIX = "animareview-";
+// The queue's numbers are fixed here on purpose: the older reviewer caps and re-review deadlines in the config mean
+// something else and must not change them.
 /** Stand-ins one head may get, so a silent pool is not asked one by one until everyone holds the job. */
 const MAX_STAND_INS_PER_HEAD = 2;
 
@@ -54,7 +56,8 @@ export function reviewerMarker(
   return async ({ repo, pr, agent }) => {
     if (!reviewers.some((reviewer) => reviewer.agent === agent && reviewer.pool !== false)) return;
     const label = `${PR_REVIEW_LABEL_PREFIX}${agent}`;
-    await gh(["label", "create", label, "--repo", repo, "--force"]);
+    // Fails when the label is already there, which is the usual case; adding it is what has to succeed.
+    await gh(["label", "create", label, "--repo", repo]).catch(() => {});
     await gh(["api", "-X", "POST", `repos/${repo}/issues/${pr}/labels`, "-f", `labels[]=${label}`]);
   };
 }
@@ -126,7 +129,7 @@ export function notePrReview(input: PrReviewTeamInput): string[] {
     const soFar = [...last.values()].sort((a, b) => b.id - a.id)
       .flatMap((review) => work.reviewers.filter((reviewer) => reviewer.login.toLowerCase() === review.authorLogin.toLowerCase()))
       .filter((reviewer) => !input.excluded.includes(reviewer.meshId));
-    for (const reviewer of soFar.slice(0, work.reviewersPerPullRequestCap ?? PR_REVIEW_TEAM_SIZE)) {
+    for (const reviewer of soFar.slice(0, PR_REVIEW_TEAM_SIZE)) {
       memory.addPrReviewer(repo, number, reviewer.meshId);
     }
   }
@@ -153,13 +156,12 @@ export function notePrReview(input: PrReviewTeamInput): string[] {
 function pickNext(input: PrReviewTeamInput, slots: number, leftOut: string[]): string[] {
   const { work, memory } = input;
   const place = memory.reviewQueue();
-  const quota = work.reviewerLoadCap ?? PR_REVIEW_QUOTA;
   const picked = work.reviewers
     .filter((reviewer) => reviewer.pool !== false
       && reviewer.login.toLowerCase() !== input.authorLogin
       && !input.excluded.includes(reviewer.meshId)
       && !leftOut.includes(reviewer.meshId)
-      && (input.load[reviewer.meshId] ?? 0) < quota)
+      && (input.load[reviewer.meshId] ?? 0) < PR_REVIEW_QUOTA)
     // The sort is stable, so reviewers never picked keep the configured order.
     .sort((a, b) => (place[a.meshId] ?? 0) - (place[b.meshId] ?? 0))
     .slice(0, slots)
@@ -176,12 +178,11 @@ export function prReviewTeam(input: PrReviewTeamInput): string[] {
   // Holders still to look at this head go first and alone; once they have decided, the usual two apply.
   const holders = pending(input, active.filter((row) => row.heldCr).map((row) => row.meshId));
   if (holders.length > 0) return holders;
-  const size = work.reviewersPerPullRequestCap ?? PR_REVIEW_TEAM_SIZE;
   const pool = active.filter((row) => reviewerOf(work, row.meshId)?.pool !== false).map((row) => row.meshId);
   const outside = active.filter((row) => reviewerOf(work, row.meshId)?.pool === false).map((row) => row.meshId);
-  const team = pool.slice(0, size);
-  if (team.length < size) {
-    for (const meshId of pickNext(input, size - team.length, rows.map((row) => row.meshId))) {
+  const team = pool.slice(0, PR_REVIEW_TEAM_SIZE);
+  if (team.length < PR_REVIEW_TEAM_SIZE) {
+    for (const meshId of pickNext(input, PR_REVIEW_TEAM_SIZE - team.length, rows.map((row) => row.meshId))) {
       memory.addPrReviewer(repo, number, meshId);
       team.push(meshId);
     }
@@ -208,7 +209,7 @@ export function prReviewHandover(input: PrReviewTeamInput, silent: string, asked
   }
   const rows = memory.prReviewers(repo, number);
   const since = Math.max(askedAt, rows.find((row) => row.meshId === silent)?.waitingSince ?? 0);
-  if (input.now - since < (input.work.rereviewFirstDeadlineMs ?? PR_REVIEW_HANDOVER_MS)) return null;
+  if (input.now - since < PR_REVIEW_HANDOVER_MS) return null;
   // One approval merges, so a head that has one needs nobody else.
   if (input.reviews.some((review) => review.state === "APPROVED" && review.commitId.toLowerCase() === head.toLowerCase())) return null;
   if (rows.filter((row) => row.offeredHead === head).length >= MAX_STAND_INS_PER_HEAD) return null;

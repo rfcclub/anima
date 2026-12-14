@@ -77,10 +77,10 @@ const mesh = {
 };
 
 /** One poll over these pull requests; returns who got a new job, per pull request number. */
-async function dispatch(prs: Record<number, Pr>, busy: string[] = []): Promise<Record<number, string[]>> {
+async function dispatch(prs: Record<number, Pr>, busy: string[] = [], work = WORK): Promise<Record<number, string[]>> {
   const before = new Set(jobs.keys());
   await dispatchPrReviews({
-    config: CONFIG, work: WORK, store, mesh,
+    config: CONFIG, work, store, mesh,
     gh: async (args: string[]) => {
       if (args[0] !== "api") {
         return JSON.stringify(Object.entries(prs).map(([number, pr]) => ({
@@ -128,7 +128,7 @@ describe("the reviewer's label", () => {
     await mark({ repo: "rfcclub/anima", pr: 1, agent: "eli" });
 
     expect(calls).toEqual([
-      "label create animareview-ann --repo rfcclub/anima --force",
+      "label create animareview-ann --repo rfcclub/anima",
       "api -X POST repos/rfcclub/anima/issues/1/labels -f labels[]=animareview-ann",
     ]);
   });
@@ -231,6 +231,15 @@ describe("handing a review on", () => {
     expect(asked[1]).not.toContain("ann");
     expect(writes).toContain("DELETE repos/rfcclub/anima/issues/1/labels/animareview-ann");
     expect(writes).toContain("PUT repos/rfcclub/anima/pulls/1/reviews/7/dismissals");
+  });
+
+  test("the older caps and re-review deadline in the config change neither the quota nor the 10 minutes", async () => {
+    const older = { ...WORK, reviewerLoadCap: 1, reviewersPerPullRequestCap: 1, rereviewFirstDeadlineMs: 2 * 60 * MIN };
+    const held = changeRequests("ann", [1, 2]);
+    expect((await dispatch({ ...held, 9: {} }, [], older))[9]).toHaveLength(2);
+
+    clock += 11 * MIN;
+    expect((await dispatch({ ...held, 9: {} }, [], older))[9]).toHaveLength(2);
   });
 
   test("a reviewer busy with another review keeps the job; the 10 minutes start when they are free", async () => {
