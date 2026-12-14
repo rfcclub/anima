@@ -230,7 +230,9 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
   let stopped = false;
   let cursor = 0;
 
-  const startAgent = (agent: string): void => {
+  // `tried` holds the agents that had nothing to pull in this pass, so the slot goes to the next one at once instead
+  // of waiting a tick for each; the pass ends when every agent has been asked.
+  const startAgent = (agent: string, tried: Set<string>): void => {
     const run = (async (): Promise<boolean> => {
       try {
         const res = await runNextWorkOrder({
@@ -258,24 +260,26 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
       }
     })().then((didWork) => {
       running.delete(agent);
-      // Only a finished order refills slots: an agent that found nothing must not be polled again in a tight loop.
-      if (didWork && !stopped) fill();
+      if (stopped) return;
+      // An agent that found nothing is not asked again in this pass, so the queue is never polled in a tight loop.
+      if (didWork) fill();
+      else fill(tried.add(agent));
     });
     running.set(agent, run);
   };
 
-  const fill = (): void => {
+  const fill = (tried: Set<string> = new Set()): void => {
     if (stopped || agents.length === 0) return;
     const first = cursor;
     cursor = (cursor + 1) % agents.length;
     for (let i = 0; i < agents.length && running.size < concurrency; i++) {
       const agent = agents[(first + i) % agents.length]!;
-      if (!running.has(agent)) startAgent(agent);
+      if (!running.has(agent) && !tried.has(agent)) startAgent(agent, tried);
     }
   };
 
   if (options.runOnStart) fill();
-  const timer = setInterval(fill, intervalMs);
+  const timer = setInterval(() => fill(), intervalMs);
   return async () => {
     stopped = true;
     clearInterval(timer);
