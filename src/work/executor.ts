@@ -23,7 +23,7 @@ import { assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 import type { SessionExecutor, SessionResult, StopCause } from "./consumer";
 import { probeSandbox, probeWorkUnixSockets } from "./sandbox";
 import { createWorkTools } from "./tools";
-import { programConfigFromEnv, type ProgramConfig } from "../codemode/program";
+import { programConfigFromEnv, programRuntimeProblem, type ProgramConfig } from "../codemode/program";
 import type { WorkPluginsConfig } from "../plugins/runner";
 import type { FoveaConfig } from "./fovea";
 import { isDirty, prepareWorkspace, WorkspacePreparationStopped, type Workspace } from "./workspace";
@@ -207,15 +207,14 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
       // the program call that made it, not with a placeholder number that never existed in this session.
       let toolIteration = 0;
 
+      const programConfig = deps.program ?? programConfigFromEnv(deps.parentEnv ?? process.env);
+      const programEnabled = programConfig?.enabled === true;
       const workTools = createWorkTools({
         root: ws.root, tree: ws.tree, tmp: ws.tmp, home: ws.home, denyReadRoots: deps.denyReadRoots ?? [],
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
         ...(deps.plugins ? { plugins: deps.plugins } : {}),
         ...(deps.codeMap ? { codeMap: deps.codeMap } : {}),
-        ...(() => {
-          const program = deps.program ?? programConfigFromEnv(deps.parentEnv ?? process.env);
-          return program ? { program } : {};
-        })(),
+        ...(programConfig ? { program: programConfig } : {}),
         logLine: (line) => deps.log?.("info", line, { workId: work.workId }),
         programStep: (inner) => {
           const step = deps.store.beginStep({
@@ -297,7 +296,8 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
             allowedTools: [
               "bash", "read", "write", "edit", "publish",
               ...(deps.codeMap?.enabled ? ["code_map"] : []),
-              ...((deps.program ?? programConfigFromEnv(deps.parentEnv ?? process.env))?.enabled ? ["program"] : []),
+              // Listed only when the tool is actually offered: a runtime that cannot host it must not advertise it.
+              ...(programEnabled && programRuntimeProblem() === null ? ["program"] : []),
               ...(initialPhase === "walker" ? ["record_plan"] : []),
             ],
           },

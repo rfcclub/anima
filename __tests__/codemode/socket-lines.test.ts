@@ -15,7 +15,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { callArguments, makeLineStream, makeSocketWriter } from "../../src/codemode/socket-lines";
+import { callArguments, listenProgramSocket, makeLineStream, makeSocketWriter } from "../../src/codemode/socket-lines";
+import { callBeforeDeadline } from "../../src/codemode/program";
 
 describe("the bounded line stream", () => {
   test("a line over the bound is dropped, and reported with its head", async () => {
@@ -137,5 +138,145 @@ describe("inner-call arguments", () => {
     expect(callArguments("write", [])).toEqual({});
     expect(callArguments("write", [undefined])).toEqual({});
     expect(callArguments("edit", ["a.txt"])).toEqual({ path: "a.txt" });
+  });
+});
+
+describe("the host socket serves one proved connection", () => {
+  const withNonce = (nonce: string) => JSON.stringify({ t: "hello", nonce }) + "\n";
+
+  test("a second connection cannot feed lines or read replies, and the proved one still works", async () => {
+    const base = mkdtempSync(join(tmpdir(), "program-listen-"));
+    const path = join(base, "s.sock");
+    const inbox = makeLineStream({ maxChars: 10_000 });
+    const nonce = "a".repeat(24);
+    const socket = listenProgramSocket(path, inbox, nonce);
+    try {
+      // The real child connects first and proves itself.
+      const childLines: string[] = [];
+      const child = await Bun.connect({
+        unix: path,
+        socket: {
+          data(_socket, chunk) { childLines.push(new TextDecoder().decode(chunk)); },
+          open(socket) { socket.write(withNonce(nonce) + '{"t":"call","id":1}\n'); },
+        },
+      } as never);
+      const channel = await socket.accepted;
+      expect(await inbox.next()).toBe('{"t":"call","id":1}');
+
+      // An impostor that reaches the same socket with no nonce is refused, and its bytes are never protocol lines.
+      const impostorLines: string[] = [];
+      const impostor = await Bun.connect({
+        unix: path,
+        socket: {
+          data(_socket, chunk) { impostorLines.push(new TextDecoder().decode(chunk)); },
+          open(socket) { socket.write('{"t":"call","id":2}\n'); },
+        },
+      } as never);
+      await Bun.sleep(100);
+      expect(impostorLines.join("")).toContain("this socket serves one program connection");
+
+      // The program's own channel still answers, and the impostor never received that answer.
+      channel.reply(JSON.stringify({ t: "result", id: 1, text: "ok", ok: true }));
+      await Bun.sleep(100);
+      expect(childLines.join("")).toContain('"id":1');
+      expect(impostorLines.join("")).not.toContain('"id":1');
+
+      child.end();
+      impostor.end();
+    } finally {
+      socket.close();
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("a first connection with the wrong nonce is refused, and the real child is still accepted", async () => {
+    const base = mkdtempSync(join(tmpdir(), "program-listen-"));
+    const path = join(base, "s.sock");
+    const inbox = makeLineStream({ maxChars: 10_000 });
+    const nonce = "b".repeat(24);
+    const socket = listenProgramSocket(path, inbox, nonce);
+    try {
+      // An impostor arrives first: it must not lock the real child out.
+      const impostorLines: string[] = [];
+      const impostor = await Bun.connect({
+        unix: path,
+        socket: {
+          data(_socket, chunk) { impostorLines.push(new TextDecoder().decode(chunk)); },
+          open(socket) { socket.write(withNonce("wrong-nonce")); },
+        },
+      } as never);
+      await Bun.sleep(100);
+      expect(impostorLines.join("")).toContain("this socket serves one program connection");
+
+      const child = await Bun.connect({
+        unix: path,
+        socket: {
+          data() {},
+          open(socket) { socket.write(withNonce(nonce) + '{"t":"done","ok":true}\n'); },
+        },
+      } as never);
+      await socket.accepted;
+      expect(await inbox.next()).toBe('{"t":"done","ok":true}');
+
+      child.end();
+      impostor.end();
+    } finally {
+      socket.close();
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 20_000);
+});
+
+describe("an inner call at the program deadline", () => {
+  test("the in-flight call is aborted, and the answer waits for it to stop", async () => {
+    let sawAbort = false;
+    let stopped = false;
+    const startedAt = Date.now();
+    // A call that listens to its signal and stops as the direct tools do: it settles shortly after the abort.
+    const call = (signal: AbortSignal) => new Promise<string>((resolve) => {
+      signal.addEventListener("abort", () => {
+        sawAbort = true;
+        setTimeout(() => { stopped = true; resolve("stopped"); }, 50);
+      }, { once: true });
+    });
+    let late = false;
+    const result = await callBeforeDeadline(call, Date.now() + 100, () => { late = true; });
+    expect(result).toBeNull();
+    expect(late).toBe(true);
+    // Abandoning the call would leave `sawAbort` false and `stopped` false here.
+    expect(sawAbort).toBe(true);
+    expect(stopped).toBe(true);
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+  }, 10_000);
+
+  test("a call that ignores its signal cannot hold the program's answer past the grace", async () => {
+    // A wedged call never settles; the answer must still come back, and the program's stop sweeps the survivor.
+    const wedged = () => new Promise<string>(() => {});
+    let late = false;
+    const startedAt = Date.now();
+    const result = await callBeforeDeadline(wedged, Date.now() + 50, () => { late = true; });
+    expect(result).toBeNull();
+    expect(late).toBe(true);
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+  }, 10_000);
+
+  test("a call that finishes first is returned unchanged and no abort fires", async () => {
+    let aborted = false;
+    const result = await callBeforeDeadline((signal) => {
+      signal.addEventListener("abort", () => { aborted = true; }, { once: true });
+      return Promise.resolve("done");
+    }, Date.now() + 5_000, () => {});
+    expect(result).toBe("done");
+    await Bun.sleep(50);
+    expect(aborted).toBe(false);
+  }, 10_000);
+
+  test("a deadline already past answers at once without starting the call", async () => {
+    let started = false;
+    let late = false;
+    const result = await callBeforeDeadline(() => { started = true; return Promise.resolve("x"); }, Date.now() - 1, () => { late = true; });
+    expect(result).toBeNull();
+    expect(late).toBe(true);
+    expect(started).toBe(false);
   });
 });

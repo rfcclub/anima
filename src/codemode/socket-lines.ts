@@ -168,3 +168,124 @@ export function callArguments(name: string, args: readonly unknown[]): Record<st
   }
   return out;
 }
+
+export interface Channel { reply(line: string): void; end(): void }
+
+/** A connection's socket as far as this module uses it. */
+interface Peer {
+  write(data: string | Uint8Array): number;
+  end(): void;
+}
+
+export interface ProgramSocket {
+  /** The program child's connection, resolved once it has sent the nonce the host gave it. */
+  accepted: Promise<Channel>;
+  /** Resolves once every reply written so far reached the wire, or after `ms`. */
+  flushed(ms: number): Promise<void>;
+  close(): void;
+}
+
+/** The longest `hello` line a candidate connection may send before it is refused. */
+const MAX_HELLO_BYTES = 512;
+/**
+ * How many connections may be waiting to prove themselves at once. The real child is one of them, so reaching this
+ * bound means others are holding the socket open; further connections are refused rather than tracked without limit.
+ */
+const MAX_CANDIDATES = 8;
+
+function isHello(line: string, nonce: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    return !!parsed && typeof parsed === "object" && (parsed as { t?: unknown; nonce?: unknown }).t === "hello"
+      && (parsed as { nonce?: unknown }).nonce === nonce;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The host end of the program socket, inside the work's temporary directory (the only socket grant a work tool has).
+ *
+ * `Bun.listen` runs these handlers for every accepted connection, so anything else in the work sandbox that can reach
+ * the temporary directory (an inner `bash`, a second program) can connect too. Identity is therefore proved, not
+ * assumed: each connection must send one `hello` line carrying the nonce the host wrote to its child's standard input,
+ * and every other connection is refused and closed. Only the proved connection's bytes are read as protocol lines and
+ * only its writer answers, so another process cannot take over a reply. A connection that arrives first
+ * and sends nothing (or the wrong nonce) never locks out the real child.
+ *
+ * The writer lives beside the handler because Bun calls only the handler's own `drain`; a `drain` property set on the
+ * socket object is never called.
+ */
+export function listenProgramSocket(path: string, inbox: LineStream, nonce: string): ProgramSocket {
+  let settle!: (channel: Channel) => void;
+  const accepted = new Promise<Channel>((resolve) => { settle = resolve; });
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const refused = encoder.encode(`${JSON.stringify({ t: "error", error: "this socket serves one program connection" })}\n`);
+  /** The connection that proved the nonce; every other connection is a candidate until it closes. */
+  let owner: unknown;
+  let writer: SocketWriter | undefined;
+  const candidates = new Map<unknown, Uint8Array>();
+
+  const refuse = (socket: Peer) => {
+    try { socket.write(refused); socket.end(); } catch { /* already gone */ }
+  };
+  const accept = (socket: Peer) => {
+    owner = socket;
+    const out = makeSocketWriter(socket);
+    writer = out;
+    settle({
+      reply: (line) => { try { out.write(`${line}\n`); } catch { /* the child is gone */ } },
+      // Every reply written so far must reach the wire before the socket closes.
+      end: () => { void out.flush(500).then(() => { try { socket.end(); } catch { /* already closed */ } }); },
+    });
+  };
+
+  const server = Bun.listen({
+    unix: path,
+    socket: {
+      data(socket, chunk) {
+        if (socket === owner) { inbox.feed(chunk); return; }
+        const previous = candidates.get(socket);
+        if (previous === undefined) { refuse(socket); return; }
+        const buffered = new Uint8Array(previous.byteLength + chunk.byteLength);
+        buffered.set(previous);
+        buffered.set(chunk, previous.byteLength);
+        const newline = buffered.indexOf(10);
+        if (newline < 0) {
+          // Still waiting for the hello line; an over-long candidate is refused rather than buffered.
+          if (buffered.byteLength > MAX_HELLO_BYTES) { candidates.delete(socket); refuse(socket); return; }
+          candidates.set(socket, buffered);
+          return;
+        }
+        candidates.delete(socket);
+        if (!isHello(decoder.decode(buffered.subarray(0, newline)), nonce)) { refuse(socket); return; }
+        accept(socket);
+        // Bytes that arrived with the hello line are the child's first protocol line.
+        const rest = buffered.subarray(newline + 1);
+        if (rest.byteLength > 0) inbox.feed(rest);
+      },
+      open(socket) {
+        // One program, one proved connection: a later connection is refused without ever seeing the configuration.
+        if (owner !== undefined || candidates.size >= MAX_CANDIDATES) { refuse(socket); return; }
+        candidates.set(socket, new Uint8Array(0));
+      },
+      drain(socket) { if (socket === owner) writer?.drain(); },
+      close(socket) {
+        candidates.delete(socket);
+        if (socket === owner) inbox.end();
+      },
+      error(socket) {
+        candidates.delete(socket);
+        if (socket === owner) inbox.end();
+      },
+    },
+  });
+
+  return {
+    accepted,
+    // Stopping the listener would cut off a partly written reply, so the caller waits for the wire first.
+    flushed: (ms) => writer?.flush(ms) ?? Promise.resolve(),
+    close: () => { try { server.stop(true); } catch { /* already stopped */ } },
+  };
+}

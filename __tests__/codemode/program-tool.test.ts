@@ -73,6 +73,22 @@ describe("the switch", () => {
     expect(programRuntimeProblem("1.3.14")).toContain("Bun 1.4");
   });
 
+  // Offering and running must answer the same question. A runtime that cannot host the tool used to keep `program`
+  // out of the definition list while `execute` still ran a call, so a stale or forced call got a real answer.
+  test("a runtime that cannot host the tool neither offers it nor runs a call", async () => {
+    make({ enabled: true });
+    const problem = programRuntimeProblem();
+    if (problem === null) {
+      // This runtime can host it; the consistency of the two answers is what the rest of the switch tests cover.
+      expect(tools!.definitions.map((d) => d.name)).toContain("program");
+      return;
+    }
+    expect(lines.some((line) => line.includes(problem))).toBe(true);
+    expect(tools!.definitions.map((d) => d.name)).not.toContain("program");
+    const out = await run("program", { script: "return 1" });
+    expect(out).toBe("Error: unknown tool program");
+  });
+
   test("the definition asks for one script and names the numeric sort and the regular-expression limit", () => {
     expect(PROGRAM_DEFINITION.name).toBe("program");
     expect((PROGRAM_DEFINITION.parameters as { required: string[] }).required).toEqual(["script"]);
@@ -135,6 +151,27 @@ live("with the flag on", () => {
     expect(out).toMatch(/timed out|failed/);
     expect(await run("bash", { command: "echo still-here" })).toContain("still-here");
   }, 30_000);
+
+  // The inner call runs under its own per-call limit, which is longer than the program's deadline. When the
+  // deadline passes the in-flight call must be aborted (not merely abandoned), or its child outlives the program.
+  test("an inner call still running at the deadline is aborted, not left to its per-call limit", async () => {
+    tools = createWorkTools({
+      root, tree, tmp: join(root, "tmp"), home: join(root, "home"), denyReadRoots: [],
+      // The direct tool would allow this call for a minute; the program's own deadline is far shorter.
+      perCallMs: 60_000, parentEnv: { PATH: process.env.PATH }, program: { enabled: true, timeoutMs: 1_500 },
+    });
+    const startedAt = Date.now();
+    const out = await run("program", { script: "await bash('sleep 120')\nreturn 'done'" });
+    const elapsed = Date.now() - startedAt;
+    expect(out).toMatch(/timed out/);
+    expect(out).not.toContain("done");
+    // Abandoning the call instead of aborting it would return at the per-call limit, not at the program deadline.
+    expect(elapsed).toBeLessThan(30_000);
+    // The work root is swept when the program stops: nothing from that call is still running.
+    // `sleep 12[0]` is a pattern for `sleep 120` that does not match this check's own command line.
+    const strays = await run("bash", { command: "pgrep -f 'sleep 12[0]' || true" });
+    expect(strays.trim()).toBe("");
+  }, 90_000);
 
   test("more inner calls than the limit stops the program", async () => {
     tools = createWorkTools({

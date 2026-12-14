@@ -62,7 +62,10 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
-  // The host writes the configuration as the first line after the connection is up.
+  // The host serves exactly one connection and only proves it by the nonce it wrote to this process's standard input
+  // (not its command line, which any process in the sandbox can read). Any other process that reaches the socket is
+  // refused, so this hello must be the first line this end sends.
+  const nonce = (await Bun.stdin.text()).trim();
   try {
     await Bun.connect({
       unix: process.argv[2] ?? "",
@@ -72,7 +75,10 @@ async function main(): Promise<void> {
         end: onClose,
         error: onClose,
         // The connection is established before `open` resolves; keep the writer so replies can be sent.
-        open(socket) { writer = makeSocketWriter(socket); },
+        open(socket) {
+          writer = makeSocketWriter(socket);
+          writer.write(`${JSON.stringify({ t: "hello", nonce })}\n`);
+        },
         // Bun calls only the handler's own `drain`; a `drain` property set on the socket is never called.
         drain() { writer?.drain(); },
       },
