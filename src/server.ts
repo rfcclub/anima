@@ -38,7 +38,7 @@ import { buildSessionEndHandler, lightNapFromTurns, type SessionEndResult } from
 import { MemoryHealthRegistry } from "./memory/health-registry";
 import { drainBackgroundWrites, trackBackgroundWrite } from "./session/background-writes";
 import { beginShutdown, isShuttingDown, onShutdown, stopIndependently } from "./session/shutdown";
-import { runEmbeddingBackfill } from "./memory/embedding-backfill-job";
+import { flushWriteTimeEmbeddings, runEmbeddingBackfill } from "./memory/embedding-backfill-job";
 import type { ReflectionScheduler } from "./continuity/reflection-engine";
 import { PULSE_ANIMA_HEALTH_FIELD, pulseAnimaHealthField } from "./continuity/pulse-readiness";
 import { startSharedKnowledgeRefreshJob } from "./shared-knowledge/composition";
@@ -1182,11 +1182,11 @@ if (import.meta.main) {
           log("error", "send-agents-home kept sessions open: unfinished summary or a turn landed mid-summary", { agents: sent.keptOpen });
         }
         if (sent.endHandlerMissing) log("error", "send-agents-home closed sessions without an end handler (no summary written)", {});
-        // The sessions are marked ended before their summary/beam is written;
-        // wait for those writes (bounded) so a completion log never precedes a
-        // lost beam. A stalled handler is reported as unsettled persistence,
-        // never as success.
-        if (await sent.drained) {
+        // `closeOpenSessions` bounded the pass and reports whether every end
+        // handler finished inside it, so a completion log never precedes a lost
+        // beam. A stalled handler is reported as unsettled persistence, never
+        // as success.
+        if (sent.drained) {
           log("info", "town/castle send-agents-home completed", { closed: sent.closed.length });
         } else {
           log("error", "send-agents-home end handlers did not finish; summaries or beams may be lost", {
@@ -1225,6 +1225,19 @@ if (import.meta.main) {
       clearInterval(townNoonFlushCheckTimer);
       clearInterval(townSendHomeCheckTimer);
       clearInterval(embeddingBackfillTimer);
+    });
+
+    // Write-time embeddings are fire-and-forget and tracked per store, not
+    // process-wide, so a store that nobody flushes at exit drops an in-flight
+    // write. Registered as a tracked write: the drain below awaits it and
+    // reports a timeout as unsettled rather than exiting clean.
+    onShutdown(() => {
+      trackBackgroundWrite(
+        flushWriteTimeEmbeddings(
+          MemoryHealthRegistry.getInstance().getAll(),
+          (agent, error) => log("error", "embedding flush failed for agent", { agent, error: error.message }),
+        ),
+      );
     });
 
     const threadDbPath = join(process.env.ANIMA_STATE_DIR ?? join(process.cwd(), "state"), "threads.db");

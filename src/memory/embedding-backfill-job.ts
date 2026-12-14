@@ -47,3 +47,38 @@ export async function runEmbeddingBackfill(
   }
   return result;
 }
+
+/** A store that can wait for, and thereby finish, its in-flight write-time embeddings. */
+export interface EmbeddingFlushStore {
+  flushEmbeddings(): Promise<void>;
+}
+
+function supportsFlush(store: AgentMemoryStore): store is AgentMemoryStore & EmbeddingFlushStore {
+  return typeof (store as Partial<EmbeddingFlushStore>).flushEmbeddings === "function";
+}
+
+/**
+ * Finish the embeddings that write-time `remember()`/`addNeuron()` started.
+ *
+ * Write-time embedding is fire-and-forget so a turn never waits on the
+ * provider, and the pending set is per store, not process-wide. A store whose
+ * `flushEmbeddings()` never runs at exit therefore drops an in-flight write: the
+ * row keeps no embedding and only the next backfill pass repairs it. Running
+ * this before the drain's deadline closes that gap at the source.
+ *
+ * Never throws: a store that fails to flush must not stop the others or the
+ * shutdown path.
+ */
+export async function flushWriteTimeEmbeddings(
+  targets: EmbeddingBackfillTarget[],
+  onError: (agentId: string, error: Error) => void = () => {},
+): Promise<void> {
+  for (const { agentId, store } of targets) {
+    if (!supportsFlush(store)) continue;
+    try {
+      await store.flushEmbeddings();
+    } catch (error) {
+      onError(agentId, error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+}
