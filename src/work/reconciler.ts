@@ -110,6 +110,11 @@ export interface ReconcilerDeps {
   config: ReconcilerConfig;
   /** Read-only git on a work tree, for the checkpoint check before a blocked work is re-armed. Absent fails closed. */
   read?: TreeRead;
+  /**
+   * True when the work-order lane is active: its resolve-review orders answer change requests, so this loop sends no
+   * revise round of its own. A pull request has one writer (rfcclub/anima#983).
+   */
+  orderLaneRevises?: boolean;
   now?: () => number;
   /** Mesh IDs the system records as busy right now (active claims, open sessions). Never self-reported; absent means nobody is busy. */
   busyReviewers?: () => Iterable<string> | Promise<Iterable<string>>;
@@ -390,6 +395,9 @@ export class Reconciler {
     await this.deliverNotices();
     const { ignored, live, due } = this.waivable(work.workId, pr.headSha, allStanding);
     if (live.length > 0) {
+      // The request still blocks the merge; the order lane answers it. Nothing here may block the work over a round
+      // this loop sent earlier.
+      if (this.deps.orderLaneRevises) return;
       const key = `revise:${work.workId}@${pr.headSha}`;
       const inserted = store.enqueueOutbox({
         key, workId: work.workId, purpose: "revise",
@@ -431,9 +439,12 @@ export class Reconciler {
       return;
     }
     if (work.state === "revising" && allStanding.length === 0) {
-      await this.settleUnrunnableRevision(work, pr, "in-review");
-      const afterSettle = store.getWork(work.workId);
-      if (afterSettle?.state === "revising") this.parkIfStalled(afterSettle, pr);
+      if (this.deps.orderLaneRevises) store.setState(work.workId, "in-review");
+      else {
+        await this.settleUnrunnableRevision(work, pr, "in-review");
+        const afterSettle = store.getWork(work.workId);
+        if (afterSettle?.state === "revising") this.parkIfStalled(afterSettle, pr);
+      }
     }
     // Never merge while a revise job for this work is still waiting to be enqueued: the author may be about to work.
     // Only a revise for this very head counts: one left pending for an older head is history, and the change request
@@ -941,6 +952,7 @@ export class Reconciler {
       await this.liftLimitBlock(work, pr);
       return;
     }
+    if (this.deps.orderLaneRevises) return;
     // The tree check reads Git; the lock keeps a supervisor from starting on the same work meanwhile. Absent lock or
     // read: nothing is proven, so nothing is re-armed.
     let lock: ReturnType<typeof acquireWorkLock>;
@@ -1291,6 +1303,11 @@ export class Reconciler {
       const retry = entry.key.startsWith("revise-retry:");
       const isRearm = Object.hasOwn(payload, "rearm");
       if (!retry && !isRearm && (work.state === "blocked" || work.state === "accepted")) return;
+      // A round queued before the order lane took over is not sent. An operator's own retry still is.
+      if (this.deps.orderLaneRevises && !retry) {
+        if (work.state === "revising") store.setState(work.workId, "in-review");
+        return;
+      }
       const isStalledRetry = retry && entry.key.includes(":stalled:");
       const session = retry || isRearm ? mesh.retrySession?.() : undefined;
       if (retry && config.authorMeshIdByAgent && !session) {
