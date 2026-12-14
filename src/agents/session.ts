@@ -518,7 +518,13 @@ export class AgentSession {
     // Provider identity for the on-demand gate: a stored eval is keyed by provider too,
     // since two providers may expose the same model name.
     const turnProvider = options.agent.config.provider.type;
-    const hooks = { log: this.log, append: this.append.bind(this), cartridgeLoader: this.cartridgeLoader, cartridgeRegistry: this.cartridgeRegistry };
+    const hooks = {
+      log: this.log,
+      append: this.append.bind(this),
+      cartridgeLoader: this.cartridgeLoader,
+      cartridgeRegistry: this.cartridgeRegistry,
+      provider: this.provider,
+    };
     const memory = await bootstrapTurnMemory(options, {
       mode,
       sessionId,
