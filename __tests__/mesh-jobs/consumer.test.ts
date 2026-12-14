@@ -169,6 +169,58 @@ describe("MeshJobConsumer: the review deadline bounds every read (rfcclub/anima#
     expect(jobs.reports).toEqual([{ outcome: "failed" }]);
     release();
   });
+
+  test("a transient diff failure is retried once and the review continues", async () => {
+    const jobs = new FakeJobs();
+    let calls = 0;
+    const gh = {
+      ...github([review()]),
+      diff: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("gh pr diff exited 1: HTTP 500: Server Error: Sorry, this diff is temporarily unavailable due to heavy server load.");
+        return "diff --git a/src/a.ts b/src/a.ts\n+x\n";
+      },
+    };
+    const { c, lines } = consumer(jobs, gh, turn());
+    await c.tick();
+    expect(calls).toBe(2);
+    expect(jobs.reports).toEqual([{ outcome: "done", evidenceRef: review().url }]);
+    expect(lines.some((line) => line.includes("mesh job diff retry"))).toBe(true);
+  });
+
+  test("a diff failure that outlasts the retry fails the claim rather than hanging", async () => {
+    const jobs = new FakeJobs();
+    let calls = 0;
+    const gh = {
+      ...github([review()]),
+      diff: async () => {
+        calls += 1;
+        throw new Error("gh pr diff exited 1: HTTP 500: Server Error: Sorry, this diff is temporarily unavailable due to heavy server load.");
+      },
+    };
+    const { c, lines } = consumer(jobs, gh, turn());
+    await c.tick();
+    expect(calls).toBe(2);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("mesh job diff retry"))).toBe(true);
+  });
+
+  test("a non-transient diff failure is not retried", async () => {
+    const jobs = new FakeJobs();
+    let calls = 0;
+    const gh = {
+      ...github([review()]),
+      diff: async () => {
+        calls += 1;
+        throw new Error("gh pr diff exited 1: HTTP 404: Not Found");
+      },
+    };
+    const { c, lines } = consumer(jobs, gh, turn());
+    await c.tick();
+    expect(calls).toBe(1);
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    expect(lines.some((line) => line.includes("mesh job diff retry"))).toBe(false);
+  });
 });
 
 describe("MeshJobConsumer: review lifecycle failure reasons", () => {

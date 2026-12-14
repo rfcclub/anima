@@ -483,7 +483,7 @@ export class MeshJobConsumer {
         }
         // Every read in the lifecycle is bounded by the same deadline as the turn: a stalled GitHub call must not keep
         // the claim heartbeating past it (rfcclub/anima#729 review).
-        const diff = await untilAborted(lease.signal, this.options.github.diff(repo, number));
+        const diff = await this.readDiffWithRetry(worker, claim, repo, number, lease);
         // The diff, the checkout and the prompt name one revision: if the pull request moved while the diff was
         // fetched, this job's head is stale and a review written now would describe code that is no longer there
         // (#725).
@@ -614,6 +614,24 @@ export class MeshJobConsumer {
     } finally {
       lease.stop();
     }
+  }
+
+  /** Retry bounded reads of the PR diff once for transient GitHub availability failures before the lifecycle gives up. */
+  private async readDiffWithRetry(worker: Worker, claim: MeshClaim, repo: string, pr: number, lease: LeaseWatch): Promise<string> {
+    const attempt = async (attempts: number): Promise<string> => {
+      try {
+        return await untilAborted(lease.signal, this.options.github.diff(repo, pr));
+      } catch (error) {
+        if (attempts <= 0 || lease.signal.aborted) throw error;
+        const text = errorText(error);
+        const transient = /HTTP 50\d|temporarily unavailable|heavy server load|Gateway Timeout/i.test(text);
+        if (!transient) throw error;
+        this.log("info", "mesh job diff retry", { agent: worker.agent, claimId: claim.id, repo, pr, attempts, error: redactSecrets(text) });
+        await Bun.sleep(500 * (2 - attempts));
+        return attempt(attempts - 1);
+      }
+    };
+    return attempt(1);
   }
 
   /** The verdict parsed out of a landed change review's body, retained as a `change` review (#664). */
