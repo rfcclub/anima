@@ -10,6 +10,7 @@ import {
   retirePulseLaunchAgent,
   retirementExitCode,
   PULSE_ANIMA_LAUNCHD_LABEL,
+  retirementStamp,
   type CommandRunner,
   type RetireResult,
 } from "./retire-pulse-launchagent.ts";
@@ -282,11 +283,42 @@ test("PO-7: a refused retirement runs no launchctl commands at all", async () =>
   expect(calls).toEqual([]);
 });
 
+test("PO-7: a failed kick probe refuses end to end — no launchd command runs", async () => {
+  calls.length = 0;
+  // pgrep exits 2, exactly as a real probe failure would.
+  const runner = makeRunner([[/^pgrep /, () => fail(2, "pgrep: cannot stat /proc")]]);
+  const renamed: string[] = [];
+
+  const result = await retirePulseLaunchAgent({
+    now: OUTSIDE_SLOT,
+    castlePulseRunning: true,
+    readiness: READY,
+    kick: await probeKick(runner),
+    runner,
+    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    renameFile: (_from, to) => { renamed.push(to); },
+    stamp: "20261022-1100",
+  });
+
+  expect(result).toMatchObject({ action: "refused", code: "kick-unknown" });
+  // Only pgrep ran: no bootout, no rename.
+  expect(calls).toEqual([["pgrep", "-f", "pulse-anima-kick.sh"]]);
+  expect(renamed).toEqual([]);
+});
+
+test("PO-7: the retired plist stamp has no trailing dot", () => {
+  const stamp = retirementStamp(new Date("2026-12-09T19:05:07.123Z"));
+  expect(stamp).toBe("20261209190507");
+  expect(stamp).not.toContain(".");
+});
+
 test("PO-7: the health URL follows the deploy's PORT, and ANIMA_HEALTH_URL wins", () => {
   expect(resolveHealthUrl({})).toBe("http://127.0.0.1:3700/health");
   expect(resolveHealthUrl({ PORT: "4100" })).toBe("http://127.0.0.1:4100/health");
   expect(resolveHealthUrl({ PORT: "4100", ANIMA_HEALTH_URL: "http://127.0.0.1:5000/health" }))
     .toBe("http://127.0.0.1:5000/health");
+  // Same empty-value fallback as deploy.sh's ${VAR:-default}.
+  expect(resolveHealthUrl({ PORT: "", ANIMA_HEALTH_URL: "" })).toBe("http://127.0.0.1:3700/health");
 });
 
 test("PO-7: deploy.sh hands the same health URL to verification and retirement", () => {

@@ -29,7 +29,8 @@
  * deploy rather than continue with both schedulers running.
  */
 
-import { existsSync, renameSync } from "node:fs";
+import { constants, existsSync, renameSync } from "node:fs";
+import { accessSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PULSE_ANIMA_HEALTH_FIELD, PULSE_ANIMA_RUNNING } from "../src/continuity/pulse-readiness";
@@ -71,11 +72,11 @@ export interface PulseReadiness {
  *  startup: `state.json` (rotation `next` per stage) and the scripts. */
 export function checkPulseReadiness(
   dir: string = pulseAnimaDir(),
-  exists: (path: string) => boolean = existsSync,
+  readable: (path: string) => boolean = isReadableFile,
 ): PulseReadiness {
   const stateFilePath = join(dir, "state.json");
-  if (!exists(stateFilePath)) {
-    return { ready: false, reason: `pulse-anima state.json is missing (${stateFilePath})` };
+  if (!readable(stateFilePath)) {
+    return { ready: false, reason: `pulse-anima state.json is missing or unreadable (${stateFilePath})` };
   }
   try {
     readPulseAnimaState(stateFilePath);
@@ -85,11 +86,21 @@ export function checkPulseReadiness(
       reason: `pulse-anima state.json is not usable (${stateFilePath}): ${(err as Error).message}`,
     };
   }
-  const missing = PULSE_ANIMA_REQUIRED_SCRIPTS.filter((script) => !exists(join(dir, script)));
+  const missing = PULSE_ANIMA_REQUIRED_SCRIPTS.filter((script) => !readable(join(dir, script)));
   if (missing.length > 0) {
-    return { ready: false, reason: `pulse-anima scripts are missing in ${dir}: ${missing.join(", ")}` };
+    return { ready: false, reason: `pulse-anima scripts are missing or unreadable in ${dir}: ${missing.join(", ")}` };
   }
   return { ready: true };
+}
+
+/** A directory at a required script path is not a runnable prerequisite. */
+function isReadableFile(path: string): boolean {
+  try {
+    accessSync(path, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** `pgrep` answered: 0 = a kick is alive, 1 = no match, anything else is a
@@ -262,26 +273,36 @@ export async function castlePulseRunning(
  *  its health check and to this step, so a non-default `PORT` cannot make the
  *  two look at different servers. */
 export function resolveHealthUrl(env: Record<string, string | undefined>): string {
-  return env.ANIMA_HEALTH_URL ?? `http://127.0.0.1:${env.PORT ?? "3700"}/health`;
+  // `:-` in deploy.sh treats an empty value as unset; match that here.
+  return env.ANIMA_HEALTH_URL || `http://127.0.0.1:${env.PORT || "3700"}/health`;
+}
+
+/** `YYYYMMDDHHMMSS` for the retired plist name. The date/time separators go,
+ *  but the decimal point before milliseconds must not be left behind. */
+export function retirementStamp(now: Date): string {
+  return now.toISOString().replace(/[-:T]/g, "").slice(0, 14);
 }
 
 async function main(): Promise<void> {
   const runner: CommandRunner = (cmd, args) => {
     const proc = Bun.spawnSync([cmd, ...args], { stdout: "pipe", stderr: "pipe" });
     return {
-      exitCode: proc.exitCode ?? 1,
+      // Only pgrep's explicit exit 1 means "no match". A missing exit status
+      // (for example a signal-terminated probe) is not that answer.
+      exitCode: proc.exitCode ?? -1,
       stdout: proc.stdout.toString(),
       stderr: proc.stderr.toString(),
     };
   };
+  const now = new Date();
   const result = await retirePulseLaunchAgent({
-    now: new Date(),
+    now,
     castlePulseRunning: await castlePulseRunning(resolveHealthUrl(process.env)),
     readiness: checkPulseReadiness(),
     kick: await probeKick(runner),
     runner,
     plistPath: join(homedir(), "Library", "LaunchAgents", `${PULSE_ANIMA_LAUNCHD_LABEL}.plist`),
-    stamp: new Date().toISOString().replace(/[-:T]/g, "").slice(0, 15),
+    stamp: retirementStamp(now),
   });
 
   if (result.action === "refused") {
