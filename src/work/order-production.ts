@@ -7,12 +7,14 @@
 
 import { dirname } from "node:path";
 import type { WorkOrder, WorkOrderQueue } from "./order-queue";
+import { createWorkOpaqueId } from "./store";
 import {
   runNextWorkOrder,
   type OrderCheckpointResult,
   type OrderExecutionContext,
   type RunNextWorkOrderDeps,
 } from "./order-runner";
+import type { LaneProvider } from "./lane-providers";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
 import type { OrderWorkspace } from "./order-workspace";
 import { defaultDenyReadRoots, WORK_COMMIT_IDENTITY } from "./sandbox";
@@ -207,9 +209,17 @@ export interface StartWorkOrderWorkerTickOptions {
    * below 1 or not a number is treated as 1. An agent never runs two orders at once.
    */
   concurrency?: number;
+  /**
+   * Provider slots (#969). When given, `concurrency` is ignored: the lane runs at most the sum of the slots, each
+   * running order holds one and its session is told which, so no provider gets more orders than it has slots.
+   * Entries are filled in the order listed.
+   */
+  lanes?: readonly LaneProvider[];
+  /** How long a claim of another lane process may go unrenewed before it is taken back. Default 90 s (three heartbeats). */
+  orphanClaimMs?: number;
   runOnStart?: boolean;
   resolveContext?: RunNextWorkOrderDeps["resolveContext"];
-  runSession: RunNextWorkOrderDeps["runSession"];
+  runSession: (input: Parameters<RunNextWorkOrderDeps["runSession"]>[0] & { lane?: LaneProvider }) => ReturnType<RunNextWorkOrderDeps["runSession"]>;
   verifyDone?: RunNextWorkOrderDeps["verifyDone"];
   checkpointCommit?: RunNextWorkOrderDeps["checkpointCommit"];
   log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
@@ -225,23 +235,35 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
   const intervalMs = Math.max(100, options.intervalMs ?? ORDER_WORKER_TICK_MS);
   const agents = [...new Set(options.agents.map((a) => a.trim()).filter(Boolean))];
   const requested = Math.floor(Number(options.concurrency ?? 1));
-  const concurrency = Number.isFinite(requested) && requested >= 1 ? requested : 1;
+  const lanes = options.lanes?.length ? options.lanes : undefined;
+  const concurrency = lanes
+    ? lanes.reduce((sum, lane) => sum + lane.slots, 0)
+    : Number.isFinite(requested) && requested >= 1 ? requested : 1;
+  const busy = lanes?.map(() => 0) ?? [];
   const running = new Map<string, Promise<void>>();
+  const laneId = createWorkOpaqueId("lane_");
   let stopped = false;
   let cursor = 0;
 
-  const startAgent = (agent: string): void => {
+  // `tried` holds the agents that had nothing to pull in this pass, so the slot goes to the next one at once instead
+  // of waiting a tick for each; the pass ends when every agent has been asked.
+  const startAgent = (agent: string, tried: Set<string>): void => {
+    // There is always a free entry here: an order only starts while fewer orders run than there are slots.
+    const slot = lanes ? lanes.findIndex((lane, i) => busy[i]! < lane.slots) : -1;
+    const lane = lanes?.[slot];
+    if (lane) busy[slot]! += 1;
     const run = (async (): Promise<boolean> => {
       try {
         const res = await runNextWorkOrder({
           agent,
+          claimSource: laneId,
           queue: options.queue,
           workRootBase: options.workRootBase,
           resolveRepoSource: options.resolveRepoSource,
           ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
           ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
           ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
-          runSession: options.runSession,
+          runSession: (input) => options.runSession({ ...input, ...(lane ? { lane } : {}) }),
           ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
           ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
           ...(options.log ? { log: options.log } : {}),
@@ -258,24 +280,41 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
       }
     })().then((didWork) => {
       running.delete(agent);
-      // Only a finished order refills slots: an agent that found nothing must not be polled again in a tight loop.
-      if (didWork && !stopped) fill();
+      if (lane) busy[slot]! -= 1;
+      if (stopped) return;
+      // An agent that found nothing is not asked again in this pass, so the queue is never polled in a tight loop.
+      if (didWork) fill();
+      else fill(tried.add(agent));
     });
     running.set(agent, run);
   };
 
-  const fill = (): void => {
+  const fill = (tried: Set<string> = new Set()): void => {
     if (stopped || agents.length === 0) return;
     const first = cursor;
     cursor = (cursor + 1) % agents.length;
     for (let i = 0; i < agents.length && running.size < concurrency; i++) {
       const agent = agents[(first + i) % agents.length]!;
-      if (!running.has(agent)) startAgent(agent);
+      if (!running.has(agent) && !tried.has(agent)) startAgent(agent, tried);
     }
   };
 
-  if (options.runOnStart) fill();
-  const timer = setInterval(fill, intervalMs);
+  // A restart leaves the previous process's claims "claimed" with nobody running them; take them back each pass.
+  const releaseOrphans = (): void => {
+    try {
+      const count = options.queue.releaseOrphanedLaneClaims(laneId, options.orphanClaimMs ?? 90_000);
+      if (count > 0) options.log?.("info", "work order claims of an earlier lane process released", { count });
+    } catch (error) {
+      options.log?.("error", "work order orphaned claim release failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  };
+  const pass = (): void => {
+    releaseOrphans();
+    fill();
+  };
+
+  if (options.runOnStart) pass();
+  const timer = setInterval(pass, intervalMs);
   return async () => {
     stopped = true;
     clearInterval(timer);

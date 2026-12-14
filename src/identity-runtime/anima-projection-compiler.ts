@@ -41,6 +41,12 @@ export interface AnimaProjectionCompilerOptions {
   /** Invocation-scoped read port; it must not be recovered from AgentSession. */
   memoryAdapter?: MemoryAdapter;
   memoryRecall?: { sessionStore?: SessionStore; sessionId?: string };
+  /**
+   * The short shared-knowledge catalog agents are told about (what the colony's
+   * shared directory holds, how much, how fresh, how to query it). Read per
+   * compile so freshness is never a stale constant; empty text omits the section.
+   */
+  sharedKnowledgeCatalog?: () => string;
 }
 
 /**
@@ -105,11 +111,13 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
         currentIdentitySummary,
         trustedMemories,
         unverifiedMemories,
+        sharedKnowledgeCatalog: this.sharedKnowledgeCatalog(),
       })
       : buildSystemPrompt(agent, {
         mode: request.mode,
         recentEvents: this.options.recentEvents ?? [],
         currentIdentitySummary,
+        sharedKnowledgeCatalog: this.sharedKnowledgeCatalog(),
       });
 
     const substrateView = await this.buildSubstrateView(executionPlan);
@@ -133,6 +141,15 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
       scopeDeclarationStatus: "unimplemented",
       ...(substrateTruncation ? { substrateTruncation } : {}),
     };
+  }
+
+  /** A catalog failure is never a projection failure: the agent simply sees no catalog. */
+  private sharedKnowledgeCatalog(): string {
+    try {
+      return this.options.sharedKnowledgeCatalog?.() ?? "";
+    } catch {
+      return "";
+    }
   }
 
   private async resolveExecutionPlan(

@@ -163,6 +163,129 @@ describe("order-production & cutover config (#917)", () => {
     expect(moved).toEqual({ ok: true, prNumber: 66, prHead: "b".repeat(40) });
   });
 
+  test("a free slot is offered past agents that have nothing to pull, in the same pass", async () => {
+    const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 19, assignee: "busy" }).order;
+    const idle = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"];
+    let sessions = 0;
+    const stop = startWorkOrderWorkerTick({
+      queue,
+      agents: [...idle, "busy"],
+      concurrency: 4,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: async () => {
+        sessions += 1;
+        return { status: "done", prNumber: 92, prHead: "f".repeat(40) };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    await stop();
+
+    expect(sessions).toBe(1);
+    expect(queue.get(ord.orderId)?.state).toBe("done");
+  });
+
+  test("each running order holds one provider's slot and a provider never gets more orders than it has slots", async () => {
+    const agents = ["a1", "a2", "a3", "a4", "a5"];
+    agents.forEach((agent, i) => queue.enqueue({ kind: "implement", repo: "org/anima", issue: 30 + i, assignee: agent }));
+    const running = new Map<string, number>();
+    const peak = new Map<string, number>();
+    const used: string[] = [];
+    const release: Array<() => void> = [];
+    const stop = startWorkOrderWorkerTick({
+      queue,
+      agents,
+      lanes: [{ provider: "p1", model: "m1", slots: 2 }, { provider: "p2", model: "m2", slots: 1 }],
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: async ({ lane }) => {
+        const name = lane!.provider;
+        used.push(`${name}/${lane!.model}`);
+        running.set(name, (running.get(name) ?? 0) + 1);
+        peak.set(name, Math.max(peak.get(name) ?? 0, running.get(name)!));
+        await new Promise<void>((r) => release.push(r));
+        running.set(name, running.get(name)! - 1);
+        return { status: "done", prNumber: 92, prHead: "f".repeat(40) };
+      },
+    });
+    const until = async (count: number) => {
+      for (let i = 0; i < 300 && used.length < count; i++) await new Promise((r) => setTimeout(r, 10));
+    };
+    await until(3);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(used.slice().sort()).toEqual(["p1/m1", "p1/m1", "p2/m2"]);
+    release[used.indexOf("p2/m2")]!();
+    await until(4);
+    expect(used[3]).toBe("p2/m2");
+    for (let i = 0; i < 5; i++) {
+      release.splice(0).forEach((r) => r());
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    await stop();
+
+    expect(used).toHaveLength(5);
+    expect(peak.get("p1")).toBe(2);
+    expect(peak.get("p2")).toBe(1);
+  });
+
+  test("an order an earlier lane process left claimed is run again; a hand claim is left alone", async () => {
+    queue.enqueue({ kind: "implement", repo: "org/anima", issue: 60, assignee: "a1" });
+    const left = queue.pullAndClaim("a1", "work", "lane:earlier")!;
+    queue.enqueue({ kind: "implement", repo: "org/anima", issue: 61, assignee: "a2" });
+    const hand = queue.pullAndClaim("a2")!;
+    await new Promise((r) => setTimeout(r, 30));
+    const ran: string[] = [];
+    const stop = startWorkOrderWorkerTick({
+      queue,
+      agents: ["a1", "a2"],
+      concurrency: 2,
+      orphanClaimMs: 10,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: async ({ order }) => {
+        ran.push(order.orderId);
+        return { status: "done", prNumber: 92, prHead: "f".repeat(40) };
+      },
+    });
+    for (let i = 0; i < 200 && ran.length < 1; i++) await new Promise((r) => setTimeout(r, 10));
+    await stop();
+
+    expect(ran).toEqual([left.orderId]);
+    expect(queue.get(hand.orderId)?.state).toBe("claimed");
+  });
+
+  test("the tick marks what it claims, so a later process can tell it from a hand claim", async () => {
+    queue.enqueue({ kind: "implement", repo: "org/anima", issue: 62, assignee: "a1" });
+    let release: () => void = () => {};
+    let started = false;
+    const stop = startWorkOrderWorkerTick({
+      queue,
+      agents: ["a1"],
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: async () => {
+        started = true;
+        await new Promise<void>((r) => { release = r; });
+        return { status: "done", prNumber: 92, prHead: "f".repeat(40) };
+      },
+    });
+    for (let i = 0; i < 300 && !started; i++) await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 30));
+    const released = queue.releaseOrphanedLaneClaims("lane:next-process", 10);
+    release();
+    await stop();
+
+    expect(released).toBe(1);
+  });
+
   test("buildPullOrderPrompt escapes untrusted handoff and startWorkOrderWorkerTick processes agents non-overlapping", async () => {
     const ord = queue.enqueue({
       kind: "implement",

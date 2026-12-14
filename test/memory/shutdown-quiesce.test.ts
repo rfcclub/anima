@@ -52,7 +52,8 @@ describe("closeOpenSessions drain is bounded", () => {
     const store = makeStore();
     store.createSession("bruno", "ui");
 
-    const result = closeOpenSessions({
+    const started = performance.now();
+    const result = await closeOpenSessions({
       store,
       agents: ["bruno"],
       channel: "ui",
@@ -60,8 +61,10 @@ describe("closeOpenSessions drain is bounded", () => {
       drainTimeoutMs: 50,
     });
 
-    const started = performance.now();
-    expect(await result.drained).toBe(false);
+    // Bounded: the caller (a shutdown path or the send-agents-home cron) is not
+    // held by a hung handler, and the result reports unsettled persistence.
+    expect(result.drained).toBe(false);
+    expect(result.keptOpen).toEqual(["bruno"]);
     expect(performance.now() - started).toBeLessThan(2_000);
   });
 });

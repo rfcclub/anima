@@ -14,6 +14,7 @@ import { priorSummaryMessages } from "../session/castle-compaction";
 import { DefaultPromptAssembler } from "../substrate/default-prompt-assembler";
 import type { SubstrateView } from "../substrate/substrate-view";
 import { estimateTokens } from "../utils/tokens";
+import { sharedKnowledgeCatalogText } from "../shared-knowledge/composition";
 import { realCartridgePolicies } from "./incarnation-adapter";
 import { buildSystemPrompt, buildSystemPromptFromPlan, injectIdentityAnchor } from "./prompter";
 import type { RunAgentSessionOptions } from "./session";
@@ -64,7 +65,12 @@ export async function assembleTurnPrompt(
     memoryStore: AgentMemoryStore | undefined;
     skillSession?: SkillSessionManager;
   },
-  deps: TurnPreparationHooks & { cartridgeRegistry?: CartridgeRegistry; cartridgeLoader?: CartridgeLoader },
+  deps: TurnPreparationHooks & {
+    cartridgeRegistry?: CartridgeRegistry;
+    cartridgeLoader?: CartridgeLoader;
+    /** This turn's provider, judged by the shared-knowledge boundary before any catalog text enters the prompt. */
+    provider?: { localOnly?: boolean };
+  },
 ) {
   const { log, append } = deps;
   const { mode, sessionId, recentEvents, runtimeEnabled, incarnationPortEnabled, memoryStore } = input;
@@ -177,6 +183,8 @@ export async function assembleTurnPrompt(
         currentIdentitySummary,
         trustedMemories,
         unverifiedMemories,
+        sharedKnowledgeCatalog: sharedKnowledgeCatalogText(deps.provider),
+        provider: deps.provider,
       });
     } else {
       systemPromptResult = buildSystemPrompt(options.agent, {
@@ -185,6 +193,8 @@ export async function assembleTurnPrompt(
         currentIdentitySummary,
         baseCartridges: activation.base,
         activeCartridge: activation.active,
+        sharedKnowledgeCatalog: sharedKnowledgeCatalogText(deps.provider),
+        provider: deps.provider,
       });
     }
     ({ full: system, staticPrefix, staticHash } = systemPromptResult);

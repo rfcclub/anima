@@ -13,6 +13,7 @@ import type { WebChatClient } from "../web-chat/client";
 import { currentToolBoundary, sandboxToolCommand, sandboxToolEnvironment } from "../web-chat/tool-boundary";
 import { handleGithubTool } from "./github-app";
 import { redactSecrets } from "../work/publish-secrets";
+import { codeModeCall } from "./code-mode";
 
 const MAX_OUTPUT_CHARS = 110_000;
 /** Default limit for a bash or grep tool call; `ANIMA_TOOL_COMMAND_TIMEOUT_MS` overrides it. */
@@ -197,6 +198,9 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
     switch (call.name) {
       case "anima_web_chat":
         return await handleWebChatTool(args, opts);
+      case "anima_exec":
+        // Code Mode (rfcclub/anima#70): one bounded program, every step through this same executor.
+        return await codeModeCall(call, opts);
       case "bash":
         return await runBash(String(args.command ?? ""), timeoutMs, cwd);
       case "read":

@@ -34,13 +34,14 @@ import type { LegioDescriptor, LegioType } from "./agora/types";
 import { SessionStore } from "./memory/session-store";
 import { acquireSharedWriterLock, type SharedWriterLock } from "./conversation/writer-lock";
 import { detectReboot } from "./session/boot-id";
-import { buildSessionEndHandler, lightNapFromTurns } from "./session/cross-session-memory";
+import { buildSessionEndHandler, lightNapFromTurns, type SessionEndResult } from "./session/cross-session-memory";
 import { MemoryHealthRegistry } from "./memory/health-registry";
 import { drainBackgroundWrites, trackBackgroundWrite } from "./session/background-writes";
 import { beginShutdown, isShuttingDown, onShutdown, stopIndependently } from "./session/shutdown";
 import { runEmbeddingBackfill } from "./memory/embedding-backfill-job";
 import type { ReflectionScheduler } from "./continuity/reflection-engine";
 import { PULSE_ANIMA_HEALTH_FIELD, pulseAnimaHealthField } from "./continuity/pulse-readiness";
+import { startSharedKnowledgeRefreshJob } from "./shared-knowledge/composition";
 
 let reflectionScheduler: ReflectionScheduler | null = null;
 /** Set true only when `ReflectionScheduler.start()` installed the Pulse
@@ -727,6 +728,9 @@ async function dispatchRequest(req: Request): Promise<Response> {
       if (!reflectionScheduler) {
         return json({ error: "reflection scheduler not initialized" }, 500);
       }
+      if (!reflectionScheduler.castleDecisionsEnabled()) {
+        return json({ error: "castle decisions are off (set ANIMA_CASTLE_DECISIONS=on to turn them on)" }, 409);
+      }
       const ok = reflectionScheduler.knock(agent, intent);
       if (!ok) {
         return json({ error: `agent not registered: ${agent}` }, 404);
@@ -880,7 +884,7 @@ function createDefaultAgoraClient(): AgoraClient {
 
 // Set where the session-end handler is built (a different function than the DeepDream cron);
 // the cron reads it when it fires.
-let postDreamSessionEnd: ((sessionId: string, agentName: string, sourceStore?: SessionStore) => Promise<void>) | undefined;
+let postDreamSessionEnd: ((sessionId: string, agentName: string, sourceStore?: SessionStore) => Promise<SessionEndResult | void>) | undefined;
 
 export async function startServer(gateway?: TelegramGateway, agoraClient?: AgoraClient): Promise<ReturnType<typeof Bun.serve>> {
   if (gateway) telegramGateway = gateway;
@@ -982,6 +986,26 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
     }
   }, 5 * 60 * 1000);
 
+  // Shared knowledge: the index is refreshed on its own interval, never by a
+  // request. The first tick is immediate, so a fresh install bootstraps the
+  // index without waiting a period; a query or a prompt only ever reads it.
+  let sharedKnowledgeJob: { stop(): void } | undefined;
+  try {
+    sharedKnowledgeJob = startSharedKnowledgeRefreshJob({
+      onResult: (result) => log("info", "shared knowledge index refreshed", {
+        indexed: result.indexed,
+        updated: result.updated,
+        removed: result.removed,
+        unchanged: result.unchanged,
+      }),
+    });
+    process.once("SIGTERM", () => sharedKnowledgeJob?.stop());
+    process.once("SIGINT", () => sharedKnowledgeJob?.stop());
+  } catch (err) {
+    // A host with no shared directory (or no writable index) keeps serving.
+    log("warn", "shared knowledge refresh job not started", { error: String(err) });
+  }
+
   // Reflection Engine: start autonomous tick loops for enabled agents
   reflectionScheduler = null;
   pulseAnimaScheduled = false;
@@ -1004,6 +1028,8 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
     reflectionScheduler = new ReflectionScheduler();
     reflectionScheduler.start(reflectionAgents, AgentSession, roomsDir(), {
       activationMode, activationLayer, budget,
+      // Periodic Castle turns are off unless asked for: what they produced did not justify the model calls.
+      castleDecisions: Bun.env.ANIMA_CASTLE_DECISIONS === "on",
       sendMessage: (fromAgent, targetAgent, content) => reflectionSend?.(fromAgent, targetAgent, content) ?? Promise.resolve(),
     });
     // start() installs the pulse-anima dispatcher and its interval timer
@@ -1065,19 +1091,28 @@ if (import.meta.main) {
     const activationMode = processActivationMode();
     if (isReboot) log("info", "system reboot detected", { bootId: currentBootId });
 
-    // Build session-end handler for cross-session memory persistence
-    const sessionEndHandler = async (sessionId: string, agentName: string, sourceStore?: SessionStore): Promise<void> => {
+    // Build session-end handler for cross-session memory persistence.
+    // Returns the end handler's outcome so a caller that decides whether to end the session (the
+    // idle reset) can keep it open when the summary is not durable yet (#631 review). A thrown
+    // summary write reaches the caller too, for the same reason. Callers that end the session
+    // regardless — `/new`, an agent switch, the channel gateways — use `voidSessionEndHandler`,
+    // which logs a failure and swallows it exactly as before.
+    const sessionEndHandler = async (sessionId: string, agentName: string, sourceStore?: SessionStore): Promise<SessionEndResult | undefined> => {
+      const memoryStore = MemoryHealthRegistry.getInstance().get(agentName);
+      if (!memoryStore) {
+        log("info", "onEnd: no memory store for agent", { agent: agentName });
+        return undefined;
+      }
+      const roomDir = join(roomsDir(), agentName);
+      const provider = await resolveAgentProvider(roomDir);
+      const handler = buildSessionEndHandler(memoryStore, provider, sourceStore ?? resolveSessionStore(sessionId, [sessionStore, getTownSessionStore()]) ?? sessionStore, undefined, roomDir);
+      return await handler(sessionId, agentName);
+    };
+    const voidSessionEndHandler = async (sessionId: string, agentName: string, sourceStore?: SessionStore): Promise<void> => {
       try {
-        const memoryStore = MemoryHealthRegistry.getInstance().get(agentName);
-        if (!memoryStore) {
-          log("info", "onEnd: no memory store for agent", { agent: agentName });
-          return;
-        }
-        const roomDir = join(roomsDir(), agentName);
-        const provider = await resolveAgentProvider(roomDir);
-        const handler = buildSessionEndHandler(memoryStore, provider, sourceStore ?? resolveSessionStore(sessionId, [sessionStore, getTownSessionStore()]) ?? sessionStore, undefined, roomDir);
-        await handler(sessionId, agentName);
+        await sessionEndHandler(sessionId, agentName, sourceStore);
       } catch (err) {
+        // A caller that ends the session regardless has no way to retry the summary; log it.
         log("error", "onEnd handler failed", { agent: agentName, error: String(err) });
       }
     };
@@ -1131,7 +1166,10 @@ if (import.meta.main) {
       try {
         if (!(await fireDailyIfDue(townSendHomeMarkerPath, 22))) return;
         const { agents: colonyAgents } = await loadColonyData();
-        const sent = closeOpenSessions({
+        // The end handler's outcome decides whether the session may end: passing a swallowing
+        // wrapper here would let the reset close a session whose summary never became durable
+        // (#631 review), so hand it the real handler and await the result.
+        const sent = await closeOpenSessions({
           store: getTownSessionStore(),
           agents: colonyAgents.map((a) => a.name),
           channel: "ui",
@@ -1139,6 +1177,9 @@ if (import.meta.main) {
         });
         for (const f of sent.failed) {
           log("error", "town send-agents-home failed for agent", { agent: f.agent, error: f.error });
+        }
+        if (sent.keptOpen.length > 0) {
+          log("error", "send-agents-home kept sessions open: unfinished summary or a turn landed mid-summary", { agents: sent.keptOpen });
         }
         if (sent.endHandlerMissing) log("error", "send-agents-home closed sessions without an end handler (no summary written)", {});
         // The sessions are marked ended before their summary/beam is written;
@@ -1188,7 +1229,7 @@ if (import.meta.main) {
 
     const threadDbPath = join(process.env.ANIMA_STATE_DIR ?? join(process.cwd(), "state"), "threads.db");
     const threadStore = new PersistentThreadStore(new Database(threadDbPath));
-    const gateway = createGatewayFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: sessionEndHandler });
+    const gateway = createGatewayFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: voidSessionEndHandler });
     const mainServer = startServer(gateway ?? undefined);
     onShutdown(async () => {
       // Refuse new HTTP work once admission is closed, then let in-flight
@@ -1203,7 +1244,7 @@ if (import.meta.main) {
     }
 
     // Start per-agent gateways (ANIMA_TELEGRAM_BOT_TOKEN_<AGENT> env vars)
-    const agentGateways = createMultiAgentGatewaysFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: sessionEndHandler });
+    const agentGateways = createMultiAgentGatewaysFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: voidSessionEndHandler });
     for (const agentGateway of agentGateways) {
       await agentGateway.start();
     }
@@ -1253,7 +1294,7 @@ if (import.meta.main) {
             roomsDir: roomsDir(),
             sessionStore,
             threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore,
-            onEnd: sessionEndHandler,
+            onEnd: voidSessionEndHandler,
           }));
         }
         const meshActivation = activationMode === "gate" || activationMode === "enforce"

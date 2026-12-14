@@ -9,6 +9,9 @@ export const HIGH_PRIORITY_LABEL = "orca:high-priority";
 /** Mesh job priority of a labelled item; the queue claims higher values first (start-work -10, review 0). */
 export const HIGH_PRIORITY = 100;
 
+/** A reviewer's own change request comes back before any new pull request, labelled or not. */
+export const REVIEW_CR_PRIORITY = 200;
+
 /**
  * Mesh job priority of a pinned revise job row created by the updated producer: strictly above HIGH_PRIORITY so a
  * backlog of high-priority start-work issues does not delay an author's open pull request revision on the gateway queue.

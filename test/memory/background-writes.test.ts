@@ -57,14 +57,14 @@ describe("SessionManager tracks its session-end writes", () => {
   });
 });
 
-describe("closeOpenSessions exposes the pending end writes", () => {
-  test("the result's drain promise covers every serial end handler", async () => {
+describe("closeOpenSessions reports its end writes as settled", () => {
+  test("the result reports every serial end handler finished", async () => {
     const store = makeStore();
     store.createSession("bruno", "ui");
     store.createSession("eli", "ui");
 
     const done: string[] = [];
-    const result = closeOpenSessions({
+    const result = await closeOpenSessions({
       store,
       agents: ["bruno", "eli"],
       channel: "ui",
@@ -74,8 +74,7 @@ describe("closeOpenSessions exposes the pending end writes", () => {
       },
     });
 
-    expect(result.drained).toBeDefined();
-    await result.drained;
+    expect(result.drained).toBe(true);
     expect(done.sort()).toEqual(["bruno", "eli"]);
   });
 });
