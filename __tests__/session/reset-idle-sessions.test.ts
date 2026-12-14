@@ -532,6 +532,75 @@ describe("resetIdleSessions", () => {
     store.close();
   });
 
+  test("a shared ambient participant reporting incomplete keeps the shared session open for a later retry", async () => {
+    const store = makeStore();
+    const conv = store.createSharedConversation({
+      kind: "ambient",
+      placeId: "plaza",
+      visibility: "colony",
+      readerIds: ["bruno", "eli"],
+    });
+    store.appendSharedUtterance({
+      conversationId: conv.sessionId,
+      speakerId: "bruno",
+      role: "assistant",
+      content: "shared turn",
+      utteranceKey: "utt-incomplete-1",
+      requestId: "req-incomplete-1",
+      source: "ui",
+    });
+
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno", "eli"],
+      now: LATER,
+      // eli's summary is still owned by a live peer; bruno's is complete.
+      onEnd: async (_id, agent) => (agent === "eli" ? "incomplete" : undefined),
+    });
+
+    // Closing the conversation here would drop eli's summary for good (#631 review).
+    expect(result.reset).toEqual([]);
+    expect(result.skipped).toContainEqual({ agent: "bruno", sessionId: conv.sessionId });
+    expect(store.getSession(conv.sessionId)?.ended).toBeNull();
+    expect(store.getSharedConversation(conv.sessionId)?.closedAt).toBeNull();
+    store.close();
+  });
+
+  test("a shared ambient participant whose end handler fails keeps the shared session open", async () => {
+    const store = makeStore();
+    const conv = store.createSharedConversation({
+      kind: "ambient",
+      placeId: "plaza",
+      visibility: "colony",
+      readerIds: ["bruno", "eli"],
+    });
+    store.appendSharedUtterance({
+      conversationId: conv.sessionId,
+      speakerId: "bruno",
+      role: "assistant",
+      content: "shared turn",
+      utteranceKey: "utt-throw-1",
+      requestId: "req-throw-1",
+      source: "ui",
+    });
+
+    const result = await resetIdleSessions({
+      store,
+      agents: ["bruno", "eli"],
+      now: LATER,
+      onEnd: async (_id, agent) => {
+        if (agent === "eli") throw new Error("summary write failed");
+      },
+    });
+
+    expect(result.reset).toEqual([]);
+    expect(result.failed.map((entry) => entry.agent)).toEqual(["eli"]);
+    expect(result.skipped).toContainEqual({ agent: "bruno", sessionId: conv.sessionId });
+    expect(store.getSession(conv.sessionId)?.ended).toBeNull();
+    expect(store.getSharedConversation(conv.sessionId)?.closedAt).toBeNull();
+    store.close();
+  });
+
   test("shared ambient reset enforces participant opt-out and per-participant idle thresholds", async () => {
     const store = makeStore();
     const optedOut = store.createSharedConversation({

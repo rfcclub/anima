@@ -301,17 +301,37 @@ export async function resetIdleSessions(options: ResetIdleSessionsOptions): Prom
         continue;
       }
       if (onEnd) {
+        // Same contract as the private path above: `"incomplete"` means a live peer still owns a
+        // participant's summary/beam work and a throw means a write failed. Either way the
+        // continuity effects are not durable yet, so closing the shared conversation now would
+        // drop that participant's summary for good. Keep it open and let the next pass retry
+        // (#631 review).
+        let effectsPending = false;
         for (const participant of participants) {
+          let outcome: SessionEndResult | undefined;
           try {
-            await onEnd(session.id, participant, currentStore);
+            outcome = (await onEnd(session.id, participant, currentStore)) as SessionEndResult | undefined;
           } catch (err) {
-            // The summary failed for this participant, but the stale context is still dropped.
-            log("error", "session end handler failed; ending the session anyway", {
+            effectsPending = true;
+            log("error", "session end handler failed; keeping the shared session open", {
               agent: participant,
               sessionId: session.id,
               error: errorMessage(err),
             });
+            result.failed.push({ agent: participant, error: errorMessage(err) });
+            continue;
           }
+          if (outcome === "incomplete") {
+            effectsPending = true;
+            log("warn", "session summary still unfinished; keeping the shared session open", {
+              agent: participant,
+              sessionId: session.id,
+            });
+          }
+        }
+        if (effectsPending) {
+          result.skipped.push({ agent: primaryAgent, sessionId: session.id });
+          continue;
         }
       }
       if (!currentStore.closeSharedConversationIfUnchanged(session.id, lastTurnId, foregroundVersion)) {
