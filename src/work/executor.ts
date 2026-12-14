@@ -23,6 +23,7 @@ import { assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 import type { SessionExecutor, SessionResult, StopCause } from "./consumer";
 import { probeSandbox, probeWorkUnixSockets } from "./sandbox";
 import { createWorkTools } from "./tools";
+import { execConfigFromEnv, type ExecConfig } from "../codemode/exec";
 import type { WorkPluginsConfig } from "../plugins/runner";
 import type { FoveaConfig } from "./fovea";
 import { isDirty, prepareWorkspace, WorkspacePreparationStopped, type Workspace } from "./workspace";
@@ -79,6 +80,11 @@ export interface ExecutorDeps {
   plugins?: WorkPluginsConfig;
   /** Optional opt-in read-only code_map tool via configured fovea binary (rfcclub/anima#278). Off by default. */
   codeMap?: FoveaConfig;
+  /**
+   * Optional opt-in `exec` tool (rfcclub/anima#273): one TypeScript script that calls the work tools as typed async
+   * functions. Off by default; an absent value falls back to `ANIMA_WORK_EXEC` in the parent environment.
+   */
+  exec?: ExecConfig;
   /**
    * The configured fallback provider, built only when a tool fault makes the next session run on it (rfcclub/anima#883).
    * Absent: a tool fault blocks the work, as before.
@@ -281,11 +287,13 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         }
       }
 
+      const exec = deps.exec ?? execConfigFromEnv(deps.parentEnv ?? process.env);
       const workTools = (deps.createTools ?? createWorkTools)({
         root: ws.root, tree: ws.tree, tmp: ws.tmp, home: ws.home, denyReadRoots: deps.denyReadRoots ?? [],
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
         ...(deps.plugins ? { plugins: deps.plugins } : {}),
         ...(deps.codeMap ? { codeMap: deps.codeMap } : {}),
+        ...(exec ? { exec } : {}),
       });
       const rawTools: RepairableHostTools = deps.publish
         ? {
@@ -390,6 +398,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
             allowedTools: [
               "bash", "read", "write", "edit", "publish",
               ...(deps.codeMap?.enabled ? ["code_map"] : []),
+              ...(exec?.enabled ? ["exec"] : []),
               ...(initialPhase === "walker" ? ["record_plan"] : []),
             ],
           },

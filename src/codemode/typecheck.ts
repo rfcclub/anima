@@ -1,0 +1,153 @@
+/**
+ * The TypeScript kernel of the `exec` tool (rfcclub/anima#273): a model-written script is type-checked before the
+ * guest runs, so a type error is reported while nothing has happened yet.
+ *
+ * The script is checked as the body of one async function, because that is exactly how the guest runs it: top-level
+ * await and a final `return` are legal, and the value they return is the script's result. The declared surface is
+ * generated from the tools the host grants for this session, so a call to a tool that was not granted (or a wrong
+ * argument type) is a type error, not a runtime failure after a side effect.
+ *
+ * The guest itself parses plain JavaScript, so the declarations exist only in the checked text and are erased before
+ * the run. Both wrappers put the same body at a known line, which is what maps a diagnostic back to the script.
+ */
+
+import ts from "typescript";
+
+/** What one inner tool call gives the script: a structured value, not only text. */
+export const TOOL_RESULT_DECLARATION = "type ToolResult = { ok: boolean; text: string };\n";
+
+/**
+ * The one ambient name the script may use. The guest interpreter provides `console` and the host returns its output
+ * with the result, so it is how a script leaves a note for the model that survives a timeout or a thrown error. It is
+ * declared here because the checked text has no DOM or Node libs: an undeclared name would be a type error.
+ */
+export const CONSOLE_DECLARATION =
+  "declare const console: { log(...args: unknown[]): void; info(...args: unknown[]): void; warn(...args: unknown[]): void; error(...args: unknown[]): void };\n";
+
+/** A granted tool: its name and the TypeScript signature the script sees. */
+export interface GrantedToolSignature {
+  name: string;
+  /** One line the model reads when it asks which tools exist. */
+  description: string;
+  /** The parameter list as TypeScript source, for example `{ path: string; offset?: number }`. */
+  parameters: string;
+  /** The value the call resolves to, as TypeScript source. Defaults to `ToolResult`. */
+  returns?: string;
+}
+
+/** The `tools` declaration for the granted signatures: one callable property per granted tool. */
+export function buildDeclarations(tools: readonly GrantedToolSignature[]): string {
+  const members = tools
+    .map((tool) => `  /** ${tool.description.replace(/\*\//g, "*\\/").replace(/\s+/g, " ")} */\n  ${tool.name}(args: ${tool.parameters}): Promise<${tool.returns ?? "ToolResult"}>;`)
+    .join("\n");
+  return `${TOOL_RESULT_DECLARATION}${CONSOLE_DECLARATION}declare const tools: {\n${members}\n};`;
+}
+
+/** The function header the script body is wrapped in, shared by the checked text and the run text. */
+const FUNCTION_HEADER = "async function __anima_exec__() {";
+
+/**
+ * The program the guest runs: plain JavaScript, no declarations, ending with a top-level `return` (which psychoscript
+ * treats as the program's value). The body starts on line 2.
+ */
+export function guestSource(script: string): string {
+  return `${FUNCTION_HEADER}\n${script}\n}\nreturn await __anima_exec__();\n`;
+}
+
+/** The line the script's first line occupies in the guest program. */
+export const GUEST_BODY_START_LINE = 2;
+
+const CHECKED_FILE = "/__anima_exec__.ts";
+
+/**
+ * The text the checker reads: a module (so `export {}` makes the file a module and no top-level `return` is
+ * involved), the granted declarations, then the same function wrapper. The body's first line is reported by
+ * `checkedBodyStartLine`.
+ */
+export function checkedSource(script: string, tools: readonly GrantedToolSignature[]): string {
+  return `export {};\n${buildDeclarations(tools)}\n${FUNCTION_HEADER}\n${script}\n}\n`;
+}
+
+/** The line the script's first line occupies in the checked text, which depends on how many tools are granted. */
+export function checkedBodyStartLine(tools: readonly GrantedToolSignature[]): number {
+  const declarations = buildDeclarations(tools);
+  // `export {};` is line 1, the declarations take one line each from line 2, the function header follows them.
+  return declarations.split("\n").length + 3;
+}
+
+export interface TypeCheckError {
+  /** 1-based line in the script the model wrote (not in the wrapped body). */
+  line: number;
+  column: number;
+  message: string;
+  code: number;
+}
+
+export interface TypeCheckResult {
+  ok: boolean;
+  errors: TypeCheckError[];
+}
+
+/** A compiler host over the one in-memory file; the TypeScript libs come from the installed package. */
+function createHost(files: Map<string, string>, options: ts.CompilerOptions): ts.CompilerHost {
+  const base = ts.createCompilerHost(options, true);
+  const readFile = (fileName: string): string | undefined => files.get(fileName) ?? ts.sys.readFile(fileName);
+  return {
+    ...base,
+    fileExists: (fileName) => files.has(fileName) || ts.sys.fileExists(fileName),
+    readFile,
+    getSourceFile: (fileName, languageVersion) => {
+      const text = readFile(fileName);
+      return text === undefined ? undefined : ts.createSourceFile(fileName, text, languageVersion, true);
+    },
+    getDefaultLibFileName: () => "lib.es2023.d.ts",
+    writeFile: () => {},
+    getCurrentDirectory: () => "/",
+  };
+}
+
+/**
+ * Check the script against the granted tools and report only diagnostics that belong to the script. No tool is
+ * called and nothing is spawned here: a type error is reported before any side effect.
+ */
+export function typeCheckScript(script: string, tools: readonly GrantedToolSignature[]): TypeCheckResult {
+  const options: ts.CompilerOptions = {
+    target: ts.ScriptTarget.ES2023,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    strict: true,
+    noEmit: true,
+    skipLibCheck: true,
+    // The script has no imports and reaches nothing but `tools`; ambient `@types` packages would only add noise.
+    types: [],
+    lib: ["lib.es2023.d.ts"],
+  };
+  const files = new Map<string, string>([[CHECKED_FILE, checkedSource(script, tools)]]);
+  const program = ts.createProgram({ rootNames: [CHECKED_FILE], options, host: createHost(files, options) });
+  const source = program.getSourceFile(CHECKED_FILE);
+  if (!source) return { ok: false, errors: [{ line: 1, column: 1, message: "the checker could not read the script", code: 0 }] };
+  const bodyStart = checkedBodyStartLine(tools);
+  const diagnostics = [...program.getSyntacticDiagnostics(source), ...program.getSemanticDiagnostics(source)]
+    .filter((diagnostic) => diagnostic.file?.fileName === CHECKED_FILE);
+  const errors = diagnostics.map((diagnostic) => {
+    const position = diagnostic.start !== undefined
+      ? source.getLineAndCharacterOfPosition(diagnostic.start)
+      : { line: 0, character: 0 };
+    return {
+      // A diagnostic inside the wrapper (never the case for a script-owned error) is reported at line 1.
+      line: Math.max(1, position.line + 1 - (bodyStart - 1)),
+      column: position.character + 1,
+      message: ts.flattenDiagnosticMessageText(diagnostic.messageText, " "),
+      code: diagnostic.code,
+    };
+  });
+  return { ok: errors.length === 0, errors };
+}
+
+/** The model-facing text for a failed check, short enough for one tool result. */
+export function formatTypeErrors(errors: readonly TypeCheckError[]): string {
+  return errors
+    .slice(0, 20)
+    .map((error) => `line ${error.line}:${error.column}: ${error.message} (TS${error.code})`)
+    .join("\n");
+}
