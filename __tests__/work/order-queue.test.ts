@@ -381,3 +381,39 @@ describe("WorkOrderQueue (#917)", () => {
     expect(cliStats.maxHandoffDepth).toBe(1);
   });
 });
+
+describe("claims left by an earlier lane process", () => {
+  const claimedBy = (agent: string, issue: number, source?: string) => {
+    queue.enqueue({ kind: "implement", repo: "org/repo", issue, assignee: agent });
+    return queue.pullAndClaim(agent, "work", source)!;
+  };
+
+  test("goes back to open with the same assignee and no reclaim counted", () => {
+    const left = claimedBy("finn", 70, "lane:earlier");
+    clock += 120_000;
+
+    expect(queue.releaseOrphanedLaneClaims("lane:now", 90_000)).toBe(1);
+    const after = queue.get(left.orderId)!;
+    expect([after.state, after.assignee, after.claimedAt, after.claimReclaims]).toEqual(["open", "finn", null, 0]);
+  });
+
+  test("leaves this process's claims, hand claims and claims still being renewed", () => {
+    const own = claimedBy("a", 71, "lane:now");
+    const hand = claimedBy("b", 72);
+    const stale = claimedBy("c", 73, "lane:other");
+    clock += 120_000;
+    queue.renewClaim(stale.orderId, "c");
+
+    expect(queue.releaseOrphanedLaneClaims("lane:now", 90_000)).toBe(0);
+    for (const order of [own, hand, stale]) expect(queue.get(order.orderId)!.state).toBe("claimed");
+  });
+
+  test("an order taken by hand after a lane held it is a hand claim", () => {
+    const left = claimedBy("finn", 74, "lane:earlier");
+    queue.releaseStaleClaim(left.orderId);
+    expect(queue.claim(left.orderId, "finn").ok).toBe(true);
+    clock += 120_000;
+
+    expect(queue.releaseOrphanedLaneClaims("lane:now", 90_000)).toBe(0);
+  });
+});

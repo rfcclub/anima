@@ -56,6 +56,8 @@ export interface RunNextWorkOrderDeps {
   agent: string;
   /** The lane this worker serves (#935). Defaults to `work`: a work worker is never handed a review order. */
   lane?: WorkOrderLane;
+  /** Marks the claim as this lane process's, so a later process can tell it from a claim taken by hand. */
+  claimSource?: string;
   queue: WorkOrderQueue;
   workRootBase: string;
   resolveRepoSource: (repo: string) => string;
@@ -154,7 +156,7 @@ function runOrderCleanup(
  * Unfinished attempts never resume in place: they become fresh child orders carrying a handoff note.
  */
 export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextWorkOrderResult> {
-  const order = deps.queue.pullAndClaim(deps.agent, deps.lane ?? "work");
+  const order = deps.queue.pullAndClaim(deps.agent, deps.lane ?? "work", deps.claimSource);
   if (!order) return { status: "empty" };
 
   let workspace: OrderWorkspace | null = null;
