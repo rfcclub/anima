@@ -192,6 +192,72 @@ describe("chooseReviewers", () => {
   });
 });
 
+/**
+ * rfcclub/anima#823: a pool reviewer holding the configured number of open reviews is refused, and a pull request
+ * already worked by the configured number of pool reviewers offers no further slot to the pool. Reviewers outside
+ * the pool are neither counted nor refused, and with no caps set nothing changes.
+ */
+describe("review load caps", () => {
+  const base = {
+    reviewers,
+    slots: 2,
+    authorMeshIds: ["finn@anima"],
+    authorActor: "finn-gotako[bot]",
+    standingChangeLogins: [] as string[],
+    busy: [] as string[],
+    random: () => 0.5,
+  };
+
+  test("a reviewer holding the cap of open reviews is refused, with a reason naming the limit", () => {
+    for (let seed = 1; seed <= 20; seed++) {
+      const choice = chooseReviewers({
+        ...base,
+        loadCap: 2,
+        reviewerLoad: { "rev1@anima": 2, "rev2@anima": 1 },
+        slots: 10,
+        random: seeded(seed),
+      });
+      const chosen = choice.chosen.map((c) => c.meshId);
+      expect(chosen).not.toContain("rev1@anima");
+      expect(chosen).toContain("rev2@anima");
+      const refused = choice.skipped.find((s) => s.meshId === "rev1@anima")!;
+      expect(refused.level).toBe(3);
+      expect(refused.reason).toContain("2 open reviews held");
+    }
+  });
+
+  test("without a load cap the same load is ignored", () => {
+    const choice = chooseReviewers({ ...base, reviewerLoad: { "rev1@anima": 9 }, slots: 10 });
+    expect(choice.chosen.map((c) => c.meshId)).toContain("rev1@anima");
+  });
+
+  test("a pull request already worked by the cap of pool reviewers offers nothing to the pool", () => {
+    for (let seed = 1; seed <= 20; seed++) {
+      const choice = chooseReviewers({ ...base, perPullRequestCap: 2, poolReviewersOnHead: 2, random: seeded(seed) });
+      expect(choice.chosen).toEqual([]);
+      expect(choice.skipped.every((s) => s.level === 3)).toBe(true);
+      expect(choice.skipped.every((s) => s.reason.includes("2 pool reviewers on this head"))).toBe(true);
+    }
+  });
+
+  test("an out-of-pool reviewer is still chosen when the pull request cap is reached, and never counted", () => {
+    const outside = { agent: "cloud", meshId: "cloud@anima", login: "cloud-review[bot]", pool: false as const };
+    for (let seed = 1; seed <= 20; seed++) {
+      const choice = chooseReviewers({
+        ...base,
+        reviewers: [...reviewers, outside],
+        perPullRequestCap: 2,
+        poolReviewersOnHead: 2,
+        loadCap: 1,
+        reviewerLoad: { "cloud@anima": 5 },
+        slots: 10,
+        random: seeded(seed),
+      });
+      expect(choice.chosen.map((c) => c.meshId)).toEqual(["cloud@anima"]);
+    }
+  });
+});
+
 class FakeGitHub implements WorkGitHub {
   current: PullRequestInfo = request();
   reviewList: ReviewInfo[] = [];
@@ -567,5 +633,111 @@ describe("the review job's eligible list", () => {
     expect(replacement.input.eligible).toHaveLength(2);
     expect(replacement.input.eligible).not.toContain(chosen[0]);
     expect(replacement.input.eligible).not.toContain(chosen[1]);
+  });
+
+  /**
+   * rfcclub/anima#823: a reviewer holding the cap of open reviews is refused a new job, one log line names the
+   * limit, and closing one of the held pull requests makes it eligible again on the next poll.
+   */
+  test("a reviewer at the open-review cap is refused, logged, and eligible again once a pull request closes", async () => {
+    const held = "rev1@anima";
+    // Two other open works, each with a review job handed to rev1.
+    for (const n of [20, 21]) {
+      const other = store.createWork({ repo: "rfcclub/anima", issue: n, approvedDigest: String(n).padStart(3, "0").repeat(4), config: loadWorkConfig({}) }).work.workId;
+      store.recordPullRequest(other, { number: n, head: head(n), url: `https://github.com/rfcclub/anima/pull/${n}` });
+      store.setState(other, "in-review");
+      store.recordRereviewJob({ jobId: `held-${n}`, repo: "rfcclub/anima", number: n, head: head(n) });
+      store.appendEvent(other, "review-assignment", {
+        head: head(n), number: n, jobId: `held-${n}`,
+        chosen: [{ meshId: held, level: 2, reason: "free and not the author" }], skipped: [],
+      });
+    }
+    const lines: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+    const log = (_level: "info" | "error", message: string, fields?: Record<string, unknown>) => lines.push({ message, fields });
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const capped: ReconcilerConfig = { ...config, reviewerLoadCap: 2 };
+    const reconciler = new Reconciler({ store, github, mesh, config: capped, now: () => clock, log, random: seeded(11) });
+
+    github.current = request({ headSha: head(1) });
+    await reconciler.tick();
+    const refused = lines.filter((line) => line.message === "review claim refused by a load limit");
+    expect(refused).toHaveLength(1);
+    expect(refused[0]!.fields).toMatchObject({ reviewer: held, limit: "limit: 2 open reviews held" });
+    expect(mesh.reviewJobs().at(-1)!.input.eligible).not.toContain(held);
+
+    // One held pull request closes: its work is accepted and its job finished, so rev1 holds one review only.
+    const closed = store.listWorks().find((w) => w.issue === 20)!;
+    store.setState(closed.workId, "accepted");
+    store.finishRereviewJob("held-20");
+    clock += 61_000;
+    github.current = request({ headSha: head(2) });
+    await reconciler.tick();
+    expect(mesh.reviewJobs().at(-1)!.input.eligible).toContain(held);
+  });
+
+  /**
+   * rfcclub/anima#823 review: the pull request being chosen for is not part of a reviewer's load, so rereviewing
+   * its new head does not count as taking a third pull request.
+   */
+  test("a reviewer already on this pull request plus one other is still eligible for this pull request's new head", async () => {
+    const held = "rev1@anima";
+    const assign = (workId: string, number: number, headSha: string) => store.appendEvent(workId, "review-assignment", {
+      head: headSha, number, jobId: `job-${number}`,
+      chosen: [{ meshId: held, level: 2, reason: "free and not the author" }], skipped: [],
+    });
+    // This work is already reviewed by rev1 on an earlier head...
+    assign(workId, 12, HEAD0);
+    // ...and rev1 holds one other open pull request.
+    const other = store.createWork({ repo: "rfcclub/anima", issue: 20, approvedDigest: "020020020020", config: loadWorkConfig({}) }).work.workId;
+    store.recordPullRequest(other, { number: 20, head: head(20), url: "https://github.com/rfcclub/anima/pull/20" });
+    store.setState(other, "in-review");
+    assign(other, 20, head(20));
+
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    const capped: ReconcilerConfig = { ...config, reviewerLoadCap: 2 };
+    const reconciler = new Reconciler({ store, github, mesh, config: capped, now: () => clock, random: seeded(11) });
+    github.current = request({ headSha: head(3) });
+    await reconciler.tick();
+    const reason = () => {
+      const detail = store.listEvents(workId).filter((e) => e.kind === "review-assignment").at(-1)!.detail as {
+        chosen: Array<{ meshId: string }>; skipped: Array<{ meshId: string; reason: string }>;
+      };
+      if (detail.chosen.some((c) => c.meshId === held)) return "chosen";
+      return detail.skipped.find((s) => s.meshId === held)?.reason ?? "missing";
+    };
+    // This pull request does not count against rev1, so the cap never refuses them for its new head.
+    expect(reason().startsWith("limit:")).toBe(false);
+
+    // A second other pull request takes rev1 to two distinct open pull requests: now refused.
+    const third = store.createWork({ repo: "rfcclub/anima", issue: 21, approvedDigest: "021021021021", config: loadWorkConfig({}) }).work.workId;
+    store.recordPullRequest(third, { number: 21, head: head(21), url: "https://github.com/rfcclub/anima/pull/21" });
+    store.setState(third, "in-review");
+    assign(third, 21, head(21));
+    clock += 61_000;
+    github.current = request({ headSha: head(4) });
+    await reconciler.tick();
+    expect(reason()).toBe("limit: 2 open reviews held");
+  });
+
+  test("one pool reviewer with both a review and a live job on the head counts once against the per-pull-request cap", async () => {
+    // rev4 reviewed this head and is also assigned to the live job for it: still one distinct pool reviewer.
+    store.recordRereviewJob({ jobId: "live-1", repo: "rfcclub/anima", number: 12, head: head(1) });
+    store.appendEvent(workId, "review-assignment", {
+      head: head(1), number: 12, jobId: "live-1",
+      chosen: [{ meshId: "rev4@anima", level: 1, reason: "holds a standing change request on this head" }], skipped: [],
+    });
+    const github = new FakeGitHub();
+    const mesh = new FakeMesh();
+    github.reviewList = [review({ commitId: head(1), authorLogin: "rev4-gotako[bot]" })];
+    const capped: ReconcilerConfig = { ...config, reviewersPerPullRequestCap: 2 };
+    const reconciler = new Reconciler({ store, github, mesh, config: capped, now: () => clock, random: seeded(11) });
+
+    github.current = request({ headSha: head(1) });
+    await reconciler.tick();
+    // Two distinct pool reviewers are allowed on the head: rev4 counts once, so the job is not refused whole.
+    expect(mesh.reviewJobs().at(-1)!.input.eligible).toHaveLength(2);
+    expect(mesh.reviewJobs().at(-1)!.input.eligible[0]).toBe("rev4@anima");
   });
 });

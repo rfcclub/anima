@@ -39,6 +39,7 @@ A value that starts with `-` is not taken as a flag value.
 | [`beam`](#beam) | Write a beam into an agent's dream staging |
 | [`cartridge`](#cartridge) | List, validate or expand cartridges |
 | [`/cartridge`](#cartridge-slash) | Show one cartridge, or list them |
+| [`work`](#work) | Recover a blocked work, or list and decide agent budgets |
 | [`seed`](#seed) | Seed a room from a substrate directory |
 | [`rotate-abel-token`](#rotate-abel-token) | Generate a new 2B bearer token |
 | [`restart`](#restart) | Stop the dev server and restart the production service |
@@ -183,6 +184,35 @@ anima /cartridge off
 ```
 
 The older single-cartridge viewer. `list` prints `[scope] category/name`. `<name>` prints the cartridge's metadata and content. `off` and `none` only print a message.
+
+### work {#work}
+
+```bash
+anima work recover <workId> --base "<full SHA>" [--caps key=value ...] [--quarantine <path> ...]
+anima work budget list [--agent <agent>]
+```
+
+`recover` re-arms one blocked work after the recovery tree checks; `--caps` rebuilds the bounds a work still holds
+(`sessionWallMs`, `maxIterationsPerSession`, `maxStalledRounds`). A per-work session count or total time is no longer a
+cap (anima#776): budget is granted to an agent, so `--caps maxSessions=...` is accepted for an older config and dropped.
+
+`budget list` prints remaining spendable time, held time, open requests and works waiting for a grant.
+Temporary holds do not by themselves put a work on the waiting-for-budget list.
+
+Manual decisions do not write through the local CLI. In the work block of the Mesh jobs config, set
+`budgetOwnerMeshId` and/or `budgetOrchestratorMeshId` to the exact enrolled Mesh installations authorized to decide.
+Use distinct installations outside this ANIMA host's agent sidecars; keep the owner's enrollment under the
+operator's control. An unset role grants nobody permission. From one of those installations, send a **new**
+Mesh message to the work enqueuer's inbox (not a forwarded reply):
+
+```text
+/work-budget grant <requestId> [milliseconds]
+/work-budget refuse <requestId> [reason]
+```
+
+The gateway-stamped sender is recorded as the decision maker. An orchestrator cannot exceed its configured
+allowance; only the configured owner can grant beyond it. Neither identity can decide its own request.
+A refusal leaves the work waiting rather than blocking it permanently. Re-delivery cannot apply a second grant.
 
 ### seed
 

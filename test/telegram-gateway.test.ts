@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { readFileSync } from "node:fs";
 import { TelegramGateway } from "../src/channels/telegram-gateway";
 
 function makeGateway() {
@@ -75,4 +76,20 @@ test("handleWebhook returns 200 for text message", async () => {
   });
   const resp = await gw.handleWebhook(req);
   expect(resp.status).toBe(200);
+});
+
+test("validateSecret compares in constant time and rejects a secret of a different length", () => {
+  const gw = makeGateway();
+  const req = (token: string) =>
+    new Request("http://localhost:3700/webhook/telegram", {
+      headers: { "x-telegram-bot-api-secret-token": token },
+    });
+  expect(gw.validateSecret(req("test-secret-longer"))).toBe(false);
+  expect(gw.validateSecret(req("t"))).toBe(false);
+  expect(gw.validateSecret(req("test-secret"))).toBe(true);
+});
+
+test("validateSecret uses crypto.timingSafeEqual", () => {
+  const src = readFileSync(new URL("../src/channels/telegram-gateway.ts", import.meta.url), "utf8");
+  expect(src).toContain("timingSafeEqual");
 });

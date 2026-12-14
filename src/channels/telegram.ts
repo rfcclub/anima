@@ -9,6 +9,7 @@ import type { ThreadStore } from "../memory/thread-store";
 import { SessionManager } from "../session/manager";
 import type { SessionLifecycle } from "../session/lifecycle";
 import type { ChannelHandler, ChannelMessage, ChannelResponse } from "./types";
+import { frameIngress, type IngressTrustDecision } from "./ingress-trust";
 import { AgentSessionChannel } from "./agent-session-channel";
 import { join } from "node:path";
 
@@ -79,9 +80,16 @@ export class TelegramChannel implements ChannelHandler {
     text: string,
     knownAgents: Set<string>,
     userId?: string,
+    ingress?: IngressTrustDecision,
   ): Promise<TelegramChannelResult> {
+    // Commands are gated by the same trust decision as messages: with trust mode on, a
+    // sender who is not on the owner allowlist cannot run a command and so bypass the
+    // untrusted frame. Trust mode off (no decision) keeps the previous behaviour.
     const parsed = this.parseCommand(text);
     if (parsed) {
+      if (ingress !== undefined && ingress.trust !== "owner") {
+        return { text: "This sender is not on the owner allowlist, so channel commands are not available.", agentNames: [], isObservation: false };
+      }
       const cmdText = await this.handleSlashCommand(chatId, parsed, knownAgents);
       return { text: cmdText, agentNames: [], isObservation: false };
     }
@@ -94,9 +102,13 @@ export class TelegramChannel implements ChannelHandler {
       const firstAgent = agentNames[0];
       const others = agentNames.slice(1);
 
+      // Trust mode off (no decision) keeps the message exactly as before. With trust mode on,
+      // an owner instruction passes through and any other sender keeps the untrusted frame.
+      // The decision comes from channel metadata, never from the message text.
+      const message = ingress === undefined ? mentioned.message : frameIngress(mentioned.message, ingress);
       const msg: ChannelMessage = {
         agentName: firstAgent,
-        message: mentioned.message,
+        message,
         userId,
         channelId: chatId,
       };

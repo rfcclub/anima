@@ -41,6 +41,19 @@ const STATUS_ARGS = ["status", "--porcelain", "--untracked-files=all"];
 
 const treeOf = (work: WorkRecord) => join(work.root, "tree");
 
+/**
+ * The HEAD of a work's tree when a session is reserved (rfcclub/anima#776): the baseline an automatic budget grant is
+ * proven against. Read-only and fail-closed: an unreadable or malformed HEAD is `null`, which proves nothing.
+ */
+export function readWorkHead(read: TreeRead, work: WorkRecord): string | null {
+  try {
+    const head = read(treeOf(work), HEAD_ARGS).trim();
+    return /^[0-9a-f]{40}$/i.test(head) ? head : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createStopRecorder(deps: { store: WorkStore; read: TreeRead }): (input: StopInput) => StopRecord {
   return (input) => {
     const base = {

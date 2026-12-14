@@ -12,6 +12,8 @@ import { bashCommandRecord, defaultLogCommand, defaultLogViolation, type PolicyV
 import { checkBroadScan } from "../tools/policy-enforcer";
 import { sandboxCommand, sanitizedEnv, SANDBOX_BINARY } from "./sandbox";
 import { spawnSession, sweepRoot, type SessionHandle, type StopResult } from "./supervisor";
+import { CODE_MAP_DEFINITION, runFovea, type FoveaAction, type FoveaConfig } from "./fovea";
+import { executePluginTool, prepareWorkPlugins, type WorkPluginsConfig } from "../plugins/runner";
 import { formatInvalidPathForm, WORK_KEY_ERRORS } from "./tool-errors";
 
 export interface WorkToolsInput {
@@ -33,6 +35,10 @@ export interface WorkToolsInput {
   logCommand?: (record: ToolCommandRecord) => void;
   /** Receives a refused bash call. Defaults to a JSON line on console.warn, as in executeTool. */
   logViolation?: (record: PolicyViolationRecord) => void;
+  /** Optional opt-in read-only code_map tool via configured fovea binary. Off by default. */
+  codeMap?: FoveaConfig;
+  /** Optional opt-in sandboxed plugins loaded once for this work session. Off by default. */
+  plugins?: WorkPluginsConfig;
 }
 
 export interface WorkToolOutcome {
@@ -93,6 +99,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
   const binary = input.binary ?? SANDBOX_BINARY;
   const maxOutput = input.maxOutput ?? 60_000;
   const active = new Set<SessionHandle>();
+  const plugins = prepareWorkPlugins(input.plugins);
 
   const run = async (argv: string[], opts: { stdin?: string; signal?: AbortSignal } = {}) => {
     // A prior tool may have removed tmp or replaced it with a file. Let a later tool repair it
@@ -205,8 +212,38 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
           if (!/^OK \d+/m.test(r.text)) return { text: `Error: ${(describe(r).trim() || "edit did not complete").replace(/^ERR /, "")}`, ok: false };
           return { text: `edited ${path}: replaced ${oldString.length} characters`, ok: true };
         }
-        default:
+        case "code_map": {
+          if (!input.codeMap?.enabled) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          const text = await runFovea(
+            {
+              action: args.action as FoveaAction,
+              query: args.query as string | undefined,
+              base: args.base as string | undefined,
+              tokens: args.tokens as number | undefined,
+            },
+            {
+              config: input.codeMap, root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+              denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, perCallMs: input.perCallMs,
+              sandboxBinary: binary, signal,
+              onHandle: (h) => active.add(h),
+              onHandleDone: (h) => active.delete(h),
+            },
+          );
+          return { text, ok: !text.startsWith("Error:") };
+        }
+        default: {
+          const pluginEntry = plugins.tools.get(call.name);
+          if (pluginEntry && input.plugins) {
+            return await executePluginTool(pluginEntry, args, {
+              config: input.plugins, root: input.root, tree: input.tree, tmp: input.tmp, home: input.home,
+              denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, perCallMs: input.perCallMs,
+              maxOutput, agent: input.agent, sandboxBinary: binary, signal,
+              onHandle: (h) => active.add(h),
+              onHandleDone: (h) => active.delete(h),
+            });
+          }
           return { text: `Error: unknown tool ${call.name}`, ok: false };
+        }
       }
     } catch (error) {
       return { text: `Error: ${call.name} could not run: ${error instanceof Error ? error.message : String(error)}`, ok: false };
@@ -216,8 +253,14 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
   const execute = async (call: ProviderToolCall, signal?: AbortSignal): Promise<string> =>
     (await executeWithOutcome(call, signal)).text;
 
+  const definitions: ProviderToolDefinition[] = [
+    ...DEFINITIONS,
+    ...(input.codeMap?.enabled ? [CODE_MAP_DEFINITION] : []),
+    ...plugins.definitions,
+  ];
+
   return {
-    definitions: DEFINITIONS,
+    definitions,
     execute,
     executeWithOutcome,
     async stopAll(): Promise<StopResult> {

@@ -10,11 +10,12 @@ import type { ConsumerLog } from "../mesh-jobs/consumer";
 import { createWorkHandler, type SessionExecutor, type StopCause } from "./consumer";
 import { loadWorkConfig } from "./config";
 import { authorActorFor, authorActorsByAgent, readReviews, type WorkGitHub } from "./evidence";
+import type { IssueClaimPort } from "./issue-claims";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { Reconciler, type MeshEnqueuer } from "./reconciler";
 import type { RereviewNotify } from "./rereview";
 import type { StopRecord, WorkRecord, WorkStore } from "./store";
-import { checkContinuation, createStopRecorder, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "./stops";
+import { checkContinuation, createStopRecorder, readWorkHead, reconcileLimitCheckpoints, recordInterruptedStops, type TreeRead } from "./stops";
 
 export interface WorkRuntimeDeps {
   store: WorkStore;
@@ -31,8 +32,14 @@ export interface WorkRuntimeDeps {
   onTrustedStop?: (work: WorkRecord, stop: StopRecord) => void;
   /** Host checkpoint commit of a dirty limit stop (rfcclub/anima#682); absent keeps the old behavior. */
   checkpointCommit?: HostCheckpointCommit;
+  /**
+   * What an agent can show when its budget is spent and a session is refused (rfcclub/anima#776): the trusted handoff
+   * note of its last session, what is left in it, and the head it stopped on. Absent: the work's recorded PR head.
+   */
+  budgetEvidence?: (work: WorkRecord) => { done: string | null; left: string | null; head: string | null };
   /** How a re-review notice leaves the host (rfcclub/anima#730); absent means no notice is sent. */
   notify?: RereviewNotify;
+  budgetNotice?: { target: string; notify: RereviewNotify };
   /**
    * Send one message to an agent over the mesh (issue 731). Used once per reviewer and head to ask a silent reviewer
    * to look again, and once more to tell the owner. Absent: nothing can be delivered, so no change request is ever
@@ -60,6 +67,10 @@ export interface WorkRuntimeDeps {
   busyAgents?: () => Iterable<string> | Promise<Iterable<string>>;
   /** Source of the random pick among free reviewers; a fixed one makes the assignment reproducible. */
   random?: () => number;
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label writes. */
+  issueClaims?: IssueClaimPort;
+  /** When true (`orderMode === "active"`), skips legacy crash/checkpoint recovery (#917) and revise rounds (#983). */
+  skipLegacyRecovery?: boolean;
   log: ConsumerLog;
   now?: () => number;
 }
@@ -70,16 +81,20 @@ export interface WorkRuntime {
 }
 
 export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDeps): WorkRuntime {
-  // A process that died mid-session leaves it open. Charge it in full before anything new can start.
+  // Always settle any open crashed legacy sessions once on startup so stale `running` rows
+  // do not remain wedged across cutover (#917); only skip in-place limit-checkpoint adoption
+  // when pull-based orderMode is active.
   const recovered = deps.store.recoverOpenSessions();
   if (recovered.length > 0) deps.log("info", "work sessions left open by a restart were charged in full", { sessions: recovered.length });
   if (deps.treeRead) {
     const interrupted = recordInterruptedStops(deps.store);
     if (interrupted.length > 0) deps.log("info", "interrupted sessions recorded after a restart", { sessions: interrupted.length });
-    // A host that died between the checkpoint commit and its record left a moved tree: finish or refuse it now.
-    const reconciled = reconcileLimitCheckpoints(deps.store, deps.treeRead);
-    if (reconciled.adopted.length + reconciled.refused.length > 0) {
-      deps.log("info", "limit checkpoint adoption reconciled after a restart", reconciled);
+    if (!deps.skipLegacyRecovery) {
+      // A host that died between the checkpoint commit and its record left a moved tree: finish or refuse it now.
+      const reconciled = reconcileLimitCheckpoints(deps.store, deps.treeRead);
+      if (reconciled.adopted.length + reconciled.refused.length > 0) {
+        deps.log("info", "limit checkpoint adoption reconciled after a restart", reconciled);
+      }
     }
   }
 
@@ -87,6 +102,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     store: deps.store,
     github: deps.workGithub,
     mesh: deps.enqueuer,
+    ...(deps.skipLegacyRecovery ? { orderLaneRevises: true } : {}),
     config: {
       base: config.base,
       ...(config.repoBases ? { repoBases: config.repoBases } : {}),
@@ -96,16 +112,24 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
         [config.author]: config.authorMeshId,
         ...Object.fromEntries((config.extraAuthors ?? []).map((extra) => [extra.agent, extra.meshId])),
       },
-      reviewers: config.reviewers,
+      // An outside reviewer (its login is an external reviewer) is not part of the pool the load caps count (#823).
+      reviewers: config.reviewers.map((reviewer) => (config.externalReviewers ?? []).some(
+        (login) => login.toLowerCase() === reviewer.login.toLowerCase())
+        ? { ...reviewer, pool: false as const }
+        : reviewer),
+      ...(config.reviewerLoadCap !== undefined ? { reviewerLoadCap: config.reviewerLoadCap } : {}),
+      ...(config.reviewersPerPullRequestCap !== undefined ? { reviewersPerPullRequestCap: config.reviewersPerPullRequestCap } : {}),
       externalReviewers: config.externalReviewers,
       ...(config.ownerMeshId ? { ownerMeshId: config.ownerMeshId } : {}),
       ...(config.rereviewFirstDeadlineMs !== undefined ? { rereviewFirstDeadlineMs: config.rereviewFirstDeadlineMs } : {}),
       ...(config.rereviewSecondDeadlineMs !== undefined ? { rereviewSecondDeadlineMs: config.rereviewSecondDeadlineMs } : {}),
       staleChangeRequestMs: config.staleChangeRequestMs,
+      reviseStallMs: config.reviseStallMs,
       retryBackoffMs: config.releaseBackoffMs * 2,
     },
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
     ...(deps.notify ? { notify: deps.notify } : {}),
+    ...(deps.budgetNotice ? { budgetNotice: deps.budgetNotice } : {}),
     ...(deps.busyAgents ? { busyReviewers: busyReviewerMeshIds(config, deps.busyAgents) } : {}),
     ...(deps.random ? { random: deps.random } : {}),
     now: deps.now,
@@ -113,6 +137,7 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     // Both belong to the one `ReconcilerDeps` object: a second constructor argument is silently dropped.
     ...(deps.contact ? { contact: deps.contact } : {}),
     ...(deps.ownerMeshId ? { ownerMeshId: deps.ownerMeshId } : {}),
+    ...(deps.issueClaims ? { issueClaims: deps.issueClaims } : {}),
   });
 
   const recordStop = deps.treeRead ? createStopRecorder({ store: deps.store, read: deps.treeRead }) : undefined;
@@ -123,7 +148,10 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
     heartbeatMs: deps.heartbeatMs,
     collectEvidence: (workId, options) => reconciler.collectEvidence(workId, options),
     findPublishedPr: async (repo, branch) => (await deps.workGithub.findPullRequest(repo, branch)) !== null,
-    validateRevision: validateRevisionFeedback(deps.workGithub, config, deps.store),
+    validateRevision: deps.skipLegacyRecovery
+      ? orderLaneRevision(deps.store, validateRevisionFeedback(deps.workGithub, config, deps.store))
+      : validateRevisionFeedback(deps.workGithub, config, deps.store),
+    ...(deps.budgetEvidence ? { budgetEvidence: deps.budgetEvidence } : {}),
     ...(deps.publishFallback ? { publishFallback: deps.publishFallback } : {}),
     ...(deps.checkpointCommit ? { checkpointCommit: deps.checkpointCommit } : {}),
     ...(deps.treeRead ? {
@@ -138,16 +166,22 @@ export function buildWorkRuntime(config: MeshJobsWorkConfig, deps: WorkRuntimeDe
       return stop;
     } } : {}),
     ...(deps.treeRead ? { continuation: (work: WorkRecord) => checkContinuation(deps.store, work, deps.treeRead!) } : {}),
+    // The tree's own HEAD as the session starts is the baseline an automatic budget grant is proven against; without a
+    // readable tree no baseline is claimed, and a later request is treated as unproven (#776 review).
+    ...(deps.treeRead ? { readStartHead: (work: WorkRecord) => readWorkHead(deps.treeRead!, work) } : {}),
     authors: (config.extraAuthors ?? []).map((extra) => extra.agent),
     maxConcurrentWorks: config.maxConcurrentWorks,
     config: loadWorkConfig({
       author: config.author,
       externalAdapter: config.externalAdapter,
       ...(config.provider && config.model ? { provider: config.provider, model: config.model } : {}),
+      ...(config.walker ? { walker: config.walker } : {}),
       ...(config.caps !== undefined ? { caps: config.caps } : {}),
+      ...(config.budget !== undefined ? { budget: config.budget } : {}),
       ...(config.silentToolRepairs ? { silentToolRepairs: true } : {}),
     }),
     ...(deps.treeRead ? { read: deps.treeRead } : {}),
+    ...(deps.issueClaims ? { issueClaims: deps.issueClaims } : {}),
     now: deps.now,
     log: deps.log,
   });
@@ -198,6 +232,23 @@ function authorizedExtraReviewers(
 /** The work-loop config the revision reads need, including the author-to-actor mapping (rfcclub/anima#714). */
 type RevisionConfig = Pick<MeshJobsWorkConfig, "author" | "authorActor" | "reviewers" | "extraAuthors"> & { externalReviewers?: string[] };
 
+/**
+ * With the order lane active, its orders revise pull requests: a revise job still in the mesh queue runs no session
+ * (rfcclub/anima#983). An operator's retry that has not been run yet is the exception.
+ */
+export function orderLaneRevision(
+  store: Pick<WorkStore, "listEvents">,
+  validate: (work: WorkRecord) => Promise<{ ok: true } | { ok: false; reason: string }>,
+): (work: WorkRecord) => Promise<{ ok: true } | { ok: false; reason: string }> {
+  return async (work) => {
+    const events = store.listEvents(work.workId);
+    const lastSession = events.filter((event) => event.kind === "session-reserved").at(-1)?.seq ?? 0;
+    const retry = events.some((event) => event.kind === "operator-revise-retry" && event.seq > lastSession &&
+      (event.detail as { head?: unknown } | null)?.head === work.prHead);
+    return retry ? validate(work) : { ok: false, reason: "the order lane revises this pull request" };
+  };
+}
+
 /** Refuse an obsolete request before reserving a session, including any explicitly selected reviewer. */
 export function validateRevisionFeedback(
   github: WorkGitHub,
@@ -225,10 +276,11 @@ export function reviewFeedback(
   github: WorkGitHub,
   config: RevisionConfig,
   store?: Pick<WorkStore, "listEvents">,
+  actors: Record<string, string> = authorActorsByAgent(config),
 ): (work: { workId?: string; author?: string; repo: string; prNumber: number | null; prHead: string | null }) => Promise<string> {
   return async (work) => {
     if (work.prNumber === null || !work.prHead) return "";
-    const authorActor = authorActorFor(authorActorsByAgent(config), work.author);
+    const authorActor = authorActorFor(actors, work.author);
     if (!authorActor) return ""; // the pinned author has no actor: nothing is known to be a reviewer's finding
     const reviewers = authorizedExtraReviewers(work, store);
     const reading = readReviews(await github.reviews(work.repo, work.prNumber), {
