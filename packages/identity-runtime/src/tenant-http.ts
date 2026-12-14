@@ -1,5 +1,6 @@
 import type { AgentMemoryEntry, MemoryScope } from "../../../src/memory/contract.ts";
 import { RoomCommitRejectedError } from "../../../src/identity-runtime/contract/remote-continuity.ts";
+import { isCalendarDay } from "../../../src/shared-knowledge/calendar.ts";
 import {
   TenantIdentityRuntime,
   RuntimeDrainingError,
@@ -149,6 +150,8 @@ export function tenantIdentityRuntimeFetch(
           sessionToken: stringField(body, "sessionToken"),
           stateHash: stringField(body, "stateHash"),
           query: stringField(body, "query"),
+          ...(body.kind !== undefined ? { kind: optionalLimitField(body, "kind", 128) } : {}),
+          ...(body.since !== undefined ? { since: optionalDayField(body, "since") } : {}),
         }));
       }
       if (url.pathname === "/identity-runtime/shared/commit-room") {
@@ -280,6 +283,19 @@ function nullableStringField(
   return value;
 }
 
+function optionalLimitField(body: Record<string, unknown>, name: string, maxLength: number): string {
+  const value = body[name];
+  if (typeof value !== "string" || !value.trim()) throw new Error(name + " must be a non-empty string");
+  if (value.length > maxLength) throw new Error(name + " is too long");
+  return value;
+}
+
+function optionalDayField(body: Record<string, unknown>, name: string): string {
+  const value = body[name];
+  if (!isCalendarDay(value)) throw new Error(name + " must be a YYYY-MM-DD calendar day");
+  return value;
+}
+
 function optionalStringArray(body: Record<string, unknown>, name: string): string[] | undefined {
   const value = body[name];
   if (value === undefined) return undefined;
@@ -300,10 +316,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function statusFor(error: unknown): number {
+export function statusFor(error: unknown): number {
   if (error instanceof RuntimeDrainingError) return 503;
   if (!(error instanceof Error)) return 409;
   if (error.message.endsWith(" is invalid")) return 400;
+  if (error.message.endsWith(" calendar day")) return 400;
+  // Optional body strings (`kind` on direct recall): a client validation error,
+  // not a runtime failure.
+  if (error.message.endsWith(" must be a non-empty string")) return 400;
+  if (error.message.endsWith(" is too long")) return 400;
   if (error.message === "sessionToken is required") return 401;
   if (error.message === "service admission is not authenticated") return 401;
   if (error.message === "service principal may not join an agent tenant") return 403;

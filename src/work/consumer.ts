@@ -12,10 +12,11 @@
 import { mkdirSync } from "node:fs";
 import { LeaseLostError, MeshJobsTimeoutError, type MeshClaim, type MeshJob } from "../mesh-jobs/client";
 import type { GitHubReader, JobsPort, WorkJobHandler, WorkOutcome, ConsumerLog } from "../mesh-jobs/consumer";
-import { ASSIGNED_LABEL, issueDigest12, parseWorkRef } from "./approval";
+import { ASSIGNED_LABEL, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, issueDigest12, parseWorkRef } from "./approval";
 import { loadWorkConfig, type WorkConfig } from "./config";
 import { NO_VERIFIED_PR_PREFIX, PUBLISH_FALLBACK_NO_PR_PREFIX } from "./evidence";
-import { REVISE_STALLED_REASON, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
+import type { IssueClaimPort } from "./issue-claims";
+import { LIMIT_BLOCK_REASON, REVISE_STALLED_REASON, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { HostCheckpointCommit } from "./publish-checkpoint";
 import { cleanExceptExcluded, LIMIT_CHECKPOINT, LIMIT_CHECKPOINT_COMMITTING, LIMIT_CHECKPOINT_PENDING, LIMIT_CHECKPOINT_REFUSED, type StopInput } from "./stops";
 import { acquireWorkLock, assertCurrentGeneration, StaleGenerationError } from "./supervisor";
@@ -139,6 +140,8 @@ export interface WorkHandlerDeps {
   reconcileCheckpoint?: (workId: string) => "adopted" | "refused";
   /** External workers may continue only from a trusted checkpoint. */
   continuation?: (work: WorkRecord) => { ok: true } | { ok: false; reason: string };
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label writes. */
+  issueClaims?: IssueClaimPort;
   now?: () => number;
   log?: ConsumerLog;
 }
@@ -171,6 +174,13 @@ function dirtyBeyondGenerated(stop: StopRecord | null): boolean {
   if (!stop?.trusted) return false;
   return !cleanExceptExcluded(stop.status);
 }
+
+/**
+ * The block a revise writes when it stopped `done` over a dirty tree whose edits never reached the pull request
+ * (rfcclub/anima#841). Unlike a missing evidence check this is honest about what happened: the session made edits and
+ * left them uncommitted, so the tree — not the pull request — is what an operator has to look at.
+ */
+const DIRTY_DONE_BLOCK_REASON = "dirty tree at done: the revise session left uncommitted edits and published no new head";
 
 /** The checkpoint sha this session already recorded, when the host wrote the event itself inside the adoption. */
 function checkpointedBy(store: WorkStore, workId: string, sessionId: string): string | undefined {
@@ -219,10 +229,26 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
   const maxConcurrentWorks = deps.maxConcurrentWorks ?? authors.size;
   let activeWorks = 0;
 
-  const block = (workId: string, reason: string): WorkOutcome => {
-    store.setState(workId, "blocked", reason);
-    log("info", "work blocked", { workId, reason });
-    return failed;
+  const makeRunBlock = (pendingReleases: Promise<void>[]) => {
+    const scheduleClaimRelease = (workId: string): void => {
+      if (!deps.issueClaims) return;
+      const record = store.getWork(workId);
+      if (!record) return;
+      pendingReleases.push(
+        deps.issueClaims.releaseIssueClaim({ repo: record.repo, issue: record.issue, author: record.author })
+          .catch((error) => {
+            log("error", "could not release issue claim after permanent block", { workId, error: errorText(error) });
+          }),
+      );
+    };
+    const block = (workId: string, reason: string): WorkOutcome => {
+      store.setState(workId, "blocked", reason);
+      log("info", "work blocked", { workId, reason });
+      const permanentBlock = !LIMIT_BLOCK_REASON.test(reason) && reason !== REVISE_STALLED_REASON;
+      if (permanentBlock) scheduleClaimRelease(workId);
+      return failed;
+    };
+    return { block, scheduleClaimRelease };
   };
 
   /** Consecutive temporary lookup failures recorded for this work since the last successful lookup. */
@@ -239,6 +265,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       return hasRevisingPr(worker);
     },
     async run({ worker, claim, job, jobs }): Promise<WorkOutcome> {
+      const pendingReleases: Promise<void>[] = [];
+      const { block, scheduleClaimRelease } = makeRunBlock(pendingReleases);
+      try {
       const ref = parseWorkRef(job.workRef);
       if (!ref) {
         log("error", "work job has no readable work reference", { claimId: claim.id });
@@ -359,6 +388,7 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       if (lookupRetries(work.workId) > 0) store.appendEvent(work.workId, LOOKUP_RECOVERED_EVENT, { jobId: job.id });
       if (store.observeApproval(work.workId, issueDigest12(issue.body)) === "blocked") {
         const blocked = store.getWork(work.workId);
+        scheduleClaimRelease(work.workId);
         log("info", "work refused", { workId: work.workId, state: "blocked", reason: blocked?.blockedReason ?? null });
         return failed;
       }
@@ -367,6 +397,12 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
       // a work that already ran keeps running, and removing the label lets the next claim start it.
       if (work.sessionsUsed === 0 && issue.labels?.includes(ASSIGNED_LABEL)) {
         log("info", "work not started: the issue was assigned directly", { workId: work.workId });
+        return { kind: "release" };
+      }
+      if (work.sessionsUsed === 0 && hasForeignClaimLabel(issue.labels, work.author)) {
+        log("info", "work not started: the issue is claimed by another agent", {
+          workId: work.workId, author: work.author, labels: findClaimedLabels(issue.labels),
+        });
         return { kind: "release" };
       }
 
@@ -403,9 +439,37 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           }
           work = checked;
         }
+        const ownClaimLabel = claimLabelFor(work.author);
+        const hasOwnClaim = (issue.labels ?? []).some((label) => label.toLowerCase() === ownClaimLabel.toLowerCase());
+        if (job.type === "start-work" && !hasOwnClaim && deps.issueClaims) {
+          try {
+            const claimed = await deps.issueClaims.claimIssue({
+              repo: work.repo, issue: work.issue, author: work.author, branch: work.branch, now: deps.now?.(),
+            });
+            if (!claimed.claimed) {
+              log("info", "work not started: issue claim ownership not confirmed", {
+                workId: work.workId, author: work.author, foreignClaim: claimed.foreignClaim ?? null,
+              });
+              return { kind: "release" };
+            }
+            if (claimed.commentError) {
+              log("error", "claim label confirmed; claim comment failed", {
+                workId: work.workId, author: work.author, error: claimed.commentError,
+              });
+            }
+          } catch (error) {
+            log("error", "work not started: could not confirm issue claim label", {
+              workId: work.workId, author: work.author, error: errorText(error),
+            });
+            return { kind: "release" };
+          }
+        }
         return await runOne(work, claim, job, jobs, block);
       } finally {
         lock.release();
+      }
+      } finally {
+        if (pendingReleases.length > 0) await Promise.allSettled(pendingReleases);
       }
     },
   };
@@ -660,6 +724,10 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
     const dirtyLimitStop = job.type === "start-work" && result.cessation === "proven" &&
       (result.stopCause === "deadline" || result.stopCause === "max_reached") &&
       dirtyBeyondGenerated(store.getStop(reserved.session.sessionId));
+    // A revise that stopped `done` over a dirty tree (rfcclub/anima#841): the edits are uncommitted, so the round did
+    // not finish. The host publish is offered them above; when it did not publish, the `done` branch blocks honestly.
+    const dirtyDoneStop = result.cessation === "proven" && result.stopCause === "done" &&
+      dirtyBeyondGenerated(store.getStop(reserved.session.sessionId));
     const continueInput = {
       workId: work.workId, root: work.root, generation: reserved.session.generation,
       sessionId: reserved.session.sessionId, jobType: job.type === "revise" ? "revise" as const : "start-work" as const,
@@ -892,11 +960,37 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
 
     switch (result.stopCause) {
       case "done": {
+        // A done session that left uncommitted work is not a finished round (rfcclub/anima#841): the publish
+        // fallback above has already had its chance (and the host publish is only for limit-terminal sessions),
+        // so the truth is recorded and the work blocks instead of counting a round that pushed nothing.
+        if (isRevise && dirtyDoneStop) {
+          try {
+            await settledGuard();
+            store.setState(work.workId, "checkpointed");
+            store.appendEvent(work.workId, "dirty-tree-at-done", {
+              sessionId: reserved.session.sessionId, number: work.prNumber, head: work.prHead,
+            });
+            // The evidence cause is kept after the dirty-tree reason: the operator must not lose why nothing verified.
+            const evidence = await deps.collectEvidence(work.workId, { revise: true, guard: settledGuard }).catch((error) => {
+              if (fenced(error)) throw error;
+              return { ok: false as const, reason: errorText(error) };
+            });
+            await settledGuard();
+            // With a verified head the "no new head" wording would be wrong, so that case names only the leftover edits.
+            return blockWork(work.workId, evidence.ok
+              ? "dirty tree at done: uncommitted edits remain beside the verified head"
+              : `${DIRTY_DONE_BLOCK_REASON}: ${evidence.reason}`);
+          } catch (error) {
+            return fenced(error) ?? failed;
+          }
+        }
         try {
           await settledGuard();
           const evidence = await deps.collectEvidence(work.workId, { revise: isRevise, guard: settledGuard });
           await settledGuard(); // the answer may have come after the lease or generation went
-          if (!evidence.ok) return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
+          if (!evidence.ok) {
+            return blockWork(work.workId, `${NO_VERIFIED_PR_PREFIX}${evidence.reason}`);
+          }
           store.setState(work.workId, "in-review");
           store.appendEvent(work.workId, "job-reported", { jobId: job.id, type: job.type });
           if (job.type === "start-work") store.setStartJob(work.workId, job.id);

@@ -101,6 +101,35 @@ describe("DedicatedEpisodicStore round trip", () => {
     ]);
   });
 
+  test("recent() applies scope and window before the limit", async () => {
+    for (let i = 0; i < 30; i++) {
+      await store.remember(
+        makeEntry({
+          content: `high-confidence observation ${i}`,
+          scope: "observation",
+          confidence: 0.99,
+          createdAt: "2026-01-02T00:00:00.000Z",
+        } as Partial<Omit<AgentMemoryEntry, "id" | "createdAt">>),
+      );
+    }
+    await store.remember(
+      makeEntry({ content: "the fresh decision", scope: "decision", confidence: 0.1 }),
+    );
+    await store.remember(
+      makeEntry({ content: "the stale decision", scope: "decision", confidence: 0.1 }),
+    );
+    new Database(dbPath)
+      .prepare("UPDATE memories SET created_at = ? WHERE content = ?")
+      .run("2020-01-01T00:00:00.000Z", "the stale decision");
+
+    const entries = await store.recent({
+      scopes: ["decision"],
+      since: "2026-01-01T00:00:00.000Z",
+      limit: 5,
+    });
+    expect(entries.map((entry) => entry.content)).toEqual(["the fresh decision"]);
+  });
+
   test("scoped recall fills topK even when other scopes rank higher", async () => {
     // Higher-confidence rows of another scope must not eat the page.
     for (let i = 0; i < 20; i++) {

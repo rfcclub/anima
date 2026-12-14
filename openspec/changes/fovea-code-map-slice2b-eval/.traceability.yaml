@@ -1,0 +1,37 @@
+scenarios:
+  - scenario: run-the-fixed-code-map-corpus-and-report-what-it-cost-ev-1-text-report
+    test: __tests__/work/code-map-eval.test.ts
+    assertion: '[EV-1] the text report names both arms and reports iterations, tokens and wall time per task and in total'
+    status: passing
+  - scenario: run-the-fixed-code-map-corpus-and-report-what-it-cost-ev-2-json-report
+    test: __tests__/work/code-map-eval.test.ts
+    assertion: '[EV-2] the JSON form is the structured report itself, so a run can be recorded'
+    status: passing
+  - scenario: run-the-fixed-code-map-corpus-and-report-what-it-cost-ev-3-parser
+    test: __tests__/work/code-map-eval.test.ts
+    assertion: '[EV-3] parses --json, --fovea and --suite, and refuses what it cannot honour'
+    status: passing
+  - scenario: run-the-fixed-code-map-corpus-and-report-what-it-cost-ev-4-live-provider-guard
+    test: __tests__/work/code-map-eval.test.ts
+    assertion: '[EV-4] refuses a live provider before any session runs, and reports an unrunnable evaluation as unrunnable'
+    status: passing
+  - scenario: run-the-fixed-code-map-corpus-and-report-what-it-cost-ev-5-measured-run
+    test: __tests__/work/code-map-eval.test.ts
+    assertion: '[EV-5] a measured run returns exit 0, the report, and the same report in JSON when asked'
+    status: passing
+  - scenario: run-the-fixed-code-map-corpus-and-report-what-it-cost-ev-6-harness-failure
+    test: __tests__/work/code-map-eval.test.ts
+    assertion: '[EV-6] a harness that throws is exit 2, never a clean report'
+    status: passing
+  - scenario: run-the-fixed-code-map-corpus-and-report-what-it-cost-ev-7-end-to-end
+    test: __tests__/work/code-map-eval.test.ts
+    assertion: '[EV-7] the shipped corpus is measured end to end with a fake fovea binary'
+    status: passing
+  - scenario: run-the-fixed-code-map-corpus-and-report-what-it-cost-ev-8-measured-but-all-failed
+    test: __tests__/work/code-map-eval.test.ts
+    assertion: '[EV-8] a measured run where every run failed in both arms is exit 1, never a pass'
+    status: passing
+  - scenario: boundary-doc-s1-names-guarantees-and-gaps
+    test: docs/work/code-map-boundary.md
+    assertion: 'S1 the boundary doc names the guarantees and the gaps'
+    status: passing

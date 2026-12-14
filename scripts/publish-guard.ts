@@ -41,6 +41,8 @@ export class GuardError extends Error {}
 
 const NOREPLY = /^(\d+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com$|^noreply@github\.com$|^noreply@anthropic\.com$/;
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+/** The work lane's identity for an agent without a bot id (and its default): a reserved .invalid address no account can claim. Only accepted in a commit's author and committer fields. */
+const WORK_INVALID = /^[a-z0-9-]+@anima\.invalid$/;
 const HOME_PATH = "/(Users|home)/[A-Za-z0-9._-]+";
 const PLACEHOLDER_USER = /^(user|username|runner|you|name|me|your-name|yourname|home)$/i;
 const INTERNAL_FILE = [
@@ -193,10 +195,10 @@ export function runGuard(opts: GuardOptions): Finding[] {
   };
   const log = records(git(repo, ["log", ...range, "--format=%h%x00%ae%x00%ce%x00%B%x00"]).out, 4);
   const seenEmail = new Set<string>();
-  const checkText = (where: string, text: string): void => {
+  const checkText = (where: string, text: string, alsoOk?: RegExp): void => {
     for (const m of text.matchAll(EMAIL)) {
       const e = m[0];
-      if (NOREPLY.test(e) || seenEmail.has(e)) continue;
+      if (NOREPLY.test(e) || alsoOk?.test(e) || seenEmail.has(e)) continue;
       seenEmail.add(e);
       add("error", "email", where, "address " + e.replace(/^(.).*@/, "$1***@") + " is not a GitHub noreply address");
     }
@@ -208,7 +210,10 @@ export function runGuard(opts: GuardOptions): Finding[] {
     if (values.some((v) => text.includes(v))) add("error", "secret-value", where, "contains a value found in a local secrets file");
     if (opts.publicMode && [...text].some((c) => c.codePointAt(0)! > 127 && /\p{L}/u.test(c))) add("error", "non-english", where, "public repositories are English only");
   };
-  for (const [sha, ae, ce, body] of log) checkText("commit " + sha, [ae, ce, body].join("\n"));
+  for (const [sha, ae, ce, body] of log) {
+    checkText("commit " + sha, [ae, ce].join("\n"), WORK_INVALID);
+    checkText("commit " + sha, body ?? "");
+  }
   const tags = records(git(repo, ["for-each-ref", "refs/tags", "--format=%(refname:short)%00%(taggeremail)%00%(contents)%00"]).out, 3);
   for (const [name, email, body] of tags) {
     checkText("tag " + name, [email, body].join("\n"));
