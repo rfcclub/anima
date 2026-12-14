@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadWorkConfig } from "../../src/work/config";
@@ -244,6 +244,49 @@ describe("adapter comparison report (#420 Task 12)", () => {
       });
       expect(report.workOutcomes.constructor?.works).toBe(1);
       expect(formatAdapterReport(report)).toContain("constructor");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+describe("adapter comparison report snapshot integrity (#420)", () => {
+  function sidecarFixtures(name: string, frames: boolean): { root: string; dbPath: string } {
+    const root = mkdtempSync(join(tmpdir(), `adapter-report-${name}-`));
+    const dbPath = join(root, "work.db");
+    const store = WorkStore.open(dbPath, { rootBase: join(root, "roots") });
+    try {
+      const work = store.createWork({
+        repo: "rfcclub/anima",
+        issue: 11,
+        approvedDigest: "d5d5d5d5d5d5",
+        config: loadWorkConfig({}),
+      }).work;
+      const session = store.reserveSession(work.workId, { jobId: "job-6", claimId: "claim-6" }, "low");
+      if (!session.ok) throw new Error("reserve failed");
+      store.closeSession(session.session.sessionId, { iterations: 1, execMs: 10, stopCause: "done" });
+    } finally {
+      store.close();
+    }
+    // A `-wal` sidecar: empty when the snapshot was checkpointed, non-empty when frames are pending.
+    writeFileSync(join(root, "work.db-wal"), frames ? Buffer.from("pending frames\n") : Buffer.alloc(0));
+    return { root, dbPath };
+  }
+
+  test("refuses a snapshot with uncheckpointed WAL frames", async () => {
+    const { root, dbPath } = sidecarFixtures("pending", true);
+    try {
+      await expect(buildAdapterComparisonReport({ dbPath, github: remotePort() })).rejects.toThrow(/checkpoint/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("accepts a checkpointed snapshot whose WAL sidecar is empty", async () => {
+    const { root, dbPath } = sidecarFixtures("checkpointed", false);
+    try {
+      const report = await buildAdapterComparisonReport({ dbPath, github: remotePort() });
+      expect(report.sessions).toBe(1);
+      expect(report.adapterMetrics.low?.sessions).toBe(1);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

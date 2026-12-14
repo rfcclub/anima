@@ -9,7 +9,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import type { WorkGitHub } from "../src/work/evidence";
 
@@ -17,7 +17,10 @@ import type { WorkGitHub } from "../src/work/evidence";
 export type AdapterReportGitHub = Pick<WorkGitHub, "pullRequest" | "reviews">;
 
 export interface AdapterReportOptions {
-  /** A scratch copy of the work database. The report opens it read-only and never writes to it. */
+  /**
+   * A scratch copy of the work database, checkpointed so that no `-wal` sidecar holds pending frames. The report
+   * opens it read-only and never writes to it.
+   */
   dbPath: string;
   github: AdapterReportGitHub;
   now?: () => number;
@@ -57,9 +60,29 @@ function emptyOutcome(): WorkOutcome {
   return { works: 0, openedPrs: 0, mergedPrs: 0, reviewRounds: 0, requestedChanges: 0, unknownEvidence: 0 };
 }
 
+/**
+ * A snapshot must be checkpointed before it is used. SQLite in WAL mode (which is how `WorkStore` opens the
+ * database, `src/work/store.ts`) keeps committed frames in `<db>-wal`; a snapshot copied without that sidecar,
+ * or taken while frames are pending, silently reports stale rows. An empty `-wal` (or none at all) means the
+ * main file is the whole snapshot.
+ */
+function assertCheckpointedSnapshot(path: string): void {
+  const wal = `${path}-wal`;
+  if (!existsSync(wal)) return;
+  const { size } = statSync(wal);
+  if (size === 0) return;
+  throw new Error(
+    `work db snapshot has ${size} uncheckpointed WAL bytes (${wal}); checkpoint it (e.g. VACUUM INTO) before reporting`,
+  );
+}
+
+/** The snapshot digest covers every file the rows can come from: the main database and a checkpointed WAL. */
 function snapshotHash(path: string): string {
   if (!existsSync(path)) throw new Error(`work db not found: ${path}`);
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+  const hash = createHash("sha256").update(readFileSync(path));
+  const wal = `${path}-wal`;
+  if (existsSync(wal)) hash.update(readFileSync(wal));
+  return hash.digest("hex");
 }
 
 function stableStringify(value: unknown): string {
@@ -150,6 +173,7 @@ export function formatAdapterReport(report: AdapterComparisonReport): string {
 }
 
 export async function buildAdapterComparisonReport(options: AdapterReportOptions): Promise<AdapterComparisonReport> {
+  assertCheckpointedSnapshot(options.dbPath);
   const beforeHash = snapshotHash(options.dbPath);
   const db = new Database(options.dbPath, { readonly: true, strict: true });
   try {
@@ -202,6 +226,7 @@ export async function buildAdapterComparisonReport(options: AdapterReportOptions
       }
     }
 
+    assertCheckpointedSnapshot(options.dbPath);
     const afterHash = snapshotHash(options.dbPath);
     if (beforeHash !== afterHash) throw new Error("read-only report mutated the source snapshot");
     return {
