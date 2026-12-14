@@ -120,16 +120,17 @@ export function snapshotChange(
   run: (iso: IsolatedGit, args: string[]) => string,
   iso: IsolatedGit,
   base: string,
-  options: { exclude?: readonly string[] } = {},
+  options: { exclude?: readonly string[]; indexBase?: string } = {},
 ): { treeHash: string; files: ChangedFile[] } {
   if (!/^[0-9a-f]{40}$/.test(base)) throw new Error("Invalid base hash");
+  if (options.indexBase !== undefined && !/^[0-9a-f]{40}$/.test(options.indexBase)) throw new Error("Invalid index base hash");
   const exclude = options.exclude ?? [];
   for (const pattern of exclude) {
     if (typeof pattern !== "string" || pattern === "" || /[\0\r\n]/.test(pattern) || pattern.startsWith(":")) {
       throw new Error("Invalid exclude pattern");
     }
   }
-  run(iso, ["read-tree", base]);
+  run(iso, ["read-tree", options.indexBase ?? base]);
   run(iso, ["add", "-A", "--", ".", ...exclude.map((pattern) => `:(exclude,glob)${pattern}`)]);
   const treeHash = run(iso, ["write-tree"]).trim();
   if (!/^[0-9a-f]{40}$/.test(treeHash)) throw new Error("Invalid tree hash");

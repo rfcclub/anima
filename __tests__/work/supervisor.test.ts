@@ -4,11 +4,11 @@
  */
 
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  acquireWorkLock, assertCurrentGeneration, spawnSession, StaleGenerationError, type SessionHandle,
+  acquireWorkLock, assertCurrentGeneration, processesInRoot, readBoundedStream, spawnSession, StaleGenerationError, sweepRoot, type SessionHandle,
 } from "../../src/work/supervisor";
 import { WorkStore } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
@@ -161,5 +161,81 @@ describe("generation fence", () => {
     const store = WorkStore.open(":memory:", { rootBase: root });
     expect(() => assertCurrentGeneration(store, "nope", 1)).toThrow(StaleGenerationError);
     store.close();
+  });
+});
+
+describe("processesInRoot and sweepRoot fail closed on lsof overflow and read errors (#788)", () => {
+  test("small cwd record is found, while a record after 16 MiB fails closed (checked=false, proof refused)", async () => {
+    const binDir = join(root, "fake-lsof-bin");
+    mkdirSync(binDir, { recursive: true });
+    const lsofScript = join(binDir, "lsof");
+    const stray = Bun.spawn(["/bin/sleep", "30"], { cwd: tree, stdout: "ignore", stderr: "ignore" });
+    const prevPath = process.env.PATH;
+    try {
+      // 1. Small lsof output finds the stray PID.
+      writeFileSync(
+        lsofScript,
+        `#!/bin/sh\nprintf 'p%s\\nn%s\\n' "${stray.pid}" "${tree}"\n`,
+        "utf8",
+      );
+      chmodSync(lsofScript, 0o755);
+      process.env.PATH = `${binDir}:${prevPath ?? "/usr/bin:/bin"}`;
+
+      const found = await processesInRoot(root, 5_000);
+      expect(found).toEqual([stray.pid]);
+
+      // 2. Same record placed after > 16 MiB of stdout must fail closed (null / checked=false / proven=false).
+      const invokedFile = join(root, "lsof-invoked");
+      writeFileSync(
+        lsofScript,
+        [
+          "#!/bin/sh",
+          `echo 1 >> "${invokedFile}"`,
+          "dd if=/dev/zero bs=1048576 count=17 2>/dev/null | tr '\\0' 'x'",
+          `printf '\\np%s\\nn%s\\n' "${stray.pid}" "${tree}"`,
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      chmodSync(lsofScript, 0o755);
+
+      const overflowFound = await processesInRoot(root, 5_000);
+      expect(overflowFound).toBeNull();
+
+      const sweep = await sweepRoot(root, undefined, 5_000);
+      expect(sweep.checked).toBe(false);
+      expect(alive(stray.pid)).toBe(true);
+
+      writeFileSync(invokedFile, "", "utf8");
+      const handle = spawnSession({ argv: ["/bin/sleep", "30"], cwd: tree, root, env: { PATH: prevPath } });
+      handles.push(handle);
+      const stop = await handle.stopAndProve({ graceMs: 100 });
+      expect(readFileSync(invokedFile, "utf8").trim().length).toBeGreaterThan(0);
+      expect(stop.proven).toBe(false);
+    } finally {
+      process.env.PATH = prevPath;
+      try { stray.kill("SIGKILL"); } catch { /* ignore */ }
+      await stray.exited.catch(() => {});
+    }
+  });
+
+  test("readBoundedStream returns null (fail-closed) on stream read error or cap overflow", async () => {
+    const erroring = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("p123\n"));
+        controller.error(new Error("simulated pipe read failure"));
+      },
+    });
+    expect(await readBoundedStream(erroring.getReader(), 1024)).toBeNull();
+
+    let overflowed = false;
+    const overflowing = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(64));
+        controller.enqueue(new Uint8Array(65));
+        controller.close();
+      },
+    });
+    expect(await readBoundedStream(overflowing.getReader(), 128, () => { overflowed = true; })).toBeNull();
+    expect(overflowed).toBe(true);
   });
 });

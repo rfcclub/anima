@@ -19,26 +19,25 @@ export interface SessionManagerOptions {
   store: SessionStore;
   compaction?: Partial<CompactionConfig>;
   maxTokens?: number;
-  idleTimeoutMS?: number;
-  onIdle?: (agent: string, channel: string) => void;
-  onEnd?: (sessionId: string, agent: string) => Promise<void>;
+  /**
+   * Session-end hook. Its return value is ignored here: a handler that reports `"incomplete"`
+   * (`SessionEndResult`) is only meaningful to a caller that decides whether to end the session —
+   * the talk rotation. `/new` and an agent switch end the session regardless.
+   */
+  onEnd?: (sessionId: string, agent: string) => Promise<unknown>;
 }
 
 export class SessionManager {
   private readonly store: SessionStore;
   private readonly compaction: CompactionConfig;
   private readonly maxTokens: number;
-  private readonly idleTimeoutMS?: number;
-  private readonly onIdle?: (agent: string, channel: string) => void;
-  private readonly onEnd?: (sessionId: string, agent: string) => Promise<void>;
+  private readonly onEnd?: (sessionId: string, agent: string) => Promise<unknown>;
   private activeSessions = new Map<string, string>();
 
   constructor(options: SessionManagerOptions) {
     this.store = options.store;
     this.compaction = { ...DEFAULT_COMPACTION, ...options.compaction };
     this.maxTokens = options.maxTokens ?? 200_000;
-    this.idleTimeoutMS = options.idleTimeoutMS;
-    this.onIdle = options.onIdle;
     this.onEnd = options.onEnd;
     detectReboot(); // persist boot_id on startup
   }
@@ -64,6 +63,19 @@ export class SessionManager {
     this.store.ensureMainBranch(session.id);
     this.activeSessions.set(key, session.id);
     return session;
+  }
+
+  /** Open a session and register its foreground turn in one database transaction. */
+  beginForegroundTurn(agent: string, channel: string): { session: SessionRecord; token: string } {
+    const foreground = this.store.beginForegroundTurn(agent, channel);
+    try {
+      this.store.ensureMainBranch(foreground.session.id);
+      this.activeSessions.set(`${agent}:${channel}`, foreground.session.id);
+      return foreground;
+    } catch (error) {
+      this.store.finishForegroundTurn(foreground.token);
+      throw error;
+    }
   }
 
   newSession(agent: string, channel: string): SessionRecord {
