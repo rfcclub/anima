@@ -627,7 +627,10 @@ export class MeshJobConsumer {
         const transient = /HTTP 50\d|temporarily unavailable|heavy server load|Gateway Timeout/i.test(text);
         if (!transient) throw error;
         this.log("info", "mesh job diff retry", { agent: worker.agent, claimId: claim.id, repo, pr, attempts, error: redactSecrets(text) });
-        await Bun.sleep(500 * (2 - attempts));
+        // The backoff is under the same deadline as the read it follows: a lease lost or a deadline that passes
+        // while we wait ends the retry instead of sleeping it out and starting one more diff read (#729 review).
+        await untilAborted(lease.signal, Bun.sleep(DIFF_RETRY_BACKOFF_MS));
+        if (lease.signal.aborted) throw error;
         return attempt(attempts - 1);
       }
     };
@@ -886,6 +889,9 @@ export function findReview(reviews: PullRequestReview[], agent: string, headSha:
     && Date.parse(review.submittedAt) >= since,
   ) ?? null;
 }
+
+/** How long a transient diff read waits before its one retry; a one-shot retry needs no exponential schedule. */
+const DIFF_RETRY_BACKOFF_MS = 500;
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
