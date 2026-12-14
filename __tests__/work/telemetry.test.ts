@@ -416,7 +416,7 @@ describe("a work leaves one current outcome record (AC-2)", () => {
     // back to runnable, so a blocked outcome left behind must go as well.
     store.createWork({
       repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: WORK,
-      config: loadWorkConfig({ caps: { maxSessions: 1, sessionWallMs: 1000, workWallMs: 1000 } }),
+      config: loadWorkConfig({ caps: { sessionWallMs: 1000 } }),
     });
     const reserved = store.reserveSession(WORK, { jobId: "j", claimId: "c1" }, "loop");
     if (!reserved.ok) throw new Error(reserved.reason);
@@ -425,8 +425,8 @@ describe("a work leaves one current outcome record (AC-2)", () => {
       sessionId: reserved.session.sessionId, workId: WORK, adapter: "loop", stopCause: "deadline", cessation: "proven",
       cessationCheck: null, head: HEAD, status: "", evidence: "unavailable", trusted: true, interrupted: false,
     });
+    store.setState(WORK, "blocked", "execution time limit reached");
     const spent = store.getWork(WORK)!;
-    expect(store.reserveSession(WORK, { jobId: "j2", claimId: "c2" }, "loop")).toEqual({ ok: false, reason: "sessions" });
     expect(store.getOutcomeTelemetry(WORK)!.state).toBe("blocked");
 
     const continued = store.continueAfterLimit({

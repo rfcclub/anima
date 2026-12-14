@@ -11,6 +11,7 @@ import { buildSystemPrompt, buildSystemPromptFromPlan, injectIdentityAnchor } fr
 import type { LoadedAgent } from "../agents/loader";
 import { realCartridgePolicies } from "../agents/incarnation-adapter";
 import { resolveExecutionPlan } from "../cartridge/activation";
+import { cartridgeCompositionPath, planPreferences, planWriteScopes } from "../cartridge/composition";
 import { CartridgeLoader } from "../cartridge/loader";
 import type { CartridgeEntry, CartridgeRegistry } from "../cartridge/registry";
 import { executeRetrievalPlan } from "../cartridge/retrieval";
@@ -20,6 +21,7 @@ import { DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import type { MemoryAdapter } from "../memory/adapter";
 import { NullMemoryAdapter } from "../memory/null-adapter";
 import type { SessionStore } from "../memory/session-store";
+import type { CartridgesConfig } from "../config/types";
 import { DefaultPromptAssembler } from "../substrate/default-prompt-assembler";
 import type { SubstrateView } from "../substrate/substrate-view";
 import { buildCurrentIdentitySummary } from "./current-identity-summary";
@@ -39,6 +41,12 @@ export interface AnimaProjectionCompilerOptions {
   /** Invocation-scoped read port; it must not be recovered from AgentSession. */
   memoryAdapter?: MemoryAdapter;
   memoryRecall?: { sessionStore?: SessionStore; sessionId?: string };
+  /**
+   * The short shared-knowledge catalog agents are told about (what the colony's
+   * shared directory holds, how much, how fresh, how to query it). Read per
+   * compile so freshness is never a stale constant; empty text omits the section.
+   */
+  sharedKnowledgeCatalog?: () => string;
 }
 
 /**
@@ -50,14 +58,6 @@ export function createAnimaProjectionCompiler(
   options: AnimaProjectionCompilerOptions,
 ): AnimaProjectionCompiler {
   return new AnimaProjectionCompiler(options);
-}
-
-interface CartridgeConfig {
-  universal?: string[];
-  defaults?: string[];
-  defaultRole?: string;
-  selfSelect?: string;
-  budgetTokens?: number;
 }
 
 /**
@@ -80,10 +80,8 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
     if (!agent.geneContent.trim()) throw new Error("loaded gene content is required");
     if (!Array.isArray(agent.sessionContextFiles)) throw new Error("loaded boot context is required");
 
-    const cartridges = (agent.config as { cartridges?: CartridgeConfig }).cartridges ?? {};
-    const requiresExecutionPlan = Boolean(
-      cartridges.universal?.length || cartridges.defaults?.length || cartridges.defaultRole,
-    );
+    const cartridges = agent.config.cartridges ?? {};
+    const requiresExecutionPlan = cartridgeCompositionPath(agent.config.cartridges) === "execution-plan";
     const { executionPlan, entries } = await this.resolveExecutionPlan(request, cartridges, requiresExecutionPlan);
     if (!agent.substrateAdapter || !agent.substrateViewLayer) {
       throw new Error("substrate adapter and view layer must be configured together");
@@ -113,11 +111,13 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
         currentIdentitySummary,
         trustedMemories,
         unverifiedMemories,
+        sharedKnowledgeCatalog: this.sharedKnowledgeCatalog(),
       })
       : buildSystemPrompt(agent, {
         mode: request.mode,
         recentEvents: this.options.recentEvents ?? [],
         currentIdentitySummary,
+        sharedKnowledgeCatalog: this.sharedKnowledgeCatalog(),
       });
 
     const substrateView = await this.buildSubstrateView(executionPlan);
@@ -143,9 +143,18 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
     };
   }
 
+  /** A catalog failure is never a projection failure: the agent simply sees no catalog. */
+  private sharedKnowledgeCatalog(): string {
+    try {
+      return this.options.sharedKnowledgeCatalog?.() ?? "";
+    } catch {
+      return "";
+    }
+  }
+
   private async resolveExecutionPlan(
     request: ProjectionCompileRequest,
-    cartridges: CartridgeConfig,
+    cartridges: CartridgesConfig,
     required: boolean,
   ): Promise<{ executionPlan: ExecutionPlan | null; entries: CartridgeEntry[] }> {
     if (!required) return { executionPlan: null, entries: [] };
@@ -161,11 +170,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
         mode: request.mode,
         message: request.message,
         identity: request.identity,
-        selfSelect: cartridges.selfSelect,
-        defaultRole: cartridges.defaultRole,
-        defaults: cartridges.defaults,
-        universal: cartridges.universal,
-        budgetTokens: cartridges.budgetTokens,
+        ...planPreferences(cartridges),
         cartridgeOverride: request.cartridgeOverride,
         recentTasks: recentTasksFromEvents(this.options.recentEvents ?? []),
       },
@@ -225,13 +230,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
 
 function writeScopes(plan: ExecutionPlan | null, entries: CartridgeEntry[]): RuntimeProjection["writeScopes"] {
   if (!plan) return [...DEFAULT_WRITE_SCOPES];
-  const byName = new Map(entries.map((entry) => [entry.name, entry]));
-  const active = [plan.interactionPersona, plan.workingRole, plan.task]
-    .filter((block): block is NonNullable<typeof block> => Boolean(block))
-    .map((block) => byName.get(block.name)?.memory)
-    .filter((policy): policy is NonNullable<typeof policy> => Boolean(policy));
-  if (active.length === 0) return [...DEFAULT_WRITE_SCOPES];
-  return active[0].writeScopes.filter((scope) => active.slice(1).every((policy) => policy.writeScopes.includes(scope)));
+  return planWriteScopes(plan, entries);
 }
 
 function cartridgeVersions(plan: ExecutionPlan | null): Record<string, string> {

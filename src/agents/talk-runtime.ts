@@ -10,6 +10,7 @@ import type {
 import type { CircuitBreaker } from "../providers/circuit-breaker";
 import type { ProviderRegistry } from "../providers/registry";
 import { TurnRunner, type TurnContext } from "./turn-runner";
+import type { ToolCallRecord } from "../mesh-jobs/review-text";
 import { ModeRouter } from "../providers/router";
 
 /** Same cap as AgentSession.runToolLoop's MAX_TOOL_ITERATIONS. */
@@ -83,11 +84,17 @@ export type TalkToolLoopInput = TalkToolLoopBase & (
 export interface TalkToolLoopResult {
   result: ProviderResponse;
   toolOutputs: string[];
+  /**
+   * Every call the loop made, with its arguments and result (#725). A caller that must know *which* tool call
+   * succeeded — a posted review, say — cannot read that from a `[name] output` prefix.
+   */
+  toolCalls: ToolCallRecord[];
 }
 
 /** Thin CLI adapter: shared runner owns permission, messages, execution and caps. */
 export async function runTalkToolLoop(input: TalkToolLoopInput): Promise<TalkToolLoopResult> {
   const toolOutputs: string[] = [];
+  const toolCalls: ToolCallRecord[] = [];
   let result = input.first;
   for await (const event of new TurnRunner().run({
     provider: { name: "talk", query: async ({ messages }) => input.query([...messages]) },
@@ -101,11 +108,16 @@ export async function runTalkToolLoop(input: TalkToolLoopInput): Promise<TalkToo
   })) {
     if (event.type === "error") throw event.error;
     if (event.type === "done") result = event.response;
-    if (event.type === "tool-result" && !event.blocked) {
-      const snippet = event.result.length > FALLBACK_SNIPPET_CHARS
-        ? `${event.result.substring(0, FALLBACK_SNIPPET_CHARS)}\n...(truncated)` : event.result;
-      toolOutputs.push(`[${event.call.name}] ${snippet}`);
+    if (event.type === "tool-result") {
+      toolCalls.push({
+        name: event.call.name, arguments: event.call.arguments, result: event.result, blocked: event.blocked,
+      });
+      if (!event.blocked) {
+        const snippet = event.result.length > FALLBACK_SNIPPET_CHARS
+          ? `${event.result.substring(0, FALLBACK_SNIPPET_CHARS)}\n...(truncated)` : event.result;
+        toolOutputs.push(`[${event.call.name}] ${snippet}`);
+      }
     }
   }
-  return { result, toolOutputs };
+  return { result, toolOutputs, toolCalls };
 }

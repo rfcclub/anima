@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildHostPublish, hostBaseSha, optionalBaseSha } from "../../src/work/production";
+import { buildHostCheckpoint, buildHostPublish, hostBaseSha, optionalBaseSha } from "../../src/work/production";
 import type { Publisher } from "../../src/work/publish";
 import type { WorkRecord } from "../../src/work/store";
 
@@ -13,6 +13,12 @@ describe("buildHostPublish", () => {
 
   test("is a function when work.hostPublish is true", () => {
     expect(typeof buildHostPublish({ hostPublish: true }, publisher)).toBe("function");
+  });
+});
+
+describe("buildHostCheckpoint", () => {
+  test("is bound whether or not work.hostPublish is on: a limit stop checkpoints even with the host publish off", () => {
+    expect(typeof buildHostCheckpoint()).toBe("function");
   });
 });
 

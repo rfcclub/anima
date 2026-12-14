@@ -5,6 +5,8 @@ import { meterProvider, type MeterOptions } from "../cost/meter";
 import { OpenAIv1ChatProvider } from "./openai-v1-chat";
 import { OpenAIv1ResponseProvider } from "./openai-v1-response";
 import type { ProviderRegistry } from "./registry";
+import { orderByCost, type BudgetDecision } from "../cost/budget";
+import type { ModelPrice } from "../cost/pricing";
 
 type ProviderFactory = (providerId: string, provider: ProviderDef) => Provider;
 
@@ -17,6 +19,14 @@ interface ModeRouterOptions {
   breaker?: CircuitBreaker;
   /** Where the leaf calls this router makes are recorded (injectable for testing). */
   meter?: MeterOptions;
+  /**
+   * Daily budget check (anima #30), read before each query that names an agent. Over the cap the
+   * query runs only on the models the owner listed in `downgradeTo` (cheapest first, within its own
+   * route), or is refused until the owner approves more budget.
+   */
+  budget?: { check(agentId: string): BudgetDecision | Promise<BudgetDecision> };
+  /** Price lookup used to rank models for a downgrade (injectable for testing). Default: the pricing table. */
+  priceOf?: (provider: string, model: string) => ModelPrice;
 }
 
 const FALLBACK_CODES = new Set(["RATE_LIMITED", "QUOTA_EXHAUSTED", "SERVER_ERROR", "TIMEOUT"]);
@@ -34,6 +44,8 @@ export class ModeRouter {
   private readonly breaker: CircuitBreaker;
   private readonly agentProviderConfig?: ProviderConfig;
   private readonly meterOptions?: MeterOptions;
+  private readonly budget?: ModeRouterOptions["budget"];
+  private readonly priceOf?: ModeRouterOptions["priceOf"];
 
   constructor(
     private readonly registry: ProviderRegistry,
@@ -45,6 +57,8 @@ export class ModeRouter {
     this.agentProviderConfig = options.providerConfig;
     this.breaker = options.breaker ?? new CircuitBreaker();
     this.meterOptions = options.meter;
+    this.budget = options.budget;
+    this.priceOf = options.priceOf;
   }
 
   resolve(mode: TaskMode): ModelRef[] {
@@ -74,14 +88,58 @@ export class ModeRouter {
   }
 
   async query(req: ProviderRequest, mode: TaskMode): Promise<ProviderResponse> {
+    req.signal?.throwIfAborted();
     const chain = this.buildChain();
+
+    const allowed = await this.budgetRoute(req);
+    req.signal?.throwIfAborted();
 
     // If agent has a fallback config, use that chain. Otherwise use modeMap resolution.
     if (chain.length > 0) {
-      return this.queryChain(req, chain);
+      return this.queryChain(req, allowed ? this.approvedCheapestFirst(req, chain, (entry) => entry.ref, allowed) : chain);
     }
 
-    return this.queryModeMap(req, mode);
+    const refs = this.resolve(mode);
+    return this.queryModeMap(req, allowed ? this.approvedCheapestFirst(req, refs, (ref) => ref, allowed) : refs);
+  }
+
+  /**
+   * The daily budget check for the requesting agent. Undefined means the usual route. Over the cap
+   * with `downgrade`, the models the owner listed in `downgradeTo`; over the cap with `request` or
+   * `pause`, the call is refused, so the agent spends nothing more until the owner approves more
+   * budget or the day ends.
+   */
+  private async budgetRoute(req: ProviderRequest): Promise<Set<string> | undefined> {
+    if (!this.budget || !req.agent) return undefined;
+    const decision = await this.budget.check(req.agent);
+    if (decision.state !== "exceeded") return undefined;
+    if (decision.action === "downgrade" && decision.downgradeTo?.length) return new Set(decision.downgradeTo);
+    throw new ProviderError("QUOTA_EXHAUSTED", "router", `${req.agent} reached its daily budget cap; waiting for the owner to approve more`);
+  }
+
+  /**
+   * The request's own route cut to the models the owner approved for a downgrade, cheapest first,
+   * the rest of them behind it as fallback. Only models this request could already use are kept, so a
+   * downgrade never reaches a provider outside the route. When none of the route's models is
+   * approved, the call is refused rather than run on a model nobody vouched for.
+   */
+  private approvedCheapestFirst<T>(req: ProviderRequest, route: T[], refOf: (entry: T) => ModelRef, allowed: Set<string>): T[] {
+    const resolved: Array<{ entry: T; provider: string; model: string }> = [];
+    for (const entry of route) {
+      if (!allowed.has(refOf(entry))) continue;
+      try {
+        const { provider, model } = this.registry.resolve(refOf(entry));
+        resolved.push({ entry, provider: provider.id, model: model.id });
+      } catch {
+        // A ref the registry cannot resolve is not a candidate.
+      }
+    }
+    const ordered = orderByCost(resolved, this.priceOf).map((c) => c.entry);
+    if (ordered.length === 0) {
+      throw new ProviderError("QUOTA_EXHAUSTED", "router", `${req.agent} reached its daily budget cap and no model in this route is listed in downgradeTo`);
+    }
+    console.log(`[budget] ${req.agent} is over its daily cap; using the approved model ${refOf(ordered[0]!)} first`);
+    return ordered;
   }
 
   /** Query using the agent's fallback chain (retry + breaker). */
@@ -89,6 +147,7 @@ export class ModeRouter {
     const errors: { ref: string; code: string; message: string }[] = [];
 
     for (const entry of chain) {
+      req.signal?.throwIfAborted();
       const { provider, model } = this.registry.resolve(entry.ref);
 
       // Check breaker — skip if OPEN
@@ -104,10 +163,12 @@ export class ModeRouter {
       let lastError: ProviderError | undefined;
       for (let attempt = 1; attempt <= entry.retry; attempt++) {
         try {
+          req.signal?.throwIfAborted();
           const result = await this.providerFor(provider).query({
             ...req,
             model: model.id,
           });
+          req.signal?.throwIfAborted();
           if (isAsyncGenerator(result)) {
             throw new ProviderError("SERVER_ERROR", provider.id, "streaming provider responses are not supported by ModeRouter");
           }
@@ -119,10 +180,12 @@ export class ModeRouter {
             this.breaker.recordSuccess(provider.id);
             console.log(`[breaker] ${provider.id} half-open → closed`);
           } else {
-            await this.breaker.recordModelSuccess(provider.id);
+            await this.breaker.recordModelSuccess(provider.id, req.signal);
           }
+          req.signal?.throwIfAborted();
           return result;
         } catch (error) {
+          req.signal?.throwIfAborted();
           if (error instanceof ProviderError) {
             lastError = error;
             if (error.code === "AUTH_ERROR") {
@@ -141,11 +204,13 @@ export class ModeRouter {
 
       // All retries exhausted (or auth error)
       if (lastError) {
+        req.signal?.throwIfAborted();
         errors.push({ ref: entry.ref, code: lastError.code, message: lastError.message });
 
         // Open breaker if retries exhausted on transient errors
         if (lastError.code !== "AUTH_ERROR") {
           const prevState = (await this.breaker.getState(provider.id))?.state;
+          req.signal?.throwIfAborted();
           this.breaker.recordFailure(provider.id);
           const newState = (await this.breaker.getState(provider.id))?.state;
           if (prevState !== "open" && newState === "open") {
@@ -155,18 +220,20 @@ export class ModeRouter {
       }
     }
 
+    req.signal?.throwIfAborted();
     const trail = errors.map((e) => `${e.ref}: ${e.code} — ${e.message}`).join("; ");
     // Every entry refused the credentials: say so, so callers do not treat a revoked key as an outage.
     const code = errors.length > 0 && errors.every((e) => e.code === "AUTH_ERROR") ? "AUTH_ERROR" : "SERVER_ERROR";
     throw new ProviderError(code, "router", `all providers exhausted. tried: ${trail}`);
   }
 
-  /** Existing modeMap-based query (backward compatible — agents without fallback). */
-  private async queryModeMap(req: ProviderRequest, mode: TaskMode): Promise<ProviderResponse> {
+  /** Existing modeMap-based query (backward compatible — agents without fallback), over the given refs. */
+  private async queryModeMap(req: ProviderRequest, refs: ModelRef[]): Promise<ProviderResponse> {
     const skippedProviders = new Set<string>();
     const providerErrors: { ref: string; code: string; message: string }[] = [];
 
-    for (const ref of this.resolve(mode)) {
+    for (const ref of refs) {
+      req.signal?.throwIfAborted();
       const { provider, model } = this.registry.resolve(ref);
 
       // Breaker check for modeMap fallback too
@@ -182,15 +249,18 @@ export class ModeRouter {
       }
 
       try {
+        req.signal?.throwIfAborted();
         const result = await this.providerFor(provider).query({
           ...req,
           model: model.id,
         });
+        req.signal?.throwIfAborted();
         if (isAsyncGenerator(result)) {
           throw new ProviderError("SERVER_ERROR", provider.id, "streaming provider responses are not supported by ModeRouter");
         }
         return result;
       } catch (error) {
+        req.signal?.throwIfAborted();
         if (error instanceof ProviderError && error.code === "AUTH_ERROR") {
           skippedProviders.add(provider.id);
           providerErrors.push({ ref, code: error.code, message: error.message });
@@ -205,6 +275,7 @@ export class ModeRouter {
       }
     }
 
+    req.signal?.throwIfAborted();
     const trail = providerErrors.map((e) => `${e.ref}: ${e.code} — ${e.message}`).join("; ");
     throw new ProviderError("SERVER_ERROR", "router", `all providers exhausted. tried: ${trail}`);
   }

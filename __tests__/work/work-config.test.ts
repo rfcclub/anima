@@ -95,6 +95,27 @@ describe("work block", () => {
     expect(errorOf(() => loadMeshJobsConfig(path))).toContain(`work.${field}`);
   });
 
+  test("a re-review owner notice needs a work.ownerMeshId, and the deadlines default", () => {
+    write(base(workBlock()));
+    const w = loadMeshJobsConfig(path)!.work!;
+    expect(w.ownerMeshId).toBeUndefined();
+    expect(w.rereviewFirstDeadlineMs).toBe(900_000);
+    expect(w.rereviewSecondDeadlineMs).toBe(2_700_000);
+
+    write(base(workBlock({ ownerMeshId: "owner-anima-1@mac", rereviewFirstDeadlineMs: 60_000, rereviewSecondDeadlineMs: 180_000 })));
+    const set = loadMeshJobsConfig(path)!.work!;
+    expect(set.ownerMeshId).toBe("owner-anima-1@mac");
+    expect(set.rereviewFirstDeadlineMs).toBe(60_000);
+    expect(set.rereviewSecondDeadlineMs).toBe(180_000);
+  });
+
+  test("a malformed work.ownerMeshId or re-review deadline is refused, naming the field", () => {
+    for (const [field, value] of [["ownerMeshId", "not a mesh id"], ["ownerMeshId", ""], ["rereviewFirstDeadlineMs", 1000], ["rereviewSecondDeadlineMs", "soon"]] as const) {
+      write(base(workBlock({ [field]: value })));
+      expect(errorOf(() => loadMeshJobsConfig(path))).toContain(`work.${field}`);
+    }
+  });
+
   test("an unknown field is refused instead of ignored", () => {
     write(base(workBlock({ shell: "unrestricted" })));
     expect(errorOf(() => loadMeshJobsConfig(path))).toContain("work.shell");
