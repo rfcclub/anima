@@ -116,7 +116,7 @@ export interface MeshJobsWorkConfig {
    * How long a revise job may produce no report before its work is parked as stalled (rfcclub/anima#781). Default two
    * hours. Counted from the job's dispatch and from the last event that shows the job did something.
    */
-  reviseStallMs?: number;
+  reviseStallMs: number;
   releaseBackoffMs: number;
   reconcileIntervalMs: number;
   perToolCallMs: number;

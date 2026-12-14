@@ -84,7 +84,8 @@ seatbeltTest("regression: a recovered revision rejects unauthorized reviews and 
     const fakePr = join(root, "pr.json");
     const fakeReviews = join(root, "reviews.json");
     const configPath = join(root, "mesh-jobs.json");
-    writeFileSync(fakeIssue, JSON.stringify({ title: "issue", body: BODY }));
+    // The adapter refuses an issue response without a labels array (#733), so the stub carries one.
+    writeFileSync(fakeIssue, JSON.stringify({ title: "issue", body: BODY, labels: [] }));
     writeFileSync(fakePr, JSON.stringify({ number: pr.number, html_url: pr.url, state: pr.state, merged_at: null,
       head: { sha: head, ref: pr.headRef }, base: { ref: pr.baseRef, repo: { full_name: pr.repo } },
       body: pr.body, user: { login: pr.authorLogin } }));
@@ -203,6 +204,27 @@ test("the work retry-revise command still refuses an author the config does not 
     const proc = runRetry(root, workId, head);
     expect(proc.exitCode).not.toBe(0);
     expect(proc.stderr.toString()).toMatch(/author/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A command that declines to run must leave production state alone (rfcclub/anima#781). Without a work-loop config
+ * the refusal happens before `WorkStore.open()`, which with no explicit path resolves and migrates the live DB.
+ */
+test("the retry command refuses an unconfigured loop without creating the work database", () => {
+  const root = mkdtempSync(join(tmpdir(), "retry-revise-unconfigured-"));
+  try {
+    const dbPath = join(root, "work.db");
+    const proc = Bun.spawnSync({
+      cmd: [process.execPath, "src/cli.ts", "work", "retry-revise", "w1111111111", "--job", JOB, "--head", "d".repeat(40)],
+      env: { ...process.env, ANIMA_WORK_DB: dbPath, ANIMA_WORK_ROOT: root,
+        ANIMA_MESH_JOBS_CONFIG: join(root, "absent-mesh-jobs.json"), NODE_ENV: "test" },
+    });
+    expect(proc.exitCode).not.toBe(0);
+    expect(proc.stderr.toString()).toContain("the work loop is not configured");
+    expect(existsSync(dbPath)).toBe(false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -142,6 +142,7 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
         const config = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work ?? null;
         const { ghReader, spawnGh } = await import("./mesh-jobs/github");
         const { ghWorkGitHub } = await import("./work/gh-adapter");
+        if (!config) throw new Error("retry refused: the work loop is not configured");
         const gh = spawnGh();
         const store = WorkStore.open();
         try {

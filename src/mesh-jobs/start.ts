@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { MeshJobsClient } from "./client";
-import { loadMeshJobsConfig } from "./config";
+import { loadMeshJobsConfig, type MeshJobsWorkConfig } from "./config";
 import { MeshJobConsumer, type ConsumerLog, type TurnRunner, type WorkJobHandler } from "./consumer";
 import { ghReader, spawnGh } from "./github";
 import { formatIntentTarget, INTENT_REVIEW_ENV, type IntentTarget } from "../tools/review-budget";
@@ -48,6 +48,15 @@ export function singleFlightReconcile(run: () => Promise<void>): () => Promise<v
     if (!pending) pending = Promise.resolve().then(run).finally(() => { pending = undefined; });
     return pending;
   };
+}
+
+/**
+ * The part of the issue dispatcher's options that comes from the work config (rfcclub/anima#781). `reviseStallMs` is
+ * always present: `parseWork` fills the two-hour default, so the dispatcher's reviseWaiting honours the same deadline
+ * the reconciler parks on. Order mode replaces only approved-issue dispatch; reviews keep being dispatched.
+ */
+export function issueDispatchOptions(work: MeshJobsWorkConfig): { issueDispatch: boolean; reviseStallMs: number } {
+  return { issueDispatch: work.orderMode !== "active", reviseStallMs: work.reviseStallMs };
 }
 
 /** The child's environment: ours, with the intent-review target and the reviewed head set per turn, never inherited. */
@@ -305,8 +314,7 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           stopPipeline = startPipeline({
             configPath: defaultPipelineConfigPath(), gatewayUrl: config.gatewayUrl, work, presence, log,
             beforeIssueDispatch: reconcile,
-            issueDispatch: work.orderMode !== "active",
-            ...(work.reviseStallMs !== undefined ? { reviseStallMs: work.reviseStallMs } : {}),
+            ...issueDispatchOptions(work),
           });
         } catch (error) {
           log("error", "issue dispatch failed to start — non-fatal", { error: error instanceof Error ? error.message : String(error) });
