@@ -362,6 +362,11 @@ interface CheckedEnvelope {
   keyMaterial: Buffer;
 }
 
+type EnvelopeCheck =
+  | { kind: 'refused'; refusal: RefusedInspection }
+  | { kind: 'checked'; checked: CheckedEnvelope }
+  | { kind: 'legacy'; inspection: EnvelopeInspection };
+
 /**
  * Cryptographic inspection shared by both entry points. Returns one of three
  * distinct variants: a refusal, the verified envelope material plus the parsed
@@ -369,10 +374,7 @@ interface CheckedEnvelope {
  * complete legacy inspection. A legacy artifact is not an envelope, so its
  * result is never squeezed into the refusal field.
  */
-function checkEnvelope(encoded: unknown, policy: unknown, claimFreshness: boolean):
-  | { kind: 'refused'; refusal: RefusedInspection }
-  | { kind: 'checked'; checked: CheckedEnvelope }
-  | { kind: 'legacy'; inspection: EnvelopeInspection } {
+function checkEnvelope(encoded: unknown, policy: unknown, claimFreshness: boolean): EnvelopeCheck {
   const p = validatePolicy(policy);
   if (!p) return { kind: 'refused', refusal: refused('policy_invalid') };
 
