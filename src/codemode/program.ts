@@ -8,14 +8,14 @@
  * time, the number of inner calls and the captured output, and kills the child when any of them is exceeded.
  */
 
+import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProviderToolDefinition } from "../providers/interface";
 import { SANDBOX_BINARY, sandboxCommand, sanitizedEnv } from "../work/sandbox";
 import { spawnSession, type SessionHandle } from "../work/supervisor";
-import { makeLineStream, makeSocketWriter, type LineStream, type SocketWriter } from "./socket-lines";
-
+import { listenProgramSocket, makeLineStream } from "./socket-lines";
 
 export interface ProgramConfig {
   enabled: boolean;
@@ -39,8 +39,11 @@ export interface RunProgramOptions {
   home: string;
   denyReadRoots: string[];
   parentEnv: Record<string, string | undefined>;
-  /** Runs one inner call through the existing direct tool path. */
-  callTool: (call: ProgramCall) => Promise<ProgramInnerResult>;
+  /**
+   * Runs one inner call through the existing direct tool path. The signal is aborted when the program deadline expires
+   * while the call is still running, so the direct tool stops its own child instead of outliving the program.
+   */
+  callTool: (call: ProgramCall, signal?: AbortSignal) => Promise<ProgramInnerResult>;
   sandboxBinary?: string;
   signal?: AbortSignal;
   /** Receives the child handle so the caller can stop it with the rest of the session's processes. */
@@ -58,6 +61,11 @@ const MAX_SCRIPT_CHARS = 20_000;
  * likely to build; it still caps what one child can make the host hold, whole line by whole line, never byte by byte.
  */
 const MAX_REQUEST_CHARS = 8_000_000;
+/**
+ * How long the host waits for an aborted inner call to settle before it reports the timeout. The call's own sandboxed
+ * child is signalled first; the program's `stop()` then sweeps the work root, so a survivor is still proven.
+ */
+const CALL_STOP_GRACE_MS = 2_000;
 const INNER_TOOLS = new Set(["bash", "read", "write", "edit"]);
 const CHILD = fileURLToPath(new URL("./program-child.ts", import.meta.url));
 
@@ -135,58 +143,48 @@ function parseRequest(line: string): Request | null {
 }
 
 /**
- * A one-shot Unix socket between host and child, inside the work's temporary directory (the only socket grant a work
- * tool has). Resolves with the channel once the child connects. The writer lives beside the handler, because Bun
- * calls only the handler's `drain`; a `drain` property set on the socket object is never called.
+ * Runs one inner call under the program deadline. At the deadline the call is aborted, not merely abandoned: the
+ * direct tool receives the abort and stops its own sandboxed child, so no child process outlives the program.
+ *
+ * Exported for its own test: it needs no psychoscript, only that the abort reaches the call and that the answer does
+ * not wait on a call that ignores it.
  */
-function listenOnce(
-  path: string,
-  inbox: LineStream,
-): { close(): void; accepted: Promise<Channel>; flushed(ms: number): Promise<void> } {
-  let settle!: (channel: Channel) => void;
-  const accepted = new Promise<Channel>((resolve) => { settle = resolve; });
-  let opened = false;
-  // One connection per program, so one writer is enough.
-  let writer: SocketWriter | undefined;
-  const server = Bun.listen({
-    unix: path,
-    socket: {
-      data(_socket, chunk) { inbox.feed(chunk); },
-      open(socket) {
-        opened = true;
-        const out = makeSocketWriter(socket);
-        writer = out;
-        settle({
-          reply: (line) => { try { out.write(`${line}\n`); } catch { /* the child is gone */ } },
-          // Every reply written so far must reach the wire before the socket closes.
-          end: () => { void out.flush(500).then(() => { try { socket.end(); } catch { /* already closed */ } }); },
-        });
-      },
-      drain() { writer?.drain(); },
-      close() { inbox.end(); if (!opened) settle({ reply: () => {}, end: () => {} }); },
-      error() { inbox.end(); if (!opened) settle({ reply: () => {}, end: () => {} }); },
-    },
-  });
-  return {
-    close: () => { try { server.stop(true); } catch { /* already stopped */ } },
-    accepted,
-    // Stopping the listener would cut off a partly written reply, so the caller waits for the wire first.
-    flushed: (ms) => writer?.flush(ms) ?? Promise.resolve(),
-  };
-}
-
-interface Channel { reply(line: string): void; end(): void }
-
-/** A `callTool` that never runs past the program deadline: the host answers `timed out` and stops waiting. */
-function callBeforeDeadline<T>(work: Promise<T>, deadline: number, onLate: () => void): Promise<T | null> {
+export function callBeforeDeadline<T>(
+  start: (signal: AbortSignal) => Promise<T>,
+  deadline: number,
+  onLate: () => void,
+): Promise<T | null> {
   const remaining = deadline - Date.now();
   if (remaining <= 0) { onLate(); return Promise.resolve(null); }
+  const controller = new AbortController();
+  const work = start(controller.signal);
+  let expired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<null>((resolve) => {
-    timer = setTimeout(() => { onLate(); resolve(null); }, remaining);
+  const atDeadline = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      expired = true;
+      onLate();
+      // Abort before giving up on the promise: the tool stops its own sandboxed child, and only then does this
+      // resolve, so "timed out and stopped" is reported after that child is gone rather than while it still runs.
+      controller.abort();
+      void settleWithin(work, CALL_STOP_GRACE_MS).then(() => resolve(null));
+    }, remaining);
   });
-  return Promise.race([work, expired]).finally(() => { if (timer) clearTimeout(timer); });
+  // A call that answers while it is being stopped still counts as expired: the deadline passed, and its text is not a
+  // result the program asked for in time.
+  return Promise.race([work.then((value) => (expired ? null : value)), atDeadline])
+    .finally(() => { if (timer) clearTimeout(timer); });
 }
+
+/**
+ * Waits for an aborted call to settle, but never longer than `ms`: a child that ignores its abort must not keep the
+ * program's answer waiting. The program's own stop sweeps the work root afterwards, so a survivor is still proven.
+ */
+const settleWithin = (work: Promise<unknown>, ms: number): Promise<void> =>
+  Promise.race([
+    work.then(() => {}, () => {}),
+    new Promise<void>((resolve) => { setTimeout(resolve, ms); }),
+  ]);
 
 export async function runProgram(options: RunProgramOptions): Promise<string> {
   const script = options.script;
@@ -209,7 +207,9 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
   let unansweredOverflow = false;
   let replyOverflow: (head: string) => void = () => { unansweredOverflow = true; };
   const inbox = makeLineStream({ maxChars: MAX_REQUEST_CHARS, onOverflow: (head) => replyOverflow(head) });
-  const { close, accepted, flushed } = listenOnce(socketPath, inbox);
+  // Only the connection carrying this nonce is read; anything else that reaches the socket is refused and closed.
+  const nonce = randomBytes(12).toString("hex");
+  const { close, accepted, flushed } = listenProgramSocket(socketPath, inbox, nonce);
   let handle: SessionHandle;
   try {
     handle = spawnSession({
@@ -219,6 +219,9 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
         options.sandboxBinary ?? SANDBOX_BINARY,
       ),
       cwd: options.tree,
+      // The nonce proves which connection is the program's own child. It travels on the child's standard input, not on
+      // its command line, because any process in the sandbox can read another's argument list but not its pipes.
+      stdin: nonce,
       env: sanitizedEnv(options.parentEnv, { home: options.home, tmp: options.tmp }),
       root: options.root,
       deadlineMs: timeoutMs,
@@ -285,9 +288,11 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
           channel.end();
           break;
         }
-        const result = await callBeforeDeadline(options.callTool({ name: request.name, args }), deadline, () => {
-          timedOut = true;
-        });
+        const result = await callBeforeDeadline(
+          (inner) => options.callTool({ name: request.name, args }, inner),
+          deadline,
+          () => { timedOut = true; },
+        );
         if (result === null) {
           channel.reply(JSON.stringify({ t: "result", id: request.id, text: "Error: program timed out", ok: false }));
           channel.end();

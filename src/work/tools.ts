@@ -106,16 +106,19 @@ const EDIT_SCRIPT = [
  * The offered tools. `program` is appended only when the operator enabled it and this runtime can host it; when it is
  * enabled but the Bun release is too old, one log line says why and the list is unchanged.
  */
-function definitionsFor(input: WorkToolsInput, plugins: ReturnType<typeof prepareWorkPlugins>): ProviderToolDefinition[] {
+function definitionsFor(
+  input: WorkToolsInput,
+  plugins: ReturnType<typeof prepareWorkPlugins>,
+  programProblem: string | null,
+): ProviderToolDefinition[] {
   const base = [
     ...DEFINITIONS,
     ...(input.codeMap?.enabled ? [CODE_MAP_DEFINITION] : []),
     ...plugins.definitions,
   ];
   if (!input.program?.enabled) return base;
-  const problem = programRuntimeProblem();
-  if (problem !== null) {
-    input.logLine?.(`program tool is configured but not offered: ${problem}`);
+  if (programProblem !== null) {
+    input.logLine?.(`program tool is configured but not offered: ${programProblem}`);
     return base;
   }
   return [...base, PROGRAM_DEFINITION];
@@ -123,6 +126,9 @@ function definitionsFor(input: WorkToolsInput, plugins: ReturnType<typeof prepar
 
 export function createWorkTools(input: WorkToolsInput): WorkTools {
   const binary = input.binary ?? SANDBOX_BINARY;
+  // The same answer decides whether the tool is offered and whether a call is run: a runtime that cannot host the
+  // tool must refuse it as unknown, not accept a call it cannot complete.
+  const programProblem = input.program?.enabled ? programRuntimeProblem() : null;
   const maxOutput = input.maxOutput ?? 60_000;
   const active = new Set<SessionHandle>();
   const plugins = prepareWorkPlugins(input.plugins);
@@ -260,7 +266,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
         case "program": {
           const script = str("script");
           if (script === null) return { text: "Error: program needs a script string", ok: false };
-          if (!input.program?.enabled) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          if (!input.program?.enabled || programProblem !== null) return { text: `Error: unknown tool ${call.name}`, ok: false };
           const text = await runProgram({
             script,
             config: input.program,
@@ -268,9 +274,14 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
             denyReadRoots: input.denyReadRoots, parentEnv: input.parentEnv, sandboxBinary: binary,
             onHandle: (h) => active.add(h),
             onHandleDone: (h) => active.delete(h),
-            callTool: async (inner) => {
+            callTool: async (inner, innerSignal) => {
               const close = input.programStep?.(inner);
-              const outcome = await executeWithOutcome({ id: `${call.id}:${inner.name}`, name: inner.name, arguments: JSON.stringify(inner.args) }, signal);
+              // The program's deadline aborts `innerSignal`; the session's own signal still ends the call on a stop.
+              const callSignal = !innerSignal ? signal : signal ? AbortSignal.any([signal, innerSignal]) : innerSignal;
+              const outcome = await executeWithOutcome(
+                { id: `${call.id}:${inner.name}`, name: inner.name, arguments: JSON.stringify(inner.args) },
+                callSignal,
+              );
               close?.(outcome.ok);
               return outcome;
             },
@@ -301,7 +312,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
     (await executeWithOutcome(call, signal)).text;
 
   return {
-    definitions: definitionsFor(input, plugins),
+    definitions: definitionsFor(input, plugins, programProblem),
     execute,
     executeWithOutcome,
     async stopAll(): Promise<StopResult> {
