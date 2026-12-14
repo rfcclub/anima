@@ -16,6 +16,7 @@ import {
   captureProtectedBaseline,
   createLowBackend,
   mapLowExitCode,
+  safeReadRegularFile,
   verifyHostEvidence,
   type PairBackend,
   type PairBackendResult,
@@ -1303,6 +1304,162 @@ describe("Pair mode (rfcclub/anima#275)", () => {
       expect(evGrandchild.checks[0]?.exitCode).toBe(124);
       expect(evGrandchild.checks[0]?.output).toContain("timed out after 120ms");
       expect(elapsed).toBeLessThan(600);
+    }
+  });
+
+  test("round-4 regressions: low pgid/cap + activeChild guard, index hidden flags, non-regular fstat safety, post-check ordering", async () => {
+    // (a) low backend run() abort & controlTimeoutMs bound grandchildren holding stdout/stderr open,
+    // and stale terminated run() finally does not clear a newer run()'s activeChild.
+    {
+      const { repoDir } = createTempGitRepo();
+      const grandchildLowPath = join(repoDir, "grandchild-low.sh");
+      writeFileSync(
+        grandchildLowPath,
+        [
+          "#!/bin/sh",
+          "trap '' TERM",
+          "sleep 30 &",
+          "echo '{\"sessionId\":\"gc-sess-1\",\"status\":\"running\"}'",
+          "sleep 30",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+
+      const backend = createLowBackend({
+        binary: "sh",
+        baseArgs: [grandchildLowPath],
+        controlTimeoutMs: 120,
+      });
+
+      // 1) controlTimeoutMs with SIGTERM-trapping child + sleeping grandchild holding stdout open.
+      const tCtrl0 = Date.now();
+      await expect(backend.steer!("gc-sess-1", "ping", repoDir)).rejects.toThrow(/timed out/i);
+      expect(Date.now() - tCtrl0).toBeLessThan(1000);
+
+      // 2) run() abort with SIGTERM-trapping child + sleeping grandchild holding stdout open.
+      const ac1 = new AbortController();
+      const tRun0 = Date.now();
+      const run1Promise = backend.run({
+        taskId: "t-gc-1",
+        prompt: "work",
+        cwd: repoDir,
+        candidate: { backend: "low", provider: "test", model: "m" },
+        signal: ac1.signal,
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      ac1.abort();
+      const run1 = await run1Promise;
+      expect(run1.state).toBe("error");
+      expect(Date.now() - tRun0).toBeLessThan(1200);
+
+      // 3) Starting run2 right as run1 is aborted preserves run2's activeChild so abort() kills run2.
+      const acOld = new AbortController();
+      const runOldPromise = backend.run({
+        taskId: "t-old",
+        prompt: "old",
+        cwd: repoDir,
+        candidate: { backend: "low", provider: "test", model: "m" },
+        signal: acOld.signal,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      acOld.abort();
+
+      // Immediately start runNew before runOld finishes SIGTERM grace/finally.
+      const runNewPromise = backend.run({
+        taskId: "t-new",
+        prompt: "new",
+        cwd: repoDir,
+        candidate: { backend: "low", provider: "test", model: "m" },
+      });
+      await runOldPromise;
+      await new Promise((r) => setTimeout(r, 60));
+
+      // Now call backend.abort() directly (no AbortSignal on runNew): it must still kill runNew.
+      const tAbortNew0 = Date.now();
+      await backend.abort!("gc-sess-1", repoDir);
+      const runNew = await runNewPromise;
+      expect(runNew.state).toBe("error");
+      expect(Date.now() - tAbortNew0).toBeLessThan(1200);
+    }
+
+    // (b) --assume-unchanged and --skip-worktree on a non-protected tracked file fail closed
+    // and change treeDigest.
+    {
+      const { repoDir } = createTempGitRepo();
+      const evClean = await verifyHostEvidence({ cwd: repoDir, baseBranch: "main" });
+      expect(evClean.verified).toBe(true);
+
+      // --assume-unchanged on non-protected README.md
+      Bun.spawnSync(["git", "update-index", "--assume-unchanged", "README.md"], { cwd: repoDir });
+      writeFileSync(join(repoDir, "README.md"), "# hidden assume-unchanged mutation\n");
+      const evAssume = await verifyHostEvidence({ cwd: repoDir, baseBranch: "main" });
+      expect(evAssume.verified).toBe(false);
+      expect(evAssume.changedFiles).toContain("README.md");
+      expect(evAssume.reasons.some((r) => /--assume-unchanged|--skip-worktree/i.test(r))).toBe(true);
+      expect(evAssume.treeDigest).not.toBe(evClean.treeDigest);
+
+      // Further modifying the hidden file must also change treeDigest.
+      writeFileSync(join(repoDir, "README.md"), "# hidden assume-unchanged mutation v2\n");
+      const evAssume2 = await verifyHostEvidence({ cwd: repoDir, baseBranch: "main" });
+      expect(evAssume2.treeDigest).not.toBe(evAssume.treeDigest);
+
+      // Clear --assume-unchanged, reset, then test --skip-worktree on non-protected README.md.
+      Bun.spawnSync(["git", "update-index", "--no-assume-unchanged", "README.md"], { cwd: repoDir });
+      Bun.spawnSync(["git", "checkout", "--", "README.md"], { cwd: repoDir });
+      Bun.spawnSync(["git", "update-index", "--skip-worktree", "README.md"], { cwd: repoDir });
+      writeFileSync(join(repoDir, "README.md"), "# hidden skip-worktree mutation\n");
+      const evSkip = await verifyHostEvidence({ cwd: repoDir, baseBranch: "main" });
+      expect(evSkip.verified).toBe(false);
+      expect(evSkip.changedFiles).toContain("README.md");
+      expect(evSkip.reasons.some((r) => /--assume-unchanged|--skip-worktree/i.test(r))).toBe(true);
+      expect(evSkip.treeDigest).not.toBe(evClean.treeDigest);
+    }
+
+    // (c) Opening a FIFO or /dev/zero via safeReadRegularFile / captureProtectedBaseline never blocks or loops.
+    {
+      const { repoDir } = createTempGitRepo();
+      const fifoPath = join(repoDir, "nonblock.fifo");
+      const mk = Bun.spawnSync(["mkfifo", fifoPath]);
+      expect(mk.exitCode).toBe(0);
+
+      const t0 = Date.now();
+      const fifoRes = safeReadRegularFile(fifoPath);
+      expect(fifoRes).toEqual({ kind: "non_regular", detail: "fifo" });
+
+      if (existsSync("/dev/zero")) {
+        const zeroRes = safeReadRegularFile("/dev/zero");
+        expect(zeroRes).toEqual({ kind: "non_regular", detail: "char_device" });
+      }
+      expect(Date.now() - t0).toBeLessThan(1000);
+    }
+
+    // (d) A host verification check that exits 0 while mutating a protected file is caught by
+    // protectedViolations and fails verified === false (no check-mutation TOCTOU).
+    {
+      const { repoDir } = createTempGitRepo();
+      const protect = ["secrets.cfg"];
+      const baseline = captureProtectedBaseline(repoDir, protect);
+
+      const evMutatingCheck = await verifyHostEvidence({
+        cwd: repoDir,
+        baseBranch: "main",
+        protect,
+        protectedBaseline: baseline,
+        checks: [
+          {
+            name: "mutates-protected",
+            command: [
+              process.execPath,
+              "-e",
+              "require('node:fs').writeFileSync('secrets.cfg', 'tampered-by-check=true\\n');",
+            ],
+          },
+        ],
+      });
+      expect(evMutatingCheck.checks[0]?.passed).toBe(true);
+      expect(evMutatingCheck.protectedViolations).toContain("secrets.cfg");
+      expect(evMutatingCheck.verified).toBe(false);
+      expect(evMutatingCheck.reasons.some((r) => /protected paths modified/i.test(r))).toBe(true);
     }
   });
 });

@@ -10,7 +10,11 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sanitizedEnv } from "../work/sandbox";
-import { killWithEscalation } from "./process";
+import {
+  USE_PROCESS_GROUP,
+  awaitBoundedProcess,
+  killWithEscalation,
+} from "./process";
 import type {
   PairBackend,
   PairBackendResult,
@@ -133,31 +137,6 @@ function parseLowJsonOutput(stdout: string): ParsedLowOutput {
   return {};
 }
 
-async function readStreamWithActivity(
-  stream: ReadableStream<Uint8Array> | null,
-  onChunk?: (text: string) => void,
-): Promise<string> {
-  if (!stream) return "";
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let output = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const text = decoder.decode(value, { stream: true });
-      output += text;
-      if (text.length > 0) onChunk?.(text);
-    }
-    output += decoder.decode();
-  } catch {
-    // Stream closed on abort/kill.
-  } finally {
-    reader.releaseLock();
-  }
-  return output;
-}
-
 function createIsolatedRunDirs(): { root: string; home: string; tmp: string } {
   const root = mkdtempSync(join(tmpdir(), "anima-pair-low-"));
   const home = join(root, "home");
@@ -176,6 +155,7 @@ export function createLowBackend(config: LowBackendConfig = {}): PairBackend {
   const now = config.now ?? (() => Date.now());
 
   let activeChild: ReturnType<typeof Bun.spawn> | null = null;
+  let activeAbortController: AbortController | null = null;
 
   function buildControlArgs(sessionId: string, command: string): string[] {
     const args = [binary, ...baseArgs];
@@ -188,8 +168,6 @@ export function createLowBackend(config: LowBackendConfig = {}): PairBackend {
 
   async function runControlCommand(sessionId: string, command: string, cwd: string): Promise<string> {
     const dirs = createIsolatedRunDirs();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let killPromise: Promise<void> | undefined;
     try {
       const env = buildLowEnv(
         config.parentEnv ?? process.env,
@@ -200,34 +178,26 @@ export function createLowBackend(config: LowBackendConfig = {}): PairBackend {
       const child = Bun.spawn(buildControlArgs(sessionId, command), {
         cwd,
         env,
+        detached: USE_PROCESS_GROUP,
         stdout: "pipe",
         stderr: "pipe",
       });
-      let timedOut = false;
-      if (controlTimeoutMs > 0) {
-        timer = setTimeout(() => {
-          timedOut = true;
-          killPromise = killWithEscalation(child);
-        }, controlTimeoutMs);
-      }
-      const [stdout, stderr, exitCode] = await Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-        child.exited,
-      ]);
-      if (killPromise) await killPromise;
-      if (timedOut) {
+      const result = await awaitBoundedProcess({
+        child,
+        timeoutMs: controlTimeoutMs,
+        processGroup: USE_PROCESS_GROUP,
+      });
+      if (result.timedOut) {
         throw new Error(`low control command "${command}" timed out after ${controlTimeoutMs}ms`);
       }
-      if (exitCode !== 0) {
-        const detail = stderr.trim() || stdout.trim();
+      if (result.exitCode !== 0) {
+        const detail = result.stderr.trim() || result.stdout.trim();
         throw new Error(
-          `low control command "${command}" failed with exit code ${exitCode}${detail ? `: ${detail}` : ""}`,
+          `low control command "${command}" failed with exit code ${result.exitCode}${detail ? `: ${detail}` : ""}`,
         );
       }
-      return stdout.trim();
+      return result.stdout.trim();
     } finally {
-      if (timer) clearTimeout(timer);
       rmSync(dirs.root, { recursive: true, force: true });
     }
   }
@@ -264,13 +234,9 @@ export function createLowBackend(config: LowBackendConfig = {}): PairBackend {
       }
       argv.push("--send", "--json", options.prompt);
 
-      let aborted = false;
-      let abortKillPromise: Promise<void> | undefined;
-      const onAbort = () => {
-        aborted = true;
-        if (activeChild) {
-          abortKillPromise = killWithEscalation(activeChild);
-        }
+      const runAbort = new AbortController();
+      const onExternalAbort = () => {
+        runAbort.abort();
       };
 
       let reportedSessionId: string | undefined;
@@ -281,6 +247,7 @@ export function createLowBackend(config: LowBackendConfig = {}): PairBackend {
         }
       };
 
+      let spawnedChild: ReturnType<typeof Bun.spawn> | null = null;
       try {
         if (options.signal?.aborted) {
           return {
@@ -298,19 +265,29 @@ export function createLowBackend(config: LowBackendConfig = {}): PairBackend {
         const child = Bun.spawn(argv, {
           cwd: options.cwd,
           env,
+          detached: USE_PROCESS_GROUP,
           stdout: "pipe",
           stderr: "pipe",
         });
+        spawnedChild = child;
         activeChild = child;
+        activeAbortController = runAbort;
         options.onActivity?.(now(), "spawned");
 
         if (options.signal) {
-          options.signal.addEventListener("abort", onAbort, { once: true });
+          if (options.signal.aborted) {
+            runAbort.abort();
+          } else {
+            options.signal.addEventListener("abort", onExternalAbort, { once: true });
+          }
         }
 
         let stdoutLineBuf = "";
-        const [stdout, stderr, exitCode] = await Promise.all([
-          readStreamWithActivity(child.stdout as ReadableStream<Uint8Array> | null, (chunk) => {
+        const procResult = await awaitBoundedProcess({
+          child,
+          signal: runAbort.signal,
+          processGroup: USE_PROCESS_GROUP,
+          onStdoutChunk: (chunk) => {
             options.onActivity?.(now(), chunk.slice(0, 120));
             stdoutLineBuf += chunk;
             let nl = stdoutLineBuf.indexOf("\n");
@@ -320,17 +297,16 @@ export function createLowBackend(config: LowBackendConfig = {}): PairBackend {
               reportSession(extractSessionIdFromLine(line));
               nl = stdoutLineBuf.indexOf("\n");
             }
-          }),
-          readStreamWithActivity(child.stderr as ReadableStream<Uint8Array> | null, (chunk) => {
+          },
+          onStderrChunk: (chunk) => {
             options.onActivity?.(now(), chunk.slice(0, 120));
-          }),
-          child.exited,
-        ]);
-        if (abortKillPromise) await abortKillPromise;
+          },
+        });
         if (stdoutLineBuf.trim()) {
           reportSession(extractSessionIdFromLine(stdoutLineBuf));
         }
 
+        const { stdout, stderr, exitCode, aborted } = procResult;
         const parsed = parseLowJsonOutput(stdout);
         const state: PairReportState = aborted ? "error" : mapLowExitCode(exitCode);
         const sessionId = parsed.sessionId ?? reportedSessionId ?? options.sessionId ?? `low-${options.taskId}`;
@@ -358,9 +334,12 @@ export function createLowBackend(config: LowBackendConfig = {}): PairBackend {
         };
       } finally {
         if (options.signal) {
-          options.signal.removeEventListener("abort", onAbort);
+          options.signal.removeEventListener("abort", onExternalAbort);
         }
-        activeChild = null;
+        if (spawnedChild && activeChild === spawnedChild) {
+          activeChild = null;
+          activeAbortController = null;
+        }
         rmSync(dirs.root, { recursive: true, force: true });
       }
     },
@@ -371,13 +350,15 @@ export function createLowBackend(config: LowBackendConfig = {}): PairBackend {
 
     async abort(sessionId: string, cwd: string): Promise<void> {
       const target = activeChild;
+      const targetAbort = activeAbortController;
       try {
         await runControlCommand(sessionId, "/abort", cwd);
       } catch {
         // Control command failed or timed out; still escalate kill on activeChild.
       } finally {
+        targetAbort?.abort();
         if (target) {
-          await killWithEscalation(target);
+          await killWithEscalation(target, { processGroup: USE_PROCESS_GROUP });
         }
       }
     },

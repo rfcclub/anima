@@ -6,12 +6,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readdirSync,
-  readFileSync,
   readlinkSync,
   readSync,
   rmSync,
@@ -21,7 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { executableGitConfig } from "../work/git-config";
 import { sanitizedEnv } from "../work/sandbox";
-import { killWithEscalation } from "./process";
+import { USE_PROCESS_GROUP, awaitBoundedProcess } from "./process";
 import type {
   HostCheckResult,
   HostVerificationCheck,
@@ -44,7 +45,8 @@ export const DEFAULT_HOST_CHECK_TIMEOUT_MS = 30_000;
 const GIT_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_FILE_READ_BYTES = 1024 * 1024;
 const HASH_CHUNK_BYTES = 64 * 1024;
-const POST_KILL_STREAM_GRACE_MS = 200;
+const SAFE_OPEN_FLAGS =
+  fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
 
 const BASE_NEUTRAL_GIT_ARGS = [
   "-c",
@@ -110,36 +112,28 @@ function describeNonRegularStat(stat: Stats): string {
 }
 
 function* iterRegularFileChunks(
-  fullPath: string,
+  fd: number,
   chunkSize = HASH_CHUNK_BYTES,
 ): Generator<Buffer> {
-  const fd = openSync(fullPath, "r");
-  try {
-    const buf = Buffer.allocUnsafe(chunkSize);
-    while (true) {
-      const bytesRead = readSync(fd, buf, 0, chunkSize, null);
-      if (bytesRead <= 0) break;
-      yield buf.subarray(0, bytesRead);
-    }
-  } finally {
-    try {
-      closeSync(fd);
-    } catch {
-      // Ignore close error.
-    }
+  const buf = Buffer.allocUnsafe(chunkSize);
+  while (true) {
+    const bytesRead = readSync(fd, buf, 0, chunkSize, null);
+    if (bytesRead <= 0) break;
+    yield buf.subarray(0, bytesRead);
   }
 }
 
 /**
- * Safely reads a regular file after checking `lstatSync` first so non-regular
- * files (FIFOs, symlinks, sockets, devices, directories) are never opened and
- * oversized files are bounded to `maxBytes`.
+ * Safely reads a regular file after checking `lstatSync` first, opening with
+ * `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, and re-verifying `fstatSync(fd).isFile()`
+ * so non-regular files (FIFOs, symlinks, sockets, devices, directories) never
+ * block or loop and oversized files are bounded to `maxBytes`.
  */
 export function safeReadRegularFile(
   fullPath: string,
   maxBytes = DEFAULT_MAX_FILE_READ_BYTES,
 ): SafeReadResult {
-  let stat;
+  let stat: Stats;
   try {
     stat = lstatSync(fullPath);
   } catch {
@@ -150,35 +144,69 @@ export function safeReadRegularFile(
     return { kind: "non_regular", detail: describeNonRegularStat(stat) };
   }
 
-  if (stat.size > maxBytes) {
-    let fd: number | undefined;
-    try {
-      fd = openSync(fullPath, "r");
+  let fd: number | undefined;
+  try {
+    fd = openSync(fullPath, SAFE_OPEN_FLAGS);
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile()) {
+      return { kind: "non_regular", detail: describeNonRegularStat(fdStat) };
+    }
+
+    if (fdStat.size > maxBytes) {
       const buf = Buffer.alloc(maxBytes);
       const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
       return {
         kind: "too_large",
         data: buf.subarray(0, bytesRead),
-        size: stat.size,
-        mtimeMs: stat.mtimeMs,
+        size: fdStat.size,
+        mtimeMs: fdStat.mtimeMs,
       };
-    } catch {
-      return { kind: "missing" };
-    } finally {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // Ignore close error.
+    }
+
+    const parts: Buffer[] = [];
+    let total = 0;
+    const chunkBuf = Buffer.allocUnsafe(Math.min(HASH_CHUNK_BYTES, Math.max(1, maxBytes)));
+    while (true) {
+      const remaining = maxBytes - total;
+      if (remaining <= 0) {
+        const probe = Buffer.allocUnsafe(1);
+        const extra = readSync(fd, probe, 0, 1, null);
+        if (extra > 0) {
+          return {
+            kind: "too_large",
+            data: Buffer.concat(parts, total),
+            size: Math.max(fdStat.size, total + extra),
+            mtimeMs: fdStat.mtimeMs,
+          };
         }
+        break;
+      }
+      const bytesRead = readSync(fd, chunkBuf, 0, Math.min(chunkBuf.length, remaining), null);
+      if (bytesRead <= 0) break;
+      parts.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+      total += bytesRead;
+    }
+
+    return {
+      kind: "ok",
+      data: Buffer.concat(parts, total),
+      size: total,
+      mtimeMs: fdStat.mtimeMs,
+    };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ELOOP") {
+      return { kind: "non_regular", detail: "symlink" };
+    }
+    return { kind: "missing" };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error.
       }
     }
-  }
-
-  try {
-    return { kind: "ok", data: readFileSync(fullPath), size: stat.size, mtimeMs: stat.mtimeMs };
-  } catch {
-    return { kind: "missing" };
   }
 }
 
@@ -402,6 +430,23 @@ function expandPathFiles(cwd: string, repoPath: string): string[] {
   }
 }
 
+function inspectIndexVisibilityFlags(cwd: string): { ok: boolean; hiddenPaths: string[] } {
+  const res = runGitRaw(cwd, ["ls-files", "-v", "-z"]);
+  if (!res.ok) return { ok: false, hiddenPaths: [] };
+  const hidden = new Set<string>();
+  if (res.stdout) {
+    for (const record of res.stdout.split("\0")) {
+      if (record.length < 3 || record[1] !== " ") continue;
+      const flag = record[0]!;
+      if (flag === "S" || (flag >= "a" && flag <= "z")) {
+        const path = normalizeRepoPath(record.slice(2));
+        if (path) hidden.add(path);
+      }
+    }
+  }
+  return { ok: true, hiddenPaths: [...hidden].sort() };
+}
+
 function snapshotFile(cwd: string, repoPath: string): ProtectedFileSnapshotEntry | null {
   const fullPath = join(cwd, repoPath);
   let stat: Stats;
@@ -433,14 +478,49 @@ function snapshotFile(cwd: string, repoPath: string): ProtectedFileSnapshotEntry
     };
   }
 
+  let fd: number | undefined;
   try {
+    fd = openSync(fullPath, SAFE_OPEN_FLAGS);
+    const fdStat = fstatSync(fd);
+    if (!fdStat.isFile()) {
+      return {
+        mtimeMs: 0,
+        size: -1,
+        sha256: sha256Hex(`non_regular:${describeNonRegularStat(fdStat)}`),
+      };
+    }
     return {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      sha256: sha256Hex(iterRegularFileChunks(fullPath)),
+      mtimeMs: fdStat.mtimeMs,
+      size: fdStat.size,
+      sha256: sha256Hex(iterRegularFileChunks(fd)),
     };
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ELOOP") {
+      try {
+        const target = readlinkSync(fullPath);
+        return {
+          mtimeMs: 0,
+          size: -1,
+          sha256: sha256Hex(`symlink:${target}`),
+        };
+      } catch {
+        return {
+          mtimeMs: 0,
+          size: -1,
+          sha256: sha256Hex("non_regular:symlink"),
+        };
+      }
+    }
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error.
+      }
+    }
   }
 }
 
@@ -549,14 +629,22 @@ function computeTreeDigest(
     } else {
       const statusRes = runGitRaw(cwd, ["status", "--porcelain=v1", "-z", "-uall"]);
       const diffIndexRes = runGitRaw(cwd, ["diff-index", "--raw", "-z", "HEAD"]);
+      const indexFlags = inspectIndexVisibilityFlags(cwd);
       chunks.push(
         Buffer.from(`status:${statusRes.ok ? 1 : 0}\0`),
         statusRes.raw,
         Buffer.from(`\0diff-index:${diffIndexRes.ok ? 1 : 0}\0`),
         diffIndexRes.raw,
+        Buffer.from(`\0ls-files:${indexFlags.ok ? 1 : 0}\0`),
       );
 
       const filesToHash = new Set<string>();
+      if (indexFlags.hiddenPaths.length > 0) {
+        chunks.push(Buffer.from(`hidden-index:${indexFlags.hiddenPaths.join("\0")}\0`));
+        for (const filePath of indexFlags.hiddenPaths) {
+          filesToHash.add(filePath);
+        }
+      }
       if (statusRes.ok && statusRes.stdout) {
         for (const entry of parsePorcelainZ(statusRes.stdout)) {
           if (entry.ignored) continue;
@@ -597,48 +685,6 @@ function computeTreeDigest(
   return sha256Hex(Buffer.concat(chunks));
 }
 
-async function drainStreamWithAbort(
-  stream: ReadableStream<Uint8Array> | null,
-  signal: AbortSignal,
-  onChunk?: (text: string) => void,
-): Promise<string> {
-  if (!stream) return "";
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let output = "";
-
-  const onAbort = () => {
-    void reader.cancel().catch(() => {});
-  };
-  if (signal.aborted) {
-    onAbort();
-    reader.releaseLock();
-    return "";
-  }
-  signal.addEventListener("abort", onAbort, { once: true });
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const text = decoder.decode(value, { stream: true });
-      output += text;
-      if (text.length > 0) onChunk?.(text);
-    }
-    const tail = decoder.decode();
-    if (tail.length > 0) {
-      output += tail;
-      onChunk?.(tail);
-    }
-  } catch {
-    // Stream cancelled or closed on timeout.
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-    reader.releaseLock();
-  }
-  return output;
-}
-
 async function runHostCheck(
   cwd: string,
   check: HostVerificationCheck,
@@ -648,10 +694,6 @@ async function runHostCheck(
   const root = mkdtempSync(join(tmpdir(), "anima-pair-check-"));
   const home = join(root, "home");
   const tmp = join(root, "tmp");
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let capTimer: ReturnType<typeof setTimeout> | undefined;
-  const streamAbort = new AbortController();
 
   try {
     mkdirSync(home, { recursive: true });
@@ -668,82 +710,29 @@ async function runHostCheck(
       env[key] = value;
     }
 
-    const useProcessGroup = process.platform !== "win32";
     const child = Bun.spawn(check.command, {
       cwd,
       env,
-      detached: useProcessGroup,
+      detached: USE_PROCESS_GROUP,
       stdout: "pipe",
       stderr: "pipe",
     });
 
-    let stdoutBuf = "";
-    let stderrBuf = "";
-    const stdoutPromise = drainStreamWithAbort(
-      child.stdout as ReadableStream<Uint8Array> | null,
-      streamAbort.signal,
-      (chunk) => {
-        stdoutBuf += chunk;
-      },
-    );
-    const stderrPromise = drainStreamWithAbort(
-      child.stderr as ReadableStream<Uint8Array> | null,
-      streamAbort.signal,
-      (chunk) => {
-        stderrBuf += chunk;
-      },
-    );
-
-    let timedOut = false;
-    let killPromise: Promise<void> | undefined;
-    let resolveTimeoutCap: (() => void) | undefined;
-    const timeoutCapPromise = new Promise<void>((resolve) => {
-      resolveTimeoutCap = resolve;
+    const result = await awaitBoundedProcess({
+      child,
+      timeoutMs,
+      processGroup: USE_PROCESS_GROUP,
     });
-
-    if (timeoutMs > 0) {
-      const graceMs = Math.min(250, Math.max(50, timeoutMs));
-      timer = setTimeout(() => {
-        timedOut = true;
-        killPromise = killWithEscalation(child, {
-          graceMs,
-          processGroup: useProcessGroup,
-        }).finally(() => {
-          streamAbort.abort();
-          capTimer = setTimeout(() => resolveTimeoutCap?.(), POST_KILL_STREAM_GRACE_MS);
-        });
-      }, timeoutMs);
-    }
-
-    const completion = Promise.all([stdoutPromise, stderrPromise, child.exited]);
-    const result = await Promise.race([
-      completion.then(([stdout, stderr, exitCode]) => ({
-        completed: true as const,
-        stdout,
-        stderr,
-        exitCode,
-      })),
-      timeoutCapPromise.then(() => ({
-        completed: false as const,
-        stdout: stdoutBuf,
-        stderr: stderrBuf,
-        exitCode: 124,
-      })),
-    ]);
-    if (killPromise) await killPromise;
 
     const combined = `${result.stdout}${result.stderr}`.trim();
     return {
       name: check.name,
       command: check.command,
-      passed: !timedOut && result.completed && result.exitCode === 0,
-      exitCode: timedOut ? 124 : result.exitCode,
-      output: timedOut ? `${combined}\n[timed out after ${timeoutMs}ms]`.trim() : combined,
+      passed: !result.timedOut && result.completed && result.exitCode === 0,
+      exitCode: result.timedOut ? 124 : result.exitCode,
+      output: result.timedOut ? `${combined}\n[timed out after ${timeoutMs}ms]`.trim() : combined,
     };
   } finally {
-    if (timer) clearTimeout(timer);
-    if (capTimer) clearTimeout(capTimer);
-    streamAbort.abort();
     rmSync(root, { recursive: true, force: true });
   }
 }
@@ -768,10 +757,18 @@ export interface VerifyHostEvidenceOptions {
 export async function verifyHostEvidence(
   options: VerifyHostEvidenceOptions,
 ): Promise<HostVerificationEvidence> {
-  const { baseBranch, baseCommit } = resolveBaseBranch(options.cwd, options.baseBranch);
   const protect = options.protect ?? [];
   const reasons: string[] = [];
 
+  // Run host checks BEFORE inspecting git state, protected paths, and treeDigest
+  // so any workspace mutations performed by a check are captured consistently.
+  const checks: HostCheckResult[] = [];
+  const parentEnv = options.parentEnv ?? process.env;
+  for (const check of options.checks ?? []) {
+    checks.push(await runHostCheck(options.cwd, check, parentEnv));
+  }
+
+  const { baseBranch, baseCommit } = resolveBaseBranch(options.cwd, options.baseBranch);
   const gitDirRes = runGit(options.cwd, ["rev-parse", "--git-dir"]);
   let headCommit: string | null = null;
   const commitSet = new Set<string>();
@@ -845,6 +842,18 @@ export async function verifyHostEvidence(
         }
       }
 
+      const indexFlags = inspectIndexVisibilityFlags(options.cwd);
+      if (!indexFlags.ok) {
+        reasons.push("git ls-files -v failed");
+      } else if (indexFlags.hiddenPaths.length > 0) {
+        for (const p of indexFlags.hiddenPaths) {
+          changedSet.add(p);
+        }
+        reasons.push(
+          `git index hides tracked paths (--assume-unchanged/--skip-worktree): ${indexFlags.hiddenPaths.join(", ")}`,
+        );
+      }
+
       const statusRes = runGitRaw(options.cwd, [
         "status",
         "--porcelain=v1",
@@ -912,12 +921,6 @@ export async function verifyHostEvidence(
   const protectedViolations = changedFiles.filter((file) =>
     protect.some((pattern) => matchesProtectedPath(file, pattern)),
   );
-
-  const checks: HostCheckResult[] = [];
-  const parentEnv = options.parentEnv ?? process.env;
-  for (const check of options.checks ?? []) {
-    checks.push(await runHostCheck(options.cwd, check, parentEnv));
-  }
 
   if (options.workerState && options.workerState !== "done") {
     reasons.push(`worker reported non-done state: ${options.workerState}`);

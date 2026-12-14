@@ -17,7 +17,14 @@ export {
 } from "./controller";
 
 export {
+  POST_KILL_STREAM_GRACE_MS,
+  USE_PROCESS_GROUP,
+  awaitBoundedProcess,
+  drainStreamWithAbort,
   killWithEscalation,
+  type AwaitBoundedProcessOptions,
+  type BoundedProcessChild,
+  type BoundedProcessResult,
   type KillWithEscalationOptions,
   type KillableChild,
 } from "./process";
