@@ -12,9 +12,7 @@ cartridges:
   defaultRole: programming
 ```
 
-::: warning Known issue
-`loadRoomConfig()` currently drops the `cartridges:` block, so `defaultRole` doesn't reach the session yet. See [Agent Config](./config.md#cartridges).
-:::
+A `defaultRole` that names no installed cartridge is reported as a warning when the room loads. See [Agent Config](./config.md#cartridges).
 
 ## How the working role is picked
 

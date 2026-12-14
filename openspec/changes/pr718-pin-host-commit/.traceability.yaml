@@ -1,0 +1,13 @@
+scenarios:
+  - scenario: pin-the-host-created-commit-sc-1-ref-changed-before-inspection
+    test: __tests__/work/guarded-revise-publish.test.ts
+    assertion: 'a changed staging ref cannot substitute a revise commit before inspection'
+    status: passing
+  - scenario: pin-the-host-created-commit-sc-2-ref-changed-after-inspection
+    test: __tests__/work/guarded-revise-publish.test.ts
+    assertion: 'a staging ref changed after inspection cannot redirect a start-work push'
+    status: passing
+  - scenario: pin-the-host-created-commit-sc-3-compatibility-and-validation
+    test: __tests__/work/guarded-revise-publish.test.ts
+    assertion: 'a malformed host commit pin is refused'
+    status: passing

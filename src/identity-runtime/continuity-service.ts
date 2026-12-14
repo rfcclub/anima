@@ -39,7 +39,7 @@ export interface AnimaContinuityServiceOptions {
   remember(request: RemoteRememberRequest): Promise<RemoteRememberResult>;
   recall(request: RemoteRecallRequest, scopes: readonly MemoryScope[]): Promise<AgentMemoryEntry[]>;
   /** Free-text recall over this identity's own store; absent means the identity has none to offer. */
-  directRecall?(request: { query: string }): Promise<RemoteDirectRecallResult>;
+  directRecall?(request: { query: string; kind?: string; since?: string }): Promise<RemoteDirectRecallResult>;
   readRoom?(callerId: string, placeId: string, conversationId: string): SharedRoomReadResult;
   commitRoom?(callerId: string, input: SharedRoomCommitInput, signal?: AbortSignal,
     authorizeGrant?: () => void): Promise<SharedRoomCommitResult>;
@@ -129,7 +129,11 @@ export class AnimaContinuityService implements RemoteContinuityPort {
     if (!grant) throw new Error("projection grant is unavailable");
     if (request.stateHash !== grant.stateHash) throw new Error("remote direct-recall stateHash is stale");
     if (!this.options.directRecall) throw new Error("direct recall is not configured for this identity");
-    return this.options.directRecall({ query: request.query });
+    return this.options.directRecall({
+      query: request.query,
+      ...(request.kind ? { kind: request.kind } : {}),
+      ...(request.since ? { since: request.since } : {}),
+    });
   }
 
   async readRoom(input: RemoteRoomReadRequest): Promise<SharedRoomReadResult> {

@@ -1,5 +1,5 @@
 import type { ChangedFile } from "./publish-snapshot";
-import { checkChange, partitionGenerated, type CheckName } from "./publish-checks";
+import { CHANGE_CHECKS, checkChange, partitionGenerated, type CheckName, type ReportedCheck } from "./publish-checks";
 import { redactSecrets } from "./publish-secrets";
 import type { TestOutcome } from "./publish-tests";
 
@@ -20,7 +20,15 @@ export interface JudgeDeps {
 export type JudgeFailure = CheckName | "no-tests" | "tests-failed" | "tests-timeout" | "tree-changed";
 
 export type JudgeOutcome =
-  | { ok: true; treeHash: string; files: ChangedFile[]; generated: ChangedFile[]; testOutput: string }
+  | {
+      ok: true;
+      treeHash: string;
+      files: ChangedFile[];
+      generated: ChangedFile[];
+      testOutput: string;
+      /** The checks this run performed, in the order it ran them (rfcclub/anima#712). */
+      checks: ReportedCheck[];
+    }
   | { ok: false; check: JudgeFailure; detail: string };
 
 /** The one detail a failed test run carries: the output is never copied, because it comes from model-written code. */
@@ -51,5 +59,6 @@ export async function judgeWorkTree(deps: JudgeDeps): Promise<JudgeOutcome> {
     files: kept,
     generated,
     testOutput: redactSecrets(outcome.output),
+    checks: [...CHANGE_CHECKS, "tests", "tree-unchanged"],
   };
 }
