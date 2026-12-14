@@ -93,11 +93,20 @@ export function renderReport(bundle: EvaluationBundle): string {
 /**
  * Load a candidate module and hand back its hook factory. Only ever called after the manifest, the module digest,
  * the registry and the changed set have been validated: importing a module runs its initialization.
+ *
+ * That initialization is candidate code, so a module that throws at import time is a run that could not be
+ * performed (exit 2) rather than an exception out of the evaluator — and it is never a gate refusal, because the
+ * gate's answer is about the candidate's behaviour, not about a module that never loaded.
  */
-async function loadHooks(modulePath: string): Promise<(() => HarnessHooks) | null> {
-  const loaded = await import(pathToFileURL(modulePath).href);
+async function loadHooks(modulePath: string): Promise<{ hooks: (() => HarnessHooks) | null; error?: string }> {
+  let loaded: Record<string, unknown>;
+  try {
+    loaded = (await import(pathToFileURL(modulePath).href)) as Record<string, unknown>;
+  } catch (error) {
+    return { hooks: null, error: error instanceof Error ? error.message : String(error) };
+  }
   const factory = loaded.createHooks;
-  return typeof factory === "function" ? (factory as () => HarnessHooks) : null;
+  return { hooks: typeof factory === "function" ? (factory as () => HarnessHooks) : null };
 }
 
 /**
@@ -244,7 +253,15 @@ export async function runHarnessEvaluation(options: RunnerOptions): Promise<Runn
   }
 
   // 5. Only now may the candidate's code run.
-  const hooks = await loadHooks(realModule);
+  const loaded = await loadHooks(realModule);
+  if (loaded.error !== undefined) {
+    return {
+      code: 2,
+      bundle: null,
+      message: `inconclusive: importing ${manifest.module.path} failed: ${loaded.error}`,
+    };
+  }
+  const hooks = loaded.hooks;
   if (hooks === null) return { code: 2, bundle: null, message: `${manifest.module.path} exports no createHooks` };
 
   const bundle = evaluateCandidate({

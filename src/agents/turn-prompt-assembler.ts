@@ -17,7 +17,9 @@ import { estimateTokens } from "../utils/tokens";
 import { realCartridgePolicies } from "./incarnation-adapter";
 import { buildSystemPrompt, buildSystemPromptFromPlan, injectIdentityAnchor } from "./prompter";
 import type { RunAgentSessionOptions } from "./session";
+import { formatSkillsPromptSection } from "./skill-tool";
 import { appendTurnMemory, type TurnMemory, type TurnPreparationHooks } from "./turn-memory-bootstrap";
+import type { SkillSessionManager } from "../skills";
 
 /** Estimated tokens of prior history a turn sends; older messages stay stored but are not sent (rfcclub/anima#125). */
 export const PRIOR_HISTORY_TOKEN_BUDGET = 30_000;
@@ -60,6 +62,7 @@ export async function assembleTurnPrompt(
     mode: PermissionMode; sessionId: string; recentEvents: JsonlEvent[];
     runtimeEnabled: boolean; incarnationPortEnabled: boolean; memory: TurnMemory;
     memoryStore: AgentMemoryStore | undefined;
+    skillSession?: SkillSessionManager;
   },
   deps: TurnPreparationHooks & { cartridgeRegistry?: CartridgeRegistry; cartridgeLoader?: CartridgeLoader },
 ) {
@@ -90,6 +93,7 @@ export async function assembleTurnPrompt(
   let staticPrefix = "";
   let staticHash = "";
   let substrateView: SubstrateView | undefined;
+  const skillsSection = formatSkillsPromptSection(input.skillSession);
   if (runtimeEnabled) {
     if (!options.identityRuntime) {
       throw new Error("identity runtime is enabled but no remote runtime client was configured");
@@ -121,6 +125,9 @@ export async function assembleTurnPrompt(
     // prefix avoids rebuilding a second prompt shape in the host session.
     staticPrefix = system;
     staticHash = projection.promptStaticHash;
+    if (skillsSection) {
+      system = `${system}\n\n${skillsSection}`;
+    }
   } else {
 
     // Build SOUL tiers once; synthesize a Current Identity Summary from substrate if available.
@@ -220,6 +227,7 @@ export async function assembleTurnPrompt(
     }
 
     for (const section of canonicalHostContext) system = `${system}\n\n${section}`;
+    if (skillsSection) system = `${system}\n\n${skillsSection}`;
 
     system = await appendTurnMemory(system, options, sessionId, adapter, memoryStore, log);
     system = injectIdentityAnchor(system, options.agent);

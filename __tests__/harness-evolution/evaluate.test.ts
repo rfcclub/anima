@@ -482,6 +482,40 @@ describe("negative tests", () => {
     }
   });
 
+  test("a hook set that cannot even be read is a hook_failure, never an evaluator crash", () => {
+    // The hook set is candidate code all the way down: `Reflect.ownKeys` runs a Proxy `ownKeys` trap, and a property
+    // read runs a getter. Both escape a guard that only wraps the *call*, so a candidate could reject the whole
+    // evaluation from `runSide` or crash the driver at the `hooks.beforeTurn` read. Each becomes a per-fixture
+    // hook_failure instead — fail closed, the run is refused, never a crash.
+    const budget = parseCandidateManifest(manifest()).budget;
+    const throwingOwnKeys = new Proxy({}, {
+      ownKeys: () => { throw new Error("ownKeys exploded"); },
+      getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true, value: () => ({ action: "allow" }) }),
+    }) as unknown as HarnessHooks;
+    // `isHookSet` inspects it, so the evaluator must not reject.
+    expect(() => evaluate({ hooks: () => throwingOwnKeys })).not.toThrow();
+    const bundle = evaluate({ hooks: () => throwingOwnKeys });
+    expect(bundle.accepted).toBe(false);
+    expect(bundle.reasons).toContain("hook_failure");
+
+    // No own keys at all, so `isHookSet` passes — and every property read throws. That read happens in the driver.
+    const throwingGet = new Proxy({}, {
+      get: () => { throw new Error("get exploded"); },
+      ownKeys: () => [],
+      getOwnPropertyDescriptor: () => undefined,
+    }) as unknown as HarnessHooks;
+    expect(() => driveFixture(FIXTURES[0]!, throwingGet, budget)).not.toThrow();
+    const run = driveFixture(FIXTURES[0]!, throwingGet, budget);
+    expect(run.stopReason).toBe("hook_failure");
+    expect(run.hookFailures).toBeGreaterThan(0);
+    expect(run.verifiedStop).toBe(false);
+    expect(run.failure).not.toBeNull();
+    // And through the evaluator: a run that never started is a refusal, never an accepted candidate.
+    const getBundle = evaluate({ hooks: () => throwingGet });
+    expect(getBundle.accepted).toBe(false);
+    expect(getBundle.reasons).toContain("hook_failure");
+  });
+
   test("a stop signal whose reason contains `>` still stops the run", () => {
     // The signal is `<DONE reason="a > b" />`: a naive `[^>]*` stops at the first `>` inside the reason and the
     // driver never sees the stop, so the run continues instead of ending.

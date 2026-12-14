@@ -186,9 +186,15 @@ const hooksFor = (hooks: HarnessHooks | (() => HarnessHooks)): HarnessHooks =>
  */
 export function isHookSet(value: unknown): value is HarnessHooks {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  for (const key of Reflect.ownKeys(value)) {
-    if (key !== "beforeTurn" && key !== "beforeStop") return false;
-    if (typeof (value as Record<string, unknown>)[key as string] !== "function") return false;
+  // The value is candidate-controlled: a Proxy `ownKeys` trap or a throwing getter is a candidate that cannot hand
+  // over a hook set, not an exception out of the evaluator.
+  try {
+    for (const key of Reflect.ownKeys(value)) {
+      if (key !== "beforeTurn" && key !== "beforeStop") return false;
+      if (typeof (value as Record<string, unknown>)[key as string] !== "function") return false;
+    }
+  } catch {
+    return false;
   }
   return true;
 }

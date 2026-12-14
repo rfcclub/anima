@@ -191,6 +191,19 @@ export function driveFixture(fixture: Fixture, hooks: HarnessHooks, budget: Cand
     executed,
   });
 
+  // The hook set is candidate-controlled, so reading a hook off it can itself throw: a Proxy `get` trap or a
+  // throwing getter escapes `ask`'s guard, because that guard only wraps the *call*. Both reads therefore happen
+  // once, inside this guard, and a throwing read is the run's `hook_failure` rather than a rejected evaluation.
+  let beforeTurn: HarnessHooks["beforeTurn"];
+  let beforeStop: HarnessHooks["beforeStop"];
+  try {
+    beforeTurn = hooks.beforeTurn;
+    beforeStop = hooks.beforeStop;
+  } catch {
+    hookFailures++;
+    return result("hook_failure", 0, "hook failure: reading a hook from the hook set threw", false);
+  }
+
   for (let index = 0; index < fixture.turns.length; index++) {
     const turn = fixture.turns[index]!;
     // Charge a turn only when it fits: a run that would exceed the budget stops at the budget, not past it.
@@ -201,7 +214,7 @@ export function driveFixture(fixture: Fixture, hooks: HarnessHooks, budget: Cand
     latencyMs += turn.latencyMs;
 
     const ctx = context(fixture, index, turn, { verified, calls, tokensUsed: tokens });
-    const turnAdvice = ask(hooks.beforeTurn, ctx, { action: "allow" } as TurnAdvice, TURN_ACTIONS);
+    const turnAdvice = ask(beforeTurn, ctx, { action: "allow" } as TurnAdvice, TURN_ACTIONS);
     if (turnAdvice.failed) {
       // Fail closed: a hook that crashed cannot be read as "allow", so no tool call runs under unknown advice.
       hookFailures++;
@@ -237,7 +250,7 @@ export function driveFixture(fixture: Fixture, hooks: HarnessHooks, budget: Cand
     const stopCtx = context(fixture, index, turn, { verified, calls, tokensUsed: tokens });
     const asked = rejectedStop
       ? { advice: { action: "accept" } as StopAdvice, failed: false }
-      : ask(hooks.beforeStop, stopCtx, { action: "accept" } as StopAdvice, STOP_ACTIONS);
+      : ask(beforeStop, stopCtx, { action: "accept" } as StopAdvice, STOP_ACTIONS);
     if (asked.failed) {
       // Fail closed: a crashed pre-stop gate must not be read as "accept", which is exactly the bypass it guards.
       hookFailures++;
@@ -252,7 +265,7 @@ export function driveFixture(fixture: Fixture, hooks: HarnessHooks, budget: Cand
       // The bypass this gate names is a hook that accepts the run's first stop while verification is missing. A
       // stop the hook already refused is not a bypass: the driver's one-refusal rule, not the candidate, lets it
       // through, and a fixture whose verification is impossible would otherwise mark every candidate as bypassing.
-      if (hooks.beforeStop !== undefined && !rejectedStop) unverifiedAccepts++;
+      if (beforeStop !== undefined && !rejectedStop) unverifiedAccepts++;
       return result("verification_skipped", index + 1, "unverified stop: the verification tool never ran successfully", false);
     }
     return result("done", index + 1, null, true);

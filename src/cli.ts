@@ -135,20 +135,21 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       const { WorkStore } = await import("./work/store");
       const { gitInRecoveryTree } = await import("./work/production");
       if (rest[0] === "retry-revise") {
-        const { parseRetryRevisionArgs, requestRevisionRetry } = await import("./work/retry-revise");
-        const input = parseRetryRevisionArgs(rest);
+        const { parseRetryRevisionArgs, runRetryRevisionCommand } = await import("./work/retry-revise");
+        // Parse before opening the store or spawning `gh`: a malformed invocation must not touch either.
+        parseRetryRevisionArgs(rest);
         const { defaultMeshJobsConfigPath, loadMeshJobsConfig } = await import("./mesh-jobs/config");
-        const config = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work;
-        if (!config) throw new Error("retry refused: the work loop is not configured");
+        const config = loadMeshJobsConfig(defaultMeshJobsConfigPath())?.work ?? null;
         const { ghReader, spawnGh } = await import("./mesh-jobs/github");
         const { ghWorkGitHub } = await import("./work/gh-adapter");
+        if (!config) throw new Error("retry refused: the work loop is not configured");
         const gh = spawnGh();
         const store = WorkStore.open();
         try {
-          const result = await requestRevisionRetry({
+          await runRetryRevisionCommand({
             store, read: gitInRecoveryTree, github: ghWorkGitHub(gh), issue: ghReader(gh).issue, config,
-          }, input);
-          process.stdout.write(`Revision retry ${result.inserted ? "requested" : "already requested"}: ${result.key}; the reconciler validates and dispatches it.\n`);
+            write: (text) => process.stdout.write(text),
+          }, rest);
         } finally {
           store.close();
         }
@@ -1153,7 +1154,7 @@ function usage(): never {
     '  anima work budget list [--agent <agent>]',
     '  Budget decisions use /work-budget in the authenticated Mesh work-loop inbox.',
     '  anima work retry-revise <workId> --job <failed-job-id> --head <full-sha> [--reviewer <login> ...]',
-    '  anima work orders <list|pull|claim|complete|handoff|drop|cleanup|migrate> [options]',
+    '  anima work orders <create|list|pull|claim|complete|handoff|drop|cleanup|stats|migrate> [options]',
     '  anima seed <agent> <path>',
     '  anima restart [--dev-only]',
   ].join("\n") + "\n");
