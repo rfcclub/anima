@@ -40,7 +40,7 @@ export interface IssueState { title: string; body: string; labels: string[]; aut
 /** Read-only GitHub access. GitHub is the evidence; the agent's own reply never is. */
 export interface GitHubReader {
   pullRequest(repo: string, n: number): Promise<{
-    headSha: string; state: "open" | "closed"; merged: boolean; title: string; body: string; author: string;
+    headSha: string; state: "open" | "closed"; merged: boolean; title: string; body: string; author: string; baseRef?: string;
   }>;
   diff(repo: string, n: number): Promise<string>;
   issue(repo: string, n: number): Promise<{ title: string; body: string; labels?: string[] }>;
@@ -87,6 +87,8 @@ export type ReviewFailureReason =
 export type ConsumerLog = (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
 
 export interface MeshJobConsumerOptions {
+  /** Called once a pull request review is on GitHub. */
+  markReviewed?: (input: { repo: string; pr: number; agent: string }) => Promise<void>;
   workers: Array<{ agent: string; jobs: JobsPort; provider?: string; model?: string }>;
   github: GitHubReader;
   runTurn: TurnRunner;
@@ -110,7 +112,12 @@ export interface MeshJobConsumerOptions {
    * Prepares a read-only checkout of `repo` at `headSha` for one review turn (#725). Null means the turn gets no
    * tree and must review from the diff alone. The checkout is disposed by the consumer when the turn ends.
    */
-  prepareReviewTree?(input: { repo: string; headSha: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
+  prepareReviewTree?(input: { repo: string; headSha: string; baseRef?: string; signal?: AbortSignal }): Promise<ReviewTreeHandle | null>;
+  /**
+   * Computes an optional untrusted code-map impact summary for a checked-out review tree (#278).
+   * Failure-soft: returning null or throwing omits impact from the prompt without failing the review.
+   */
+  reviewImpact?(input: { repo: string; pr: number; headSha: string; baseRef?: string; tree: string; signal?: AbortSignal }): Promise<string | null>;
   /**
    * Retains a completed review's verdict to Hindsight (#664). Optional: absent means nothing leaves the process.
    * It is failure-soft — a throw is logged without the review text and never changes the review's outcome — and it
@@ -440,6 +447,17 @@ export class MeshJobConsumer {
     }
   }
 
+  /** The round only narrows a review, so an unreadable history means a full one (round 1), never a failed job. */
+  private async roundOf(lease: { signal: AbortSignal }, repo: string, number: number, headSha: string): Promise<number> {
+    try {
+      return reviewRoundNumber(await untilAborted(lease.signal, this.options.github.reviews(repo, number)), headSha);
+    } catch (error) {
+      if (lease.signal.aborted) throw error;
+      this.log("info", "review history unreadable", { repo, pr: number, error: redactSecrets(errorText(error)) });
+      return 1;
+    }
+  }
+
   private async runReview(worker: Worker, claim: MeshClaim, job: MeshJob, claimedAt: number): Promise<MeshJobReport | "lease-lost"> {
     const { repo, kind, number, headSha } = job.target;
     if (job.type !== "review" || kind !== "pr" || !headSha) {
@@ -464,7 +482,12 @@ export class MeshJobConsumer {
         }
         // The reviewer needs a readable copy of the code at exactly this head; without one it reviews the diff alone.
         try {
-          tree = (await this.options.prepareReviewTree?.({ repo, headSha, signal: lease.signal })) ?? null;
+          tree = (await this.options.prepareReviewTree?.({
+            repo,
+            headSha,
+            ...(pr.baseRef ? { baseRef: pr.baseRef } : {}),
+            signal: lease.signal,
+          })) ?? null;
           if (this.options.prepareReviewTree && !tree) {
             this.log("error", "mesh job review tree unavailable", { agent: worker.agent, claimId: claim.id, repo, error: "the checkout of the reviewed head could not be prepared" });
           }
@@ -473,7 +496,7 @@ export class MeshJobConsumer {
         }
         // Every read in the lifecycle is bounded by the same deadline as the turn: a stalled GitHub call must not keep
         // the claim heartbeating past it (rfcclub/anima#729 review).
-        const diff = await untilAborted(lease.signal, this.options.github.diff(repo, number));
+        const diff = await this.readDiffWithRetry(worker, claim, repo, number, lease);
         // The diff, the checkout and the prompt name one revision: if the pull request moved while the diff was
         // fetched, this job's head is stale and a review written now would describe code that is no longer there
         // (#725).
@@ -482,11 +505,30 @@ export class MeshJobConsumer {
           this.log("info", "mesh job head is stale", { agent: worker.agent, claimId: claim.id, jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
           return failed("stale-head", { jobHead: headSha, prHead: atDiff.headSha, after: "diff" });
         }
+        let impact: string | null = null;
+        if (tree && this.options.reviewImpact) {
+          try {
+            const baseRef = atDiff.baseRef ?? pr.baseRef;
+            impact = await untilAborted(lease.signal, this.options.reviewImpact({
+              repo,
+              pr: number,
+              headSha,
+              ...(baseRef ? { baseRef } : {}),
+              tree: tree.dir,
+              signal: lease.signal,
+            }));
+          } catch {
+            impact = null;
+          }
+        }
         const message = buildReviewMessage({
           agent: worker.agent, repo, pr: number, headSha, title: pr.title, author: pr.author,
           diff,
           intent: await untilAborted(lease.signal, this.linkedIntent(repo, pr.body)),
+          description: pr.body,
+          round: await this.roundOf(lease, repo, number, headSha),
           readable: Boolean(tree),
+          ...(impact ? { impact } : {}),
         });
         // Ownership of the checkout passes to the helper, which removes it whichever way the turn ends; a tree left
         // unclaimed by an earlier return is removed by this block's own cleanup (#725).
@@ -520,6 +562,7 @@ export class MeshJobConsumer {
       }
       if (evidence) {
         await this.retainLandedReview(worker, repo, number, evidence.body);
+        await this.markLanded(worker, repo, number);
         return { outcome: "done", evidenceRef: evidence.url };
       }
 
@@ -569,6 +612,7 @@ export class MeshJobConsumer {
       }
       if (posted) {
         await this.retainLandedReview(worker, repo, number, posted.body);
+        await this.markLanded(worker, repo, number);
         return { outcome: "done", evidenceRef: posted.url };
       }
       return failed("review-not-posted", { posted: "review tool accepted the text but no review is on the head" });
@@ -589,7 +633,37 @@ export class MeshJobConsumer {
     }
   }
 
+  /** Retry bounded reads of the PR diff once for transient GitHub availability failures before the lifecycle gives up. */
+  private async readDiffWithRetry(worker: Worker, claim: MeshClaim, repo: string, pr: number, lease: LeaseWatch): Promise<string> {
+    const attempt = async (attempts: number): Promise<string> => {
+      try {
+        return await untilAborted(lease.signal, this.options.github.diff(repo, pr));
+      } catch (error) {
+        if (attempts <= 0 || lease.signal.aborted) throw error;
+        const text = errorText(error);
+        const transient = /HTTP 50\d|temporarily unavailable|heavy server load|Gateway Timeout/i.test(text);
+        if (!transient) throw error;
+        this.log("info", "mesh job diff retry", { agent: worker.agent, claimId: claim.id, repo, pr, attempts, error: redactSecrets(text) });
+        // The backoff is under the same deadline as the read it follows: a lease lost or a deadline that passes
+        // while we wait ends the retry instead of sleeping it out and starting one more diff read (#729 review).
+        await untilAborted(lease.signal, Bun.sleep(DIFF_RETRY_BACKOFF_MS));
+        if (lease.signal.aborted) throw error;
+        return attempt(attempts - 1);
+      }
+    };
+    return attempt(1);
+  }
+
   /** The verdict parsed out of a landed change review's body, retained as a `change` review (#664). */
+  /** Marks the pull request as reviewed by this agent; a failed mark never turns a landed review into a failed job. */
+  private async markLanded(worker: Worker, repo: string, pr: number): Promise<void> {
+    try {
+      await this.options.markReviewed?.({ repo, pr, agent: worker.agent });
+    } catch (error) {
+      this.log("error", "could not mark the pull request as reviewed", { agent: worker.agent, repo, pr, error: redactSecrets(errorText(error)) });
+    }
+  }
+
   private async retainLandedReview(worker: Worker, repo: string, pr: number, body: string): Promise<void> {
     const parsed = parseReviewText(body, worker.agent);
     if (!parsed) return;
@@ -829,6 +903,13 @@ function sameHead(full: string, prefix: string): boolean {
  * trailer convention). Agents review through GitHub Apps, so a review submitted
  * by a person is never evidence, even with a signature line.
  */
+/** The review round of this head: one more than the earlier heads an agent App wrote a review on. */
+function reviewRoundNumber(reviews: PullRequestReview[], headSha: string): number {
+  const earlier = reviews.filter((review) =>
+    review.authorType === "Bot" && Boolean(review.body?.trim()) && !sameHead(review.commitId, headSha));
+  return new Set(earlier.map((review) => review.commitId)).size + 1;
+}
+
 export function findReview(reviews: PullRequestReview[], agent: string, headSha: string, claimedAt: number): PullRequestReview | null {
   const since = Math.floor(claimedAt / 1000) * 1000;
   const name = agent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -841,6 +922,9 @@ export function findReview(reviews: PullRequestReview[], agent: string, headSha:
     && Date.parse(review.submittedAt) >= since,
   ) ?? null;
 }
+
+/** How long a transient diff read waits before its one retry; a one-shot retry needs no exponential schedule. */
+const DIFF_RETRY_BACKOFF_MS = 500;
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

@@ -6,6 +6,8 @@
  * A missing, non-finite or non-positive limit is rejected, never defaulted.
  */
 
+import type { SkillsConfig } from "../skills/types";
+
 export interface WorkCaps {
   /** Consecutive revise rounds without a new pull request head before a work with an open pull request is blocked. */
   maxStalledRounds: number;
@@ -31,9 +33,13 @@ export interface WorkConfig {
   author: string;
   provider: string;
   model: string;
+  /** Optional stronger exploration model for native prewalk (#276); swaps to `provider`/`model` on first mutation. */
+  walker?: { provider: string; model: string };
   externalAdapter: "off" | "low";
   /** Opt-in silent tool-argument repairs for near-misses (rfcclub/anima#277). Off by default. */
   silentToolRepairs?: boolean;
+  /** Optional Agent Skills (agentskills.io) configuration for work sessions (rfcclub/anima#274). Clean profile by default. */
+  skills?: SkillsConfig;
   caps: WorkCaps;
   budget: BudgetConfig;
 }
@@ -89,6 +95,42 @@ function checkName(name: string, value: unknown): string {
   return value;
 }
 
+function checkOptionalBoolean(name: string, value: unknown): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") throw new RangeError(`work ${name} must be a boolean`);
+  return value;
+}
+
+function checkOptionalStringArray(name: string, value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+    throw new RangeError(`work ${name} must be an array of strings`);
+  }
+  return [...value];
+}
+
+export function checkSkillsConfig(value: unknown): SkillsConfig | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new RangeError("work skills must be an object");
+  }
+  const raw = value as Record<string, unknown>;
+  const enabled = checkOptionalBoolean("skills.enabled", raw.enabled);
+  const projectDirs = checkOptionalStringArray("skills.projectDirs", raw.projectDirs);
+  const userDirs = checkOptionalStringArray("skills.userDirs", raw.userDirs);
+  const enabledSkills = checkOptionalStringArray("skills.enabledSkills", raw.enabledSkills);
+  const trustedWorkspace = checkOptionalBoolean("skills.trustedWorkspace", raw.trustedWorkspace) ?? false;
+  const cleanProfile = checkOptionalBoolean("skills.cleanProfile", raw.cleanProfile) ?? true;
+  return {
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(projectDirs !== undefined ? { projectDirs } : {}),
+    ...(userDirs !== undefined ? { userDirs } : {}),
+    ...(enabledSkills !== undefined ? { enabledSkills } : {}),
+    trustedWorkspace,
+    cleanProfile,
+  };
+}
+
 /** Initial author, from the approved intent (#135 rev2): Finn on the Agnes model, no fallback. */
 export const DEFAULT_AUTHOR = { author: "finn", provider: "agnes", model: "agnes-3.0-flash" } as const;
 
@@ -96,8 +138,10 @@ export interface WorkConfigInput {
   author?: string;
   provider?: string;
   model?: string;
+  walker?: { provider: string; model: string };
   externalAdapter?: "off" | "low";
   silentToolRepairs?: boolean;
+  skills?: SkillsConfig;
   caps?: Partial<WorkCaps>;
   budget?: Partial<BudgetConfig>;
 }
@@ -130,12 +174,25 @@ export function loadWorkConfig(input: WorkConfigInput = {}): WorkConfig {
   if (input.silentToolRepairs !== undefined && typeof input.silentToolRepairs !== "boolean") {
     throw new RangeError("work silentToolRepairs must be a boolean");
   }
+  let walker: { provider: string; model: string } | undefined;
+  if (input.walker !== undefined) {
+    if (typeof input.walker !== "object" || input.walker === null || Array.isArray(input.walker)) {
+      throw new RangeError("work walker must be an object");
+    }
+    walker = {
+      provider: checkName("walker provider", input.walker.provider),
+      model: checkName("walker model", input.walker.model),
+    };
+  }
+  const skills = checkSkillsConfig(input.skills);
   return {
     author: checkName("author", input.author ?? DEFAULT_AUTHOR.author),
     provider: checkName("provider", input.provider ?? DEFAULT_AUTHOR.provider),
     model: checkName("model", input.model ?? DEFAULT_AUTHOR.model),
+    ...(walker ? { walker } : {}),
     externalAdapter,
     silentToolRepairs: input.silentToolRepairs ?? false,
+    ...(skills ? { skills } : {}),
     caps,
     budget,
   };

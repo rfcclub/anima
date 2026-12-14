@@ -18,9 +18,14 @@ import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
 import { DEFAULT_REVISE_STALL_MS, LIMIT_BLOCK_REASON, WorkStore, latestReviseProgressMs, type WorkRecord, type WorkState } from "../work/store";
-import { HIGH_PRIORITY, hasHighPriority } from "../work/priority";
+import { HIGH_PRIORITY, REVIEW_CR_PRIORITY, hasHighPriority } from "../work/priority";
 import { ghWorkGitHub } from "../work/gh-adapter";
-import { notifyStandingReviewers, type RereviewNotify } from "../work/rereview";
+import { notifyStandingReviewers, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "../work/rereview";
+import type { ReviewInfo } from "../work/evidence";
+import {
+  noteAsked, notePrReview, PR_REVIEW_LABEL_PREFIX, prReviewHandover, prReviewOverdue, prReviewTeam, transientPrReviewMemory,
+  type PrReviewMemory, type PrReviewTeamInput,
+} from "./pr-review-team";
 import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
 import { ASSIGNED_LABEL, DEFAULT_STALE_CLAIM_MS, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, parseClaimedAgent } from "../work/approval";
@@ -36,7 +41,11 @@ const BACKLOG_IN_FLIGHT_LIMIT = 2;
 export const PARKED_LABEL = "orca:backlog";
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const LABEL = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$/;
+const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const GITHUB_ACTOR_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?$/;
 const ACTIVE_STATES: ReadonlySet<WorkState> = new Set(["queued", "running", "checkpointed", "in-review", "revising"]);
+
+export type PipelineDispatchMode = "label" | "assignee";
 
 export interface PipelineConfig {
   repos: string[];
@@ -63,6 +72,12 @@ export interface PipelineConfig {
   maxStartRedispatch?: number;
   /** How long an idle `claimed:<agent>` label with no open PR or recent PR/commit activity is held before release (default 24h). */
   staleClaimMs?: number;
+  /** Dispatch mode: `label` (default) polls by approval label; `assignee` polls issues and PRs assigned to `laneAssignee` (#686). */
+  dispatchMode?: PipelineDispatchMode;
+  /** GitHub user account that wakes the work and review lanes in `assignee` mode (#686). */
+  laneAssignee?: string;
+  /** GitHub actor logins allowed to assign `laneAssignee` in `assignee` mode (#686). */
+  allowedAssigners?: string[];
 }
 
 /** `ANIMA_PIPELINE_CONFIG` wins; otherwise the file beside the other secrets. */
@@ -83,7 +98,11 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
     throw new Error("pipeline config must contain valid JSON");
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("pipeline config must be an object");
-  const known = new Set(["repos", "reviewRepos", "intervalMs", "issueLabel", "laneLabel", "intentLabel", "notBefore", "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch", "staleClaimMs"]);
+  const known = new Set([
+    "repos", "reviewRepos", "intervalMs", "issueLabel", "laneLabel", "intentLabel", "notBefore",
+    "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch", "staleClaimMs",
+    "dispatchMode", "laneAssignee", "allowedAssigners",
+  ]);
   for (const key of Object.keys(raw)) if (!known.has(key)) throw new Error(`pipeline config: unknown field ${key}`);
 
   if (!Array.isArray(raw.repos) || raw.repos.length === 0) throw new Error("pipeline config: repos must be a non-empty array");
@@ -145,10 +164,47 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   }
   const staleClaimMs = raw.staleClaimMs as number | undefined;
 
+  if (raw.dispatchMode !== undefined && raw.dispatchMode !== "label" && raw.dispatchMode !== "assignee") {
+    throw new Error('pipeline config: dispatchMode must be "label" or "assignee"');
+  }
+  const dispatchMode = raw.dispatchMode as PipelineDispatchMode | undefined;
+
+  if (raw.laneAssignee !== undefined && (typeof raw.laneAssignee !== "string" || !GITHUB_LOGIN.test(raw.laneAssignee))) {
+    throw new Error("pipeline config: invalid laneAssignee");
+  }
+  const laneAssignee = raw.laneAssignee as string | undefined;
+
+  let allowedAssigners: string[] | undefined;
+  if (raw.allowedAssigners !== undefined) {
+    if (!Array.isArray(raw.allowedAssigners) || raw.allowedAssigners.length === 0) {
+      throw new Error("pipeline config: allowedAssigners must be a non-empty array");
+    }
+    const seenAssigners = new Set<string>();
+    allowedAssigners = raw.allowedAssigners.map((value) => {
+      if (typeof value !== "string" || !GITHUB_ACTOR_LOGIN.test(value)) {
+        throw new Error("pipeline config: invalid allowedAssigner");
+      }
+      const key = value.toLowerCase();
+      if (seenAssigners.has(key)) throw new Error("pipeline config: duplicate allowedAssigner");
+      seenAssigners.add(key);
+      return value;
+    });
+  }
+
+  if (dispatchMode === "assignee") {
+    if (laneAssignee === undefined) throw new Error("pipeline config: laneAssignee is required in assignee mode");
+    if (allowedAssigners === undefined || allowedAssigners.length === 0) {
+      throw new Error("pipeline config: allowedAssigners is required in assignee mode");
+    }
+  }
+
   return {
     repos, reviewRepos, intervalMs, issueLabel, ...(laneLabel === undefined ? {} : { laneLabel }), intentLabel, notBefore,
     maxPerPoll, maxIntentPerPoll, maxReviewPerPoll, maxStartRedispatch,
     ...(staleClaimMs === undefined ? {} : { staleClaimMs }),
+    ...(dispatchMode === undefined ? {} : { dispatchMode }),
+    ...(laneAssignee === undefined ? {} : { laneAssignee }),
+    ...(allowedAssigners === undefined ? {} : { allowedAssigners }),
   };
 }
 
@@ -228,6 +284,7 @@ interface GitHubIssue {
   createdAt?: string;
   labels: Array<{ name?: string }>;
   author?: { login?: string };
+  assignees?: Array<{ login?: string }>;
 }
 
 /** Items labelled orca:high-priority first, each group in its original order. */
@@ -251,6 +308,8 @@ export interface IssueDispatchDeps {
   /** Overrides `config.staleClaimMs` for stale `claimed:<agent>` release (default 24h). */
   staleClaimMs?: number;
   now?: () => number;
+  /** Mesh IDs of reviewers working right now; their handover clock waits. */
+  busyReviewers?: () => Iterable<string> | Promise<Iterable<string>>;
   /** Refresh work states before deciding which author has a runnable revision. */
   beforeIssueDispatch?: () => Promise<void>;
   /**
@@ -354,6 +413,24 @@ async function recoverQueuedWork(
       log("info", "start job recovery skipped: the work changed while the job was read", { repo, issue, workId: record.workId });
       return false;
     }
+    if (config.dispatchMode === "assignee") {
+      if (!config.laneAssignee || !config.allowedAssigners?.length) {
+        log("error", "start job recovery skipped: assignee mode requires laneAssignee and allowedAssigners", { repo, issue, workId: record.workId });
+        return false;
+      }
+      const verified = await verifyAssigneeDispatch(deps.gh, repo, "issue", issue, config.laneAssignee, config.allowedAssigners);
+      if (!verified.ok) {
+        log("info", "issue dispatch skipped: invalid or disallowed assignee", {
+          repo, issue, workId: record.workId, ...(verified.actor ? { actor: verified.actor } : {}), reason: verified.reason,
+        });
+        return false;
+      }
+      const afterVerify = store.listWorks().find((w) => w.workId === record.workId);
+      if (!afterVerify || afterVerify.state !== "queued" || afterVerify.sessionsUsed !== 0 || afterVerify.generation !== record.generation) {
+        log("info", "start job recovery skipped: the work changed while the job was read", { repo, issue, workId: record.workId });
+        return false;
+      }
+    }
     if (attempts >= max) {
       setState.call(store, record.workId, "blocked", `start job expired ${attempts + 1} times without running`);
       log("info", "work blocked: start job expired", { repo, issue, workId: record.workId, attempts: attempts + 1 });
@@ -368,6 +445,133 @@ async function recoverQueuedWork(
   } catch (error) {
     log("error", "start job recovery failed", { repo, issue, error: errorText(error) });
     return false;
+  }
+}
+
+/** Normalize a GraphQL Actor (`User` or `Bot`) so bot actors match REST-style `<slug>[bot]` allowlist entries. */
+function normalizeGraphQlActor(actor: { __typename?: unknown; login?: unknown } | null | undefined): string | null {
+  const login = typeof actor?.login === "string" ? actor.login.trim() : "";
+  if (!login) return null;
+  if (actor?.__typename === "Bot" && !login.toLowerCase().endsWith("[bot]")) {
+    return `${login}[bot]`;
+  }
+  return login;
+}
+
+export type AssigneeVerificationResult =
+  | { ok: true; actor: string }
+  | { ok: false; actor?: string; reason: string };
+
+/**
+ * Verify in one fail-closed GraphQL query that `laneAssignee` is currently assigned on the issue or pull request and
+ * that the latest `ASSIGNED_EVENT` for `laneAssignee` was performed by an actor on `allowedAssigners` (#686).
+ */
+export async function verifyAssigneeDispatch(
+  gh: GhRunner,
+  repo: string,
+  kind: "issue" | "pr",
+  number: number,
+  laneAssignee: string,
+  allowedAssigners: string[],
+): Promise<AssigneeVerificationResult> {
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) return { ok: false, reason: "invalid repository" };
+  const field = kind === "issue" ? "issue" : "pullRequest";
+  const query = [
+    "query($owner:String!,$name:String!,$number:Int!){",
+    `repository(owner:$owner,name:$name){${field}(number:$number){`,
+    "assignees(first:100){nodes{login} pageInfo{hasNextPage}} ",
+    "timelineItems(last:100,itemTypes:[ASSIGNED_EVENT]){",
+    "nodes{__typename ... on AssignedEvent{createdAt actor{__typename login} assignee{__typename ... on User{login} ... on Bot{login} ... on Mannequin{login}}}}",
+    "}}}}",
+  ].join("");
+
+  let parsed: {
+    errors?: unknown;
+    data?: {
+      repository?: Record<string, {
+        assignees?: { nodes?: Array<{ login?: unknown } | null>; pageInfo?: { hasNextPage?: unknown } };
+        timelineItems?: {
+          nodes?: Array<{
+            __typename?: unknown;
+            createdAt?: unknown;
+            actor?: { __typename?: unknown; login?: unknown } | null;
+            assignee?: { __typename?: unknown; login?: unknown } | null;
+          } | null>;
+        };
+      } | null>;
+    };
+  };
+  try {
+    const raw = await gh([
+      "api", "graphql",
+      "-f", `query=${query}`,
+      "-f", `owner=${owner}`,
+      "-f", `name=${name}`,
+      "-F", `number=${number}`,
+    ]);
+    parsed = JSON.parse(raw) as typeof parsed;
+  } catch {
+    return { ok: false, reason: "assignment timeline unreadable" };
+  }
+
+  const subject = parsed.data?.repository?.[field];
+  const assignees = subject?.assignees;
+  const timeline = subject?.timelineItems;
+  if (
+    parsed.errors
+    || !subject
+    || !Array.isArray(assignees?.nodes)
+    || assignees.pageInfo?.hasNextPage !== false
+    || !Array.isArray(timeline?.nodes)
+  ) {
+    return { ok: false, reason: "assignment timeline unreadable" };
+  }
+
+  const targetLower = laneAssignee.toLowerCase();
+  const isAssigned = assignees.nodes.some(
+    (entry) => typeof entry?.login === "string" && entry.login.toLowerCase() === targetLower,
+  );
+  if (!isAssigned) {
+    return { ok: false, reason: "lane assignee not assigned" };
+  }
+
+  let matchedActor: string | null = null;
+  for (let i = timeline.nodes.length - 1; i >= 0; i -= 1) {
+    const node = timeline.nodes[i];
+    if (!node) continue;
+    const typeName = typeof node.__typename === "string" ? node.__typename : "";
+    if (typeName !== "AssignedEvent" && typeName !== "ASSIGNED_EVENT") continue;
+    const assignedLogin = typeof node.assignee?.login === "string" ? node.assignee.login.trim() : "";
+    if (assignedLogin.toLowerCase() !== targetLower) continue;
+    matchedActor = normalizeGraphQlActor(node.actor);
+    if (!matchedActor) return { ok: false, reason: "assignment actor unreadable" };
+    break;
+  }
+
+  if (!matchedActor) {
+    return { ok: false, reason: "no matching assignment event" };
+  }
+
+  const allowed = allowedAssigners.some((entry) => entry.toLowerCase() === matchedActor!.toLowerCase());
+  if (!allowed) {
+    return { ok: false, actor: matchedActor, reason: "assigner not allowed" };
+  }
+  return { ok: true, actor: matchedActor };
+}
+
+/** Post one short visibility comment when assignee mode takes an issue or PR; failures are logged and never fatal. */
+async function postDispatchCommentBestEffort(
+  gh: GhRunner,
+  log: ConsumerLog,
+  repo: string,
+  number: number,
+  body: string,
+): Promise<void> {
+  try {
+    await gh(["api", "-X", "POST", `repos/${repo}/issues/${number}/comments`, "-f", `body=${body}`]);
+  } catch (error) {
+    log("error", "could not post dispatch comment", { repo, number, error: errorText(error) });
   }
 }
 
@@ -394,13 +598,16 @@ async function issueIsLaneEligible(
  */
 export async function issueStillNeedsWork(
   gh: GhRunner, repo: string, issue: number, digest: string, label: string, laneLabel?: string, ownClaimLabel?: string,
+  options?: { assigneeMode?: { laneAssignee: string } },
 ): Promise<boolean> {
   const [owner, name] = repo.split("/");
-  const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){state body labels(first:100){nodes{name} pageInfo{hasNextPage}} closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
+  const assigneeField = options?.assigneeMode ? " assignees(first:100){nodes{login} pageInfo{hasNextPage}}" : "";
+  const query = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){state body labels(first:100){nodes{name} pageInfo{hasNextPage}}${assigneeField} closedByPullRequestsReferences(first:100,includeClosedPrs:true){nodes{merged} pageInfo{hasNextPage}}}}}`;
   try {
     const raw = await gh(["api", "graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${issue}`]);
     const parsed = JSON.parse(raw) as { errors?: unknown; data?: { repository?: { issue?: {
       state?: unknown; body?: unknown; labels?: { nodes?: Array<{ name?: unknown }>; pageInfo?: { hasNextPage?: unknown } };
+      assignees?: { nodes?: Array<{ login?: unknown } | null>; pageInfo?: { hasNextPage?: unknown } };
       closedByPullRequestsReferences?: { nodes?: Array<{ merged?: unknown }>; pageInfo?: { hasNextPage?: unknown } };
     } } } };
     const current = parsed.data?.repository?.issue;
@@ -410,8 +617,17 @@ export async function issueStillNeedsWork(
       ? labels.nodes.map((entry) => (typeof entry?.name === "string" ? entry.name : "")).filter(Boolean)
       : [];
     const ownAgent = ownClaimLabel ? parseClaimedAgent(ownClaimLabel) : null;
+    const isBugInAssigneeMode = Boolean(options?.assigneeMode) && labelNames.some((entry) => entry.toLowerCase() === "bug");
+    const assigneeOk = !options?.assigneeMode || (
+      Array.isArray(current?.assignees?.nodes)
+      && current.assignees.pageInfo?.hasNextPage === false
+      && current.assignees.nodes.some((entry) =>
+        typeof entry?.login === "string" && entry.login.toLowerCase() === options.assigneeMode!.laneAssignee.toLowerCase())
+    );
     return !parsed.errors && current?.state === "OPEN" && typeof current.body === "string" && issueDigest(current.body) === digest &&
-      Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false && labelNames.includes(label) &&
+      Array.isArray(labels?.nodes) && labels.pageInfo?.hasNextPage === false &&
+      (isBugInAssigneeMode || labelNames.includes(label)) &&
+      assigneeOk &&
       (laneLabel === undefined || labelNames.includes(laneLabel)) &&
       !labelNames.includes(PARKED_LABEL) &&
       !labelNames.includes(ASSIGNED_LABEL) &&
@@ -518,11 +734,28 @@ async function recoverCheckpointedWork(
       const current = await mesh.getJob(currentId);
       if (current.id !== currentId || !(await startJobIsDead(mesh, current, authorMeshId))) return false;
       // Every replacement enqueue rechecks the issue, including a retry after an allowance was already granted.
-      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.laneLabel, claimLabelFor(record.author)))) return false;
+      if (config.dispatchMode === "assignee" && (!config.laneAssignee || !config.allowedAssigners?.length)) {
+        log("error", "checkpoint recovery skipped: assignee mode requires laneAssignee and allowedAssigners", { repo, issue, workId: record.workId });
+        return false;
+      }
+      const assigneeOpt = config.dispatchMode === "assignee" && config.laneAssignee
+        ? { assigneeMode: { laneAssignee: config.laneAssignee } }
+        : undefined;
+      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.laneLabel, claimLabelFor(record.author), assigneeOpt))) return false;
       if (!unchanged(fresh())) return false;
       const competing = store.listWorks().some((candidate) => candidate.workId !== record.workId &&
         candidate.repo.toLowerCase() === repo.toLowerCase() && candidate.issue === issue && ACTIVE_STATES.has(candidate.state));
       if (competing) return false;
+      if (config.dispatchMode === "assignee") {
+        const verified = await verifyAssigneeDispatch(deps.gh, repo, "issue", issue, config.laneAssignee!, config.allowedAssigners!);
+        if (!verified.ok) {
+          log("info", "issue dispatch skipped: invalid or disallowed assignee", {
+            repo, issue, workId: record.workId, ...(verified.actor ? { actor: verified.actor } : {}), reason: verified.reason,
+          });
+          return false;
+        }
+        if (!unchanged(fresh())) return false;
+      }
       if (record.state === "blocked") {
         const resumed = store.continueAfterLimit!({ workId: record.workId, root: record.root, generation: record.generation,
           sessionId: session.sessionId, jobType: "start-work", state: "blocked" });
@@ -563,15 +796,26 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
   const startedAt = now();
   let dispatched = 0;
 
+  const assigneeMode = config.dispatchMode === "assignee";
+  if (assigneeMode && (!config.laneAssignee || !config.allowedAssigners?.length)) {
+    log("error", "issue dispatch skipped: assignee mode requires laneAssignee and allowedAssigners", { repos: config.repos });
+    return 0;
+  }
+
   const polled: Array<{ repo: string; issue: GitHubIssue }> = [];
   for (const repo of config.repos) {
     let raw: string;
     try {
-      raw = await gh([
-        "issue", "list", "--repo", repo, "--state", "open", "--label", config.issueLabel,
-        ...(config.laneLabel === undefined ? [] : ["--label", config.laneLabel]),
-        "--json", "number,body,labels,createdAt", "--limit", "100",
-      ]);
+      raw = assigneeMode
+        ? await gh([
+          "issue", "list", "--repo", repo, "--state", "open", "--assignee", config.laneAssignee!,
+          "--json", "number,body,labels,createdAt,assignees", "--limit", "100",
+        ])
+        : await gh([
+          "issue", "list", "--repo", repo, "--state", "open", "--label", config.issueLabel,
+          ...(config.laneLabel === undefined ? [] : ["--label", config.laneLabel]),
+          "--json", "number,body,labels,createdAt", "--limit", "100",
+        ]);
     } catch (error) {
       log("error", "issue dispatch poll failed", { repo, error: errorText(error) });
       continue;
@@ -579,14 +823,21 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
 
     let issues: GitHubIssue[];
     try {
-      issues = (JSON.parse(raw) as GitHubIssue[]).filter((issue) =>
-        Number.isInteger(issue?.number) && issue.number > 0
-        && (issue.labels ?? []).some((label) => label?.name === config.issueLabel)
-        && (config.laneLabel === undefined || (issue.labels ?? []).some((label) => label?.name === config.laneLabel))
-        && !(issue.labels ?? []).some((label) => label?.name === PARKED_LABEL)
-        && !(issue.labels ?? []).some((label) => label?.name === ASSIGNED_LABEL)
-        && (config.notBefore === undefined
-          || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore)));
+      issues = (JSON.parse(raw) as GitHubIssue[]).filter((issue) => {
+        const labels = issue.labels ?? [];
+        const isBug = assigneeMode && labels.some((label) => label?.name?.toLowerCase() === "bug");
+        const assignedOk = !assigneeMode || issue.assignees === undefined
+          || issue.assignees.some((entry) =>
+            typeof entry?.login === "string" && entry.login.toLowerCase() === config.laneAssignee!.toLowerCase());
+        return Number.isInteger(issue?.number) && issue.number > 0
+          && assignedOk
+          && (isBug || labels.some((label) => label?.name === config.issueLabel))
+          && (config.laneLabel === undefined || labels.some((label) => label?.name === config.laneLabel))
+          && !labels.some((label) => label?.name === PARKED_LABEL)
+          && !labels.some((label) => label?.name === ASSIGNED_LABEL)
+          && (config.notBefore === undefined
+            || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore));
+      });
     } catch {
       log("error", "issue dispatch poll returned invalid JSON", { repo });
       continue;
@@ -701,6 +952,17 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       log("info", "issue dispatch deferred: the author has a pull request waiting for changes", { repo, issue: issue.number });
       continue;
     }
+    let assignedBy: string | undefined;
+    if (assigneeMode) {
+      const verified = await verifyAssigneeDispatch(gh, repo, "issue", issue.number, config.laneAssignee!, config.allowedAssigners!);
+      if (!verified.ok) {
+        log("info", "issue dispatch skipped: invalid or disallowed assignee", {
+          repo, issue: issue.number, ...(verified.actor ? { actor: verified.actor } : {}), reason: verified.reason,
+        });
+        continue;
+      }
+      assignedBy = verified.actor;
+    }
     try {
       const base = {
         repo, issue: issue.number, digest, authorMeshId: work.authorMeshId,
@@ -720,8 +982,15 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
         log("info", "issue dispatch stopped: every start job for this approval is dead", { repo, issue: issue.number, digest });
         continue;
       }
-      if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt)) dispatched += 1;
+      const acceptedFresh = (job.state === "queued" || job.state === "reported") && freshJob(job, startedAt);
+      if (acceptedFresh) dispatched += 1;
       log("info", "issue dispatched", { repo, issue: issue.number, jobId: job.id, digest });
+      if (acceptedFresh && assigneeMode && assignedBy) {
+        await postDispatchCommentBestEffort(
+          gh, log, repo, issue.number,
+          `Dispatched start-work job \`${job.id}\` for assignee \`${config.laneAssignee!}\` (assigned by \`${assignedBy}\`).`,
+        );
+      }
     } catch (error) {
       log("error", "issue dispatch enqueue failed", { repo, issue: issue.number, error: errorText(error) });
     }
@@ -817,6 +1086,7 @@ interface GitHubPullRequest {
   createdAt?: string;
   author?: { login?: string };
   labels?: Array<{ name?: string }>;
+  assignees?: Array<{ login?: string }>;
 }
 
 /** The fields of GitHub's REST pull object the open-pull list is read for. */
@@ -935,6 +1205,8 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
         told += (await notifyStandingReviewers({
           store: deps.store as Pick<WorkStore, "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent">,
           github, reviewers: work.reviewers, notify, log,
+          // In assignee mode only assigned pull requests get jobs, so there the notice still has to go out.
+          changeRequestsHaveJobs: config.dispatchMode !== "assignee",
           pr: {
             repo, number: pr.number, url: `https://github.com/${repo}/pull/${pr.number}`,
             head: pr.headRefOid!, authorActor,
@@ -960,6 +1232,29 @@ export async function notifyRereviews(deps: IssueDispatchDeps): Promise<number> 
   return told;
 }
 
+function isPrReviewMemory(store: IssueDispatchDeps["store"]): store is IssueDispatchDeps["store"] & PrReviewMemory {
+  return typeof (store as Partial<PrReviewMemory>).prReviewers === "function";
+}
+
+/** One notice to the owner for a head nobody has taken. */
+async function tellOwnerUnclaimed(deps: IssueDispatchDeps, repo: string, number: number, head: string): Promise<void> {
+  const { store, work, notify, log } = deps;
+  const notice = { repo, number, head, kind: "owner" as const, login: "unclaimed-review" };
+  if (!store.recordRereviewNotice || !store.markRereviewNoticeSent) return;
+  if (store.rereviewNoticeSent?.(notice)) return;
+  const first = store.recordRereviewNotice(notice);
+  if (!work.ownerMeshId || !notify) {
+    if (first) log("error", "nobody has taken a review and no owner inbox is configured", { repo, pr: number });
+    return;
+  }
+  try {
+    await notify({ target: work.ownerMeshId, text: `No reviewer has taken ${repo}#${number} at ${head.slice(0, 9)}.`, messageId: rereviewMessageId(rereviewNoticeKey(notice)) });
+    store.markRereviewNoticeSent(notice);
+  } catch (error) {
+    log("error", "unclaimed review notice failed", { repo, pr: number, error: errorText(error) });
+  }
+}
+
 /**
  * One poll for open pull requests outside the work loop: a non-draft PR created after the cutoff, not already
  * tracked by a work, gets one review job per current head for the independent reviewers. Work-loop PRs are
@@ -969,20 +1264,38 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
   const { config, work, mesh, gh, log } = deps;
   const now = deps.now ?? Date.now;
   const startedAt = now();
-  const reviewerMeshIds = work.reviewers.map((reviewer) => reviewer.meshId);
   const workPrs = new Set(deps.store.listWorks()
     .filter((record) => record.prNumber !== null)
     .map((record) => `${record.repo.toLowerCase()}#${record.prNumber}`));
   let dispatched = 0;
+  const github = ghWorkGitHub(gh);
+  const memory: PrReviewMemory = isPrReviewMemory(deps.store) ? deps.store : transientPrReviewMemory();
+  let busy: string[] = [];
+  try {
+    busy = [...(await deps.busyReviewers?.()) ?? []];
+  } catch (error) {
+    log("error", "PR review dispatch could not read who is busy", { error: errorText(error) });
+  }
+
+  const assigneeMode = config.dispatchMode === "assignee";
+  if (assigneeMode && (!config.laneAssignee || !config.allowedAssigners?.length)) {
+    log("error", "PR review dispatch skipped: assignee mode requires laneAssignee and allowedAssigners", { repos: config.reviewRepos });
+    return 0;
+  }
 
   const polled: Array<{ repo: string; pr: GitHubPullRequest }> = [];
   for (const repo of config.reviewRepos) {
     let raw: string;
     try {
-      raw = await gh([
-        "pr", "list", "--repo", repo, "--state", "open",
-        "--json", "number,headRefOid,isDraft,author,createdAt,labels", "--limit", "100",
-      ]);
+      raw = assigneeMode
+        ? await gh([
+          "pr", "list", "--repo", repo, "--state", "open", "--assignee", config.laneAssignee!,
+          "--json", "number,headRefOid,isDraft,author,createdAt,labels,assignees", "--limit", "100",
+        ])
+        : await gh([
+          "pr", "list", "--repo", repo, "--state", "open",
+          "--json", "number,headRefOid,isDraft,author,createdAt,labels", "--limit", "100",
+        ]);
     } catch (error) {
       log("error", "PR review dispatch poll failed", { repo, error: errorText(error) });
       continue;
@@ -994,6 +1307,9 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
         Number.isInteger(pr?.number) && pr.number > 0
         && pr.isDraft !== true
         && typeof pr.headRefOid === "string" && /^[0-9a-f]{40}$/i.test(pr.headRefOid)
+        && (!assigneeMode || pr.assignees === undefined
+          || pr.assignees.some((entry) =>
+            typeof entry?.login === "string" && entry.login.toLowerCase() === config.laneAssignee!.toLowerCase()))
         && (config.notBefore === undefined
           || (typeof pr.createdAt === "string" && Date.parse(pr.createdAt) >= config.notBefore))
         && !workPrs.has(`${repo.toLowerCase()}#${pr.number}`));
@@ -1004,32 +1320,124 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
     for (const pr of prs) polled.push({ repo, pr });
   }
 
+  // First every pull request is brought up to date, so a reviewer's quota counts all of them before anyone is picked.
+  const load: Record<string, number> = {};
+  const inputs: Array<{ repo: string; pr: GitHubPullRequest; team: PrReviewTeamInput }> = [];
   for (const { repo, pr } of labelledFirst(polled, (entry) => entry.pr.labels)) {
-    if (dispatched >= config.maxReviewPerPoll) break;
     const authorLogin = String(pr.author?.login ?? "").toLowerCase();
     const excluded = [...new Set([
       work.authorMeshId,
       // A reviewer never reviews its own pull request.
       ...work.reviewers.filter((reviewer) => reviewer.login.toLowerCase() === authorLogin).map((reviewer) => reviewer.meshId),
     ])];
+    let reviews: ReviewInfo[] = [];
     try {
-      const job = await mesh.enqueue({
-        type: "review",
-        target: { repo, kind: "pr", number: pr.number, headSha: pr.headRefOid },
-        slots: Math.min(2, reviewerMeshIds.length),
-        eligible: reviewerMeshIds,
-        excluded,
-        ...(hasHighPriority(pr.labels) ? { priority: HIGH_PRIORITY } : {}),
-        expiresAt: now() + DAY_MS,
-        idempotencyKey: `review:${repo}#${pr.number}@${pr.headRefOid}`,
-      });
-      if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt)) dispatched += 1;
-      log("info", "PR review dispatched", { repo, pr: pr.number, jobId: job.id });
+      reviews = await github.reviews(repo, pr.number);
     } catch (error) {
-      log("error", "PR review dispatch enqueue failed", { repo, pr: pr.number, error: errorText(error) });
+      log("error", "PR review dispatch could not read the reviews", { repo, pr: pr.number, error: errorText(error) });
     }
+    const team: PrReviewTeamInput = {
+      work, memory, repo, number: pr.number, head: pr.headRefOid!, authorLogin, reviews, excluded,
+      labels: (pr.labels ?? []).map((label) => label?.name ?? ""), busy, now: now(), load,
+    };
+    for (const meshId of notePrReview(team)) load[meshId] = (load[meshId] ?? 0) + 1;
+    inputs.push({ repo, pr, team });
+  }
+
+  for (const { repo, pr, team } of inputs) {
+    if (dispatched >= config.maxReviewPerPoll) break;
+    let assignedBy: string | undefined;
+    if (assigneeMode) {
+      const verified = await verifyAssigneeDispatch(gh, repo, "pr", pr.number, config.laneAssignee!, config.allowedAssigners!);
+      if (!verified.ok) {
+        log("info", "PR review dispatch skipped: invalid or disallowed assignee", {
+          repo, pr: pr.number, ...(verified.actor ? { actor: verified.actor } : {}), reason: verified.reason,
+        });
+        continue;
+      }
+      assignedBy = verified.actor;
+    }
+    const fresh: string[] = [];
+    let taken = false;
+    const asked = prReviewTeam(team);
+    // One job per reviewer, so each can be taken, run and handed on alone. The list grows on a handover.
+    const offers = [...asked];
+    for (let i = 0; i < offers.length; i++) {
+      const meshId = offers[i]!;
+      try {
+        const returning = memory.prReviewers(repo, pr.number).find((row) => row.meshId === meshId)?.heldCr === true;
+        const priority = returning ? REVIEW_CR_PRIORITY : hasHighPriority(pr.labels) ? HIGH_PRIORITY : undefined;
+        const job = await mesh.enqueue({
+          type: "review",
+          target: { repo, kind: "pr", number: pr.number, headSha: pr.headRefOid },
+          slots: 1,
+          eligible: [meshId],
+          excluded: team.excluded,
+          ...(priority === undefined ? {} : { priority }),
+          expiresAt: now() + DAY_MS,
+          idempotencyKey: `review:${repo}#${pr.number}@${pr.headRefOid}:reviewer:${meshId.toLowerCase()}`,
+        });
+        noteAsked(team, meshId);
+        memory.prHeadFirstAsked(repo, pr.number, pr.headRefOid!);
+        if ((job.state === "queued" || job.state === "reported") && freshJob(job, startedAt)) {
+          fresh.push(job.id);
+          log("info", "PR review dispatched", { repo, pr: pr.number, jobId: job.id, reviewers: [meshId.split("-")[0]] });
+        }
+        if (!mesh.getJob || job.state === "reported" || job.state === "completed") { taken = true; continue; }
+        if (freshJob(job, startedAt)) continue;
+        const claims = (await mesh.getJob(job.id)).claims;
+        if (claims.some((claim) => claim.state === "active" || claim.state === "reported")) { taken = true; continue; }
+        const next = prReviewHandover(team, meshId, job.createdAt);
+        if (next) {
+          await releaseReviewer(deps, repo, team, meshId);
+          offers.push(next);
+        }
+      } catch (error) {
+        log("error", "PR review dispatch enqueue failed", { repo, pr: pr.number, error: errorText(error) });
+      }
+    }
+    if (fresh.length > 0) {
+      dispatched += 1;
+      if (assigneeMode && assignedBy) {
+        await postDispatchCommentBestEffort(
+          gh, log, repo, pr.number,
+          `Dispatched review job ${fresh.map((id) => `\`${id}\``).join(" and ")} for head \`${pr.headRefOid!.slice(0, 8)}\` (assigned by \`${assignedBy}\`).`,
+        );
+      }
+    }
+    if (asked.length > 0 && !taken && prReviewOverdue(team)) await tellOwnerUnclaimed(deps, repo, pr.number, pr.headRefOid!);
   }
   return dispatched;
+}
+
+/**
+ * Takes a pull request away from a reviewer who did not pick up its new head: their mark goes, and a change request
+ * they left on an older head is dismissed so it no longer blocks what someone else now reviews.
+ */
+async function releaseReviewer(
+  deps: IssueDispatchDeps, repo: string, team: PrReviewTeamInput, meshId: string,
+): Promise<void> {
+  const reviewer = team.work.reviewers.find((entry) => entry.meshId === meshId);
+  if (!reviewer) return;
+  const write = async (what: string, args: string[]): Promise<void> => {
+    try {
+      await deps.gh(args);
+    } catch (error) {
+      deps.log("error", what, { repo, pr: team.number, reviewer: reviewer.agent, error: errorText(error) });
+    }
+  };
+  const label = `${PR_REVIEW_LABEL_PREFIX}${reviewer.agent}`;
+  if (team.labels.includes(label)) {
+    await write("could not remove the reviewer's label", ["api", "-X", "DELETE", `repos/${repo}/issues/${team.number}/labels/${label}`]);
+  }
+  for (const review of team.reviews) {
+    if (review.authorLogin.toLowerCase() !== reviewer.login.toLowerCase()) continue;
+    if (review.state !== "CHANGES_REQUESTED" || review.commitId.toLowerCase() === team.head.toLowerCase()) continue;
+    await write("could not dismiss the old change request", [
+      "api", "-X", "PUT", `repos/${repo}/pulls/${team.number}/reviews/${review.id}/dismissals`,
+      "-f", "message=Handed to another reviewer: the new head was not picked up in time.", "-f", "event=DISMISS",
+    ]);
+  }
 }
 
 export interface StartPipelineOptions {
@@ -1048,6 +1456,20 @@ export interface StartPipelineOptions {
   staleClaimMs?: number;
   now?: () => number;
   beforeIssueDispatch?: () => Promise<void>;
+  /** Start work from approved issues. Off when the pull-based order lane owns that; the review dispatches stay on. Default true. */
+  issueDispatch?: boolean;
+  /** Mesh IDs of reviewers working right now; their handover clock waits. */
+  busyReviewers?: () => Iterable<string> | Promise<Iterable<string>>;
+}
+
+/**
+ * The dispatchers one pipeline tick runs. Approved-issue dispatch is the only one order mode replaces: intent and
+ * pull request reviews are not work orders, so they keep running either way.
+ */
+export function pipelineDispatchers(issueDispatch: boolean): Array<(deps: IssueDispatchDeps) => Promise<number>> {
+  return issueDispatch
+    ? [dispatchApprovedIssues, dispatchIntentReviews, dispatchPrReviews]
+    : [dispatchIntentReviews, dispatchPrReviews];
 }
 
 /** Starts the poller when its config exists. Never throws; returns null when it is off. */
@@ -1100,11 +1522,12 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
           config, work, store, mesh, gh, issueClaims, log,
           now: options.now,
           beforeIssueDispatch: options.beforeIssueDispatch,
+          ...(options.busyReviewers ? { busyReviewers: options.busyReviewers } : {}),
           ...(options.reviseStallMs !== undefined ? { reviseStallMs: options.reviseStallMs } : {}),
           ...(options.staleClaimMs !== undefined ? { staleClaimMs: options.staleClaimMs } : {}),
           ...(notify ? { notify } : {}),
         };
-        await Promise.all([dispatchApprovedIssues(deps), dispatchIntentReviews(deps), dispatchPrReviews(deps)]);
+        await Promise.all(pipelineDispatchers(options.issueDispatch !== false).map((dispatch) => dispatch(deps)));
         // Started, not awaited: the lane dispatch above is what a tick owes; the notice poll keeps its own cadence.
         void pollRereviews(deps);
       } catch (error) {

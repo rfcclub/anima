@@ -21,6 +21,8 @@ export interface PublisherDeps {
   base: string;
   /** Per-repository base branches (anima #372); a repository without an entry uses `base`. */
   repoBases?: Record<string, string>;
+  /** Lets the session list, answer and resolve the review threads of its own pull request (the order lane, #917). */
+  reviewThreads?: boolean;
   /** Defaults to the real tool; tests pass a recorder. */
   handle?: (args: Record<string, unknown>, ctx: GithubCtx) => Promise<string>;
   /** Directories Git may not read while it stages the branch (credentials). */
@@ -105,6 +107,17 @@ export function createPublisher(deps: PublisherDeps): Publisher {
       }
       case "open_pr": {
         return openPr(work, args.title, args.body, false, guard);
+      }
+      case "review_threads":
+      case "review_reply":
+      case "review_resolve": {
+        if (!deps.reviewThreads) return formatUnknownPublishAction(args.action);
+        // The pull request is the record's, never the model's: a session answers only its own.
+        if (work.prNumber === null) return "Error: this work has no pull request";
+        const own = { action: args.action, repo: work.repo, pr: work.prNumber };
+        const rest = args.action === "review_reply" ? { comment: args.comment, body: args.body }
+          : args.action === "review_resolve" ? { thread: args.thread } : {};
+        return handle({ ...own, ...rest }, context(work, `${work.root}/tree`, guard));
       }
       default:
         return formatUnknownPublishAction(args.action);

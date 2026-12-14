@@ -3,6 +3,7 @@ import {
   type AnimaContinuityFetcher,
 } from "./anima-continuity-client.ts";
 import { createDirectRecallPolicy } from "./bruno-recall-policy.ts";
+import { sharedKnowledgeDispatcherForContinuityRecipient } from "../../../src/shared-knowledge/composition.ts";
 import type {
   TenantMeshRegistrationPort,
   TenantRuntimeTenant,
@@ -64,7 +65,16 @@ export function createDefaultTenantDefinitions(
         continuity: new HttpAnimaTenantContinuityClient(options.animaOrigin, "bruno", fetcher, options.animaApiToken),
         mesh: options.mesh,
         platform: options.brunoPlatform,
-        recallPolicy: createDirectRecallPolicy(),
+        recallPolicy: createDirectRecallPolicy({
+          // A tenant is reached over the identity runtime's HTTP listener, which
+          // binds every interface by default: its caller is a joining runtime, not
+          // this machine. The shared-knowledge dispatcher therefore crosses the
+          // same fail-closed boundary as the continuity readers -- an empty index
+          // and an unshared one both yield no `rag` result, so the placeholder is
+          // never surfaced as memory and passages stay local unless the owner set
+          // `ANIMA_SHARED_KNOWLEDGE_SHARE=1`.
+          dispatchers: { rag: sharedKnowledgeDispatcherForContinuityRecipient() },
+        }),
       },
     ],
     ...(options.agentIds ?? ["abel"])

@@ -2401,6 +2401,249 @@
       "apis": [
         "randomBytes"
       ]
+    },
+    {
+      "keySource": "no key material (no key is involved)",
+      "externalConstraints": "none",
+      "owner": "src/identity-runtime",
+      "impact": "low",
+      "urgency": "P3",
+      "file": "src/identity-runtime/agent-identity-store.ts",
+      "id": "agent-identity-store-content-hash",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256 of canonical JSON (sorted keys), full 64 hex characters",
+      "purpose": "Recognise the same enrol, revoke or recover operation again, so a repeated or interrupted operation is applied once",
+      "lifetime": "the operation record that carries it",
+      "trustBoundary": "local identity state; it detects a repeated operation, it does not authenticate a caller",
+      "retention": "stored with the operation record in the identity database",
+      "rotation": "not applicable: a fingerprint of the input, not a credential",
+      "unknowns": [],
+      "symbols": [
+        "hash"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "keySource": "no key material (no key is involved)",
+      "externalConstraints": "none",
+      "owner": "src/identity-runtime",
+      "impact": "low",
+      "urgency": "P3",
+      "file": "src/identity-runtime/agent-identity-store.ts",
+      "id": "agent-identity-store-attempt-token",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Mark which attempt owns an operation record, so a second attempt does not apply the same operation twice",
+      "lifetime": "one attempt at one operation",
+      "trustBoundary": "local only: a correlation value inside the identity database, never an authorization or an unguessable secret",
+      "retention": "stored with the operation record",
+      "rotation": "not applicable: an identifier, not a credential",
+      "unknowns": [],
+      "symbols": [
+        "AgentIdentityStore"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "keySource": "no key material (no key is involved)",
+      "externalConstraints": "none",
+      "owner": "src/identity-runtime",
+      "impact": "low",
+      "urgency": "P3",
+      "file": "src/identity-runtime/agent-identity-store.ts",
+      "id": "agent-identity-store-audit-id",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "The id of one audit event row",
+      "lifetime": "the audit row that carries it",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "stored with the audit row",
+      "rotation": "not applicable: an identifier, not a credential",
+      "unknowns": [],
+      "symbols": [
+        "AgentIdentityStore.appendAudit"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "telegram-webhook-secret-sha256-timingSafeEqual",
+      "category": "constant-time-comparison",
+      "algorithm": "SHA-256 of both the presented and the configured webhook secret to a fixed length, then compared in constant time",
+      "purpose": "Admit an inbound Telegram webhook request only when its secret-token header equals the configured secret. Both sides are hashed to a fixed length and the two digests are compared with timingSafeEqual; the constant-time claim covers that digest comparison only, not the hashing or the rest of the request path",
+      "keySource": "ANIMA_TELEGRAM_WEBHOOK_SECRET, read from the environment at start-up and registered with Telegram as the webhook secret token",
+      "lifetime": "until the secret is changed and the webhook is registered again",
+      "trustBoundary": "a public webhook listener: a caller that knows the secret can submit updates as Telegram",
+      "retention": "held in memory by the gateway; the value is never logged and only its digest is compared",
+      "externalConstraints": "Telegram sends the secret in the x-telegram-bot-api-secret-token header on every update; the secret must be set again at registration",
+      "rotation": "set a new ANIMA_TELEGRAM_WEBHOOK_SECRET and restart so the gateway registers it again",
+      "owner": "src/channels",
+      "impact": "high",
+      "urgency": "P3",
+      "unknowns": [
+        "whether the listener has a rate limit on rejected requests",
+        "how the secret is minted and whether its entropy is enforced"
+      ],
+      "file": "src/channels/telegram-gateway.ts",
+      "symbols": [
+        "TelegramGateway.validateSecret",
+        "TelegramGateway.validateSecret.digest"
+      ],
+      "apis": [
+        "createHash",
+        "timingSafeEqual"
+      ]
+    },
+    {
+      "id": "pair-controller-sha256",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Compute deterministic host-verification checkpointHash, live working-tree digest, and protected-file baseline content hashes for Pair mode",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the active Pair mode assignment and review checkpoint",
+      "trustBoundary": "local host verification gate; detects workspace and report drift between inspection and approval",
+      "retention": "in memory only",
+      "externalConstraints": "none",
+      "rotation": "recomputed on every verification and approval check",
+      "owner": "src/pair",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/pair/controller.ts",
+      "symbols": [
+        "sha256Hex"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "harness-evolution-module-digest",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters, prefixed sha256:",
+      "purpose": "Digest a harness-evolution candidate module source, baseline artifact and canonical manifest, so an evaluation refuses when the code handed over is not the code the manifest pinned",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one evaluation; the digest is also recorded in the evaluation bundle as evidence",
+      "trustBoundary": "local offline harness evaluation on one host; it detects a module, baseline or manifest mismatch before any fixture run, it does not authenticate a peer or authorize a deployment",
+      "retention": "the manifest and the evaluation bundle / evidence record that carry it",
+      "externalConstraints": "none: the value is internal to anima and compared only with digests recomputed in the same evaluation",
+      "rotation": "recomputed on every evaluation; a source or manifest edit yields a new digest",
+      "owner": "src/harness-evolution",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental or declared mismatch but not a deliberate local rewrite of both source and manifest; custody of the candidate files is outside this entry"
+      ],
+      "file": "src/harness-evolution/manifest.ts",
+      "symbols": [
+        "moduleDigest"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "uuid-src-pair-controller-ts",
+      "category": "random-correlation",
+      "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
+      "purpose": "Generate a local Pair mode task id when none is provided",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "the active Pair mode task",
+      "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
+      "retention": "in memory only",
+      "externalConstraints": "none",
+      "rotation": "not applicable: an identifier, not a credential",
+      "owner": "src/pair",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [],
+      "file": "src/pair/controller.ts",
+      "symbols": [
+        "PairController.dispatch"
+      ],
+      "apis": [
+        "randomUUID"
+      ]
+    },
+    {
+      "id": "promotion-receipt-digest",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters, over canonical JSON of the receipt fields",
+      "purpose": "Receipt self-consistency: the digest covers receiptId, moduleId, version, policyDigest, passed, issuedAt and issuer, so a receipt whose fields were altered after issuance is refused as receipt-unverified",
+      "keySource": "no key material (no key is involved); provenance is established separately by consulting the TrustedEvaluator store field-for-field, never by this digest alone",
+      "lifetime": "as long as the receipt row it belongs to lives in the promotion ledger",
+      "trustBoundary": "local promotion ledger only; the digest proves a receipt matches its own fields, it does not authenticate an issuer (that is the TrustedEvaluator boundary) and it admits no caller",
+      "retention": "stored with the receipt inside the promotion ledger database",
+      "externalConstraints": "none: a producer and the ledger must agree on this one canonical encoding, which receiptDigest exports for that purpose",
+      "rotation": "not applicable: a fingerprint of the receipt fields, not a credential",
+      "owner": "src/evaluation",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "the digest is unkeyed: anyone can mint a self-consistent receipt, so authenticity rests entirely on the TrustedEvaluator provenance check that runs alongside it"
+      ],
+      "file": "src/evaluation/promotion.ts",
+      "symbols": [
+        "receiptDigest"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "shared-knowledge-content-hash",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Detect that a shared-knowledge document changed since the last refresh, so an unchanged file is not re-indexed",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the document row it belongs to in the local knowledge index",
+      "trustBoundary": "local index only; it detects content change, it does not authenticate a document or admit a caller",
+      "retention": "stored with the document row in the local knowledge index database",
+      "externalConstraints": "none",
+      "rotation": "not applicable: a fingerprint of the document content, not a credential",
+      "owner": "src/shared-knowledge",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the digest is unkeyed: anyone able to write the shared directory can collide a document, but the consequence is only a skipped re-index of that document, never an admission"
+      ],
+      "file": "src/shared-knowledge/knowledge-index.ts",
+      "symbols": [
+        "refreshKnowledgeIndex"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
+      "id": "skill-eval-description-hash",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters",
+      "purpose": "Tie a stored skill-activation eval result to the exact description text it measured, so a passed eval only keeps a skill on-demand while the description is unchanged",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "as long as the stored eval result for that skill and model",
+      "trustBoundary": "local skill cartridge state only; it detects a description change, it does not authenticate a caller or authorize activation by itself (the passed flag and model key must also match)",
+      "retention": "stored as description_hash beside the skill in its eval result file",
+      "externalConstraints": "none",
+      "rotation": "not applicable: a fingerprint of the description text, not a credential; a description edit yields a new digest and the stored result stops matching",
+      "owner": "src/skills",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "the digest is unkeyed: anyone able to write the eval result file could forge a match, but the consequence is only keeping a skill on-demand that was measured for a different description, never an admission"
+      ],
+      "file": "src/skills/eval.ts",
+      "symbols": [
+        "hashDescription"
+      ],
+      "apis": [
+        "createHash"
+      ]
     }
   ]
 }

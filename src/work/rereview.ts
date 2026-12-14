@@ -170,8 +170,13 @@ export async function notifyStandingReviewers(deps: {
    * absent means the reviews are read here.
    */
   loadReviews?: () => Promise<ReviewInfo[]>;
+  /**
+   * Set when the caller's pull requests get a review job for every standing change request (rfcclub/anima#953): a
+   * notice beside that job would ask the same reviewer for a second review of the same head.
+   */
+  changeRequestsHaveJobs?: boolean;
 }): Promise<string[]> {
-  const { store, github, reviewers, notify, log, pr, refresh, loadReviews } = deps;
+  const { store, github, reviewers, notify, log, pr, refresh, loadReviews, changeRequestsHaveJobs } = deps;
   if (!notify || reviewers.length === 0) return [];
   // A draft, closed or merged pull request needs no review, so nobody is told about it here (rfcclub/anima#730).
   // The caller's state is checked first so a stale list never even costs a fetch.
@@ -182,6 +187,7 @@ export async function notifyStandingReviewers(deps: {
   const notifiableFor = (head: string) => standingOnEarlierHeads(reviews, {
     head, authorActor: pr.authorActor, reviewerLogins: reviewers.map((reviewer) => reviewer.login),
   }).flatMap((review) => {
+    if (changeRequestsHaveJobs && review.state === "CHANGES_REQUESTED") return [];
     const reviewer = reviewers.find((entry) => entry.login.toLowerCase() === review.login.toLowerCase());
     if (!reviewer) return [];
     const notice = { repo: pr.repo, number: pr.number, head, kind: "review" as const, login: reviewer.login };

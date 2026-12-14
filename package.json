@@ -42,6 +42,7 @@
     "sharp": "^0.35.4",
     "tailwindcss": "^4.0.0",
     "playwright": "1.61.1",
+    "psychoscript": "0.16.1",
     "@anima/context-engine": "workspace:*",
     "@anima/continuity-core": "workspace:*",
     "@anima/identity-runtime": "workspace:*"

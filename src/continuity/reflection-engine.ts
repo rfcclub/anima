@@ -12,17 +12,22 @@ import { isAsyncGenerator } from "../utils/async-generator";
  * 5. RECORD — persist observation to SQLite
  */
 
-import { readFileSync, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { AgentState } from "./agent-state";
+import { isAgentStopped } from "./agent-controls";
+import { parseReflectionAction, type ReflectionAction } from "./reflection/action-parser";
+import { SoulCache } from "./reflection/soul-cache";
 import type { AgentSession } from "../agents/session";
 import { getSharedNarrativeStore, type SharedNarrativeStore, type PlaceId } from "../narrative/shared-store";
 import type { Provider, ProviderMessage, ProviderResponse } from "../providers/interface";
 import { ProviderRegistry } from "../providers/registry";
 import { ModeRouter } from "../providers/router";
+import type { BudgetGuard } from "../cost/budget";
+import type { ModelPrice } from "../cost/pricing";
 import type { ModeMap, ProviderConfig, ProviderDef } from "../config/types";
 import { JsonlGardenEventStore } from "../garden/event-store";
 import type { GardenEvent } from "../garden/events";
@@ -57,19 +62,9 @@ import {
   readVisitorTraces,
 } from "./digest";
 
-// ── Types ────────────────────────────────────────────────────────────────────────
+export { parseReflectionAction, type ReflectionAction } from "./reflection/action-parser";
 
-export type ReflectionAction =
-  | { type: "rest" }
-  | { type: "message-agent"; targetId: string; content: string }
-  | { type: "schedule-event"; title: string; roomId: string; at: number }
-  | { type: "start-mission"; name: string; brief: string }
-  | { type: "post-agora"; content: string; tags: string[] }
-  | { type: "move"; disposition: "wander" | "home" | "seek"; target?: string }
-  | { type: "convene-meeting"; topic: string; agenda: string; invite: string[]; stakes: "normal" | "decision" }
-  | { type: "join-meeting"; meetingId: string }
-  | { type: "speak"; meetingId: string; close?: boolean }
-  | { type: "expedition"; target: "machine" | "world" };
+// ── Types ────────────────────────────────────────────────────────────────────────
 
 export interface AgentConfig {
   name: string;
@@ -134,6 +129,11 @@ interface ReflectionEngineDeps {
    * grants remain here; only the speech storage/runner boundary moves. */
   sharedConversations?: Pick<SharedAutonomousConversationAdapter, "speakEncounter" | "speakMeeting">;
   /**
+   * Daily budget (anima #30): when the agent is over its cap with `onExceed: request` or `pause`, autonomous
+   * ticks are skipped. Direct chat does not go through the tick runner and keeps working.
+   */
+  budget?: { isPaused(agentId: string): boolean | Promise<boolean> };
+  /**
    * Broker-owned authority for an expensive reflection decision. In enforce
    * mode, raw inbox/knock state is observational only: it cannot start an LLM
    * call without this matching candidate and grant.
@@ -173,39 +173,14 @@ type AuxiliaryExecutor = "encounter" | "meeting-utterance" | "meeting-summary";
 
 type ReflectionProviderFactory = (providerId: string, provider: ProviderDef) => Provider;
 
-interface CreateReflectionProviderOptions {
+export interface CreateReflectionProviderOptions {
   providersDir?: string;
   modeMap?: ModeMap;
   createProvider?: ReflectionProviderFactory;
-}
-
-// ── SoulCache ────────────────────────────────────────────────────────────────────
-
-interface CacheEntry {
-  content: string;
-  loadedAt: number;
-}
-
-class SoulCache {
-  private cache = new Map<string, CacheEntry>();
-  private ttlMs = 5 * 60 * 1000; // 5 minutes
-
-  async get(agentId: string): Promise<string> {
-    const cached = this.cache.get(agentId);
-    if (cached && Date.now() - cached.loadedAt < this.ttlMs) {
-      return cached.content;
-    }
-
-    const roomsDir = process.env.ANIMA_ROOMS_DIR ?? join(homedir(), ".anima", "rooms");
-    const soulPath = join(roomsDir, agentId, "SOUL.md");
-    if (!existsSync(soulPath)) {
-      return cached?.content ?? "";
-    }
-
-    const content = readFileSync(soulPath, "utf8");
-    this.cache.set(agentId, { content, loadedAt: Date.now() });
-    return content;
-  }
+  /** Daily budget check read before each call (anima #30). */
+  budget?: { check: BudgetGuard["check"] };
+  /** Price lookup used to rank a budget downgrade (injectable for testing). Default: the pricing table. */
+  priceOf?: (provider: string, model: string) => ModelPrice;
 }
 
 // ── InboxReader reads pending mesh deliveries for this agent ──────────────────────
@@ -474,6 +449,14 @@ export class TickRunner {
     this.ticking = true;
     let claimedLeaseId: string | undefined;
     try {
+      if (isAgentStopped(this.agentId, this.roomsDir)) {
+        console.log(`[reflection] ${this.agentId}: tick skipped, agent is stopped`);
+        return;
+      }
+      if (this.deps.budget && await this.deps.budget.isPaused(this.agentId)) {
+        console.log(`[reflection] ${this.agentId}: tick skipped, daily budget cap reached`);
+        return;
+      }
       const ctx = await this.orient();
 
       // castle-reflection-activation-wiring: in gate/enforce mode, claim this
@@ -1368,6 +1351,8 @@ export async function createReflectionProvider(
     providerConfig: agent.provider,
     createProvider: options.createProvider,
     meter: { path: "reflection" },
+    budget: options.budget,
+    priceOf: options.priceOf,
   });
   const providerConfigs = [agent.provider, ...(agent.provider.fallback ?? [])];
   const sharedSafe = providerConfigs.every((config) => registry.get(config.type)?.sharedSafe === true);
@@ -1415,80 +1400,6 @@ function messageText(message: ProviderMessage): string {
     .join("\n");
 }
 
-export function parseReflectionAction(text: string): ReflectionAction | null {
-  const json = extractJsonObject(text);
-  if (!json) return null;
-  try {
-    const parsed = JSON.parse(json) as Record<string, unknown>;
-    if (parsed.type === "rest") return { type: "rest" };
-    if (
-      parsed.type === "message-agent" &&
-      typeof parsed.targetId === "string" &&
-      parsed.targetId.trim() !== "" &&
-      typeof parsed.content === "string" &&
-      parsed.content.trim() !== ""
-    ) {
-      return { type: "message-agent", targetId: parsed.targetId, content: parsed.content };
-    }
-    if (
-      parsed.type === "post-agora" &&
-      typeof parsed.content === "string" &&
-      parsed.content.trim() !== ""
-    ) {
-      const tags = Array.isArray(parsed.tags)
-        ? parsed.tags.filter((tag): tag is string => typeof tag === "string")
-        : ["reflection"];
-      return { type: "post-agora", content: parsed.content, tags };
-    }
-    if (parsed.type === "move") {
-      const disposition = ["wander", "home", "seek"].includes(String(parsed.disposition))
-        ? (String(parsed.disposition) as "wander" | "home" | "seek")
-        : "wander";
-      return {
-        type: "move",
-        disposition,
-        target: typeof parsed.target === "string" ? parsed.target : undefined,
-      };
-    }
-    if (parsed.type === "convene-meeting") {
-      if (typeof parsed.topic !== "string" || !parsed.topic.trim()) return null;
-      return {
-        type: "convene-meeting",
-        topic: parsed.topic,
-        agenda: typeof parsed.agenda === "string" ? parsed.agenda : "",
-        invite: Array.isArray(parsed.invite) ? parsed.invite.filter((i: unknown) => typeof i === "string") : [],
-        stakes: parsed.stakes === "decision" ? "decision" : "normal",
-      };
-    }
-    if (parsed.type === "join-meeting") {
-      if (typeof parsed.meetingId !== "string") return null;
-      return { type: "join-meeting", meetingId: parsed.meetingId };
-    }
-    if (parsed.type === "speak") {
-      if (typeof parsed.meetingId !== "string") return null;
-      return { type: "speak", meetingId: parsed.meetingId, close: parsed.close === true };
-    }
-    if (parsed.type === "expedition") {
-      if (parsed.target !== "machine" && parsed.target !== "world") return null;
-      return { type: "expedition", target: parsed.target };
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function extractJsonObject(text: string): string | null {
-  const trimmed = text.trim();
-  if (trimmed.startsWith("{") && trimmed.endsWith("}")) return trimmed;
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/);
-  if (fenced?.[1]) return extractJsonObject(fenced[1]);
-  const start = trimmed.indexOf("{");
-  const end = trimmed.lastIndexOf("}");
-  if (start >= 0 && end > start) return trimmed.slice(start, end + 1);
-  return null;
-}
-
 // ── ReflectionScheduler ──────────────────────────────────────────────────────────
 
 /** How often the scheduler invokes ExpeditionDispatcher.tick() between agent
@@ -1513,6 +1424,11 @@ const ROOM_SCENE_DISPATCH_INTERVAL_MS = 2 * 60 * 1000;
 /** Composition-root policy. Enforce mode deliberately provides no implicit
  * grant: only a broker-dispatched invocation may attach one to a runner. */
 export interface ReflectionSchedulerOptions {
+  /**
+   * Whether agents take periodic Castle turns (rest, move, message, post). The other dispatchers this scheduler
+   * hosts run either way. Default true.
+   */
+  castleDecisions?: boolean;
   activationMode?: ActivationMode;
   /** Sends a reflection message from one hosted agent to another over A2A. */
   sendMessage?: ReflectionMessenger["send"];
@@ -1522,6 +1438,8 @@ export interface ReflectionSchedulerOptions {
    * each TickRunner claims its own executor="reflection" candidate per tick
    * instead of the previous permanently-empty static activation object.
    */
+  /** Daily budget guard (anima #30): stops autonomous model calls at an agent's cap unless it may downgrade. */
+  budget?: BudgetGuard;
   activationLayer?: {
     store: { completeLease(leaseId: string, now: number): boolean };
     broker: {
@@ -1534,6 +1452,7 @@ export interface ReflectionSchedulerOptions {
 }
 
 export class ReflectionScheduler {
+  private castleDecisions = true;
   private runners = new Map<string, TickRunner>();
   private store!: ObservationStore;
   private expeditionDispatcher: ExpeditionDispatcher | null = null;
@@ -1562,13 +1481,15 @@ export class ReflectionScheduler {
     // same canonical DB and safe runner as UI speech, while the scheduler's
     // activation grants/cadence stay exactly where they were.
     const sharedConversations = Bun.env.ANIMA_SHARED_CONVERSATIONS === "1"
-      ? createSharedAutonomousAdapter(agents, narrativeStore, roomsDir)
+      ? createSharedAutonomousAdapter(agents, narrativeStore, roomsDir, options.budget)
       : undefined;
-    for (const agent of agents) {
+    this.castleDecisions = options.castleDecisions !== false;
+    for (const agent of this.castleDecisions ? agents : []) {
       if (!agent.reflectionEnabled) continue;
 
       const runner = new TickRunner(agent.name, agent, agentSessionConstructor, roomsDir, this.store, {
-        provider: createReflectionProvider(agent),
+        provider: createReflectionProvider(agent, { budget: options.budget }),
+        budget: options.budget,
         messenger,
         narrativeStore,
         eventStore,
@@ -1591,7 +1512,7 @@ export class ReflectionScheduler {
       resolveProvider: async (agentId) => {
         const agent = agentsByName.get(agentId);
         if (!agent) return null;
-        return createReflectionProvider(agent);
+        return createReflectionProvider(agent, { budget: options.budget });
       },
       store: narrativeStore,
       eventStore,
@@ -1687,6 +1608,11 @@ export class ReflectionScheduler {
     console.log("[reflection] Scheduler stopped");
   }
 
+  /** False when the host left periodic Castle turns off, so no agent has a runner to knock. */
+  castleDecisionsEnabled(): boolean {
+    return this.castleDecisions;
+  }
+
   knock(targetAgentId: string, intent: string): boolean {
     const runner = this.runners.get(targetAgentId);
     if (!runner) return false;
@@ -1705,10 +1631,23 @@ export class ReflectionScheduler {
   }
 }
 
+/**
+ * The per-agent providers the opt-in shared meeting/encounter path speaks through. They are built
+ * like the reflection providers, budget guard included, so a budget downgrade there stays inside the
+ * agent's own route and the route's shared-safe flag covers every model it can select.
+ */
+export function createSharedAutonomousProviders(
+  agents: Array<Pick<AgentConfig, "name" | "provider">>,
+  options: CreateReflectionProviderOptions = {},
+): Map<string, Promise<Provider | null>> {
+  return new Map(agents.map((agent) => [agent.name, createReflectionProvider(agent, options)]));
+}
+
 function createSharedAutonomousAdapter(
   agents: AgentConfig[],
   narrativeStore: SharedNarrativeStore,
   roomsDir: string,
+  budget?: BudgetGuard,
 ): SharedAutonomousConversationAdapter {
   const dbPath = process.env.ANIMA_SESSIONS_DB
     ?? join(Bun.env.ANIMA_UI_STATE_DIR ?? join(process.env.HOME ?? "~", ".anima"), "sessions.db");
@@ -1720,7 +1659,7 @@ function createSharedAutonomousAdapter(
     narrativeStore,
     listColonyAgentIds: () => knownAgentIds,
   });
-  const providers = new Map(agents.map((agent) => [agent.name, createReflectionProvider(agent)]));
+  const providers = createSharedAutonomousProviders(agents, { budget });
   return new SharedAutonomousAdapter({
     sessionStore,
     conversationService: service,
