@@ -1,6 +1,7 @@
 import type { RoomConfig } from "../config/types";
 import type { SessionStore } from "../memory/session-store";
 import type { HandoffTurn } from "./handoff-turn";
+import type { SessionEndResult } from "./cross-session-memory";
 import {
   DEFAULT_RESET_IDLE_MS,
   resetIdleSessions,
@@ -14,7 +15,11 @@ export interface ResetAfterDreamOptions {
   /** The agent's room config, or undefined when it cannot be read (the agent is then left alone). */
   readConfig: (agent: string) => Promise<RoomConfig | undefined>;
   handoff?: HandoffTurn;
-  onEnd?: (sessionId: string, agent: string, store?: SessionStore) => Promise<void>;
+  /**
+   * The same end handler the talk path fires. Its result decides whether the session may be
+   * ended: `"incomplete"` or a throw keeps it open so its continuity summary can still land.
+   */
+  onEnd?: (sessionId: string, agent: string, store?: SessionStore) => Promise<SessionEndResult | void>;
   now?: () => number;
   log?: (level: "info" | "warn" | "error", msg: string, fields?: Record<string, unknown>) => void;
 }
