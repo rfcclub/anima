@@ -1221,7 +1221,7 @@
       "id": "uuid-src-memory-anima-entity-store-ts",
       "category": "random-correlation",
       "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
-      "purpose": "A neuron id",
+      "purpose": "A neuron id and a synapse id",
       "keySource": "no key material (no key is involved)",
       "lifetime": "the row or message that carries it",
       "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
@@ -1235,7 +1235,7 @@
       "file": "src/memory/anima-entity-store.ts",
       "symbols": [
         "AnimaEntityStore",
-        "AnimaEntityStore.remember"
+        "AnimaEntityStore.insertEntry"
       ],
       "apis": [
         "randomUUID"
@@ -1268,7 +1268,7 @@
       "id": "uuid-src-memory-session-store-ts",
       "category": "random-correlation",
       "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
-      "purpose": "A run checkpoint id",
+      "purpose": "A run checkpoint id, and an opaque claim token for a rotation, write or foreground-turn claim (a local fencing marker, not a secret)",
       "keySource": "no key material (no key is involved)",
       "lifetime": "the row or message that carries it",
       "trustBoundary": "local only: an identifier, never an authorization or an unguessable secret",
@@ -1284,7 +1284,8 @@
         "SessionStore",
         "SessionStore.createSession",
         "SessionStore.createSharedConversation",
-        "SessionStore.saveRunCheckpoint"
+        "SessionStore.saveRunCheckpoint",
+        "newClaimToken"
       ],
       "apis": [
         "randomUUID"
