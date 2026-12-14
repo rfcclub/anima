@@ -2448,6 +2448,31 @@
       ]
     },
     {
+      "id": "harness-evolution-module-digest",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters, prefixed sha256:",
+      "purpose": "Digest a harness-evolution candidate module source, baseline artifact and canonical manifest, so an evaluation refuses when the code handed over is not the code the manifest pinned",
+      "keySource": "no key material (no key is involved)",
+      "lifetime": "one evaluation; the digest is also recorded in the evaluation bundle as evidence",
+      "trustBoundary": "local offline harness evaluation on one host; it detects a module, baseline or manifest mismatch before any fixture run, it does not authenticate a peer or authorize a deployment",
+      "retention": "the manifest and the evaluation bundle / evidence record that carry it",
+      "externalConstraints": "none: the value is internal to anima and compared only with digests recomputed in the same evaluation",
+      "rotation": "recomputed on every evaluation; a source or manifest edit yields a new digest",
+      "owner": "src/harness-evolution",
+      "impact": "low",
+      "urgency": "P3",
+      "unknowns": [
+        "an unsigned hash detects accidental or declared mismatch but not a deliberate local rewrite of both source and manifest; custody of the candidate files is outside this entry"
+      ],
+      "file": "src/harness-evolution/manifest.ts",
+      "symbols": [
+        "moduleDigest"
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "uuid-src-pair-controller-ts",
       "category": "random-correlation",
       "algorithm": "UUIDv4 from the platform CSPRNG (122 random bits)",
