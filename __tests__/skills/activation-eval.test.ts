@@ -93,8 +93,7 @@ describe("skill activation eval runner", () => {
     expect(requests[0]!.messages).toHaveLength(1);
   });
 
-  test("stops a run at the first tool call", async () => {
-    let yieldedAfterToolCall = 0;
+  test("stops a run at its first tool call: later calls are never classified", async () => {
     let activations = 0;
     const provider: Provider = {
       name: "streaming",
@@ -105,9 +104,10 @@ describe("skill activation eval runner", () => {
             type: "tool_call" as const,
             tool_call: { id: "c1", name: ACTIVATE_TOOL, arguments: JSON.stringify({ name: SKILL.name }) },
           };
-          // Anything after the first tool call must not be read or executed.
-          yieldedAfterToolCall++;
-          yield { type: "text" as const, content: "second chunk" };
+          // A stream is read to its end so a trailing usage chunk (a provider
+          // substituting its model) is not lost, but a second tool call is never
+          // classified: the first call is the run's outcome.
+          yield { type: "tool_call" as const, tool_call: { id: "c2", name: "read", arguments: "{}" } };
         })();
       },
     };
@@ -122,8 +122,7 @@ describe("skill activation eval runner", () => {
     });
 
     expect(activations).toBe(2);
-    expect(yieldedAfterToolCall).toBe(0);
-    expect(report.queries[0]!.activated).toBe(2);
+    expect(report.queries[0]).toMatchObject({ activated: 2, other: 0, direct_tool: 0 });
   });
 
   test("a streamed run that never emits a tool call is stopped at the run deadline", async () => {
