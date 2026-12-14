@@ -10,7 +10,8 @@ let tree: string;
 let room: string;
 
 beforeAll(() => {
-  root = mkdtempSync(join(tmpdir(), "review-policy-test-"));
+  // Resolved, because the code under test returns the real path and macOS reaches its temp directory through a link.
+  root = realpathSync(mkdtempSync(join(tmpdir(), "review-policy-test-")));
   tree = join(root, "tree");
   room = join(root, "room");
   mkdirSync(join(tree, "src"), { recursive: true });
