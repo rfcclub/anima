@@ -238,6 +238,35 @@ describe("local-only content contract", () => {
     expect(isLoopbackBaseUrl("/opt/models/llama")).toBe(true);
   });
 
+  test("no run of separators and control characters hides a remote host", () => {
+    // The single reported string was `/` + tab + `/host`; the resolver strips
+    // tab/LF/CR and folds `\` into `/`, so any run of those characters between
+    // two separators names a host. Prove the class, not the one spelling: every
+    // verdict is checked against what the resolver actually produces.
+    const separators = ["/", "\\", "\t", "\n", "\r"];
+    const base = "http://127.0.0.1:11434/v1";
+    const runs: string[] = [""];
+    for (const first of separators) {
+      for (const second of separators) {
+        runs.push(first + second);
+        for (const third of separators) runs.push(first + second + third);
+      }
+    }
+    for (const run of runs) {
+      const value = `${run}evil.example/v1`;
+      // Only a verdict that the resolver agrees names another host is a leak.
+      let resolvedHost: string | undefined;
+      try { resolvedHost = new URL(value, base).hostname; } catch { resolvedHost = undefined; }
+      if (resolvedHost === "evil.example") {
+        expect({ value, local: isLoopbackBaseUrl(value) }).toEqual({ value, local: false });
+      }
+    }
+    // The same runs naming this machine are still local.
+    for (const run of ["/\t/", "\n/\r", "/\\\t/"]) {
+      expect({ run, local: isLoopbackBaseUrl(`${run}127.0.0.1:11434/v1`) }).toEqual({ run, local: true });
+    }
+  });
+
   test("a file URL is local only for this machine's own host", () => {
     // `file://host/path` names another machine's share; only an empty or loopback
     // host denotes a path on this machine.
