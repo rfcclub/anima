@@ -71,13 +71,13 @@ Bun 1.3.14, classical-only (the only mode it can perform):
 |---|---|
 | envelope | 430 B |
 | persisted record | 540 B |
-| sign median | 21.5 µs (20.5–22.9) |
-| verify median | 32.5 µs (31.6–35.4) |
+| sign median | 21.5 us (20.5–22.9) |
+| verify median | 32.5 us (31.6–35.4) |
 | samples | 64 |
 
 Node 26.5.0 / OpenSSL 3.6.3, all three modes:
 
-| mode | envelope (B) | persisted record (B) | sign median (µs) | verify median (µs) | samples |
+| mode | envelope (B) | persisted record (B) | sign median (us) | verify median (us) | samples |
 |---|---|---|---|---|---|
 | classical-only (Ed25519) | 430 | 540 | 88.3 (64.7–158.6) | 119.5 (84.2–205.5) | 64 |
 | pq-only (ML-DSA-65) | 4735 | 4838 | 640.5 (512.8–1238.0) | 167.6 (142.4–438.9) | 64 |
@@ -85,7 +85,7 @@ Node 26.5.0 / OpenSSL 3.6.3, all three modes:
 
 Primitive cost, same runtime and sample size:
 
-| algorithm | public key (SPKI DER, B) | signature (B) | sign median (µs) | verify median (µs) |
+| algorithm | public key (SPKI DER, B) | signature (B) | sign median (us) | verify median (us) |
 |---|---|---|---|---|
 | Ed25519 | 44 | 64 | 95.2 (68.8–201.1) | 101.4 (76.8–226.1) |
 | ML-DSA-65 | 1974 | 3309 | 678.5 (383.9–816.1) | 138.2 (117.6–296.3) |
@@ -100,7 +100,7 @@ seed **reproduces** the published public key and signature bytes exactly. Both p
   called once per adapter and memoized, and the harness probes before any loop. The default scheme table is a
   process-wide singleton for the same reason: building a fresh adapter per `inspectEnvelope` call would re-probe
   inside the verification path. A micro-benchmark of `inspectEnvelope` alone on Bun 1.3.14 (classical-only, 64
-  samples, three runs) puts a verification at ≈33–37 µs with fresh adapters per call and ≈24–26 µs with the shared
+  samples, three runs) puts a verification at ≈33–37 us with fresh adapters per call and ≈24–26 us with the shared
   table, so the probe was roughly a quarter of the number it was measuring. The timings therefore contain no key
   generation.
 - *What the timings do contain.* Each sample is one full public-API operation: `buildEnvelope` (canonical context,
@@ -120,7 +120,7 @@ seed **reproduces** the published public key and signature bytes exactly. Both p
 Reading the numbers: the hybrid envelope is about **11.4× the size** of the classical-only envelope (persisted
 record **9.3×**), and the hybrid sign median is about **8.7×** the classical-only sign median. That ratio is a ratio
 of two noisy medians — the per-run ratios ranged 3.4–20.8× — so prefer the additive view: hybrid sign median minus
-classical-only sign median is ~675 µs, about one ML-DSA-65 signature at these medians (678 µs). The cost is
+classical-only sign median is ~675 us, about one ML-DSA-65 signature at these medians (678 us). The cost is
 dominated by the ML-DSA signature (3309 B) and public key (1974 B), not by the format: the envelope's own framing is
 ~160 B over the sum of the two signatures.
 
@@ -145,7 +145,7 @@ than the JSON Web Signature profile. JOSE/COSE ML-DSA profiles exist but adoptin
 because their key and algorithm identifiers would become a compatibility contract.
 
 **Operational limits.** A hybrid envelope is 4901 B (5026 B as a persisted record) and hybrid verification is
-233–518 µs on the reference machine, so an endpoint that accepts one must bound envelope size (the policy
+233–518 us on the reference machine, so an endpoint that accepts one must bound envelope size (the policy
 carries `maxEnvelopeBytes`, checked before any crypto) and bound verification cost per request; otherwise a
 peer can make ANIMA do ML-DSA work for free. Key custody, rotation and revocation are represented in the
 envelope's trusted-key registry (`revoked`) but are not implemented as a lifecycle.
