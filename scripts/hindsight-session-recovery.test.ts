@@ -134,6 +134,23 @@ test("HR-13: timestamps in seconds, numeric strings and ISO strings all normaliz
   expect(report.failures.map((failure) => failure.at)).toEqual([1_700_000_000_000, 1_700_000_000_000, 1_700_000_000_000]);
 });
 
+test("HR-22: timestamp-less failures sort last in input order, after timed failures sorted oldest first", () => {
+  const untimed = (sessionId: string) => `${JSON.stringify({ event: "retain_failed", session_id: sessionId })}\n`;
+  const text =
+    untimed("untimed-first") +
+    pluginRow("later", 1_700_000_001_000) +
+    untimed("untimed-second") +
+    pluginRow("earlier", 1_700_000_000_000);
+  const report = parseRetainFailures(text);
+  expect(report.problems).toEqual([]);
+  expect(report.failures.map((failure) => failure.sessionId)).toEqual([
+    "earlier",
+    "later",
+    "untimed-first",
+    "untimed-second",
+  ]);
+});
+
 test("HR-14: projectFromTranscript reads a cwd from any JSON transcript row", () => {
   expect(projectFromTranscript("user: hi\n")).toBeUndefined();
   expect(projectFromTranscript(`${JSON.stringify({ cwd: "/work/orca" })}\n`)).toBe("orca");

@@ -230,7 +230,10 @@ export function parseRetainFailures(text: string): DiagnosticsReport {
   }
   return {
     problems,
-    failures: failures.sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity)),
+    failures: failures.sort((a, b) => {
+      if (a.at === undefined || b.at === undefined) return a.at === undefined ? (b.at === undefined ? 0 : 1) : -1;
+      return a.at - b.at;
+    }),
   };
 }
 
