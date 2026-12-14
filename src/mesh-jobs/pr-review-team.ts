@@ -219,7 +219,9 @@ export function prReviewHandover(input: PrReviewTeamInput, silent: string, asked
   // One approval merges, so a head that has one needs nobody else.
   if (input.reviews.some((review) => review.state === "APPROVED" && review.commitId.toLowerCase() === head.toLowerCase())) return null;
   if (rows.filter((row) => row.offeredHead === head).length >= MAX_STAND_INS_PER_HEAD) return null;
-  const [next] = pickNext(input, 1, rows.map((row) => row.meshId));
+  // Someone reviewing something else would only sit on it, so they are passed over while anyone else is there.
+  const taken = rows.map((row) => row.meshId);
+  const [next = pickNext(input, 1, taken)[0]] = pickNext(input, 1, [...taken, ...input.busy]);
   if (!next) return null;
   memory.coverPrReviewer(repo, number, silent, head, true);
   memory.markPrReviewer(repo, number, silent, { heldCr: false });

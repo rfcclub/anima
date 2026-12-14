@@ -278,6 +278,22 @@ describe("handing a review on", () => {
     expect((await dispatch({ 1: {} }))[1]).toHaveLength(1);
   });
 
+  test("the stand-in is the next reviewer who is not reviewing something else right now", async () => {
+    await dispatch({ 1: {} });
+    claim("bea");
+    clock += 11 * MIN;
+
+    expect((await dispatch({ 1: {} }, ["cleo"]))[1]).toEqual(["dot"]);
+  });
+
+  test("a busy stand-in is still used when nobody else is left", async () => {
+    await dispatch({ 1: {} });
+    claim("bea");
+    clock += 11 * MIN;
+
+    expect((await dispatch({ 1: {} }, ["cleo", "dot"]))[1]).toEqual(["cleo"]);
+  });
+
   test("a change request on the current head is never dismissed", async () => {
     const prs = { 1: { reviews: [review("ann", "CHANGES_REQUESTED", HEAD, 7)] } };
     await dispatch(prs);
