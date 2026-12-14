@@ -12,7 +12,7 @@ import {
   MemoryScopeViolationError,
 } from "../memory/scoped-store";
 import type { ContextEngine } from "@anima/context-engine";
-import type { ToolPolicy } from "../config/types";
+import { DEFAULT_POLICY_ENFORCE, type ToolPolicy } from "../config/types";
 import { activateSkill, ACTIVATE_TOOL, type SkillCatalog } from "../skills/activation";
 import { checkBroadScan, checkPolicy, checkSecretsPath, type PolicyRule } from "./policy-enforcer";
 import { handleWebChatTool } from "../web-chat/tool";
@@ -186,7 +186,7 @@ export async function executeTool(call: ProviderToolCall, opts: ExecuteToolOptio
     return `Error: policy violation (${secrets.rule}): ${secrets.reason}`;
   }
 
-  const mode = policy?.enforce ?? "warn";
+  const mode = policy?.enforce ?? DEFAULT_POLICY_ENFORCE;
   if (policy && mode !== "off") {
     const decision = checkPolicy({ tool: call.name, args, policy, cwd });
     if (!decision.allowed) {
