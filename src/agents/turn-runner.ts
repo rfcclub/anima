@@ -2,9 +2,11 @@ import type {
   Provider, ProviderChunk, ProviderMessage, ProviderPermissionHandler, ProviderRequest,
   ProviderResponse, ProviderTool, ProviderToolCall, ProviderToolDefinition,
 } from "../providers/interface";
+import type { SkillCatalog } from "../skills/activation";
+import type { SkillSessionManager } from "../skills";
 import { isAsyncGenerator } from "../utils/async-generator";
 import { executeTool, type ExecuteToolOptions } from "../tools/executor";
-import type { SkillCatalog } from "../skills/activation";
+import { ACTIVATE_SKILL_TOOL_NAME, executeActivateSkillTool } from "./skill-tool";
 
 export type TurnEvent =
   | { type: "text-delta"; content: string }
@@ -26,6 +28,8 @@ export interface TurnContext {
   sessionId?: string;
   mode: ProviderRequest["mode"];
   model?: string;
+  /** Reasoning effort asked for this turn; forwarded on every provider query of the turn. */
+  reasoningEffort?: string;
   system?: string;
   cachePrefix?: string;
   staticHash?: string;
@@ -35,6 +39,7 @@ export interface TurnContext {
   skillCatalog?: SkillCatalog;
   contextEngine?: ExecuteToolOptions["contextEngine"];
   webChatClient?: ExecuteToolOptions["webChatClient"];
+  skillSession?: SkillSessionManager;
   guard?: ProviderPermissionHandler;
   mcpManager?: {
     getTools(): ProviderTool[];
@@ -50,13 +55,27 @@ export interface TurnContext {
   onEvent?: (event: TurnEvent) => void;
 }
 
+/** The skill name an activation call asks for, or undefined when the arguments are unusable. */
+function skillNameArg(raw: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+    const name = (parsed as Record<string, unknown>).name;
+    return typeof name === "string" && name.trim().length > 0 ? name.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** One sequential execution loop for response, stream and CLI talk adapters. */
 export class TurnRunner {
   async *run(context: TurnContext): AsyncGenerator<TurnEvent> {
     const messages = [...context.messages];
     const mcpToolNames = new Set(context.mcpManager?.getTools().map((tool) => tool.name) ?? []);
+    const activateSkillOffered = context.tools.some((tool) => tool.name === ACTIVATE_SKILL_TOOL_NAME);
     const emit = (event: TurnEvent): TurnEvent => { context.onEvent?.(event); return event; };
     const surface = context.surface;
+    const toolsDisabled = surface?.kind === "stream" && Boolean(surface.disableTools);
     const talk = surface?.kind === "talk";
     let lastResponse: ProviderResponse | undefined;
     try {
@@ -93,6 +112,19 @@ export class TurnRunner {
           if (context.signal?.aborted) break;
           yield emit({ type: "tool-call", call, iteration });
           if (context.signal?.aborted) break;
+          const requestedSkill = call.name === ACTIVATE_SKILL_TOOL_NAME ? skillNameArg(call.arguments) : undefined;
+          const servedBySession = Boolean(
+            context.skillSession && requestedSkill && context.skillSession.hasSkill(requestedSkill),
+          );
+          // A served catalog line whose body the executor can read stays for the
+          // executor; only names the discovered session knows are answered here.
+          if (context.skillSession && !toolsDisabled && activateSkillOffered && call.name === ACTIVATE_SKILL_TOOL_NAME
+            && (servedBySession || !context.skillCatalog || !requestedSkill)) {
+            const outcome = await executeActivateSkillTool(context.skillSession, call.arguments);
+            yield emit({ type: "tool-result", call, result: outcome.text, iteration, blocked: false });
+            messages.push({ role: "tool", tool_call_id: call.id, content: outcome.text });
+            continue;
+          }
           if (context.guard) {
             let input: Record<string, unknown> = {};
             try { input = JSON.parse(call.arguments); } catch {}
@@ -142,6 +174,7 @@ async function* queryTurn(
   const result = context.provider.query({
     agent: context.agentName, sessionId: context.sessionId, mode: context.mode,
     cwd: context.cwd, model: context.model, system: context.system,
+    ...(context.reasoningEffort ? { reasoningEffort: context.reasoningEffort } : {}),
     cachePrefix: context.cachePrefix, staticHash: context.staticHash,
     messages, tools: context.tools.length > 0 ? context.tools : undefined,
     canUseTool: context.guard, signal: context.signal,

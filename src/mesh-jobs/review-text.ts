@@ -114,3 +114,21 @@ export function reviewFinalText(input: {
   if (parseReviewText(first, input.agent)) return first;
   return blank(retry) ? first : retry;
 }
+
+/**
+ * The short conclusion a review text states: its body without the `Reviewer:` signature and the
+ * standalone verdict line. A Hindsight bank gets this conclusion, never the review transcript.
+ * "" when the text is not this agent's review or states nothing beyond the verdict.
+ */
+export function reviewConclusion(text: string, agent: string): string {
+  if (!parseReviewText(text, agent)) return "";
+  const lines = text.split("\n");
+  const name = agent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const signature = new RegExp(`^\\s*Reviewer:\\s*${name}\\s*$`, "i");
+  const signatureAt = lines.findIndex((line) => signature.test(line));
+  const rest = lines.slice(signatureAt + 1);
+  // The verdict sits at the first line with content after the signature; the body is what follows it.
+  const verdictAt = rest.findIndex((line) => line.trim() !== "");
+  if (verdictAt < 0) return "";
+  return rest.slice(verdictAt + 1).join("\n").trim();
+}

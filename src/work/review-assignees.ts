@@ -17,6 +17,12 @@ export interface ConfiguredReviewer {
   agent: string;
   meshId: string;
   login: string;
+  /**
+   * Whether the reviewer belongs to the main reviewer pool (default true). A reviewer outside it (an external
+   * reviewer, or one run on another host) is neither counted against the review load caps nor refused by them
+   * (rfcclub/anima#823).
+   */
+  pool?: boolean;
 }
 
 export interface ReviewerAssignment {
@@ -52,6 +58,18 @@ export interface ChooseReviewersInput {
   exclude?: Iterable<string>;
   /** Why each excluded Mesh ID is left out, keyed by lower-cased Mesh ID. */
   excludeReasons?: Record<string, string>;
+  /**
+   * How many open pull requests one pool reviewer may hold at a time (rfcclub/anima#823); absent means no cap.
+   * `reviewerLoad` is that count per reviewer, read from the service's own records and never from GitHub.
+   */
+  loadCap?: number;
+  reviewerLoad?: Record<string, number> | Map<string, number>;
+  /** How many pool reviewers may work one pull request head (rfcclub/anima#823); absent means no cap. */
+  perPullRequestCap?: number;
+  /** Pool reviewers already on this head: a review on it, or a live claim. */
+  poolReviewersOnHead?: number;
+  /** Among free reviewers, pick those with the lowest `reviewerLoad` first. */
+  leastLoadedFirst?: boolean;
   /** Source of the random pick; a fixed one makes the selection reproducible. */
   random?: () => number;
 }
@@ -66,6 +84,9 @@ export function chooseReviewers(input: ChooseReviewersInput): ReviewerChoice {
   const busy = new Set([...input.busy].map((id) => id.toLowerCase()));
   const excluded = new Set([...input.exclude ?? []].map((id) => id.toLowerCase()));
   const standing = new Set(input.standingChangeLogins.map((login) => login.toLowerCase()));
+  const load = input.reviewerLoad instanceof Map
+    ? new Map([...input.reviewerLoad].map(([id, count]) => [id.toLowerCase(), count]))
+    : new Map(Object.entries(input.reviewerLoad ?? {}).map(([id, count]) => [id.toLowerCase(), count]));
 
   const first: ReviewerAssignment[] = [];
   const second: ReviewerAssignment[] = [];
@@ -76,6 +97,18 @@ export function chooseReviewers(input: ChooseReviewersInput): ReviewerChoice {
     if (authors.has(meshId.toLowerCase()) || (authorActor !== null && reviewer.login.toLowerCase() === authorActor)) {
       skipped.push({ meshId, level: 0, reason: "the work's author is never a reviewer of its pull request" });
       continue;
+    }
+    // The load caps apply to the main pool only: an outside reviewer keeps its current behavior (rfcclub/anima#823).
+    if (reviewer.pool !== false) {
+      const held = load.get(meshId.toLowerCase()) ?? 0;
+      if (input.loadCap !== undefined && held >= input.loadCap) {
+        skipped.push({ meshId, level: 3, reason: `limit: ${input.loadCap} open reviews held` });
+        continue;
+      }
+      if (input.perPullRequestCap !== undefined && (input.poolReviewersOnHead ?? 0) >= input.perPullRequestCap) {
+        skipped.push({ meshId, level: 3, reason: `limit: ${input.perPullRequestCap} pool reviewers on this head` });
+        continue;
+      }
     }
     if (excluded.has(meshId.toLowerCase())) {
       skipped.push({
@@ -108,7 +141,10 @@ export function chooseReviewers(input: ChooseReviewersInput): ReviewerChoice {
     if (chosen.length >= input.slots) { skipped.push({ ...pick, reason: "no slot left after the other change-request holders" }); continue; }
     chosen.push(pick);
   }
-  const free = shuffle(second, random);
+  // The shuffle before the stable sort settles equals at random.
+  const held = (pick: ReviewerAssignment): number => load.get(pick.meshId.toLowerCase()) ?? 0;
+  const mixed = shuffle(second, random);
+  const free = input.leastLoadedFirst ? mixed.sort((a, b) => held(a) - held(b)) : mixed;
   const capacity = input.slots - chosen.length;
   // At most one slot is ever reserved for a busy change-request holder, and free reviewers fill the remaining slots
   // first: a reservation is kept only when no free reviewer could take every remaining slot (SC-2).
