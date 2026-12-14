@@ -54,7 +54,7 @@ import { WorkStore } from "./store";
 import { readRecoveryTreeGit, readTreeGit } from "./workspace";
 import { buildWorkOrder } from "./work-order";
 import { handoffFileName, readHandoffNote } from "./handoff-note";
-import { createWorkProvider } from "./provider-fallback";
+import { createWorkProvider, providerErrorText } from "./provider-fallback";
 import { LANE_PROVIDERS_ENV, parseLaneProviders, unknownLaneProvider } from "./lane-providers";
 import type { BudgetEvidence, StopRecord, WorkRecord } from "./store";
 
@@ -254,7 +254,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
       work: { provider: work.provider, model: work.model },
       ...(config.fallback ? { fallback: config.fallback } : {}),
       create: (cfg) => createProviderForType(cfg as never),
-      onFallback: (error) => log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code }),
+      onFallback: (error) => log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code, error: providerErrorText(error) }),
       onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
     }),
     treeGit: gitInTree,
@@ -282,7 +282,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
       work: { provider: work.provider, model: work.model },
       ...(config.fallback ? { fallback: config.fallback } : {}),
       create: (cfg) => createProviderForType(cfg as never),
-      onFallback: (error) => log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code }),
+      onFallback: (error) => log("info", "work provider fell back", { workId: work.workId, from: work.provider, to: config.fallback?.provider, code: error.code, error: providerErrorText(error) }),
       onUnavailable: (error) => log("error", "work fallback provider unavailable", { workId: work.workId, fallback: config.fallback?.provider, error: String(error) }),
     }),
     loadIdentity: (name) => loader.loadIdentity(name),
@@ -522,7 +522,7 @@ export async function createProductionOrderWorker(input: {
         work: use,
         ...(config.fallback ? { fallback: config.fallback } : {}),
         create: (cfg) => createProviderForType(cfg as never),
-        onFallback: (error) => log("info", "order provider fell back", { orderId: order.orderId, code: error.code }),
+        onFallback: (error) => log("info", "order provider fell back", { orderId: order.orderId, provider: use.provider, code: error.code, error: providerErrorText(error) }),
         onUnavailable: (error) => log("error", "order fallback provider unavailable", { orderId: order.orderId, error: String(error) }),
       });
       const workTools = createWorkTools({
