@@ -1,5 +1,8 @@
 import yaml from "js-yaml";
 import { BudgetConfigError, parseBudgetBlock, type BudgetOverrides } from "../cost/budget";
+import type { SkillsConfig } from "../skills/types";
+
+export type { SkillsConfig };
 
 export type ProviderType = string;
 export type PermissionMode = "plan" | "edit" | "auto";
@@ -83,6 +86,10 @@ export interface SessionConfig {
   resetAfterDream?: boolean;
   /** Idle threshold for that reset; a session with a newer turn is left alone. Default 30 minutes. */
   resetIdleMs?: number;
+  /** Age at which the next `anima talk` closes this agent's open talk session and starts a fresh one. Default one day. */
+  talkRotateAgeMs?: number;
+  /** Turn count at which the next `anima talk` rotates the open talk session. Default 200. */
+  talkRotateTurns?: number;
 }
 
 export interface BootConfig {
@@ -202,6 +209,8 @@ export interface RoomConfig {
   reflection?: ReflectionConfig;
   continuity?: ContinuityConfig;
   cartridges?: CartridgesConfig;
+  /** Optional Agent Skills (agentskills.io) configuration. Off by default. */
+  skills?: SkillsConfig;
   /** Daily budget cap for this agent (anima #30); fields it leaves out come from the colony default. */
   budget?: BudgetOverrides;
 }
@@ -289,6 +298,8 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
       substrateViewMaxTokens: readNumber(session, "session.substrateViewMaxTokens"),
       resetAfterDream: readOptionalBoolean(session, "session.resetAfterDream"),
       resetIdleMs: readNumber(session, "session.resetIdleMs"),
+      talkRotateAgeMs: readNumber(session, "session.talkRotateAgeMs"),
+      talkRotateTurns: readNumber(session, "session.talkRotateTurns"),
     },
     boot: {
       gene,
@@ -338,7 +349,23 @@ function parseRoomConfig(parsed: unknown): RoomConfig {
         }
       : undefined,
     cartridges: readCartridgesConfig(parsed.cartridges, "cartridges"),
+    skills: readSkillsConfig(parsed.skills, "skills"),
   };
+}
+
+function readSkillsConfig(value: unknown, path: string): SkillsConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new ConfigValidationError(`invalid field: ${path}`);
+  }
+  return withoutUndefined({
+    enabled: readOptionalBoolean(value, `${path}.enabled`),
+    projectDirs: readStringArray(value, `${path}.projectDirs`),
+    userDirs: readStringArray(value, `${path}.userDirs`),
+    enabledSkills: readStringArray(value, `${path}.enabledSkills`),
+    trustedWorkspace: readOptionalBoolean(value, `${path}.trustedWorkspace`),
+    cleanProfile: readOptionalBoolean(value, `${path}.cleanProfile`),
+  });
 }
 
 function readCartridgesConfig(value: unknown, path: string): CartridgesConfig | undefined {

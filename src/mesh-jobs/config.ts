@@ -1,6 +1,5 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { loadWorkConfig, type BudgetConfig, type WorkCaps, type WorkProfiles, type WorkProviderCaps } from "../work/config";
+import { checkSkillsConfig, loadWorkConfig, type BudgetConfig, type WorkCaps } from "../work/config";
+import type { SkillsConfig } from "../skills/types";
 import { normalizeSafeRelativePath, type FoveaConfig } from "../work/fovea";
 
 /** One ANIMA agent. It works as its mesh ID, with the credential of its current enrollment (rfcclub/anima#103). */
@@ -54,6 +53,8 @@ export interface MeshJobsWorkConfig {
   silentToolRepairs?: boolean;
   /** Opt-in sandboxed fovea code-map configuration (rfcclub/anima#278). Off by default. */
   codeMap?: FoveaConfig;
+  /** Opt-in Agent Skills (agentskills.io) configuration (rfcclub/anima#274). Clean profile by default. */
+  skills?: SkillsConfig;
   /** Optional limits for new works; omitted limits use the work defaults. */
   caps?: Partial<WorkCaps>;
   /**
@@ -117,6 +118,11 @@ export interface MeshJobsWorkConfig {
    * two hours.
    */
   staleChangeRequestMs: number;
+  /**
+   * How long a revise job may produce no report before its work is parked as stalled (rfcclub/anima#781). Default two
+   * hours. Counted from the job's dispatch and from the last event that shows the job did something.
+   */
+  reviseStallMs: number;
   releaseBackoffMs: number;
   reconcileIntervalMs: number;
   perToolCallMs: number;
@@ -209,7 +215,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "profiles", "defaultProfile", "providerCaps", "externalAdapter", "orderMode", "hostPublish", "silentToolRepairs", "codeMap", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "reviewerLoadCap", "reviewersPerPullRequestCap", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "profiles", "defaultProfile", "providerCaps", "externalAdapter", "orderMode", "hostPublish", "silentToolRepairs", "codeMap", "skills", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "reviewerLoadCap", "reviewersPerPullRequestCap", "externalReviewers", "staleChangeRequestMs", "reviseStallMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -442,12 +448,21 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const silentToolRepairs = raw.silentToolRepairs === undefined ? false : raw.silentToolRepairs;
   if (typeof silentToolRepairs !== "boolean") fail("silentToolRepairs");
   const codeMap = raw.codeMap === undefined ? undefined : parseCodeMap(raw.codeMap);
+  let skills: SkillsConfig | undefined;
+  if (raw.skills !== undefined) {
+    try {
+      skills = checkSkillsConfig(raw.skills);
+    } catch {
+      fail("skills");
+    }
+  }
   const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
+  const reviseStallMs = ms("reviseStallMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(walker ? { walker } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), ...(profiles ? { profiles, defaultProfile: profiles.defaultProfile } : {}), ...(providerCaps ? { providerCaps } : {}), externalAdapter: externalAdapter as "off" | "low", ...(orderMode ? { orderMode: orderMode as "shadow" | "active" } : {}), hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}),
+    author, ...(provider && model ? { provider, model } : {}), ...(walker ? { walker } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), ...(profiles ? { profiles, defaultProfile: profiles.defaultProfile } : {}), ...(providerCaps ? { providerCaps } : {}), externalAdapter: externalAdapter as "off" | "low", ...(orderMode ? { orderMode: orderMode as "shadow" | "active" } : {}), hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}), ...(skills ? { skills } : {}),
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, ...(reviewerLoadCap !== undefined ? { reviewerLoadCap } : {}),
     ...(reviewersPerPullRequestCap !== undefined ? { reviewersPerPullRequestCap } : {}),
-    externalReviewers, cloneUrl, staleChangeRequestMs,
+    externalReviewers, cloneUrl, staleChangeRequestMs, reviseStallMs,
     ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
     ...(budgetOwnerMeshId ? { budgetOwnerMeshId } : {}),
     ...(budgetOrchestratorMeshId ? { budgetOrchestratorMeshId } : {}),

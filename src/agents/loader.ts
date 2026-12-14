@@ -210,7 +210,7 @@ export class AgentLoader {
     const contextEngine = await createBunContextEngine(config.identity.name);
 
     // Load agent substrate map if present; otherwise synthesize a minimal one from SOUL boot file.
-    const { substrateAdapter, substrateViewLayer } = await this.loadSubstrate(name, roomDir);
+    const { substrateAdapter, substrateViewLayer } = await this.loadSubstrate(name, roomDir, memoryStore);
 
     return {
       name: config.identity.name,
@@ -236,6 +236,7 @@ export class AgentLoader {
   private async loadSubstrate(
     name: string,
     roomDir: string,
+    memoryStore?: AgentMemoryStore,
   ): Promise<{ substrateAdapter?: SubstrateAdapter; substrateViewLayer?: SubstrateViewLayer }> {
     // Source-of-truth maps live in the agent source tree (agora/familia or substrate).
     // Room maps are optional deployment overrides.
@@ -255,7 +256,8 @@ export class AgentLoader {
       try {
         const raw = await protectedBootRead(mapPath, "utf-8");
         const mapContent = JSON.stringify(loadYaml(raw));
-        const adapter = new MappedFilesystemAdapter(mapContent);
+        // `type: memory` sources read this store; file-only maps ignore it.
+        const adapter = new MappedFilesystemAdapter(mapContent, { mapPath, memoryStore });
         return { substrateAdapter: adapter, substrateViewLayer: new DefaultSubstrateViewLayer() };
       } catch (err) {
         this.log("warn", "failed to load substrate map; continuing without substrate view", { agent: name, error: String(err) });

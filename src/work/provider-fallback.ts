@@ -6,8 +6,18 @@
  * built only when a turn first needs it, so a broken fallback can never stop a healthy primary.
  */
 import { ProviderError, type Provider, type ProviderChunk, type ProviderRequest, type ProviderResponse, type ProviderToolCall } from "../providers/interface";
+import { redactSecrets } from "./publish-secrets";
 
 const FALLBACK_CODES = new Set(["RATE_LIMITED", "QUOTA_EXHAUSTED", "SERVER_ERROR", "TIMEOUT"]);
+
+/**
+ * What a provider said when it failed, safe for the server log: one bounded line with endpoints and secrets removed.
+ * The error code alone cannot tell an overload from an outage.
+ */
+export function providerErrorText(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  return redactSecrets(text.replace(/\s+/g, " ").replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")).slice(0, 300);
+}
 
 export interface FallbackTarget {
   /** The model the fallback is asked with; the request's own model belongs to the pinned provider. */
