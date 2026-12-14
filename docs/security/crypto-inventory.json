@@ -2425,7 +2425,6 @@
       ]
     },
     {
-<<<<<<< HEAD
       "id": "harness-evolution-module-digest",
       "category": "integrity-digest",
       "algorithm": "SHA-256, full 64 hex characters, prefixed sha256:",
@@ -2445,7 +2444,12 @@
       "file": "src/harness-evolution/manifest.ts",
       "symbols": [
         "moduleDigest"
-=======
+      ],
+      "apis": [
+        "createHash"
+      ]
+    },
+    {
       "id": "promotion-receipt-digest",
       "category": "integrity-digest",
       "algorithm": "SHA-256, full 64 hex characters, over canonical JSON of the receipt fields",
@@ -2465,7 +2469,6 @@
       "file": "src/evaluation/promotion.ts",
       "symbols": [
         "receiptDigest"
->>>>>>> origin/master
       ],
       "apis": [
         "createHash"
