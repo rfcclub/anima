@@ -68,7 +68,7 @@ function agentContinuity(prompt: string) {
 /** The one client and installation the poller service is admitted as. */
 const installation = { harness: "poller", cwd: "/srv/anima/github-poller", machine: "poller-host" };
 const principalId = "poller-principal";
-const admission = { principalId, clientId: "poller", installation };
+const admission = { principalId, clientId: "poller", surfaceId: "poller", installation };
 /** What the boundary reports after it authenticated the poller's own credential. */
 const caller = { authenticated: true as const, kind: "service" as const, principalId };
 
@@ -278,17 +278,20 @@ describe("service tenant admission", () => {
     expect(ids[0]).toBe(ids[1]);
   });
 
-  test("distinct surfaces are distinct installments", async () => {
+  test("one service credential mint only its own surface's installation", async () => {
     root = mkdtempSync(join(tmpdir(), "service-tenant-"));
     const ids: string[] = [];
     const mesh = { registerRecipient: (r: unknown) => { ids.push((r as { instance_id: string }).instance_id); } };
     const runtime = serviceRuntime(join(root, "runtime.db"), mesh);
 
     await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller", message: "join", mesh: installation, caller });
-    await runtime.join("github-poller", { clientId: "poller", surfaceId: "poller-2", message: "join", mesh: installation, caller });
+    // The surface is part of the admission: it decides the Mesh instance id, so a second surface
+    // would be a second installation under the same service identity.
+    await expect(runtime.join("github-poller", {
+      clientId: "poller", surfaceId: "poller-2", message: "join", mesh: installation, caller,
+    })).rejects.toThrow("service tenant admission is invalid");
 
-    expect(ids.length).toBe(2);
-    expect(ids[0]).not.toBe(ids[1]);
+    expect(ids).toEqual(["github-poller-poller"]);
   });
 });
 

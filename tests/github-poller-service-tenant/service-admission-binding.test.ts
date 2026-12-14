@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDefaultTenantDefinitions, parseServiceTenants } from "../../packages/identity-runtime/src/default-tenants.ts";
@@ -31,7 +31,7 @@ function sessionKinds(dbPath: string): string[] {
 
 function serviceRuntime(
   dbPath: string,
-  admission: { principalId: string; clientId: string; installation: typeof installation } = { principalId, clientId: "poller", installation },
+  admission: { principalId: string; clientId: string; surfaceId: string; installation: typeof installation } = { principalId, clientId: "poller", surfaceId: "poller", installation },
   extra: { enroll?: (agentId: string, hint: unknown) => Promise<unknown>; mesh?: { registerRecipient: (r: unknown) => void } } = {},
 ) {
   return new TenantIdentityRuntime({
@@ -95,6 +95,23 @@ describe("service tenant admission binding", () => {
     expect(sessionKinds(dbPath)).toEqual([]);
   });
 
+  test("a service join from another surface is refused", async () => {
+    root = mkdtempSync(join(tmpdir(), "service-admission-"));
+    const dbPath = join(root, "runtime.db");
+    const enrolls: string[] = [];
+    const runtime = serviceRuntime(dbPath, undefined, {
+      enroll: async (agentId) => { enrolls.push(agentId); return { status: "enrolled" }; },
+    });
+
+    // The surface decides the Mesh instance id, so an unconfigured surface would be a second
+    // installation under the service's credential.
+    await expect(runtime.join("github-poller", {
+      clientId: "poller", surfaceId: "poller-2", message: "join", mesh: installation, caller,
+    })).rejects.toThrow("service tenant admission is invalid");
+    expect(enrolls).toEqual([]);
+    expect(sessionKinds(dbPath)).toEqual([]);
+  });
+
   test("a service tenant without an explicit admission is refused at construction", () => {
     root = mkdtempSync(join(tmpdir(), "service-admission-"));
     expect(() => new TenantIdentityRuntime({
@@ -143,7 +160,7 @@ describe("service tenant definition", () => {
     expect(() => createDefaultTenantDefinitions({
       animaOrigin: "http://127.0.0.1:1",
       agentIds: ["bruno", "github-poller"],
-      serviceTenants: [{ agentId: "github-poller", principalId, clientId: "poller", installation }],
+      serviceTenants: [{ agentId: "github-poller", principalId, clientId: "poller", surfaceId: "poller", installation }],
       fetcher: async () => new Response("{}"),
     })).toThrow("service tenant may not reuse an agent tenant");
   });
@@ -152,13 +169,13 @@ describe("service tenant definition", () => {
     const definitions = createDefaultTenantDefinitions({
       animaOrigin: "http://127.0.0.1:1",
       agentIds: ["bruno", "eli"],
-      serviceTenants: [{ agentId: "github-poller", principalId, clientId: "poller", installation }],
+      serviceTenants: [{ agentId: "github-poller", principalId, clientId: "poller", surfaceId: "poller", installation }],
       fetcher: async () => new Response("{}"),
     });
 
     expect(definitions.get("github-poller")).toMatchObject({
       kind: "service",
-      serviceAdmission: { principalId, clientId: "poller", installation },
+      serviceAdmission: { principalId, clientId: "poller", surfaceId: "poller", installation },
     });
   });
 });
@@ -173,11 +190,32 @@ describe("service admission from operator configuration", () => {
     expect(() => parseServiceTenants("github-poller")).toThrow();
     expect(() => parseServiceTenants('["github-poller"]')).toThrow();
     expect(() => parseServiceTenants('[{"agentId":"github-poller"}]')).toThrow();
+    // The surface is part of the admission, so omitting it is not an admission either.
+    expect(() => parseServiceTenants(JSON.stringify([
+      { agentId: "github-poller", principalId, clientId: "poller", installation },
+    ]))).toThrow();
+  });
+
+  test("the previous comma-separated value fails with a migration step, not a bare JSON error", () => {
+    // Operators upgrading from the name-only setting would otherwise see only "must be a JSON
+    // array" and no hint about what replaced it.
+    expect(() => parseServiceTenants("github-poller")).toThrow("comma-separated");
+    expect(() => parseServiceTenants("github-poller,garden-robot")).toThrow("comma-separated");
+  });
+
+  test("the operations guide documents the service tenant configuration migration", () => {
+    // Source audit only: the listener still fails startup on a malformed value, so an operator
+    // upgrading an old setting needs the replacement written down where they read configuration.
+    const doc = readFileSync(new URL("../../docs/identity-runtime-operations.md", import.meta.url), "utf8");
+    expect(doc).toContain("Migrating service tenant configuration");
+    expect(doc).toContain("used to be a comma-separated list of names");
   });
 
   test("an explicit admission is parsed with its client and installation", () => {
     expect(parseServiceTenants(JSON.stringify([
-      { agentId: "github-poller", principalId, clientId: "poller", installation, platform: "linux" },
-    ]))).toEqual([{ agentId: "github-poller", principalId, clientId: "poller", installation, platform: "linux" }]);
+      { agentId: "github-poller", principalId, clientId: "poller", surfaceId: "poller", installation, platform: "linux" },
+    ]))).toEqual([{
+      agentId: "github-poller", principalId, clientId: "poller", surfaceId: "poller", installation, platform: "linux",
+    }]);
   });
 });

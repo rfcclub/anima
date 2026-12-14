@@ -27,7 +27,7 @@ Admission is operator configuration, and a name alone proves nothing. Request me
 `IDENTITY_RUNTIME_SERVICE_TENANTS` holds a JSON array of explicit admissions:
 
 ```json
-[{"agentId":"github-poller","principalId":"poller-principal","clientId":"poller","installation":{"harness":"poller","cwd":"/srv/anima/github-poller","machine":"poller-host"}}]
+[{"agentId":"github-poller","principalId":"poller-principal","clientId":"poller","surfaceId":"poller","installation":{"harness":"poller","cwd":"/srv/anima/github-poller","machine":"poller-host"}}]
 ```
 
 `IDENTITY_RUNTIME_SERVICE_PRINCIPALS` holds the credentials those principals authenticate with. Tokens stay in process configuration and are never logged or returned:
@@ -37,11 +37,12 @@ Admission is operator configuration, and a name alone proves nothing. Request me
 ```
 
 - Absent or blank means no service is registered, so deploying the code admits nothing by itself.
-- A bare name, a non-array value, a duplicate principal, or an entry missing `principalId`, `clientId` or any installation field fails startup instead of silently admitting nothing.
+- A bare name, a non-array value, a duplicate principal, or an entry missing `principalId`, `clientId`, `surfaceId` or any installation field fails startup instead of silently admitting nothing.
+- **Migrating service tenant configuration:** this setting used to be a comma-separated list of names, and a bare name is no longer an admission. Before restarting the authority, replace it with the JSON array above, including `principalId`, `clientId`, `surfaceId` and the exact installation, and register the matching principal in `IDENTITY_RUNTIME_SERVICE_PRINCIPALS`. A leftover old value is a startup failure that refuses the *whole* listener, agent traffic included, so validate the setting first (`bun -e 'console.log(JSON.parse(process.env.IDENTITY_RUNTIME_SERVICE_TENANTS ?? "[]"))'` with the value exported) rather than discovering it during a restart. An entry without `surfaceId` is likewise a startup failure, never a service admitted with a wildcard surface.
 - A service `agentId` may not reuse a roster agent name; that is a refusal, never an override that turns a compiled agent into a service.
 - A service tenant whose `principalId` has no configured token fails startup, so a service can never be registered without a boundary that authenticates it.
 
-The boundary authenticates a bearer credential and reports the matching service principal to the runtime; the request body cannot supply or override it. A service join is therefore admitted only when it arrives with the authenticated principal configured for that tenant **and** its `clientId` and installation `harness`, `cwd` and `machine` match exactly. A request with no credential, a credential belonging to another principal, another client, a different installation, or no stated installation is refused before a lease, session or Mesh enrollment exists. The tuple is an additional constraint, never the proof.
+The boundary authenticates a bearer credential and reports the matching service principal to the runtime; the request body cannot supply or override it. A service join is therefore admitted only when it arrives with the authenticated principal configured for that tenant **and** its `clientId`, its `surfaceId` and installation `harness`, `cwd` and `machine` match exactly. A request with no credential, a credential belonging to another principal, another client, another surface, a different installation, or no stated installation is refused before a lease, session or Mesh enrollment exists. The tuple is an additional constraint, never the proof.
 
 ## Transport confidentiality for service admission
 
@@ -54,7 +55,7 @@ A service principal's bearer credential **is** its identity: anyone who reads it
 
 A TLS-terminating proxy in front of the listener is an equivalent deployment only if the hop from the proxy to the listener is itself trusted and the listener is not additionally exposed; the listener cannot verify that, so a routable plaintext bind is always a startup failure rather than a documented option. The poller's own admission, provisioning and restart remain separately authorized operator steps.
 
-A service principal is scoped to service tenants only: presenting it on an agent tenant is refused, so a service credential can never borrow a model identity. A service therefore holds only its own authenticated Mesh session; it gains no model-agent memory or identity, and it can only ever enroll as its own stable installation ID. The default listener still relies on private-network placement for agent traffic; it does not authenticate agent callers, so it reports them as unauthenticated and a service join through it is refused.
+A service principal is scoped to service tenants only: presenting it on an agent tenant is refused, so a service credential can never borrow a model identity. A service therefore holds only its own authenticated Mesh session; it gains no model-agent memory or identity. The admitted `surfaceId` is part of the binding and decides the Mesh instance id, so one service credential enrolls exactly one installation and cannot mint a second by naming another surface; a second installation would need its own admission. The default listener still relies on private-network placement for agent traffic; it does not authenticate agent callers, so it reports them as unauthenticated and a service join through it is refused.
 
 ## Observability and recovery
 

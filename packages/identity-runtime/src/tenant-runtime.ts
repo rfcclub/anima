@@ -31,17 +31,19 @@ function resolveTenantKind(tenant: TenantRuntimeTenant): TenantKind {
 
 export function assertServiceAdmission(admission: ServiceTenantAdmission | undefined): asserts admission is ServiceTenantAdmission {
   if (!admission) throw new Error("service tenant requires an explicit admission");
-  if (!admission.principalId || !admission.clientId) throw new Error("service tenant admission is invalid");
+  if (!admission.principalId || !admission.clientId || !admission.surfaceId) {
+    throw new Error("service tenant admission is invalid");
+  }
   assertMeshInstallationHint(admission.installation);
 }
 
 /**
- * The service join must name the configured client and the configured installation exactly.
+ * The service join must name the configured client, surface and installation exactly.
  * An absent `mesh` is a refusal too: a service that cannot state its installation cannot be one.
  */
 function assertServiceJoin(
   admission: ServiceTenantAdmission | undefined,
-  input: Pick<TenantJoinInput, "clientId" | "mesh" | "caller">,
+  input: Pick<TenantJoinInput, "clientId" | "surfaceId" | "mesh" | "caller">,
 ): void {
   assertServiceAdmission(admission);
   const caller = input.caller;
@@ -52,7 +54,9 @@ function assertServiceJoin(
     throw new Error("service admission is not authenticated");
   }
   const mesh = input.mesh;
-  if (!mesh || input.clientId !== admission.clientId) {
+  // The surface decides the Mesh instance id, so admitting another surface would let this one
+  // credential mint a second installation under the same service identity.
+  if (!mesh || input.clientId !== admission.clientId || input.surfaceId !== admission.surfaceId) {
     throw new Error("service tenant admission is invalid");
   }
   for (const field of ["harness", "cwd", "machine"] as const) {
@@ -95,10 +99,12 @@ export type TenantKind = "agent" | "service";
  * The one client and the one installation a service tenant admits.
  *
  * A service is not a model agent and has no identity file to compile, so the operator's
- * configuration here is the whole admission. A join must present both exactly; anything else is
- * refused before a lease exists. The tuple is a constraint, not proof: only the listener's
+ * configuration here is the whole admission. A join must present every field exactly; anything
+ * else is refused before a lease exists. The tuple is a constraint, not proof: only the listener's
  * authenticated principal establishes "this is the poller", so a mismatched tuple from an
  * unauthenticated caller is refused for lack of a principal, never admitted for matching fields.
+ * The surface is part of the binding because it names the Mesh installation: without it, one
+ * credential could mint several installations for the same service identity.
  */
 export interface ServiceTenantAdmission {
   /**
@@ -108,6 +114,8 @@ export interface ServiceTenantAdmission {
    */
   principalId: string;
   clientId: string;
+  /** The one surface this service joins as; it decides the Mesh instance id. */
+  surfaceId: string;
   installation: Pick<MeshInstallationHint, "harness" | "cwd" | "machine">;
 }
 

@@ -26,7 +26,7 @@ const installation = { harness: "poller", cwd: "/srv/anima/github-poller", machi
 /** One authenticated service principal, bound to the poller's admission. */
 const principalId = "poller-principal";
 const principalToken = "fixture-poller-token";
-const admission = { principalId, clientId: "poller", installation };
+const admission = { principalId, clientId: "poller", surfaceId: "poller", installation };
 const tokens = new Map([[principalId, principalToken]]);
 
 function sessionKinds(dbPath: string): string[] {
