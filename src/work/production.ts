@@ -24,6 +24,7 @@ import { createProviderForType } from "../ui/services/providers";
 import { defaultRoomsDir, defaultStateDir } from "../ui/services/session-store";
 import { baseForRepo, DEFAULT_AUTHOR, DEFAULT_CAPS } from "./config";
 import { createSessionExecutor } from "./executor";
+import { execConfigFromEnv } from "../codemode/exec";
 import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./adapter";
 import { createLowAdapter } from "./adapter-low";
 import { workAuthorIdentity } from "./author-identity";
@@ -548,6 +549,11 @@ export async function createProductionOrderWorker(input: {
         parentEnv: process.env,
         agent: agentName,
         ...(config.codeMap ? { codeMap: config.codeMap } : {}),
+        ...(() => {
+          const exec = execConfigFromEnv(process.env);
+          return exec ? { exec } : {};
+        })(),
+        execStep: (record) => store.appendEvent(order.orderId, "exec-call", record),
       });
       const workEnvelope: WorkRecord = {
         workId: order.orderId,
@@ -590,7 +596,13 @@ export async function createProductionOrderWorker(input: {
       const agent = headlessAgent(identity, {
         identity,
         provider: { type: use.provider, model: use.model },
-        policy: { allowedRoots: [workspace.root], readOnlyRoots: [], allowedTools: ["bash", "read", "write", "edit", "publish"] },
+        policy: {
+          allowedRoots: [workspace.root], readOnlyRoots: [],
+          allowedTools: [
+            "bash", "read", "write", "edit", "publish",
+            ...(execConfigFromEnv(process.env)?.enabled ? ["exec"] : []),
+          ],
+        },
         session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },
         boot: { gene: "", sessionContext: [] },
       }, workspace.tree);

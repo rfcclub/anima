@@ -25,6 +25,7 @@ import { probeSandbox, probeWorkUnixSockets } from "./sandbox";
 import { createWorkTools } from "./tools";
 import type { WorkPluginsConfig } from "../plugins/runner";
 import type { FoveaConfig } from "./fovea";
+import { execConfigFromEnv, type ExecConfig } from "../codemode/exec";
 import { isDirty, prepareWorkspace, WorkspacePreparationStopped, type Workspace } from "./workspace";
 import type { WorkerAdapter, WorkerAdapterResult } from "./adapter";
 import type { WorkRecord, WorkStore } from "./store";
@@ -78,6 +79,8 @@ export interface ExecutorDeps {
   plugins?: WorkPluginsConfig;
   /** Optional opt-in read-only code_map tool via configured fovea binary (rfcclub/anima#278). Off by default. */
   codeMap?: FoveaConfig;
+  /** Optional opt-in `exec` tool (rfcclub/anima#273): one script that calls the work tools. Off by default. */
+  exec?: ExecConfig;
   /** Optional opt-in Agent Skills (agentskills.io) configuration (rfcclub/anima#274). Clean profile by default. */
   skills?: SkillsConfig;
 }
@@ -206,6 +209,13 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         perCallMs: deps.perToolCallMs ?? 120_000, parentEnv: deps.parentEnv ?? process.env, agent: work.author,
         ...(deps.plugins ? { plugins: deps.plugins } : {}),
         ...(deps.codeMap ? { codeMap: deps.codeMap } : {}),
+        ...(() => {
+          const exec = deps.exec ?? execConfigFromEnv(deps.parentEnv ?? process.env);
+          return exec ? { exec } : {};
+        })(),
+        logLine: (line) => deps.log?.("info", line, { workId: work.workId }),
+        // One audit event per inner call, so a call inside a script is as visible as a direct call.
+        execStep: (record) => deps.store.appendEvent(work.workId, "exec-call", record),
       });
       const rawTools: RepairableHostTools = deps.publish
         ? {
@@ -280,6 +290,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
             allowedTools: [
               "bash", "read", "write", "edit", "publish",
               ...(deps.codeMap?.enabled ? ["code_map"] : []),
+              ...((deps.exec ?? execConfigFromEnv(deps.parentEnv ?? process.env))?.enabled ? ["exec"] : []),
               ...(initialPhase === "walker" ? ["record_plan"] : []),
             ],
           },
