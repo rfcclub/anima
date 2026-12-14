@@ -288,6 +288,13 @@ describe("operator retry of a recovered revision", () => {
     expect((await validateRevisionFeedback(github(), config, store)(work)).ok).toBe(true);
   });
 
+  test("an added lane agent reads its review feedback through the lane's actor map", async () => {
+    const added = { workId, author: "lumina", repo: "test/anima", prNumber: 12, prHead: HEAD };
+    expect(await reviewFeedback(github(), config, store)(added)).toBe("");
+    const brief = await reviewFeedback(github(), config, store, { lumina: "lumina-gotako[bot]" })(added);
+    expect(brief).toContain("fix bootout");
+  });
+
   test("only an operator-authorized additional current-head reviewer reaches the revision brief", async () => {
     store.appendEvent(workId, "operator-recovery", {});
     const recovery = store.listEvents(workId).at(-1)!;

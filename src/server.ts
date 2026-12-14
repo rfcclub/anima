@@ -724,6 +724,9 @@ async function dispatchRequest(req: Request): Promise<Response> {
       if (!reflectionScheduler) {
         return json({ error: "reflection scheduler not initialized" }, 500);
       }
+      if (!reflectionScheduler.castleDecisionsEnabled()) {
+        return json({ error: "castle decisions are off (set ANIMA_CASTLE_DECISIONS=on to turn them on)" }, 409);
+      }
       const ok = reflectionScheduler.knock(agent, intent);
       if (!ok) {
         return json({ error: `agent not registered: ${agent}` }, 404);
@@ -1001,6 +1004,8 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
     reflectionScheduler = new ReflectionScheduler();
     reflectionScheduler.start(reflectionAgents, AgentSession, roomsDir(), {
       activationMode, activationLayer, budget,
+      // Periodic Castle turns are off unless asked for: what they produced did not justify the model calls.
+      castleDecisions: Bun.env.ANIMA_CASTLE_DECISIONS === "on",
       sendMessage: (fromAgent, targetAgent, content) => reflectionSend?.(fromAgent, targetAgent, content) ?? Promise.resolve(),
     });
     // start() installs the pulse-anima dispatcher and its interval timer

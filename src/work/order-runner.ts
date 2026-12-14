@@ -2,7 +2,7 @@
  * Pull-based work order execution runner for ANIMA (#917).
  *
  * Implements the agent order loop without in-place resumption or supervisor state machines:
- * 1. Pull and atomically claim the next open order (`queue.pullAndClaim(agent)`).
+ * 1. Pull and atomically claim the next open order of the worker's lane (`queue.pullAndClaim(agent, lane)`).
  * 2. Provision a lightweight shared-store worktree (`prepareOrderWorkspace`).
  * 3. Run one bounded session in that worktree.
  * 4. Apply deterministic host settlement:
@@ -14,11 +14,12 @@
  */
 
 import { rmSync } from "node:fs";
-import { DEFAULT_MAX_HANDOFF_DEPTH, type WorkOrder, type WorkOrderQueue } from "./order-queue";
+import { DEFAULT_MAX_HANDOFF_DEPTH, type WorkOrder, type WorkOrderLane, type WorkOrderQueue } from "./order-queue";
 import {
   cleanupFinishedOrderWorktrees,
   orderWorktreeRoot,
   prepareOrderWorkspace,
+  saveOrderCommit,
   type CleanupWorktreesResult,
   type OrderWorkspace,
 } from "./order-workspace";
@@ -30,6 +31,8 @@ export interface OrderExecutionContext {
   feedback?: string;
   branch?: string;
   base?: string;
+  /** GitHub reported that the pull request conflicts with its base. */
+  conflicting?: boolean;
 }
 
 export type OrderSessionOutcome =
@@ -51,6 +54,8 @@ export type RunNextWorkOrderResult =
 
 export interface RunNextWorkOrderDeps {
   agent: string;
+  /** The lane this worker serves (#935). Defaults to `work`: a work worker is never handed a review order. */
+  lane?: WorkOrderLane;
   queue: WorkOrderQueue;
   workRootBase: string;
   resolveRepoSource: (repo: string) => string;
@@ -149,7 +154,7 @@ function runOrderCleanup(
  * Unfinished attempts never resume in place: they become fresh child orders carrying a handoff note.
  */
 export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunNextWorkOrderResult> {
-  const order = deps.queue.pullAndClaim(deps.agent);
+  const order = deps.queue.pullAndClaim(deps.agent, deps.lane ?? "work");
   if (!order) return { status: "empty" };
 
   let workspace: OrderWorkspace | null = null;
@@ -248,6 +253,14 @@ export async function runNextWorkOrder(deps: RunNextWorkOrderDeps): Promise<RunN
           checkpointError = error instanceof Error ? error.message : String(error);
         }
       }
+      // The continuation order makes a repository of its own, so this one's commits have to reach the shared store.
+      const kept = saveOrderCommit({
+        sharedObjectStore: workspace.sharedObjectStore,
+        root: workspace.root,
+        home: workspace.home,
+        ref: `refs/heads/${workspace.branch}`,
+      });
+      if (!kept.ok) checkpointError = [checkpointError, `progress not kept: ${kept.err}`].filter(Boolean).join("; ");
       const reasonParts = [outcome.reason?.trim() || "session limit reached"];
       if (checkpointError) reasonParts.push(`checkpoint error: ${checkpointError}`);
       const note = buildOrderHandoffNote({

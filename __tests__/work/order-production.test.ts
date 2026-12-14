@@ -14,6 +14,11 @@ import {
 import { prepareOrderWorkspace } from "../../src/work/order-workspace";
 import { buildWorkRuntime } from "../../src/work/runtime";
 import { WorkStore } from "../../src/work/store";
+import { existsSync } from "node:fs";
+import { SANDBOX_BINARY } from "../../src/work/sandbox";
+
+// The host runs git on an order tree only inside the write sandbox, so these need it (macOS), like the executor tests.
+const hostTest = test.skipIf(!existsSync(SANDBOX_BINARY));
 
 let dir: string;
 let originDir: string;
@@ -91,7 +96,7 @@ describe("order-production & cutover config (#917)", () => {
     expect(() => loadMeshJobsConfig(cfgPath)).toThrow(/orderMode/);
   });
 
-  test("createOrderGitCheckpointCommit commits dirty changes cleanly and reports clean trees", async () => {
+  hostTest("createOrderGitCheckpointCommit commits dirty changes cleanly and reports clean trees", async () => {
     const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 15, assignee: "finn" }).order;
     const ws = prepareOrderWorkspace({
       workRootBase,
@@ -156,6 +161,30 @@ describe("order-production & cutover config (#917)", () => {
     const rrMoved = queue.enqueue({ kind: "resolve-review", repo: "org/anima", prNumber: 66, prHead: "a".repeat(40), assignee: "finn" }).order;
     const moved = await verify({ order: rrMoved, workspace: ws, outcome: { status: "done" } });
     expect(moved).toEqual({ ok: true, prNumber: 66, prHead: "b".repeat(40) });
+  });
+
+  test("a free slot is offered past agents that have nothing to pull, in the same pass", async () => {
+    const ord = queue.enqueue({ kind: "implement", repo: "org/anima", issue: 19, assignee: "busy" }).order;
+    const idle = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"];
+    let sessions = 0;
+    const stop = startWorkOrderWorkerTick({
+      queue,
+      agents: [...idle, "busy"],
+      concurrency: 4,
+      workRootBase,
+      resolveRepoSource: () => originDir,
+      runOnStart: true,
+      intervalMs: 60_000,
+      runSession: async () => {
+        sessions += 1;
+        return { status: "done", prNumber: 92, prHead: "f".repeat(40) };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    await stop();
+
+    expect(sessions).toBe(1);
+    expect(queue.get(ord.orderId)?.state).toBe("done");
   });
 
   test("buildPullOrderPrompt escapes untrusted handoff and startWorkOrderWorkerTick processes agents non-overlapping", async () => {
