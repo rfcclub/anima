@@ -324,6 +324,12 @@ export interface PrReviewerRecord {
   replaced: boolean;
   coveredHead: string | null;
   offeredHead: string | null;
+  /** True while their change request on this pull request is unanswered by an approval, even if GitHub dismissed it. */
+  heldCr: boolean;
+  /** The head they were last asked about. */
+  askedHead: string | null;
+  /** When they were last seen busy elsewhere, which restarts the handover clock. */
+  waitingSince: number | null;
 }
 
 export interface RereviewJobRecord {
@@ -577,6 +583,11 @@ export class WorkStore {
         PRIMARY KEY (repo, number, mesh_id)
       )
     `);
+    const reviewerColumns = (this.db.query("PRAGMA table_info(pr_reviewers)").all() as Array<{ name: string }>).map((c) => c.name);
+    for (const column of ["held_cr INTEGER NOT NULL DEFAULT 0", "asked_head TEXT", "waiting_since INTEGER"]) {
+      if (!reviewerColumns.includes(column.split(" ")[0]!)) this.db.run(`ALTER TABLE pr_reviewers ADD COLUMN ${column}`);
+    }
+    this.db.run("CREATE TABLE IF NOT EXISTS pr_review_queue (mesh_id TEXT PRIMARY KEY, position INTEGER NOT NULL)");
     this.db.run(`
       CREATE TABLE IF NOT EXISTS pr_review_heads (
         repo TEXT NOT NULL,
@@ -2172,9 +2183,16 @@ export class WorkStore {
   /** Everyone this pull request was ever given to, oldest first. */
   prReviewers(repo: string, number: number): PrReviewerRecord[] {
     const rows = this.db.query(
-      "SELECT mesh_id, replaced, covered_head, offered_head FROM pr_reviewers WHERE repo = ? AND number = ? ORDER BY assigned_at, rowid",
-    ).all(repo.toLowerCase(), number) as Array<{ mesh_id: string; replaced: number; covered_head: string | null; offered_head: string | null }>;
-    return rows.map((row) => ({ meshId: row.mesh_id, replaced: row.replaced === 1, coveredHead: row.covered_head, offeredHead: row.offered_head }));
+      `SELECT mesh_id, replaced, covered_head, offered_head, held_cr, asked_head, waiting_since
+         FROM pr_reviewers WHERE repo = ? AND number = ? ORDER BY assigned_at, rowid`,
+    ).all(repo.toLowerCase(), number) as Array<{
+      mesh_id: string; replaced: number; covered_head: string | null; offered_head: string | null;
+      held_cr: number; asked_head: string | null; waiting_since: number | null;
+    }>;
+    return rows.map((row) => ({
+      meshId: row.mesh_id, replaced: row.replaced === 1, coveredHead: row.covered_head, offeredHead: row.offered_head,
+      heldCr: row.held_cr === 1, askedHead: row.asked_head, waitingSince: row.waiting_since,
+    }));
   }
 
   addPrReviewer(repo: string, number: number, meshId: string, offeredHead: string | null = null): void {
@@ -2192,11 +2210,27 @@ export class WorkStore {
     );
   }
 
-  /** How many pull requests each reviewer was given since `since`. */
-  prReviewerLoad(since: number): Record<string, number> {
-    const rows = this.db.query("SELECT mesh_id, COUNT(*) AS n FROM pr_reviewers WHERE assigned_at >= ? GROUP BY mesh_id")
-      .all(since) as Array<{ mesh_id: string; n: number }>;
-    return Object.fromEntries(rows.map((row) => [row.mesh_id, row.n]));
+  /** What the queue learns about one reviewer of one pull request; an omitted field is left as it was. */
+  markPrReviewer(repo: string, number: number, meshId: string, mark: { heldCr?: boolean; askedHead?: string; waitingSince?: number }): void {
+    this.db.run(
+      `UPDATE pr_reviewers SET held_cr = COALESCE(?, held_cr), asked_head = COALESCE(?, asked_head),
+         waiting_since = COALESCE(?, waiting_since) WHERE repo = ? AND number = ? AND mesh_id = ?`,
+      [mark.heldCr === undefined ? null : mark.heldCr ? 1 : 0, mark.askedHead ?? null, mark.waitingSince ?? null,
+        repo.toLowerCase(), number, meshId],
+    );
+  }
+
+  reviewQueue(): Record<string, number> {
+    const rows = this.db.query("SELECT mesh_id, position FROM pr_review_queue").all() as Array<{ mesh_id: string; position: number }>;
+    return Object.fromEntries(rows.map((row) => [row.mesh_id, row.position]));
+  }
+
+  moveReviewerToBack(meshId: string): void {
+    this.db.run(
+      `INSERT INTO pr_review_queue (mesh_id, position) VALUES (?, (SELECT COALESCE(MAX(position), 0) + 1 FROM pr_review_queue))
+         ON CONFLICT(mesh_id) DO UPDATE SET position = excluded.position`,
+      [meshId],
+    );
   }
 
   /** When this head was first put to a reviewer; records it on the first call. */

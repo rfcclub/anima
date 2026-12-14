@@ -87,6 +87,8 @@ export type ReviewFailureReason =
 export type ConsumerLog = (level: "info" | "error", message: string, fields?: Record<string, unknown>) => void;
 
 export interface MeshJobConsumerOptions {
+  /** Called once a pull request review is on GitHub. */
+  markReviewed?: (input: { repo: string; pr: number; agent: string }) => Promise<void>;
   workers: Array<{ agent: string; jobs: JobsPort; provider?: string; model?: string }>;
   github: GitHubReader;
   runTurn: TurnRunner;
@@ -560,6 +562,7 @@ export class MeshJobConsumer {
       }
       if (evidence) {
         await this.retainLandedReview(worker, repo, number, evidence.body);
+        await this.markLanded(worker, repo, number);
         return { outcome: "done", evidenceRef: evidence.url };
       }
 
@@ -609,6 +612,7 @@ export class MeshJobConsumer {
       }
       if (posted) {
         await this.retainLandedReview(worker, repo, number, posted.body);
+        await this.markLanded(worker, repo, number);
         return { outcome: "done", evidenceRef: posted.url };
       }
       return failed("review-not-posted", { posted: "review tool accepted the text but no review is on the head" });
@@ -630,6 +634,15 @@ export class MeshJobConsumer {
   }
 
   /** The verdict parsed out of a landed change review's body, retained as a `change` review (#664). */
+  /** Marks the pull request as reviewed by this agent; a failed mark never turns a landed review into a failed job. */
+  private async markLanded(worker: Worker, repo: string, pr: number): Promise<void> {
+    try {
+      await this.options.markReviewed?.({ repo, pr, agent: worker.agent });
+    } catch (error) {
+      this.log("error", "could not mark the pull request as reviewed", { agent: worker.agent, repo, pr, error: redactSecrets(errorText(error)) });
+    }
+  }
+
   private async retainLandedReview(worker: Worker, repo: string, pr: number, body: string): Promise<void> {
     const parsed = parseReviewText(body, worker.agent);
     if (!parsed) return;
