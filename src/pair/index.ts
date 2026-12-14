@@ -7,10 +7,12 @@ export {
   PairController,
   PairInboxLatch,
   captureProtectedBaseline,
+  safeReadRegularFile,
   verifyHostEvidence,
   type PairControllerConfig,
   type ProtectedBaselineSnapshot,
   type ProtectedFileSnapshotEntry,
+  type SafeReadResult,
   type VerifyHostEvidenceOptions,
 } from "./controller";
 

@@ -4,8 +4,21 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { executableGitConfig } from "../work/git-config";
+import { sanitizedEnv } from "../work/sandbox";
 import { killWithEscalation } from "./process";
 import type {
   HostCheckResult,
@@ -26,6 +39,21 @@ import type {
 const QUOTA_ERROR_PATTERN = /\b(429|quota|rate[- ]?limit|too many requests|exhausted)\b/i;
 
 export const DEFAULT_HOST_CHECK_TIMEOUT_MS = 30_000;
+const GIT_TIMEOUT_MS = 5_000;
+const DEFAULT_MAX_FILE_READ_BYTES = 1024 * 1024;
+
+const BASE_NEUTRAL_GIT_ARGS = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "protocol.ext.allow=never",
+  "-c",
+  "core.quotePath=false",
+] as const;
+
+const DIFF_NEUTRAL_GIT_ARGS = ["-c", "diff.external=false"] as const;
 
 export interface ProtectedFileSnapshotEntry {
   mtimeMs: number;
@@ -34,6 +62,12 @@ export interface ProtectedFileSnapshotEntry {
 }
 
 export type ProtectedBaselineSnapshot = Record<string, ProtectedFileSnapshotEntry>;
+
+export type SafeReadResult =
+  | { kind: "ok"; data: Buffer; size: number; mtimeMs: number }
+  | { kind: "too_large"; data: Buffer; size: number; mtimeMs: number }
+  | { kind: "non_regular"; detail: string }
+  | { kind: "missing" };
 
 interface PorcelainEntry {
   xy: string;
@@ -45,6 +79,71 @@ interface PorcelainEntry {
 
 function sha256Hex(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
+}
+
+/**
+ * Safely reads a regular file after checking `lstatSync` first so non-regular
+ * files (FIFOs, symlinks, sockets, devices, directories) are never opened and
+ * oversized files are bounded to `maxBytes`.
+ */
+export function safeReadRegularFile(
+  fullPath: string,
+  maxBytes = DEFAULT_MAX_FILE_READ_BYTES,
+): SafeReadResult {
+  let stat;
+  try {
+    stat = lstatSync(fullPath);
+  } catch {
+    return { kind: "missing" };
+  }
+
+  if (!stat.isFile()) {
+    const detail = stat.isFIFO()
+      ? "fifo"
+      : stat.isSymbolicLink()
+        ? "symlink"
+        : stat.isSocket()
+          ? "socket"
+          : stat.isDirectory()
+            ? "directory"
+            : stat.isCharacterDevice()
+              ? "char_device"
+              : stat.isBlockDevice()
+                ? "block_device"
+                : "non_regular";
+    return { kind: "non_regular", detail };
+  }
+
+  if (stat.size > maxBytes) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(fullPath, "r");
+      const buf = Buffer.alloc(maxBytes);
+      const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+      return {
+        kind: "too_large",
+        data: buf.subarray(0, bytesRead),
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+      };
+    } catch {
+      return { kind: "missing" };
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close error.
+        }
+      }
+    }
+  }
+
+  try {
+    return { kind: "ok", data: readFileSync(fullPath), size: stat.size, mtimeMs: stat.mtimeMs };
+  } catch {
+    return { kind: "missing" };
+  }
 }
 
 /**
@@ -108,12 +207,34 @@ export class PairInboxLatch {
   }
 }
 
-function runGitRaw(cwd: string, args: string[]): { ok: boolean; stdout: string; raw: Buffer } {
+function runGitRaw(
+  cwd: string,
+  args: string[],
+  options: { includeDiffNeutral?: boolean } = {},
+): { ok: boolean; stdout: string; raw: Buffer } {
+  const root = mkdtempSync(join(tmpdir(), "anima-pair-git-"));
+  const home = join(root, "home");
+  const tmp = join(root, "tmp");
   try {
-    const proc = Bun.spawnSync(["git", ...args], {
+    mkdirSync(home, { recursive: true });
+    mkdirSync(tmp, { recursive: true });
+    const env = {
+      ...sanitizedEnv(process.env, { home, tmp }),
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_ALLOW_PROTOCOL: "https:ssh:file",
+    };
+    const neutralArgs =
+      options.includeDiffNeutral === false
+        ? [...BASE_NEUTRAL_GIT_ARGS]
+        : [...BASE_NEUTRAL_GIT_ARGS, ...DIFF_NEUTRAL_GIT_ARGS];
+    const proc = Bun.spawnSync(["git", ...neutralArgs, ...args], {
       cwd,
+      env,
       stdout: "pipe",
       stderr: "pipe",
+      timeout: GIT_TIMEOUT_MS,
     });
     const raw = Buffer.from(proc.stdout);
     return {
@@ -123,12 +244,20 @@ function runGitRaw(cwd: string, args: string[]): { ok: boolean; stdout: string; 
     };
   } catch {
     return { ok: false, stdout: "", raw: Buffer.alloc(0) };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 }
 
 function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string } {
   const res = runGitRaw(cwd, args);
   return { ok: res.ok, stdout: res.stdout.trim() };
+}
+
+function checkExecutableGitConfig(cwd: string): "filter" | "command" | null {
+  const res = runGitRaw(cwd, ["config", "--list", "--null"], { includeDiffNeutral: false });
+  if (!res.ok) return null;
+  return executableGitConfig(res.stdout);
 }
 
 function normalizeRepoPath(p: string): string {
@@ -140,6 +269,16 @@ function matchesProtectedPath(changedPath: string, protectedPattern: string): bo
   const pattern = normalizeRepoPath(protectedPattern);
   if (!pattern) return false;
   return file === pattern || file.startsWith(`${pattern}/`);
+}
+
+function shouldDescendForProtect(dirRel: string, protect: string[]): boolean {
+  const dir = normalizeRepoPath(dirRel);
+  if (!dir) return true;
+  return protect.some((raw) => {
+    const pattern = normalizeRepoPath(raw);
+    if (!pattern) return false;
+    return dir === pattern || dir.startsWith(`${pattern}/`) || pattern.startsWith(`${dir}/`);
+  });
 }
 
 function parsePorcelainZ(output: string): PorcelainEntry[] {
@@ -172,6 +311,27 @@ function parsePorcelainZ(output: string): PorcelainEntry[] {
   return entries;
 }
 
+function parseDiffNameStatusZ(output: string): string[] {
+  if (!output) return [];
+  const tokens = output.split("\0");
+  const paths: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i++];
+    if (!status) continue;
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const oldPath = tokens[i++];
+      const newPath = tokens[i++];
+      if (oldPath) paths.push(normalizeRepoPath(oldPath));
+      if (newPath) paths.push(normalizeRepoPath(newPath));
+    } else {
+      const filePath = tokens[i++];
+      if (filePath) paths.push(normalizeRepoPath(filePath));
+    }
+  }
+  return paths;
+}
+
 function expandPathFiles(cwd: string, repoPath: string): string[] {
   const fullPath = join(cwd, repoPath);
   try {
@@ -183,10 +343,17 @@ function expandPathFiles(cwd: string, repoPath: string): string[] {
       const current = stack.pop()!;
       const entries = readdirSync(join(cwd, current), { withFileTypes: true });
       for (const entry of entries) {
+        if (entry.name === ".git") continue;
         const childRel = normalizeRepoPath(`${current}/${entry.name}`);
-        if (entry.isDirectory()) {
+        let childStat;
+        try {
+          childStat = lstatSync(join(cwd, childRel));
+        } catch {
+          continue;
+        }
+        if (childStat.isDirectory()) {
           stack.push(childRel);
-        } else if (entry.isFile() || entry.isSymbolicLink()) {
+        } else {
           collected.push(childRel);
         }
       }
@@ -198,19 +365,67 @@ function expandPathFiles(cwd: string, repoPath: string): string[] {
 }
 
 function snapshotFile(cwd: string, repoPath: string): ProtectedFileSnapshotEntry | null {
-  const fullPath = join(cwd, repoPath);
-  try {
-    const stat = lstatSync(fullPath);
-    if (!stat.isFile()) return null;
-    const content = readFileSync(fullPath);
+  const readRes = safeReadRegularFile(join(cwd, repoPath));
+  if (readRes.kind === "missing") return null;
+  if (readRes.kind === "non_regular") {
     return {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      sha256: sha256Hex(content),
+      mtimeMs: 0,
+      size: -1,
+      sha256: sha256Hex(`non_regular:${readRes.detail}`),
     };
-  } catch {
-    return null;
   }
+  if (readRes.kind === "too_large") {
+    return {
+      mtimeMs: readRes.mtimeMs,
+      size: readRes.size,
+      sha256: sha256Hex(Buffer.concat([Buffer.from(`too_large:${readRes.size}:`), readRes.data])),
+    };
+  }
+  return {
+    mtimeMs: readRes.mtimeMs,
+    size: readRes.size,
+    sha256: sha256Hex(readRes.data),
+  };
+}
+
+function scanProtectedFilesOnDisk(cwd: string, protect: string[]): ProtectedBaselineSnapshot {
+  if (!protect.length) return {};
+  const snapshot: ProtectedBaselineSnapshot = {};
+  const stack = [""];
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const fullDir = current ? join(cwd, current) : cwd;
+    let entries;
+    try {
+      entries = readdirSync(fullDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.name === ".git") continue;
+      const childRel = normalizeRepoPath(current ? `${current}/${entry.name}` : entry.name);
+      let stat;
+      try {
+        stat = lstatSync(join(cwd, childRel));
+      } catch {
+        continue;
+      }
+      if (stat.isDirectory()) {
+        if (shouldDescendForProtect(childRel, protect)) {
+          stack.push(childRel);
+        }
+        continue;
+      }
+      if (!protect.some((pattern) => matchesProtectedPath(childRel, pattern))) continue;
+      const meta = snapshotFile(cwd, childRel);
+      if (meta) {
+        snapshot[childRel] = meta;
+      }
+    }
+  }
+
+  return snapshot;
 }
 
 function isUnchangedInBaseline(
@@ -230,30 +445,7 @@ export function captureProtectedBaseline(
   cwd: string,
   protect: string[],
 ): ProtectedBaselineSnapshot {
-  if (!protect.length) return {};
-  const statusRes = runGitRaw(cwd, [
-    "-c",
-    "core.quotePath=false",
-    "status",
-    "--porcelain=v1",
-    "-z",
-    "-uall",
-    "--ignored",
-  ]);
-  if (!statusRes.ok || !statusRes.stdout) return {};
-
-  const snapshot: ProtectedBaselineSnapshot = {};
-  for (const entry of parsePorcelainZ(statusRes.stdout)) {
-    if (!entry.ignored && !entry.untracked) continue;
-    for (const filePath of expandPathFiles(cwd, entry.path)) {
-      if (!protect.some((pattern) => matchesProtectedPath(filePath, pattern))) continue;
-      const meta = snapshotFile(cwd, filePath);
-      if (meta) {
-        snapshot[filePath] = meta;
-      }
-    }
-  }
-  return snapshot;
+  return scanProtectedFilesOnDisk(cwd, protect);
 }
 
 function resolveBaseBranch(
@@ -273,82 +465,74 @@ function resolveBaseBranch(
   return { baseBranch: "master", baseCommit: null };
 }
 
+function appendSafeFileDigest(chunks: Buffer[], prefix: string, cwd: string, filePath: string): void {
+  chunks.push(Buffer.from(`\0${prefix}:${filePath}\0`));
+  const res = safeReadRegularFile(join(cwd, filePath));
+  if (res.kind === "ok") {
+    chunks.push(res.data);
+  } else if (res.kind === "too_large") {
+    chunks.push(Buffer.from(`<too_large:${res.size}>`));
+    chunks.push(res.data);
+  } else if (res.kind === "non_regular") {
+    chunks.push(Buffer.from(`<non_regular:${res.detail}>`));
+  } else {
+    chunks.push(Buffer.from("<missing>"));
+  }
+}
+
 function computeTreeDigest(
   cwd: string,
   protect: string[],
   protectedBaseline?: ProtectedBaselineSnapshot,
 ): string {
-  const statusRes = runGitRaw(cwd, [
-    "-c",
-    "core.quotePath=false",
-    "status",
-    "--porcelain=v1",
-    "-z",
-    "-uall",
-  ]);
-  const diffRes = runGitRaw(cwd, ["-c", "core.quotePath=false", "diff", "HEAD"]);
-  const chunks: Buffer[] = [
-    Buffer.from("status\0"),
-    statusRes.raw,
-    Buffer.from("\0diff\0"),
-    diffRes.raw,
-  ];
+  const chunks: Buffer[] = [];
+  const gitConfigRisk = checkExecutableGitConfig(cwd);
 
-  const untrackedFiles = new Set<string>();
-  if (statusRes.ok && statusRes.stdout) {
-    for (const entry of parsePorcelainZ(statusRes.stdout)) {
-      if (entry.untracked) {
-        for (const filePath of expandPathFiles(cwd, entry.path)) {
-          untrackedFiles.add(filePath);
+  if (gitConfigRisk) {
+    chunks.push(Buffer.from(`executable-git-config:${gitConfigRisk}\0`));
+  } else {
+    const statusRes = runGitRaw(cwd, ["status", "--porcelain=v1", "-z", "-uall"]);
+    const diffIndexRes = runGitRaw(cwd, ["diff-index", "--raw", "-z", "HEAD"]);
+    chunks.push(
+      Buffer.from("status\0"),
+      statusRes.raw,
+      Buffer.from("\0diff-index\0"),
+      diffIndexRes.raw,
+    );
+
+    const filesToHash = new Set<string>();
+    if (statusRes.ok && statusRes.stdout) {
+      for (const entry of parsePorcelainZ(statusRes.stdout)) {
+        if (entry.ignored) continue;
+        if (entry.untracked) {
+          for (const filePath of expandPathFiles(cwd, entry.path)) {
+            filesToHash.add(filePath);
+          }
+        } else {
+          filesToHash.add(entry.path);
+          if (entry.origPath) filesToHash.add(entry.origPath);
         }
       }
     }
-  }
 
-  for (const filePath of [...untrackedFiles].sort()) {
-    chunks.push(Buffer.from(`\0untracked:${filePath}\0`));
-    try {
-      chunks.push(readFileSync(join(cwd, filePath)));
-    } catch {
-      chunks.push(Buffer.from("<unreadable>"));
+    for (const filePath of [...filesToHash].sort()) {
+      appendSafeFileDigest(chunks, "tree", cwd, filePath);
     }
   }
 
   if (protect.length > 0) {
-    const ignoredRes = runGitRaw(cwd, [
-      "-c",
-      "core.quotePath=false",
-      "status",
-      "--porcelain=v1",
-      "-z",
-      "-uall",
-      "--ignored",
+    const currentProtected = scanProtectedFilesOnDisk(cwd, protect);
+    const protectedKeys = new Set<string>([
+      ...Object.keys(currentProtected),
+      ...Object.keys(protectedBaseline ?? {}),
     ]);
-    const protectedIgnored = new Set<string>();
-    if (ignoredRes.ok && ignoredRes.stdout) {
-      for (const entry of parsePorcelainZ(ignoredRes.stdout)) {
-        if (!entry.ignored) continue;
-        for (const filePath of expandPathFiles(cwd, entry.path)) {
-          if (!protect.some((pattern) => matchesProtectedPath(filePath, pattern))) continue;
-          if (!isUnchangedInBaseline(cwd, filePath, protectedBaseline)) {
-            protectedIgnored.add(filePath);
-          }
-        }
-      }
-    }
-    if (protectedBaseline) {
-      for (const baselinePath of Object.keys(protectedBaseline)) {
-        if (!snapshotFile(cwd, baselinePath)) {
-          protectedIgnored.add(baselinePath);
-        }
-      }
-    }
-    for (const filePath of [...protectedIgnored].sort()) {
-      chunks.push(Buffer.from(`\0ignored:${filePath}\0`));
-      try {
-        chunks.push(readFileSync(join(cwd, filePath)));
-      } catch {
-        chunks.push(Buffer.from("<missing>"));
+    for (const filePath of [...protectedKeys].sort()) {
+      const cur = currentProtected[filePath];
+      const prev = protectedBaseline?.[filePath];
+      if (!cur) {
+        chunks.push(Buffer.from(`\0protected-missing:${filePath}\0`));
+      } else if (!prev || cur.size !== prev.size || cur.sha256 !== prev.sha256) {
+        chunks.push(Buffer.from(`\0protected:${filePath}:${cur.size}:${cur.sha256}\0`));
       }
     }
   }
@@ -416,91 +600,110 @@ export async function verifyHostEvidence(
   const headRes = runGit(options.cwd, ["rev-parse", "HEAD"]);
   const headCommit = headRes.ok && headRes.stdout ? headRes.stdout : null;
 
-  let compareRef: string | null = null;
+  const gitConfigRisk = checkExecutableGitConfig(options.cwd);
+  const protect = options.protect ?? [];
+
+  const compareRefs: string[] = [];
   if (baseCommit && headCommit && baseCommit !== headCommit) {
     const mergeBaseRes = runGit(options.cwd, ["merge-base", baseBranch, "HEAD"]);
-    compareRef = mergeBaseRes.ok && mergeBaseRes.stdout ? mergeBaseRes.stdout : baseBranch;
-  } else if (options.startingHead) {
-    compareRef = options.startingHead;
-  } else if (baseCommit) {
-    compareRef = baseBranch;
+    compareRefs.push(mergeBaseRes.ok && mergeBaseRes.stdout ? mergeBaseRes.stdout : baseBranch);
+  }
+  if (
+    options.startingHead &&
+    headCommit &&
+    options.startingHead !== headCommit &&
+    !compareRefs.includes(options.startingHead)
+  ) {
+    compareRefs.push(options.startingHead);
   }
 
-  let commits: string[] = [];
-  if (compareRef && headCommit && compareRef !== headCommit) {
-    const logRes = runGit(options.cwd, ["log", "--format=%H", `${compareRef}..HEAD`]);
-    if (logRes.ok && logRes.stdout) {
-      commits = logRes.stdout.split("\n").filter(Boolean);
-    }
-  }
-
-  const protect = options.protect ?? [];
+  const commitSet = new Set<string>();
   const changedSet = new Set<string>();
-  if (compareRef && headCommit && compareRef !== headCommit) {
-    const diffRes = runGitRaw(options.cwd, [
-      "-c",
-      "core.quotePath=false",
-      "diff",
-      "--name-only",
-      "-z",
-      `${compareRef}..HEAD`,
-    ]);
-    if (diffRes.ok && diffRes.stdout) {
-      for (const entry of diffRes.stdout.split("\0")) {
-        if (!entry) continue;
-        changedSet.add(normalizeRepoPath(entry));
+
+  if (!gitConfigRisk) {
+    for (const compareRef of compareRefs) {
+      if (!headCommit || compareRef === headCommit) continue;
+      const logRes = runGit(options.cwd, ["log", "--format=%H", `${compareRef}..HEAD`]);
+      if (logRes.ok && logRes.stdout) {
+        for (const sha of logRes.stdout.split("\n").filter(Boolean)) {
+          commitSet.add(sha);
+        }
+      }
+
+      const diffRes = runGitRaw(options.cwd, [
+        "diff",
+        "--name-status",
+        "-z",
+        "-M",
+        "-C",
+        "--no-ext-diff",
+        "--no-textconv",
+        `${compareRef}..HEAD`,
+      ]);
+      if (diffRes.ok && diffRes.stdout) {
+        for (const p of parseDiffNameStatusZ(diffRes.stdout)) {
+          changedSet.add(p);
+        }
       }
     }
-  }
 
-  const statusRes = runGitRaw(options.cwd, [
-    "-c",
-    "core.quotePath=false",
-    "status",
-    "--porcelain=v1",
-    "-z",
-    "-uall",
-    "--ignored",
-  ]);
-  if (statusRes.ok && statusRes.stdout) {
-    for (const entry of parsePorcelainZ(statusRes.stdout)) {
-      if (entry.ignored) {
-        if (!protect.length) continue;
-        for (const filePath of expandPathFiles(options.cwd, entry.path)) {
-          if (!protect.some((pattern) => matchesProtectedPath(filePath, pattern))) continue;
-          if (!isUnchangedInBaseline(options.cwd, filePath, options.protectedBaseline)) {
+    const statusRes = runGitRaw(options.cwd, [
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "-uall",
+      "--ignored",
+    ]);
+    if (statusRes.ok && statusRes.stdout) {
+      for (const entry of parsePorcelainZ(statusRes.stdout)) {
+        if (entry.ignored) {
+          if (!protect.length) continue;
+          for (const filePath of expandPathFiles(options.cwd, entry.path)) {
+            if (!protect.some((pattern) => matchesProtectedPath(filePath, pattern))) continue;
+            if (!isUnchangedInBaseline(options.cwd, filePath, options.protectedBaseline)) {
+              changedSet.add(filePath);
+            }
+          }
+          continue;
+        }
+
+        if (entry.untracked) {
+          for (const filePath of expandPathFiles(options.cwd, entry.path)) {
+            const isProtected = protect.some((pattern) => matchesProtectedPath(filePath, pattern));
+            if (isProtected && isUnchangedInBaseline(options.cwd, filePath, options.protectedBaseline)) {
+              continue;
+            }
             changedSet.add(filePath);
           }
+          continue;
         }
-        continue;
-      }
 
-      if (entry.untracked) {
-        for (const filePath of expandPathFiles(options.cwd, entry.path)) {
-          const isProtected = protect.some((pattern) => matchesProtectedPath(filePath, pattern));
-          if (isProtected && isUnchangedInBaseline(options.cwd, filePath, options.protectedBaseline)) {
-            continue;
-          }
-          changedSet.add(filePath);
+        changedSet.add(entry.path);
+        if (entry.origPath) {
+          changedSet.add(entry.origPath);
         }
-        continue;
-      }
-
-      changedSet.add(entry.path);
-      if (entry.origPath) {
-        changedSet.add(entry.origPath);
       }
     }
   }
 
-  if (options.protectedBaseline && protect.length > 0) {
+  // Direct disk scan of protected paths catches --assume-unchanged / --skip-worktree
+  // tampering and ignored/untracked creations or deletions independent of git index flags.
+  if (protect.length > 0 && options.protectedBaseline) {
+    const currentProtected = scanProtectedFilesOnDisk(options.cwd, protect);
+    for (const [filePath, cur] of Object.entries(currentProtected)) {
+      const prev = options.protectedBaseline[filePath];
+      if (!prev || prev.size !== cur.size || prev.sha256 !== cur.sha256) {
+        changedSet.add(filePath);
+      }
+    }
     for (const baselinePath of Object.keys(options.protectedBaseline)) {
-      if (!snapshotFile(options.cwd, baselinePath)) {
+      if (!(baselinePath in currentProtected)) {
         changedSet.add(baselinePath);
       }
     }
   }
 
+  const commits = [...commitSet];
   const changedFiles = [...changedSet].sort();
   const protectedViolations = changedFiles.filter((file) =>
     protect.some((pattern) => matchesProtectedPath(file, pattern)),
@@ -512,6 +715,9 @@ export async function verifyHostEvidence(
   }
 
   const reasons: string[] = [];
+  if (gitConfigRisk) {
+    reasons.push(`executable git config detected (${gitConfigRisk}): refusing working-tree diff`);
+  }
   if (options.workerState && options.workerState !== "done") {
     reasons.push(`worker reported non-done state: ${options.workerState}`);
   }

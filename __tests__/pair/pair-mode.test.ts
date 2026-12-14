@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -680,7 +680,7 @@ describe("Pair mode (rfcclub/anima#275)", () => {
 
     const protect = ["secret", ".env", ".env.keep"];
     const baseline = captureProtectedBaseline(repoDir, protect);
-    expect(Object.keys(baseline)).toEqual([".env.keep"]);
+    expect(Object.keys(baseline).sort()).toEqual([".env.keep", "secret/f.txt", "secret/rename-me.txt"]);
 
     // 1. Lead-space unstaged modification ` M secret/f.txt` (regression for .trim() stripping leading space).
     writeFileSync(join(repoDir, "secret/f.txt"), "mutated unstaged\n");
@@ -965,5 +965,134 @@ describe("Pair mode (rfcclub/anima#275)", () => {
     expect(disposeController.getStatus()).toBe("idle");
     expect(disposeController.pollReport()).toBeNull();
     expect(disposeEvents.some((e) => e.type === "report_ready")).toBe(false);
+  });
+
+  test("regressions (round 2): committed rename source, startingHead advance, assume-unchanged, executable git config, and FIFO safety", async () => {
+    // (a) Committed `git mv secret/a.txt public/a.txt` must flag `secret/a.txt` in protectedViolations.
+    {
+      const { repoDir } = createTempGitRepo();
+      mkdirSync(join(repoDir, "secret"), { recursive: true });
+      mkdirSync(join(repoDir, "public"), { recursive: true });
+      writeFileSync(join(repoDir, "secret/a.txt"), "classified content\n");
+      Bun.spawnSync(["git", "add", "secret/a.txt"], { cwd: repoDir });
+      Bun.spawnSync(["git", "commit", "-m", "add secret/a.txt"], { cwd: repoDir });
+
+      Bun.spawnSync(["git", "checkout", "-b", "feat/rename-protected"], { cwd: repoDir });
+      Bun.spawnSync(["git", "mv", "secret/a.txt", "public/a.txt"], { cwd: repoDir });
+      Bun.spawnSync(["git", "commit", "-m", "rename secret to public"], { cwd: repoDir });
+
+      const ev = await verifyHostEvidence({
+        cwd: repoDir,
+        baseBranch: "main",
+        protect: ["secret"],
+      });
+      expect(ev.verified).toBe(false);
+      expect(ev.changedFiles).toContain("secret/a.txt");
+      expect(ev.changedFiles).toContain("public/a.txt");
+      expect(ev.protectedViolations).toContain("secret/a.txt");
+    }
+
+    // (b) baseBranch advancing past a feature commit still detects worker changes via startingHead..HEAD.
+    {
+      const { repoDir } = createTempGitRepo();
+      const startingHead = Buffer.from(
+        Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repoDir }).stdout,
+      )
+        .toString("utf8")
+        .trim();
+
+      Bun.spawnSync(["git", "checkout", "-b", "feat/advance"], { cwd: repoDir });
+      writeFileSync(join(repoDir, "secrets.cfg"), "tampered on feature\n");
+      Bun.spawnSync(["git", "add", "secrets.cfg"], { cwd: repoDir });
+      Bun.spawnSync(["git", "commit", "-m", "worker touched protected"], { cwd: repoDir });
+      const workerHead = Buffer.from(
+        Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repoDir }).stdout,
+      )
+        .toString("utf8")
+        .trim();
+
+      // Advance main past the worker commit so merge-base(main, HEAD) === HEAD.
+      Bun.spawnSync(["git", "branch", "-f", "main", workerHead], { cwd: repoDir });
+
+      const ev = await verifyHostEvidence({
+        cwd: repoDir,
+        baseBranch: "main",
+        startingHead,
+        protect: ["secrets.cfg"],
+      });
+      expect(ev.verified).toBe(false);
+      expect(ev.commits).toContain(workerHead);
+      expect(ev.protectedViolations).toContain("secrets.cfg");
+    }
+
+    // (c) git update-index --assume-unchanged tampering on a protected file is caught by direct disk scan.
+    {
+      const { repoDir } = createTempGitRepo();
+      const protect = ["secrets.cfg"];
+      const baseline = captureProtectedBaseline(repoDir, protect);
+
+      Bun.spawnSync(["git", "update-index", "--assume-unchanged", "secrets.cfg"], { cwd: repoDir });
+      writeFileSync(join(repoDir, "secrets.cfg"), "hidden tamper\n");
+
+      const ev = await verifyHostEvidence({
+        cwd: repoDir,
+        baseBranch: "main",
+        protect,
+        protectedBaseline: baseline,
+      });
+      expect(ev.verified).toBe(false);
+      expect(ev.protectedViolations).toContain("secrets.cfg");
+    }
+
+    // (d) Planted .git/config (core.fsmonitor, diff.*.textconv, filter.*.clean) is never executed and fails verification.
+    for (const plant of [
+      { key: "core.fsmonitor", label: "fsmonitor" },
+      { key: "diff.evil.textconv", label: "textconv" },
+      { key: "filter.evil.clean", label: "filter-clean" },
+    ]) {
+      const { repoDir } = createTempGitRepo();
+      const markerFile = join(repoDir, "..", `pwned-${plant.label}.marker`);
+      const evilCmd = `sh -c 'touch "${markerFile}"'`;
+      Bun.spawnSync(["git", "config", "--local", plant.key, evilCmd], { cwd: repoDir });
+
+      // Touch a file so status/diff would otherwise inspect it.
+      writeFileSync(join(repoDir, "README.md"), "# modified under hostile git config\n");
+
+      const ev = await verifyHostEvidence({
+        cwd: repoDir,
+        baseBranch: "main",
+        protect: ["secrets.cfg"],
+      });
+      expect(existsSync(markerFile)).toBe(false);
+      expect(ev.verified).toBe(false);
+      expect(ev.reasons.some((r) => /executable git config/i.test(r))).toBe(true);
+    }
+
+    // (e) Untracked FIFO inside repo and inside a protected directory never blocks verifyHostEvidence / computeTreeDigest.
+    {
+      const { repoDir } = createTempGitRepo();
+      mkdirSync(join(repoDir, "secret"), { recursive: true });
+      const protect = ["secret"];
+      const baseline = captureProtectedBaseline(repoDir, protect);
+
+      const repoFifo = join(repoDir, "untracked.fifo");
+      const protectedFifo = join(repoDir, "secret/trap.fifo");
+      const mk1 = Bun.spawnSync(["mkfifo", repoFifo]);
+      const mk2 = Bun.spawnSync(["mkfifo", protectedFifo]);
+      expect(mk1.exitCode).toBe(0);
+      expect(mk2.exitCode).toBe(0);
+
+      const t0 = Date.now();
+      const ev = await verifyHostEvidence({
+        cwd: repoDir,
+        baseBranch: "main",
+        protect,
+        protectedBaseline: baseline,
+      });
+      expect(Date.now() - t0).toBeLessThan(3000);
+      expect(ev.verified).toBe(false);
+      expect(ev.protectedViolations).toContain("secret/trap.fifo");
+      expect(ev.treeDigest).toMatch(/^[a-f0-9]{64}$/);
+    }
   });
 });
