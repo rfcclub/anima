@@ -26,6 +26,13 @@ describe("ghWorkGitHub", () => {
     });
   });
 
+  test("label names are reported, and absent when GitHub sends none", async () => {
+    const withLabels = await ghWorkGitHub(async () => JSON.stringify(prJson({ labels: [{ name: "orca:high-priority" }, { name: "x" }] }))).pullRequest("rfcclub/anima", 12);
+    expect(withLabels.labels).toEqual(["orca:high-priority", "x"]);
+    const none = await ghWorkGitHub(async () => JSON.stringify(prJson({}))).pullRequest("rfcclub/anima", 12);
+    expect(none.labels).toBeUndefined();
+  });
+
   test("mergeable keeps GitHub's null (unknown) instead of dropping it", async () => {
     const unknown = await ghWorkGitHub(async () => JSON.stringify(prJson({ mergeable: null }))).pullRequest("rfcclub/anima", 12);
     expect(unknown.mergeable).toBeNull();

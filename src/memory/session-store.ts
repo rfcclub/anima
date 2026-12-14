@@ -1,5 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import type {
@@ -13,7 +13,9 @@ import { randomUUID } from "node:crypto";
 import type { NewRunCheckpoint, RunCheckpoint, RunCheckpointStatus } from "../agents/run-checkpoint";
 import { configureMemoryWal } from "./sqlite-wal";
 
-const DEFAULT_DB_PATH = process.env.ANIMA_SESSIONS_DB ?? join(homedir(), ".anima", "sessions.db");
+// Match the CLI's session path so background consumers see the same sessions.
+const DEFAULT_DB_PATH = process.env.ANIMA_SESSIONS_DB
+  ?? join(process.env.ANIMA_HOME ?? join(homedir(), ".anima"), "sessions.db");
 
 export interface SessionRecord {
   id: string;
@@ -48,8 +50,33 @@ export interface BranchRecord {
   createdAt: string;
 }
 
+/**
+ * A fresh opaque token for a claim in this store (#631): a rotation claim, a summary/beam write
+ * claim, or a foreground-turn marker. The claim tables and this mint live together so every crypto
+ * use in the session path stays in one place, and a token can never be confused with another
+ * claim's.
+ */
+export function newClaimToken(): string {
+  return randomUUID();
+}
+
 export class SessionStore {
   private db: Database;
+
+  /** Whether two handles refer to the same physical database, including path aliases. */
+  isSameDatabase(other: SessionStore): boolean {
+    if (this === other) return true;
+    const first = this.db.filename;
+    const second = other.db.filename;
+    if (!first || !second || first === ":memory:" || second === ":memory:") return false;
+    try {
+      const a = statSync(first);
+      const b = statSync(second);
+      return a.dev === b.dev && a.ino === b.ino;
+    } catch {
+      return first === second;
+    }
+  }
 
   constructor(dbPath: string = DEFAULT_DB_PATH, preparedDb?: Database) {
     const dir = dirname(dbPath);
@@ -118,6 +145,51 @@ export class SessionStore {
     } catch {
       // Column already exists on upgraded databases.
     }
+    try {
+      this.db.run("ALTER TABLE sessions ADD COLUMN foreground_version INTEGER NOT NULL DEFAULT 0");
+    } catch (error) {
+      // Only an already-present column is safe to ignore: the reset fence depends on it.
+      if (!(error instanceof Error) || !error.message.includes("duplicate column name")) throw error;
+    }
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS session_foreground_turns (
+        token TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        started_at TEXT NOT NULL
+      )
+    `);
+    this.db.run("CREATE INDEX IF NOT EXISTS idx_foreground_session ON session_foreground_turns(session_id)");
+
+    // A talk session is rotated by exactly one process (#631). The claim is taken *before* the
+    // session-end summary runs, so a second talk that sees the same over-limit session cannot
+    // summarize it again; it waits for the replacement instead.
+    try {
+      this.db.run("ALTER TABLE sessions ADD COLUMN rotation_claim TEXT");
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("duplicate column name")) throw error;
+    }
+    try {
+      this.db.run("ALTER TABLE sessions ADD COLUMN rotation_claim_at TEXT");
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("duplicate column name")) throw error;
+    }
+
+    // Exactly one durable effect per (session, covered turns) (#631): the cross-session summary and
+    // the LightNap beam pass. The rotation claim is a lease: a rotator paused past the stale window
+    // loses it while its end handler keeps running. This table is the write-boundary fence instead —
+    // claimed atomically right before each effect, and durable once it lands, so two handlers cannot
+    // persist the same summary or append the same beams. Each effect uses its own key, so a crash
+    // between them retries the one that did not land.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS session_summary_writes (
+        summary_key  TEXT PRIMARY KEY,
+        session_id   TEXT NOT NULL,
+        last_turn_id INTEGER NOT NULL,
+        claim_token  TEXT,
+        claimed_at   TEXT NOT NULL,
+        state        TEXT NOT NULL DEFAULT 'claiming'
+      )
+    `);
 
     // One durable summary per castle session (rfcclub/anima#127): the earlier conversation that compaction
     // folded away. `version` lets a compaction publish only if no other one published since its snapshot.
@@ -338,6 +410,35 @@ export class SessionStore {
     return this.mapSession(row);
   }
 
+  /** Atomically choose an open session and mark the foreground turn before its provider is called. */
+  beginForegroundTurn(agent: string, channel: string): { session: SessionRecord; token: string } {
+    return this.transaction(() => {
+      let session = this.getLatestSession(agent, channel);
+      // #631: a rotation is summarizing this session right now, so the new turn belongs to a fresh
+      // session — it must not extend the conversation the summary is closing.
+      if (!session || session.ended || this.sessionRotationClaim(session.id) !== null) {
+        session = this.createSession(agent, channel);
+      }
+      const token = randomUUID();
+      this.db.run("UPDATE sessions SET foreground_version = foreground_version + 1 WHERE id = ? AND ended IS NULL", [session.id]);
+      this.db.run("INSERT INTO session_foreground_turns (token, session_id, started_at) VALUES (?, ?, ?)", [token, session.id, new Date().toISOString()]);
+      return { session, token };
+    });
+  }
+
+  /** Release only the marker owned by this turn, after its provider has stopped. */
+  finishForegroundTurn(token: string): void {
+    this.db.run("DELETE FROM session_foreground_turns WHERE token = ?", [token]);
+  }
+
+  /** Every open session of an agent, newest first (used by the post-consolidation reset, #669). */
+  getOpenSessions(agent: string): SessionRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM sessions WHERE agent = ? AND ended IS NULL ORDER BY started DESC, rowid DESC")
+      .all(agent) as Record<string, unknown>[];
+    return rows.map((row) => this.mapSession(row));
+  }
+
   createSharedConversation(input: CreateSharedConversationInput): SharedConversationRecord {
     const readerIds = this.normalizeIds(input.readerIds, "readerIds");
     if (!input.placeId) throw new Error("shared conversation requires placeId");
@@ -395,6 +496,20 @@ export class SessionStore {
       WHERE sc.kind = 'ambient' AND sc.place_id = ? AND sc.closed_at IS NULL
     `).get(placeId) as Record<string, unknown> | undefined;
     return row ? this.mapSharedConversation(row) : null;
+  }
+
+  /** List all open shared ambient conversations paired with their underlying session records. */
+  getOpenSharedAmbientSessions(): Array<{ session: SessionRecord; conversation: SharedConversationRecord }> {
+    const rows = this.db.query(`
+      SELECT s.*, sc.*
+      FROM shared_conversations sc JOIN sessions s ON s.id = sc.session_id
+      WHERE sc.kind = 'ambient' AND sc.closed_at IS NULL AND s.ended IS NULL
+      ORDER BY s.started DESC, s.rowid DESC
+    `).all() as Record<string, unknown>[];
+    return rows.map((row) => ({
+      session: this.mapSession(row),
+      conversation: this.mapSharedConversation(row),
+    }));
   }
 
   appendSharedUtterance(input: AppendSharedUtteranceInput): SharedUtteranceRecord {
@@ -533,6 +648,217 @@ export class SessionStore {
 
   endSession(id: string): void {
     this.db.run("UPDATE sessions SET ended = ? WHERE id = ?", [new Date().toISOString(), id]);
+  }
+
+  /** Snapshot the latest stored activity in one SQLite read. */
+  sessionActivity(id: string): { lastTurnId: number; lastVisibleTs: string | null; foregroundVersion: number; foregroundCount: number; oldestForegroundStartedAt: string | null; activeSharedCount: number } {
+    const row = this.db.query(`
+      SELECT (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = sessions.id) AS lastTurnId,
+        (SELECT ts FROM turns WHERE session_id = sessions.id AND deleted = 0 ORDER BY id DESC LIMIT 1) AS lastVisibleTs,
+        foreground_version AS foregroundVersion,
+        (SELECT COUNT(*) FROM session_foreground_turns WHERE session_id = sessions.id) AS foregroundCount,
+        (SELECT MIN(started_at) FROM session_foreground_turns WHERE session_id = sessions.id) AS oldestForegroundStartedAt,
+        (SELECT COUNT(*) FROM shared_requests WHERE conversation_id = sessions.id AND status = 'running') AS activeSharedCount
+      FROM sessions WHERE id = ?
+    `).get(id) as { lastTurnId: number; lastVisibleTs: string | null; foregroundVersion: number; foregroundCount: number; oldestForegroundStartedAt: string | null; activeSharedCount: number } | undefined;
+    if (!row) throw new Error("session not found");
+    return row;
+  }
+
+  /** End only if no turn was admitted or persisted since the activity snapshot and no marker remains open. */
+  endSessionIfUnchanged(id: string, lastTurnId: number, foregroundVersion: number): boolean {
+    const result = this.db.run(`
+      UPDATE sessions SET ended = ?
+      WHERE id = ? AND ended IS NULL
+        AND (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = sessions.id) = ?
+        AND foreground_version = ?
+        AND NOT EXISTS (SELECT 1 FROM session_foreground_turns WHERE session_id = sessions.id)
+    `, [new Date().toISOString(), id, lastTurnId, foregroundVersion]);
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Claim a session for rotation (#631) before its end summary runs, so exactly one caller
+   * summarizes it. The fences mirror `endSessionIfUnchanged`: a session that gained a turn or a
+   * foreground marker since the snapshot is never claimed. A claim older than `staleBefore` is
+   * taken over, so a rotator that died mid-summary cannot stall rotation forever.
+   */
+  claimSessionRotation(
+    id: string,
+    lastTurnId: number,
+    foregroundVersion: number,
+    token: string,
+    staleBefore: string,
+  ): boolean {
+    const now = new Date().toISOString();
+    const result = this.db.run(`
+      UPDATE sessions SET rotation_claim = ?, rotation_claim_at = ?
+      WHERE id = ? AND ended IS NULL
+        AND (rotation_claim IS NULL OR rotation_claim_at IS NULL OR rotation_claim_at <= ?)
+        AND (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = sessions.id) = ?
+        AND foreground_version = ?
+        AND NOT EXISTS (SELECT 1 FROM session_foreground_turns WHERE session_id = sessions.id)
+    `, [token, now, id, staleBefore, lastTurnId, foregroundVersion]);
+    return Number(result.changes) === 1;
+  }
+
+  /** The claim currently held on a session, if any (#631). */
+  sessionRotationClaim(id: string): string | null {
+    const row = this.db.query("SELECT rotation_claim FROM sessions WHERE id = ?").get(id) as { rotation_claim: string | null } | undefined;
+    return row?.rotation_claim ?? null;
+  }
+
+  /**
+   * The rotation claim on a session together with its liveness stamp (#631). A claim whose stamp
+   * is older than the stale window belongs to a rotator that died; callers other than the rotator
+   * (the idle reset, the next talk's sweep) use this to tell a live rotation from an orphaned one.
+   */
+  sessionRotationState(id: string): { token: string; at: string | null } | null {
+    const row = this.db
+      .query("SELECT rotation_claim, rotation_claim_at FROM sessions WHERE id = ?")
+      .get(id) as { rotation_claim: string | null; rotation_claim_at: string | null } | undefined;
+    if (!row?.rotation_claim) return null;
+    return { token: row.rotation_claim, at: row.rotation_claim_at };
+  }
+
+  /**
+   * Push the claim's liveness stamp forward while its owner is still working (#631). The
+   * rotation's end handler may take longer than the stale window (a slow summary provider), and a
+   * live handler must not have its claim taken over: the summary's check-then-write is not atomic,
+   * so two handlers on one session can both write. Only the owner can renew, and only while the
+   * claim is still its own, so a dead rotator still goes stale.
+   */
+  renewSessionRotation(id: string, token: string, at = new Date().toISOString()): boolean {
+    const result = this.db.run(
+      "UPDATE sessions SET rotation_claim_at = ? WHERE id = ? AND ended IS NULL AND rotation_claim = ?",
+      [at, id, token],
+    );
+    return Number(result.changes) === 1;
+  }
+
+  /** Give a claim back without ending the session (the rotation did not happen after all). */
+  releaseSessionRotation(id: string, token: string): void {
+    this.db.run(
+      "UPDATE sessions SET rotation_claim = NULL, rotation_claim_at = NULL WHERE id = ? AND rotation_claim = ?",
+      [id, token],
+    );
+  }
+
+  /**
+   * Claim the right to write the one cross-session summary of a session's turns through
+   * `lastTurnId` (#631). The rotation lease cannot make this exactly-once: a rotator paused past
+   * the stale window loses its claim while its end handler keeps running, so the write itself is
+   * fenced here, in the session database both handlers share.
+   *
+   * Returns `"done"` when that turn set is already summarized, `"busy"` when another live handler
+   * holds the write, and `"claimed"` when this caller now owns it. A claim older than `staleBefore`
+   * is taken over, so a handler that died before writing cannot block the summary forever.
+   */
+  claimSummaryWrite(
+    summaryKey: string,
+    sessionId: string,
+    lastTurnId: number,
+    token: string,
+    staleBefore: string,
+  ): "claimed" | "done" | "busy" {
+    return this.transaction(() => {
+      const row = this.db
+        .query("SELECT state, claim_token, claimed_at FROM session_summary_writes WHERE summary_key = ?")
+        .get(summaryKey) as { state: string; claim_token: string | null; claimed_at: string } | undefined;
+      if (row?.state === "done") return "done";
+      if (row && row.state === "claiming" && row.claimed_at > staleBefore) return "busy";
+      this.db.run(`
+        INSERT INTO session_summary_writes (summary_key, session_id, last_turn_id, claim_token, claimed_at, state)
+        VALUES (?, ?, ?, ?, ?, 'claiming')
+        ON CONFLICT(summary_key) DO UPDATE SET
+          session_id = excluded.session_id,
+          last_turn_id = excluded.last_turn_id,
+          claim_token = excluded.claim_token,
+          claimed_at = excluded.claimed_at,
+          state = 'claiming'
+      `, [summaryKey, sessionId, lastTurnId, token, new Date().toISOString()]);
+      return "claimed";
+    });
+  }
+
+  /**
+   * Refresh the write claim's liveness stamp and report whether it is still ours (#631). Called
+   * immediately before the memory write: a handler whose claim was taken over while its provider
+   * call ran must not write, or the summary would land twice.
+   */
+  renewSummaryWrite(summaryKey: string, token: string, at = new Date().toISOString()): boolean {
+    const result = this.db.run(
+      "UPDATE session_summary_writes SET claimed_at = ? WHERE summary_key = ? AND claim_token = ? AND state = 'claiming'",
+      [at, summaryKey, token],
+    );
+    return Number(result.changes) === 1;
+  }
+
+  /** Record that the summary was written, so the same turn set is never summarized again. */
+  completeSummaryWrite(summaryKey: string, token: string): boolean {
+    const result = this.db.run(
+      "UPDATE session_summary_writes SET state = 'done' WHERE summary_key = ? AND claim_token = ? AND state = 'claiming'",
+      [summaryKey, token],
+    );
+    return Number(result.changes) === 1;
+  }
+
+  /** Give the write claim back after a failed write, so a retry can persist the summary. */
+  releaseSummaryWrite(summaryKey: string, token: string): void {
+    this.db.run(
+      "DELETE FROM session_summary_writes WHERE summary_key = ? AND claim_token = ? AND state = 'claiming'",
+      [summaryKey, token],
+    );
+  }
+
+  /** End a claimed session, provided the claim is still ours and nothing was admitted since. */
+  endClaimedSession(id: string, token: string, lastTurnId: number, foregroundVersion: number): boolean {
+    const result = this.db.run(`
+      UPDATE sessions SET ended = ?, rotation_claim = NULL, rotation_claim_at = NULL
+      WHERE id = ? AND ended IS NULL AND rotation_claim = ?
+        AND (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = sessions.id) = ?
+        AND foreground_version = ?
+        AND NOT EXISTS (SELECT 1 FROM session_foreground_turns WHERE session_id = sessions.id)
+    `, [new Date().toISOString(), id, token, lastTurnId, foregroundVersion]);
+    return Number(result.changes) === 1;
+  }
+
+  /**
+   * Open the successor of a rotated session (#631), atomically: a talk that gave up waiting for a
+   * rotation may already have started a fresh session, and the rotation must adopt it instead of
+   * creating a second open talk session that would strand that turn.
+   */
+  openTalkSuccessor(agent: string, previousSessionId: string): SessionRecord {
+    return this.transaction(() => {
+      const latest = this.getLatestSession(agent, "talk");
+      const session = latest && !latest.ended && latest.id !== previousSessionId
+        ? latest
+        : this.createSession(agent, "talk");
+      this.ensureMainBranch(session.id);
+      return session;
+    });
+  }
+
+  /** Atomically close an ambient shared conversation only if idle and unchanged since the activity snapshot. */
+  closeSharedConversationIfUnchanged(id: string, lastTurnId: number, foregroundVersion: number): boolean {
+    return this.transaction(() => {
+      const now = new Date().toISOString();
+      const result = this.db.run(`
+        UPDATE sessions SET ended = ?
+        WHERE id = ? AND ended IS NULL
+          AND (SELECT COALESCE(MAX(id), 0) FROM turns WHERE session_id = sessions.id) = ?
+          AND foreground_version = ?
+          AND NOT EXISTS (SELECT 1 FROM session_foreground_turns WHERE session_id = sessions.id)
+          AND NOT EXISTS (SELECT 1 FROM shared_requests WHERE conversation_id = sessions.id AND status = 'running')
+          AND EXISTS (SELECT 1 FROM shared_conversations WHERE session_id = sessions.id AND kind = 'ambient' AND closed_at IS NULL)
+      `, [now, id, lastTurnId, foregroundVersion]);
+      if (Number(result.changes) !== 1) return false;
+      this.db.run(
+        "UPDATE shared_conversations SET closed_at = ? WHERE session_id = ? AND closed_at IS NULL",
+        [now, id],
+      );
+      return true;
+    });
   }
 
   appendTurn(sessionId: string, role: "user" | "assistant", content: string, branchId: number | null = null): TurnRecord {

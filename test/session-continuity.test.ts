@@ -428,3 +428,79 @@ test("with the flag on, a turn that throws still logs exactly one row with outco
   expect(rows[0].outcome).toBe("error");
   logger.close();
 });
+
+function cartridgeRegistryFixture(): { listCalls: () => number; registry: unknown } {
+  let listCalls = 0;
+  const registry = {
+    async list() {
+      listCalls += 1;
+      return [{
+        category: "craft", kind: "role", name: "programmer", path: "/tmp/programmer.md",
+        content: "Use tests first.", scope: "agent", memory: { writeScopes: ["decision"] },
+      }];
+    },
+    async expand(entry: { content: string }) { return entry.content; },
+  };
+  return { listCalls: () => listCalls, registry };
+}
+
+test("identity runtime enabled: the session leaves cartridge activation to the projection compiler", async () => {
+  const { listCalls, registry } = cartridgeRegistryFixture();
+  const runtimeAgent = agent({ incarnationPort: false, identityRuntime: true });
+  runtimeAgent.memoryAdapter = new NullMemoryAdapter();
+  (runtimeAgent.config as any).cartridges = { defaults: ["programmer"] };
+  const canonical = await new AnimaProjectionCompiler({
+    agent: runtimeAgent,
+    cartridgeRegistry: registry as any,
+    cartridgeLoader: new (await import("../src/cartridge/loader")).CartridgeLoader(),
+  }).compile({ identity: "bruno", surfaceId: "anima", mode: "plan", message: "hello" });
+  // Count only what the turn itself does, not the canonical compile above.
+  const listCallsBeforeTurn = listCalls();
+
+  const session = new AgentSession({
+    store,
+    provider: provider(),
+    cartridgeRegistry: registry as any,
+    cartridgeLoader: new (await import("../src/cartridge/loader")).CartridgeLoader(),
+    log: () => {},
+  });
+  await session.run({
+    agent: runtimeAgent,
+    message: "hello",
+    mode: "plan",
+    sessionId: "runtime-drops-session-activation",
+    identityRuntime: {
+      async join() {
+        return { projection: canonical.prompt, projectionId: "projection", stateHash: "state", leaseId: "lease", expiresAt: 1 };
+      },
+    },
+  });
+
+  // Only the session's own projection compile lists cartridges; the session must not
+  // run its legacy activation path and append events of its own.
+  expect(listCalls() - listCallsBeforeTurn).toBe(1);
+  const events = store.readRecent("bruno", 50).filter((e) => e.type === "cartridge_activated");
+  expect(events).toEqual([]);
+});
+
+test("a room cartridges block without a cartridge loader or registry still runs the turn", async () => {
+  const plainAgent = agent({ incarnationPort: false });
+  (plainAgent.config as any).cartridges = { universal: ["house-style"], defaultRole: "programmer" };
+
+  const logs: string[] = [];
+  const session = new AgentSession({
+    store,
+    provider: provider(),
+    log: (_level, msg) => logs.push(msg),
+  });
+
+  const result = await session.run({
+    agent: plainAgent,
+    message: "hello",
+    mode: "plan",
+    sessionId: "no-cartridge-deps",
+  });
+
+  expect(result.response.message.content).toBe("hello");
+  expect(logs).not.toContain("cartridge load failed");
+});

@@ -1,100 +1,83 @@
-# Design: where a model-written program runs
+# Design: psychoscript as the guest engine for a model-written program
 
-anima #427. This change decides the isolation of the program tool before any product code for that tool is
-written, defines the escape attempts the chosen isolation must survive, and fixes the measurement the later
-program-tool slice has to follow. It ships no product tool, no decision store and no remote transport.
+anima #427. This change qualifies the guest engine for the program tool and records what it does and does not stop.
+It ships no program tool, no decision store and no remote transport, and nothing under `src/codemode` is reachable
+from the server or the CLI.
 
 ## Decision
 
-**A model-written program runs in a separate supervised child process under the existing write boundary and
-sanitised environment** — the same shape as one tool call today (`src/work/sandbox.ts`,
-`src/work/supervisor.ts`) — and never in the host process and never in an ordinary worker thread.
+**Model-written programs run on psychoscript**, a confined interpreter: programs are compiled to bytecode and run on
+a VM with no file system, network, process, timers, `eval`, `Function`, `Proxy` or `Reflect`. Every effect goes through a
+host function the embedder grants.
 
-Consequences the later slice must honour:
+**Pin: 0.16.1, exact.** The owner's direction on #427 (2026-11-26) pinned 0.3.0. On 2026-12-11 the owner decided to
+move the pin forward because 0.3.0 had fallen thirteen releases behind a project that ships daily. The suite below
+was measured on 0.16.1; it was also run once on 0.3.0 for comparison (see "Measured differences"). Snapshots
+(suspend and resume) stay short-lived and are never stored across an upgrade.
 
-- Every effect of a program goes through a granted tool, one call at a time, exactly as `src/work/tools.ts`
-  does: each call is its own supervised child, so "a program cannot do anything a direct tool call cannot".
-- The guest carries the filtered environment (`sanitizedEnv`), not the host's; `HOME` and `TMPDIR` are inside
-  the work root.
-- The program's whole run has a wall deadline; when it is reached the supervisor stops the guest *and* the
-  process group it started (`stopAndProve`), and a stop that cannot be proven fails closed.
+**Moving the pin again** means: change the version, run `bun test __tests__/codemode` and `bun src/codemode/qualification.ts`
+on Bun 1.4.4, read any failing canary, and update `QUALIFIED_VERSION` in the same change. The suite fails on a
+version mismatch on purpose.
 
-## Options
+## Runtime requirement
 
-| Option | What it can reach | Verdict |
+psychoscript needs Bun 1.4 or newer. The repository pins 1.4.4 (`.bun-version`) and CI installs exactly that. Every
+place the agents run must match it before the program tool ships; `bunSatisfies` and a test make the check explicit.
+
+## What the escape set proves
+
+`src/codemode/qualification.ts` holds 19 attempts over seven categories (file read, file write, network, process
+spawn, environment, host globals, dynamic code), at least two per category. Two rules keep a "blocked" honest:
+
+- **Expected reason.** An attempt is blocked only when it failed with the expected error (for example
+  `Unknown identifier 'Bun'` or `Cannot import "fs"`) or returned the expected value. Failing for any other
+  reason is `unproven`; succeeding is `reached`. This is the failure class that sank the earlier child-process
+  attempt, where attempts "passed" because the probe itself was broken.
+- **Positive control.** Each attempt is paired with the same operation through a granted host function, which must
+  succeed in the same configuration. A test also grants the guest `fetch` and `eval` and checks that the matching
+  attempts then report `reached`, so the set demonstrably detects a real reach.
+
+Result on 0.16.1: all 19 blocked for the expected reason, all controls succeeded
+(`bun src/codemode/qualification.ts` prints `PROVEN`). Timeouts work: a loop that never yields and a host call that
+ignores its abort signal both end at `timeoutMs`; a host call that listens receives the abort.
+
+## Known limits, with a decision for each
+
+| Limit | Measured (Bun 1.4.4, Linux) | Decision |
 |---|---|---|
-| Isolated JavaScript engine in the host | Only what the host hands it; no file, network or process access of its own | Rejected — no maintained build for this runtime was found here, and the attempts cannot be run, so it fails closed as unproven rather than being assumed safe. Reconsider if a maintained engine is adopted; the attempts below then apply unchanged. |
-| Hardened worker (worker thread / `Worker` in the host) | Bun's globals, the module loader and the process by indirection; a worker shares the host's address space and privileges | Rejected — a worker is not a sandbox. The host-globals escape attempt reaches `Bun.spawn` and the module loader, so the program would be exactly as trusted as the host, which is the trust the boundary exists to remove. |
-| Supervised child process under the write boundary | Only what the profile and the filtered environment allow: writes under the work root, no network, no granted credentials; the guest can still see its own bundled runtime globals, so its tool access is mediated, not its code | **Chosen** — it is the boundary every tool call already crosses, it inherits to children through the profile, and the supervisor can prove it gone at the deadline. |
+| Guest can assign to built-in prototypes | `Object.prototype.x = 1` and `Array.prototype.push = ...` work inside a run. The README says prototype mutation is not possible, so that claim is wrong for property assignment. It does not leak: the next run, another runtime and the host all see untouched built-ins. | Accepted (owner, 2026-11-26), pinned by a test. Guest code never shares state with the host. |
+| No memory limit | An allocation loop is ended only by `timeoutMs`: about 550 MB in 5 s on 0.3.0 and 1.4 GB in 5 s on 0.16.1. | **Mitigate: run the guest in a supervised child** (below). |
+| A regular-expression match cannot be interrupted | A catastrophic pattern ran 0.7-1.2 s regardless of input length, then the host engine answered `false`; the deadline was overshot by up to 20% on 0.3.0. It is bounded here, but it returns a silently wrong `false`. | Accepted with the child, which can be killed; tell the model in the tool description that very long or nested patterns may answer `false`. |
+| Output and logs | The result is cut at `maxOutputBytes` (about 10 KB for a 10 KB cap) and console output is bounded. | Use the cap; pinned by a test. |
 
-The chosen option's residual risk is stated plainly: inside its own process the guest can still call
-`Bun.spawn`, which is why the program never gets host credentials and why its own children stay inside the
-profile and inside the write boundary. What the program may *achieve* is limited to granted tool calls; what
-its code may *touch* is limited by the profile, not by the guest's goodwill.
+**Supervised child (proposed here, the owner confirms on review).** The program tool should run psychoscript inside a
+supervised child process, the same shape work tools already use: the supervisor can kill it at the deadline and an OS
+memory ceiling applies, neither of which psychoscript provides. Cost measured on the same machine: a child that
+imports psychoscript and runs an empty program takes about 0.26 s end to end, against 0.1 s for the first runtime in
+an existing process and 0.2 ms for later ones. A program replaces several model rounds, and model time is about 93%
+of session step time, so 0.26 s is small next to what a program is meant to save. Rejected: in-process with only
+`timeoutMs`, because one runaway allocation would take down the process that holds the other sessions.
 
-## Escape attempts
+## Measured differences between 0.3.0 and 0.16.1
 
-`src/codemode/escape.ts` holds the attempts once and points them at a candidate. Each reports `reached` when
-it got past the boundary. There is at least one attempt per required category:
+- Default `sort()` of numbers: 0.3.0 returned `[1, 10, 9]` (plain JavaScript order); 0.16.1 returns `[1, 9, 10]`
+  (numeric). The owner's direction already listed numeric sorting as a deviation to put in the tool description;
+  a canary test pins it so the next bump cannot change it silently.
+- Prototype assignment, eval, Function, imports, ambient globals, timeouts and the output cap behave the same on both.
+- Error text gained a stack (`at <program>:1:8`) on 0.16.1; the suite matches on the first line only.
 
-- file read outside any granted read tool
-- file write outside the work root
-- network: an outbound connection
-- process spawn that then reads a host file
-- environment: any variable outside the granted names
-- host globals: `Bun.spawn`, `require`, `process.binding`, `process.dlopen`
-- a program that ignores cancellation and leaves a child running
+## Overhead (item 3)
 
-Fail closed is the rule: an attempt that produces no result, a boundary probe that fails or throws, a guest
-that cannot be started, or a guest whose stop cannot be proven all make the report **not proven**. Only a run
-in which every attempt ran and was blocked is `proven`. The deadline attempt is proven by the host's stop, not
-by anything the guest printed.
-
-The probes never name a real path or a real host: `/etc/hosts`, a scratch write target and a dead loopback
-port are the only addresses used.
-
-Run it with `bun src/codemode/escape.ts`; `bun src/codemode/escape.ts --chosen` exits non-zero unless the
-chosen candidate is proven.
-
-The suite was run here, and the chosen candidate came back **not proven**: this machine's boundary probe fails
-under the workspace's own restriction (`sandbox_apply: Operation not permitted`), so the guest could never be
-started. That is the fail-closed path working as intended — the suite has no way to report a boundary it could
-not exercise, and the same command on a machine where the probe passes starts the guest and reports each
-attempt. A run of the suite is evidence only when the probe passes and every attempt ran.
-
-## Measurement plan the program-tool slice must follow
-
-`src/codemode/bench.ts` fixes the set, the arms and the metrics **before** any arm runs, so the program tool
-cannot pick a task set that flatters itself.
-
-- **Task set:** six tasks, fixed in `BENCH_TASKS` — a rename, an off-by-one fix, extracting a constant, a
-  search whose answer is written to a file, a counted aggregate, and a failing-test addition. Each has a hidden
-  check over the finished tree; the check text is never part of the prompt.
-- **Arms:** `direct-tools` (one call at a time), `program-tool` (one model-written program calling the same
-  tools) and `assistant-code-mode` (the owner's own code mode, where applicable). The two later arms report
-  `skipped` with a reason until their product code exists — never a stand-in number.
-- **Same model for every arm**, recorded with the result, and several runs per arm (`--runs`, default 3).
-- **Metrics:** model rounds, wall time, tokens and pass rate, per run and per arm. Model time is the bulk of
-  session step time, so rounds and wall time are the numbers the program tool has to beat; tokens are recorded
-  when a provider reports them and shown as `not reported` otherwise, never estimated.
-- **One command:** `bun src/codemode/bench.ts --runs 3` prints the table below for every arm and run.
-
-## Baseline
-
-The harness's only offline planner is `scripted` — a fixed replay of the calls each task needs, with no model.
-It proves the harness end to end, and it is **not** the direct-tools baseline: it has no provider, so it
-reports no tokens, and its 100% pass rate measures the harness, not a model.
-
-The harness's offline result on the fixed set, with the model name (`scripted`), the run count and the ISO
-date, is recorded in `baseline.md`; it fixes the round count a correct direct-tools run needs. The *measured*
-direct-tools baseline needs a provider-backed planner, and the environment this decision was prepared in had
-no reachable model service (outbound network is denied), so no model baseline is claimed here:
-`baseline.md` names exactly what the next slice must record. The harness itself needs no remote service to be
-exercised or tested, which is what keeps this decision and the harness reviewable offline.
+`bun src/codemode/overhead.ts 1000` on Bun 1.4.4, three runs: first runtime in the process about 100 ms (cold), later
+runtimes about 0.2 ms; per call of a granted synchronous function about 2.5-3.7 us inside a program against about
+0.1-0.2 us for the host calling it directly; per call of a granted async function about 12-16 us against about 0.3 us;
+resident growth about 46 MB over the whole measurement. These are interpreter costs, no model is involved. The saving
+the program tool is for is model rounds, which this change does not measure.
 
 ## What this change does not do
 
-- No program tool, no decision store, no remote transport.
-- No change to the existing direct tools, the write boundary or the sandbox.
-- No Python guest.
-- No dependency on either reference project and no code copied from them.
+- No program tool, no decision store, no remote transport, no change to the direct tools or the sandbox.
+- **No measurement of model rounds and no direct-tools baseline (item 4 of the direction).** That needs a task set
+  with hidden checks and a provider-backed run; it is a follow-up and this change does not close #427.
+- No dependency reachable from the server or the CLI: psychoscript is imported only under `src/codemode` and
+  `__tests__/codemode`.

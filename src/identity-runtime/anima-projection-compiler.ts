@@ -11,6 +11,7 @@ import { buildSystemPrompt, buildSystemPromptFromPlan, injectIdentityAnchor } fr
 import type { LoadedAgent } from "../agents/loader";
 import { realCartridgePolicies } from "../agents/incarnation-adapter";
 import { resolveExecutionPlan } from "../cartridge/activation";
+import { cartridgeCompositionPath, planPreferences, planWriteScopes } from "../cartridge/composition";
 import { CartridgeLoader } from "../cartridge/loader";
 import type { CartridgeEntry, CartridgeRegistry } from "../cartridge/registry";
 import { executeRetrievalPlan } from "../cartridge/retrieval";
@@ -20,9 +21,13 @@ import { DEFAULT_WRITE_SCOPES } from "../memory/scoped-store";
 import type { MemoryAdapter } from "../memory/adapter";
 import { NullMemoryAdapter } from "../memory/null-adapter";
 import type { SessionStore } from "../memory/session-store";
+import type { CartridgesConfig } from "../config/types";
 import { DefaultPromptAssembler } from "../substrate/default-prompt-assembler";
 import type { SubstrateView } from "../substrate/substrate-view";
 import { buildCurrentIdentitySummary } from "./current-identity-summary";
+
+/** Token budget for the substrate section of the compiled prompt when an agent does not set its own. */
+const DEFAULT_SUBSTRATE_VIEW_TOKENS = 2_000;
 
 type CartridgeRegistryReader = Pick<CartridgeRegistry, "list" | "expand">;
 
@@ -49,14 +54,6 @@ export function createAnimaProjectionCompiler(
   return new AnimaProjectionCompiler(options);
 }
 
-interface CartridgeConfig {
-  universal?: string[];
-  defaults?: string[];
-  defaultRole?: string;
-  selfSelect?: string;
-  budgetTokens?: number;
-}
-
 /**
  * ANIMA's first canonical projection-composition adapter.
  *
@@ -77,10 +74,8 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
     if (!agent.geneContent.trim()) throw new Error("loaded gene content is required");
     if (!Array.isArray(agent.sessionContextFiles)) throw new Error("loaded boot context is required");
 
-    const cartridges = (agent.config as { cartridges?: CartridgeConfig }).cartridges ?? {};
-    const requiresExecutionPlan = Boolean(
-      cartridges.universal?.length || cartridges.defaults?.length || cartridges.defaultRole,
-    );
+    const cartridges = agent.config.cartridges ?? {};
+    const requiresExecutionPlan = cartridgeCompositionPath(agent.config.cartridges) === "execution-plan";
     const { executionPlan, entries } = await this.resolveExecutionPlan(request, cartridges, requiresExecutionPlan);
     if (!agent.substrateAdapter || !agent.substrateViewLayer) {
       throw new Error("substrate adapter and view layer must be configured together");
@@ -118,7 +113,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
       });
 
     const substrateView = await this.buildSubstrateView(executionPlan);
-    const withSubstrate = this.appendSubstrateView(prompt.full, substrateView);
+    const { system: withSubstrate, truncation: substrateTruncation } = this.appendSubstrateView(prompt.full, substrateView);
     const withHostContext = appendHostContext(withSubstrate, request.hostContext);
     const withGenericRecall = await this.appendGenericRecall(withHostContext, request);
     const system = injectIdentityAnchor(withGenericRecall, agent);
@@ -136,12 +131,13 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
       proposalScopes: [] as LockedScope[],
       declaredSubstrateScopes: [],
       scopeDeclarationStatus: "unimplemented",
+      ...(substrateTruncation ? { substrateTruncation } : {}),
     };
   }
 
   private async resolveExecutionPlan(
     request: ProjectionCompileRequest,
-    cartridges: CartridgeConfig,
+    cartridges: CartridgesConfig,
     required: boolean,
   ): Promise<{ executionPlan: ExecutionPlan | null; entries: CartridgeEntry[] }> {
     if (!required) return { executionPlan: null, entries: [] };
@@ -157,11 +153,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
         mode: request.mode,
         message: request.message,
         identity: request.identity,
-        selfSelect: cartridges.selfSelect,
-        defaultRole: cartridges.defaultRole,
-        defaults: cartridges.defaults,
-        universal: cartridges.universal,
-        budgetTokens: cartridges.budgetTokens,
+        ...planPreferences(cartridges),
         cartridgeOverride: request.cartridgeOverride,
         recentTasks: recentTasksFromEvents(this.options.recentEvents ?? []),
       },
@@ -183,14 +175,24 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
     });
   }
 
-  private appendSubstrateView(system: string, view: SubstrateView | undefined): string {
-    if (!view) return system;
-    const promptContext = new DefaultPromptAssembler().assemble(view, { maxTokens: 2_000, format: "markdown" });
-    if (promptContext.blocks.length === 0) return system;
+  private appendSubstrateView(
+    system: string,
+    view: SubstrateView | undefined,
+  ): { system: string; truncation?: NonNullable<RuntimeProjection["substrateTruncation"]> } {
+    if (!view) return { system };
+    const promptContext = new DefaultPromptAssembler().assemble(view, {
+      maxTokens: this.options.agent.config.session.substrateViewMaxTokens ?? DEFAULT_SUBSTRATE_VIEW_TOKENS,
+      reserveScopes: view.turnContext.runtimeRequiredScopes,
+      format: "markdown",
+    });
+    const truncation = promptContext.truncated
+      ? { budgetTokens: promptContext.tokenBudget, droppedScopes: promptContext.droppedScopes, droppedBlocks: promptContext.droppedBlocks }
+      : undefined;
+    if (promptContext.blocks.length === 0) return { system, truncation };
     const section = promptContext.blocks
       .map((block) => `## ${block.label}\n\n${block.content}`)
       .join("\n\n");
-    return `${system}\n\n${section}`;
+    return { system: `${system}\n\n${section}`, truncation };
   }
 
   private async appendGenericRecall(system: string, request: ProjectionCompileRequest): Promise<string> {
@@ -211,13 +213,7 @@ export class AnimaProjectionCompiler implements ProjectionCompiler<RuntimeProjec
 
 function writeScopes(plan: ExecutionPlan | null, entries: CartridgeEntry[]): RuntimeProjection["writeScopes"] {
   if (!plan) return [...DEFAULT_WRITE_SCOPES];
-  const byName = new Map(entries.map((entry) => [entry.name, entry]));
-  const active = [plan.interactionPersona, plan.workingRole, plan.task]
-    .filter((block): block is NonNullable<typeof block> => Boolean(block))
-    .map((block) => byName.get(block.name)?.memory)
-    .filter((policy): policy is NonNullable<typeof policy> => Boolean(policy));
-  if (active.length === 0) return [...DEFAULT_WRITE_SCOPES];
-  return active[0].writeScopes.filter((scope) => active.slice(1).every((policy) => policy.writeScopes.includes(scope)));
+  return planWriteScopes(plan, entries);
 }
 
 function cartridgeVersions(plan: ExecutionPlan | null): Record<string, string> {
