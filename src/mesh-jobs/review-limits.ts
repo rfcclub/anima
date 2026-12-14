@@ -32,6 +32,8 @@ export interface ReviewClaimFacts {
   poolReviewer: boolean;
   /** Other open pull requests this reviewer holds a review on: the one being claimed never counts against itself. */
   otherOpenReviews: number;
+  /** Whether this reviewer already holds this very pull request: a re-review of it is never refused by the open cap. */
+  holdsTarget?: boolean;
   /** Other pool reviewers already on the claimed head: this reviewer never counts against itself. */
   otherReviewersOnHead: number;
   limits?: ReviewLimits;
@@ -51,7 +53,8 @@ export function reviewClaimRefusal(facts: ReviewClaimFacts): ReviewClaimRefusal 
   if (!facts.poolReviewer) return null;
   const limits = facts.limits ?? {};
   const open = limits.maxOpenReviewsPerReviewer;
-  if (open !== undefined && facts.otherOpenReviews >= open) {
+  // A re-review of a pull request the reviewer already holds adds no open pull request, so it is never refused here.
+  if (open !== undefined && facts.holdsTarget !== true && facts.otherOpenReviews >= open) {
     return {
       limit: "open-reviews",
       reason: `${facts.reviewer} already holds ${facts.otherOpenReviews} other open review(s); the pool limit is ${open}`,
@@ -79,6 +82,12 @@ export interface ReviewClaimCounts {
   otherOpenReviews: number;
   /** Pool reviewers already counted on the claimed head besides the reviewer making the claim. */
   otherReviewersOnHead: number;
+  /**
+   * Whether this reviewer already holds this very pull request (a review or a live claim on it). A re-review adds no
+   * open pull request, so the open-review cap never refuses it — not even a reviewer already above the cap, which is
+   * how a reviewer mid-cutover keeps re-reviewing what it already holds (rfcclub/anima#823 review).
+   */
+  holdsTarget?: boolean;
 }
 
 /**
@@ -175,7 +184,8 @@ export function reviewLoadGuard(input: {
         admit: (counts) => {
           refusal = reviewClaimRefusal({
             reviewer, poolReviewer: true,
-            otherOpenReviews: counts.otherOpenReviews, otherReviewersOnHead: counts.otherReviewersOnHead, limits,
+            otherOpenReviews: counts.otherOpenReviews, otherReviewersOnHead: counts.otherReviewersOnHead,
+            ...(counts.holdsTarget === true ? { holdsTarget: true } : {}), limits,
           });
           return refusal === null;
         },

@@ -2425,7 +2425,12 @@ export class WorkStore {
       const otherReviewersOnHead = (this.db.query(
         "SELECT COUNT(DISTINCT reviewer_mesh_id) AS n FROM review_claims WHERE repo = ? AND number = ? AND head = ? AND reviewer_mesh_id <> ?",
       ).get(repo, input.number, head, reviewer) as { n: number }).n;
-      if (!input.admit({ otherOpenReviews, otherReviewersOnHead })) return { kind: "refused" };
+      // Whether this reviewer already holds this very pull request: then this claim adds no open pull request, so no
+      // cap it is not adding to may refuse it — not even one the reviewer is already above (rfcclub/anima#823 review).
+      const holdsTarget = (this.db.query(
+        "SELECT EXISTS(SELECT 1 FROM review_claims WHERE reviewer_mesh_id = ? AND repo = ? AND number = ?) AS held",
+      ).get(reviewer, repo, input.number) as { held: number }).held === 1;
+      if (!input.admit({ otherOpenReviews, otherReviewersOnHead, holdsTarget })) return { kind: "refused" };
       const written = this.db.run(
         "INSERT OR IGNORE INTO review_claims (claim_id, reviewer_mesh_id, repo, number, head, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?)",
         [input.claimId, reviewer, repo, input.number, head, this.stamp(), this.stamp()],

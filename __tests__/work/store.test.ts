@@ -433,7 +433,7 @@ describe("review claims (rfcclub/anima#823)", () => {
       admit: (counts) => { seen = counts; return true; },
     });
     expect(admitted.kind).toBe("reserved");
-    expect(seen).toEqual({ otherOpenReviews: 0, otherReviewersOnHead: 0 });
+    expect(seen).toEqual({ otherOpenReviews: 0, otherReviewersOnHead: 0, holdsTarget: true });
     expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: "b".repeat(40) })).toBe(1);
   });
 
@@ -498,5 +498,25 @@ describe("review claims (rfcclub/anima#823)", () => {
     // Once the held pull request closes, B can take the slot: the count is read from the same committed rows.
     a.finishReviewClaims({ repo: "rfcclub/anima", number: 1 });
     expect(capped(b, "b1", 3).kind).toBe("reserved");
+  });
+
+  /**
+   * rfcclub/anima#823 review (cutover): a reviewer that already holds more pull requests than the cap — the case just
+   * after the caps are switched on — can still be handed the new head of one it holds, and still cannot take a sixth.
+   */
+  test("a reviewer already above the cap keeps re-reviewing what it holds and takes nothing new", () => {
+    const s = open();
+    for (const number of [1, 2, 3, 4, 5]) {
+      expect(reserved(s, { claimId: `held-${number}`, number })).toBe(true);
+    }
+    const capped = (claimId: string, number: number, head = HEAD) => s.reserveReviewClaim({
+      claimId, reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number, head,
+      admit: (counts) => counts.holdsTarget === true || counts.otherOpenReviews < 2,
+    });
+    // Five open pull requests are held and the cap is two: a sixth is refused...
+    expect(capped("sixth", 6).kind).toBe("refused");
+    // ...but the new head of one cleo already holds is admitted, and does not become a second review of it.
+    expect(capped("head-b-3", 3, "b".repeat(40)).kind).toBe("reserved");
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(5);
   });
 });
