@@ -255,10 +255,11 @@ export function reviewFeedback(
   github: WorkGitHub,
   config: RevisionConfig,
   store?: Pick<WorkStore, "listEvents">,
+  actors: Record<string, string> = authorActorsByAgent(config),
 ): (work: { workId?: string; author?: string; repo: string; prNumber: number | null; prHead: string | null }) => Promise<string> {
   return async (work) => {
     if (work.prNumber === null || !work.prHead) return "";
-    const authorActor = authorActorFor(authorActorsByAgent(config), work.author);
+    const authorActor = authorActorFor(actors, work.author);
     if (!authorActor) return ""; // the pinned author has no actor: nothing is known to be a reviewer's finding
     const reviewers = authorizedExtraReviewers(work, store);
     const reading = readReviews(await github.reviews(work.repo, work.prNumber), {

@@ -251,18 +251,14 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
           const { computeStaleClaimTimeoutMs, startWorkOrderScanner } = await import("../work/order-scanner");
           const { startWorkOrderBackops } = await import("../work/order-workspace");
           const { createProductionOrderWorker } = await import("../work/production");
-          const { authorActorsByAgent } = await import("../work/evidence");
+          const { laneAgents } = await import("../work/lane-agents");
           const { DEFAULT_CAPS } = await import("../work/config");
           const orderQueue = WorkOrderQueue.open();
-          const actors = authorActorsByAgent(work);
+          const lane = laneAgents(work);
           const actorToAgent: Record<string, string> = {};
-          for (const [agent, login] of Object.entries(actors)) {
+          for (const [agent, login] of Object.entries(lane.actors)) {
             actorToAgent[login.toLowerCase()] = agent;
           }
-          const knownAgents = new Set<string>([
-            work.author,
-            ...(work.extraAuthors ?? []).map((extra) => extra.agent),
-          ]);
           const workRootBase = process.env.ANIMA_WORK_ROOT ?? join(homedir(), ".anima", "work");
           const stopScan = startWorkOrderScanner({
             queue: orderQueue,
@@ -274,7 +270,8 @@ export function startMeshJobConsumer(options: StartMeshJobConsumerOptions): (() 
               ],
             }),
             repos: pipelineConfig.repos,
-            knownAgents,
+            knownAgents: new Set(lane.agents),
+            labelAgents: lane.authors,
             actorToAgent,
             staleClaimTimeoutMs: computeStaleClaimTimeoutMs(work.caps?.sessionWallMs ?? DEFAULT_CAPS.sessionWallMs),
             log,
