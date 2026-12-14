@@ -334,7 +334,7 @@ async function runOnce(
   }
 }
 
-const DEADLINE = Symbol.for("anima.eval.deadline") as unique symbol;
+const DEADLINE: unique symbol = Symbol.for("anima.eval.deadline");
 type Deadline = typeof DEADLINE;
 
 /** An interrupted run: reported, never counted as an activation or a pass. */
@@ -354,7 +354,10 @@ async function closeStream(iterator: AsyncIterator<ProviderChunk>): Promise<void
  * a fresh provider call; the eval stops when the run budget is spent.
  */
 export async function runSkillActivationEval(options: SkillEvalOptions): Promise<SkillEvalReport> {
-  const runsPerQuery = Math.max(1, options.runsPerQuery ?? 3);
+  const requestedRuns = options.runsPerQuery ?? 3;
+  // A fractional count (3.7) would run 4 times yet never satisfy runs === runsPerQuery:
+  // floor it, and fall back to the default for a non-finite value.
+  const runsPerQuery = Number.isFinite(requestedRuns) ? Math.max(1, Math.floor(requestedRuns)) : 3;
   const threshold = options.threshold ?? ACTIVATION_THRESHOLD;
   const timeoutMs = options.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
   // A deadline that is not a positive, finite number would disable the bound entirely.

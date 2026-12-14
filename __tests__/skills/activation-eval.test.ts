@@ -568,6 +568,51 @@ describe("skill activation eval runner", () => {
     expect(await snapshot(root)).toEqual(before);
   });
 
+  test("a fractional runsPerQuery is floored so the per-query pass check can hold", async () => {
+    // 3.7 unfloored runs 4 times but reports runs_per_query 3.7, so runs ===
+    // runsPerQuery never holds and every query fails its pass check.
+    const requests: ProviderRequest[] = [];
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [EVAL_SET[0]!],
+      provider: fakeProvider(requests),
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 3.7,
+    });
+
+    expect(report.runs_per_query).toBe(3);
+    expect(report.queries[0]).toMatchObject({ runs: 3, pass: true });
+  });
+
+  test("a non-finite runsPerQuery falls back to the default instead of running forever", async () => {
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [EVAL_SET[0]!],
+      provider: fakeProvider([]),
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: Number.POSITIVE_INFINITY,
+    });
+
+    expect(report.runs_per_query).toBe(3);
+    expect(report.queries[0]!.runs).toBe(3);
+  });
+
+  test("a sub-one runsPerQuery still runs once per query", async () => {
+    const report = await runSkillActivationEval({
+      skill: SKILL,
+      evalSet: [EVAL_SET[0]!],
+      provider: fakeProvider([]),
+      agent: "tester",
+      model: "model-a",
+      runsPerQuery: 0.5,
+    });
+
+    expect(report.runs_per_query).toBe(1);
+    expect(report.queries[0]).toMatchObject({ runs: 1, pass: true });
+  });
+
   test("a streamed provider error after the deadline aborts the run without crashing the eval", async () => {
     // The streamed path must treat a read error the same as a non-streamed rejection:
     // the run is unfinished and reported as timed out, never a measurement.
