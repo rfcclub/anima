@@ -4,6 +4,8 @@ import type {
 } from "../providers/interface";
 import { isAsyncGenerator } from "../utils/async-generator";
 import { executeTool, type ExecuteToolOptions } from "../tools/executor";
+import type { SkillSessionManager } from "../skills";
+import { ACTIVATE_SKILL_TOOL_NAME, executeActivateSkillTool } from "./skill-tool";
 
 export type TurnEvent =
   | { type: "text-delta"; content: string }
@@ -34,6 +36,7 @@ export interface TurnContext {
   memoryStore?: ExecuteToolOptions["memoryStore"];
   contextEngine?: ExecuteToolOptions["contextEngine"];
   webChatClient?: ExecuteToolOptions["webChatClient"];
+  skillSession?: SkillSessionManager;
   guard?: ProviderPermissionHandler;
   mcpManager?: {
     getTools(): ProviderTool[];
@@ -54,8 +57,10 @@ export class TurnRunner {
   async *run(context: TurnContext): AsyncGenerator<TurnEvent> {
     const messages = [...context.messages];
     const mcpToolNames = new Set(context.mcpManager?.getTools().map((tool) => tool.name) ?? []);
+    const activateSkillOffered = context.tools.some((tool) => tool.name === ACTIVATE_SKILL_TOOL_NAME);
     const emit = (event: TurnEvent): TurnEvent => { context.onEvent?.(event); return event; };
     const surface = context.surface;
+    const toolsDisabled = surface?.kind === "stream" && Boolean(surface.disableTools);
     const talk = surface?.kind === "talk";
     let lastResponse: ProviderResponse | undefined;
     try {
@@ -92,6 +97,12 @@ export class TurnRunner {
           if (context.signal?.aborted) break;
           yield emit({ type: "tool-call", call, iteration });
           if (context.signal?.aborted) break;
+          if (context.skillSession && !toolsDisabled && activateSkillOffered && call.name === ACTIVATE_SKILL_TOOL_NAME) {
+            const outcome = await executeActivateSkillTool(context.skillSession, call.arguments);
+            yield emit({ type: "tool-result", call, result: outcome.text, iteration, blocked: false });
+            messages.push({ role: "tool", tool_call_id: call.id, content: outcome.text });
+            continue;
+          }
           if (context.guard) {
             let input: Record<string, unknown> = {};
             try { input = JSON.parse(call.arguments); } catch {}
