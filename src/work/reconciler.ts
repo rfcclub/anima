@@ -1950,7 +1950,15 @@ export class Reconciler {
       return;
     }
     const key = replacementReviseKey(work.workId, work.prHead, terminal.jobId);
-    if (store.listOutbox(work.workId).some((entry) => entry.key === key)) return; // one replacement per head
+    const queued = store.listOutbox(work.workId).find((entry) => entry.key === key);
+    if (queued) {
+      // One replacement per head. A row still pending is that replacement, and so is a done one Mesh was actually
+      // handed. A done row with no dispatch behind it (an earlier silent early return, or a crash between the enqueue
+      // and its event) is not a job anyone waits for: it is re-queued once, and blocked if it fails again.
+      if (queued.status === "pending" || this.replacementDispatched(work.workId, key)) return;
+      if (!store.reopenOutbox(key)) this.blockCheckpointedRevision(work, terminal.jobId);
+      return;
+    }
     if (this.stalledRoundsSpent(work)) {
       this.blockCheckpointedRevision(work, terminal.jobId);
       return;
@@ -2010,6 +2018,12 @@ export class Reconciler {
     return !dispatched || dispatched.seq < recovery.seq;
   }
 
+  /** Whether Mesh was handed the replacement job of this outbox key, which is what makes its row done. */
+  private replacementDispatched(workId: string, key: string): boolean {
+    return this.deps.store.listEvents(workId).some((event) => event.kind === "revise-dispatched" &&
+      (event.detail as { outboxKey?: unknown } | null)?.outboxKey === key);
+  }
+
   /** The trusted-stop and clean-tree checks of `work retry-revise`, against the recorded head. */
   private replacementCheckpointHolds(work: WorkRecord): boolean {
     const { store, read } = this.deps;
@@ -2044,10 +2058,12 @@ export class Reconciler {
 
   /**
    * The newest revise job dispatched for the work's recorded head, when it can no longer run, or null while one can
-   * (queued, claimed or running) or when its state cannot be read. A job state that cannot be read changes nothing.
+   * (queued, claimed or running) or when its state cannot be read. A job state that cannot be read changes nothing —
+   * unless `strict` is set, where the caller must not end its operation on an unreadable job and the error is rethrown
+   * so the outbox retries it (rfcclub/anima#762 review).
    */
   private async terminalRevise(
-    work: WorkRecord, mesh: MeshEnqueuer, executingKey?: string,
+    work: WorkRecord, mesh: MeshEnqueuer, executingKey?: string, strict = false,
   ): Promise<{ jobId: string; replacement: boolean } | null> {
     const { store } = this.deps;
     if (!work.prHead) return null;
@@ -2071,7 +2087,8 @@ export class Reconciler {
     let job: MeshJobDetails;
     try {
       job = await mesh.getJob!(jobId);
-    } catch {
+    } catch (error) {
+      if (strict) throw new Error(`the failed revision job cannot be read (${errorText(error)})`);
       return null;
     }
     if (!this.reviseJobEnded(job, jobId, work, head)) return null;
@@ -2113,14 +2130,24 @@ export class Reconciler {
     const { store, github, mesh, config, read } = this.deps;
     const payload = entry.payload as { repo: string; number: number; head: string; failedJobId: string };
     const work = store.getWork(entry.workId);
-    if (!work || !mesh.getJob || !read) return;
-    // The work moved on (another head, another state, a merged or closed pull request) or the change request was
-    // answered: this replacement is no longer the operation anyone is waiting for, so it ends here.
+    if (!work) return;
+    // The operation ends only when the work really moved on or when nothing could ever dispatch it again; every read
+    // it cannot trust throws, so `runOutbox` retries the row instead of completing it (rfcclub/anima#762 review): a
+    // completed row would be the one replacement this head gets, and the work would wait for a job nobody queued.
     if (work.state !== "checkpointed" || work.repo !== payload.repo || work.prNumber !== payload.number ||
         work.prHead?.toLowerCase() !== payload.head.toLowerCase()) return;
+    if (!mesh.getJob || !read) {
+      // The Mesh read and the tree read this lane always has are gone: no replacement can be dispatched from here.
+      this.blockCheckpointedRevision(work, payload.failedJobId);
+      return;
+    }
     const authorActor = this.authorActorFor(work);
     const pinned = this.pinnedAuthorMeshId(work);
-    if (!authorActor || !pinned) return;
+    if (!authorActor || !pinned) {
+      // The author's actor or its pinned Mesh identity cannot be resolved, so no job could be handed over either.
+      this.blockCheckpointedRevision(work, payload.failedJobId);
+      return;
+    }
     const pr = await github.pullRequest(work.repo, payload.number);
     if (pr.merged || pr.state !== "open" || pr.headSha.toLowerCase() !== payload.head.toLowerCase()) return;
     const reviewerLogins = [...config.reviewers.map((reviewer) => reviewer.login), ...(config.externalReviewers ?? [])];
@@ -2128,7 +2155,8 @@ export class Reconciler {
       head: payload.head, authorActor, reviewerLogins,
     }).standingChanges;
     if (standing.length === 0) return;
-    const terminal = await this.terminalRevise(work, mesh, entry.key);
+    // `strict`: a job state that cannot be read is retried, never read as "this replacement is not needed".
+    const terminal = await this.terminalRevise(work, mesh, entry.key, true);
     if (!terminal || terminal.jobId !== payload.failedJobId) return;
     // A session of this work owns the tree: the operation is retried once it ends, never queued behind it.
     if (store.listSessions(work.workId).some((session) => session.endedAt === null)) {

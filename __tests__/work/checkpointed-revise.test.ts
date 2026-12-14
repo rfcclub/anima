@@ -70,6 +70,9 @@ class FakeMesh implements MeshEnqueuer {
   jobs = new Map<string, MeshJobDetails>();
   enqueued: Array<{ id: string; input: Record<string, any> }> = [];
   failGetJob = false;
+  /** Per-read fault injection: the read that returns true throws, as a momentarily unavailable Mesh does. */
+  failGetJobWhen: ((jobId: string, read: number) => boolean) | null = null;
+  jobReads = 0;
   async enqueue(input: Record<string, any>) {
     const existing = this.enqueued.find((job) => job.input.idempotencyKey === input.idempotencyKey);
     if (existing) return { id: existing.id };
@@ -84,7 +87,8 @@ class FakeMesh implements MeshEnqueuer {
   }
   async confirm() {}
   async getJob(jobId: string): Promise<MeshJobDetails> {
-    if (this.failGetJob) throw new Error("mesh down");
+    this.jobReads++;
+    if (this.failGetJob || this.failGetJobWhen?.(jobId, this.jobReads)) throw new Error("mesh down");
     const job = this.jobs.get(jobId);
     if (!job) throw new Error(`job ${jobId} is unavailable`);
     return job;
@@ -278,6 +282,79 @@ describe("a checkpointed work with an unchanged head and a standing change reque
     expect(blocked.state).toBe("blocked");
     expect(blocked.blockedReason).toContain(HEAD);
     expect(blocked.blockedReason).toContain(PRIOR_JOB);
+    expect(mesh.jobsOfType("revise")).toHaveLength(0);
+  });
+
+  // rfcclub/anima#762 review: a read the dispatch cannot trust must leave the row retryable. Completing it would
+  // spend the one replacement this head gets and leave the work waiting for a job nobody queued.
+  test("a transient Mesh read failure during the replacement dispatch is retried, not spent", async () => {
+    checkpointedWork();
+    const { mesh, reconciler } = make();
+    seedPriorJob(mesh);
+    // Read 1 is the reconcile's own check; read 2 is the dispatch, which therefore fails once.
+    mesh.failGetJobWhen = (_jobId, read) => read === 2;
+
+    await reconciler.tick();
+
+    expect(mesh.jobsOfType("revise")).toHaveLength(0);
+    expect(store.getWork(workId)!.state).toBe("checkpointed");
+    const replacementRow = store.listOutbox(workId).find((entry) => entry.key.startsWith("revise-replace:"));
+    expect(replacementRow?.status).toBe("pending");
+
+    // The read recovers: the same row spends its one attempt on the replacement.
+    mesh.failGetJobWhen = null;
+    clock += config.retryBackoffMs;
+    await reconciler.tick();
+
+    expect(mesh.jobsOfType("revise")).toHaveLength(1);
+    const dispatched = store.listEvents(workId).filter((event) => event.kind === "revise-dispatched");
+    expect(dispatched).toHaveLength(2);
+    expect((dispatched.at(-1)!.detail as { failedJobId: string }).failedJobId).toBe(PRIOR_JOB);
+  });
+
+  test("a replacement row that ended without dispatching a job is re-queued instead of stranding the work", async () => {
+    checkpointedWork();
+    const { mesh, reconciler } = make();
+    seedPriorJob(mesh);
+    // The row an earlier lane version completed on a silent early return: done, with no `revise-dispatched` for it.
+    const key = `revise-replace:${workId}@${HEAD}:${PRIOR_JOB}`;
+    store.enqueueOutbox({
+      key, workId, purpose: "revise",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD, failedJobId: PRIOR_JOB, replacement: true },
+    });
+    store.completeOutbox(key);
+
+    await reconciler.tick();
+
+    // The one replacement this head gets is spent by a job, not by a row: the row runs again in the same tick.
+    expect(mesh.jobsOfType("revise")).toHaveLength(1);
+    const dispatched = store.listEvents(workId).filter((event) => event.kind === "revise-dispatched");
+    expect(dispatched).toHaveLength(2);
+    expect((dispatched.at(-1)!.detail as { outboxKey: string }).outboxKey).toBe(key);
+    expect(store.getWork(workId)!.state).toBe("checkpointed");
+  });
+
+  test("a row that ends without a dispatch twice blocks the work instead of retrying for ever", async () => {
+    checkpointedWork();
+    const { mesh, reconciler } = make();
+    seedPriorJob(mesh);
+    const key = `revise-replace:${workId}@${HEAD}:${PRIOR_JOB}`;
+    store.enqueueOutbox({
+      key, workId, purpose: "revise",
+      payload: { repo: "rfcclub/anima", number: 12, head: HEAD, failedJobId: PRIOR_JOB, replacement: true },
+    });
+    // One re-queue is already spent: the row completed without a dispatch once and the re-queued run ended the same
+    // way. Nothing re-queues it a second time.
+    store.completeOutbox(key);
+    expect(store.reopenOutbox(key)).toBe(true);
+    store.completeOutbox(key);
+
+    await reconciler.tick();
+
+    const work = store.getWork(workId)!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain(HEAD);
+    expect(work.blockedReason).toContain(PRIOR_JOB);
     expect(mesh.jobsOfType("revise")).toHaveLength(0);
   });
 
