@@ -37,6 +37,51 @@ test("sessions a dead process left open are charged in full when the runtime is 
   store.close();
 });
 
+test.each([
+  { lane: "with the order lane active", skipLegacyRecovery: true, runs: false },
+  { lane: "without the order lane", skipLegacyRecovery: false, runs: true },
+])("$lane a queued revise job is handled accordingly (rfcclub/anima#983)", async ({ skipLegacyRecovery, runs }) => {
+  const { issueDigest12 } = await import("../../src/work/approval");
+  const head = "a".repeat(40);
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const root = mkdtempSync(join(tmpdir(), "work-order-gate-"));
+  const store = WorkStore.open(":memory:", { rootBase: root });
+  const w = store.createWork({ repo: "a/x", issue: 1, approvedDigest: issueDigest12("b"), config: loadWorkConfig({ author: "finn" }) }).work;
+  store.recordPullRequest(w.workId, { number: 12, head, url: "u" });
+  store.setState(w.workId, "revising");
+  store.appendEvent(w.workId, "revise-dispatched", { jobId: "job-1", head, number: 12 });
+  let ran = false;
+  const logs: string[] = [];
+  const pr = { headSha: head, state: "open", merged: false, title: "t", body: "Closes #1", author: "finn-gotako[bot]" };
+  const { handler } = buildWorkRuntime(config, {
+    ...fakes(store, logs),
+    skipLegacyRecovery,
+    executor: {
+      ready: () => ({ ok: true as const }),
+      runSession: async () => { ran = true; return { stopCause: "max_reached", iterations: 1, execMs: 1, cessation: "proven" }; },
+    },
+    github: { issue: async () => ({ title: "t", body: "b" }), pullRequest: async () => pr, diff: async () => "", reviews: async () => [] },
+    workGithub: {
+      findPullRequest: async () => null, pullRequest: async () => pr,
+      reviews: async () => [{ id: 1, state: "CHANGES_REQUESTED", commitId: head, authorLogin: "cleo-gotako[bot]", authorType: "Bot", url: "u", submittedAt: "t" }],
+    },
+  } as never);
+  const claim = { id: "claim", jobId: "job-1", worker: "finn-anima-1@mac", state: "active", leaseExpiresAt: Date.now() + 60_000, evidenceRef: null };
+  const job = {
+    id: "job-1", type: "revise", slots: 1, state: "queued", claims: [], eligible: ["finn-anima-1@mac"],
+    target: { repo: "a/x", kind: "pr", number: 12, headSha: head }, workRef: `${w.workId}.${w.approvedDigest.slice(0, 12)}`,
+    createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+  };
+  const outcome = await handler.run({ worker: "finn", claim, job, jobs: { heartbeat: async () => claim } } as never);
+  expect([ran, logs.filter((line) => line.startsWith("revision refused"))])
+    .toEqual([runs, runs ? [] : ["revision refused: review feedback changed"]]);
+  expect(outcome.kind).not.toBe("lease-lost");
+  store.close();
+  rmSync(root, { recursive: true, force: true });
+});
+
 test("a runtime from a config pins the author, and a missing evidence source is a refusal, not a pass", async () => {
   const store = WorkStore.open(":memory:", { rootBase: "/w" });
   const { reconciler } = buildWorkRuntime(config, fakes(store) as never);
@@ -260,4 +305,41 @@ test("the runtime hands the process's busy agents to the reconciler, so a review
   expect(free.job!.eligible[0]).toBe("cleo-anima-1@mac");
   expect(free.detail.chosen.find((c) => c.meshId === "cleo-anima-1@mac")).toMatchObject({ level: 1 });
   expect(free.detail.chosen.find((c) => c.meshId === "cleo-anima-1@mac")!.reserved).toBeUndefined();
+});
+
+test("the runtime hands the configured stall limit to the reconciler, which parks a silent revise job (#781)", async () => {
+  let clock = 1_700_000_000_000;
+  const store = WorkStore.open(":memory:", { rootBase: "/w", now: () => clock });
+  const head = "a".repeat(40);
+  const w = store.createWork({ repo: "a/x", issue: 5, approvedDigest: "d7d7d7d7d7d7", config: loadWorkConfig({ author: "finn" }) }).work;
+  store.recordPullRequest(w.workId, { number: 12, head, url: "u" });
+  // The form the reconciler leaves a work in when a standing change request has queued and dispatched its revise job.
+  const key = `revise:${w.workId}@${head}`;
+  store.enqueueOutbox({ key, workId: w.workId, purpose: "revise", payload: { repo: w.repo, number: 12, head, reviews: [1] } });
+  store.completeOutbox(key);
+  store.setState(w.workId, "revising");
+  store.appendEvent(w.workId, "revise-dispatched", { jobId: "job-silent", head, number: 12 });
+  clock += 90_000;
+  const pr = {
+    repo: w.repo, number: 12, url: "u", state: "open" as const, merged: false, headSha: head,
+    headRef: w.branch, baseRef: "master", body: "Closes #5", authorLogin: "finn-gotako[bot]", mergeable: true,
+  };
+  const deps = {
+    ...fakes(store),
+    workGithub: {
+      findPullRequest: async () => pr,
+      pullRequest: async () => pr,
+      // A standing change request whose revise job never came back.
+      reviews: async () => [{
+        id: 1, state: "CHANGES_REQUESTED", commitId: head, authorLogin: "cleo-gotako[bot]",
+        authorType: "Bot", url: "u", submittedAt: "2026-12-06T00:00:00Z", body: "please fix",
+      }],
+    },
+    now: () => clock,
+  } as never;
+  // Under the two-hour default this is still in progress; only a limit the config actually carries parks it.
+  const { reconciler } = buildWorkRuntime({ ...config, reviseStallMs: 60_000 }, deps);
+  await reconciler.tick();
+  expect(store.getWork(w.workId)!.state).toBe("blocked");
+  store.close();
 });

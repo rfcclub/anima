@@ -24,6 +24,7 @@ import { fireDailyIfDue, fireWeeklyIfDue } from "./continuity/wall-clock-schedul
 import { CrossingManager } from "./continuity/crossing";
 import { AnimaEntityStore } from "./memory/anima-entity-store";
 import { createAgentMemoryStore } from "./memory";
+import { retainBankFor } from "./memory/hindsight-retain";
 import type { AgentMemoryStore } from "./memory/contract";
 import { TrustSystem } from "./evaluation/trust-system";
 import { TRUST_DOMAINS, type TrustDomain } from "./evaluation/trust-system";
@@ -33,10 +34,11 @@ import type { LegioDescriptor, LegioType } from "./agora/types";
 import { SessionStore } from "./memory/session-store";
 import { acquireSharedWriterLock, type SharedWriterLock } from "./conversation/writer-lock";
 import { detectReboot } from "./session/boot-id";
-import { buildSessionEndHandler, lightNapFromTurns } from "./session/cross-session-memory";
+import { buildSessionEndHandler, lightNapFromTurns, type SessionEndResult } from "./session/cross-session-memory";
 import { MemoryHealthRegistry } from "./memory/health-registry";
 import type { ReflectionScheduler } from "./continuity/reflection-engine";
 import { PULSE_ANIMA_HEALTH_FIELD, pulseAnimaHealthField } from "./continuity/pulse-readiness";
+import { startSharedKnowledgeRefreshJob } from "./shared-knowledge/composition";
 
 let reflectionScheduler: ReflectionScheduler | null = null;
 /** Set true only when `ReflectionScheduler.start()` installed the Pulse
@@ -259,6 +261,22 @@ async function resolveAgentMemoryStore(roomDir: string): Promise<AgentMemoryStor
   if (!existsSync(configPath)) return undefined;
   const config = loadRoomConfig(readFileSync(configPath, "utf-8"));
   return createAgentMemoryStore(config, roomDir);
+}
+
+/**
+ * The bank this agent's room consented to retain reflections to, read per agent (#664): the exact
+ * `anima-<agent>` bank, and only when `memory.hindsightRetain: true` opts in. An agent name comes
+ * from the room directory, so it is derived here rather than trusted from the config.
+ */
+async function resolveAgentHindsightBank(roomDir: string): Promise<string | undefined> {
+  const configPath = join(roomDir, "config.yaml");
+  if (!existsSync(configPath)) return undefined;
+  try {
+    const agent = roomDir.replace(/\/+$/, "").split("/").pop() ?? "";
+    return retainBankFor(agent, loadRoomConfig(readFileSync(configPath, "utf-8")).memory);
+  } catch {
+    return undefined;
+  }
 }
 
 async function createProviderForType(type: ProviderType): Promise<Provider> {
@@ -707,6 +725,9 @@ async function dispatchRequest(req: Request): Promise<Response> {
       if (!reflectionScheduler) {
         return json({ error: "reflection scheduler not initialized" }, 500);
       }
+      if (!reflectionScheduler.castleDecisionsEnabled()) {
+        return json({ error: "castle decisions are off (set ANIMA_CASTLE_DECISIONS=on to turn them on)" }, 409);
+      }
       const ok = reflectionScheduler.knock(agent, intent);
       if (!ok) {
         return json({ error: `agent not registered: ${agent}` }, 404);
@@ -860,7 +881,7 @@ function createDefaultAgoraClient(): AgoraClient {
 
 // Set where the session-end handler is built (a different function than the DeepDream cron);
 // the cron reads it when it fires.
-let postDreamSessionEnd: ((sessionId: string, agentName: string, sourceStore?: SessionStore) => Promise<void>) | undefined;
+let postDreamSessionEnd: ((sessionId: string, agentName: string, sourceStore?: SessionStore) => Promise<SessionEndResult | void>) | undefined;
 
 export async function startServer(gateway?: TelegramGateway, agoraClient?: AgoraClient): Promise<ReturnType<typeof Bun.serve>> {
   if (gateway) telegramGateway = gateway;
@@ -951,6 +972,9 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
         roomsDir: roomsDir(),
         resolveProvider: resolveDreamProvider,
         resolveMemoryStore: resolveAgentMemoryStore,
+        // A reflection lands in the agent's own Hindsight bank only when her room opted in (#664).
+        resolveHindsightBank: resolveAgentHindsightBank,
+        hindsight: { log: (level, msg, fields) => log(level, msg, fields) },
         prompt: LUCID_DREAM_SWEEP_PROMPT,
       });
       log("info", "lucid dream sweep completed", {});
@@ -958,6 +982,26 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
       log("error", "lucid dream sweep cron failed", { error: String(err) });
     }
   }, 5 * 60 * 1000);
+
+  // Shared knowledge: the index is refreshed on its own interval, never by a
+  // request. The first tick is immediate, so a fresh install bootstraps the
+  // index without waiting a period; a query or a prompt only ever reads it.
+  let sharedKnowledgeJob: { stop(): void } | undefined;
+  try {
+    sharedKnowledgeJob = startSharedKnowledgeRefreshJob({
+      onResult: (result) => log("info", "shared knowledge index refreshed", {
+        indexed: result.indexed,
+        updated: result.updated,
+        removed: result.removed,
+        unchanged: result.unchanged,
+      }),
+    });
+    process.once("SIGTERM", () => sharedKnowledgeJob?.stop());
+    process.once("SIGINT", () => sharedKnowledgeJob?.stop());
+  } catch (err) {
+    // A host with no shared directory (or no writable index) keeps serving.
+    log("warn", "shared knowledge refresh job not started", { error: String(err) });
+  }
 
   // Reflection Engine: start autonomous tick loops for enabled agents
   reflectionScheduler = null;
@@ -967,9 +1011,22 @@ export async function startServer(gateway?: TelegramGateway, agoraClient?: Agora
     const { AgentSession } = await import("./agents/session");
     const reflectionAgents = await loadReflectionAgents(roomsDir());
     const activationLayer = getOrCreateActivationLayer({ activationMode, roomsDir: roomsDir(), log }) ?? undefined;
+    // Daily budget caps (anima #30): read once at start; no `dailyUsd` anywhere means no guard.
+    const { createBudgetGuard } = await import("./cost/budget");
+    const budgetChatId = Bun.env.ANIMA_BUDGET_NOTIFY_CHAT_ID;
+    const budget = await createBudgetGuard({
+      roomsDir: roomsDir(),
+      log: (level, msg, fields) => log(level, msg, fields ?? {}),
+      notify: telegramGateway && budgetChatId
+        ? async (text) => { await telegramGateway?.sendMessage(budgetChatId, text); }
+        : undefined,
+    });
+    if (budget) log("info", "budget guard enabled", {});
     reflectionScheduler = new ReflectionScheduler();
     reflectionScheduler.start(reflectionAgents, AgentSession, roomsDir(), {
-      activationMode, activationLayer,
+      activationMode, activationLayer, budget,
+      // Periodic Castle turns are off unless asked for: what they produced did not justify the model calls.
+      castleDecisions: Bun.env.ANIMA_CASTLE_DECISIONS === "on",
       sendMessage: (fromAgent, targetAgent, content) => reflectionSend?.(fromAgent, targetAgent, content) ?? Promise.resolve(),
     });
     // start() installs the pulse-anima dispatcher and its interval timer
@@ -1019,19 +1076,28 @@ if (import.meta.main) {
     const activationMode = processActivationMode();
     if (isReboot) log("info", "system reboot detected", { bootId: currentBootId });
 
-    // Build session-end handler for cross-session memory persistence
-    const sessionEndHandler = async (sessionId: string, agentName: string, sourceStore?: SessionStore): Promise<void> => {
+    // Build session-end handler for cross-session memory persistence.
+    // Returns the end handler's outcome so a caller that decides whether to end the session (the
+    // idle reset) can keep it open when the summary is not durable yet (#631 review). A thrown
+    // summary write reaches the caller too, for the same reason. Callers that end the session
+    // regardless — `/new`, an agent switch, the channel gateways — use `voidSessionEndHandler`,
+    // which logs a failure and swallows it exactly as before.
+    const sessionEndHandler = async (sessionId: string, agentName: string, sourceStore?: SessionStore): Promise<SessionEndResult | undefined> => {
+      const memoryStore = MemoryHealthRegistry.getInstance().get(agentName);
+      if (!memoryStore) {
+        log("info", "onEnd: no memory store for agent", { agent: agentName });
+        return undefined;
+      }
+      const roomDir = join(roomsDir(), agentName);
+      const provider = await resolveAgentProvider(roomDir);
+      const handler = buildSessionEndHandler(memoryStore, provider, sourceStore ?? resolveSessionStore(sessionId, [sessionStore, getTownSessionStore()]) ?? sessionStore, undefined, roomDir);
+      return await handler(sessionId, agentName);
+    };
+    const voidSessionEndHandler = async (sessionId: string, agentName: string, sourceStore?: SessionStore): Promise<void> => {
       try {
-        const memoryStore = MemoryHealthRegistry.getInstance().get(agentName);
-        if (!memoryStore) {
-          log("info", "onEnd: no memory store for agent", { agent: agentName });
-          return;
-        }
-        const roomDir = join(roomsDir(), agentName);
-        const provider = await resolveAgentProvider(roomDir);
-        const handler = buildSessionEndHandler(memoryStore, provider, sourceStore ?? resolveSessionStore(sessionId, [sessionStore, getTownSessionStore()]) ?? sessionStore, undefined, roomDir);
-        await handler(sessionId, agentName);
+        await sessionEndHandler(sessionId, agentName, sourceStore);
       } catch (err) {
+        // A caller that ends the session regardless has no way to retry the summary; log it.
         log("error", "onEnd handler failed", { agent: agentName, error: String(err) });
       }
     };
@@ -1081,7 +1147,10 @@ if (import.meta.main) {
       try {
         if (!(await fireDailyIfDue(townSendHomeMarkerPath, 22))) return;
         const { agents: colonyAgents } = await loadColonyData();
-        const sent = closeOpenSessions({
+        // The end handler's outcome decides whether the session may end: passing a swallowing
+        // wrapper here would let the reset close a session whose summary never became durable
+        // (#631 review), so hand it the real handler and await the result.
+        const sent = await closeOpenSessions({
           store: getTownSessionStore(),
           agents: colonyAgents.map((a) => a.name),
           channel: "ui",
@@ -1089,6 +1158,9 @@ if (import.meta.main) {
         });
         for (const f of sent.failed) {
           log("error", "town send-agents-home failed for agent", { agent: f.agent, error: f.error });
+        }
+        if (sent.keptOpen.length > 0) {
+          log("error", "send-agents-home kept sessions open: unfinished summary or a turn landed mid-summary", { agents: sent.keptOpen });
         }
         if (sent.endHandlerMissing) log("error", "send-agents-home closed sessions without an end handler (no summary written)", {});
         log("info", "town/castle send-agents-home completed", { closed: sent.closed.length });
@@ -1099,7 +1171,7 @@ if (import.meta.main) {
 
     const threadDbPath = join(process.env.ANIMA_STATE_DIR ?? join(process.cwd(), "state"), "threads.db");
     const threadStore = new PersistentThreadStore(new Database(threadDbPath));
-    const gateway = createGatewayFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: sessionEndHandler });
+    const gateway = createGatewayFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: voidSessionEndHandler });
     const mainServer = startServer(gateway ?? undefined);
 
     if (gateway) {
@@ -1108,7 +1180,7 @@ if (import.meta.main) {
     }
 
     // Start per-agent gateways (ANIMA_TELEGRAM_BOT_TOKEN_<AGENT> env vars)
-    const agentGateways = createMultiAgentGatewaysFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: sessionEndHandler });
+    const agentGateways = createMultiAgentGatewaysFromEnv({ log, sessionStore, threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore, onEnd: voidSessionEndHandler });
     for (const agentGateway of agentGateways) {
       await agentGateway.start();
     }
@@ -1154,7 +1226,7 @@ if (import.meta.main) {
             roomsDir: roomsDir(),
             sessionStore,
             threadStore: threadStore as unknown as import("./memory/thread-store").ThreadStore,
-            onEnd: sessionEndHandler,
+            onEnd: voidSessionEndHandler,
           }));
         }
         const meshActivation = activationMode === "gate" || activationMode === "enforce"
@@ -1316,7 +1388,7 @@ if (import.meta.main) {
     // file exists; each worker works as its agent's mesh ID (rfcclub/anima#103). Never throws.
     const { startMeshJobConsumer } = await import("./mesh-jobs/start");
     const { defaultMeshJobsConfigPath } = await import("./mesh-jobs/config");
-    startMeshJobConsumer({ configPath: defaultMeshJobsConfigPath(), presence: meshJobsPresence, log });
+    startMeshJobConsumer({ configPath: defaultMeshJobsConfigPath(), presence: meshJobsPresence, roomsDir: roomsDir(), log });
   } catch (error) {
     log("error", "server failed to start", {
       stack: error instanceof Error ? error.stack : undefined,

@@ -12,6 +12,9 @@ export const HIGH_PRIORITY = 100;
 /** Mesh job priority of a new work (rfcclub/anima#654): the lowest, so anything already begun is claimed first. */
 export const START_WORK_PRIORITY = -10;
 
+/** A reviewer's own change request comes back before any new pull request, labelled or not. */
+export const REVIEW_CR_PRIORITY = 200;
+
 /**
  * Mesh job priority of a pinned revise job row created by the updated producer: strictly above HIGH_PRIORITY so a
  * backlog of high-priority start-work issues does not delay an author's open pull request revision on the gateway queue.

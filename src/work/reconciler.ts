@@ -8,6 +8,7 @@
  * review job per head and one revise job per head.
  */
 
+import { existsSync } from "node:fs";
 import { HIGH_PINNED_REVISE_PRIORITY, HIGH_PRIORITY, PINNED_REVISE_PRIORITY, hasHighPriority } from "./priority";
 import { baseForRepo } from "./config";
 import { DEFAULT_REREVIEW_FIRST_DEADLINE_MS, DEFAULT_REREVIEW_SECOND_DEADLINE_MS, buildExhaustedNotice, buildOfferNotice, isNotifiablePullRequest, notifyStandingReviewers, pickResendReviewer, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "./rereview";
@@ -16,8 +17,9 @@ import { chooseReviewers, type ReviewerAssignment, type ReviewerChoice } from ".
 import type { MeshJobDetails } from "../mesh-jobs/client";
 import type { Evidence } from "./consumer";
 import type { PullRequestInfo, ReviewInfo, ReviewReading } from "./evidence";
+import type { IssueClaimPort } from "./issue-claims";
 import { checkRecoveryCheckpoint } from "./recover";
-import { LEGACY_ALLOWANCE_BLOCK_REASON, LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, type OutboxEntry, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
+import { DEFAULT_REVISE_STALL_MS, LEGACY_ALLOWANCE_BLOCK_REASON, LIMIT_BLOCK_REASON, NO_PROGRESS_BLOCK_REASON, REVISE_STALLED_REASON, latestReviseProgressMs, type OutboxEntry, type SessionRecord, type StopRecord, type WorkRecord, type WorkStore } from "./store";
 import type { TreeRead } from "./stops";
 import { acquireWorkLock } from "./supervisor";
 
@@ -70,7 +72,14 @@ export interface ReconcilerConfig {
    * pinned to. A pinned author missing from the map fails closed.
    */
   authorActorByAgent: Record<string, string>;
-  reviewers: Array<{ agent: string; meshId: string; login: string }>;
+  reviewers: Array<{ agent: string; meshId: string; login: string; pool?: boolean }>;
+  /**
+   * How many open pull requests one pool reviewer may hold at a time (rfcclub/anima#823); absent means no cap.
+   * Counted from the work store and the review job rows, never from an extra GitHub call.
+   */
+  reviewerLoadCap?: number;
+  /** How many pool reviewers may work one pull request head (rfcclub/anima#823); absent means no cap. */
+  reviewersPerPullRequestCap?: number;
   /** The mesh ID told once when a review job stayed unclaimed past both deadlines; unset means log it instead. */
   ownerMeshId?: string;
   /** How long a lane review job may sit unclaimed before one other reviewer is offered it. */
@@ -86,6 +95,8 @@ export interface ReconcilerConfig {
    * waived.
    */
   staleChangeRequestMs?: number;
+  /** How long a revising work may go without job progress before it is parked as stalled (default 2 hours). */
+  reviseStallMs?: number;
   retryBackoffMs: number;
 }
 
@@ -99,6 +110,11 @@ export interface ReconcilerDeps {
   config: ReconcilerConfig;
   /** Read-only git on a work tree, for the checkpoint check before a blocked work is re-armed. Absent fails closed. */
   read?: TreeRead;
+  /**
+   * True when the work-order lane is active: its resolve-review orders answer change requests, so this loop sends no
+   * revise round of its own. A pull request has one writer (rfcclub/anima#983).
+   */
+  orderLaneRevises?: boolean;
   now?: () => number;
   /** Mesh IDs the system records as busy right now (active claims, open sessions). Never self-reported; absent means nobody is busy. */
   busyReviewers?: () => Iterable<string> | Promise<Iterable<string>>;
@@ -121,6 +137,8 @@ export interface ReconcilerDeps {
    * so an inbox that was not registered yet when the runtime was built is used once it is (rfcclub/anima#734 review).
    */
   ownerMeshId?: string | (() => string | null | undefined);
+  /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); absent skips claim label removal. */
+  issueClaims?: IssueClaimPort;
 }
 
 const DAY_MS = 24 * 3_600_000;
@@ -250,6 +268,12 @@ export class Reconciler {
         } catch (error) {
           this.log("error", "work observation failed", { workId: work.workId, error: errorText(error) });
         }
+      } else if (work.state === "running" && work.prNumber !== null && work.prHead !== null) {
+        try {
+          await this.parkAbandonedRunningRevision(work);
+        } catch (error) {
+          this.log("error", "abandoned revision check failed", { workId: work.workId, error: errorText(error) });
+        }
       }
     }
     await this.runOutbox();
@@ -347,6 +371,7 @@ export class Reconciler {
     if (isNotifiablePullRequest(pr)) await this.notifyHeadChange(work, pr, loadReviews);
     if (work.prHead && pr.headSha.toLowerCase() !== work.prHead.toLowerCase()) return;
     if (work.state === "blocked") {
+      if (work.blockedReason === REVISE_STALLED_REASON) await this.recordLateStalledReport(work);
       await this.rearmBlocked(work, pr);
       return;
     }
@@ -370,6 +395,9 @@ export class Reconciler {
     await this.deliverNotices();
     const { ignored, live, due } = this.waivable(work.workId, pr.headSha, allStanding);
     if (live.length > 0) {
+      // The request still blocks the merge; the order lane answers it. Nothing here may block the work over a round
+      // this loop sent earlier.
+      if (this.deps.orderLaneRevises) return;
       const key = `revise:${work.workId}@${pr.headSha}`;
       const inserted = store.enqueueOutbox({
         key, workId: work.workId, purpose: "revise",
@@ -389,6 +417,8 @@ export class Reconciler {
         });
       } else if (work.state === "revising") {
         await this.settleUnrunnableRevision(work, pr, "blocked");
+        const afterSettle = store.getWork(work.workId);
+        if (afterSettle?.state === "revising") this.parkIfStalled(afterSettle, pr);
       }
       return;
     }
@@ -409,7 +439,12 @@ export class Reconciler {
       return;
     }
     if (work.state === "revising" && allStanding.length === 0) {
-      await this.settleUnrunnableRevision(work, pr, "in-review");
+      if (this.deps.orderLaneRevises) store.setState(work.workId, "in-review");
+      else {
+        await this.settleUnrunnableRevision(work, pr, "in-review");
+        const afterSettle = store.getWork(work.workId);
+        if (afterSettle?.state === "revising") this.parkIfStalled(afterSettle, pr);
+      }
     }
     // Never merge while a revise job for this work is still waiting to be enqueued: the author may be about to work.
     // Only a revise for this very head counts: one left pending for an older head is history, and the change request
@@ -503,6 +538,105 @@ export class Reconciler {
       eventSeq: events.at(-1)?.seq ?? 0, outboxSnapshot: JSON.stringify(outbox), jobIds: jobs.map((job) => job.id), next,
     });
     if (changed) this.log("info", "unrunnable revision priority released", { workId: work.workId, number: pr.number, next });
+  }
+
+  /** Parks a revising work that has had no job progress event for at least reviseStallMs (rfcclub/anima#781). */
+  private parkIfStalled(work: WorkRecord, pr: PullRequestInfo): void {
+    const { store, config } = this.deps;
+    const limitMs = config.reviseStallMs ?? DEFAULT_REVISE_STALL_MS;
+    const events = store.listEvents(work.workId);
+    const progress = latestReviseProgressMs(events, pr.headSha);
+    const lastAt = progress ? progress.lastProgressAt : (Date.parse(work.updatedAt) || 0);
+    const elapsedMs = this.now() - lastAt;
+    if (!Number.isFinite(elapsedMs) || elapsedMs < limitMs) return;
+    const parked = store.parkStalledRevision({
+      workId: work.workId, author: work.author, generation: work.generation, head: pr.headSha,
+      jobId: progress?.jobId ?? null, elapsedMs, eventSeq: events.at(-1)?.seq ?? 0,
+    });
+    if (parked) {
+      this.log("info", "revise job stalled; work parked", {
+        workId: work.workId, number: pr.number, head: pr.headSha, jobId: progress?.jobId ?? null, elapsedMs,
+      });
+    }
+  }
+
+  /**
+   * Parks a running revision only after proving cessation (local work lock free) and Mesh lease loss past reviseStallMs.
+   * Live or uncertain executions remain protected in running state (rfcclub/anima#781).
+   */
+  private async parkAbandonedRunningRevision(work: WorkRecord): Promise<void> {
+    const { store, mesh, config } = this.deps;
+    if (!mesh.getJob || !work.prHead) return;
+    const open = store.listSessions(work.workId).filter((session) => session.endedAt === null);
+    if (open.length !== 1) return;
+    const session = open[0]!;
+    const limitMs = config.reviseStallMs ?? DEFAULT_REVISE_STALL_MS;
+    const events = store.listEvents(work.workId);
+    const progress = latestReviseProgressMs(events, work.prHead);
+    const lastAt = Math.max(Date.parse(session.startedAt) || 0, progress?.lastProgressAt ?? 0);
+    const elapsedMs = this.now() - lastAt;
+    if (!Number.isFinite(elapsedMs) || elapsedMs < limitMs) return;
+    if (!existsSync(work.root)) return;
+    const lock = acquireWorkLock(work.root);
+    if (!lock) return;
+    try {
+      const eventSeq = events.at(-1)?.seq ?? 0;
+      let job: MeshJobDetails;
+      try {
+        job = await mesh.getJob(session.jobId);
+      } catch {
+        return;
+      }
+      if (job.id !== session.jobId || job.type !== "revise" || !Array.isArray(job.claims) ||
+          job.target?.kind !== "pr" || job.target.repo?.toLowerCase() !== work.repo.toLowerCase() ||
+          job.target.number !== work.prNumber || job.target.headSha?.toLowerCase() !== work.prHead.toLowerCase()) return;
+      if (job.claims.some((claim) => claim.state === "active")) return;
+      const claimEnded = job.state === "expired" || job.state === "completed" || job.state === "reported" ||
+        job.claims.some((claim) => claim.id === session.claimId && ["lost", "failed", "released", "reported"].includes(claim.state));
+      if (!claimEnded) return;
+      const parked = store.parkAbandonedRunningRevision({
+        workId: work.workId, author: work.author, generation: work.generation, head: work.prHead,
+        sessionId: session.sessionId, jobId: session.jobId, elapsedMs, eventSeq,
+      });
+      if (parked) {
+        this.log("info", "abandoned running revision parked", {
+          workId: work.workId, number: work.prNumber, head: work.prHead,
+          sessionId: session.sessionId, jobId: session.jobId, elapsedMs,
+        });
+      }
+    } finally {
+      lock.release();
+    }
+  }
+
+  /** Records a late Mesh report for a stalled-parked revise job without reviving the work (rfcclub/anima#781). */
+  private async recordLateStalledReport(work: WorkRecord): Promise<void> {
+    const { store, mesh } = this.deps;
+    if (!mesh.getJob) return;
+    const events = store.listEvents(work.workId);
+    const stalled = events.filter((event) => event.kind === "revise-stalled").at(-1);
+    const detail = stalled?.detail as { jobId?: unknown; head?: unknown } | undefined;
+    const jobId = typeof detail?.jobId === "string" && detail.jobId ? detail.jobId : null;
+    if (!stalled || !jobId) return;
+    if (events.some((event) => {
+      if (event.kind !== "revise-late-report" || event.seq <= stalled.seq) return false;
+      const late = event.detail as { jobId?: unknown; jobState?: unknown } | null;
+      return late?.jobId === jobId && late?.jobState !== "late-claim";
+    })) return;
+    let job: MeshJobDetails;
+    try {
+      job = await mesh.getJob(jobId);
+    } catch {
+      return;
+    }
+    if (job.id !== jobId || job.type !== "revise") return;
+    const reported = job.state === "reported" || job.state === "completed" ||
+      (Array.isArray(job.claims) && job.claims.some((claim) => claim.state === "reported"));
+    if (!reported) return;
+    const parkedHead = typeof detail?.head === "string" ? detail.head : "";
+    if (!parkedHead) return;
+    if (typeof job.target?.headSha === "string" && job.target.headSha.toLowerCase() !== parkedHead.toLowerCase()) return;
+    store.recordLateReviseReport({ workId: work.workId, generation: work.generation, jobId, head: parkedHead, jobState: job.state });
   }
 
   /** Whether the revise job dispatched for this work and head is still live (queued, claimed or running). */
@@ -740,7 +874,7 @@ export class Reconciler {
    * pull request leaves the work blocked; the same block is written once, not on every tick.
    */
   private async settle(work: WorkRecord, pr: PullRequestInfo, eventSeq: number): Promise<void> {
-    const { store, github, config } = this.deps;
+    const { store, github, config, issueClaims } = this.deps;
     const reviews = pr.merged ? await github.reviews(work.repo, work.prNumber!) : [];
     const authorActor = this.requireAuthorActor(work);
     const reviewerLogins = config.reviewers.map((r) => r.login);
@@ -760,11 +894,22 @@ export class Reconciler {
     const decision = pr.merged && laneBlocked && decided.kind === "blocked"
       ? { kind: "accepted" as const, approvals: [] }
       : decided;
+    const alreadySameBlock = decision.kind === "blocked" && work.state === "blocked" && work.blockedReason === decision.reason;
+    let settled = false;
     if (decision.kind === "blocked") {
-      store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha }, decision });
+      settled = store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha }, decision });
     } else if (decision.kind === "accepted") {
-      store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha },
+      settled = store.settleObservedWork({ expected: work, eventSeq, pr: { number: pr.number, head: pr.headSha },
         decision: { kind: "accepted", approvals: decision.approvals.map((r) => r.id) } });
+    }
+    if (settled && !alreadySameBlock && issueClaims) {
+      try {
+        await issueClaims.releaseIssueClaim({ repo: work.repo, issue: work.issue, author: work.author });
+      } catch (error) {
+        this.log("error", "could not release issue claim after settling pull request", {
+          workId: work.workId, repo: work.repo, issue: work.issue, author: work.author, error: errorText(error),
+        });
+      }
     }
   }
 
@@ -807,6 +952,7 @@ export class Reconciler {
       await this.liftLimitBlock(work, pr);
       return;
     }
+    if (this.deps.orderLaneRevises) return;
     // The tree check reads Git; the lock keeps a supervisor from starting on the same work meanwhile. Absent lock or
     // read: nothing is proven, so nothing is re-armed.
     let lock: ReturnType<typeof acquireWorkLock>;
@@ -824,15 +970,8 @@ export class Reconciler {
           current.prHead?.toLowerCase() !== pr.headSha.toLowerCase()) return;
       const checkpoint = checkRecoveryCheckpoint({ store, read }, current, null);
       if (!checkpoint.ok) {
-        // The same refusal on the same head is final until the tree or the head moves: report it once, not every poll.
-        const lastRefusal = store.listEvents(work.workId).filter((event) => event.kind === "re-arm-refused").at(-1)?.detail as
-          { head?: unknown, reason?: unknown } | undefined;
-        if (lastRefusal?.head !== pr.headSha || lastRefusal?.reason !== checkpoint.reason) {
-          this.log("info", "blocked work not re-armed: its tree fails the recovery checks", {
-            workId: work.workId, reason: checkpoint.reason,
-          });
-          store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
-        }
+        this.recordRearmRefusal(work.workId, pr.headSha, checkpoint.reason,
+          "blocked work not re-armed: its tree fails the recovery checks");
         return;
       }
       const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
@@ -895,10 +1034,8 @@ export class Reconciler {
           current.blockedReason !== work.blockedReason || current.prHead?.toLowerCase() !== pr.headSha.toLowerCase()) return;
       const checkpoint = checkRecoveryCheckpoint({ store, read }, current, null);
       if (!checkpoint.ok) {
-        this.log("info", "limit block not lifted: its tree fails the recovery checks", {
-          workId: work.workId, reason: checkpoint.reason,
-        });
-        store.appendEvent(work.workId, "re-arm-refused", { head: pr.headSha, reason: checkpoint.reason });
+        this.recordRearmRefusal(work.workId, pr.headSha, checkpoint.reason,
+          "limit block not lifted: its tree fails the recovery checks");
         return;
       }
       const eventSeq = store.listEvents(work.workId).at(-1)?.seq ?? 0;
@@ -909,6 +1046,21 @@ export class Reconciler {
     } finally {
       lock.release();
     }
+  }
+
+  /**
+   * Records that a re-arm or a limit-block lift was refused by the recovery checks, once per head and reason
+   * (rfcclub/anima#800). A refusal is final until someone cleans the tree or the pull request head moves, so the
+   * same triple carries no new information: appending it every poll grows the database without bound and hides real
+   * events in `work_events`. A new head or a new reason is new information and is recorded, with its log line.
+   */
+  private recordRearmRefusal(workId: string, head: string, reason: string, message: string): void {
+    const { store } = this.deps;
+    const lastRefusal = store.listEvents(workId).filter((event) => event.kind === "re-arm-refused").at(-1)?.detail as
+      { head?: unknown, reason?: unknown } | undefined;
+    if (lastRefusal?.head === head && lastRefusal?.reason === reason) return;
+    this.log("info", message, { workId, reason });
+    store.appendEvent(workId, "re-arm-refused", { head, reason });
   }
 
   private pinnedRearmSession(): PinnedMesh {
@@ -1084,7 +1236,7 @@ export class Reconciler {
       return;
     }
     const payload = entry.payload as {
-      repo: string; number: number; head: string; failedJobId?: string; reviewers?: string[]; rearm?: RearmBinding;
+      repo: string; number: number; head: string; failedJobId?: string; recoverySeq?: number; reviewers?: string[]; rearm?: RearmBinding;
       assignment?: ReviewerAssignment[]; skipped?: ReviewerAssignment[];
       /** A replacement job (an earlier eligible reviewer's claim died): who to leave out, and why. */
       exclude?: string[]; excludeReasons?: Record<string, string>;
@@ -1105,6 +1257,13 @@ export class Reconciler {
       const choice: ReviewerChoice = persisted.length > 0
         ? { chosen: persisted, skipped: payload.skipped ?? [] }
         : await this.chooseReviewers(work, payload, payload.exclude ?? [], payload.excludeReasons ?? {});
+      // One line per reviewer a load cap refused, naming the limit that applied (#823): the job stays pending and
+      // is retried on the next slide, so a refusal is never silent and never drops the review.
+      for (const refused of choice.skipped.filter((entry) => entry.reason.startsWith("limit:"))) {
+        this.log("info", "review claim refused by a load limit", {
+          workId: work.workId, number: payload.number, head: payload.head, reviewer: refused.meshId, limit: refused.reason,
+        });
+      }
       const chosen = choice.chosen.map((assignment) => assignment.meshId);
       if (chosen.length === 0) throw new Error("no reviewer is free to review this head yet");
       if (persisted.length === 0) {
@@ -1143,6 +1302,13 @@ export class Reconciler {
       const reviseEligible = [pinned];
       const retry = entry.key.startsWith("revise-retry:");
       const isRearm = Object.hasOwn(payload, "rearm");
+      if (!retry && !isRearm && (work.state === "blocked" || work.state === "accepted")) return;
+      // A round queued before the order lane took over is not sent. An operator's own retry still is.
+      if (this.deps.orderLaneRevises && !retry) {
+        if (work.state === "revising") store.setState(work.workId, "in-review");
+        return;
+      }
+      const isStalledRetry = retry && entry.key.includes(":stalled:");
       const session = retry || isRearm ? mesh.retrySession?.() : undefined;
       if (retry && config.authorMeshIdByAgent && !session) {
         throw new Error("retry refused: the producer identity cannot be pinned");
@@ -1199,10 +1365,25 @@ export class Reconciler {
           }
         }
       }
+      let stalledSeq: number | undefined;
       if (retry) {
-        if (work.state !== "checkpointed" || work.repo !== payload.repo || work.prNumber !== payload.number ||
+        const retryStateOk = isStalledRetry
+          ? (work.state === "blocked" && work.blockedReason === REVISE_STALLED_REASON)
+          : work.state === "checkpointed";
+        if (!retryStateOk || work.repo !== payload.repo || work.prNumber !== payload.number ||
             !work.prHead || work.prHead.toLowerCase() !== payload.head.toLowerCase()) {
           throw new Error("retry refused: work state or recorded PR head changed");
+        }
+        if (isStalledRetry) {
+          const stalled = store.listEvents(work.workId).filter((event) => event.kind === "revise-stalled").at(-1);
+          const detail = stalled?.detail as { head?: unknown; jobId?: unknown } | null | undefined;
+          if (!stalled || stalled.seq !== payload.recoverySeq ||
+              typeof detail?.head !== "string" || detail.head.toLowerCase() !== payload.head.toLowerCase() ||
+              typeof detail?.jobId !== "string" || !payload.failedJobId ||
+              detail.jobId.toLowerCase() !== payload.failedJobId.toLowerCase()) {
+            throw new Error("retry refused: stalled revision anchor or job changed");
+          }
+          stalledSeq = stalled.seq;
         }
         const pr = await this.deps.github.pullRequest(work.repo, payload.number);
         const authorActor = this.requireAuthorActor(work, "retry refused");
@@ -1224,6 +1405,11 @@ export class Reconciler {
         const author = reviseEligible[0];
         const matchesAuthor = (value: string) => value.toLowerCase() === author?.toLowerCase();
         const enqueuer = session?.enqueuer ?? author;
+        const claimsValid = Array.isArray(old.claims) && old.claims.every((claim) =>
+          matchesAuthor(claim.worker) && ["failed", "lost", "released"].includes(claim.state));
+        const priorTerminal =
+          (old.state === "queued" && old.claims.some((claim) => matchesAuthor(claim.worker) && claim.state === "failed")) ||
+          old.state === "expired";
         if (reviseEligible.length !== 1 || !author || old.id !== payload.failedJobId || old.type !== "revise" ||
             !enqueuer || old.enqueuer.toLowerCase() !== enqueuer.toLowerCase() ||
             !["queued", "expired"].includes(old.state) || old.slots !== 1 ||
@@ -1231,14 +1417,16 @@ export class Reconciler {
             old.target.number !== payload.number || old.target.headSha?.toLowerCase() !== payload.head.toLowerCase() ||
             old.workRef !== `${work.workId}.${work.approvedDigest.slice(0, 12)}` ||
             !Array.isArray(old.eligible) || old.eligible.length !== 1 || !matchesAuthor(old.eligible[0]!) ||
-            !Array.isArray(old.claims) || old.claims.some((claim) => !matchesAuthor(claim.worker) ||
-              !["failed", "lost", "released"].includes(claim.state)) ||
-            !old.claims.some((claim) => matchesAuthor(claim.worker) && claim.state === "failed")) {
+            !claimsValid || !priorTerminal) {
           throw new Error("retry refused: prior job is not the failed, single-author revision");
         }
         // An operator or another supervisor can change the work while the remote checks are in flight.
         const current = store.getWork(work.workId);
-        if (!current || current.state !== "checkpointed" || current.generation !== work.generation ||
+        const currentAllowed = current && (isStalledRetry
+          ? (current.state === "blocked" && current.blockedReason === REVISE_STALLED_REASON &&
+              store.listEvents(work.workId).filter((event) => event.kind === "revise-stalled").at(-1)?.seq === stalledSeq)
+          : current.state === "checkpointed");
+        if (!currentAllowed || current.generation !== work.generation ||
             current.prHead?.toLowerCase() !== payload.head.toLowerCase() || current.prNumber !== payload.number) {
           throw new Error("retry refused: work changed during validation");
         }
@@ -1248,9 +1436,21 @@ export class Reconciler {
         workRef: `${work.workId}.${work.approvedDigest.slice(0, 12)}`,
         idempotencyKey: isRearm ? payload.rearm!.meshKey : retry ? entry.key : `revise:work:${work.workId}@${payload.head}`,
       });
-      // The job's own lifecycle, not the outbox row, says whether the author is still working on this head.
-      store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head: payload.head, number: payload.number,
-        ...(isRearm ? { outboxKey: entry.key, producer: payload.rearm!.producer } : {}) });
+      if (isStalledRetry) {
+        const admitted = store.admitStalledRevisionRetry({
+          workId: work.workId, generation: work.generation, number: payload.number, head: payload.head,
+          stalledSeq: stalledSeq!, jobId: job.id, outboxKey: entry.key,
+        });
+        if (!admitted) {
+          this.log("info", "stalled revision retry not admitted; work changed during enqueue", {
+            workId: work.workId, jobId: job.id, outboxKey: entry.key,
+          });
+        }
+      } else {
+        // The job's own lifecycle, not the outbox row, says whether the author is still working on this head.
+        store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head: payload.head, number: payload.number,
+          ...(isRearm ? { outboxKey: entry.key, producer: payload.rearm!.producer } : {}) });
+      }
     }
   }
 
@@ -1443,13 +1643,35 @@ export class Reconciler {
    */
   private async chooseReviewers(
     work: WorkRecord,
-    payload: { number: number; slots?: number },
+    payload: { number: number; head: string; slots?: number },
     exclude: Iterable<string> = [],
     excludeReasons: Record<string, string> = {},
   ): Promise<ReviewerChoice> {
     const { github, config } = this.deps;
     const authorActor = this.requireAuthorActor(work);
     const reviews = await github.reviews(work.repo, payload.number);
+    const pool = config.reviewers.filter((reviewer) => reviewer.pool !== false);
+    // The pull request being chosen for is not part of anyone's load: a reviewer already on it is not taking a
+    // third pull request by rereviewing this one's new head (rfcclub/anima#823 review).
+    const load = this.reviewerLoad(`${work.repo.toLowerCase()}#${payload.number}`);
+    // The pool reviewers already on this head: a review on it, or a live review job for it (#823). Reviews of an
+    // earlier head do not count, and neither does a reviewer outside the pool.
+    const onHead = new Set<string>();
+    for (const review of reviews) {
+      // Keyed by Mesh ID, the one space the live assignments below use, so one reviewer is never counted twice.
+      const login = review.authorLogin.toLowerCase();
+      const reviewer = review.commitId.toLowerCase() === payload.head.toLowerCase()
+        ? pool.find((entry) => entry.login.toLowerCase() === login)
+        : undefined;
+      if (reviewer) onHead.add(reviewer.meshId.toLowerCase());
+    }
+    for (const job of this.deps.store.dueRereviewJobs()) {
+      if (job.repo.toLowerCase() !== work.repo.toLowerCase() || job.number !== payload.number
+        || job.head.toLowerCase() !== payload.head.toLowerCase()) continue;
+      for (const meshId of this.assignedReviewers(job.jobId)) {
+        if (pool.some((reviewer) => reviewer.meshId.toLowerCase() === meshId)) onHead.add(meshId);
+      }
+    }
     return chooseReviewers({
       reviewers: config.reviewers,
       slots: Math.min(payload.slots ?? 2, config.reviewers.length),
@@ -1461,8 +1683,52 @@ export class Reconciler {
       busy: (await this.deps.busyReviewers?.()) ?? [],
       exclude,
       excludeReasons,
+      ...(config.reviewerLoadCap !== undefined ? { loadCap: config.reviewerLoadCap } : {}),
+      reviewerLoad: load,
+      ...(config.reviewersPerPullRequestCap !== undefined ? { perPullRequestCap: config.reviewersPerPullRequestCap } : {}),
+      poolReviewersOnHead: onHead.size,
       ...(this.deps.random ? { random: this.deps.random } : {}),
     });
+  }
+
+  /** The reviewers an open review job was handed to, from its recorded assignment; none when it was not recorded. */
+  private assignedReviewers(jobId: string): string[] {
+    const out: string[] = [];
+    for (const work of this.deps.store.listWorks()) {
+      for (const event of this.deps.store.listEvents(work.workId)) {
+        if (event.kind !== "review-assignment") continue;
+        const detail = event.detail as { jobId?: string; chosen?: ReviewerAssignment[] } | null;
+        if (detail?.jobId !== jobId) continue;
+        for (const assignment of detail.chosen ?? []) out.push(assignment.meshId.toLowerCase());
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The open reviews each pool reviewer holds right now (#823): one count per distinct pull request that is still
+   * open in the store (its work not accepted). A finished review still counts while its pull request stays open,
+   * which is the owner's rule ("takes no new one until those are closed"); the count drops when the work is accepted
+   * after the pull request closes or merges. No GitHub call is made. A review posted outside the service is not seen.
+   */
+  private reviewerLoad(currentPr: string): Map<string, number> {
+    const prs = new Map<string, Set<string>>();
+    for (const work of this.deps.store.listWorks()) {
+      if (work.state === "accepted" || work.prNumber === null) continue;
+      const pr = `${work.repo.toLowerCase()}#${work.prNumber}`;
+      if (pr === currentPr) continue;
+      for (const event of this.deps.store.listEvents(work.workId)) {
+        if (event.kind !== "review-assignment") continue;
+        const detail = event.detail as { chosen?: ReviewerAssignment[] } | null;
+        for (const assignment of detail?.chosen ?? []) {
+          const id = assignment.meshId.toLowerCase();
+          const held = prs.get(id) ?? new Set<string>();
+          held.add(pr);
+          prs.set(id, held);
+        }
+      }
+    }
+    return new Map([...prs].map(([id, held]) => [id, held.size]));
   }
 
   /**
