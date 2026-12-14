@@ -1,0 +1,21 @@
+scenarios:
+  - scenario: benchmark-enforcement-of-ignore-profile-token-budget-sandbox-tmp-and-timeouts-bm-1-ignore-profile-view-respected
+    test: __tests__/work/fovea-benchmark.test.ts
+    assertion: '[BM-1] respects default and custom ignorePaths in benchmarked code_map view'
+    status: passing
+  - scenario: benchmark-enforcement-of-ignore-profile-token-budget-sandbox-tmp-and-timeouts-bm-2-token-budget-enforced
+    test: __tests__/work/fovea-benchmark.test.ts
+    assertion: '[BM-2] enforces token budget bounds and output capture cap while recording budgeted tokens'
+    status: passing
+  - scenario: benchmark-enforcement-of-ignore-profile-token-budget-sandbox-tmp-and-timeouts-bm-3-sandbox-temp-path-confined
+    test: __tests__/work/fovea-benchmark.test.ts
+    assertion: '[BM-3] confines TMPDIR to work tmp, denies tree writes, and cleans mirror view'
+    status: passing
+  - scenario: benchmark-enforcement-of-ignore-profile-token-budget-sandbox-tmp-and-timeouts-bm-4-timeout-reported-not-hung
+    test: __tests__/work/fovea-benchmark.test.ts
+    assertion: '[BM-4] reports stalling fake fovea timeout cleanly without hanging'
+    status: passing
+  - scenario: fake-provider-paired-benchmark-harness-for-code-map-bm-5-paired-deltas-and-structured-json-report
+    test: __tests__/work/fovea-benchmark.test.ts
+    assertion: '[BM-5] runs fixed task set without vs with code_map, computes paired deltas, emits JSON report, and rejects live providers'
+    status: passing
