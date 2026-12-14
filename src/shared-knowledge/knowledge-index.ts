@@ -261,6 +261,11 @@ function openedFilePath(fd: number): string | null {
  * by the opened descriptor's own identity, never by a path resolved earlier:
  *
  * - `O_NOFOLLOW` refuses a link swapped in for the final component.
+ * - `O_NONBLOCK` keeps the open itself from waiting. A FIFO or a device swapped
+ *   in for a document would otherwise block `openSync()` forever before the
+ *   regular-file check below could reject it; a non-blocking open of those
+ *   returns at once and `fstat` then refuses them. It has no effect on the
+ *   regular files this function reads.
  * - The descriptor is then named by the kernel (`/dev/fd`, `/proc/self/fd`), and
  *   that object must live inside the resolved root. A swapped parent component
  *   shows up here as an outside file and is rejected before anything is read.
@@ -281,9 +286,11 @@ export function readDocumentWithinRoot(
   let fd: number | null = null;
   try {
     const realRoot = realpathSync(root);
+    // `O_NONBLOCK` is guarded: it exists on POSIX but not on Windows. A failed
+    // open for any other reason is handled by the catch below, not here.
     fd = openSync(
       join(root, relativePath),
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
     );
     const stat = fstatSync(fd);
     if (!stat.isFile()) return null;

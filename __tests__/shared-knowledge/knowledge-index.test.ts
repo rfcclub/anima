@@ -320,6 +320,28 @@ describe("a directory swapped for a symlink between the check and the read is ne
   });
 });
 
+describe("a non-regular file swapped in for a document never blocks the refresh", () => {
+  test("opening a FIFO returns at once and the descriptor is rejected as not a file", () => {
+    // A writer can replace a walked document with a FIFO between the walk and the
+    // read. A plain `O_RDONLY` open of a FIFO with no writer blocks forever, so
+    // the regular-file check would never run and the refresh would hang. The open
+    // is non-blocking, so `fstat` rejects it immediately.
+    refreshKnowledgeIndex({ root, index: indexPath() });
+    const fifo = join(root, "notes", "plain.md");
+    unlinkSync(fifo);
+    const made = Bun.spawnSync(["mkfifo", fifo]);
+    if (made.exitCode !== 0) return; // No mkfifo on this platform: nothing to prove.
+
+    const started = Date.now();
+    expect(readDocumentWithinRoot(root, "notes/plain.md")).toBeNull();
+    // Generous bound: a blocking open would never return at all.
+    expect(Date.now() - started).toBeLessThan(5_000);
+    // A refresh over the tree neither hangs nor keeps the replaced document.
+    expect(refreshKnowledgeIndex({ root, index: indexPath() })).toMatchObject({ removed: 1 });
+    expect(queryKnowledge({ index: indexPath(), query: "garden", topK: 5 })).toEqual([]);
+  });
+});
+
 describe("containment check handles a filesystem-root shared directory", () => {
   test("a root of / still accepts documents beneath it and rejects the root itself", () => {
     // "/" already ends in the separator: appending another one would make every
