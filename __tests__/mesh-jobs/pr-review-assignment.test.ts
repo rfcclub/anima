@@ -112,6 +112,40 @@ describe("who is asked to review a pull request", () => {
     expect(again).toEqual(first);
   });
 
+  test("a dismissed review ends that reviewer's standing, even with an older change request behind it", async () => {
+    const first = await dispatch();
+    const holder = first[0]!;
+
+    const again = await dispatch({
+      head: "d".repeat(40),
+      reviews: [review(holder, "CHANGES_REQUESTED", OLD, 1), review(holder, "DISMISSED", HEAD, 2)],
+    });
+
+    expect(again).toEqual(first);
+  });
+
+  test("a stand-in does not become a third reviewer on later heads", async () => {
+    const first = await dispatch();
+    claim(first[0]!);
+    clock += 16 * MIN;
+    const standIn = (await dispatch())[0]!;
+    claim(standIn);
+
+    for (const head of ["d", "f", "a"]) {
+      const asked = await dispatch({ head: head.repeat(40), reviews: [first[0]!, standIn].map((name, i) => review(name, "DISMISSED", HEAD, i + 1)) });
+      expect(asked).toEqual([first[0]!, standIn].sort());
+    }
+  });
+
+  test("a head that has an approval gets no stand-in", async () => {
+    const first = await dispatch();
+    const approved = [review(first[0]!, "APPROVED", HEAD)];
+    await dispatch({ reviews: approved });
+    clock += 30 * MIN;
+
+    expect(await dispatch({ reviews: approved })).toEqual([]);
+  });
+
   test("a pull request already under review keeps the last two who reviewed it", async () => {
     const reviews = [review("ann", "DISMISSED", OLD, 1), review("cleo", "DISMISSED", OLD, 2), review("dot", "DISMISSED", OLD, 3)];
 

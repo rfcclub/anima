@@ -103,12 +103,11 @@ export function prReviewTeam(input: PrReviewTeamInput): string[] {
   }
   const standing = input.standing.filter((meshId) => !input.excluded.includes(meshId));
   for (const meshId of standing) memory.addPrReviewer(repo, number, meshId);
+  // In the order they joined, so a stand-in only moves up into the place of a reviewer who was dropped.
   const team = standing.length > 0
     ? standing
-    : rows.filter((row) => !row.replaced && row.offeredHead === null).map((row) => row.meshId).slice(0, PR_REVIEW_TEAM_SIZE);
-  // Stand-ins hold their place for the head they were asked about, and stay while the reviewer they replaced is gone.
-  const standIns = rows.filter((row) => !row.replaced && row.offeredHead !== null && (standing.length === 0 || row.offeredHead === head))
-    .map((row) => row.meshId);
+    : rows.filter((row) => !row.replaced).map((row) => row.meshId).slice(0, PR_REVIEW_TEAM_SIZE);
+  const standIns = rows.filter((row) => !row.replaced && row.offeredHead === head).map((row) => row.meshId);
   const decided = new Set(input.reviews
     .filter((review) => review.commitId.toLowerCase() === head.toLowerCase()
       && (review.state === "APPROVED" || review.state === "CHANGES_REQUESTED"))
@@ -122,6 +121,8 @@ export function prReviewTeam(input: PrReviewTeamInput): string[] {
 export function prReviewStandIn(input: PrReviewTeamInput, silent: string, askedAt: number): string | null {
   const { memory, repo, number, head } = input;
   if (input.now - askedAt < (input.work.rereviewFirstDeadlineMs ?? DEFAULT_REREVIEW_FIRST_DEADLINE_MS)) return null;
+  // One approval merges, so a head that has one needs nobody else.
+  if (input.reviews.some((review) => review.state === "APPROVED" && review.commitId.toLowerCase() === head.toLowerCase())) return null;
   const rows = memory.prReviewers(repo, number);
   if (rows.find((row) => row.meshId === silent)?.coveredHead === head) return null;
   if (rows.filter((row) => row.offeredHead === head).length >= MAX_STAND_INS_PER_HEAD) return null;

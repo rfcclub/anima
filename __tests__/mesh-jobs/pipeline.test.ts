@@ -1463,7 +1463,7 @@ describe("pull request review dispatch", () => {
     }
   });
 
-  test("an unreadable review list, or a failed targeted job, still leaves the reviewer in the general job", async () => {
+  test("an unreadable review list still dispatches; a failed targeted job is left for the next tick", async () => {
     for (const failure of ["reviews", "enqueue"]) {
       const enqueued: Array<Record<string, any>> = [];
       await dispatchPrReviews({

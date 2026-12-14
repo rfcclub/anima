@@ -1239,9 +1239,13 @@ function isPrReviewMemory(store: IssueDispatchDeps["store"]): store is IssueDisp
 async function tellOwnerUnclaimed(deps: IssueDispatchDeps, repo: string, number: number, head: string): Promise<void> {
   const { store, work, notify, log } = deps;
   const notice = { repo, number, head, kind: "owner" as const, login: "unclaimed-review" };
-  if (!work.ownerMeshId || !notify || !store.recordRereviewNotice || !store.markRereviewNoticeSent) return;
+  if (!store.recordRereviewNotice || !store.markRereviewNoticeSent) return;
   if (store.rereviewNoticeSent?.(notice)) return;
-  store.recordRereviewNotice(notice);
+  const first = store.recordRereviewNotice(notice);
+  if (!work.ownerMeshId || !notify) {
+    if (first) log("error", "nobody has taken a review and no owner inbox is configured", { repo, pr: number });
+    return;
+  }
   try {
     await notify({ target: work.ownerMeshId, text: `No reviewer has taken ${repo}#${number} at ${head.slice(0, 9)}.`, messageId: rereviewMessageId(rereviewNoticeKey(notice)) });
     store.markRereviewNoticeSent(notice);
@@ -1338,8 +1342,13 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
     let standing: string[] = [];
     try {
       reviews = await github.reviews(repo, pr.number);
-      // GitHub keeps a change request until that same reviewer reviews again.
-      standing = standingOnEarlierHeads(reviews, {
+      // GitHub keeps a change request until that same reviewer reviews again. A dismissal ends it: GitHub does not
+      // go back to an older one, so neither does this.
+      const last = new Map<string, string>();
+      for (const review of [...reviews].sort((a, b) => a.id - b.id)) {
+        if (review.state !== "COMMENTED" && review.state !== "PENDING") last.set(review.authorLogin.toLowerCase(), review.state);
+      }
+      standing = standingOnEarlierHeads(reviews.filter((review) => last.get(review.authorLogin.toLowerCase()) !== "DISMISSED"), {
         head: pr.headRefOid!, authorActor: authorLogin, reviewerLogins: work.reviewers.map((reviewer) => reviewer.login),
       }).filter((review) => review.state === "CHANGES_REQUESTED")
         .flatMap((review) => work.reviewers.filter((entry) => entry.login.toLowerCase() === review.login.toLowerCase()))
