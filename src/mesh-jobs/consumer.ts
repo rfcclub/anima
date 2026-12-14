@@ -512,6 +512,8 @@ export class MeshJobConsumer {
           agent: worker.agent, repo, pr: number, headSha, title: pr.title, author: pr.author,
           diff,
           intent: await untilAborted(lease.signal, this.linkedIntent(repo, pr.body)),
+          description: pr.body,
+          round: reviewRoundNumber(await untilAborted(lease.signal, this.options.github.reviews(repo, number)), headSha),
           readable: Boolean(tree),
           ...(impact ? { impact } : {}),
         });
@@ -856,6 +858,13 @@ function sameHead(full: string, prefix: string): boolean {
  * trailer convention). Agents review through GitHub Apps, so a review submitted
  * by a person is never evidence, even with a signature line.
  */
+/** The review round of this head: one more than the earlier heads an agent App wrote a review on. */
+function reviewRoundNumber(reviews: PullRequestReview[], headSha: string): number {
+  const earlier = reviews.filter((review) =>
+    review.authorType === "Bot" && Boolean(review.body?.trim()) && !sameHead(review.commitId, headSha));
+  return new Set(earlier.map((review) => review.commitId)).size + 1;
+}
+
 export function findReview(reviews: PullRequestReview[], agent: string, headSha: string, claimedAt: number): PullRequestReview | null {
   const since = Math.floor(claimedAt / 1000) * 1000;
   const name = agent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
