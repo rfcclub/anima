@@ -50,7 +50,11 @@ function isLoopbackHostname(hostname: string): boolean {
  */
 export function isLoopbackBaseUrl(baseUrl: string | undefined): boolean {
   if (!baseUrl) return false;
-  const value = baseUrl.trim();
+  // WHATWG strips ASCII tab/LF/CR anywhere in a URL before parsing, so they
+  // cannot hide a separator: `/\t/host` resolves to `http://host/`, and judging
+  // the raw string would read the single leading `/` as a local path and fail
+  // open. Clean once, then judge the string the resolver actually sees.
+  const value = baseUrl.trim().replace(/[\t\n\r]/g, "");
   if (!value) return false;
   // A network-path reference (`//host/share`) starts with `/` but names a host, so
   // it is a UNC share like `\\server\share`: local only when that host is loopback.

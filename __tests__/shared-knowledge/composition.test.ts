@@ -221,6 +221,23 @@ describe("local-only content contract", () => {
     expect(isLoopbackBaseUrl("/opt/models/llama")).toBe(true);
   });
 
+  test("a tab or line break between separators does not hide the host", () => {
+    // WHATWG strips ASCII tab/LF/CR before parsing, so `/\t/host` resolves to
+    // `http://host/`: the control character is not a separator gap to step
+    // through, it is removed and the authority is judged as-is.
+    expect(isLoopbackBaseUrl("/\t/evil.example/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("/\n/evil.example/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("/\r/evil.example/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("/\t\t/evil.example/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("/\r\n/evil.example/v1")).toBe(false);
+    expect(isLoopbackBaseUrl("/\t\\evil.example/v1")).toBe(false);
+    // After cleaning, a loopback authority is still local, like its `//` spelling.
+    expect(isLoopbackBaseUrl("/\t/127.0.0.1:11434/v1")).toBe(true);
+    expect(isLoopbackBaseUrl("/\tlocalhost:1234/v1")).toBe(true);
+    // A plain local path is unaffected by the cleaning.
+    expect(isLoopbackBaseUrl("/opt/models/llama")).toBe(true);
+  });
+
   test("a file URL is local only for this machine's own host", () => {
     // `file://host/path` names another machine's share; only an empty or loopback
     // host denotes a path on this machine.
