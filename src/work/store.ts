@@ -319,6 +319,13 @@ function toStop(r: Row): StopRecord {
 
 export type RereviewNoticeKind = "review" | "offer" | "owner";
 
+export interface PrReviewerRecord {
+  meshId: string;
+  replaced: boolean;
+  coveredHead: string | null;
+  offeredHead: string | null;
+}
+
 export interface RereviewJobRecord {
   jobId: string;
   repo: string;
@@ -557,6 +564,28 @@ export class WorkStore {
       )
     `);
     this.db.run("CREATE INDEX IF NOT EXISTS idx_rereview_notices_head ON rereview_notices(repo, number, head)");
+    // Who a pull request outside the work loop was given to: they stay with it across heads.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS pr_reviewers (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        mesh_id TEXT NOT NULL,
+        assigned_at INTEGER NOT NULL,
+        replaced INTEGER NOT NULL DEFAULT 0,
+        covered_head TEXT,
+        offered_head TEXT,
+        PRIMARY KEY (repo, number, mesh_id)
+      )
+    `);
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS pr_review_heads (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        first_asked_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, number, head)
+      )
+    `);
     // A notice is recorded before it is sent (`delivered_at` null) and marked delivered only once the mesh took it,
     // so a send that failed is retried on a later tick instead of being lost (rfcclub/anima#730).
     const noticeColumns = (this.db.query("PRAGMA table_info(rereview_notices)").all() as Array<{ name: string }>).map((c) => c.name);
@@ -2138,6 +2167,45 @@ export class WorkStore {
       [key, input.repo.toLowerCase(), input.number, input.head.toLowerCase(), input.login.toLowerCase(), input.kind, this.now()],
     );
     return r.changes > 0;
+  }
+
+  /** Everyone this pull request was ever given to, oldest first. */
+  prReviewers(repo: string, number: number): PrReviewerRecord[] {
+    const rows = this.db.query(
+      "SELECT mesh_id, replaced, covered_head, offered_head FROM pr_reviewers WHERE repo = ? AND number = ? ORDER BY assigned_at, rowid",
+    ).all(repo.toLowerCase(), number) as Array<{ mesh_id: string; replaced: number; covered_head: string | null; offered_head: string | null }>;
+    return rows.map((row) => ({ meshId: row.mesh_id, replaced: row.replaced === 1, coveredHead: row.covered_head, offeredHead: row.offered_head }));
+  }
+
+  addPrReviewer(repo: string, number: number, meshId: string, offeredHead: string | null = null): void {
+    this.db.run(
+      "INSERT OR IGNORE INTO pr_reviewers (repo, number, mesh_id, assigned_at, offered_head) VALUES (?, ?, ?, ?, ?)",
+      [repo.toLowerCase(), number, meshId, this.now(), offeredHead],
+    );
+  }
+
+  /** Someone else was asked in this reviewer's place for this head; `replaced` also drops them from later heads. */
+  coverPrReviewer(repo: string, number: number, meshId: string, head: string, replaced: boolean): void {
+    this.db.run(
+      "UPDATE pr_reviewers SET covered_head = ?, replaced = MAX(replaced, ?) WHERE repo = ? AND number = ? AND mesh_id = ?",
+      [head, replaced ? 1 : 0, repo.toLowerCase(), number, meshId],
+    );
+  }
+
+  /** How many pull requests each reviewer was given since `since`. */
+  prReviewerLoad(since: number): Record<string, number> {
+    const rows = this.db.query("SELECT mesh_id, COUNT(*) AS n FROM pr_reviewers WHERE assigned_at >= ? GROUP BY mesh_id")
+      .all(since) as Array<{ mesh_id: string; n: number }>;
+    return Object.fromEntries(rows.map((row) => [row.mesh_id, row.n]));
+  }
+
+  /** When this head was first put to a reviewer; records it on the first call. */
+  prHeadFirstAsked(repo: string, number: number, head: string): number {
+    const key = [repo.toLowerCase(), number, head.toLowerCase()];
+    this.db.run("INSERT OR IGNORE INTO pr_review_heads (repo, number, head, first_asked_at) VALUES (?, ?, ?, ?)", [...key, this.now()]);
+    const row = this.db.query("SELECT first_asked_at FROM pr_review_heads WHERE repo = ? AND number = ? AND head = ?")
+      .get(...key) as { first_asked_at: number };
+    return row.first_asked_at;
   }
 
   /** True once the mesh took this notice, so it is never sent again. */
