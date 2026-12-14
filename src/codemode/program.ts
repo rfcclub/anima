@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import type { ProviderToolDefinition } from "../providers/interface";
 import { SANDBOX_BINARY, sandboxCommand, sanitizedEnv } from "../work/sandbox";
 import { spawnSession, type SessionHandle } from "../work/supervisor";
+import { makeLineStream, makeSocketWriter, type LineStream, type SocketWriter } from "./socket-lines";
 
 
 export interface ProgramConfig {
@@ -51,7 +52,12 @@ export const PROGRAM_TIMEOUT_MS = 60_000;
 export const PROGRAM_MAX_INNER_CALLS = 50;
 export const PROGRAM_MAX_OUTPUT_CHARS = 20_000;
 const MAX_SCRIPT_CHARS = 20_000;
-const MAX_LINE_CHARS = 1_000_000;
+/**
+ * The longest request line the host accepts from the child. A `write` of a large string is a legitimate call and one
+ * JSON-escaped character can cost six on the wire, so the bound has to sit well above the largest content a script is
+ * likely to build; it still caps what one child can make the host hold, whole line by whole line, never byte by byte.
+ */
+const MAX_REQUEST_CHARS = 8_000_000;
 const INNER_TOOLS = new Set(["bash", "read", "write", "edit"]);
 const CHILD = fileURLToPath(new URL("./program-child.ts", import.meta.url));
 
@@ -128,65 +134,58 @@ function parseRequest(line: string): Request | null {
   }
 }
 
-/** Lines from the child, in order, with a bounded buffer; `next` resolves null once the connection is gone. */
-function makeInbox() {
-  const decoder = new TextDecoder();
-  const lines: string[] = [];
-  const waiting: Array<(line: string | null) => void> = [];
-  let closed = false;
-  let buffer = "";
-  const deliver = () => {
-    while (waiting.length > 0) {
-      if (lines.length > 0) waiting.shift()!(lines.shift()!);
-      else if (closed) waiting.shift()!(null);
-      else return;
-    }
-  };
-  return {
-    feed(chunk: Uint8Array) {
-      buffer += decoder.decode(chunk, { stream: true });
-      if (buffer.length > MAX_LINE_CHARS) buffer = buffer.slice(buffer.lastIndexOf("\n") + 1);
-      for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
-        lines.push(buffer.slice(0, index));
-        buffer = buffer.slice(index + 1);
-      }
-      deliver();
-    },
-    close() { if (buffer) lines.push(buffer); buffer = ""; closed = true; deliver(); },
-    next(): Promise<string | null> {
-      if (lines.length > 0) return Promise.resolve(lines.shift()!);
-      if (closed) return Promise.resolve(null);
-      return new Promise((resolve) => { waiting.push(resolve); deliver(); });
-    },
-  };
-}
-
-interface Channel { reply(line: string): void; end(): void }
-
 /**
  * A one-shot Unix socket between host and child, inside the work's temporary directory (the only socket grant a work
- * tool has). Resolves with the channel once the child connects.
+ * tool has). Resolves with the channel once the child connects. The writer lives beside the handler, because Bun
+ * calls only the handler's `drain`; a `drain` property set on the socket object is never called.
  */
-function listenOnce(path: string, inbox: ReturnType<typeof makeInbox>): { close(): void; accepted: Promise<Channel> } {
+function listenOnce(
+  path: string,
+  inbox: LineStream,
+): { close(): void; accepted: Promise<Channel>; flushed(ms: number): Promise<void> } {
   let settle!: (channel: Channel) => void;
   const accepted = new Promise<Channel>((resolve) => { settle = resolve; });
   let opened = false;
+  // One connection per program, so one writer is enough.
+  let writer: SocketWriter | undefined;
   const server = Bun.listen({
     unix: path,
     socket: {
       data(_socket, chunk) { inbox.feed(chunk); },
       open(socket) {
         opened = true;
+        const out = makeSocketWriter(socket);
+        writer = out;
         settle({
-          reply: (line) => { try { socket.write(`${line}\n`); } catch { /* the child is gone */ } },
-          end: () => { try { socket.end(); } catch { /* already closed */ } },
+          reply: (line) => { try { out.write(`${line}\n`); } catch { /* the child is gone */ } },
+          // Every reply written so far must reach the wire before the socket closes.
+          end: () => { void out.flush(500).then(() => { try { socket.end(); } catch { /* already closed */ } }); },
         });
       },
-      close() { inbox.close(); if (!opened) settle({ reply: () => {}, end: () => {} }); },
-      error() { inbox.close(); if (!opened) settle({ reply: () => {}, end: () => {} }); },
+      drain() { writer?.drain(); },
+      close() { inbox.end(); if (!opened) settle({ reply: () => {}, end: () => {} }); },
+      error() { inbox.end(); if (!opened) settle({ reply: () => {}, end: () => {} }); },
     },
   });
-  return { close: () => { try { server.stop(true); } catch { /* already stopped */ } }, accepted };
+  return {
+    close: () => { try { server.stop(true); } catch { /* already stopped */ } },
+    accepted,
+    // Stopping the listener would cut off a partly written reply, so the caller waits for the wire first.
+    flushed: (ms) => writer?.flush(ms) ?? Promise.resolve(),
+  };
+}
+
+interface Channel { reply(line: string): void; end(): void }
+
+/** A `callTool` that never runs past the program deadline: the host answers `timed out` and stops waiting. */
+function callBeforeDeadline<T>(work: Promise<T>, deadline: number, onLate: () => void): Promise<T | null> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) { onLate(); return Promise.resolve(null); }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<null>((resolve) => {
+    timer = setTimeout(() => { onLate(); resolve(null); }, remaining);
+  });
+  return Promise.race([work, expired]).finally(() => { if (timer) clearTimeout(timer); });
 }
 
 export async function runProgram(options: RunProgramOptions): Promise<string> {
@@ -205,8 +204,12 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
   }
   const socketPath = join(options.tmp, `program-${process.pid}-${Math.random().toString(36).slice(2, 10)}.sock`);
 
-  const inbox = makeInbox();
-  const { close, accepted } = listenOnce(socketPath, inbox);
+  // A dropped request line still gets an answer when its id can be read, so the child is not left waiting. Only a
+  // line whose call cannot be named is a protocol fault that ends the program.
+  let unansweredOverflow = false;
+  let replyOverflow: (head: string) => void = () => { unansweredOverflow = true; };
+  const inbox = makeLineStream({ maxChars: MAX_REQUEST_CHARS, onOverflow: (head) => replyOverflow(head) });
+  const { close, accepted, flushed } = listenOnce(socketPath, inbox);
   let handle: SessionHandle;
   try {
     handle = spawnSession({
@@ -239,10 +242,20 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
   let calls = 0;
   let done: Request | null = null;
   let overLimit = false;
+  let timedOut = false;
+  const deadline = Date.now() + timeoutMs;
   try {
     const channel = await Promise.race([accepted, handle.exited.then(() => null)]);
     if (channel) {
       channel.reply(JSON.stringify({ script, timeoutMs: Math.max(1_000, timeoutMs - 2_000), maxOutputBytes: 10_000 }));
+      replyOverflow = (head) => {
+        const id = /"id"\s*:\s*(\d+)/.exec(head)?.[1];
+        if (id === undefined) { unansweredOverflow = true; return; }
+        channel.reply(JSON.stringify({
+          t: "result", id: Number(id), ok: false,
+          text: `Error: the call was longer than ${MAX_REQUEST_CHARS} characters and was not run`,
+        }));
+      };
       for (;;) {
         const line = await inbox.next();
         if (line === null) break;
@@ -265,7 +278,21 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
           const parsed: unknown = JSON.parse(request.arguments ?? "{}");
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
         } catch { /* the direct path reports invalid arguments itself */ }
-        const result = await options.callTool({ name: request.name, args });
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          timedOut = true;
+          channel.reply(JSON.stringify({ t: "result", id: request.id, text: "Error: program timed out", ok: false }));
+          channel.end();
+          break;
+        }
+        const result = await callBeforeDeadline(options.callTool({ name: request.name, args }), deadline, () => {
+          timedOut = true;
+        });
+        if (result === null) {
+          channel.reply(JSON.stringify({ t: "result", id: request.id, text: "Error: program timed out", ok: false }));
+          channel.end();
+          break;
+        }
         channel.reply(JSON.stringify({ t: "result", id: request.id, text: bounded(result.text, maxOutput), ok: result.ok }));
       }
     }
@@ -274,6 +301,14 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
     if (overLimit) {
       const proven = await stop();
       return `Error: program made more than ${maxCalls} tool calls${proven ? " and was stopped" : "; could not confirm the child stopped"}`;
+    }
+    if (timedOut) {
+      const proven = await stop();
+      return `Error: program timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s${proven ? " and stopped" : "; could not confirm the child stopped"}`;
+    }
+    if (unansweredOverflow) {
+      const proven = await stop();
+      return `Error: program sent a line longer than ${MAX_REQUEST_CHARS} characters${proven ? " and was stopped" : "; could not confirm the child stopped"}`;
     }
     const exit = await handle.exited;
     if (exit.timedOut) {
@@ -292,6 +327,7 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
   } finally {
     options.onHandleDone?.(handle);
     options.signal?.removeEventListener("abort", onAbort);
+    await flushed(1_000);
     close();
     try { unlinkSync(socketPath); } catch { /* the child or the system already removed it */ }
   }

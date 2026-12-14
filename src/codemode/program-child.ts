@@ -11,6 +11,7 @@
  */
 
 import { Host, Runtime } from "psychoscript";
+import { callArguments, makeLineStream, makeSocketWriter, type SocketWriter } from "./socket-lines";
 
 const TOOL_NAMES = ["bash", "read", "write", "edit"] as const;
 const MAX_VALUE_CHARS = 8_000;
@@ -21,43 +22,6 @@ interface Config {
   socketPath: string;
   timeoutMs: number;
   maxOutputBytes: number;
-}
-
-/** Turns a byte stream into newline-delimited lines, with a bounded buffer. */
-function makeLineReader() {
-  const decoder = new TextDecoder();
-  const lines: string[] = [];
-  const waiting: Array<(line: string | null) => void> = [];
-  let buffer = "";
-  let ended = false;
-  const deliver = () => {
-    while (waiting.length > 0 && lines.length > 0) waiting.shift()!(lines.shift()!);
-    if (ended) while (waiting.length > 0) waiting.shift()!(null);
-  };
-  return {
-    feed(chunk: Uint8Array) {
-      buffer += decoder.decode(chunk, { stream: true });
-      // A line this long is not a tool answer; drop it rather than buffer without bound.
-      if (buffer.length > MAX_LINE_CHARS) buffer = buffer.slice(buffer.lastIndexOf("\n") + 1);
-      let index = buffer.indexOf("\n");
-      while (index >= 0) {
-        lines.push(buffer.slice(0, index));
-        buffer = buffer.slice(index + 1);
-        index = buffer.indexOf("\n");
-      }
-      deliver();
-    },
-    end() {
-      if (buffer) lines.push(buffer);
-      ended = true;
-      deliver();
-    },
-    next(): Promise<string | null> {
-      if (lines.length > 0) return Promise.resolve(lines.shift()!);
-      if (ended) return Promise.resolve(null);
-      return new Promise((resolve) => { waiting.push(resolve); deliver(); });
-    },
-  };
 }
 
 const message = (error: unknown) =>
@@ -74,12 +38,24 @@ function boundedValue(value: unknown): string {
   return json.length > MAX_VALUE_CHARS ? `${json.slice(0, MAX_VALUE_CHARS)}…[truncated]` : json;
 }
 
+type Answer = { text: string; ok: boolean };
+
 async function main(): Promise<void> {
-  const lines = makeLineReader();
-  let write: (text: string) => void = () => {};
+  const pending = new Map<number, (answer: Answer) => void>();
+  const failAll = (text: string) => {
+    for (const resolve of pending.values()) resolve({ text, ok: false });
+    pending.clear();
+  };
+  // The host caps its replies far below this bound, so a dropped line here is a protocol fault: fail the calls that
+  // are waiting rather than leave them waiting for an answer that will never come.
+  const lines = makeLineStream({
+    maxChars: MAX_LINE_CHARS,
+    onOverflow: () => failAll("Error: the host answer was too long"),
+  });
+  let writer: SocketWriter | undefined;
   let resolveClosed!: () => void;
   const closed = new Promise<void>((resolve) => { resolveClosed = resolve; });
-  const onClose = () => { lines.end(); resolveClosed(); };
+  const onClose = () => { lines.end(); failAll("Error: the host closed the program"); resolveClosed(); };
 
   if (typeof Bun === "undefined" || typeof Bun.connect !== "function") {
     process.stderr.write("the program child needs Bun\n");
@@ -95,14 +71,18 @@ async function main(): Promise<void> {
         close: onClose,
         end: onClose,
         error: onClose,
+        // The connection is established before `open` resolves; keep the writer so replies can be sent.
+        open(socket) { writer = makeSocketWriter(socket); },
+        // Bun calls only the handler's own `drain`; a `drain` property set on the socket is never called.
+        drain() { writer?.drain(); },
       },
-      // The connection is established before `open` resolves; keep the handle so replies can be written.
-      open(socket) { write = (text) => { socket.write(text); }; },
     } as never);
   } catch (error) {
     process.stderr.write(`the program child could not reach the host: ${message(error)}\n`);
     process.exit(2);
   }
+
+  const write = (text: string) => { writer?.write(text); };
 
   const first = await lines.next();
   if (first === null) return;
@@ -111,10 +91,10 @@ async function main(): Promise<void> {
     config = JSON.parse(first) as Config;
   } catch {
     write(`${JSON.stringify({ t: "done", ok: false, error: "the host sent unreadable configuration" })}\n`);
+    await writer?.flush(100);
     return;
   }
 
-  const pending = new Map<number, (answer: { text: string; ok: boolean }) => void>();
   void (async () => {
     for (;;) {
       const line = await lines.next();
@@ -132,8 +112,7 @@ async function main(): Promise<void> {
       resolve({ text: typeof parsed.text === "string" ? parsed.text : "", ok: parsed.ok === true });
     }
     // The host is gone; every outstanding call ends so the runtime can finish.
-    for (const resolve of pending.values()) resolve({ text: "Error: the host closed the program", ok: false });
-    pending.clear();
+    failAll("Error: the host closed the program");
     resolveClosed();
   })();
 
@@ -141,9 +120,9 @@ async function main(): Promise<void> {
   const granted = (name: string) =>
     Host.fn(async (args: unknown[]) => {
       const id = nextId++;
-      const result = new Promise<{ text: string; ok: boolean }>((resolve) => { pending.set(id, resolve); });
-      const raw = args[0];
-      write(`${JSON.stringify({ t: "call", id, name, arguments: JSON.stringify(raw && typeof raw === "object" ? raw : {}) })}\n`);
+      const result = new Promise<Answer>((resolve) => { pending.set(id, resolve); });
+      // A script may pass the argument object or the same values positionally; both reach the direct tool unchanged.
+      write(`${JSON.stringify({ t: "call", id, name, arguments: JSON.stringify(callArguments(name, args)) })}\n`);
       return await result;
     }, { type: "async" });
 
@@ -163,7 +142,8 @@ async function main(): Promise<void> {
     ? { t: "done", ok: true, value: boundedValue(run.value) }
     : { t: "done", ok: false, error: message(run.error) };
   write(`${JSON.stringify(done)}\n`);
-  await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 100))]);
+  // The result must reach the wire before this process exits.
+  await Promise.race([closed, writer?.flush(1_000) ?? Promise.resolve()]);
   process.exit(0);
 }
 

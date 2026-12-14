@@ -203,6 +203,9 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
       let nextReminder = (completedHours + (crossedLastSession ? 0 : 1)) * REMINDER_INTERVAL_MS;
       let deadlineReminderSent = false;
       let iterationReminderSent = false;
+      // The loop's iteration the tools are running in. An inner call of a program is recorded with the iteration of
+      // the program call that made it, not with a placeholder number that never existed in this session.
+      let toolIteration = 0;
 
       const workTools = createWorkTools({
         root: ws.root, tree: ws.tree, tmp: ws.tmp, home: ws.home, denyReadRoots: deps.denyReadRoots ?? [],
@@ -216,7 +219,7 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
         logLine: (line) => deps.log?.("info", line, { workId: work.workId }),
         programStep: (inner) => {
           const step = deps.store.beginStep({
-            workId: work.workId, sessionId: session.sessionId, seq: 0, kind: "tool", toolName: inner.name,
+            workId: work.workId, sessionId: session.sessionId, seq: toolIteration, kind: "tool", toolName: inner.name,
           });
           return (ok) => deps.store.endStep(step, ok ? "completed" : "unknown");
         },
@@ -378,8 +381,14 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
           if (ctx.stale) parts.push("The earlier checkpoint is more than 24 hours old; the base branch may have moved.");
           return parts.join(" ");
         };
+        const loopHost = createLoopHost(deps.store, work.workId, reconcile, { workSessionId: session.sessionId });
         const host = {
-          ...createLoopHost(deps.store, work.workId, reconcile, { workSessionId: session.sessionId }),
+          ...loopHost,
+          // Remembers the iteration of the tool call now running, so a program's inner steps are attributed to it.
+          beginStep: (info) => {
+            if (info.kind === "tool") toolIteration = info.seq;
+            return loopHost.beginStep(info);
+          },
           link: { workId: work.workId, jobId: input.claim.jobId, claimId: input.claim.id, sessionNo: session.no },
           tools,
         };
