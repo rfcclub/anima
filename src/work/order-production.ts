@@ -13,6 +13,7 @@ import {
   type OrderExecutionContext,
   type RunNextWorkOrderDeps,
 } from "./order-runner";
+import type { LaneProvider } from "./lane-providers";
 import type { OpenPrCandidate, PrFeedbackSummary } from "./order-scanner";
 import type { OrderWorkspace } from "./order-workspace";
 import { defaultDenyReadRoots, WORK_COMMIT_IDENTITY } from "./sandbox";
@@ -207,9 +208,15 @@ export interface StartWorkOrderWorkerTickOptions {
    * below 1 or not a number is treated as 1. An agent never runs two orders at once.
    */
   concurrency?: number;
+  /**
+   * Provider slots (#969). When given, `concurrency` is ignored: the lane runs at most the sum of the slots, each
+   * running order holds one and its session is told which, so no provider gets more orders than it has slots.
+   * Entries are filled in the order listed.
+   */
+  lanes?: readonly LaneProvider[];
   runOnStart?: boolean;
   resolveContext?: RunNextWorkOrderDeps["resolveContext"];
-  runSession: RunNextWorkOrderDeps["runSession"];
+  runSession: (input: Parameters<RunNextWorkOrderDeps["runSession"]>[0] & { lane?: LaneProvider }) => ReturnType<RunNextWorkOrderDeps["runSession"]>;
   verifyDone?: RunNextWorkOrderDeps["verifyDone"];
   checkpointCommit?: RunNextWorkOrderDeps["checkpointCommit"];
   log?: (level: "info" | "error", msg: string, fields?: Record<string, unknown>) => void;
@@ -225,7 +232,11 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
   const intervalMs = Math.max(100, options.intervalMs ?? ORDER_WORKER_TICK_MS);
   const agents = [...new Set(options.agents.map((a) => a.trim()).filter(Boolean))];
   const requested = Math.floor(Number(options.concurrency ?? 1));
-  const concurrency = Number.isFinite(requested) && requested >= 1 ? requested : 1;
+  const lanes = options.lanes?.length ? options.lanes : undefined;
+  const concurrency = lanes
+    ? lanes.reduce((sum, lane) => sum + lane.slots, 0)
+    : Number.isFinite(requested) && requested >= 1 ? requested : 1;
+  const busy = lanes?.map(() => 0) ?? [];
   const running = new Map<string, Promise<void>>();
   let stopped = false;
   let cursor = 0;
@@ -233,6 +244,10 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
   // `tried` holds the agents that had nothing to pull in this pass, so the slot goes to the next one at once instead
   // of waiting a tick for each; the pass ends when every agent has been asked.
   const startAgent = (agent: string, tried: Set<string>): void => {
+    // There is always a free entry here: an order only starts while fewer orders run than there are slots.
+    const slot = lanes ? lanes.findIndex((lane, i) => busy[i]! < lane.slots) : -1;
+    const lane = lanes?.[slot];
+    if (lane) busy[slot]! += 1;
     const run = (async (): Promise<boolean> => {
       try {
         const res = await runNextWorkOrder({
@@ -243,7 +258,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
           ...(options.baseBranch !== undefined ? { baseBranch: options.baseBranch } : {}),
           ...(options.maxHandoffDepth !== undefined ? { maxHandoffDepth: options.maxHandoffDepth } : {}),
           ...(options.resolveContext ? { resolveContext: options.resolveContext } : {}),
-          runSession: options.runSession,
+          runSession: (input) => options.runSession({ ...input, ...(lane ? { lane } : {}) }),
           ...(options.verifyDone ? { verifyDone: options.verifyDone } : {}),
           ...(options.checkpointCommit ? { checkpointCommit: options.checkpointCommit } : {}),
           ...(options.log ? { log: options.log } : {}),
@@ -260,6 +275,7 @@ export function startWorkOrderWorkerTick(options: StartWorkOrderWorkerTickOption
       }
     })().then((didWork) => {
       running.delete(agent);
+      if (lane) busy[slot]! -= 1;
       if (stopped) return;
       // An agent that found nothing is not asked again in this pass, so the queue is never polled in a tight loop.
       if (didWork) fill();
