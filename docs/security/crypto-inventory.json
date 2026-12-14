@@ -2469,6 +2469,31 @@
       "apis": [
         "randomUUID"
       ]
+    },
+    {
+      "id": "promotion-receipt-digest",
+      "category": "integrity-digest",
+      "algorithm": "SHA-256, full 64 hex characters, over canonical JSON of the receipt fields",
+      "purpose": "Receipt self-consistency: the digest covers receiptId, moduleId, version, policyDigest, passed, issuedAt and issuer, so a receipt whose fields were altered after issuance is refused as receipt-unverified",
+      "keySource": "no key material (no key is involved); provenance is established separately by consulting the TrustedEvaluator store field-for-field, never by this digest alone",
+      "lifetime": "as long as the receipt row it belongs to lives in the promotion ledger",
+      "trustBoundary": "local promotion ledger only; the digest proves a receipt matches its own fields, it does not authenticate an issuer (that is the TrustedEvaluator boundary) and it admits no caller",
+      "retention": "stored with the receipt inside the promotion ledger database",
+      "externalConstraints": "none: a producer and the ledger must agree on this one canonical encoding, which receiptDigest exports for that purpose",
+      "rotation": "not applicable: a fingerprint of the receipt fields, not a credential",
+      "owner": "src/evaluation",
+      "impact": "moderate",
+      "urgency": "P3",
+      "unknowns": [
+        "the digest is unkeyed: anyone can mint a self-consistent receipt, so authenticity rests entirely on the TrustedEvaluator provenance check that runs alongside it"
+      ],
+      "file": "src/evaluation/promotion.ts",
+      "symbols": [
+        "receiptDigest"
+      ],
+      "apis": [
+        "createHash"
+      ]
     }
   ]
 }

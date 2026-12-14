@@ -112,6 +112,11 @@ export interface MeshJobsWorkConfig {
    * two hours.
    */
   staleChangeRequestMs: number;
+  /**
+   * How long a revise job may produce no report before its work is parked as stalled (rfcclub/anima#781). Default two
+   * hours. Counted from the job's dispatch and from the last event that shows the job did something.
+   */
+  reviseStallMs: number;
   releaseBackoffMs: number;
   reconcileIntervalMs: number;
   perToolCallMs: number;
@@ -204,7 +209,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "externalAdapter", "orderMode", "hostPublish", "silentToolRepairs", "codeMap", "skills", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "reviewerLoadCap", "reviewersPerPullRequestCap", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "externalAdapter", "orderMode", "hostPublish", "silentToolRepairs", "codeMap", "skills", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "reviewerLoadCap", "reviewersPerPullRequestCap", "externalReviewers", "staleChangeRequestMs", "reviseStallMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -424,11 +429,12 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
     }
   }
   const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
+  const reviseStallMs = ms("reviseStallMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
     author, ...(provider && model ? { provider, model } : {}), ...(walker ? { walker } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", ...(orderMode ? { orderMode: orderMode as "shadow" | "active" } : {}), hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}), ...(skills ? { skills } : {}),
     authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, ...(reviewerLoadCap !== undefined ? { reviewerLoadCap } : {}),
     ...(reviewersPerPullRequestCap !== undefined ? { reviewersPerPullRequestCap } : {}),
-    externalReviewers, cloneUrl, staleChangeRequestMs,
+    externalReviewers, cloneUrl, staleChangeRequestMs, reviseStallMs,
     ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
     ...(budgetOwnerMeshId ? { budgetOwnerMeshId } : {}),
     ...(budgetOrchestratorMeshId ? { budgetOrchestratorMeshId } : {}),
