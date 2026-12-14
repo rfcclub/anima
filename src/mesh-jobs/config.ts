@@ -1,6 +1,8 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { loadWorkConfig, type BudgetConfig, type WorkCaps } from "../work/config";
+import { checkSkillsConfig, loadWorkConfig, type BudgetConfig, type WorkCaps } from "../work/config";
+import type { SkillsConfig } from "../skills/types";
+import { normalizeSafeRelativePath, type FoveaConfig } from "../work/fovea";
 
 /** One ANIMA agent. It works as its mesh ID, with the credential of its current enrollment (rfcclub/anima#103). */
 export interface MeshJobsWorker {
@@ -11,7 +13,16 @@ export interface MeshJobsWorker {
 }
 
 /** One independent reviewer of a work's pull request (anima #135). */
-export interface WorkReviewer { agent: string; meshId: string; login: string }
+export interface WorkReviewer {
+  agent: string;
+  meshId: string;
+  login: string;
+  /**
+   * Whether this reviewer belongs to the main reviewer pool (default true). A reviewer outside it (one run on
+   * another host) is neither counted against the review load caps nor refused by them (rfcclub/anima#823).
+   */
+  pool?: boolean;
+}
 
 /**
  * An agent that may also carry works, besides `author`. It works as its own mesh ID, and its pull requests and
@@ -26,7 +37,15 @@ export interface MeshJobsWorkConfig {
   /** Optional work-session model; set together, or neither (the work default). */
   provider?: string;
   model?: string;
+  /** Optional stronger exploration model for native prewalk (#276). */
+  walker?: { provider: string; model: string };
   externalAdapter?: "off" | "low";
+  /**
+   * Pull-based work order lane cutover mode (#917).
+   * - `shadow` (default): scanner & Backops run beside the legacy work loop while skipping live legacy issues.
+   * - `active`: disables legacy crash recovery and runs pull-based work orders without in-place resumption.
+   */
+  orderMode?: "shadow" | "active";
   /**
    * When true, a work that ends at its time or session limit with an uncommitted tree is judged, committed and opened
    * as a draft pull request by the host (rfcclub/anima#305). Off unless the operator sets it.
@@ -34,6 +53,10 @@ export interface MeshJobsWorkConfig {
   hostPublish: boolean;
   /** Opt-in silent tool-argument repairs per work profile (rfcclub/anima#277). Off by default. */
   silentToolRepairs?: boolean;
+  /** Opt-in sandboxed fovea code-map configuration (rfcclub/anima#278). Off by default. */
+  codeMap?: FoveaConfig;
+  /** Opt-in Agent Skills (agentskills.io) configuration (rfcclub/anima#274). Clean profile by default. */
+  skills?: SkillsConfig;
   /** Optional limits for new works; omitted limits use the work defaults. */
   caps?: Partial<WorkCaps>;
   /** The budget granted to each agent (rfcclub/anima#776); omitted values use the work defaults. */
@@ -60,22 +83,17 @@ export interface MeshJobsWorkConfig {
   repoBases?: Record<string, string>;
   reviewers: WorkReviewer[];
   /**
+   * How many open pull requests one pool reviewer may hold at a time (rfcclub/anima#823). Absent means no cap, so
+   * the claim behavior is unchanged.
+   */
+  reviewerLoadCap?: number;
+  /** How many pool reviewers may work one pull request head (rfcclub/anima#823). Absent means no cap. */
+  reviewersPerPullRequestCap?: number;
+  /**
    * GitHub logins of outside reviewers (a cloud review bot, the owner's own review account) whose standing change
    * request on the current head starts a revise. They never count as approvals for the merge. Operator config only.
    */
   externalReviewers: string[];
-  /**
-   * Cap on open pull requests one pool reviewer may hold at once (rfcclub/anima#823). A reviewer that already holds
-   * this many open reviews takes no new one until one of those pull requests closes or merges. Absent: no cap.
-   */
-  maxOpenReviewsPerReviewer?: number;
-  /** Cap on pool reviewers one pull request may carry at once (rfcclub/anima#823). Absent: no cap. */
-  maxReviewersPerPr?: number;
-  /**
-   * Agent names (or Mesh IDs) of reviewers outside the pool (rfcclub/anima#823): external reviewers and the reviewers
-   * run on other hosts. They are never counted against either cap and are never refused.
-   */
-  outsidePoolReviewers?: string[];
   /**
    * The mesh ID told once when a lane review job stays unclaimed past both re-review deadlines (rfcclub/anima#730).
    * Absent: the reconciler logs one error instead and nobody is told.
@@ -94,6 +112,11 @@ export interface MeshJobsWorkConfig {
    * two hours.
    */
   staleChangeRequestMs: number;
+  /**
+   * How long a revise job may produce no report before its work is parked as stalled (rfcclub/anima#781). Default two
+   * hours. Counted from the job's dispatch and from the last event that shows the job did something.
+   */
+  reviseStallMs: number;
   releaseBackoffMs: number;
   reconcileIntervalMs: number;
   perToolCallMs: number;
@@ -186,7 +209,7 @@ function parseWorker(value: unknown, index: number): MeshJobsWorker {
 }
 
 const MESH_ID = /^[a-z0-9][a-z0-9_.-]*@[a-z0-9][a-z0-9_.-]*$/;
-const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "caps", "budget", "externalAdapter", "hostPublish", "silentToolRepairs", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "externalReviewers", "staleChangeRequestMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs", "maxOpenReviewsPerReviewer", "maxReviewersPerPr", "outsidePoolReviewers"]);
+const WORK_KEYS = new Set(["enabled", "author", "provider", "model", "walker", "caps", "budget", "externalAdapter", "orderMode", "hostPublish", "silentToolRepairs", "codeMap", "skills", "authorActor", "authorMeshId", "extraAuthors", "maxConcurrentWorks", "fallback", "enqueuer", "base", "repoBases", "reviewers", "reviewerLoadCap", "reviewersPerPullRequestCap", "externalReviewers", "staleChangeRequestMs", "reviseStallMs", "releaseBackoffMs", "reconcileIntervalMs", "perToolCallMs", "cloneUrl", "ownerMeshId", "budgetOwnerMeshId", "budgetOrchestratorMeshId", "rereviewFirstDeadlineMs", "rereviewSecondDeadlineMs"]);
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const BASE_BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -288,6 +311,8 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const author = name("author");
   const externalAdapter = raw.externalAdapter === undefined ? "off" : raw.externalAdapter;
   if (externalAdapter !== "off" && externalAdapter !== "low") fail("externalAdapter");
+  const orderMode = raw.orderMode;
+  if (orderMode !== undefined && orderMode !== "shadow" && orderMode !== "active") fail("orderMode");
   const hostPublish = raw.hostPublish === undefined ? false : raw.hostPublish;
   if (typeof hostPublish !== "boolean") fail("hostPublish");
   if (!workers.some((worker) => worker.agent === author)) fail("author");
@@ -326,13 +351,15 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
   const extraAuthors = parseExtraAuthors(raw.extraAuthors, workers, author, authorMeshId, authorActor, raw.reviewers, raw.externalReviewers);
   // Every author, primary or extra, has its own GitHub actor: no reviewer or outside reviewer may share one.
   const authorActors = new Set<string>([authorActor.toLowerCase(), ...extraAuthors.flatMap((extra) => extra.actor ? [extra.actor.toLowerCase()] : [])]);
-  let fallback: { provider: string; model: string } | undefined;
-  if (raw.fallback !== undefined) {
-    const f = raw.fallback as Record<string, unknown>;
-    if (typeof f !== "object" || f === null || Array.isArray(f) || Object.keys(f).some((k) => k !== "provider" && k !== "model")) fail("fallback");
-    if (typeof f.provider !== "string" || !f.provider.trim() || typeof f.model !== "string" || !f.model.trim()) fail("fallback");
-    fallback = { provider: f.provider as string, model: f.model as string };
-  }
+  const parsePair = (field: "fallback" | "walker"): { provider: string; model: string } | undefined => {
+    if (raw[field] === undefined) return undefined;
+    const p = raw[field] as Record<string, unknown>;
+    if (typeof p !== "object" || p === null || Array.isArray(p) || Object.keys(p).some((k) => k !== "provider" && k !== "model")) fail(field);
+    if (typeof p.provider !== "string" || !p.provider.trim() || typeof p.model !== "string" || !p.model.trim()) fail(field);
+    return { provider: p.provider as string, model: p.model as string };
+  };
+  const walker = parsePair("walker");
+  const fallback = parsePair("fallback");
   const maxConcurrentWorks = raw.maxConcurrentWorks === undefined ? 1 + extraAuthors.length : raw.maxConcurrentWorks;
   if (typeof maxConcurrentWorks !== "number" || !Number.isSafeInteger(maxConcurrentWorks) || maxConcurrentWorks < 1) {
     fail("maxConcurrentWorks");
@@ -343,12 +370,25 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
     const r = (entry ?? {}) as Record<string, unknown>;
     const ok = typeof r.agent === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(r.agent)
       && typeof r.meshId === "string" && MESH_ID.test(r.meshId)
-      && typeof r.login === "string" && r.login.trim() !== "";
+      && typeof r.login === "string" && r.login.trim() !== ""
+      && (r.pool === undefined || typeof r.pool === "boolean");
     if (!ok) return fail("reviewers");
     // the author never reviews its own work
     if (r.agent === author || r.meshId === authorMeshId || authorActors.has((r.login as string).toLowerCase())) return fail("reviewers");
-    return { agent: r.agent as string, meshId: r.meshId as string, login: r.login as string };
+    return {
+      agent: r.agent as string, meshId: r.meshId as string, login: r.login as string,
+      ...(r.pool === false ? { pool: false } : {}),
+    };
   });
+
+  // The two review load caps (rfcclub/anima#823): optional positive integers, absent means off.
+  const reviewCap = (field: "reviewerLoadCap" | "reviewersPerPullRequestCap"): number | undefined => {
+    if (raw[field] === undefined) return undefined;
+    const v = raw[field];
+    return typeof v === "number" && Number.isSafeInteger(v) && v >= 1 ? v : fail(field);
+  };
+  const reviewerLoadCap = reviewCap("reviewerLoadCap");
+  const reviewersPerPullRequestCap = reviewCap("reviewersPerPullRequestCap");
 
   const externalReviewers: string[] = [];
   if (raw.externalReviewers !== undefined) {
@@ -359,26 +399,6 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
         && !externalReviewers.some((seen) => seen.toLowerCase() === login.toLowerCase());
       if (!ok) fail("externalReviewers");
       externalReviewers.push(login as string);
-    }
-  }
-
-  // Review load caps (rfcclub/anima#823). Both default to off, so behavior is unchanged until configured.
-  const cap = (field: string): number | undefined => {
-    if (raw[field] === undefined) return undefined;
-    const v = raw[field];
-    if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) fail(field);
-    return v as number;
-  };
-  const maxOpenReviewsPerReviewer = cap("maxOpenReviewsPerReviewer");
-  const maxReviewersPerPr = cap("maxReviewersPerPr");
-  const outsidePoolReviewers: string[] = [];
-  if (raw.outsidePoolReviewers !== undefined) {
-    if (!Array.isArray(raw.outsidePoolReviewers) || raw.outsidePoolReviewers.length > 50) fail("outsidePoolReviewers");
-    for (const entry of raw.outsidePoolReviewers as unknown[]) {
-      if (typeof entry !== "string" || entry.trim() === "" || entry.trim() !== entry) fail("outsidePoolReviewers");
-      const key = (entry as string).toLowerCase();
-      if (outsidePoolReviewers.some((seen) => seen.toLowerCase() === key)) fail("outsidePoolReviewers");
-      outsidePoolReviewers.push(entry as string);
     }
   }
 
@@ -399,13 +419,22 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
 
   const silentToolRepairs = raw.silentToolRepairs === undefined ? false : raw.silentToolRepairs;
   if (typeof silentToolRepairs !== "boolean") fail("silentToolRepairs");
+  const codeMap = raw.codeMap === undefined ? undefined : parseCodeMap(raw.codeMap);
+  let skills: SkillsConfig | undefined;
+  if (raw.skills !== undefined) {
+    try {
+      skills = checkSkillsConfig(raw.skills);
+    } catch {
+      fail("skills");
+    }
+  }
   const staleChangeRequestMs = ms("staleChangeRequestMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
+  const reviseStallMs = ms("reviseStallMs", 7_200_000, 60_000, 7 * 24 * 3_600_000);
   return {
-    author, ...(provider && model ? { provider, model } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}),
-    authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, externalReviewers, cloneUrl, staleChangeRequestMs,
-    ...(maxOpenReviewsPerReviewer !== undefined ? { maxOpenReviewsPerReviewer } : {}),
-    ...(maxReviewersPerPr !== undefined ? { maxReviewersPerPr } : {}),
-    ...(outsidePoolReviewers.length > 0 ? { outsidePoolReviewers } : {}),
+    author, ...(provider && model ? { provider, model } : {}), ...(walker ? { walker } : {}), ...(fallback ? { fallback } : {}), ...(caps !== undefined ? { caps } : {}), ...(budget !== undefined ? { budget } : {}), externalAdapter: externalAdapter as "off" | "low", ...(orderMode ? { orderMode: orderMode as "shadow" | "active" } : {}), hostPublish: hostPublish as boolean, ...(silentToolRepairs ? { silentToolRepairs: true } : {}), ...(codeMap ? { codeMap } : {}), ...(skills ? { skills } : {}),
+    authorActor, authorMeshId, extraAuthors, maxConcurrentWorks: maxConcurrentWorks as number, enqueuer, base, ...(repoBases ? { repoBases } : {}), reviewers, ...(reviewerLoadCap !== undefined ? { reviewerLoadCap } : {}),
+    ...(reviewersPerPullRequestCap !== undefined ? { reviewersPerPullRequestCap } : {}),
+    externalReviewers, cloneUrl, staleChangeRequestMs, reviseStallMs,
     ...(raw.ownerMeshId === undefined ? {} : { ownerMeshId: meshId("ownerMeshId") }),
     ...(budgetOwnerMeshId ? { budgetOwnerMeshId } : {}),
     ...(budgetOrchestratorMeshId ? { budgetOrchestratorMeshId } : {}),
@@ -414,5 +443,58 @@ function parseWork(value: unknown, workers: MeshJobsWorker[]): MeshJobsWorkConfi
     releaseBackoffMs: ms("releaseBackoffMs", 30_000, 5_000),
     reconcileIntervalMs: ms("reconcileIntervalMs", 60_000, 10_000),
     perToolCallMs: ms("perToolCallMs", 120_000, 1_000, 600_000),
+  };
+}
+
+const CODE_MAP_KEYS = new Set(["enabled", "binary", "timeoutMs", "maxMemoryMb", "memoryPollMs", "maxFilesHint", "maxOutputChars", "ignorePaths", "useDefaultIgnoreProfile"]);
+
+function parseCodeMap(value: unknown): FoveaConfig {
+  const fail = (sub?: string): never => {
+    throw new Error(sub ? `mesh jobs config: invalid work.codeMap.${sub}` : "mesh jobs config: invalid work.codeMap");
+  };
+  if (typeof value !== "object" || value === null || Array.isArray(value)) fail();
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw)) if (!CODE_MAP_KEYS.has(key)) fail(key);
+  if (typeof raw.enabled !== "boolean") fail("enabled");
+  const enabled = raw.enabled as boolean;
+  const rawBin = raw.binary === undefined ? "" : raw.binary;
+  if (typeof rawBin !== "string" || /[\0\r\n]/.test(rawBin)) fail("binary");
+  const binary = rawBin as string;
+  if (enabled && (!binary || !binary.startsWith("/"))) fail("binary");
+  if (!enabled && binary && !binary.startsWith("/")) fail("binary");
+
+  const intOpt = (field: string, min: number, max: number): number | undefined => {
+    if (raw[field] === undefined) return undefined;
+    const n = raw[field];
+    if (typeof n !== "number" || !Number.isInteger(n) || n < min || n > max) fail(field);
+    return n as number;
+  };
+  const timeoutMs = intOpt("timeoutMs", 100, 60_000);
+  const maxMemoryMb = intOpt("maxMemoryMb", 32, 4_096);
+  const memoryPollMs = intOpt("memoryPollMs", 25, 500);
+  const maxFilesHint = intOpt("maxFilesHint", 100, 50_000);
+  const maxOutputChars = intOpt("maxOutputChars", 256, 60_000);
+  if (raw.useDefaultIgnoreProfile !== undefined && typeof raw.useDefaultIgnoreProfile !== "boolean") {
+    fail("useDefaultIgnoreProfile");
+  }
+  const useDefaultIgnoreProfile = raw.useDefaultIgnoreProfile as boolean | undefined;
+  let ignorePaths: string[] | undefined;
+  if (raw.ignorePaths !== undefined) {
+    if (!Array.isArray(raw.ignorePaths) || raw.ignorePaths.length > 50) fail("ignorePaths");
+    ignorePaths = (raw.ignorePaths as unknown[]).map((entry) => {
+      const normalized = normalizeSafeRelativePath(entry);
+      return normalized ?? fail("ignorePaths");
+    });
+  }
+  return {
+    enabled,
+    binary,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(maxMemoryMb !== undefined ? { maxMemoryMb } : {}),
+    ...(memoryPollMs !== undefined ? { memoryPollMs } : {}),
+    ...(maxFilesHint !== undefined ? { maxFilesHint } : {}),
+    ...(maxOutputChars !== undefined ? { maxOutputChars } : {}),
+    ...(useDefaultIgnoreProfile !== undefined ? { useDefaultIgnoreProfile } : {}),
+    ...(ignorePaths !== undefined ? { ignorePaths } : {}),
   };
 }

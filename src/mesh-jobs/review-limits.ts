@@ -82,19 +82,35 @@ export interface ReviewClaimCounts {
 }
 
 /**
+ * What one attempt to record a claim wrote (rfcclub/anima#823 review). The caller gets a decision it can act on
+ * instead of a bare boolean: `reserved` and `existing` are the only outcomes that may run a review, and both mean the
+ * row the review runs under is really in the store.
+ */
+export type ReviewClaimReservation =
+  /** The row was written by this call. */
+  | { kind: "reserved" }
+  /** This exact claim was already recorded: idempotent, and the review may run under the same row. */
+  | { kind: "existing" }
+  /** A cap refused it; nothing was written. */
+  | { kind: "refused" }
+  /** The claim ID is already held by a different claim, or the insert wrote nothing: never run a review on this. */
+  | { kind: "conflict" };
+
+/**
  * The store the guard counts from (rfcclub/anima#823): the work store's review claims. Typed structurally so the
  * guard is testable without a database and so nothing here reaches GitHub: the count is already-known data.
  */
 export interface ReviewLoadStore {
   /**
-   * Counts and records one claim in a single transaction: `admit` sees the load the other claims hold and returns true
-   * to admit the claim, and the row is written only then. The decision and the reservation therefore cannot disagree,
-   * and a refused claim leaves nothing behind (rfcclub/anima#823 review).
+   * Counts and records one claim in a single immediate transaction: `admit` sees the load the other claims hold and
+   * returns true to admit the claim, and the row is written only then. The decision and the reservation therefore
+   * cannot disagree, two claims on separate connections cannot both pass a check neither alone would fail, and a
+   * refused claim leaves nothing behind (rfcclub/anima#823 review).
    */
   reserveReviewClaim(input: {
     claimId: string; reviewerMeshId: string; repo: string; number: number; head: string;
     admit: (counts: ReviewClaimCounts) => boolean;
-  }): boolean;
+  }): ReviewClaimReservation;
   /** The review was posted: the pull request stays counted until it closes or merges. */
   completeReviewClaim(claimId: string): void;
   /** The claim ended without a review (released, lost, failed): it never counted and is removed. */
@@ -153,7 +169,7 @@ export function reviewLoadGuard(input: {
       // The refusal is decided inside the transaction, where it sees the same counts the reservation would be held
       // against, and handed out of it: the store writes the row only when this returned true.
       let refusal: ReviewClaimRefusal | null = null;
-      const admitted = input.store.reserveReviewClaim({
+      const result = input.store.reserveReviewClaim({
         claimId, reviewerMeshId: reviewer, repo: job.target.repo, number: job.target.number,
         head: job.target.headSha,
         admit: (counts) => {
@@ -164,7 +180,10 @@ export function reviewLoadGuard(input: {
           return refusal === null;
         },
       });
-      return admitted ? null : refusal;
+      if (result.kind === "reserved" || result.kind === "existing") return null;
+      // A refused claim names its cap; anything else means no row was recorded, and the review must not run without
+      // one (rfcclub/anima#823 review). Both fail closed, exactly as a refusal does.
+      return refusal ?? { limit: "open-reviews", reason: "the review claim could not be recorded; not running without one" };
     },
     complete({ claimId }) {
       input.store.completeReviewClaim(claimId);

@@ -21,6 +21,7 @@ import { rereviewNoticeKey } from "./rereview";
 import { verifiedMeshSender } from "../mesh-a2a/inbox-envelope";
 import type { A2AInboxRequest } from "../continuity/mesh-ingress";
 import { BudgetDecisionRejected, parseBudgetDecision, type BudgetDecisionPolicy } from "./budget-mesh";
+import { ensureWorkOrdersSchema } from "./order-queue";
 import type { ReviewClaimCounts } from "../mesh-jobs/review-limits";
 
 export type WorkState = "queued" | "running" | "checkpointed" | "in-review" | "revising" | "accepted" | "blocked";
@@ -33,6 +34,9 @@ export interface WorkRecord {
   author: string;
   provider: string;
   model: string;
+  /** Optional stronger exploration model pinned for prewalk (#276). */
+  walkerProvider?: string;
+  walkerModel?: string;
   state: WorkState;
   generation: number;
   branch: string;
@@ -229,6 +233,8 @@ function redact(value: unknown): unknown {
 }
 
 const id = (prefix: string) => prefix + randomBytes(5).toString("hex");
+/** Generates an opaque non-credential correlation ID reusing the store's ID helper. */
+export const createWorkOpaqueId = (prefix: string): string => id(prefix);
 
 type Row = Record<string, unknown>;
 
@@ -241,6 +247,9 @@ function toWork(r: Row): WorkRecord {
     author: r.author as string,
     provider: r.provider as string,
     model: r.model as string,
+    ...(r.walker_provider && r.walker_model
+      ? { walkerProvider: r.walker_provider as string, walkerModel: r.walker_model as string }
+      : {}),
     state: r.state as WorkState,
     generation: r.generation as number,
     branch: r.branch as string,
@@ -311,6 +320,19 @@ function toStop(r: Row): StopRecord {
 
 export type RereviewNoticeKind = "review" | "offer" | "owner";
 
+export interface PrReviewerRecord {
+  meshId: string;
+  replaced: boolean;
+  coveredHead: string | null;
+  offeredHead: string | null;
+  /** True while their change request on this pull request is unanswered by an approval, even if GitHub dismissed it. */
+  heldCr: boolean;
+  /** The head they were last asked about. */
+  askedHead: string | null;
+  /** When they were last seen busy elsewhere, which restarts the handover clock. */
+  waitingSince: number | null;
+}
+
 export interface RereviewJobRecord {
   jobId: string;
   repo: string;
@@ -337,6 +359,9 @@ function toOutbox(r: Row): OutboxEntry {
 }
 
 const RESERVABLE: ReadonlySet<WorkState> = new Set(["queued", "checkpointed", "revising"]);
+
+/** The tool names the store accepts from a provider: anything else is recorded as `unknown`. */
+const KNOWN_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "publish", "record_plan"]);
 
 /**
  * How long an *unposted* review-claim row may stay untouched before it can no longer describe a live claim
@@ -367,6 +392,40 @@ export const LEGACY_ALLOWANCE_BLOCK_REASON =
 
 /** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
 export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
+
+/** Block reason written when a revising work has no job progress within reviseStallMs (rfcclub/anima#781). */
+export const REVISE_STALLED_REASON = "revise job stalled";
+/** Default stall bound (2 hours) before a revising work without job progress is parked (rfcclub/anima#781). */
+export const DEFAULT_REVISE_STALL_MS = 7_200_000;
+const REVISE_PROGRESS_EVENTS: ReadonlySet<string> = new Set([
+  "revise-dispatched", "session-reserved", "session-closed", "pull-request",
+  "lookup-retry", "lookup-recovered", "revise-round-counted",
+]);
+
+/** Latest revision dispatch anchor and progress timestamp for a work (rfcclub/anima#781). */
+export function latestReviseProgressMs(
+  events: readonly WorkEvent[],
+  head?: string | null,
+): { anchorAt: number; lastProgressAt: number; jobId: string | null } | null {
+  const normHead = head ? head.toLowerCase() : null;
+  const matchesHead = (event: WorkEvent): boolean => {
+    if (!normHead) return true;
+    const h = (event.detail as { head?: unknown } | null)?.head;
+    return typeof h === "string" && h.toLowerCase() === normHead;
+  };
+  const anchor = events.filter((e) => e.kind === "revise-dispatched" && matchesHead(e)).at(-1)
+    ?? events.filter((e) => e.kind === "changes-requested" && matchesHead(e)).at(-1);
+  if (!anchor) return null;
+  const anchorAt = Date.parse(anchor.at) || 0;
+  let lastProgressAt = anchorAt;
+  for (const event of events) {
+    if (event.seq <= anchor.seq || !REVISE_PROGRESS_EVENTS.has(event.kind)) continue;
+    const at = Date.parse(event.at) || 0;
+    if (at > lastProgressAt) lastProgressAt = at;
+  }
+  const rawJob = anchor.kind === "revise-dispatched" ? (anchor.detail as { jobId?: unknown } | null)?.jobId : null;
+  return { anchorAt, lastProgressAt, jobId: typeof rawJob === "string" && rawJob ? rawJob : null };
+}
 
 /** Records the no-progress block with the reason the reconciler recognizes (rfcclub/anima#712). */
 export function noProgressReason(maxStalledRounds: number): string {
@@ -457,7 +516,7 @@ export class WorkStore {
     this.db.run("CREATE INDEX IF NOT EXISTS idx_work_events_work ON work_events(work_id, seq)");
     // Columns added after the first schema: nullable, added on open when missing.
     const workColumns = (this.db.query("PRAGMA table_info(works)").all() as Array<{ name: string }>).map((c) => c.name);
-    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT"]) {
+    for (const column of ["pr_number INTEGER", "pr_head TEXT", "pr_url TEXT", "start_job_id TEXT", "walker_provider TEXT", "walker_model TEXT"]) {
       if (!workColumns.includes(column.split(" ")[0]!)) this.db.run(`ALTER TABLE works ADD COLUMN ${column}`);
     }
     // Operations that reach outside (enqueue a review, enqueue a revise, confirm a job). The key makes each one
@@ -524,6 +583,33 @@ export class WorkStore {
       )
     `);
     this.db.run("CREATE INDEX IF NOT EXISTS idx_rereview_notices_head ON rereview_notices(repo, number, head)");
+    // Who a pull request outside the work loop was given to: they stay with it across heads.
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS pr_reviewers (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        mesh_id TEXT NOT NULL,
+        assigned_at INTEGER NOT NULL,
+        replaced INTEGER NOT NULL DEFAULT 0,
+        covered_head TEXT,
+        offered_head TEXT,
+        PRIMARY KEY (repo, number, mesh_id)
+      )
+    `);
+    const reviewerColumns = (this.db.query("PRAGMA table_info(pr_reviewers)").all() as Array<{ name: string }>).map((c) => c.name);
+    for (const column of ["held_cr INTEGER NOT NULL DEFAULT 0", "asked_head TEXT", "waiting_since INTEGER"]) {
+      if (!reviewerColumns.includes(column.split(" ")[0]!)) this.db.run(`ALTER TABLE pr_reviewers ADD COLUMN ${column}`);
+    }
+    this.db.run("CREATE TABLE IF NOT EXISTS pr_review_queue (mesh_id TEXT PRIMARY KEY, position INTEGER NOT NULL)");
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS pr_review_heads (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head TEXT NOT NULL,
+        first_asked_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, number, head)
+      )
+    `);
     // A notice is recorded before it is sent (`delivered_at` null) and marked delivered only once the mesh took it,
     // so a send that failed is retried on a later tick instead of being lost (rfcclub/anima#730).
     const noticeColumns = (this.db.query("PRAGMA table_info(rereview_notices)").all() as Array<{ name: string }>).map((c) => c.name);
@@ -648,6 +734,7 @@ export class WorkStore {
         decided.forEach((row, i) => this.db.run("UPDATE budget_requests SET decided_seq = ? WHERE rowid = ?", [i + 1, row.rowid]));
       })();
     }
+    ensureWorkOrdersSchema(this.db);
   }
 
   private stamp(): string {
@@ -689,11 +776,12 @@ export class WorkStore {
       }
       const at = this.stamp();
       this.db.run(
-        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, state, branch, root, caps_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
+        `INSERT INTO works (work_id, repo, issue, approved_digest, author, provider, model, walker_provider, walker_model, state, branch, root, caps_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
         [
           workId, input.repo, input.issue, input.approvedDigest.toLowerCase(),
           input.config.author, input.config.provider, input.config.model,
+          input.config.walker?.provider ?? null, input.config.walker?.model ?? null,
           `work/${input.issue}-${workId}`, join(this.rootBase, input.repo, workId),
           JSON.stringify(input.config.caps), at, at,
         ],
@@ -1633,7 +1721,8 @@ export class WorkStore {
   }): { key: string; inserted: boolean } {
     return this.db.transaction(() => {
       const work = this.mustGet(input.workId);
-      if (work.state !== "checkpointed" || work.root !== input.root || work.generation !== input.generation ||
+      const stalledRetry = work.state === "blocked" && work.blockedReason === REVISE_STALLED_REASON;
+      if ((work.state !== "checkpointed" && !stalledRetry) || work.root !== input.root || work.generation !== input.generation ||
           work.prNumber !== input.number || work.prHead?.toLowerCase() !== input.head) {
         throw new Error("retry refused: work or recorded PR head changed");
       }
@@ -1649,12 +1738,22 @@ export class WorkStore {
         throw new Error("retry refused: there is no matching trusted, stopped checkpoint");
       }
       const events = this.listEvents(work.workId);
-      const recovery = events.filter((event) => event.kind === "operator-recovery").at(-1);
+      const anchorKind = stalledRetry ? "revise-stalled" : "operator-recovery";
+      const recovery = events.filter((event) => event.kind === anchorKind).at(-1);
       if (!recovery || recovery.seq !== input.recoverySeq ||
           events.some((event) => event.kind === "session-reserved" && event.seq > recovery.seq)) {
-        throw new Error("retry refused: work has no unused operator recovery");
+        throw new Error(stalledRetry ? "retry refused: work has no unused revise-stalled event" : "retry refused: work has no unused operator recovery");
       }
-      const key = `revise-retry:${work.workId}@${input.head}:recovery:${recovery.seq}`;
+      if (stalledRetry) {
+        const detail = recovery.detail as { head?: unknown; jobId?: unknown } | null;
+        if (typeof detail?.head !== "string" || detail.head.toLowerCase() !== input.head.toLowerCase() ||
+            typeof detail?.jobId !== "string" || detail.jobId.toLowerCase() !== input.failedJobId.toLowerCase()) {
+          throw new Error("retry refused: failed job does not match the stalled revision");
+        }
+      }
+      const key = stalledRetry
+        ? `revise-retry:${work.workId}@${input.head}:stalled:${recovery.seq}`
+        : `revise-retry:${work.workId}@${input.head}:recovery:${recovery.seq}`;
       const previous = events.find((event) => event.kind === "operator-revise-retry" &&
         (event.detail as { recoverySeq?: unknown }).recoverySeq === recovery.seq);
       if (previous) {
@@ -1881,6 +1980,113 @@ export class WorkStore {
     }).immediate();
   }
 
+  /** Atomically parks a stalled revising work if state, generation, head, events, and open sessions are still clean. */
+  parkStalledRevision(input: {
+    workId: string; author: string; generation: number; head: string;
+    jobId: string | null; elapsedMs: number; eventSeq: number;
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "revising" || work.author !== input.author || work.generation !== input.generation ||
+          (work.prHead ?? "").toLowerCase() !== input.head.toLowerCase() ||
+          (this.listEvents(input.workId).at(-1)?.seq ?? 0) !== input.eventSeq) return false;
+      if (this.listSessions(input.workId).some((session) => session.endedAt === null)) return false;
+      this.setState(input.workId, "blocked", REVISE_STALLED_REASON);
+      this.writeEvent(input.workId, "revise-stalled", {
+        jobId: input.jobId, head: input.head, elapsedMs: input.elapsedMs,
+      });
+      return true;
+    }).immediate();
+  }
+
+  /**
+   * Atomically closes a proven-abandoned running revision session as endedUnknown and parks the work as stalled.
+   * Caller must hold the work lock and have verified that Mesh holds no active claim on the session's job.
+   */
+  parkAbandonedRunningRevision(input: {
+    workId: string; author: string; generation: number; head: string;
+    sessionId: string; jobId: string; elapsedMs: number; eventSeq: number;
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "running" || work.author !== input.author || work.generation !== input.generation ||
+          (work.prHead ?? "").toLowerCase() !== input.head.toLowerCase() ||
+          (this.listEvents(input.workId).at(-1)?.seq ?? 0) !== input.eventSeq) return false;
+      const open = this.listSessions(input.workId).filter((session) => session.endedAt === null);
+      if (open.length !== 1 || open[0]!.sessionId !== input.sessionId || open[0]!.jobId !== input.jobId) return false;
+      const session = open[0]!;
+      const elapsed = this.now() - Date.parse(session.startedAt);
+      const chargedMs = session.deadlineMs + (elapsed > session.deadlineMs ? session.graceMs : 0);
+      this.db.run(
+        "UPDATE work_sessions SET ended_at = ?, stop_cause = 'unknown', iterations = ?, exec_ms = ?, ended_unknown = 1 WHERE session_id = ? AND ended_at IS NULL",
+        [this.stamp(), work.caps.maxIterationsPerSession, chargedMs, session.sessionId],
+      );
+      this.charge(work.workId, work.caps.maxIterationsPerSession, chargedMs);
+      this.writeEvent(work.workId, "session-recovered", {
+        no: session.no, chargedMs, outcome: "unknown", abandonedRunning: true,
+      });
+      this.setState(work.workId, "blocked", REVISE_STALLED_REASON);
+      this.writeEvent(work.workId, "revise-stalled", {
+        jobId: input.jobId, head: input.head, sessionId: input.sessionId, elapsedMs: input.elapsedMs, abandonedRunning: true,
+      });
+      return true;
+    }).immediate();
+  }
+
+  /** Atomically transitions a stalled-blocked work back to revising and records dispatch only if unchanged during enqueue. */
+  admitStalledRevisionRetry(input: {
+    workId: string; generation: number; number: number; head: string;
+    stalledSeq: number; jobId: string; outboxKey: string;
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "blocked" || work.blockedReason !== REVISE_STALLED_REASON ||
+          work.generation !== input.generation || work.prNumber !== input.number ||
+          (work.prHead ?? "").toLowerCase() !== input.head.toLowerCase()) return false;
+      const events = this.listEvents(input.workId);
+      const stalled = events.filter((event) => event.kind === "revise-stalled").at(-1);
+      if (!stalled || stalled.seq !== input.stalledSeq) return false;
+      const stalledHead = typeof (stalled.detail as { head?: unknown } | null)?.head === "string"
+        ? (stalled.detail as { head: string }).head : "";
+      if (!stalledHead || stalledHead.toLowerCase() !== input.head.toLowerCase()) return false;
+      if (events.some((event) => event.kind === "session-reserved" && event.seq > stalled.seq)) return false;
+      this.setState(input.workId, "revising");
+      this.writeEvent(input.workId, "revise-dispatched", {
+        jobId: input.jobId, head: input.head, number: input.number, outboxKey: input.outboxKey,
+      });
+      return true;
+    }).immediate();
+  }
+
+  /** Idempotently records a late claim or Mesh report on a stalled-parked work without altering its blocked state. */
+  recordLateReviseReport(input: {
+    workId: string; generation: number; jobId: string; head: string; jobState: string; outcome?: string;
+  }): boolean {
+    return this.db.transaction(() => {
+      const work = this.getWork(input.workId);
+      if (!work || work.state !== "blocked" || work.blockedReason !== REVISE_STALLED_REASON ||
+          work.generation !== input.generation ||
+          (work.prHead ?? "").toLowerCase() !== input.head.toLowerCase()) return false;
+      const events = this.listEvents(input.workId);
+      const stalled = events.filter((event) => event.kind === "revise-stalled").at(-1);
+      if (!stalled) return false;
+      const stalledHead = typeof (stalled.detail as { head?: unknown } | null)?.head === "string"
+        ? (stalled.detail as { head: string }).head : "";
+      if (!stalledHead || stalledHead.toLowerCase() !== input.head.toLowerCase()) return false;
+      const isLateClaim = input.jobState === "late-claim";
+      if (events.some((event) => {
+        if (event.kind !== "revise-late-report" || event.seq <= stalled.seq) return false;
+        const detail = event.detail as { jobId?: unknown; jobState?: unknown } | null;
+        return detail?.jobId === input.jobId && (detail?.jobState === "late-claim") === isLateClaim;
+      })) return false;
+      this.writeEvent(input.workId, "revise-late-report", {
+        jobId: input.jobId, head: input.head, jobState: input.jobState,
+        ...(input.outcome ? { outcome: input.outcome } : {}),
+      });
+      return true;
+    }).immediate();
+  }
+
   /**
    * Replace a still-pending operation's payload (rfcclub/anima#736). The review job's chosen reviewers are written
    * here before the enqueue is attempted, so a retry sends the same eligible list the queue may already hold.
@@ -1923,8 +2129,7 @@ export class WorkStore {
     );
     if (step.kind === "tool") {
       // Never persist a provider-supplied tool name unless it is one of the host's known tools.
-      const tool = step.toolName === "bash" || step.toolName === "read" || step.toolName === "write" ||
-        step.toolName === "edit" || step.toolName === "publish" ? step.toolName : "unknown";
+      const tool = step.toolName !== undefined && KNOWN_TOOLS.has(step.toolName) ? step.toolName : "unknown";
       this.db.transaction(() => {
         insert();
         this.writeEvent(step.workId, "tool-started", {
@@ -1936,6 +2141,22 @@ export class WorkStore {
       insert();
     }
     return stepId;
+  }
+
+  /**
+   * Records the result of one tool call (rfcclub/anima#883): its outcome and duration, never its arguments or output.
+   * A session whose calls keep returning nothing is then visible from the work store alone.
+   */
+  recordToolResult(input: {
+    workId: string; toolName: string; outcome: "ok" | "error" | "empty"; durationMs: number;
+    stepId?: string; conversationSessionId?: string; workSessionId?: string;
+  }): void {
+    const tool = KNOWN_TOOLS.has(input.toolName) ? input.toolName : "unknown";
+    this.writeEvent(input.workId, "tool-result", {
+      stepId: input.stepId ?? null, conversationSessionId: input.conversationSessionId ?? null,
+      workSessionId: input.workSessionId ?? null,
+      tool, outcome: input.outcome, durationMs: Math.max(0, Math.round(input.durationMs)),
+    });
   }
 
   /** `completed` closes the step for good; `unknown` keeps it open until `resolveSteps`. A finished step never reopens. */
@@ -2003,6 +2224,68 @@ export class WorkStore {
       [key, input.repo.toLowerCase(), input.number, input.head.toLowerCase(), input.login.toLowerCase(), input.kind, this.now()],
     );
     return r.changes > 0;
+  }
+
+  /** Everyone this pull request was ever given to, oldest first. */
+  prReviewers(repo: string, number: number): PrReviewerRecord[] {
+    const rows = this.db.query(
+      `SELECT mesh_id, replaced, covered_head, offered_head, held_cr, asked_head, waiting_since
+         FROM pr_reviewers WHERE repo = ? AND number = ? ORDER BY assigned_at, rowid`,
+    ).all(repo.toLowerCase(), number) as Array<{
+      mesh_id: string; replaced: number; covered_head: string | null; offered_head: string | null;
+      held_cr: number; asked_head: string | null; waiting_since: number | null;
+    }>;
+    return rows.map((row) => ({
+      meshId: row.mesh_id, replaced: row.replaced === 1, coveredHead: row.covered_head, offeredHead: row.offered_head,
+      heldCr: row.held_cr === 1, askedHead: row.asked_head, waitingSince: row.waiting_since,
+    }));
+  }
+
+  addPrReviewer(repo: string, number: number, meshId: string, offeredHead: string | null = null): void {
+    this.db.run(
+      "INSERT OR IGNORE INTO pr_reviewers (repo, number, mesh_id, assigned_at, offered_head) VALUES (?, ?, ?, ?, ?)",
+      [repo.toLowerCase(), number, meshId, this.now(), offeredHead],
+    );
+  }
+
+  /** Someone else was asked in this reviewer's place for this head; `replaced` also drops them from later heads. */
+  coverPrReviewer(repo: string, number: number, meshId: string, head: string, replaced: boolean): void {
+    this.db.run(
+      "UPDATE pr_reviewers SET covered_head = ?, replaced = MAX(replaced, ?) WHERE repo = ? AND number = ? AND mesh_id = ?",
+      [head, replaced ? 1 : 0, repo.toLowerCase(), number, meshId],
+    );
+  }
+
+  /** What the queue learns about one reviewer of one pull request; an omitted field is left as it was. */
+  markPrReviewer(repo: string, number: number, meshId: string, mark: { heldCr?: boolean; askedHead?: string; waitingSince?: number }): void {
+    this.db.run(
+      `UPDATE pr_reviewers SET held_cr = COALESCE(?, held_cr), asked_head = COALESCE(?, asked_head),
+         waiting_since = COALESCE(?, waiting_since) WHERE repo = ? AND number = ? AND mesh_id = ?`,
+      [mark.heldCr === undefined ? null : mark.heldCr ? 1 : 0, mark.askedHead ?? null, mark.waitingSince ?? null,
+        repo.toLowerCase(), number, meshId],
+    );
+  }
+
+  reviewQueue(): Record<string, number> {
+    const rows = this.db.query("SELECT mesh_id, position FROM pr_review_queue").all() as Array<{ mesh_id: string; position: number }>;
+    return Object.fromEntries(rows.map((row) => [row.mesh_id, row.position]));
+  }
+
+  moveReviewerToBack(meshId: string): void {
+    this.db.run(
+      `INSERT INTO pr_review_queue (mesh_id, position) VALUES (?, (SELECT COALESCE(MAX(position), 0) + 1 FROM pr_review_queue))
+         ON CONFLICT(mesh_id) DO UPDATE SET position = excluded.position`,
+      [meshId],
+    );
+  }
+
+  /** When this head was first put to a reviewer; records it on the first call. */
+  prHeadFirstAsked(repo: string, number: number, head: string): number {
+    const key = [repo.toLowerCase(), number, head.toLowerCase()];
+    this.db.run("INSERT OR IGNORE INTO pr_review_heads (repo, number, head, first_asked_at) VALUES (?, ?, ?, ?)", [...key, this.now()]);
+    const row = this.db.query("SELECT first_asked_at FROM pr_review_heads WHERE repo = ? AND number = ? AND head = ?")
+      .get(...key) as { first_asked_at: number };
+    return row.first_asked_at;
   }
 
   /** True once the mesh took this notice, so it is never sent again. */
@@ -2112,29 +2395,44 @@ export class WorkStore {
    * nothing, so a refused claim never leaves a row behind and the decision can never disagree with the reservation.
    * The claimed pull request and the claiming reviewer are excluded from both counts, so re-reviewing a pull request a
    * reviewer already holds adds nothing to either cap.
+   *
+   * The transaction is taken with `BEGIN IMMEDIATE`, so the write lock is held before the counts are read: two claims
+   * on separate connections cannot both read an available slot and then both insert (rfcclub/anima#823 review). The
+   * result is typed, so a caller can tell a refusal from a reservation that failed to be written and never runs a
+   * review without a recorded row.
    */
   reserveReviewClaim(input: {
     claimId: string; reviewerMeshId: string; repo: string; number: number; head: string;
     admit: (counts: ReviewClaimCounts) => boolean;
-  }): boolean {
+  }): ReviewClaimReservation {
     const reviewer = input.reviewerMeshId.toLowerCase();
     const repo = input.repo.toLowerCase();
     const head = input.head.toLowerCase();
-    return this.db.transaction((): boolean => {
+    return this.db.transaction((): ReviewClaimReservation => {
       this.pruneReviewClaims();
+      // An existing row for this claim is the same reservation: idempotent, and it must not be counted against itself.
+      const existing = this.db.query(
+        "SELECT reviewer_mesh_id, repo, number FROM review_claims WHERE claim_id = ?",
+      ).get(input.claimId) as { reviewer_mesh_id: string; repo: string; number: number } | null;
+      if (existing) {
+        return existing.reviewer_mesh_id === reviewer && existing.repo === repo && existing.number === input.number
+          ? { kind: "existing" }
+          : { kind: "conflict" };
+      }
       const otherOpenReviews = (this.db.query(
         "SELECT COUNT(DISTINCT repo || '#' || number) AS n FROM review_claims WHERE reviewer_mesh_id = ? AND NOT (repo = ? AND number = ?)",
       ).get(reviewer, repo, input.number) as { n: number }).n;
       const otherReviewersOnHead = (this.db.query(
         "SELECT COUNT(DISTINCT reviewer_mesh_id) AS n FROM review_claims WHERE repo = ? AND number = ? AND head = ? AND reviewer_mesh_id <> ?",
       ).get(repo, input.number, head, reviewer) as { n: number }).n;
-      if (!input.admit({ otherOpenReviews, otherReviewersOnHead })) return false;
-      this.db.run(
+      if (!input.admit({ otherOpenReviews, otherReviewersOnHead })) return { kind: "refused" };
+      const written = this.db.run(
         "INSERT OR IGNORE INTO review_claims (claim_id, reviewer_mesh_id, repo, number, head, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?)",
         [input.claimId, reviewer, repo, input.number, head, this.stamp(), this.stamp()],
       );
-      return true;
-    })();
+      // A row for this claim_id is what the review runs under: without one, the caller must not start the review.
+      return written.changes > 0 ? { kind: "reserved" } : { kind: "conflict" };
+    }).immediate();
   }
 
   /** The review was posted: the pull request stays counted as one the reviewer holds until it closes or merges. */

@@ -83,6 +83,8 @@ export interface WorkCallLink {
   jobId: string;
   claimId: string;
   sessionNo: number;
+  /** Prewalk phase for this provider/compaction call when two-model prewalk is active (#276). */
+  phase?: "walker" | "executor";
 }
 
 export interface ProviderRequest {
@@ -109,6 +111,8 @@ export interface ProviderRequest {
   thinking?: { budget: 'low' | 'medium' | 'high' };
   /** Response effort tier — maps to max_tokens. */
   effort?: 'fast' | 'normal' | 'deep';
+  /** Reasoning effort for models that accept it; sent only when the model entry lists the value. Does not change max_tokens. */
+  reasoningEffort?: string;
   /** Cache key for the static prefix. Set by providers that support cache_control breakpoints (DeepSeek, MiniMax, Anthropic). */
   staticHash?: string;
   /** Optional provider routing key for a shared headless prompt and its granted tool schemas. */
@@ -183,6 +187,12 @@ export interface Provider {
    *  Protocol compatibility (e.g. speaking OpenAI's chat format) never implies
    *  this on its own; it must be explicitly configured true per endpoint. */
   readonly sharedSafe?: boolean;
+  /** True only when this provider keeps prompt content on this machine (a
+   *  loopback endpoint or a purely local process). Absent means unknown, and
+   *  every local-only payload (the shared-knowledge catalog and passages) fails
+   *  closed to a provider that is not explicitly local (see
+   *  src/shared-knowledge/boundary.ts). */
+  readonly localOnly?: boolean;
   query(
     req: ProviderRequest,
   ): AsyncGenerator<ProviderChunk> | Promise<ProviderResponse>;

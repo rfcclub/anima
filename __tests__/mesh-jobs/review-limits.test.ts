@@ -69,6 +69,13 @@ function fakeStore() {
       const reviewer = input.reviewerMeshId.toLowerCase();
       const repo = input.repo.toLowerCase();
       const head = input.head.toLowerCase();
+      const existing = rows.get(input.claimId);
+      if (existing) {
+        // The same claim twice is idempotent; a claim ID held by another claim is a conflict, never a reservation.
+        return existing.reviewer === reviewer && existing.repo === repo && existing.number === input.number
+          ? { kind: "existing" as const }
+          : { kind: "conflict" as const };
+      }
       const others = new Set<string>();
       const headReviewers = new Set<string>();
       for (const row of rows.values()) {
@@ -79,9 +86,9 @@ function fakeStore() {
         if (row.head === head && row.reviewer !== reviewer) headReviewers.add(row.reviewer);
       }
       const counts: ReviewClaimCounts = { otherOpenReviews: others.size, otherReviewersOnHead: headReviewers.size };
-      if (!input.admit(counts)) return false;
-      if (!rows.has(input.claimId)) rows.set(input.claimId, { reviewer, repo, number: input.number, head, state: "claimed" });
-      return true;
+      if (!input.admit(counts)) return { kind: "refused" as const };
+      rows.set(input.claimId, { reviewer, repo, number: input.number, head, state: "claimed" });
+      return { kind: "reserved" as const };
     },
     completeReviewClaim(claimId: string): void {
       const row = rows.get(claimId);
@@ -156,6 +163,25 @@ describe("reviewLoadGuard", () => {
     guard.complete({ claimId: "c1" });
     expect(store.rows.size).toBe(0); // an outside reviewer records nothing
     expect(guard.reserve({ agent: "cleo", claimId: "c2", job: jobAt("rfcclub/anima", 2) })).toBeNull();
+  });
+
+  test("a store that could not record the claim never runs the review, even with capacity free", () => {
+    const store = fakeStore();
+    // The insert silently wrote nothing: the guard must fail closed rather than let a review run unreserved.
+    const broken: ReviewLoadStore = {
+      ...store,
+      reserveReviewClaim: (input) => {
+        input.admit({ otherOpenReviews: 0, otherReviewersOnHead: 0 });
+        return { kind: "conflict" };
+      },
+    };
+    const guard = reviewLoadGuard({ store: broken, reviewers: POOL, limits: { maxOpenReviewsPerReviewer: 2 } });
+    expect(guard.reserve({ agent: "cleo", claimId: "c1", job: jobAt("rfcclub/anima", 1) })).not.toBeNull();
+    // And its claim ID being already held elsewhere is equally a refusal, never an admitted claim.
+    const conflicting: ReviewLoadStore = { ...store, reserveReviewClaim: () => ({ kind: "conflict" }) };
+    expect(reviewLoadGuard({ store: conflicting, reviewers: POOL, limits: { maxReviewersPerPr: 2 } })
+      .reserve({ agent: "cleo", claimId: "c2", job: jobAt("rfcclub/anima", 2) })).not.toBeNull();
+    expect(store.rows.size).toBe(0); // nothing was reserved, so nothing is left behind
   });
 
   test("a released claim frees the slot at once, without waiting for the pull request to close", () => {

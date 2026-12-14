@@ -13,6 +13,7 @@ import { WorkStore } from "../../src/work/store";
 import { createWorkHandler, type SessionExecutor, type SessionResult } from "../../src/work/consumer";
 import { PUBLISH_FALLBACK_NO_PR_PREFIX } from "../../src/work/evidence";
 import { issueDigest12 } from "../../src/work/approval";
+import type { IssueClaimPort } from "../../src/work/issue-claims";
 import { loadWorkConfig } from "../../src/work/config";
 import { captureLimitHandoff, shouldContinueAfterLimit } from "../../src/work/production";
 import { publishCommittedWork } from "../../src/work/publish-fallback";
@@ -121,7 +122,7 @@ class FakeExecutor implements SessionExecutor {
   }
 }
 
-function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidenceOptions?: Array<{ revise: boolean; expectHead?: string }>; evidence?: (workId: string, options?: { revise: boolean; expectHead?: string }) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; recordStop?: (input: import("../../src/work/stops").StopInput) => unknown; checkpointCommit?: HostCheckpointCommit; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string; pushedSha?: string }> } = {}) {
+function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidenceOptions?: Array<{ revise: boolean; expectHead?: string }>; evidence?: (workId: string, options?: { revise: boolean; expectHead?: string }) => Promise<{ ok: true; url: string } | { ok: false; reason: string }>; agent?: string; authors?: string[]; releaseBackoffMs?: number; findPublishedPr?: () => Promise<boolean>; recordStop?: (input: import("../../src/work/stops").StopInput) => unknown; checkpointCommit?: HostCheckpointCommit; issueClaims?: IssueClaimPort; publishFallback?: (input: { work: unknown; kind: "start-work" | "revise"; stopCause: string; limitTerminal?: boolean }) => Promise<{ published: boolean; reason?: string; host?: { sha: string; prOutput: string; checks: string[] }; hostPushed?: boolean; hostSha?: string; pushedSha?: string }> } = {}) {
   const jobs = over.jobs ?? new FakeJobs();
   const executor = over.executor ?? new FakeExecutor();
   const logs: string[] = [];
@@ -138,6 +139,7 @@ function build(over: { executor?: FakeExecutor; jobs?: FakeJobs; evidenceOptions
     ...(over.publishFallback ? { publishFallback: over.publishFallback as never } : {}),
     ...(over.recordStop ? { recordStop: over.recordStop as never } : {}),
     ...(over.checkpointCommit ? { checkpointCommit: over.checkpointCommit as never } : {}),
+    ...(over.issueClaims ? { issueClaims: over.issueClaims } : {}),
     log: (_level, message) => { logs.push(message); },
   });
   const consumer = new MeshJobConsumer({
@@ -204,6 +206,65 @@ test("work-pool-lane-limit: four lanes run six queued works without duplicate wr
   expect(jobs.reports).toEqual([]);
   expect(new Set(started.map(({ author }) => author)).size).toBe(4);
   expect(new Set(started.map(({ issue }) => issue)).size).toBe(4);
+});
+
+describe("a revise that ends done with a dirty tree (rfcclub/anima#841)", () => {
+  test("is not counted as a finished round: it blocks and records why", async () => {
+    const config = loadWorkConfig({ externalAdapter: "low" });
+    const { work } = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    const head = "a".repeat(40);
+    store.recordPullRequest(work.workId, { number: 12, head, url: "https://github.com/example/repo/pull/12" });
+    store.setState(work.workId, "revising");
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? head : " M src/x.ts\n" });
+    const handler = createWorkHandler({
+      store, config, github, heartbeatMs: 10,
+      executor: {
+        adapterKind: "low", ready: () => ({ ok: true }),
+        async runSession() { return { stopCause: "done", iterations: 3, execMs: 1000, cessation: "proven" }; },
+      },
+      continuation: () => ({ ok: true }),
+      recordStop: (input) => recordStop(input),
+      collectEvidence: async () => ({ ok: false, reason: "no new commit since the review that asked for changes" }),
+    });
+    const jobs = new FakeJobs();
+    const job = workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } });
+    store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head, number: 12 });
+    jobs.queued.push(job);
+    const claim = (await jobs.claim())!;
+    await handler.run({ worker: config.author, claim, job, jobs });
+
+    const blocked = store.getWork(work.workId)!.blockedReason;
+    expect(blocked).toContain("dirty tree at done");
+    expect(blocked).toContain("no new commit since the review that asked for changes");
+    expect(store.listEvents(work.workId).some((event) => event.kind === "dirty-tree-at-done")).toBe(true);
+  });
+  test("with a verified head, the reason names the leftover edits and does not claim no head was published", async () => {
+    const config = loadWorkConfig({ externalAdapter: "low" });
+    const { work } = store.createWork({ repo: "example/repo", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0", config });
+    const head = "a".repeat(40);
+    store.recordPullRequest(work.workId, { number: 12, head, url: "https://github.com/example/repo/pull/12" });
+    store.setState(work.workId, "revising");
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? head : " M src/x.ts\n" });
+    const handler = createWorkHandler({
+      store, config, github, heartbeatMs: 10,
+      executor: {
+        adapterKind: "low", ready: () => ({ ok: true }),
+        async runSession() { return { stopCause: "done", iterations: 3, execMs: 1000, cessation: "proven" }; },
+      },
+      continuation: () => ({ ok: true }),
+      recordStop: (input) => recordStop(input),
+      collectEvidence: async () => ({ ok: true, url: "https://github.com/example/repo/pull/12" }),
+    });
+    const jobs = new FakeJobs();
+    const job = workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } });
+    store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head, number: 12 });
+    jobs.queued.push(job);
+    const claim = (await jobs.claim())!;
+    await handler.run({ worker: config.author, claim, job, jobs });
+
+    expect(store.getWork(work.workId)!.blockedReason).toBe("dirty tree at done: uncommitted edits remain beside the verified head");
+    expect(store.listEvents(work.workId).some((event) => event.kind === "dirty-tree-at-done")).toBe(true);
+  });
 });
 
 describe("an issue given directly to an agent", () => {
@@ -650,7 +711,9 @@ describe("caps and approval", () => {
     const created = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, config: loadWorkConfig({}), workId: "wabc1234ef0" }).work;
     store.setState(created.workId, "revising");
     store.recordPullRequest(created.workId, { number: 12, head: "a".repeat(40), url: "https://github.com/rfcclub/anima/pull/12" });
-    jobs.queued.push(workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: "a".repeat(40) } }));
+    const reviseJob = workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: "a".repeat(40) } });
+    store.appendEvent(created.workId, "revise-dispatched", { jobId: reviseJob.id, head: "a".repeat(40), number: 12 });
+    jobs.queued.push(reviseJob);
     await consumer.tick();
     expect(store.getWork(created.workId)!.state).toBe("in-review");
     expect(jobs.reports[0]!.report).toEqual({ outcome: "done", evidenceRef: "https://github.com/rfcclub/anima/pull/12" });
@@ -1049,6 +1112,7 @@ describe("host publish fallback", () => {
     });
     const jobs = new FakeJobs();
     const job = workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } });
+    store.appendEvent(work.workId, "revise-dispatched", { jobId: job.id, head, number: 12 });
     jobs.queued.push(job);
     const claim = (await jobs.claim())!;
     const outcome = await handler.run({ worker: config.author, claim, job, jobs });
@@ -1071,7 +1135,9 @@ describe("host publish fallback", () => {
       inputs.push(input);
       return { published: false, reason: "working tree is not clean" };
     } });
-    jobs.queued.push(workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: "a".repeat(40) } }));
+    const reviseJob = workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: "a".repeat(40) } });
+    store.appendEvent(created.workId, "revise-dispatched", { jobId: reviseJob.id, head: "a".repeat(40), number: 12 });
+    jobs.queued.push(reviseJob);
     await consumer.tick();
     // Its uncommitted work must reach the host publish (#682 checks apply), and the decline must not block for a limit.
     expect(inputs).toHaveLength(1);
@@ -1102,7 +1168,9 @@ describe("host publish fallback", () => {
       evidenceOptions,
       evidence: async () => ({ ok: true, url }),
     });
-    jobs.queued.push(workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } }));
+    const reviseJob = workJob({ type: "revise", target: { repo: work.repo, kind: "pr", number: 12, headSha: head } });
+    store.appendEvent(work.workId, "revise-dispatched", { jobId: reviseJob.id, head, number: 12 });
+    jobs.queued.push(reviseJob);
     await consumer.tick();
 
     expect(checkpoints).toBe(0);
@@ -1142,12 +1210,47 @@ describe("host publish fallback", () => {
         return { ok: true, url };
       },
     });
-    jobs.queued.push(workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD } }));
+    const reviseJob = workJob({ type: "revise", target: { repo: "rfcclub/anima", kind: "pr", number: 12, headSha: HEAD } });
+    store.appendEvent(created.workId, "revise-dispatched", { jobId: reviseJob.id, head: HEAD, number: 12 });
+    jobs.queued.push(reviseJob);
     await consumer.tick();
     expect(pushes).toBe(1);
     expect(store.getWork(created.workId)?.prHead).toBe(NEXT);
     expect(store.listEvents(created.workId).filter((event) => event.kind === "revise-round-stalled")).toEqual([]);
     expect(store.getWork(created.workId)?.state).not.toBe("blocked");
+  });
+
+  test("a revise that says done over a dirty tree the host cannot publish is blocked with that reason (#841)", async () => {
+    // The session edited the pull request branch and then stopped as done without committing or publishing. The host
+    // publish declares the tree unclean, and this lane has no host publish at all: the round must not be reported done
+    // and must not read as "no verified pull request" (the pull request exists; its head simply did not move).
+    const HEAD = "a".repeat(40);
+    const url = "https://github.com/rfcclub/anima/pull/12";
+    const created = store.createWork({ repo: "rfcclub/anima", issue: 7, approvedDigest: DIGEST, workId: "wabc1234ef0",
+      config: loadWorkConfig({}) }).work;
+    store.recordPullRequest(created.workId, { number: 12, head: HEAD, url });
+    store.setState(created.workId, "revising");
+    const executor = new FakeExecutor();
+    executor.results.push({ stopCause: "done", iterations: 3, execMs: 90_000, cessation: "proven" });
+    const recordStop = createStopRecorder({ store, read: (_tree, args) => args[0] === "rev-parse" ? HEAD : " M src/example.ts\n" });
+    const { jobs, consumer } = build({
+      executor, recordStop,
+      publishFallback: async () => ({ published: false, reason: "working tree is not clean" }),
+      evidence: async () => ({ ok: false, reason: "no new commit since the review that asked for changes" }),
+    });
+    const reviseJob = workJob({ type: "revise", target: { repo: created.repo, kind: "pr", number: 12, headSha: HEAD } });
+    store.appendEvent(created.workId, "revise-dispatched", { jobId: reviseJob.id, head: HEAD, number: 12 });
+    jobs.queued.push(reviseJob);
+    await consumer.tick();
+
+    // A block is reported to Mesh as failed, never as done: the round did not finish.
+    expect(jobs.reports.map(({ report }) => report.outcome)).toEqual(["failed"]);
+    const work = store.getWork(created.workId)!;
+    expect(work.state).toBe("blocked");
+    expect(work.blockedReason).toContain("dirty tree at done");
+    // The evidence failure is kept after the specific prefix: the operator must not lose the real cause.
+    expect(work.blockedReason).toContain("no new commit since the review that asked for changes");
+    expect(work.blockedReason).not.toContain("no verified pull request");
   });
 
   test("SC-026 max_reached sets limitTerminal only when a cap is exhausted", async () => {
@@ -2151,5 +2254,148 @@ describe("limit checkpoint adoption is durable (#682 revision)", () => {
     jobs.queued.push(workJob());
     await consumer.tick();
     expect(receivedHead).toBe(HEAD);
+  });
+});
+
+describe("issue claim lifecycle (#833)", () => {
+  function fakeClaims(over: Partial<IssueClaimPort> = {}) {
+    const claimed: Array<{ repo: string; issue: number; author: string; branch: string }> = [];
+    const released: Array<{ repo: string; issue: number; author: string }> = [];
+    const port: IssueClaimPort = {
+      async claimIssue(input) {
+        claimed.push({ repo: input.repo, issue: input.issue, author: input.author, branch: input.branch });
+        return { claimed: true, label: `claimed:${input.author}` };
+      },
+      async releaseIssueClaim(input) {
+        released.push({ repo: input.repo, issue: input.issue, author: input.author });
+      },
+      async releaseStaleClaimIfIdle() {
+        return { released: false, reason: "not stale" };
+      },
+      ...over,
+    };
+    return { port, claimed, released };
+  }
+
+  test("claims claimed:<author> on start-work when not yet labeled", async () => {
+    const { port, claimed, released } = fakeClaims();
+    const { jobs, executor, consumer } = build({ issueClaims: port });
+    executor.results.push({ stopCause: "done", iterations: 1, execMs: 1_000, cessation: "proven" });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(claimed).toEqual([{ repo: "rfcclub/anima", issue: 7, author: "finn", branch: "work/7-wabc1234ef0" }]);
+    // Evidence fails with "no pull request" -> permanent block releases own claim.
+    expect(released).toEqual([{ repo: "rfcclub/anima", issue: 7, author: "finn" }]);
+  });
+
+  test("releases Mesh claim without starting when sessionsUsed === 0 and issue has a foreign claimed:* label", async () => {
+    currentLabels = ["orca:approved", "claimed:cleo"];
+    const { port, claimed } = fakeClaims();
+    const { jobs, executor, consumer } = build({ issueClaims: port });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(0);
+    expect(claimed).toHaveLength(0);
+    expect(jobs.released).toHaveLength(1);
+  });
+
+  test("releases Mesh claim when claimIssue observes a foreign claim race", async () => {
+    const { port } = fakeClaims({
+      async claimIssue() {
+        return { claimed: false, label: "claimed:finn", foreignClaim: "claimed:cleo" };
+      },
+    });
+    const { jobs, executor, consumer } = build({ issueClaims: port });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(0);
+    expect(jobs.released).toHaveLength(1);
+  });
+
+  test("own claimed:<author> does not block own work and skips redundant claimIssue", async () => {
+    currentLabels = ["orca:approved", "claimed:finn"];
+    const { port, claimed, released } = fakeClaims();
+    const { jobs, executor, consumer } = build({
+      issueClaims: port,
+      evidence: async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/12" }),
+    });
+    executor.results.push({ stopCause: "done", iterations: 1, execMs: 1_000, cessation: "proven" });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(1);
+    expect(claimed).toHaveLength(0);
+    expect(released).toHaveLength(0);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("in-review");
+  });
+
+  test("releases own claim on permanent block and preserves it on recoverable limit block", async () => {
+    const { port, released } = fakeClaims();
+    const { jobs, executor, consumer } = build({ issueClaims: port });
+    executor.results.push({ stopCause: "model_unavailable", iterations: 1, execMs: 1_000, cessation: "proven" });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(store.getWork("wabc1234ef0")!.state).toBe("blocked");
+    expect(released).toEqual([{ repo: "rfcclub/anima", issue: 7, author: "finn" }]);
+
+    // Recoverable limit block (checkpoint preflight refused -> LIMIT_BLOCK_REASON) keeps own claim.
+    const { port: port2, released: released2 } = fakeClaims();
+    const originalCanContinue = store.canContinueAfterLimit.bind(store);
+    store.canContinueAfterLimit = () => false;
+    const { jobs: jobs2, executor: exec2, consumer: cons2 } = build({
+      issueClaims: port2,
+      recordStop: (input) => createStopRecorder({
+        store,
+        read: (_tree, args) => args[0] === "status" ? " M src/a.ts\n" : `${"a".repeat(40)}\n`,
+      })(input),
+      checkpointCommit: async () => ({ checked: true, sha: "b".repeat(40), files: [] }),
+    });
+    exec2.results.push({ stopCause: "max_reached", iterations: 5, execMs: 1_000, cessation: "proven" });
+    jobs2.queued.push(workJob({ id: "job-2", workRef: `wdef5678ab0.${DIGEST}`, target: { repo: "rfcclub/anima", kind: "issue", number: 8 } }));
+    await cons2.tick();
+    store.canContinueAfterLimit = originalCanContinue;
+    expect(store.getWork("wdef5678ab0")!.state).toBe("blocked");
+    expect(released2).toEqual([]);
+  });
+
+  test("releases Mesh claim without invoking executor when claimIssue fails or cannot confirm ownership", async () => {
+    const { port: throwingPort } = fakeClaims({
+      async claimIssue() {
+        throw new Error("HTTP 503 GitHub unavailable");
+      },
+    });
+    const { jobs, executor, consumer } = build({ issueClaims: throwingPort });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(0);
+    expect(jobs.released).toHaveLength(1);
+
+    const { port: unconfirmedPort } = fakeClaims({
+      async claimIssue() {
+        return { claimed: false, label: "claimed:finn" };
+      },
+    });
+    const { jobs: jobs2, executor: exec2, consumer: cons2 } = build({ issueClaims: unconfirmedPort });
+    jobs2.queued.push(workJob({ id: "job-unconfirmed" }));
+    await cons2.tick();
+    expect(exec2.inputs).toHaveLength(0);
+    expect(jobs2.released).toHaveLength(1);
+  });
+
+  test("proceeds with confirmed label ownership even when posting the claim comment fails", async () => {
+    const { port, released } = fakeClaims({
+      async claimIssue(input) {
+        return { claimed: true, label: `claimed:${input.author}`, commentError: "HTTP 503 comment error" };
+      },
+    });
+    const { jobs, executor, consumer } = build({
+      issueClaims: port,
+      evidence: async () => ({ ok: true, url: "https://github.com/rfcclub/anima/pull/15" }),
+    });
+    executor.results.push({ stopCause: "done", iterations: 1, execMs: 1_000, cessation: "proven" });
+    jobs.queued.push(workJob());
+    await consumer.tick();
+    expect(executor.inputs).toHaveLength(1);
+    expect(released).toHaveLength(0);
+    expect(store.getWork("wabc1234ef0")!.state).toBe("in-review");
   });
 });

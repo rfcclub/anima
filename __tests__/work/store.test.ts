@@ -380,11 +380,13 @@ describe("review claims (rfcclub/anima#823)", () => {
       claimId: "c1", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: HEAD, ...over,
       admit: () => true,
     });
+  /** The claim was written by this call: the only outcome that means a review may run under a fresh row. */
+  const reserved = (s: WorkStore, over: Parameters<typeof claim>[1] = {}) => claim(s, over).kind === "reserved";
 
   test("a reviewer's open count is its distinct pull requests, whatever the head", () => {
     const s = open();
-    expect(claim(s)).toBe(true);
-    expect(claim(s, { claimId: "c2", head: "b".repeat(40) })).toBe(true);
+    expect(reserved(s)).toBe(true);
+    expect(reserved(s, { claimId: "c2", head: "b".repeat(40) })).toBe(true);
     // The same pull request on a second claim is one open review, not two.
     claim(s, { claimId: "c3", head: "b".repeat(40) });
     expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
@@ -430,7 +432,7 @@ describe("review claims (rfcclub/anima#823)", () => {
       claimId: "c3", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: "b".repeat(40),
       admit: (counts) => { seen = counts; return true; },
     });
-    expect(admitted).toBe(true);
+    expect(admitted.kind).toBe("reserved");
     expect(seen).toEqual({ otherOpenReviews: 0, otherReviewersOnHead: 0 });
     expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 7, head: "b".repeat(40) })).toBe(1);
   });
@@ -442,15 +444,15 @@ describe("review claims (rfcclub/anima#823)", () => {
       claimId: "c2", reviewerMeshId: "jade@anima", repo: "rfcclub/anima", number: 8, head: HEAD,
       admit: () => false,
     });
-    expect(refused).toBe(false);
+    expect(refused.kind).toBe("refused");
     expect(s.openReviewCountForReviewer("jade@anima")).toBe(0);
     expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 8, head: HEAD })).toBe(0);
   });
 
   test("the same claim reserved twice is one row", () => {
     const s = open();
-    expect(claim(s)).toBe(true);
-    claim(s);
+    expect(reserved(s)).toBe(true);
+    expect(claim(s).kind).toBe("existing");
     expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
   });
 
@@ -467,5 +469,34 @@ describe("review claims (rfcclub/anima#823)", () => {
     expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
     expect(s.openReviewCountForReviewer("jade@anima")).toBe(1);
     expect(s.openReviewCountForReviewer("nash@anima")).toBe(1);
+  });
+
+  test("a claim ID held by another claim is a conflict, so no review runs under the wrong row", () => {
+    const s = open();
+    expect(reserved(s, { claimId: "c1", reviewerMeshId: "cleo@anima" })).toBe(true);
+    const taken = claim(s, { claimId: "c1", reviewerMeshId: "jade@anima", number: 8 });
+    expect(taken.kind).toBe("conflict");
+    // Nothing was written for jade: the row still belongs to cleo on #7.
+    expect(s.openReviewCountForReviewer("jade@anima")).toBe(0);
+    expect(s.reviewersOnHead({ repo: "rfcclub/anima", number: 8, head: HEAD })).toBe(0);
+  });
+
+  test("two connections cannot both take the last slot: the count and the insert are one immediate transaction", () => {
+    const path = tempDb();
+    const a = open(path);
+    const b = open(path);
+    // A cap of one open review, decided from the counts the store hands back inside its own transaction.
+    const capped = (s: WorkStore, claimId: string, number: number) => s.reserveReviewClaim({
+      claimId, reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number, head: HEAD,
+      admit: (counts) => counts.otherOpenReviews < 1,
+    });
+    expect(capped(a, "a1", 1).kind).toBe("reserved");
+    // The second reservation is refused on A, and B sees the same committed load from its own connection.
+    expect(capped(a, "a2", 2).kind).toBe("refused");
+    expect(capped(b, "b1", 3).kind).toBe("refused");
+    expect(b.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    // Once the held pull request closes, B can take the slot: the count is read from the same committed rows.
+    a.finishReviewClaims({ repo: "rfcclub/anima", number: 1 });
+    expect(capped(b, "b1", 3).kind).toBe("reserved");
   });
 });
