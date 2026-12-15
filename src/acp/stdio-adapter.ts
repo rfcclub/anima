@@ -258,10 +258,12 @@ export class AcpStdioAdapter {
   }
 
   /**
-   * Handle one line of client input. The request is dispatched without being
-   * awaited, so a reader that does `for each line: handleLine(line)` still
-   * reads the next line — in particular `session/cancel` during a prompt.
-   * Callers that need to wait use `idle()`.
+   * Handle one line of client input. A `session/prompt` is accepted and runs in
+   * the background, so even a reader that does
+   * `for each line: await handleLine(line)` reads the next line — in particular
+   * `session/cancel` during a turn, or the answer to a permission prompt.
+   * Other requests settle their returned promise once the reply is written.
+   * Callers that need to wait for a background turn use `idle()`.
    */
   handleLine(line: string): Promise<void> {
     let message: RpcMessage;
@@ -336,7 +338,16 @@ export class AcpStdioAdapter {
         return;
       }
       case "session/prompt": {
-        await this.prompt(message);
+        // A prompt is a turn, not a request/response: accept it now and let it
+        // run in the background so a sequential reader can still read the
+        // `session/cancel` (or a permission answer) that follows. `idle()`
+        // waits for the tracked turn.
+        const turn = this.prompt(message).catch(() => {
+          // `prompt` writes its own failure response; a throwing writer must
+          // not become an unhandled rejection in the read loop.
+        });
+        this.inflight.add(turn);
+        void turn.finally(() => this.inflight.delete(turn));
         return;
       }
       case "session/cancel": {
