@@ -328,10 +328,15 @@ function reclaimDeadAppendLock(lockPath: string): boolean {
     return false;
   }
   try {
-    // Re-check the marker immediately before unlinking so a release/reacquire
-    // cannot be mistaken for the stale owner just inspected.
+    // Re-check the marker immediately before removing the lock so a
+    // release/reacquire cannot be mistaken for the stale owner just
+    // inspected. Use an atomic rename-to-temp plus unlink of the temp so a
+    // waiter preempted between the recheck and the unlink cannot delete a
+    // successor's newly acquired lock.
     if (readFileSync(lockPath, "utf-8") !== marker) return false;
-    unlinkSync(lockPath);
+    const tmpPath = `${lockPath}.${process.pid}.${Date.now()}.reclaim`;
+    renameSync(lockPath, tmpPath);
+    unlinkSync(tmpPath);
     return true;
   } catch {
     return false;
@@ -693,6 +698,21 @@ function shortenEvidence(evidence: string[], maxEvidence?: number): string[] {
   return [...kept, `episode:+${dropped} more`];
 }
 
+function isProjectedEvidence(originalEvidence: string[], projectedEvidence: string[]): boolean {
+  if (projectedEvidence.length > originalEvidence.length) return false;
+  const prefixLength = projectedEvidence.length < originalEvidence.length
+    ? projectedEvidence.length - 1
+    : projectedEvidence.length;
+  for (let i = 0; i < prefixLength; i++) {
+    if (projectedEvidence[i] !== originalEvidence[i]) return false;
+  }
+  if (projectedEvidence.length < originalEvidence.length) {
+    const last = projectedEvidence[projectedEvidence.length - 1];
+    if (!last.startsWith("episode:+") || !last.endsWith(" more")) return false;
+  }
+  return true;
+}
+
 function renderProjectedText(claim: ClaimRecord, evidence: string[]): string {
   const source = evidence.length > 0 ? evidence.join(", ") : "no retained evidence";
   const about = claim.subject === claim.author ? "" : `; about ${claim.subject}`;
@@ -734,9 +754,11 @@ export function projectionAuthorityViolations(
       originalUncertaintyRank === undefined ||
       kindRank > originalKindRank ||
       uncertaintyRank > originalUncertaintyRank ||
+      item.topic !== original.topic ||
       item.author !== original.author ||
       item.subject !== original.subject ||
-      item.text !== renderProjectedText(original, item.evidence)
+      item.text !== renderProjectedText(original, item.evidence) ||
+      !isProjectedEvidence(original.evidence, item.evidence)
     ) {
       violations.push(item.id);
     }
@@ -768,9 +790,7 @@ export function attributionFlags(
   const flags: AttributionFlag[] = [];
   const latestCommitmentByTopic = new Map<string, ClaimRecord>();
   const latestByAuthorTopic = new Map<string, ClaimRecord>();
-  const superseded = new Set(
-    claims.flatMap((claim) => (claim.supersedes ? [claim.supersedes] : [])),
-  );
+  const superseded = new Set<string>();
 
   for (const claim of claims) {
     if (!resolved.has(claim.id)) {
@@ -813,6 +833,9 @@ export function attributionFlags(
       latestCommitmentByTopic.set(claim.topic, claim);
     }
     latestByAuthorTopic.set(`${claim.topic}\0${claim.author}`, claim);
+    if (claim.supersedes) {
+      superseded.add(claim.supersedes);
+    }
   }
   return flags;
 }
