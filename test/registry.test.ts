@@ -94,6 +94,26 @@ test("warns and skips missing OpenClaw import files", async () => {
   expect(warnings.some((warning) => warning.includes("missing-openclaw.json"))).toBe(true);
 });
 
+test("keeps a model's reasoningEfforts allowlist from the provider file", async () => {
+  const root = await makeTempRoot();
+  const providersDir = join(root, "providers.d");
+  await mkdir(providersDir, { recursive: true });
+  await writeFile(join(providersDir, "r.yaml"), "id: rprov\nlabel: R\napi: openai-completions\nbaseUrl: https://r.test/v1\napiKey: k\nmodels:\n  - id: m1\n    reasoningEfforts: [minimal, low]\n");
+  const registry = await ProviderRegistry.load(providersDir);
+  expect(registry.resolve("m1@rprov").model.reasoningEfforts).toEqual(["minimal", "low"]);
+});
+
+test("skips a provider whose reasoningEfforts is not a list of strings", async () => {
+  const root = await makeTempRoot();
+  const providersDir = join(root, "providers.d");
+  await mkdir(providersDir, { recursive: true });
+  await writeFile(join(providersDir, "bad.yaml"), "id: badprov\nlabel: B\napi: openai-completions\nbaseUrl: https://b.test/v1\napiKey: k\nmodels:\n  - id: m1\n    reasoningEfforts: minimal\n");
+  const warnings: string[] = [];
+  const registry = await ProviderRegistry.load(providersDir, (message) => warnings.push(message));
+  expect(registry.get("badprov")).toBeUndefined();
+  expect(warnings.some((warning) => warning.includes("reasoningEfforts"))).toBe(true);
+});
+
 async function makeTempRoot(): Promise<string> {
   const dir = await Bun.$`mktemp -d`.text();
   const root = dir.trim();

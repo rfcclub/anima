@@ -85,6 +85,20 @@ bun run build        # build server.js + cli.js only
 - **Styling:** Tailwind + CSS, no CSS-in-JS. No hard-coded hex colors: repeated colors are Tailwind v4 `@theme` tokens in `src/ui/styles/tailwind.css`.
 - **Data fetching:** fetch from `/api/*` in service modules or hooks, not inline in render.
 
+## Sibling projects
+
+Four projects are worked on across this workspace. Their short orientation heads live in
+`scripts/claude/orientation.ts` and are injected by the per-turn recall hook (see
+[docs/project-orientation.md](docs/project-orientation.md)); each head names its source and date,
+and a stale or unverified head is a signal to search the repository instead of asserting.
+
+- **anima** — this repo: the colony runtime.
+- **orca** (`rfcclub/orca`) — the workflow framework that gates OpenSpec changes (`orca gate-plan`, `orca verify`).
+- **colony-mesh** (`rfcclub/colony-mesh`) — the agent-to-agent bus, a pinned private dependency here.
+- **garden-hub** (`rfcclub/garden-hub`) — the local-first, read-only control plane for the colony.
+
+Check freshness of the heads with `bun scripts/claude/orientation-freshness.ts` (add `--check` to fail on a stale head).
+
 ## Security and publication rules
 
 This repository is public. Everything committed, and every issue, pull request and comment, is public and permanent.
@@ -92,9 +106,12 @@ This repository is public. Everything committed, and every issue, pull request a
 - English only. No personal data: names, emails, chat identifiers, hostnames, absolute paths of a real user, provider endpoints or account names, keys or tokens.
 - Commit with a GitHub noreply address only.
 - Evidence logs, receipts, handoffs, run state and transcripts stay on the machine and are gitignored.
-- Before pushing, run `bun scripts/publish-guard.ts . --public --history` and fix every error.
+- Before pushing, run `bun scripts/publish-guard.ts . --public --since origin/master` and fix every error. The Publish guard workflow runs the same scan on every pushed branch; a red run blocks the pull request.
+- The full `--public --history` scan is not a per-push step: it is slow and loads the machine. Run it only before making a repository public, a release or package publish, or a history rewrite, each of which also needs an explicit order from the owner.
 - If you are unsure whether something may be published, ask before publishing it.
 
 ## Merge standard
 
 Every pull request is judged by [docs/merge-standard.md](docs/merge-standard.md): normal operation and the main flows decide a merge, only a severe finding blocks it, non-severe findings become bugs, and review stops after two rounds. The same document has the review-thread rule: resolve every comment locally before a push; after the push reply on every thread (even an already resolved one) and resolve it.
+
+Before working an `orca:approved` issue outside the work lane, follow the `claimed:<agent>` claim workflow in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#claiming-an-approved-issue) (check no `claimed:*` / `orca:assigned` label or open PR exists, apply `claimed:<agent>` + a short claim comment, and remove only your own claim when done or giving up).

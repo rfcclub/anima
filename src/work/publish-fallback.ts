@@ -29,12 +29,14 @@ export interface PublishFallbackDeps {
   excludeGenerated?: boolean;
   /**
    * Publishes an uncommitted tree: the host judges it, commits it from its own repository and opens a draft pull
-   * request (publish-host.ts). Absent means a dirty tree is declined, as before. Only a limit-terminal session in
+   * request (publish-host.ts). Absent means a dirty tree is declined, as before. A limit-terminal session in
    * `deadline` or `max_reached` may use it: a start-work opens the pull request, a revise pushes onto the open one.
+   * A revise that stops `done` with a dirty tree uses it too (rfcclub/anima#841): it made edits it never committed,
+   * so letting the round finish as done would leave them unpublished and the pull request head unchanged.
    */
   hostPublish?: (input: {
     work: WorkRecord;
-    stopCause: "deadline" | "max_reached";
+    stopCause: "deadline" | "max_reached" | "done";
     issue: { title: string; body: string };
     /** A revise commits onto the open pull request head and opens nothing (#712). Defaults to a start-work. */
     kind?: "start-work" | "revise";
@@ -92,7 +94,7 @@ async function publishFromHost(deps: PublishFallbackDeps, input: PublishFallback
   const issue = await deps.issue(work.repo, work.issue);
   const result = await deps.hostPublish!({
     work,
-    stopCause: input.stopCause as "deadline" | "max_reached",
+    stopCause: input.stopCause as "deadline" | "max_reached" | "done",
     kind,
     issue,
     guard: async () => { if (input.settledGuard) await input.settledGuard(); guard(); },
@@ -132,8 +134,13 @@ export async function publishCommittedWork(
     ? gitWithGeneratedExcludes(deps.git, tree, statusArgs)
     : deps.git(tree, statusArgs);
   if (status.trim() !== "") {
-    const hostMayPublish = deps.hostPublish && input.limitTerminal === true &&
+    // A start-work reaches the host publish only at a limit stop that ends the work. A revise stopped `done` over a
+    // dirty tree is the same failure (rfcclub/anima#841): its edits are uncommitted, so the round cannot finish as
+    // done with nothing pushed. Its pull request exists, so the host commit pushes onto it and opens nothing.
+    const limitStop = input.limitTerminal === true &&
       (input.stopCause === "deadline" || input.stopCause === "max_reached");
+    const dirtyDoneRevise = kind === "revise" && input.stopCause === "done";
+    const hostMayPublish = deps.hostPublish && (limitStop || dirtyDoneRevise);
     if (!hostMayPublish) return { published: false, reason: "working tree is not clean" };
     return publishFromHost(deps, input);
   }
