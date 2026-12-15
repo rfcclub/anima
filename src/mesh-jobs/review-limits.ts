@@ -103,7 +103,13 @@ export type ReviewClaimReservation =
   /** A cap refused it; nothing was written. */
   | { kind: "refused" }
   /** The claim ID is already held by a different claim, or the insert wrote nothing: never run a review on this. */
-  | { kind: "conflict" };
+  | { kind: "conflict" }
+  /**
+   * The store was busy (another writer held the lock) and nothing was written or decided (rfcclub/anima#823 review).
+   * This is not a failure of the review: the caller hands the claim back so the job stays on the queue and is offered
+   * again on a later poll.
+   */
+  | { kind: "busy" };
 
 /**
  * The store the guard counts from (rfcclub/anima#823): the work store's review claims. Typed structurally so the
@@ -191,6 +197,11 @@ export function reviewLoadGuard(input: {
         },
       });
       if (result.kind === "reserved" || result.kind === "existing") return null;
+      // A store that was busy decided nothing: the claim goes back on the queue and is offered again, exactly as a
+      // refusal is, and the review never runs without a recorded row (rfcclub/anima#823 review).
+      if (result.kind === "busy") {
+        return { limit: "open-reviews", reason: "the work store was busy; the review claim is handed back and retried" };
+      }
       // A refused claim names its cap; anything else means no row was recorded, and the review must not run without
       // one (rfcclub/anima#823 review). Both fail closed, exactly as a refusal does.
       return refusal ?? { limit: "open-reviews", reason: "the review claim could not be recorded; not running without one" };

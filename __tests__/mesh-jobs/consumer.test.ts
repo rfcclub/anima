@@ -717,6 +717,46 @@ describe("MeshJobConsumer: a written review is posted (#725)", () => {
     expect(jobs.reports).toEqual([{ outcome: "failed" }]);
     expect(lines.some((line) => line.includes("stale-head"))).toBe(true);
   });
+  test("a lease lost after the review may have been posted keeps its claim, so the slot waits for closure", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = textTurn("Reviewer: jade\nAPPROVE\nNo findings");
+    const dropped: string[] = [];
+    const completed: string[] = [];
+    // The write says the claim was taken over: the review may already be on GitHub, so its slot must keep counting.
+    const postReview = async () => { throw new LeaseLostError(409, "lease-lost"); };
+    const { c } = consumerWith(jobs, world.gh, t as unknown as FakeTurn, {
+      postReview,
+      reviewLoad: {
+        reserve: () => null,
+        complete: ({ claimId }: { claimId: string }) => { completed.push(claimId); },
+        drop: ({ claimId }: { claimId: string }) => { dropped.push(claimId); },
+      },
+    });
+    await c.tick();
+    // A lease-lost reports nothing, and the row is left for the lease prune rather than freed without evidence.
+    expect(jobs.reports).toEqual([]);
+    expect(dropped).toEqual([]);
+    expect(completed).toEqual([]);
+  });
+
+  test("a review that threw before posting frees its slot at once", async () => {
+    const jobs = new FakeJobs();
+    const world = postingGitHub();
+    const t = turn(async () => { throw new Error("cli exited 1"); });
+    const dropped: string[] = [];
+    const { c } = consumerWith(jobs, world.gh, t, {
+      reviewLoad: {
+        reserve: () => null,
+        complete: () => {},
+        drop: ({ claimId }: { claimId: string }) => { dropped.push(claimId); },
+      },
+    });
+    await c.tick();
+    expect(jobs.reports).toEqual([{ outcome: "failed" }]);
+    // Nothing was posted, so the claim never counted and its slot is free without waiting for the pull request.
+    expect(dropped).toEqual(["claim-1"]);
+  });
 });
 
 describe("parseReviewText", () => {

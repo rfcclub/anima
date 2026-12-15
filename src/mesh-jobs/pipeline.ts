@@ -1325,7 +1325,10 @@ export async function dispatchPrReviews(deps: IssueDispatchDeps): Promise<number
       && !workPrs.has(`${repo.toLowerCase()}#${pr.number}`));
     // A pull request the poll no longer lists as open has closed or merged, so the reviews it held stop counting
     // (rfcclub/anima#823). The list is the only read this needs; a truncated one proves nothing, so it frees no claim.
-    if (listed.length < POLL_LIMIT) {
+    // Only label mode polls the open set: in assignee mode the list is filtered by `--assignee`, so an open pull
+    // request that is not (or no longer) assigned is absent without having closed, and freeing its claims would
+    // free the reviewer's slot while the pull request is still open (rfcclub/anima#823 review).
+    if (!assigneeMode && listed.length < POLL_LIMIT) {
       const open = new Set(listed.map((entry) => entry?.number).filter((n): n is number => Number.isInteger(n)));
       for (const number of deps.store.reviewClaimNumbers?.(repo) ?? []) {
         if (!open.has(number)) deps.store.finishReviewClaims?.({ repo, number });

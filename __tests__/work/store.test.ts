@@ -7,6 +7,7 @@ import { test, expect, describe, afterEach } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { WorkStore, resolveWorkDbPath } from "../../src/work/store";
 import { loadWorkConfig } from "../../src/work/config";
 
@@ -518,5 +519,29 @@ describe("review claims (rfcclub/anima#823)", () => {
     // ...but the new head of one cleo already holds is admitted, and does not become a second review of it.
     expect(capped("head-b-3", 3, "b".repeat(40)).kind).toBe("reserved");
     expect(s.openReviewCountForReviewer("cleo@anima")).toBe(5);
+  });
+
+  /**
+   * rfcclub/anima#823 review: another writer holding the store is a reason to offer the job again, never a failed
+   * review. The reservation reports `busy` instead of throwing `SQLITE_BUSY` out of the immediate transaction.
+   */
+  test("a store another writer holds reports busy instead of throwing", () => {
+    const path = tempDb();
+    const s = open(path);
+    // A second connection on the same file takes the write lock and keeps it, so this reservation cannot get it.
+    const writer = new Database(path);
+    try {
+      writer.run("BEGIN IMMEDIATE");
+      writer.run("CREATE TABLE IF NOT EXISTS lock_probe (n INTEGER)");
+      const outcome = claim(s);
+      expect(outcome.kind).toBe("busy");
+      // Nothing was decided or written: the claim is not recorded and holds no slot.
+      expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+    } finally {
+      writer.run("ROLLBACK");
+      writer.close();
+    }
+    // The lock is gone: the same claim now reserves, so a busy store only deferred the work.
+    expect(claim(s).kind).toBe("reserved");
   });
 });

@@ -406,9 +406,10 @@ export class MeshJobConsumer {
         ? await this.runIntentReview(worker, claim, job, claimedAt)
         : await this.runReview(worker, claim, job, claimedAt);
       if (outcome === "lease-lost") {
-        // The claim is gone: whatever slot it held is free again, and a review it may have posted is counted by the
-        // next claim's read of the store instead (rfcclub/anima#823).
-        if (job.type === "review") this.options.reviewLoad?.drop({ claimId: claim.id });
+        // The claim is gone from under us, and the review may already be on GitHub (the turn can lose the lease after
+        // posting it). Dropping the row here would free the reviewer's slot without any evidence the pull request
+        // closed, so the row is left for the lease/liveness prune, which only clears an *unposted* claim
+        // (rfcclub/anima#823 review).
         return false;
       }
       report = outcome;
