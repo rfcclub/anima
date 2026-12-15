@@ -38,7 +38,9 @@ describe("locked memory tool writes", () => {
   test("refuses entire invalidation when source includes a locked entry", async () => {
     const writable = await store.remember({ content: "writable memory", scope: "fact", source: "identity-runtime", tags: [], confidence: 0.8 });
     expect(await call("anima_invalidate", { source: "identity-runtime", confirm: true })).toMatchObject({ status: "error" });
-    expect(store.stats().low_confidence_count).toBe(0);
+    // `low_confidence_count` lives on diagnose(), not stats(); it is also the
+    // assertion that matters — a partial invalidation would drop this to 1.
+    expect(store.diagnose().low_confidence_count).toBe(0);
     expect(store.getNeuron(writable.id)).not.toBeNull();
   });
   test("writable remember and update still work", async () => {

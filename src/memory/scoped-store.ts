@@ -11,6 +11,27 @@ import type {
 /** Scopes no cartridge may ever write, regardless of declared policy. */
 export const LOCKED_SCOPES: readonly MemoryScope[] = ["identity", "private", "heartwood"];
 
+/** True when `scope` is one of `LOCKED_SCOPES`. */
+export function isLockedScope(scope: unknown): scope is MemoryScope {
+  return typeof scope === "string" && (LOCKED_SCOPES as readonly string[]).includes(scope);
+}
+
+/**
+ * Minimal read the write guard needs: one stored record's reported scope.
+ * Both backends that expose `getNeuron` report it with the same
+ * `scope || type || "fact"` fallback their read paths use, so a guard cannot
+ * read `undefined` and silently never fire (#986).
+ */
+export interface ScopeReadable {
+  getNeuron?(id: string): { scope?: unknown } | null;
+}
+
+/** The scope a stored record reports, or `undefined` when the store cannot say. */
+export function reportedScope(store: ScopeReadable, id: string): MemoryScope | undefined {
+  const scope = store.getNeuron?.(id)?.scope;
+  return isMemoryScope(scope) ? scope : undefined;
+}
+
 /** Default writable set when a cartridge declares no memory policy. */
 export const DEFAULT_WRITE_SCOPES: readonly MemoryScope[] = [
   "scent", "scar", "decision", "episode", "observation", "fact", "project",
@@ -105,7 +126,22 @@ export class ScopedMemoryStore implements AgentMemoryStore {
     return this.inner.bootstrap(options);
   }
 
-  forget(id: string): Promise<void> {
+  /**
+   * Delete by id, refusing a locked scope.
+   *
+   * A deletion is a write to the record it removes, so the locked set holds
+   * here as well as on `remember` (#986). Only the locked set is consulted, not
+   * the cartridge's `writeScopes`: that policy answers "what may this agent
+   * author", which is a different question from "may this agent destroy a
+   * record the owner wrote".
+   *
+   * A store that cannot report the record's scope (no `getNeuron`, or an id it
+   * does not hold) falls through unchanged: "nothing to remove" is the
+   * contract's answer for an unknown id and stays that way.
+   */
+  async forget(id: string): Promise<void> {
+    const scope = reportedScope(this.inner as ScopeReadable, id);
+    if (scope && isLockedScope(scope)) throw new MemoryScopeViolationError(scope);
     return this.inner.forget(id);
   }
 }
@@ -118,9 +154,11 @@ export class ScopedMemoryStore implements AgentMemoryStore {
  * keeps every capability its backend offers (stats, listing, scratchpad, …).
  * The locked scopes and the scope-value check still hold for the tool write
  * path, because the agent-write boundary (`anima_remember`) applies the default
- * policy itself when the store it was handed is not already guarded. The other
- * mutating `anima_*` handlers (`forget`, `update`, `import`, `invalidate`) still
- * reach the raw store unguarded — see #986.
+ * policy itself when the store it was handed is not already guarded. `forget` is
+ * refused for a locked record here too, when it reaches the store through this
+ * decorator. `update`, `import` and `invalidate` are not contract ports, so the
+ * decorator cannot see them: those three are guarded in the handlers
+ * `handleAnimaMemoryTool` owns (#986).
  */
 export function guardMemoryStore(
   store: AgentMemoryStore | undefined,
@@ -138,8 +176,10 @@ export function guardMemoryStore(
  * cartridge policy; anything else (a raw `agent.memoryStore`, as the CLI `talk`
  * path supplies) gets the default no-cartridge policy, so a valid-but-locked
  * scope is refused by `anima_remember` too, not only inside `AgentSession`.
- * This deliberately does not cover the store's other mutating ports; widening it
- * to `forget`/`update`/`import`/`invalidate` is tracked in #986.
+ * This covers the store's own mutating ports (`remember`, and `forget` for a
+ * locked record). The ports that are not on the contract — `update`, `import`,
+ * `invalidate` — cannot be reached through this wrapper and are guarded in the
+ * handlers that own them (#986).
  */
 export function guardAgentWrites(store: AgentMemoryStore): AgentMemoryStore {
   return store instanceof ScopedMemoryStore ? store : new ScopedMemoryStore(store, {});
