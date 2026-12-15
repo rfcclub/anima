@@ -381,6 +381,13 @@ describe("a failing issue lookup (#643)", () => {
     expect(executorUsed).toBe(false);
   });
 
+  test("a GitHub 5xx server error is a transient remote read, not a verdict", async () => {
+    const { handler } = handlerWith(async () => { throw new Error("gh issue view exited 1: gh: Server Error (HTTP 502)"); });
+    const result = await handler.run({ worker: "finn", claim, job: workJob(), jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "issue lookup failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("queued");
+  });
+
   test("a successful lookup resets the count", async () => {
     let fail = true;
     const { handler } = handlerWith(async () => { if (fail) throw new Error("gh issue view exited 1: timeout"); return { title: "t", body: BODY }; });
@@ -448,6 +455,34 @@ describe("a remote read before the session (#426)", () => {
     const revise = revising();
     const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
     expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+  });
+
+  test("a GitHub 5xx in the revision feedback check is a transient remote read", async () => {
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh: Server Error (HTTP 502)"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("a successful feedback check after a failed one resets the consecutive-failure count", async () => {
+    let fail = true;
+    const { handler } = handlerWith({
+      validateRevision: async () => {
+        if (fail) throw new Error("error connecting to api.github.com");
+        return { ok: true };
+      },
+    });
+    const revise = revising();
+    expect((await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() })).kind).toBe("release");
+    fail = false;
+    await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    fail = true;
+    const outcomes = [];
+    for (let i = 0; i < 5; i++) outcomes.push((await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() })).kind);
+    expect(outcomes).toEqual(Array(5).fill("release"));
   });
 
   test("a permanent misconfiguration is not released forever: after the bound the work blocks with the cause", async () => {

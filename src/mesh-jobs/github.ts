@@ -88,7 +88,10 @@ export function spawnGh(ghPath = Bun.which("gh") ?? "/opt/homebrew/bin/gh", time
   return async (args) => {
     const proc = Bun.spawn([ghPath, ...args], { stdout: "pipe", stderr: "pipe", timeout: timeoutMs });
     const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-    if (code !== 0) throw new Error(`gh ${args.slice(0, 2).join(" ")} exited ${code}: ${stderr.trim().slice(0, 200)}`);
+    if (code !== 0) {
+      if (code === 143 && stderr.trim() === "") throw new Error(`gh ${args.slice(0, 2).join(" ")} timed out after ${timeoutMs}ms`);
+      throw new Error(`gh ${args.slice(0, 2).join(" ")} exited ${code}: ${stderr.trim().slice(0, 200)}`);
+    }
     return stdout;
   };
 }

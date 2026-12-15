@@ -178,6 +178,8 @@ const TRANSIENT_ERROR_PATTERNS = [
   /ENETUNREACH/i,
   /socket hang up/i,
   /request timed out/i,
+  /HTTP 50\d/i,
+  /gh: Server Error/i,
 ];
 function isTransientRemoteError(text: string): boolean {
   return TRANSIENT_ERROR_PATTERNS.some((re) => re.test(text));
@@ -501,9 +503,15 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           let feedback: Awaited<ReturnType<NonNullable<typeof deps.validateRevision>>> | undefined;
           try {
             feedback = await deps.validateRevision?.(current);
-          } finally {
-            remoteReadSucceeded(work.workId, "revision feedback check");
+          } catch (error) {
+            const text = errorText(error);
+            if (!isTransientRemoteError(text)) {
+              log("error", "revision feedback check failed; reporting the claim failed", { workId: work.workId, error: text.slice(0, 200) });
+              return failed;
+            }
+            return releaseAfterRemoteFailure(work.workId, "revision feedback check", error);
           }
+          remoteReadSucceeded(work.workId, "revision feedback check");
           if (feedback && !feedback.ok) {
             log("info", "revision refused: review feedback changed", { workId: work.workId, reason: feedback.reason });
             return failed;
