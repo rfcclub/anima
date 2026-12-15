@@ -406,6 +406,25 @@ describe("a blocked work with a recorded pull request", () => {
     expect(store.listOutbox(workId)).toHaveLength(1);
   });
 
+  test("a retired revise row for the current head does not block a re-arm (#646)", async () => {
+    // The head moved away and came back, so a revise queued for this same head was retired unsent: it has no Mesh
+    // job to bind, and it must not hold the author's priority the way a sent-but-unproven row does.
+    blockedWork();
+    const { github, mesh, reconciler } = make();
+    github.reviewList = [review()];
+    seedPrior(mesh);
+    const retiredKey = `revise-retired:${workId}@${HEAD1}`;
+    store.enqueueOutbox({ key: retiredKey, workId, purpose: "revise", payload: { repo: "rfcclub/anima", number: 12, head: HEAD1 } });
+    store.supersedeOutbox(retiredKey);
+
+    await reconciler.tick();
+
+    expect(store.getWork(workId)!.state).toBe("revising");
+    expect(mesh.jobs("revise")).toHaveLength(2);
+    expect(store.listOutbox(workId).find((entry) => entry.key.startsWith("revise-rearm:"))?.status)
+      .toBe("done");
+  });
+
   test("a terminal earlier revise is replaced, rather than replayed by the old Mesh key", async () => {
     blockedWork();
     const { github, mesh, reconciler } = make();
