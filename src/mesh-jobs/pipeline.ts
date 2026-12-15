@@ -420,6 +420,7 @@ export async function recordLaneStatus(deps: IssueDispatchDeps): Promise<void> {
       store, work: deps.work, repos: deps.config.repos, gh: deps.gh,
       issueLabel: deps.config.issueLabel, intentLabel: deps.config.intentLabel,
       parkedLabel: deps.config.parkedLabel ?? PARKED_LABEL,
+      ...(deps.config.laneLabel === undefined ? {} : { laneLabel: deps.config.laneLabel }),
       // The dispatcher's own bounds, so the read never promises a start or a slot count the dispatch would refuse
       // (rfcclub/anima#801 review).
       ...(deps.reviseStallMs === undefined ? {} : { reviseStallMs: deps.reviseStallMs }),

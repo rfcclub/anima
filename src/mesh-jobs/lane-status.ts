@@ -156,6 +156,11 @@ export interface LaneStatusDeps {
   /** An issue carrying this label is parked by the owner: never a candidate; defaults to the shared `PARKED_LABEL`. */
   parkedLabel?: string;
   /**
+   * The lane's own label when the dispatcher polls by it: an approved issue without it is never dispatched, so it is
+   * not a candidate this read offers (rfcclub/anima#801 review).
+   */
+  laneLabel?: string;
+  /**
    * How long a revising work without progress holds a slot and an author (default 2 hours). The dispatcher counts with
    * `work.reviseStallMs`; the read must use the same bound, or it reports a busy lane the dispatcher sees as idle
    * (rfcclub/anima#801 review).
@@ -246,6 +251,9 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
           if (!issue || !issue.labels.includes(label)) continue;
           // The owner parked it: never a candidate for a start or an approval.
           if (issue.labels.includes(parkedLabel)) continue;
+          // The dispatcher polls with the lane label too: an issue outside the lane is never started, so it is not
+          // offered as a candidate either (rfcclub/anima#801 review).
+          if (deps.laneLabel !== undefined && !issue.labels.includes(deps.laneLabel)) continue;
           // An issue carrying both labels is approved already: it is a start the work loop owes, so it is read from
           // the approved poll only and never offered again as an intent to approve (rfcclub/anima#801 review).
           if (label === intentLabel && issue.labels.includes(issueLabel)) continue;
