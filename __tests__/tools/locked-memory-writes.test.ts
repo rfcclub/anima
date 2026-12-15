@@ -1,0 +1,50 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { AnimaEntityStore } from "../../src/memory/anima-entity-store";
+import { executeTool } from "../../src/tools/executor";
+
+let store: AnimaEntityStore;
+let id: string;
+
+beforeEach(async () => {
+  store = new AnimaEntityStore(":memory:");
+  await store.initialize();
+  const entry = await store.remember({ content: "protected memory", scope: "identity", source: "identity-runtime", tags: [], confidence: 0.9 });
+  id = entry.id;
+});
+afterEach(() => store.close());
+
+async function call(name: string, args: Record<string, unknown>) {
+  return JSON.parse(await executeTool({ id: "test", name, arguments: JSON.stringify(args) }, { policy: null, memoryStore: store }));
+}
+
+describe("locked memory tool writes", () => {
+  test("refuses update", async () => {
+    expect(await call("anima_update", { id, content: "changed" })).toMatchObject({ status: "error" });
+    expect(store.getNeuron(id)?.content).toBe("protected memory");
+  });
+  test("refuses forget but preserves unknown id behavior", async () => {
+    expect(await call("anima_forget", { id })).toMatchObject({ status: "error" });
+    expect(store.getNeuron(id)).not.toBeNull();
+    expect(await call("anima_forget", { id: "missing" })).toMatchObject({ status: "ok" });
+  });
+  test("refuses import of locked scope", async () => {
+    expect(await call("anima_import", { data: JSON.stringify({ neurons: [{ id: "new", type: "identity", scope: "identity", content: "new" }] }) })).toMatchObject({ status: "error" });
+    expect(store.getNeuron("new")).toBeNull();
+  });
+  test("refuses import overwrite of locked id", async () => {
+    expect(await call("anima_import", { merge: false, data: JSON.stringify({ neurons: [{ id, type: "fact", scope: "fact", content: "changed" }] }) })).toMatchObject({ status: "error" });
+    expect(store.getNeuron(id)?.content).toBe("protected memory");
+  });
+  test("refuses entire invalidation when source includes a locked entry", async () => {
+    const writable = await store.remember({ content: "writable memory", scope: "fact", source: "identity-runtime", tags: [], confidence: 0.8 });
+    expect(await call("anima_invalidate", { source: "identity-runtime", confirm: true })).toMatchObject({ status: "error" });
+    expect(store.stats().low_confidence_count).toBe(0);
+    expect(store.getNeuron(writable.id)).not.toBeNull();
+  });
+  test("writable remember and update still work", async () => {
+    const remembered = await call("anima_remember", { content: "writable memory", scope: "fact" });
+    expect(remembered.id).toBeDefined();
+    expect(await call("anima_update", { id: remembered.id, content: "updated memory" })).toMatchObject({ status: "ok" });
+    expect(store.getNeuron(remembered.id)?.content).toBe("updated memory");
+  });
+});
