@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -7,6 +7,7 @@ import {
   decideRetirement,
   probeKick,
   resolveHealthUrl,
+  parseLaunchPrint,
   retirePulseLaunchAgent,
   retirementExitCode,
   PULSE_ANIMA_LAUNCHD_LABEL,
@@ -19,8 +20,8 @@ import {
 // schedules the slots, outside a slot hour, and with no kick mid-run —
 // otherwise no entry point is left that runs a slot.
 
-const IN_SLOT = new Date(2026, 9, 22, 10, 15); // 10:00 local is a slot hour
-const OUTSIDE_SLOT = new Date(2026, 9, 22, 11, 30); // between the 10:00 and 13:00 slots
+const IN_SLOT = new Date(2026, 9, 22, 7, 15); // 07:00 local is a slot hour (two-slot cadence)
+const OUTSIDE_SLOT = new Date(2026, 9, 22, 11, 30); // between the 07:00 and 19:00 slots
 
 const READY = { ready: true } as const;
 
@@ -143,6 +144,35 @@ test("PO-7: readiness requires a readable state.json and every script the sequen
   }
 });
 
+test("PO-7: a directory at a required script path is not a runnable prerequisite", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pulse-ready-"));
+  try {
+    for (const script of [
+      "pulse-anima-pre.sh",
+      "pulse-anima-post.sh",
+      "pulse-anima-cycle.sh",
+      "pulse-anima-stage-event.sh",
+      "disruption-check.sh",
+    ]) {
+      mkdirSync(join(dir, script));
+    }
+    writeFileSync(join(dir, "state.json"), JSON.stringify({
+      cycles: {
+        observe: { next: "milo" },
+        reflect: { next: "cleo" },
+        dream: { next: "sam" },
+        integrate: { next: "bruno" },
+      },
+    }));
+
+    // access(R_OK) succeeds on directories, so this must fail on isFile().
+    expect(checkPulseReadiness(dir)).toMatchObject({ ready: false });
+    expect(checkPulseReadiness(dir).reason).toMatch(/pulse-anima-pre\.sh/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("PO-7: readiness is refused when state.json is missing or has no rotation", () => {
   const dir = mkdtempSync(join(tmpdir(), "pulse-ready-"));
   try {
@@ -163,6 +193,60 @@ test("PO-7: readiness is refused when state.json is missing or has no rotation",
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("PO-7: only exit 0 is loaded and only exit 113 is not loaded", () => {
+  expect(parseLaunchPrint(0)).toBe("loaded");
+  expect(parseLaunchPrint(113)).toBe("not-loaded");
+  for (const exitCode of [1, 64, 112, 125, -1]) {
+    expect(parseLaunchPrint(exitCode)).toBe("unknown");
+  }
+});
+
+test("PO-7: a non-113 launchctl print failure refuses retirement — no bootout, no plist rename", async () => {
+  calls.length = 0;
+  const runner = makeRunner([[/(?:)/, () => fail(125, "Bootstrap failed: input/output error")]]);
+  const renamed: string[] = [];
+
+  const result = await retirePulseLaunchAgent({
+    now: OUTSIDE_SLOT,
+    castlePulseRunning: true,
+    readiness: READY,
+    kick: "none",
+    runner,
+    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    renameFile: (_from, to) => { renamed.push(to); },
+    stamp: "20261022-1100",
+  });
+
+  expect(result).toEqual({ action: "probe-failed", exitCode: 125 } satisfies RetireResult);
+  expect(calls).toEqual([["launchctl", "print", `gui/${process.getuid?.() ?? 0}/${PULSE_ANIMA_LAUNCHD_LABEL}`]]);
+  expect(renamed).toEqual([]);
+  expect(retirementExitCode(result)).not.toBe(0);
+});
+
+test("PO-7: a non-113 print after bootout also refuses instead of claiming retirement", async () => {
+  calls.length = 0;
+  let prints = 0;
+  const runner = makeRunner([
+    [/^launchctl print /, () => (++prints === 1 ? ok("\tpid = 100") : fail(112))],
+    [/^launchctl bootout /, () => ok()],
+  ]);
+  const renamed: string[] = [];
+
+  const result = await retirePulseLaunchAgent({
+    now: OUTSIDE_SLOT,
+    castlePulseRunning: true,
+    readiness: READY,
+    kick: "none",
+    runner,
+    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    renameFile: (_from, to) => { renamed.push(to); },
+    stamp: "20261022-1100",
+  });
+
+  expect(result).toEqual({ action: "probe-failed", exitCode: 112 } satisfies RetireResult);
+  expect(renamed).toEqual([]);
 });
 
 test("PO-7: a loaded agent is booted out, its plist renamed aside, and the removal verified", async () => {

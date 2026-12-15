@@ -29,8 +29,7 @@
  * deploy rather than continue with both schedulers running.
  */
 
-import { constants, existsSync, renameSync } from "node:fs";
-import { accessSync } from "node:fs";
+import { accessSync, constants, existsSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { PULSE_ANIMA_HEALTH_FIELD, PULSE_ANIMA_RUNNING } from "../src/continuity/pulse-readiness";
@@ -93,9 +92,11 @@ export function checkPulseReadiness(
   return { ready: true };
 }
 
-/** A directory at a required script path is not a runnable prerequisite. */
+/** A directory at a required script path is not a runnable prerequisite:
+ *  `accessSync(R_OK)` alone succeeds on directories. */
 function isReadableFile(path: string): boolean {
   try {
+    if (!statSync(path).isFile()) return false;
     accessSync(path, constants.R_OK);
     return true;
   } catch {
@@ -146,7 +147,7 @@ export function decideRetirement(input: {
     return {
       action: "refuse",
       code: "slot-hour",
-      reason: `a Pulse slot hour (${input.now.getHours()}:00 local) is in progress — deploy outside 04/07/10/13/16/19 local`,
+      reason: `a Pulse slot hour (${input.now.getHours()}:00 local) is in progress — deploy outside 07/19 local`,
     };
   }
   if (!input.castlePulseRunning) {
@@ -176,10 +177,22 @@ export function decideRetirement(input: {
   return { action: "retire" };
 }
 
+/** `launchctl print` exited: 0 = loaded, 113 = "Could not find service" (not
+ *  loaded), anything else = a failed probe. Only 113 proves the job is gone;
+ *  112 (wrong domain/uid) or 125 must not be read as "not loaded". */
+export type LaunchProbe = "loaded" | "not-loaded" | "unknown";
+
+export function parseLaunchPrint(exitCode: number): LaunchProbe {
+  if (exitCode === 0) return "loaded";
+  if (exitCode === 113) return "not-loaded";
+  return "unknown";
+}
+
 export type RetireResult =
   | { action: "refused"; reason: string; code: RefusalCode }
   | { action: "retired"; bootedOut: boolean; plistRetiredTo: string | null }
-  | { action: "still-loaded" };
+  | { action: "still-loaded" }
+  | { action: "probe-failed"; exitCode: number };
 
 export interface RetireOptions {
   now: Date;
@@ -207,16 +220,26 @@ export async function retirePulseLaunchAgent(options: RetireOptions): Promise<Re
 
   const uid = options.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
   const target = `gui/${uid}/${PULSE_ANIMA_LAUNCHD_LABEL}`;
-  const loaded = async () => (await options.runner("launchctl", ["print", target])).exitCode === 0;
+  const probe = async (): Promise<{ status: LaunchProbe; exitCode: number }> => {
+    const result = await options.runner("launchctl", ["print", target]);
+    return { status: parseLaunchPrint(result.exitCode), exitCode: result.exitCode };
+  };
 
   let bootedOut = false;
-  if (await loaded()) {
+  const before = await probe();
+  // Only 113 means "not loaded". A different non-zero exit (112 for a wrong
+  // domain/uid, 125, …) says nothing about whether the job is loaded, so
+  // retiring on it could rename the plist while the agent keeps running.
+  if (before.status === "unknown") return { action: "probe-failed", exitCode: before.exitCode };
+  if (before.status === "loaded") {
     await options.runner("launchctl", ["bootout", target]);
     bootedOut = true;
     // A bootout that exits 0 does not prove the job is gone; only a failing
     // print does. Keeping the plist when it is still loaded leaves the
     // service inspectable instead of hiding it.
-    if (await loaded()) return { action: "still-loaded" };
+    const after = await probe();
+    if (after.status === "unknown") return { action: "probe-failed", exitCode: after.exitCode };
+    if (after.status === "loaded") return { action: "still-loaded" };
   }
 
   const retiredTo = `${options.plistPath}.retired-${options.stamp}`;
@@ -245,11 +268,13 @@ export const RETIRE_EXIT_CODE = {
   "pulse-not-ready": 6,
   "kick-running": 7,
   "kick-unknown": 7,
+  "probe-failed": 8,
 } as const;
 
 export function retirementExitCode(result: RetireResult): number {
   if (result.action === "retired") return RETIRE_EXIT_CODE.retired;
   if (result.action === "still-loaded") return RETIRE_EXIT_CODE["still-loaded"];
+  if (result.action === "probe-failed") return RETIRE_EXIT_CODE["probe-failed"];
   return RETIRE_EXIT_CODE[result.code];
 }
 
@@ -314,6 +339,11 @@ async function main(): Promise<void> {
     }
   } else if (result.action === "still-loaded") {
     console.error(`  ⚠ ${PULSE_ANIMA_LAUNCHD_LABEL} is still loaded after bootout — plist kept for inspection`);
+  } else if (result.action === "probe-failed") {
+    console.error(
+      `  ⚠ launchctl print ${PULSE_ANIMA_LAUNCHD_LABEL} exited ${result.exitCode} — ` +
+      "only 113 means \"not loaded\"; refusing to retire on a failed probe",
+    );
   } else {
     console.log(
       `  ✓ LaunchAgent ${PULSE_ANIMA_LAUNCHD_LABEL} retired`

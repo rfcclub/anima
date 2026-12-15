@@ -282,7 +282,7 @@ case "$RETIRE_STATUS" in
     ;;
   3)
     echo "  • Pulse LaunchAgent not retired: a Pulse slot hour is in progress."
-    echo "    Re-run the deploy outside 04/07/10/13/16/19 local; the job stays loaded until then."
+    echo "    Re-run the deploy outside 07/19 local; the job stays loaded until then."
     ;;
   4)
     echo "  ✗ com.anima.pulse-anima is STILL LOADED after bootout — both schedulers are running."
@@ -302,6 +302,11 @@ case "$RETIRE_STATUS" in
   7)
     echo "  ✗ Pulse LaunchAgent not retired: a kick script is still running or its probe failed."
     echo "    Deploy failed: wait for the kick to finish, then deploy again."
+    exit 1
+    ;;
+  8)
+    echo "  ✗ Pulse LaunchAgent not retired: launchctl print failed, so its state is unknown."
+    echo "    Deploy failed: only exit 113 means not loaded; check the domain/uid and re-run."
     exit 1
     ;;
   *)
