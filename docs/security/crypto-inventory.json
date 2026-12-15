@@ -2674,7 +2674,7 @@
       "algorithm": "Ed25519 verification over the domain-separated canonical envelope bytes, plus SPKI construction from the trusted raw public key",
       "purpose": "Verify an ANIMA-owned versioned envelope against an explicit trusted-key policy and report a typed accept/refuse inspection",
       "keySource": "trusted Ed25519 raw public keys supplied in the verification policy; nothing is fetched, stored or derived here",
-      "lifetime": "per call; freshness is enforced only through a caller-supplied nonce claim (consumeNonce) when requireFreshness is true",
+      "lifetime": "per call; freshness is enforced only through a caller-supplied nonce claim (claimNonce) when requireFreshness is true",
       "trustBoundary": "proves signature math and policy binding only: reports authorization unproven and automaticMerge false, and never treats a valid signature as authority",
       "retention": "returns SHA-256 fingerprints of envelope/payload/key; no key material is retained",
       "externalConstraints": "domain anima-signed-envelope/v1; strict canonical JSON wire bytes; unknown version/algorithm/key/purpose/issuer fail closed; small-order Ed25519 public keys are refused",
@@ -2684,7 +2684,7 @@
       "urgency": "P2",
       "unknowns": [
         "who issues and publishes the trusted public keys and revocation state for ANIMA-owned envelopes",
-        "nonce claim storage is caller-owned; replay resistance is only as strong as the consumeNonce implementation supplied in policy"
+        "nonce claim storage is caller-owned; replay resistance is only as strong as the claimNonce implementation supplied in policy"
       ],
       "file": "src/security/signature-envelope.ts",
       "symbols": [
