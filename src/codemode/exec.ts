@@ -438,6 +438,7 @@ export async function runExec(options: RunExecOptions): Promise<ExecResult> {
     }
 
     if (overLimit) {
+      await drain();
       const proven = await stop();
       return {
         ...partial(),

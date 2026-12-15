@@ -301,9 +301,15 @@ export function spawnSession(input: SpawnSessionInput): SessionHandle {
     const sink = proc.stdin;
     if (!sink || typeof sink === "number") return;
     try {
-      sink.write(`${line}\n`);
-      // An interactive guest waits for the line: without a flush it can sit in the sink's buffer.
-      void sink.flush();
+      if (typeof sink.write === "function" && typeof sink.flush === "function") {
+        sink.write(`${line}\n`);
+        // An interactive guest waits for the line: without a flush it can sit in the sink's buffer.
+        void sink.flush();
+      } else if (typeof sink.getWriter === "function") {
+        const writer = sink.getWriter();
+        writer.write(`${line}\n`);
+        void writer.releaseLock();
+      }
     } catch {
       // The child is gone; `lines()` reports the closed channel and the caller reports the failure.
     }
