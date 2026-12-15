@@ -2084,6 +2084,20 @@ export class WorkStore {
     this.db.run("UPDATE work_outbox SET status = 'done', done_at = ?, last_error = NULL WHERE key = ?", [this.stamp(), key]);
   }
 
+  /**
+   * Re-queues a completed outbox row whose operation ended without reaching Mesh (rfcclub/anima#762 review): a row
+   * completed on an earlier silent early return, or one whose enqueue returned before its event was written, is not a
+   * queued operation the work can wait for. Re-queued once, so a row that keeps ending there is left to a person.
+   */
+  reopenOutbox(key: string): boolean {
+    const r = this.db.run(
+      "UPDATE work_outbox SET status = 'pending', done_at = NULL, retry_at = 0, attempts = attempts + 1, last_error = ? " +
+      "WHERE key = ? AND status = 'done' AND attempts = 0",
+      ["re-queued: completed without a dispatch", key],
+    );
+    return r.changes > 0;
+  }
+
   retryOutbox(key: string, retryAtMs: number, error: string): void {
     this.db.run("UPDATE work_outbox SET attempts = attempts + 1, retry_at = ?, last_error = ? WHERE key = ? AND status = 'pending'", [retryAtMs, error.slice(0, 300), key]);
   }
