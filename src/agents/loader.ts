@@ -21,6 +21,8 @@ import { createBunContextEngine, type BunContextEngine } from "../memory/context
 import { loadInvariants, type InvariantsFile } from "../evaluation/invariants";
 import { CartridgeRegistry } from "../cartridge/registry";
 import { CARTRIDGE_CATEGORIES } from "../cartridge/loader";
+import { handoffPath, withHandoffContext } from "../session/handoff";
+import { stampOf, stampSources, type SourceStamp } from "./source-stamps";
 import { MappedFilesystemAdapter } from "../substrate/mapped-filesystem-adapter";
 import { DefaultSubstrateViewLayer } from "../substrate/default-view-layer";
 import type { SubstrateAdapter, SubstrateViewLayer } from "../substrate/substrate-adapter";
@@ -69,6 +71,28 @@ export interface LoadedAgent {
   substrateAdapter?: SubstrateAdapter;
   /** Substrate view layer used to assemble scoped context per turn. */
   substrateViewLayer?: SubstrateViewLayer;
+  /**
+   * Every file this load read its identity material from (config, boot files, session
+   * context, handoff, substrate map). A long-lived holder of this object can stat them to
+   * tell whether the projection it compiles is stale (rfcclub/anima#829).
+   */
+  sourceFiles?: string[];
+  /**
+   * Stamps of `sourceFiles` taken *before* they were read, so they describe the content this
+   * load actually saw. Stamping after the read would hide an edit made during the load
+   * (rfcclub/anima#829).
+   */
+  sourceStamps?: Record<string, SourceStamp | undefined>;
+}
+
+export interface ReloadIdentityOptions {
+  /**
+   * Re-read only the identity material (config, boot files, session context, handoff, substrate
+   * map) of an agent already loaded from `previous`, reusing its memory adapter, stores and
+   * context engine. A long-lived projection holder uses this when its `sourceFiles` changed, so
+   * an edited identity file is picked up without restarting the process (rfcclub/anima#829).
+   */
+  reuseFrom?: LoadedAgent;
 }
 
 export class RoomNotFoundError extends Error {
@@ -126,6 +150,16 @@ export class AgentLoader {
     this.log = options.log ?? structuredLog;
   }
 
+  /**
+   * The rooms directory this loader reads: the explicit override, `ANIMA_ROOMS_DIR`,
+   * or `~/.anima/rooms`. Exposed so a read-only consumer (such as
+   * `anima cartridge preview`) resolves the same deployed rooms instead of
+   * guessing at a checkout-relative path.
+   */
+  resolveRoomsDir(): string {
+    return this.roomsDir;
+  }
+
   /** Read runtime configuration without executing boot actions or loading substrate and memory. */
   async loadConfig(name: string): Promise<RoomConfig> {
     const configPath = join(this.roomsDir, name, "config.yaml");
@@ -138,7 +172,7 @@ export class AgentLoader {
     return { name: identity.name, label: identity.label };
   }
 
-  async load(name: string): Promise<LoadedAgent> {
+  async load(name: string, options: ReloadIdentityOptions = {}): Promise<LoadedAgent> {
     const roomDir = join(this.roomsDir, name);
     const configPath = join(roomDir, "config.yaml");
 
@@ -146,17 +180,35 @@ export class AgentLoader {
       throw new RoomNotFoundError(name);
     }
 
+    // Stamped before the read: a stamp taken afterwards would describe a file that was
+    // edited while it was being read (rfcclub/anima#829).
+    const configStamp = stampOf(configPath);
     const config = await this.readConfig(name, configPath);
     await this.validateCartridgeReferences(config, name);
+    // Recorded for a long-lived holder of this agent: a changed stamp means the compiled
+    // projection is stale (rfcclub/anima#829). Every candidate path is stamped before any of
+    // them is read, because the load below reads all of them.
+    const sourceFiles = this.sourceFilesFor(name, roomDir, configPath, config);
+    const sourceStamps: Record<string, SourceStamp | undefined> = {
+      ...stampSources(sourceFiles.filter((path) => path !== configPath)),
+      [configPath]: configStamp,
+    };
     const geneContent = await this.readBootFile(name, roomDir, config.boot.gene);
     const soulContent = config.boot.soul
       ? await this.readBootFile(name, roomDir, config.boot.soul)
       : undefined;
-    const sessionContextFiles = await Promise.all(
+    const bootContextFiles = await Promise.all(
       (config.boot.sessionContext ?? []).map((item) => this.readSessionContextFile(name, roomDir, item)),
     );
+    // rfcclub/anima#669: after a session reset the agent wrote HANDOFF.md instead of keeping the old
+    // conversation; it comes first so continuity survives the truncation of the boot context.
+    const sessionContextFiles = await withHandoffContext(roomDir, bootContextFiles);
     const additionalSessionContext = await this.readAdditionalSessionContext(name, roomDir, config);
-    const extraActionResults = await this.runExtraActions(config, roomDir);
+    // A reload keeps the boot action results it already has: those actions are shell commands
+    // with side effects and a timeout, not identity text (rfcclub/anima#829).
+    const extraActionResults = options.reuseFrom
+      ? options.reuseFrom.extraActionResults
+      : await this.runExtraActions(config, roomDir);
     const additionalContent = await Promise.all(
       (config.boot.additional ?? []).map(async (path) => ({
         name: path.split("/").at(-1) ?? path,
@@ -164,6 +216,31 @@ export class AgentLoader {
         content: await this.readBootFile(name, roomDir, path),
       })),
     );
+
+    if (options.reuseFrom) {
+      const previous = options.reuseFrom;
+      return {
+        name: config.identity.name,
+        label: config.identity.label,
+        roomDir,
+        config,
+        geneContent,
+        soulPath: config.boot.soul,
+        soulContent,
+        sessionContextFiles,
+        additionalSessionContext,
+        extraActionResults,
+        additionalContent,
+        memoryAdapter: previous.memoryAdapter,
+        memoryStore: previous.memoryStore,
+        bootstrapContent: previous.bootstrapContent,
+        contextEngine: previous.contextEngine,
+        sessionStore: previous.sessionStore,
+        ...(await this.loadSubstrate(name, roomDir)),
+        sourceFiles,
+        sourceStamps,
+      };
+    }
 
     const baseMemoryAdapter = await this.loadMemoryAdapter(name, roomDir, config);
 
@@ -196,7 +273,7 @@ export class AgentLoader {
     const contextEngine = await createBunContextEngine(config.identity.name);
 
     // Load agent substrate map if present; otherwise synthesize a minimal one from SOUL boot file.
-    const { substrateAdapter, substrateViewLayer } = await this.loadSubstrate(name, roomDir);
+    const { substrateAdapter, substrateViewLayer } = await this.loadSubstrate(name, roomDir, memoryStore);
 
     return {
       name: config.identity.name,
@@ -216,13 +293,81 @@ export class AgentLoader {
       contextEngine,
       substrateAdapter,
       substrateViewLayer,
+      sourceFiles,
+      sourceStamps,
     };
+  }
+
+  /**
+   * The agent's substrate adapter and view layer, when it has a substrate map (rfcclub/anima#420). A caller that
+   * needs the author's view for an activity (a work session's lane) uses this rather than the private load path.
+   *
+   * A room is looked up by its directory name, which is not always the agent's own name: an aliased room carries
+   * `identity.name` of the canonical agent whose source directory holds the map, so both names are tried.
+   * A missing map is reported as such; a map that exists but cannot be loaded is reported as a failure.
+   */
+  async substrate(
+    name: string,
+  ): Promise<{
+    substrateAdapter?: SubstrateAdapter;
+    substrateViewLayer?: SubstrateViewLayer;
+    /** Set when a map was found and could not be read or parsed; absent when there simply is none. */
+    substrateError?: Error;
+  }> {
+    const roomDir = join(this.roomsDir, name);
+    return this.loadSubstrate(name, roomDir, undefined, await this.canonicalName(join(roomDir, "config.yaml")));
+  }
+
+  /** The `identity.name` of a room, when its config is readable: the canonical agent name of a possible alias. */
+  private async canonicalName(configPath: string): Promise<string | undefined> {
+    if (!existsSync(configPath)) return undefined;
+    try {
+      return loadRoomConfig(await protectedBootRead(configPath, "utf-8")).identity.name;
+    } catch {
+      return undefined; // an unreadable config is the load path's error to report, not this lookup's
+    }
+  }
+
+  /**
+   * Every file a load reads identity material from, in a stable order. Paths that do not exist
+   * yet are included: a handoff or a higher-priority substrate map written later also makes the
+   * projection stale, so the reloader has to see it appear (rfcclub/anima#829).
+   */
+  private sourceFilesFor(name: string, roomDir: string, configPath: string, config: RoomConfig): string[] {
+    const bootPaths = [
+      config.boot.soul,
+      ...(config.boot.sessionContext ?? []).map((item) => (typeof item === "string" ? item : item.path)),
+      ...(config.boot.additionalSessionContext ?? []).map((item) => (typeof item === "string" ? item : item.path)),
+      ...(config.boot.additional ?? []),
+    ].filter((path): path is string => typeof path === "string" && path.length > 0);
+    const files = [
+      configPath,
+      expandHomePath(config.boot.gene, roomDir),
+      ...bootPaths.map((path) => expandHomePath(path, roomDir)),
+      handoffPath(roomDir),
+      ...this.substrateMapCandidates(name, roomDir),
+    ];
+    return [...new Set(files)];
+  }
+
+  private substrateMapCandidates(name: string, roomDir: string): string[] {
+    return [
+      join(roomDir, "substrate.map.yaml"),
+      join(this.agentSourceDir, name, "substrate.map.yaml"),
+      name === "bruno" ? join(this.substrateDir, "substrate.map.yaml") : "",
+    ].filter(Boolean);
   }
 
   private async loadSubstrate(
     name: string,
     roomDir: string,
-  ): Promise<{ substrateAdapter?: SubstrateAdapter; substrateViewLayer?: SubstrateViewLayer }> {
+    memoryStore?: AgentMemoryStore,
+    canonicalName?: string,
+  ): Promise<{
+    substrateAdapter?: SubstrateAdapter;
+    substrateViewLayer?: SubstrateViewLayer;
+    substrateError?: Error;
+  }> {
     // Source-of-truth maps live in the agent source tree (agora/familia or substrate).
     // Room maps are optional deployment overrides.
     if (!isValidAgentName(name)) {
@@ -230,21 +375,25 @@ export class AgentLoader {
       return {};
     }
 
+    // The room's own name first, then the canonical name an aliased room points at (never the same name twice).
+    const names = [name, ...(canonicalName && canonicalName !== name && isValidAgentName(canonicalName) ? [canonicalName] : [])];
     const candidates = [
       join(roomDir, "substrate.map.yaml"),
-      join(this.agentSourceDir, name, "substrate.map.yaml"),
-      name === "bruno" ? join(this.substrateDir, "substrate.map.yaml") : "",
-    ].filter(Boolean);
+      ...names.map((candidate) => join(this.agentSourceDir, candidate, "substrate.map.yaml")),
+      ...names.filter((candidate) => candidate === "bruno").map(() => join(this.substrateDir, "substrate.map.yaml")),
+    ];
 
     const mapPath = candidates.find((p) => existsSync(p));
     if (mapPath) {
       try {
         const raw = await protectedBootRead(mapPath, "utf-8");
         const mapContent = JSON.stringify(loadYaml(raw));
-        const adapter = new MappedFilesystemAdapter(mapContent);
+        // `type: memory` sources read this store; file-only maps ignore it.
+        const adapter = new MappedFilesystemAdapter(mapContent, { mapPath, memoryStore });
         return { substrateAdapter: adapter, substrateViewLayer: new DefaultSubstrateViewLayer() };
       } catch (err) {
         this.log("warn", "failed to load substrate map; continuing without substrate view", { agent: name, error: String(err) });
+        return { substrateError: err instanceof Error ? err : new Error(String(err)) };
       }
     }
     return {};
@@ -294,18 +443,38 @@ export class AgentLoader {
     }
   }
 
+  /**
+   * Report every `cartridges` value that names nothing. A missing role is the
+   * usual case: the room config declares `defaultRole: programmer` and no
+   * cartridge of that name is installed in any tier. Warn only — the block
+   * still takes effect for the names that do resolve.
+   */
   private async validateCartridgeReferences(config: RoomConfig, name: string): Promise<void> {
-    const cartridgesConfig = (config as unknown as { cartridges?: Record<string, unknown> }).cartridges;
-    if (!cartridgesConfig || typeof cartridgesConfig !== "object") return;
+    const cartridgesConfig = config.cartridges;
+    if (!cartridgesConfig) return;
 
-    const selfSelect = cartridgesConfig.selfSelect as string | undefined;
-    const defaultRole = cartridgesConfig.defaultRole as string | undefined;
-    if (!selfSelect && !defaultRole) return;
+    const selfSelect = cartridgesConfig.selfSelect;
+    const defaultRole = cartridgesConfig.defaultRole;
+    const universal = cartridgesConfig.universal ?? [];
+    const defaults = cartridgesConfig.defaults ?? [];
+    if (!selfSelect && !defaultRole && universal.length === 0 && defaults.length === 0) return;
 
     const projectRoot = resolve(this.roomsDir, "..");
     const registry = new CartridgeRegistry({ projectRoot });
     const allEntries = await registry.list(name);
     const entryNames = new Set(allEntries.map((e) => e.name));
+
+    for (const field of ["universal", "defaults"] as const) {
+      for (const value of cartridgesConfig[field] ?? []) {
+        if (!entryNames.has(value)) {
+          this.log("warn", "config cartridge reference resolves to no cartridge", {
+            agent: name,
+            field: `cartridges.${field}`,
+            name: value,
+          });
+        }
+      }
+    }
 
     if (selfSelect) {
       const isCategory = CARTRIDGE_CATEGORIES.includes(selfSelect as typeof CARTRIDGE_CATEGORIES[number]);
@@ -313,19 +482,19 @@ export class AgentLoader {
       if (!isCategory && !isCartridge) {
         this.log("warn", "config selfSelect references unknown value", {
           agent: name,
+          field: "cartridges.selfSelect",
           selfSelect,
           validCategories: CARTRIDGE_CATEGORIES,
         });
       }
     }
 
-    if (defaultRole) {
-      if (!entryNames.has(defaultRole)) {
-        this.log("warn", "config defaultRole references cartridge that does not exist", {
-          agent: name,
-          defaultRole,
-        });
-      }
+    if (defaultRole && !entryNames.has(defaultRole)) {
+      this.log("warn", "config defaultRole references cartridge that does not exist", {
+        agent: name,
+        field: "cartridges.defaultRole",
+        defaultRole,
+      });
     }
   }
 

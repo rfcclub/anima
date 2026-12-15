@@ -12,9 +12,7 @@ ANIMA has two ways of choosing cartridges for a turn (details in [Activation](./
 | What's loaded | Every `shared` and `agent` cartridge, plus **one** pluggable cartridge chosen by category | **One winner per layer** (persona, role, language, framework, project, task), plus `universal` cartridges and the role's dependencies |
 | Used when | Default | The room config's `cartridges:` block sets `universal`, `defaults` or `defaultRole` |
 
-::: warning Known issue
-Because `loadRoomConfig()` drops the `cartridges:` block, `AgentSession` currently always uses legacy activation. The execution plan is implemented and tested, but isn't reached from a room config yet.
-:::
+A room config that sets `universal`, `defaults` or `defaultRole` takes the execution-plan path; a room without the block keeps legacy activation. `anima cartridge preview <agent>` shows both compositions before you deploy.
 
 The execution plan was added because single-slot activation couldn't combine a role, a language and a framework in one turn, and TypeScript, Python and C# all shared `category: craft`, so the first match won.
 

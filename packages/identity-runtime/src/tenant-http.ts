@@ -1,5 +1,6 @@
 import type { AgentMemoryEntry, MemoryScope } from "../../../src/memory/contract.ts";
 import { RoomCommitRejectedError } from "../../../src/identity-runtime/contract/remote-continuity.ts";
+import { isCalendarDay } from "../../../src/shared-knowledge/calendar.ts";
 import {
   TenantIdentityRuntime,
   RuntimeDrainingError,
@@ -26,7 +27,135 @@ export function startTenantIdentityRuntimeHttp(
   return Bun.serve({
     hostname: host,
     port,
+<<<<<<< HEAD
     fetch: (request) => handleTenantRuntimeRequest(runtime, request, security),
+=======
+    fetch: async (request) => {
+      if (!runtime.accepting) {
+        return Response.json({ error: "identity runtime is draining" }, { status: 503 });
+      }
+      const url = new URL(request.url);
+      if (request.method === "GET" && url.pathname === "/health") {
+        return Response.json({ ok: true, runtime: "identity-runtime", ...runtime.health() });
+      }
+      if (request.method !== "POST") {
+        return Response.json({ error: "method not allowed" }, { status: 405 });
+      }
+      if (!(await security.admit(request))) {
+        return Response.json({ error: "admission denied" }, { status: 401 });
+      }
+      const body = await jsonBody(request);
+      if (!body) return Response.json({ error: "invalid JSON" }, { status: 400 });
+
+      const agentId = joinAgentId(url.pathname);
+      try {
+        if (agentId) {
+          if (body.agentId !== undefined) {
+            return Response.json({ error: "agentId belongs in the join path" }, { status: 400 });
+          }
+          return Response.json(await runtime.join(agentId, {
+            clientId: stringField(body, "clientId"),
+            surfaceId: stringField(body, "surfaceId"),
+            message: stringField(body, "message"),
+            cartridgeOverride: nullableStringField(body, "cartridgeOverride"),
+            hostContext: optionalStringArray(body, "hostContext"),
+            mesh: optionalMeshHint(body),
+          }));
+        }
+        if (url.pathname === "/identity-runtime/continuity/mesh-proof") {
+          if (body.notAfter !== undefined && typeof body.notAfter !== "number") throw new Error("mesh installation is invalid");
+          return Response.json(await runtime.meshProof({
+            leaseId: stringField(body, "leaseId"),
+            clientId: stringField(body, "clientId"),
+            sessionToken: stringField(body, "sessionToken"),
+            ...(typeof body.notAfter === "number" ? { notAfter: body.notAfter } : {}),
+          }));
+        }
+        if (url.pathname === "/identity-runtime/continuity/mesh/list") {
+          return Response.json(await runtime.meshList({
+            leaseId: stringField(body, "leaseId"),
+            clientId: stringField(body, "clientId"),
+            sessionToken: stringField(body, "sessionToken"),
+          }));
+        }
+        if (url.pathname === "/identity-runtime/continuity/mesh/send") {
+          const from = body.from;
+          if (from !== undefined && typeof from !== "string") throw new Error("mesh from is invalid");
+          return Response.json(await runtime.meshSend({
+            leaseId: stringField(body, "leaseId"),
+            clientId: stringField(body, "clientId"),
+            sessionToken: stringField(body, "sessionToken"),
+            target: typeof body.target === "string" ? body.target : "",
+            content: typeof body.content === "string" ? body.content : "",
+            messageId: typeof body.messageId === "string" ? body.messageId : "",
+            ...(from !== undefined ? { from } : {}),
+          }));
+        }
+        if (url.pathname === "/identity-runtime/continuity/remember") {
+          if (body.agentId !== undefined) {
+            return Response.json({ error: "agentId is not accepted after join" }, { status: 400 });
+          }
+          return Response.json(await runtime.remember(rememberInput(body)));
+        }
+        if (url.pathname === "/identity-runtime/continuity/recall") {
+          if (body.agentId !== undefined) {
+            return Response.json({ error: "agentId is not accepted after join" }, { status: 400 });
+          }
+          return Response.json(await runtime.recall(recallInput(body)));
+        }
+        if (url.pathname === "/identity-runtime/continuity/direct-recall") {
+          if (body.agentId !== undefined) {
+            return Response.json({ error: "agentId is not accepted after join" }, { status: 400 });
+          }
+          return Response.json(await runtime.directRecall({
+            leaseId: stringField(body, "leaseId"),
+            clientId: stringField(body, "clientId"),
+            sessionToken: stringField(body, "sessionToken"),
+            stateHash: stringField(body, "stateHash"),
+            query: stringField(body, "query"),
+            ...(body.kind !== undefined ? { kind: optionalLimitField(body, "kind", 128) } : {}),
+            ...(body.since !== undefined ? { since: optionalDayField(body, "since") } : {}),
+          }));
+        }
+        if (url.pathname === "/identity-runtime/shared/commit-room") {
+          const allowed = ["leaseId", "clientId", "sessionToken", "stateHash", "placeId", "conversationId", "requestKey", "text"];
+          let input;
+          try {
+            if (Object.keys(body).some(key => !allowed.includes(key))) throw new Error();
+            input = {
+              leaseId: stringField(body, "leaseId"), clientId: stringField(body, "clientId"),
+              sessionToken: stringField(body, "sessionToken"), stateHash: stringField(body, "stateHash"),
+              placeId: stringField(body, "placeId"), conversationId: stringField(body, "conversationId"),
+              requestKey: stringField(body, "requestKey"), text: stringField(body, "text"),
+            };
+          } catch { throw new RoomCommitRejectedError("shared room commit input is invalid"); }
+          return Response.json(await runtime.commitRoom(input, request.signal));
+        }
+        if (url.pathname === "/identity-runtime/shared/read-room") {
+          const allowed = ["leaseId", "clientId", "sessionToken", "stateHash", "placeId", "conversationId"];
+          if (Object.keys(body).some(key => !allowed.includes(key))) {
+            return Response.json({ error: "unsupported room-read field" }, { status: 400 });
+          }
+          return Response.json(await runtime.readRoom({
+            leaseId: stringField(body, "leaseId"), clientId: stringField(body, "clientId"),
+            sessionToken: stringField(body, "sessionToken"), stateHash: stringField(body, "stateHash"),
+            placeId: stringField(body, "placeId"), conversationId: stringField(body, "conversationId"),
+          }));
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      } catch (error) {
+        if (url.pathname === "/identity-runtime/shared/commit-room") {
+          return error instanceof RoomCommitRejectedError
+            ? Response.json({ error: "shared room commit rejected", rejectedBeforeCommit: true }, { status: statusFor(error) })
+            : Response.json({ error: "shared room commit outcome unknown" }, { status: 503 });
+        }
+        return Response.json(
+          { error: error instanceof Error ? error.message : "runtime request failed" },
+          { status: statusFor(error) },
+        );
+      }
+    },
+>>>>>>> origin/master
   });
 }
 
@@ -270,6 +399,19 @@ function nullableStringField(
   return value;
 }
 
+function optionalLimitField(body: Record<string, unknown>, name: string, maxLength: number): string {
+  const value = body[name];
+  if (typeof value !== "string" || !value.trim()) throw new Error(name + " must be a non-empty string");
+  if (value.length > maxLength) throw new Error(name + " is too long");
+  return value;
+}
+
+function optionalDayField(body: Record<string, unknown>, name: string): string {
+  const value = body[name];
+  if (!isCalendarDay(value)) throw new Error(name + " must be a YYYY-MM-DD calendar day");
+  return value;
+}
+
 function optionalStringArray(body: Record<string, unknown>, name: string): string[] | undefined {
   const value = body[name];
   if (value === undefined) return undefined;
@@ -290,10 +432,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function statusFor(error: unknown): number {
+export function statusFor(error: unknown): number {
   if (error instanceof RuntimeDrainingError) return 503;
   if (!(error instanceof Error)) return 409;
   if (error.message.endsWith(" is invalid")) return 400;
+  if (error.message.endsWith(" calendar day")) return 400;
+  // Optional body strings (`kind` on direct recall): a client validation error,
+  // not a runtime failure.
+  if (error.message.endsWith(" must be a non-empty string")) return 400;
+  if (error.message.endsWith(" is too long")) return 400;
   if (error.message === "sessionToken is required") return 401;
   if (error.message === "identity tenant is not registered") return 404;
   if (error.message === "mesh enrollment is not configured") return 404;

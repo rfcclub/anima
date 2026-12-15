@@ -89,29 +89,34 @@ async function waitUntil(done: () => boolean, ms: number): Promise<boolean> {
  * Kills whatever is still working inside `root` after a session's group is gone and reports whether anything
  * survived. Used by `stopAndProve` and by a caller that wants a final check after many short children.
  */
-export async function sweepRoot(root: string, kill: Kill = defaultKill): Promise<{ swept: number[]; survivors: number[]; checked: boolean }> {
+export async function sweepRoot(
+  root: string,
+  kill: Kill = defaultKill,
+  timeoutMs = LSOF_SWEEP_TIMEOUT_MS,
+): Promise<{ swept: number[]; survivors: number[]; checked: boolean }> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
   const swept: number[] = [];
-  let found = processesInRoot(root);
+  let found = await processesInRoot(root, deadline - Date.now());
   if (found && found.length > 0) {
     for (const pid of found) {
       swept.push(pid);
       tryKill(kill, pid, "SIGKILL");
     }
-    await sleep(100);
-    found = processesInRoot(root);
+    const beforeSleep = deadline - Date.now();
+    if (beforeSleep > 0) await sleep(Math.min(100, beforeSleep));
+    found = await processesInRoot(root, deadline - Date.now());
     if (found) found = found.filter((pid) => tryKill(kill, pid, 0));
   }
   return { swept, survivors: found ?? [], checked: found !== null };
 }
 
-/** Pids whose working directory is inside `root`, or null when the check could not be made. */
-function processesInRoot(root: string): number[] | null {
-  const base = realpathSync(root);
-  const r = Bun.spawnSync(["lsof", "-nP", "-d", "cwd", "-Fpn"], { stdout: "pipe", stderr: "ignore" });
-  if (r.exitCode !== 0 && r.stdout.length === 0) return null;
+/** Hard timeout for lsof cwd sweep so a hung lsof cannot block stopAndProve indefinitely. */
+export const LSOF_SWEEP_TIMEOUT_MS = 1_000;
+
+function parseLsofCwdOutput(stdout: string, base: string): number[] {
   const pids: number[] = [];
   let pid = 0;
-  for (const line of r.stdout.toString().split("\n")) {
+  for (const line of stdout.split("\n")) {
     if (line.startsWith("p")) pid = Number(line.slice(1));
     else if (line.startsWith("n") && pid !== process.pid) {
       const path = line.slice(1);
@@ -119,6 +124,85 @@ function processesInRoot(root: string): number[] | null {
     }
   }
   return [...new Set(pids)];
+}
+
+/** Hard cap on lsof stdout bytes; exceeding it fails closed (unproven) rather than silently truncating. */
+export const LSOF_MAX_STDOUT_BYTES = 16 * 1024 * 1024;
+
+/** Reads a stream up to `maxBytes`; returns null on overflow or read error so callers fail closed. */
+export async function readBoundedStream(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxBytes = LSOF_MAX_STDOUT_BYTES,
+  onOverflow?: () => void,
+): Promise<string | null> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          onOverflow?.();
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+/** Pids whose working directory is inside `root`, or null when the check could not be made. */
+export async function processesInRoot(root: string, timeoutMs = LSOF_SWEEP_TIMEOUT_MS): Promise<number[] | null> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return null;
+  let base: string;
+  try {
+    base = realpathSync(root);
+  } catch {
+    return null;
+  }
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(["lsof", "-nP", "-d", "cwd", "-Fpn"], {
+      stdout: "pipe",
+      stderr: "ignore",
+      env: process.env,
+    });
+  } catch {
+    return null;
+  }
+  const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+      void reader.cancel().catch(() => {});
+      resolve("timeout");
+    }, timeoutMs);
+  });
+  try {
+    const raced = await Promise.race([
+      Promise.all([
+        readBoundedStream(reader, LSOF_MAX_STDOUT_BYTES, () => {
+          try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+        }),
+        proc.exited.catch(() => -1),
+      ]),
+      timeoutPromise,
+    ]);
+    if (raced === "timeout") return null;
+    const [text, code] = raced;
+    if (text === null || proc.signalCode !== null || code === null || (code !== 0 && text.length === 0)) return null;
+    return parseLsofCwdOutput(text, base);
+  } finally {
+    if (timer) clearTimeout(timer);
+    void reader.cancel().catch(() => {});
+  }
 }
 
 export function spawnSession(input: SpawnSessionInput): SessionHandle {
