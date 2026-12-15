@@ -429,7 +429,7 @@ describe("a remote read before the session (#426)", () => {
 
   test("a failing pull-request lookup releases the claim with its reason before any session", async () => {
     const { handler, executor } = handlerWith({
-      github: { ...github, pullRequest: async () => { throw new Error("error connecting to api.github.com"); } },
+      github: { ...github, pullRequest: async () => { throw new Error("error connecting to the api host"); } },
     });
     const revise = revising();
     const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
@@ -450,7 +450,7 @@ describe("a remote read before the session (#426)", () => {
 
   test("a failing revision feedback check releases the claim with its reason", async () => {
     const { handler } = handlerWith({
-      validateRevision: async () => { throw new Error("error connecting to api.github.com"); },
+      validateRevision: async () => { throw new Error("error connecting to the api host"); },
     });
     const revise = revising();
     const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
@@ -471,7 +471,7 @@ describe("a remote read before the session (#426)", () => {
     let fail = true;
     const { handler } = handlerWith({
       validateRevision: async () => {
-        if (fail) throw new Error("error connecting to api.github.com");
+        if (fail) throw new Error("error connecting to the api host");
         return { ok: true };
       },
     });
@@ -516,7 +516,7 @@ describe("a remote read before the session (#426)", () => {
     // answered every time must never accumulate its way into the bound (rfcclub/anima#426 review).
     let fail = true;
     const { handler } = handlerWith({
-      validateRevision: async () => { if (fail) throw new Error("error connecting to api.github.com"); return { ok: true }; },
+      validateRevision: async () => { if (fail) throw new Error("error connecting to the api host"); return { ok: true }; },
     });
     const revise = revising();
     const retries = () => store.countEventsSince("wabc1234ef0",
@@ -539,7 +539,7 @@ describe("a remote read before the session (#426)", () => {
     executor.results.push({ stopCause: "done", iterations: 1, execMs: 100, cessation: "proven" });
     const { jobs, consumer } = build({
       executor,
-      evidence: async () => { throw new Error("error connecting to api.github.com"); },
+      evidence: async () => { throw new Error("error connecting to the api host"); },
     });
     jobs.queued.push(workJob());
     await consumer.tick();
