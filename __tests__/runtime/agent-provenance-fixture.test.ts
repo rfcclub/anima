@@ -44,7 +44,7 @@ function fixture(agents: string[]) {
     keys.set(agent, keyPath);
     signers.agents[agent] = {
       principal: `${agent}@agents.anima.invalid`,
-      publicKey: readFileSync(`${keyPath}.pub`, "utf8").trim().split(" ").slice(0, 2).join(" "),
+      publicKey: readFileSync(`${keyPath}.pub`, "utf8").trim(),
       githubApp: null,
     };
   }
@@ -194,4 +194,11 @@ test("AP-5 the inspected repository comes from the environment, the registry nev
   expect(inspected.root).toBe(f.root);
   expect(inspected.registry).toBe(context.registry);
   expect(inspectedContext({}).registry).toBe(context.registry);
+});
+
+test("AP-5 a real ssh-keygen -C public key round-trips through render and audit", () => {
+  const f = fixture(["jade"]);
+  const rendered = renderAllowedSigners(f.ctx.registry);
+  expect(auditAllowedSigners(rendered, f.ctx.registry)).toEqual({ ok: true, problems: [] });
+  expect(readFileSync(f.ctx.signersPath, "utf8")).toBe(rendered);
 });

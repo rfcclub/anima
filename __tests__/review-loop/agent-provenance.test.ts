@@ -38,6 +38,20 @@ describe("AP-2 allowed_signers is exactly the registry", () => {
   test("a registry round-trips through its own render", () => {
     expect(auditAllowedSigners(renderAllowedSigners(registry()), registry())).toEqual({ ok: true, problems: [] });
   });
+  test("a publicKey pasted with the ssh-keygen -C comment round-trips", () => {
+    const commented = { ...registry(), agents: { ...registry().agents,
+      jade: { ...registry().agents.jade!, publicKey: `${key("jade")} jade` },
+    } };
+    const text = renderAllowedSigners(commented);
+    expect(text).toContain(`jade@agents.anima.invalid namespaces="git" ${key("jade")}\n`);
+    expect(text).not.toContain(`${key("jade")} jade`);
+    expect(auditAllowedSigners(text, commented)).toEqual({ ok: true, problems: [] });
+  });
+  test("options other than the expected namespace are refused", () => {
+    const text = renderAllowedSigners(registry())
+      .replace('jade@agents.anima.invalid namespaces="git"', 'jade@agents.anima.invalid cert-authority,namespaces="git"');
+    expect(auditAllowedSigners(text, registry()).problems).toContain("options jade@agents.anima.invalid");
+  });
   test("a missing entry is out of date", () => {
     const text = renderAllowedSigners(registry()).split("\n").filter(l => !l.startsWith("jade@")).join("\n");
     expect(auditAllowedSigners(text, registry()).problems).toContain("missing jade@agents.anima.invalid");

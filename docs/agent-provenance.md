@@ -43,7 +43,9 @@ from a trusted revision is what makes these checks enforcement rather than advic
 1. Create the agent's key on the machine that will sign its commits:
    `ssh-keygen -t ed25519 -C <agent>`.
 2. Put the **public** half in `data/agent-signers.json` under the agent's
-   `publicKey`. The private key never leaves that machine and is never committed.
+   `publicKey`. The comment `ssh-keygen -C <agent>` appends is accepted but
+   canonicalized away when `allowed_signers` is generated, so a key pasted
+   straight from the file round-trips.
 3. Regenerate and commit the signer file:
 
    ```sh

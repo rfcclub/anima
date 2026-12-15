@@ -66,22 +66,40 @@ export function fingerprint(publicKey: string): string {
 
 const KEY = /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,2}$/;
 
-/** Parse an `allowed_signers` file into its entries; comments and blank lines are not entries. */
-export function parseAllowedSigners(text: unknown): SignerEntry[] {
+/** The key type and key of an ssh public key, without the comment `ssh-keygen -C` appends. */
+function canonicalKey(publicKey: string): string {
+  const [keyType, key] = publicKey.trim().split(/\s+/);
+  return keyType && key ? `${keyType} ${key}` : publicKey.trim();
+}
+
+interface ParsedSignerEntry extends SignerEntry { options: string }
+
+function parseSignerEntries(text: unknown): ParsedSignerEntry[] {
   if (typeof text !== "string") return [];
-  const entries: SignerEntry[] = [];
+  const entries: ParsedSignerEntry[] = [];
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
     const parts = trimmed.split(/\s+/);
-    const keyIndex = parts.findIndex(part => KEY.test(`${part} ${parts[parts.indexOf(part) + 1] ?? ""}`));
-    if (keyIndex < 1) { entries.push({ principal: parts[0]!, namespaces: null, keyType: "invalid", key: "" }); continue; }
+    let keyIndex = -1;
+    for (let index = 1; index < parts.length - 1; index++) {
+      if (KEY.test(`${parts[index]} ${parts[index + 1]}`)) { keyIndex = index; break; }
+    }
+    if (keyIndex < 1) {
+      entries.push({ principal: parts[0]!, namespaces: null, keyType: "invalid", key: "", options: parts.slice(1).join(" ") });
+      continue;
+    }
     const principal = parts[0]!;
     const options = parts.slice(1, keyIndex).join(" ");
-    const namespaces = /namespaces="([^"]*)"/.exec(options)?.[1] ?? null;
-    entries.push({ principal, namespaces, keyType: parts[keyIndex]!, key: parts[keyIndex + 1] ?? "" });
+    const namespaces = /(?:^|,)namespaces="([^"]*)"(?:,|$)/.exec(options)?.[1] ?? null;
+    entries.push({ principal, namespaces, keyType: parts[keyIndex]!, key: parts[keyIndex + 1] ?? "", options });
   }
   return entries;
+}
+
+/** Parse an `allowed_signers` file into its entries; comments and blank lines are not entries. */
+export function parseAllowedSigners(text: unknown): SignerEntry[] {
+  return parseSignerEntries(text).map(({ principal, namespaces, keyType, key }) => ({ principal, namespaces, keyType, key }));
 }
 
 const HEADER = "# Generated from data/agent-signers.json; do not edit by hand. Run `bun run agent-signers:generate`.";
@@ -90,7 +108,7 @@ const HEADER = "# Generated from data/agent-signers.json; do not edit by hand. R
 export function renderAllowedSigners(registry: AgentSigners): string {
   const entries = Object.values(registry.agents)
     .filter((agent): agent is AgentSigner & { publicKey: string } => typeof agent.publicKey === "string" && agent.publicKey.length > 0)
-    .map(agent => ({ principal: agent.principal, key: agent.publicKey.trim() }))
+    .map(agent => ({ principal: agent.principal, key: canonicalKey(agent.publicKey) }))
     .sort((a, b) => (a.principal < b.principal ? -1 : a.principal > b.principal ? 1 : 0));
   return [HEADER, ...entries.map(entry => `${entry.principal} namespaces="git" ${entry.key}`)].join("\n") + "\n";
 }
@@ -100,12 +118,13 @@ export function auditAllowedSigners(text: unknown, registry: AgentSigners): { ok
   const problems: string[] = [];
   const expected = new Map<string, string>();
   for (const agent of Object.values(registry.agents)) {
-    if (typeof agent.publicKey === "string" && agent.publicKey.length > 0) expected.set(agent.principal, agent.publicKey.trim());
+    if (typeof agent.publicKey === "string" && agent.publicKey.length > 0) expected.set(agent.principal, canonicalKey(agent.publicKey));
   }
   const seen = new Set<string>();
-  for (const entry of parseAllowedSigners(text)) {
+  for (const entry of parseSignerEntries(text)) {
     if (entry.keyType === "invalid") { problems.push(`malformed ${entry.principal}`); continue; }
     if (entry.namespaces !== "git") { problems.push(`namespace ${entry.principal}`); continue; }
+    if (entry.options !== 'namespaces="git"') { problems.push(`options ${entry.principal}`); continue; }
     if (seen.has(entry.principal)) { problems.push(`duplicate ${entry.principal}`); continue; }
     seen.add(entry.principal);
     if (!expected.has(entry.principal)) { problems.push(`unexpected ${entry.principal}`); continue; }
