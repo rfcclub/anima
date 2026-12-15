@@ -13,7 +13,7 @@
  */
 
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const SANDBOX_BINARY = "/usr/bin/sandbox-exec";
@@ -309,4 +309,14 @@ export async function probeLoopbackOnly(options: { binary?: string } = {}): Prom
     unix.stop(true);
     rmSync(base, { recursive: true, force: true });
   }
+}
+
+/** Credentials and state the model's tools must not be able to read, when they exist on this host. */
+export function defaultDenyReadRoots(home = homedir()): string[] {
+  const candidates = [
+    join(home, ".anima", "secrets"), join(home, ".anima", "auth"), join(home, ".anima", "providers.d"),
+    join(home, ".anima", "work.db"), join(home, ".ssh"), join(home, ".config/gh"), join(home, ".aws"),
+    join(home, ".gnupg"), join(home, ".netrc"), join(home, "Library", "Keychains"),
+  ];
+  return candidates.filter((path) => existsSync(path));
 }

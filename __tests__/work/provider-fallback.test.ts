@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProviderError, type Provider, type ProviderChunk, type ProviderRequest, type ProviderResponse } from "../../src/providers/interface";
 import { createProviderForType } from "../../src/ui/services/providers";
-import { createWorkProvider, withFallback } from "../../src/work/provider-fallback";
+import { createWorkProvider, providerErrorText, withFallback } from "../../src/work/provider-fallback";
 
 const req = { messages: [{ role: "user", content: "hi" }], model: "primary-model" } as unknown as ProviderRequest;
 const answer = (text: string): ProviderResponse => ({ message: { role: "assistant", content: text } } as unknown as ProviderResponse);
@@ -194,5 +194,23 @@ describe("work provider fallback through the production provider factory", () =>
       expect(c.fell).toEqual(["SERVER_ERROR"]);
       expect(c.fallbackModels).toEqual(["backup-model"]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("providerErrorText", () => {
+  test("keeps what the provider said, without endpoints or credentials", () => {
+    const key = "sk-" + "a1B2c3D4".repeat(5);
+    const text = providerErrorText(new Error(`429 too many concurrent requests from https://gw.example.invalid/v1/chat key=${key} Authorization: Bearer ${key}`));
+
+    expect(text).toContain("429 too many concurrent requests");
+    expect(text).not.toContain("example.invalid");
+    expect(text).not.toContain("a1B2c3D4");
+  });
+
+  test("is one bounded line", () => {
+    const text = providerErrorText(new Error("upstream failed\n" + "x".repeat(2000)));
+
+    expect(text).not.toContain("\n");
+    expect(text.length).toBeLessThanOrEqual(300);
   });
 });

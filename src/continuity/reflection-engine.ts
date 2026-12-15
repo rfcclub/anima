@@ -18,6 +18,7 @@ import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { AgentState } from "./agent-state";
+import { isAgentStopped } from "./agent-controls";
 import { parseReflectionAction, type ReflectionAction } from "./reflection/action-parser";
 import { SoulCache } from "./reflection/soul-cache";
 import type { AgentSession } from "../agents/session";
@@ -448,6 +449,10 @@ export class TickRunner {
     this.ticking = true;
     let claimedLeaseId: string | undefined;
     try {
+      if (isAgentStopped(this.agentId, this.roomsDir)) {
+        console.log(`[reflection] ${this.agentId}: tick skipped, agent is stopped`);
+        return;
+      }
       if (this.deps.budget && await this.deps.budget.isPaused(this.agentId)) {
         console.log(`[reflection] ${this.agentId}: tick skipped, daily budget cap reached`);
         return;
@@ -1419,6 +1424,11 @@ const ROOM_SCENE_DISPATCH_INTERVAL_MS = 2 * 60 * 1000;
 /** Composition-root policy. Enforce mode deliberately provides no implicit
  * grant: only a broker-dispatched invocation may attach one to a runner. */
 export interface ReflectionSchedulerOptions {
+  /**
+   * Whether agents take periodic Castle turns (rest, move, message, post). The other dispatchers this scheduler
+   * hosts run either way. Default true.
+   */
+  castleDecisions?: boolean;
   activationMode?: ActivationMode;
   /** Sends a reflection message from one hosted agent to another over A2A. */
   sendMessage?: ReflectionMessenger["send"];
@@ -1442,6 +1452,7 @@ export interface ReflectionSchedulerOptions {
 }
 
 export class ReflectionScheduler {
+  private castleDecisions = true;
   private runners = new Map<string, TickRunner>();
   private store!: ObservationStore;
   private expeditionDispatcher: ExpeditionDispatcher | null = null;
@@ -1472,7 +1483,8 @@ export class ReflectionScheduler {
     const sharedConversations = Bun.env.ANIMA_SHARED_CONVERSATIONS === "1"
       ? createSharedAutonomousAdapter(agents, narrativeStore, roomsDir, options.budget)
       : undefined;
-    for (const agent of agents) {
+    this.castleDecisions = options.castleDecisions !== false;
+    for (const agent of this.castleDecisions ? agents : []) {
       if (!agent.reflectionEnabled) continue;
 
       const runner = new TickRunner(agent.name, agent, agentSessionConstructor, roomsDir, this.store, {
@@ -1594,6 +1606,11 @@ export class ReflectionScheduler {
     this.roomSceneTimer = null;
     this.roomSceneDispatcher = null;
     console.log("[reflection] Scheduler stopped");
+  }
+
+  /** False when the host left periodic Castle turns off, so no agent has a runner to knock. */
+  castleDecisionsEnabled(): boolean {
+    return this.castleDecisions;
   }
 
   knock(targetAgentId: string, intent: string): boolean {

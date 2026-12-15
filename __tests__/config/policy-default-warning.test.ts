@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { warnAboutInheritedToolPolicy } from "../../src/config/policy-default-warning";
@@ -68,4 +68,11 @@ test("no inherited warning for an explicit mode or a missing rooms directory", a
   await warnAboutInheritedToolPolicy(root, warn);
   await warnAboutInheritedToolPolicy(join(root, "not-there"), warn);
   expect(warnings).toEqual([]);
+});
+
+test("startServer warns from exactly one startup call site, so a room is named once", async () => {
+  const source = await readFile(join(import.meta.dir, "../../src/server.ts"), "utf8");
+  expect(source.match(/warnAboutInheritedToolPolicy\(/g) ?? []).toHaveLength(1);
+  // One event contract: no second scan may re-report the same condition under its own record.
+  expect(source).not.toContain("policy_enforce_default");
 });

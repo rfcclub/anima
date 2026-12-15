@@ -38,6 +38,16 @@ function fakeDispatchers(calls: RecallSource[]): NonNullable<RecallDeps["dispatc
   return { hive: make("hive"), bruno_entity: make("bruno_entity") };
 }
 
+test("an unreal but well-shaped since day is rejected at the public recall boundary", async () => {
+  const policy = createDirectRecallPolicy({ classifier: new EmptyClassifier() });
+  await expect(policy.recall("lantern protocol", { since: "2026-13-01" })).rejects.toThrow(RangeError);
+  await expect(policy.recall("lantern protocol", { since: "2026-02-30" })).rejects.toThrow(RangeError);
+  // A real day is carried through unchanged.
+  await expect(policy.recall("lantern protocol", { since: "2026-02-01" })).resolves.toEqual([
+    { source: "bruno_entity", content: expect.any(String) },
+  ]);
+});
+
 test("recall() still asks nothing when the classifier picks nothing (bruno-runtime contract)", async () => {
   const calls: RecallSource[] = [];
   await recall("q", { classifier: new EmptyClassifier(), dispatchers: fakeDispatchers(calls) });

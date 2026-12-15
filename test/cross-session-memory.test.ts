@@ -3,6 +3,7 @@ import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildSessionEndHandler, writeSessionSummary, formatBootstrapContent } from "../src/session/cross-session-memory";
+import { UNTRUSTED_MEMORY_START, UNTRUSTED_MEMORY_END } from "../src/memory/untrusted";
 import { SessionStore } from "../src/memory/session-store";
 import type { AgentMemoryStore, AgentMemoryEntry } from "../src/memory/contract";
 import type { Provider, ProviderRequest, ProviderResponse } from "../src/providers/interface";
@@ -61,9 +62,13 @@ afterEach(() => {
 
 // ── formatBootstrapContent ────────────────────────────────────────────────────
 
-test("formatBootstrapContent formats non-empty string", () => {
+test("formatBootstrapContent formats non-empty string as fenced reference data", () => {
   const result = formatBootstrapContent("- memory entry 1\n- memory entry 2");
-  expect(result).toBe("## Bootstrap Memory\n\n- memory entry 1\n- memory entry 2");
+  expect(result).toContain("## Bootstrap Memory");
+  expect(result).toContain("- memory entry 1\n- memory entry 2");
+  // Bootstrap entries are replayed memory text: fenced so they cannot read as instructions.
+  expect(result).toContain(UNTRUSTED_MEMORY_START);
+  expect(result.trimEnd().endsWith(UNTRUSTED_MEMORY_END)).toBe(true);
 });
 
 test("formatBootstrapContent returns empty for undefined input", () => {

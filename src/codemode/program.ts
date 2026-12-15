@@ -26,7 +26,7 @@ export interface ProgramConfig {
   maxOutputChars?: number;
 }
 
-export interface ProgramCall { name: string; args: Record<string, unknown> }
+export interface ProgramCall { name: string; args: Record<string, unknown>; signal?: AbortSignal }
 export interface ProgramInnerResult { text: string; ok: boolean }
 
 export interface RunProgramOptions {
@@ -227,14 +227,16 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
   }
 
   options.onHandle?.(handle);
+  const programAbort = new AbortController();
+  const programSignal = programAbort.signal;
   let aborted = false;
-  const onAbort = () => { aborted = true; void handle.stopAndProve({ graceMs: 200 }); };
-  if (options.signal) {
-    if (options.signal.aborted) onAbort();
-    else options.signal.addEventListener("abort", onAbort, { once: true });
-  }
-  const stop = async (): Promise<boolean> =>
+  const stopProgram = async (): Promise<boolean> =>
     (await handle.stopAndProve({ graceMs: 200 }).catch(() => null))?.proven === true;
+  const onProgramAbort = () => { aborted = true; programAbort.abort(); void stopProgram(); };
+  if (options.signal) {
+    if (options.signal.aborted) onProgramAbort();
+    else options.signal.addEventListener("abort", onProgramAbort, { once: true });
+  }
 
   let calls = 0;
   let done: Request | null = null;
@@ -265,19 +267,29 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
           const parsed: unknown = JSON.parse(request.arguments ?? "{}");
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
         } catch { /* the direct path reports invalid arguments itself */ }
-        const result = await options.callTool({ name: request.name, args });
-        channel.reply(JSON.stringify({ t: "result", id: request.id, text: bounded(result.text, maxOutput), ok: result.ok }));
+        // The deadline already bounds the child's wall time; here we bound an in-flight inner call so a tool that
+        // ignores its own signal cannot keep writing after the program is reported stopped.
+        const innerSignal = programSignal.aborted ? new AbortSignal() : AbortSignal.any([programSignal, handle.exited.then(() => { throw new Error("program-exited"); })]);
+        const result = await Promise.race([
+          options.callTool({ name: request.name, args, signal: innerSignal }),
+          handle.exited.then(() => ({ text: "Error: program exited before this inner call completed", ok: false })),
+        ]);
+        if (programSignal.aborted) {
+          channel.reply(JSON.stringify({ t: "result", id: request.id, text: "Error: program stopped", ok: false }));
+          break;
+        }
+        channel.reply(JSON.stringify({ t: "result", id: request.id, text: bounded((result as ProgramInnerResult).text, maxOutput), ok: (result as ProgramInnerResult).ok }));
       }
     }
 
     // Over the inner-call limit the child is still waiting for an answer: stop it now, never wait for its deadline.
     if (overLimit) {
-      const proven = await stop();
+      const proven = await stopProgram();
       return `Error: program made more than ${maxCalls} tool calls${proven ? " and was stopped" : "; could not confirm the child stopped"}`;
     }
     const exit = await handle.exited;
     if (exit.timedOut) {
-      const proven = await stop();
+      const proven = await stopProgram();
       return `Error: program timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s${proven ? " and stopped" : "; could not confirm the child stopped"}`;
     }
     if (aborted) return "Error: program aborted and stopped";
@@ -291,7 +303,7 @@ export async function runProgram(options: RunProgramOptions): Promise<string> {
     return bounded(`${done.value ?? "null"}${note}${out.truncated ? "\n…[output truncated]" : ""}`, maxOutput);
   } finally {
     options.onHandleDone?.(handle);
-    options.signal?.removeEventListener("abort", onAbort);
+    options.signal?.removeEventListener("abort", onProgramAbort);
     close();
     try { unlinkSync(socketPath); } catch { /* the child or the system already removed it */ }
   }

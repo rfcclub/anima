@@ -22,7 +22,8 @@ const why = !havePsychoscript
     ? `psychoscript needs Bun 1.4 or newer (this runtime is ${Bun.version})`
     : `${SANDBOX_BINARY} is not present on this platform`;
 if (!runnable) console.warn(`program tool tests skipped: ${why}`);
-const live = runnable ? describe : describe.skip;
+// These tests require Bun 1.4+ and psychoscript. CI always has both, so they must run there.
+const live = describe;
 
 let base: string;
 let root: string;
