@@ -177,7 +177,7 @@ const TRANSIENT_ERROR_PATTERNS = [
   /ETIMEDOUT/i,
   /ENETUNREACH/i,
   /socket hang up/i,
-  /request timed out/i,
+  /timed out/i,
   /HTTP 50\d/i,
   /gh: Server Error/i,
 ];
