@@ -1,0 +1,21 @@
+scenarios:
+  - scenario: one-replacement-revision-per-dead-head-a-dead-revision-gets-one-replacement
+    test: __tests__/work/checkpointed-revise.test.ts
+    assertion: 'queues exactly one replacement revise job for the failed one'
+    status: passing
+  - scenario: one-replacement-revision-per-dead-head-a-live-revision-is-not-replaced
+    test: __tests__/work/checkpointed-revise.test.ts
+    assertion: 'queues nothing while the revise job is %s'
+    status: passing
+  - scenario: one-replacement-revision-per-dead-head-no-standing-request-nothing-queued
+    test: __tests__/work/checkpointed-revise.test.ts
+    assertion: 'without a standing change request nothing is queued'
+    status: passing
+  - scenario: a-second-dead-revision-blocks-the-work-for-a-person-the-replacement-fails-too
+    test: __tests__/work/checkpointed-revise.test.ts
+    assertion: 'blocks the work with a reason naming the head and the job when the replacement fails too'
+    status: passing
+  - scenario: uncertainty-changes-nothing-an-unreadable-job-state
+    test: __tests__/work/checkpointed-revise.test.ts
+    assertion: 'an unreadable job state leaves the work unchanged'
+    status: passing
