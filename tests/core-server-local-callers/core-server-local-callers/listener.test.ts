@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { networkInterfaces } from "node:os";
-import { coreGuardConfig, startCoreHttpServer, withCoreGuard } from "../../../src/core-http";
+import { coreGuardConfig, coreHandler, startCoreHttpServer, withCoreGuard } from "../../../src/core-http";
 import { TelegramGateway } from "../../../src/channels/telegram-gateway";
 
 const servers: ReturnType<typeof Bun.serve>[] = [];
@@ -65,6 +65,33 @@ test("CORE-5 real listener keeps health and continuity callers reachable", async
   expect((await fetch(`${base}/dream`, { method: "POST", headers: { origin: "http://evil.example" } })).status).toBe(403);
   expect((await fetch(`${base}/health`, { headers: { host: "evil.example" } })).status).toBe(403);
   expect(paths).toEqual(["/health", "/internal/continuity/eli", "/dream"]);
+});
+
+test("CORE-6b the listener and a nested core handler share one ApiAuth", async () => {
+  const token = "fixture-token";
+  const env = { ANIMA_API_TOKEN: token };
+  // This is the shape that used to mint a cookie in the listener's auth and then
+  // have the inner core handler reject it: `startCoreHttpServer(handleRequest)`.
+  const inner = coreHandler(
+    (req) => Response.json({ path: new URL(req.url).pathname }),
+    { port: 3700, env },
+  );
+  const server = startCoreHttpServer(inner, { port: 0, env });
+  servers.push(server);
+  const base = `http://127.0.0.1:${server.port}`;
+  const host = `127.0.0.1:${server.port}`;
+
+  const login = await fetch(`${base}/api/login`, {
+    method: "POST",
+    headers: { host, "content-type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  expect(login.status).toBe(200);
+  const session = (login.headers.get("set-cookie") ?? "").split(";")[0]!;
+
+  const admitted = await fetch(`${base}/api/colony`, { headers: { host, cookie: session } });
+  expect(admitted.status).toBe(200);
+  expect(await admitted.json()).toEqual({ path: "/api/colony" });
 });
 
 test("CORE-6 real Telegram secret validation stays behind the Host guard", async () => {

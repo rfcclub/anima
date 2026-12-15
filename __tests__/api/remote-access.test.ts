@@ -9,7 +9,7 @@ import {
   resolveBind,
   SELF_AUTHENTICATED_ROUTES,
 } from "../../src/api-auth";
-import { coreHandler } from "../../src/core-http";
+import { coreAuth, coreHandler } from "../../src/core-http";
 import { handleRequest } from "../../src/server";
 import { uiHandler } from "../../src/ui/app/server";
 
@@ -403,5 +403,46 @@ describe("core login cookie survives across requests (one shared ApiAuth)", () =
     const wrongCookie = await handleRequest(request("/api/colony", { headers: { cookie: "anima_api=forged" } }));
     expect(wrongCookie.status).toBe(401);
     await wrongCookie.body?.cancel();
+  });
+});
+
+describe("nested core handlers share the listener's session", () => {
+  const env = { ANIMA_API_TOKEN: TOKEN };
+  const request = (path: string, init: RequestInit = {}) =>
+    new Request(`http://127.0.0.1:3700${path}`, {
+      ...init,
+      headers: { host: "127.0.0.1:3700", ...(init.headers as Record<string, string> | undefined) },
+    });
+
+  test("a cookie minted by the outer handler is accepted by the inner handler", async () => {
+    // This is the composition startServer() uses: the core listener wraps the dispatcher. If the
+    // listener and the handler it wraps each built their own ApiAuth, the listener would mint a
+    // session the inner gate rejects. No listener is needed to exercise it.
+    const inner = coreHandler(
+      (req) => Response.json({ path: new URL(req.url).pathname }),
+      { port: 3700, env },
+    );
+    const outer = coreHandler(inner, { port: 3700, env });
+
+    const login = await outer(request("/api/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: TOKEN }),
+    }));
+    expect(login.status).toBe(200);
+    const session = (login.headers.get("set-cookie") ?? "").split(";")[0]!;
+
+    const admitted = await outer(request("/api/colony", { headers: { cookie: session } }));
+    expect(admitted.status).toBe(200);
+    expect(await admitted.json()).toEqual({ path: "/api/colony" });
+  });
+
+  test("coreAuth is one instance per configuration and honours an explicit auth", () => {
+    const auth = coreAuth(env);
+    expect(coreAuth({ ...env })).toBe(auth);
+    // A different configuration gets its own instance; the previous one is not resurrected.
+    expect(coreAuth({ ANIMA_API_TOKEN: TOKEN, ANIMA_API_COOKIE_SECURE: "1" })).not.toBe(auth);
+    expect(coreAuth({ ...env })).not.toBe(auth);
+    expect(coreHandler(() => new Response("ok"), { port: 3700, env, auth })).toBeTypeOf("function");
   });
 });

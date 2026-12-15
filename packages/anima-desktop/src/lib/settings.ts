@@ -121,6 +121,11 @@ export function validateProfile(profile: Profile): string[] {
  * `baseUrl` changes origin, the old token is dropped instead of being sent to
  * the new server: a credential for `https://a.ts.net` must never reach
  * `https://b.ts.net` just because the same profile was edited.
+ *
+ * A token entered in the same save as the new `baseUrl` is a different case: it
+ * was typed for the server the profile now points at (the Tailscale migration
+ * flow), so it is kept. The old credential is exactly the value already stored
+ * on the profile; anything else was entered for this save.
  */
 function withOriginBoundCredential(previous: ApiProfile | undefined, next: Profile): Profile {
   if (next.type !== "api") return next;
@@ -128,7 +133,9 @@ function withOriginBoundCredential(previous: ApiProfile | undefined, next: Profi
   if (!token) return next;
   // A brand-new profile, or the same origin, keeps the token as entered.
   if (previous === undefined || originOf(previous.baseUrl) === originOf(next.baseUrl)) return next;
-  return { ...next, apiToken: undefined };
+  // The profile moved to another origin. Keep only a credential entered for
+  // this save; the previous origin's stored token must not follow it.
+  return token === previous.apiToken?.trim() ? { ...next, apiToken: undefined } : next;
 }
 
 function originOf(url: string): string | null {
@@ -228,6 +235,11 @@ function coerceProfile(p: unknown): Profile | null {
     if (typeof o.baseUrl !== "string") return null;
     const profile: ApiProfile = { name: o.name, type: "api", baseUrl: o.baseUrl };
     if (typeof o.chatUrl === "string") profile.chatUrl = o.chatUrl;
+    // Blank tokens are not credentials; dropping them here also keeps the
+    // profile valid instead of failing the whole parse on an empty field.
+    if (typeof o.apiToken === "string" && o.apiToken.trim() !== "") {
+      profile.apiToken = o.apiToken;
+    }
     return profile;
   }
   if (o.type === "ssh") {
