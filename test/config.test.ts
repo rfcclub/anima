@@ -43,6 +43,20 @@ test("loadRoomConfig should parse custom compact threshold", () => {
   expect(config.session.compactThreshold).toBe(30000);
 });
 
+test("loadRoomConfig should parse the talk rotation limits", () => {
+  const config = loadRoomConfig(validConfig.replace("maxTokens: 4096", "maxTokens: 4096\n  talkRotateAgeMs: 3600000\n  talkRotateTurns: 40"));
+
+  expect(config.session.talkRotateAgeMs).toBe(3600000);
+  expect(config.session.talkRotateTurns).toBe(40);
+});
+
+test("loadRoomConfig leaves the talk rotation limits unset so defaults apply", () => {
+  const config = loadRoomConfig(validConfig);
+
+  expect(config.session.talkRotateAgeMs).toBeUndefined();
+  expect(config.session.talkRotateTurns).toBeUndefined();
+});
+
 test("loadRoomConfig should parse MCP servers", () => {
   const config = loadRoomConfig(`${validConfig}
 mcp:

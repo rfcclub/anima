@@ -10,6 +10,7 @@ export function withDefaultModel(provider: Provider, model: string): Provider {
   const wrapped: Provider = {
     name: provider.name,
     sharedSafe: provider.sharedSafe,
+    localOnly: provider.localOnly,
     query(req: ProviderRequest) {
       return provider.query(req.model ? req : { ...req, model });
     },

@@ -1,0 +1,41 @@
+scenarios:
+  - scenario: bounded-declarative-program-with-a-read-only-tool-surface-program-runs-the-multi-step-task-in-one-round
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-1] a multi-step program runs in one tool round instead of one round per call'
+    status: passing
+  - scenario: bounded-declarative-program-with-a-read-only-tool-surface-explicit-tool-surface-and-bounds
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-2]'
+    status: passing
+  - scenario: policy-parity-for-every-call-inside-a-program-a-denied-path-is-denied-inside-a-program
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-3] a step is denied exactly as a direct call would be, and the trace shows it'
+    status: passing
+  - scenario: structured-result-trace-and-attribution-trace-names-every-call
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-3] a step is denied exactly as a direct call would be, and the trace shows it'
+    status: passing
+  - scenario: off-by-default-unchanged-loops-when-disabled-feature-off
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-4] off by default, and cancellation stops before the next step'
+    status: passing
+  - scenario: bounded-declarative-program-with-a-read-only-tool-surface-cumulative-expansion-is-refused-not-truncated
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-5] bounds the advertised object form, the matcher and cumulative expansion'
+    status: passing
+  - scenario: structured-result-trace-and-attribution-the-requested-saved-value-is-returned
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-6] returns the saved value the program names, not always the last step'
+    status: passing
+  - scenario: structured-result-trace-and-attribution-a-refused-step-is-flagged-not-returned-as-data
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-7] a refused step is flagged, and its error text is never returned as data'
+    status: passing
+  - scenario: structured-result-trace-and-attribution-one-documented-output-cap
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-8] the returned value is cut at the one documented cap'
+    status: passing
+  - scenario: bounded-declarative-program-with-a-read-only-tool-surface-the-matcher-cannot-backtrack
+    test: __tests__/tools/code-mode.test.ts
+    assertion: '[AC-9] a catastrophic-backtracking pattern is a literal, so a pick cannot block the event loop'
+    status: passing
