@@ -275,7 +275,13 @@ export function buildStartWorkJob(input: StartWorkJobInput): Record<string, unkn
   };
 }
 
-/** The idempotency key `buildStartWorkJob` uses; exported so a caller can name the job it expects back. */
+/**
+ * The idempotency key `buildStartWorkJob` uses; exported so a caller can name the job it expects back.
+ *
+ * Every alternative attempt carries its own suffix (`:c` continuation, `:r` attempt, `:t` retry block), so a
+ * no-progress retry never shares a key with the approval's original start job: the gateway would otherwise dedup the
+ * retry back to the still-queued original and the work would never move to the new author (rfcclub/anima#801 review).
+ */
 export function startWorkJobKey(input: Pick<StartWorkJobInput, "repo" | "issue" | "digest" | "continuation" | "attempt" | "retry">): string {
   return `work:${input.repo}#${input.issue}:${input.digest}${input.continuation ? `:c${input.continuation}` : ""}${input.attempt ? `:r${input.attempt}` : ""}${input.retry ? `:t${input.retry}` : ""}`;
 }
