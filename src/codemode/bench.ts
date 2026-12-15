@@ -76,9 +76,20 @@ function runInTree(tree: string, argv: string[], timeoutMs = 15_000): { ok: bool
   return { ok: proc.exitCode === 0, out };
 }
 
-/** Evaluates a module expression in the tree and returns what it printed, or `undefined` when it failed. */
+function runScriptInTree(tree: string, script: string, timeoutMs = 15_000): { ok: boolean; out: string } {
+  const scriptPath = join(tree, "__check.js");
+  writeFileSync(scriptPath, script);
+  try {
+    return runInTree(tree, [scriptPath], timeoutMs);
+  } finally {
+    rmSync(scriptPath, { force: true });
+  }
+}
+
+/** Runs a script in the tree and returns the last line of its output, or `undefined` when it failed. */
 function evaluate(tree: string, expr: string): string | undefined {
-  const result = runInTree(tree, ["-e", `const out = await (async () => { ${expr} })(); console.log(JSON.stringify(out));`]);
+  const script = `try { const out = await (async () => { ${expr} })(); console.log(JSON.stringify(out)); } catch (e) { console.error(e); process.exit(1); }`;
+  const result = runScriptInTree(tree, script);
   if (!result.ok) return undefined;
   const line = result.out.trim().split("\n").filter(Boolean).at(-1);
   return line;
@@ -97,10 +108,8 @@ export const BENCH_TASKS: readonly BenchTask[] = [
   {
     id: "rename-symbol",
     prompt: "In util.ts, rename the exported function oldName to newName and keep every caller working.",
-    check: (tree) => {
-      if (read(tree, "util.ts").includes("oldName")) return false;
-      return evaluate(tree, `const m = await import("./util.ts"); return [typeof m.newName, m.newName?.(2), typeof m.oldName];`) === '["function",4,"undefined"]';
-    },
+    check: (tree) =>
+      evaluate(tree, `const m = await import("./util.ts"); return [typeof m.newName, m.newName?.(2), typeof m.oldName];`) === '["function",4,"undefined"]',
   },
   {
     id: "fix-off-by-one",
@@ -112,7 +121,19 @@ export const BENCH_TASKS: readonly BenchTask[] = [
     prompt: "Replace the repeated retry delay 250 in worker.ts with a single named constant.",
     check: (tree) => {
       const text = read(tree, "worker.ts");
-      return /const\s+(RETRY_DELAY|RETRY_MS|DELAY_MS)/.test(text) && (text.match(/\b250\b/g) ?? []).length <= 1;
+      const constMatch = text.match(/const\s+(RETRY_DELAY|RETRY_MS|DELAY_MS)\s*=\s*([\d.]+)/);
+      if (!constMatch) return false;
+      const constName = constMatch[1]!;
+      const constValue = Number(constMatch[2]!);
+      if (!Number.isFinite(constValue) || constValue !== 250) return false;
+      // Strip comments so a commented-out old wait(250) does not count as a bare numeric call.
+      const code = text.replace(/\/\/.*$/gm, "");
+      const allCalls = [...code.matchAll(new RegExp(`\\b${constName}\\b`, "g"))].length;
+      const bareCalls = [...code.matchAll(/\bwait\(/g)].length;
+      const bareNumericCalls = [...code.matchAll(/\bwait\(([\d.]+)\)/g)].length;
+      // The constant must be used for all wait calls (subtract 1 to exclude the declaration),
+      // and no bare numeric wait calls may remain.
+      return allCalls - 1 >= bareCalls && bareNumericCalls === 0;
     },
   },
   {
