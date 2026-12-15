@@ -69,5 +69,8 @@ function loaderPointer(agent: string, options: CoreIdentityOptions): string[] {
 
 function boundedId(agentId: string): string {
   const trimmed = agentId.trim();
-  return trimmed.length > MAX_AGENT_ID_CHARS ? trimmed.slice(0, MAX_AGENT_ID_CHARS) : trimmed;
+  if (trimmed.length > MAX_AGENT_ID_CHARS) {
+    throw new Error(`agent id exceeds ${MAX_AGENT_ID_CHARS} characters`);
+  }
+  return trimmed;
 }

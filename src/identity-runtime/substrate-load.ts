@@ -69,7 +69,7 @@ export function mappedSubstrateLoader(options: MappedSubstrateLoaderOptions): Su
   const root = resolve(options.rootOverride ?? resolveHome(map.root));
   const realRoot = safeRealpath(root);
   const declared = declaredPaths(map);
-  const mappingCache = new Map<string, { scope: string; trust: TrustLevel; real: string }>();
+  const mappingCache = new Map<string, { scopes: Set<string>; trust: TrustLevel; real: string }>();
   /** Declared paths whose resolved target leaves the root: named, but never listed or served. */
   const escaped = new Set<string>();
 
