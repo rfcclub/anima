@@ -643,7 +643,7 @@ sbx("loop handoff integration", () => {
   test("a limited loop that commits after the reminder reaches the real fallback", async () => {
     const issueBody = "A task to publish.";
     const digest = issueDigest12(issueBody);
-    const config = loadWorkConfig({ caps: { maxSessions: 1, maxIterationsPerSession: 2 } });
+    const config = loadWorkConfig({ caps: { maxIterationsPerSession: 2 } });
     work = store.createWork({ repo: "example/repo", issue: 9, approvedDigest: digest, config }).work;
     const p = provider([
       { text: "committing", tools: [
@@ -654,6 +654,9 @@ sbx("loop handoff integration", () => {
       async (request) => {
         const name = JSON.stringify(request.messages).match(/AGENT_HANDOFF_[a-zA-Z0-9_-]+\.md/)?.[0];
         if (!name) return { text: "no handoff instruction" };
+        // The limit stop is terminal, so the host publishes, only when the author's budget is spent by the end of it.
+        (store as unknown as { db: { run: (sql: string, values: unknown[]) => void } }).db
+          .run("UPDATE agent_budgets SET granted_ms = 1 WHERE agent = ?", [config.author]);
         return { text: "saving progress", tools: [call("save-note", "write", { path: `../tmp/${name}`, content: "Done: implementation. Next: review." })] };
       },
     ]);

@@ -167,6 +167,45 @@ describe("Tenant Continuity HTTP handler: direct recall", () => {
   test("a tenant without direct recall answers 404 rather than 500", async () => {
     expect((await post("abel", service)).status).toBe(404);
   });
+
+  test("an agent's optional source kind and since date reach the shared-knowledge reader", async () => {
+    const seen: unknown[] = [];
+    const withFilters = (body: Record<string, unknown>) => handleTenantContinuityRequest(
+      new Request("http://anima/internal/continuity/abel/direct-recall", {
+        method: "POST",
+        body: JSON.stringify({ grantId: "g", stateHash: "s", query: "lantern", ...body }),
+      }),
+      async () => ({ ...service, directRecall: async (r) => { seen.push(r); return []; } }),
+    );
+
+    expect((await withFilters({ kind: "notes", since: "2026-01-01" })).status).toBe(200);
+    expect(seen).toEqual([{ grantId: "g", stateHash: "s", query: "lantern", kind: "notes", since: "2026-01-01" }]);
+
+    // The filters are validated at the boundary: a malformed day or a blank kind never reaches the reader.
+    seen.length = 0;
+    expect((await withFilters({ since: "yesterday" })).status).toBe(400);
+    expect((await withFilters({ kind: "  " })).status).toBe(400);
+    expect(seen).toEqual([]);
+  });
+
+  test("a blank or over-long kind is a 400 client error, never a 500", async () => {
+    const seen: unknown[] = [];
+    const withKind = (kind: unknown) => handleTenantContinuityRequest(
+      new Request("http://anima/internal/continuity/abel/direct-recall", {
+        method: "POST",
+        body: JSON.stringify({ grantId: "g", stateHash: "s", query: "lantern", kind }),
+      }),
+      async () => ({ ...service, directRecall: async (r) => { seen.push(r); return []; } }),
+    );
+
+    for (const kind of ["   ", "notes".repeat(64), 42]) {
+      const response = await withKind(kind);
+      expect(response.status).toBe(400);
+      const body = await response.json() as { error: string };
+      expect(body.error === "kind must be a non-empty string" || body.error === "kind is too long").toBe(true);
+    }
+    expect(seen).toEqual([]);
+  });
 });
 
 describe("Tenant Continuity HTTP handler", () => {

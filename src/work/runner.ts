@@ -27,6 +27,10 @@ export function createLoopHost(
       toolName: info.toolName, workSessionId: session?.workSessionId,
     }),
     endStep: (id, outcome) => store.endStep(id, outcome),
+    recordToolResult: (info) => store.recordToolResult({
+      workId, stepId: info.stepId, toolName: info.toolName, outcome: info.outcome, durationMs: info.durationMs,
+      ...(session?.workSessionId ? { workSessionId: session.workSessionId } : {}),
+    }),
     openSteps: () => store.openSteps(workId).map((step) => ({ id: step.id, seq: step.seq, kind: step.kind })),
     reconcile: async (steps, context) => {
       const note = await reconcile(steps, context);

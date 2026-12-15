@@ -81,6 +81,8 @@ export interface ScanWorkOrdersDeps {
   repos: readonly string[];
   /** Known agent IDs in the colony; orders assigned to removed agents are dropped. */
   knownAgents: ReadonlySet<string>;
+  /** Agents whose `assigned:`/`claimed:` label does not hold an issue; default `knownAgents`. */
+  labelAgents?: Iterable<string>;
   /** Maps GitHub PR author logins (any case) to internal agent assignees. */
   actorToAgent?: Readonly<Record<string, string>>;
   /** Fallback priority for normal orders (high-priority label adds +100). */
@@ -141,6 +143,9 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
   const basePriority = deps.defaultPriority ?? 0;
   const knownAgents = new Set(Array.from(deps.knownAgents, (a) => a.trim().toLowerCase()).filter(Boolean));
   const actorMap = normalizeActorMap(deps.actorToAgent);
+  const labelAgents = deps.labelAgents
+    ? new Set(Array.from(deps.labelAgents, (a) => a.trim().toLowerCase()).filter(Boolean))
+    : knownAgents;
 
   const created: WorkOrder[] = [];
   const dropped: WorkOrder[] = [];
@@ -214,7 +219,7 @@ export async function scanWorkOrders(deps: ScanWorkOrdersDeps): Promise<ScanWork
         // An `assigned:` or `claimed:` label naming someone outside the lane means the issue is theirs: no order, and
         // one nobody has taken yet is withdrawn.
         const holder = issueAssigneeFromLabels(issue.labels);
-        if (holder !== null && knownAgents.size > 0 && !knownAgents.has(holder.toLowerCase())) {
+        if (holder !== null && labelAgents.size > 0 && !labelAgents.has(holder.toLowerCase())) {
           for (const order of deps.queue.list({ state: ["open"], kind: "implement", repo })) {
             if (order.issue !== issue.number) continue;
             const res = deps.queue.drop(order.orderId, `dropped: issue held by ${holder}`);
