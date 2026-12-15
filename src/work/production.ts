@@ -24,7 +24,7 @@ import { createProviderForType } from "../ui/services/providers";
 import { defaultRoomsDir, defaultStateDir } from "../ui/services/session-store";
 import { baseForRepo, DEFAULT_AUTHOR, DEFAULT_CAPS } from "./config";
 import { createSessionExecutor } from "./executor";
-import { execConfigFromEnv } from "../codemode/exec";
+import { execConfigFromEnv, execOffered } from "../codemode/exec";
 import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./adapter";
 import { createLowAdapter } from "./adapter-low";
 import { buildLaneView, type LaneView } from "./lane";
@@ -630,8 +630,9 @@ export async function createProductionOrderWorker(input: {
           allowedRoots: [workspace.root], readOnlyRoots: [],
           allowedTools: [
             "bash", "read", "write", "edit", "publish",
-            // The tool is offered only when the operator turned it on, so the model's surface is unchanged by default.
-            ...(execConfig?.enabled ? ["exec"] : []),
+            // The tool is offered only when the operator turned it on and this host can run it, so the model's surface
+            // and the policy agree with the tool list in both cases.
+            ...(execOffered(execConfig) ? ["exec"] : []),
           ],
         },
         session: { defaultMode: "auto", autoModeOptIn: true, compactThreshold: 60_000 },

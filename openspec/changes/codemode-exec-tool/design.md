@@ -11,7 +11,9 @@ structured value. Bash is not a codemode language: it stays a normal tool the sc
 
 1. **Type check (`src/codemode/typecheck.ts`)**. The script is wrapped as the body of one async function and checked
    with the TypeScript compiler against declarations generated from the granted tools (one property per tool, its
-   argument object and its return type). A type error is reported before the guest starts, so nothing runs.
+   argument object and its return type). A type error is reported before the guest starts, so nothing runs. The
+   checked program is then transpiled, so the annotations, interfaces and enums the checker accepted are erased and
+   the guest receives plain JavaScript.
    `typescript` is a peer dependency loaded on first use, kept external to the bundle: a build without it reports the
    tool unavailable rather than running unchecked code.
 
@@ -22,9 +24,9 @@ structured value. Bash is not a codemode language: it stays a normal tool the sc
    the answer back. Bounds: script length, inner calls, result characters, console characters, and a wall deadline.
 
 3. **Guest (`src/codemode/exec-child.ts`)**. One psychoscript runtime per script. The only globals are `tools` (one
-   async host function per granted tool) and `console`. The interpreter's own deadline fires first with a grace
-   window, so a timed-out run still reports its console output and the calls it made; the host kills the child past
-   the deadline.
+   async host function per granted tool) and `console`. Console output streams one line to the host as it is made, so
+   it survives an outright kill; the interpreter's own deadline fires first with a grace window, so a timed-out run
+   still reports its console output and the calls it made, and the host kills the child past the deadline.
 
 4. **Channel (`src/utils/line-stream.ts`, `src/work/supervisor.ts`)**. Host and guest speak one JSON value per line
    over the child's standard streams: no socket, and both ends bound a line so a peer cannot make the other buffer

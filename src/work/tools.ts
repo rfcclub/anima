@@ -18,6 +18,7 @@ import { formatInvalidPathForm, WORK_KEY_ERRORS } from "./tool-errors";
 import {
   EXEC_TOOL,
   execDefinition,
+  execOffered,
   execRuntimeProblem,
   formatExecResult,
   runExec,
@@ -311,7 +312,9 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
           return { text, ok: !text.startsWith("Error:") };
         }
         case EXEC_TOOL: {
-          if (!input.exec?.enabled) return { text: `Error: unknown tool ${call.name}`, ok: false };
+          // The same gate the tool list uses: a runtime that cannot host the tool does not run it either, so a direct
+          // call is refused wherever `exec` is absent from the model's surface.
+          if (!execOffered(input.exec)) return { text: `Error: unknown tool ${call.name}`, ok: false };
           return await runExecTool(args, signal);
         }
         default: {
@@ -347,6 +350,7 @@ export function createWorkTools(input: WorkToolsInput): WorkTools {
       ...plugins.definitions,
     ];
     if (!input.exec?.enabled) return base;
+    // `execOffered` also runs the runtime gate, so the answer here and the answer in a direct call are the same one.
     const problem = execRuntimeProblem();
     if (problem !== null) {
       input.logLine?.(`exec tool is configured but not offered: ${problem}`);

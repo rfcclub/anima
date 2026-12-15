@@ -284,7 +284,7 @@ live("a script, type-checked and run in one call", () => {
       { config: { enabled: true, maxInnerCalls: 3 } },
     );
     expect(out.parsed.ok).toBe(false);
-    expect(out.parsed.error).toContain("more than 3");
+    expect(out.parsed.error).toContain("limit of 3");
     expect(out.parsed.result).toBeUndefined();
   }, 20_000);
 
@@ -294,6 +294,83 @@ live("a script, type-checked and run in one call", () => {
     expect(out.parsed.stopped).toBe("error");
     expect(out.parsed.error).toContain("deliberate failure");
   });
+
+  test("[AC-2] TypeScript annotations are erased, so a type-checked script actually runs", async () => {
+    // The guest parses plain JavaScript: an annotation that type-checks must not reach it, or a correct script would
+    // fail to parse. The check is the same text, so the erasure changes nothing it accepted.
+    const out = await run(
+      [
+        "interface Row { path: string }",
+        "const row: Row = { path: 'a.txt' }",
+        "const name: string = row.path",
+        "return await tools.read({ path: name })",
+      ].join("\n"),
+    );
+    expect(out.parsed.ok).toBe(true);
+    expect((out.parsed.result as { text: string }).text.trim()).toBe("alpha");
+  });
+
+  test("[AC-6] an already-aborted signal stops the run without crashing", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const out = await run("for (;;) {}", { signal: controller.signal, config: { enabled: true, timeoutMs: 30_000 } });
+    expect(out.parsed.ok).toBe(false);
+    expect(out.parsed.stopped).toBe("aborted");
+  }, 20_000);
+
+  test("[AC-6] console output and the abandoned call survive a deadline on an outstanding call", async () => {
+    const fx = fixture();
+    try {
+      // Records what the host did to the call: a side effect observed here is one the real tool would have made.
+      let outcome: "pending" | "finished" | "cancelled" = "pending";
+      const seen: ExecCallRecord[] = [];
+      const slow: ExecToolGrant = {
+        signature: { name: "read", description: "Answers later than the deadline.", parameters: "{ path: string }" },
+        // The signal is what lets the host cancel it: this stand-in records an abort, like the real path ending its child.
+        call: (_args, signal) => new Promise((resolve) => {
+          const done = setTimeout(() => { outcome = "finished"; resolve({ text: "late", ok: true }); }, 5_000);
+          signal?.addEventListener("abort", () => { outcome = "cancelled"; clearTimeout(done); resolve({ text: "aborted", ok: false }); }, { once: true });
+        }),
+      };
+      const result = await runExec({
+        script: "console.log('before call')\nconst r = await tools.read({ path: 'a.txt' })\nreturn r.ok",
+        grants: [slow],
+        config: { enabled: true, timeoutMs: 3_000 },
+        root: fx.root, tree: fx.tree, tmp: fx.tmp, home: fx.home,
+        parentEnv: { PATH: process.env.PATH },
+        spawnArgv: (argv) => argv,
+        onCall: (record) => seen.push(record),
+      });
+      expect(result.ok).toBe(false);
+      expect(result.stopped).toBe("timeout");
+      // The console line made before the call is not lost with the process.
+      expect(result.logs).toContain("before call");
+      // The call is reported, in the trace and in the audit, so a retry does not silently apply it twice.
+      expect(result.calls.map((c) => [c.tool, c.ok])).toEqual([["read", false]]);
+      expect(seen.map((c) => c.tool)).toEqual(["read"]);
+      // And it was cancelled rather than left to finish after the answer.
+      expect(outcome).toBe("cancelled");
+    } finally {
+      fx.cleanup();
+    }
+  }, 20_000);
+
+  test("[AC-6] the guest's console formats odd arguments instead of refusing them", async () => {
+    // The console is defined in the script's own space, so a function, a nested object and a promise all print rather
+    // than failing the way a value crossing to a host function would.
+    const out = await run(
+      [
+        "console.log('nested', { a: [1, 2] }, () => 1)",
+        "console.warn('careful')",
+        "console.log('after', await Promise.resolve('value'))",
+        "return 'ok'",
+      ].join("\n"),
+    );
+    expect(out.parsed.ok).toBe(true);
+    expect(out.parsed.logs).toContain("nested {\"a\":[1,2]} () => 1");
+    expect(out.parsed.logs).toContain("[warn] careful");
+    expect(out.parsed.logs).toContain("after value");
+  }, 20_000);
 
   test("[AC-8] script bounds are refused before the guest starts", async () => {
     const empty = await run("   ");

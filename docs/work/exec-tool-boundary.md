@@ -10,12 +10,13 @@ This document states what the runner enforces, and what it does not, so enabling
 
 | Guarantee | How | Where |
 | --- | --- | --- |
-| Nothing runs on a type error | the script is checked against the granted tools' signatures before the guest starts | `exec.ts` (`runExec`), `typecheck.ts` |
+| Nothing runs on a type error | the script is checked against the granted tools' signatures before the guest starts; the checked program is then transpiled, so the annotations and interfaces the checker accepted are erased and the guest receives plain JavaScript | `exec.ts` (`runExec`), `typecheck.ts` |
 | Only granted tools exist | the guest gets one host function per granted tool and no other global; an ungranted name is a type error, and a runtime name check is the second belt | `exec-child.ts`, `exec.ts` |
 | Every call is the direct call | each inner call dispatches through the same `executeWithOutcome` path a direct call takes (same agent, cwd, session, policy, refusals) | `tools.ts` (`execGrants`, `dispatch`) |
 | Each call is recorded with its parent script | `onCall` fires before the guest sees the answer: one `exec-call` event per inner call (or one log line on the order lane) | `exec.ts`, `executor.ts`, `production.ts` |
-| The guest is confined | psychoscript in a supervised child under the work sandbox: no ambient file, network, process, timer or `eval` | `exec-child.ts`, `supervisor.ts` (the `channel` protocol) |
-| Hard deadline, partial output kept | the interpreter's own limit fires first with a grace window; the host kills the child at the deadline. Console output and the calls made so far travel back | `exec.ts`, `exec-child.ts` |
+| The guest is confined | psychoscript in a supervised child under the work sandbox: no ambient file, network, process, timer or `eval`. `console` is defined in the program's own space and the only text crosses to the host, so an odd argument is formatted, not refused | `exec-child.ts`, `supervisor.ts` (the `channel` protocol) |
+| Hard deadline, partial output kept | the interpreter's own limit fires first with a grace window; the host kills the child at the deadline. Console output streams one line per call so it survives a hard kill, and the calls made so far travel back | `exec.ts`, `exec-child.ts` |
+| An abandoned call is cancelled and recorded | each inner call has its own abort signal, linked to the session's; when the deadline or the child's exit wins the race the call is cancelled and recorded as `ok: false` before the run answers, so a retry does not apply it twice | `exec.ts` (`runExec`) |
 | Bounds | script ≤ 20,000 chars, ≤ 50 inner calls, result ≤ 16,000 chars, logs ≤ 4,000 chars, output bytes capped in the interpreter | `exec.ts`, `exec-child.ts` |
 | The channel cannot flood the host | a line over 1,000,000 chars is dropped whole with its head, never buffered | `line-stream.ts`, `supervisor.ts` |
 | Fails closed when it cannot run | the tool is not offered on a Bun below 1.4, without the guest entry, or without the TypeScript compiler | `exec.ts` (`execRuntimeProblem`) |

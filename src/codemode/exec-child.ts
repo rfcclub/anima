@@ -19,6 +19,8 @@ interface Config {
   toolNames: string[];
   timeoutMs: number;
   maxOutputBytes: number;
+  /** Characters of console output kept; the host applies the same bound to what it reads back. */
+  maxLogChars: number;
 }
 
 /** Characters of a script's returned value kept before it travels back to the host. */
@@ -74,6 +76,29 @@ const diagnosticMessage = (diagnostic: unknown): string => {
   }
   return message(diagnostic);
 };
+
+/**
+ * The `console` the guest sees, defined in the program's own space so only text ever crosses to the host: a line is
+ * formatted here, then handed to the host's `__anima_log`, which streams it and keeps it inside the bound. Program
+ * space also means an odd argument (a promise, a function, a circular object) is formatted rather than refused the way
+ * a value crossing to a host function would be.
+ */
+const CONSOLE_PRELUDE = [
+  "const __anima_str = (value) => {",
+  "  if (typeof value === 'string') return value;",
+  "  if (value === undefined) return 'undefined';",
+  "  if (value === null) return 'null';",
+  "  try { const json = JSON.stringify(value); return json === undefined ? String(value) : json; } catch { return String(value); }",
+  "};",
+  "const __anima_fmt = (args) => args.map(__anima_str).join(' ');",
+  "const console = {",
+  "  log: (...a) => { __anima_log(__anima_fmt(a)); },",
+  "  info: (...a) => { __anima_log(__anima_fmt(a)); },",
+  "  debug: (...a) => { __anima_log('[debug] ' + __anima_fmt(a)); },",
+  "  warn: (...a) => { __anima_log('[warn] ' + __anima_fmt(a)); },",
+  "  error: (...a) => { __anima_log('[error] ' + __anima_fmt(a)); },",
+  "};",
+].join("\n");
 
 /** The script's returned value as text, bounded so one huge value cannot fill the host's buffer. */
 function boundedValue(value: unknown): string {
@@ -169,7 +194,26 @@ async function main(): Promise<void> {
   // granted, so the script has no ambient file, network, process, timer or eval access.
   const tools: Record<string, unknown> = {};
   for (const name of config.toolNames) tools[name] = granted(name);
-  const globals: Record<string, unknown> = { tools };
+
+  // Console output is streamed one line per call as well as kept for the result, so a run the host kills outright
+  // still leaves behind everything it printed. The bound is applied here, where the line is made.
+  const maxLogChars = Number.isFinite(config.maxLogChars) && config.maxLogChars > 0 ? config.maxLogChars : 4_000;
+  const logLines: string[] = [];
+  let logChars = 0;
+  const recordLog = (text: string): void => {
+    if (logChars >= maxLogChars) return;
+    const kept = text.length > maxLogChars - logChars ? text.slice(0, maxLogChars - logChars) : text;
+    logChars += kept.length + 1;
+    logLines.push(kept);
+    write(JSON.stringify({ t: "log", text: kept }));
+  };
+  // The one host function console output crosses: text only, because the console itself formats in program space.
+  const emitLog = Host.fn((args: ReadonlyArray<unknown>) => {
+    const text = args[0];
+    if (typeof text === "string") recordLog(text);
+    return null;
+  }, { type: "sync" });
+  const globals: Record<string, unknown> = { tools, __anima_log: emitLog };
 
   const runtime = Runtime.make({
     limits: {
@@ -182,15 +226,15 @@ async function main(): Promise<void> {
 
   let done: Record<string, unknown>;
   try {
-    const run = await runtime.execute(config.source);
+    const run = await runtime.execute(`${CONSOLE_PRELUDE}\n${config.source}`);
     // Console output is the script's partial result when the deadline stops it, so it always travels back.
-    const logs = (run.logs ?? []).join("\n");
+    const logs = logLines.join("\n");
     done = run.ok
       ? { t: "done", ok: true, value: boundedValue(run.value), logs }
       : { t: "done", ok: false, error: diagnosticMessage(run.error), kind: run.error.kind, logs };
   } catch (error) {
     // `execute` rejects only when the run is aborted (cancelled, or timed out at the interpreter's own limit).
-    done = { t: "done", ok: false, error: message(error), kind: "AbortError", logs: "" };
+    done = { t: "done", ok: false, error: message(error), kind: "AbortError", logs: logLines.join("\n") };
   }
   write(JSON.stringify(done));
   // The result must reach the host before this process exits: a written line is not necessarily a delivered one.

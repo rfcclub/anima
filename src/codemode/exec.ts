@@ -131,6 +131,15 @@ export function execRuntimeProblem(version: string = Bun.version): string | null
   return null;
 }
 
+/**
+ * Whether this session offers the tool: the operator turned it on *and* this runtime can host it. Every gate uses this
+ * one answer, so a direct `exec` call is refused exactly where the tool is absent from the model's list, and the
+ * policy never names a tool this host cannot run.
+ */
+export function execOffered(config: ExecConfig | undefined): boolean {
+  return config?.enabled === true && execRuntimeProblem() === null;
+}
+
 /** The tool definition, built from the granted signatures so the model sees the real surface. */
 export function execDefinition(grants: readonly ExecToolGrant[]): ProviderToolDefinition {
   const names = grants.map((grant) => grant.signature.name);
@@ -207,6 +216,8 @@ interface Request {
   error?: string;
   kind?: string;
   logs?: string;
+  /** One streamed console line (`t: "log"`), kept by the host so a hard kill cannot lose it. */
+  text?: string;
 }
 
 function parseRequest(line: string): Request | null {
@@ -278,7 +289,13 @@ export async function runExec(options: RunExecOptions): Promise<ExecResult> {
 
   options.onHandle?.(handle);
   let aborted = false;
-  const onAbort = () => { aborted = true; void handle.stopAndProve({ graceMs: 200 }); };
+  // The abort handler is installed only after the handle exists, so an already-aborted session signal cannot reach an
+  // unassigned handle. The child was spawned just above, so the stop always has something to stop here.
+  const onAbort = () => {
+    aborted = true;
+    // A rejecting stop is only a failure to prove cessation, which the result reports; it is never an unhandled one.
+    void handle.stopAndProve({ graceMs: 200 }).catch(() => null);
+  };
   if (options.signal) {
     if (options.signal.aborted) onAbort();
     else options.signal.addEventListener("abort", onAbort, { once: true });
@@ -301,27 +318,44 @@ export async function runExec(options: RunExecOptions): Promise<ExecResult> {
   const gone = Promise.race([handle.exited.then(() => null), expired]);
   // The channel is opened before anything is written, so the drain below and the main loop read the same stream.
   const reader = handle.lines();
-  /** Reads the rest of the channel, keeping a final `done` line if the child sent one before it stopped. */
+  // Console output arrives one `log` line per call as well as in the final `done`, so a run the host kills outright
+  // still leaves behind everything it printed before the kill. The bound is the same one the result carries.
+  let streamedLogs = "";
+  /** Appends one streamed log line, keeping the total inside the console bound. */
+  const keepLog = (text: string): void => {
+    if (streamedLogs.length >= MAX_LOG_CHARS) return;
+    const kept = text.length > MAX_LOG_CHARS - streamedLogs.length ? text.slice(0, MAX_LOG_CHARS - streamedLogs.length) : text;
+    streamedLogs = streamedLogs === "" ? kept : `${streamedLogs}\n${kept}`;
+  };
+  /** Reads the rest of the channel, keeping a final `done` line and any output if the child sent them before it stopped. */
   const drain = async (): Promise<void> => {
     for (;;) {
       const line = await reader.next();
       if (line === null) return;
       const request = parseRequest(line);
       if (request === null) continue;
+      if (request.t === "log" && typeof request.text === "string") keepLog(request.text);
       if (request.t === "done") done = request;
     }
   };
+  // Console output survives every host-side stop: the lines streamed so far, or the `done` line the child sent before it
+  // stopped, and the calls made so far are always in the trace, so a timed-out or limited run still shows its work.
   const partial = (): ExecResult => {
     const answer = doneRequest();
-    return { ok: false, logs: "", calls: [...calls], ...(answer?.error !== undefined ? { error: answer.error } : {}) };
+    const logs = bounded(
+      streamedLogs !== "" ? streamedLogs : typeof answer?.logs === "string" ? answer.logs : "",
+      MAX_LOG_CHARS,
+    );
+    return { ok: false, logs, calls: [...calls], ...(answer?.error !== undefined ? { error: answer.error } : {}) };
   };
 
   try {
     const config = JSON.stringify({
-      source: guestSource(script),
+      source: await guestSource(script),
       toolNames: [...grants.keys()],
       timeoutMs: Math.max(1_000, timeoutMs - TIMEOUT_GRACE_MS),
       maxOutputBytes: Math.min(maxResult, MAX_RESULT_CHARS),
+      maxLogChars: MAX_LOG_CHARS,
     });
     // The child waits for one configuration line, then its reads resolve one per line.
     const write = (line: string) => { handle.writeLine(line); };
@@ -331,6 +365,7 @@ export async function runExec(options: RunExecOptions): Promise<ExecResult> {
       if (line === null) break;
       const request = parseRequest(line);
       if (request === null) continue;
+      if (request.t === "log") { if (typeof request.text === "string") keepLog(request.text); continue; }
       if (request.t === "done") { done = request; break; }
       if (request.t !== "call" || typeof request.id !== "number" || typeof request.name !== "string") continue;
       const grant = grants.get(request.name);
@@ -346,9 +381,33 @@ export async function runExec(options: RunExecOptions): Promise<ExecResult> {
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
       } catch { /* the direct call reports invalid arguments itself */ }
       // A grant that never answers must not outlive the deadline: the child is killed at it, and this call is
-      // abandoned as soon as the child is gone, so the host reports the timeout instead of waiting for the tool.
-      const text = await Promise.race([grant.call(args, options.signal), gone]);
+      // abandoned as soon as the child is gone, so the host reports the timeout instead of waiting for the tool. The
+      // call gets its own signal, linked to the session's, so abandoning it cancels the work it started instead of
+      // letting its side effect land after the model was told the run had stopped.
+      const callController = new AbortController();
+      const linkOuter = () => callController.abort();
+      if (options.signal?.aborted) callController.abort();
+      else options.signal?.addEventListener("abort", linkOuter, { once: true });
+      let text: { text: string; ok: boolean } | null;
+      try {
+        text = await Promise.race([grant.call(args, callController.signal), gone]);
+      } finally {
+        options.signal?.removeEventListener("abort", linkOuter);
+      }
       if (text === null) {
+        // The call is abandoned, not answered: cancel it, and record it before answering so the trace and the audit
+        // show the call whose result the run never got, rather than an empty list a retry would apply twice. The
+        // wording does not assume a deadline: the same path serves an abort and a child that exited early.
+        callController.abort();
+        const abandoned: ExecCallRecord = {
+          index: calls.length + 1,
+          tool: request.name,
+          ok: false,
+          chars: 0,
+          error: "abandoned: the run stopped before this call answered, so it may have run",
+        };
+        calls.push(abandoned);
+        options.onCall?.(abandoned);
         // The child is gone (or the deadline passed) while this call was outstanding. Whatever it managed to send
         // before it stopped is still on the channel, and it is what tells a deadline from a crash, so read to the
         // end before answering.
@@ -383,7 +442,7 @@ export async function runExec(options: RunExecOptions): Promise<ExecResult> {
       return {
         ...partial(),
         stopped: "error",
-        error: `the script made more than ${maxCalls} tool calls${proven ? " and was stopped" : "; could not confirm the guest stopped"}`,
+        error: `the script reached the limit of ${maxCalls} tool calls${proven ? " and was stopped" : "; could not confirm the guest stopped"}`,
       };
     }
 

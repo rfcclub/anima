@@ -77,12 +77,32 @@ export function buildDeclarations(tools: readonly GrantedToolSignature[]): strin
 /** The function header the script body is wrapped in, shared by the checked text and the run text. */
 const FUNCTION_HEADER = "async function __anima_exec__() {";
 
-/**
- * The program the guest runs: plain JavaScript, no declarations, ending with a top-level `return` (which psychoscript
- * treats as the program's value). The body starts on line 2.
- */
-export function guestSource(script: string): string {
+/** The program the guest runs before the erasure: the wrapper, the script's own text, and the top-level `return`. */
+function wrappedProgram(script: string): string {
   return `${FUNCTION_HEADER}\n${script}\n}\nreturn await __anima_exec__();\n`;
+}
+
+/**
+ * The program the guest runs: the same wrapper, with the script's TypeScript erased. The guest parses plain
+ * JavaScript, so the annotations, interfaces and enums the checker accepted are emitted away here; transpiling the
+ * whole wrapped program keeps the body where the check found it. Without the compiler the text goes through as it is,
+ * which cannot happen in a run: the check has already reported the tool unavailable.
+ */
+export async function guestSource(script: string): Promise<string> {
+  const program = wrappedProgram(script);
+  const tsm = await loadCompiler();
+  if (!tsm) return program;
+  // `isolatedModules` is the transpile-only contract: no type information, no errors to report (the check owns
+  // those), just the script's JavaScript, so a syntactically valid script always reaches the guest as code.
+  const out = tsm.transpileModule(program, {
+    compilerOptions: {
+      target: tsm.ScriptTarget.ES2023,
+      module: tsm.ModuleKind.ESNext,
+      isolatedModules: true,
+    },
+    reportDiagnostics: false,
+  });
+  return out.outputText;
 }
 
 /** The line the script's first line occupies in the guest program. */

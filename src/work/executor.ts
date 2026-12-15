@@ -23,7 +23,7 @@ import { assertCurrentGeneration, StaleGenerationError } from "./supervisor";
 import type { SessionExecutor, SessionResult, StopCause } from "./consumer";
 import { probeSandbox, probeWorkUnixSockets } from "./sandbox";
 import { createWorkTools } from "./tools";
-import { execConfigFromEnv, type ExecConfig } from "../codemode/exec";
+import { execConfigFromEnv, execOffered, type ExecConfig } from "../codemode/exec";
 import type { WorkPluginsConfig } from "../plugins/runner";
 import type { FoveaConfig } from "./fovea";
 import { isDirty, prepareWorkspace, WorkspacePreparationStopped, type Workspace } from "./workspace";
@@ -404,7 +404,8 @@ export function loopAdapter(deps: ExecutorDeps): WorkerAdapter {
             allowedTools: [
               "bash", "read", "write", "edit", "publish",
               ...(deps.codeMap?.enabled ? ["code_map"] : []),
-              ...(exec?.enabled ? ["exec"] : []),
+              // `execOffered` is the same gate the tool list uses, so the policy never names a tool this host cannot run.
+              ...(execOffered(exec) ? ["exec"] : []),
               ...(initialPhase === "walker" ? ["record_plan"] : []),
             ],
           },

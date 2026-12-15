@@ -24,11 +24,11 @@ const why = !havePsychoscript
     : null;
 if (why) console.warn(`exec work-tool tests skipped: ${why}`);
 /*
- * The behavioural cases run wherever the interpreter does, as in exec-tool.test.ts: the tool itself is withheld below
- * Bun 1.4, but the behaviour under test is the interpreter's. Whether the tool is *offered* is a separate question,
- * answered by `execRuntimeProblem`.
+ * The behavioural cases go through `createWorkTools`, whose gate refuses a direct `exec` call on a host that cannot run
+ * it (Bun 1.4+, the guest entry, the compiler). So they run only where `execRuntimeProblem` reports no problem; the
+ * kernel's own behaviour is covered on any host by `exec-tool.test.ts`, which calls `runExec` directly.
  */
-const liveRuntime = canRun;
+const liveRuntime = canRun && execRuntimeProblem() === null;
 
 interface Fixture {
   root: string;
@@ -66,6 +66,23 @@ describe("offering the tool", () => {
     const fx = fixture();
     const tools = toolsFor(fx);
     try {
+      expect(tools.definitions.map((d) => d.name)).toEqual(["bash", "read", "write", "edit"]);
+      const out = await tools.execute(call("return 1"));
+      expect(out).toContain("unknown tool exec");
+    } finally {
+      await tools.stopAll();
+      fx.cleanup();
+    }
+  });
+
+  test("[AC-1] enabled but unhostable: a direct call is refused as unknown, not run, and no script starts", async () => {
+    const problem = execRuntimeProblem();
+    if (problem === null) return; // this host can run it; the refusal-below-1.4 case is covered by the next test
+    const fx = fixture();
+    const tools = toolsFor(fx, { exec: { enabled: true } });
+    try {
+      // The tool is absent from the list and the same gate refuses the call the model still sends, so an enabled-but-
+      // unsupported host never starts a guest: "a direct call is refused" is the spec's wording.
       expect(tools.definitions.map((d) => d.name)).toEqual(["bash", "read", "write", "edit"]);
       const out = await tools.execute(call("return 1"));
       expect(out).toContain("unknown tool exec");
