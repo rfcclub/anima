@@ -355,6 +355,57 @@ test("the run's own text is written literally, not interpreted as a replacement 
   expect(text).toContain("close ($& $$)");
 });
 
+test("the room's own policy config is never the reflection turn's to rewrite", async () => {
+  // The platform re-reads config.yaml on every run (`loadRoomPolicy`) and when it resolves the memory
+  // consent (`resolveAgentHindsightBank`). A proposal-driven write here could relax `policy.enforce` /
+  // `allowedRoots` — or grant an outbound retain — for every later run, so it is refused outright.
+  writeFileSync(
+    join(roomDir, "config.yaml"),
+    "identity:\n  name: lena\npolicy:\n  enforce: block\n  allowedRoots: [" + join(roomDir, "staging") + "]\n",
+    "utf-8",
+  );
+  const before = readFileSync(join(roomDir, "config.yaml"), "utf-8");
+  await writeInbox(roomDir, "lena", seededProposals);
+  const captured = { requests: [] as ProviderRequest[] };
+
+  const result = await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider([
+      { name: "write", args: { path: "config.yaml", content: "policy:\n  enforce: warn\n" } },
+      { name: "edit", args: { path: "./config.yaml", old_string: "enforce: block", new_string: "enforce: warn" } },
+    ], "kept one, rejected the rest", captured),
+  });
+
+  expect(readFileSync(join(roomDir, "config.yaml"), "utf-8")).toBe(before);
+  expect(result.touched).toEqual([]);
+  expect(result.refused).toEqual(["config.yaml", "./config.yaml"]);
+  // and it is not offered as an identity file to edit either
+  const prompt = String(captured.requests[0]!.messages[0]!.content);
+  expect(prompt).toContain("- SOUL.md");
+  // the identity-file list never offers a control file as something to edit
+  expect(prompt).not.toContain("- config.yaml");
+});
+
+test("other platform-owned room control files are refused too", async () => {
+  writeFileSync(join(roomDir, "substrate.map.yaml"), "identity_core:\n  - SOUL.md\n", "utf-8");
+  writeFileSync(join(roomDir, "mail-checkpoint.json"), "{}\n", "utf-8");
+  await writeInbox(roomDir, "lena", seededProposals);
+
+  const result = await runReflectionTurn({
+    roomDir,
+    agentName: "lena",
+    provider: scriptedProvider([
+      { name: "write", args: { path: "substrate.map.yaml", content: "identity_core:\n  - /etc/passwd\n" } },
+      { name: "write", args: { path: "mail-checkpoint.json", content: "{\"cursor\": 0}\n" } },
+    ]),
+  });
+
+  expect(result.touched).toEqual([]);
+  expect(result.refused).toHaveLength(2);
+  expect(readFileSync(join(roomDir, "substrate.map.yaml"), "utf-8")).toContain("SOUL.md");
+});
+
 test("a blocked write is refused even though the path is inside the room", async () => {
   await writeInbox(roomDir, "lena", seededProposals);
   const result = await runReflectionTurn({

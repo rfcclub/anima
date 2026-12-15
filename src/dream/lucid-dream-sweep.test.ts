@@ -498,13 +498,14 @@ test("reflection backups never land among the agent rooms the sweep scans", asyn
   expect(readdirSync(roomsDir).sort()).toEqual(["hana", "lena", "staging"]);
   // the copy is under the home, per agent
   expect(readdirSync(join(animaHome, "reflection-backups", "lena")).length).toBeGreaterThan(0);
+});
+
 // rfcclub/anima#664 — reflections reach the agent's own Hindsight bank, opt-in and failure-soft.
-import { writeFileSync as writeCfg } from "node:fs";
 
 function hindsightConfig(): string {
   const dir = mkdtempSync(join(tmpdir(), "lucid-sweep-hs-"));
   const path = join(dir, "coding-agent.json");
-  writeCfg(path, JSON.stringify({ apiUrl: "http://hs.test:8891", apiToken: "tok-SECRET" }), "utf-8");
+  writeFileSync(path, JSON.stringify({ apiUrl: "http://hs.test:8891", apiToken: "tok-SECRET" }), "utf-8");
   return path;
 }
 
@@ -629,4 +630,54 @@ test("a reflection for agent A is never retained into agent B's bank or the repo
   expect(logged.join("\n")).toContain("not-agent-bank");
   expect(logged.join("\n")).toContain("repository-bank");
   expect((await readState()).completed).toBe(true);
+});
+
+test("the judged reflection turn's own conclusion is what is retained, never its audit note", async () => {
+  // No memory store means the legacy free reflection runs; with a store the judged turn
+  // runs instead and its closing note carries the same `## Conclusion` section. Either
+  // way only that section may reach the bank: the audit note holds the proposals and the
+  // file list the model was shown.
+  const seen: Array<{ items: Array<{ content: string }> }> = [];
+  const fetchFn = (async (_url: string, init: RequestInit) => {
+    seen.push(JSON.parse(String(init.body)));
+    return new Response(JSON.stringify({ success: true, items_count: 1 }), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  let turn = 0;
+  const judging: Provider = {
+    name: "fake" as Provider["name"],
+    async query(): Promise<ProviderResponse> {
+      if (turn++ === 0) {
+        return {
+          message: { role: "assistant", content: null },
+          tool_calls: [{
+            id: "call-0",
+            name: "write",
+            arguments: JSON.stringify({ path: "VALUES.md", content: "- I keep my notes exact\n" }),
+          }],
+        };
+      }
+      return {
+        message: {
+          role: "assistant",
+          content: "I kept one note.\n\n## Conclusion\nI judge sources before trusting them.\n",
+        },
+      };
+    },
+  };
+
+  const { store } = makeMemoryStoreSpy();
+  await new LucidDreamSweep().run({
+    roomsDir,
+    resolveProvider: async () => judging,
+    resolveMemoryStore: async () => store,
+    prompt: "reflect",
+    resolveHindsightBank: async (roomDir) => (roomDir.endsWith("/lena") ? "anima-lena" : undefined),
+    hindsight: { configPath: hindsightConfig(), fetchFn },
+  });
+
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.items).toHaveLength(1);
+  expect(seen[0]!.items[0]!.content).toBe("I judge sources before trusting them.");
+  expect(JSON.stringify(seen)).not.toContain("I keep my notes");
 });

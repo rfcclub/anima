@@ -103,7 +103,9 @@ function listSubstrateFiles(roomDir: string): string[] {
         // The inbox itself and its backups are inputs, not substrate.
         if (relativePath === "staging") continue;
         walk(join(dir, name), relativePath);
-      } else if (entry.isFile()) {
+      } else if (entry.isFile() && !PROTECTED_ROOM_FILES.has(relativePath)) {
+        // A platform-owned control file is listed nowhere: offering it as an
+        // identity file would only invite a write that is refused.
         files.push(relativePath);
       }
     }
@@ -140,7 +142,8 @@ function buildPrompt(agentName: string, proposals: readonly InboxProposal[], fil
     "is also fine — rejecting everything is a valid judgement.",
     "",
     "Reading and searching are limited to your own identity directory; paths outside it are",
-    "refused.",
+    "refused. The room's platform control files (config.yaml, substrate.map.yaml,",
+    "mail-checkpoint.json) are never yours to change and are refused too.",
     "",
     "[Proposals in staging/INBOX.md]",
     renderProposals(proposals),
@@ -149,8 +152,28 @@ function buildPrompt(agentName: string, proposals: readonly InboxProposal[], fil
     files.length > 0 ? files.map((file) => `- ${file}`).join("\n") : "(none yet)",
     "",
     "When you are done, answer with a short note: what you kept, what you rejected, and why.",
+    "End with a section headed exactly `## Conclusion`, holding two or three sentences in your",
+    "own words: what you concluded and will carry forward. Write nothing you would not share",
+    "with the colony in that section.",
   ].join("\n");
 }
+
+/**
+ * Files the platform owns inside the room, relative to the room root.
+ *
+ * They are not substrate: the platform reads them to decide how the room runs.
+ * `config.yaml` carries the tool policy (`enforce`, `allowedRoots`,
+ * `readOnlyRoots`) that `loadRoomPolicy` re-reads on every run and the memory
+ * consent that `resolveAgentHindsightBank` reads; `substrate.map.yaml` decides
+ * which files the identity compiler sees; `mail-checkpoint.json` is the meeting
+ * daemon's cursor. An unattended turn must never rewrite them: a
+ * proposal-driven edit could relax the very policy that bounds the next run.
+ */
+const PROTECTED_ROOM_FILES: ReadonlySet<string> = new Set([
+  "config.yaml",
+  "substrate.map.yaml",
+  "mail-checkpoint.json",
+]);
 
 /** The agent's identity directory as one access boundary: every tool path is
  *  canonicalized here, so `../`, absolute paths and symlinks are resolved
@@ -172,10 +195,18 @@ class RoomScope {
     return target;
   }
 
-  /** Canonical target for a change: inside the room and not the room itself. */
+  /** Canonical target for a change: inside the room and not the room itself.
+   *  A platform-owned control file is refused separately by the writer, so the
+   *  refusal can say why it is refused. */
   resolveChange(path: string): string | undefined {
     const target = this.resolve(path);
     return target === this.root ? undefined : target;
+  }
+
+  /** True when `target` is a platform-owned control file of the room (only
+   *  meaningful for a path `resolve` allowed). */
+  isProtectedFile(target: string): boolean {
+    return PROTECTED_ROOM_FILES.has(this.relative(target));
   }
 
   /** `target` relative to the room; only meaningful for paths `resolve` allowed. */
@@ -207,6 +238,13 @@ class ReflectionWriter {
     return `Error: refusing to ${command} outside the agent's own identity directory: ${path}`;
   }
 
+  /** A platform-owned control file is inside the room but never the model's to
+   *  change: rewriting it could relax the very policy that bounds the next run. */
+  private refuseProtected(path: string, command: string): string {
+    this.refused.push(path);
+    return `Error: refusing to ${command} a platform-owned room file: ${path}`;
+  }
+
   /** First change to a file in this run: remember whether it existed, and keep
    *  a copy when it did. A copy that cannot be written throws: the run fails
    *  rather than change a file it could not undo. */
@@ -236,6 +274,7 @@ class ReflectionWriter {
   async write(path: string, content: string): Promise<string> {
     const target = this.scope.resolveChange(path);
     if (!target) return this.refuse(path, "write");
+    if (this.scope.isProtectedFile(target)) return this.refuseProtected(path, "write");
     await this.prepare(target);
     await Bun.write(target, content);
     this.note(target);
@@ -245,6 +284,7 @@ class ReflectionWriter {
   async edit(path: string, oldString: string, newString: string): Promise<string> {
     const target = this.scope.resolveChange(path);
     if (!target) return this.refuse(path, "edit");
+    if (this.scope.isProtectedFile(target)) return this.refuseProtected(path, "edit");
     const original = await Bun.file(target).text().catch(() => "");
     if (!original.includes(oldString)) {
       return `Error: old_string not found in ${this.scope.relative(target)}`;
