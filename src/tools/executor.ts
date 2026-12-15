@@ -9,9 +9,11 @@ import type { AnimaEntityStore } from "../memory/anima-entity-store";
 import {
   guardAgentWrites,
   InvalidMemoryScopeError,
-  isLockedScope,
+  lockedScopeFor,
+  lockedScopeOf,
   MemoryScopeViolationError,
-  reportedScope,
+  ScopedMemoryStore,
+  type ScopeReadable,
 } from "../memory/scoped-store";
 import type { ContextEngine } from "@anima/context-engine";
 import { DEFAULT_POLICY_ENFORCE, type ToolPolicy } from "../config/types";
@@ -640,15 +642,35 @@ function truncate(text: string): string {
 // ── Phase 3b: Memory Tool Handlers ───────────────────────────────────────────
 
 /**
- * The refusal a write to `scope` must return, or `undefined` when it may proceed.
+ * The refusal a write to a locked scope must return.
  *
  * One predicate for every tool path that does not route through the store's own
  * write boundary, so the locked set is stated once instead of restated per
- * handler (#986).
+ * handler (#986). The message comes from `MemoryScopeViolationError` so this
+ * refusal and `anima_remember`'s guard cannot drift into two copies of one
+ * invariant.
  */
-function lockedScopeRefusal(scope: unknown): string | undefined {
-  if (!isLockedScope(scope)) return undefined;
-  return JSON.stringify({ status: "error", message: `memory scope "${scope}" is locked and cannot be written by an agent` });
+function lockedScopeRefusal(scope: MemoryScope | null): string | undefined {
+  if (!scope) return undefined;
+  return JSON.stringify({ status: "error", message: new MemoryScopeViolationError(scope).message });
+}
+
+/**
+ * The store that actually holds the record for the write guard.
+ *
+ * `handleAnimaMemoryTool` receives whatever the caller passed: a raw backend
+ * (CLI `talk`) or the `ScopedMemoryStore` a cartridge session builds. The guard
+ * needs `getNeuron`, which is not on the contract, so it has to read underneath
+ * the decorator (#986).
+ */
+function recordStore(store: AgentMemoryStore): AnimaEntityStore {
+  const target = store instanceof ScopedMemoryStore ? store.underlying() : store;
+  return target as unknown as AnimaEntityStore;
+}
+
+/** The locked scope one stored record belongs to, or `null` when agents may write it. */
+function lockedRecordScope(target: AnimaEntityStore, id: string): MemoryScope | null {
+  return lockedScopeFor(target as unknown as ScopeReadable, id);
 }
 
 async function handleAnimaMemoryTool(
@@ -744,12 +766,15 @@ async function handleAnimaMemoryTool(
         return JSON.stringify({ status: "error", message: "update not supported by this store" });
       }
       const id = String(args.id ?? "");
-      const existing = entityStore.getNeuron?.(id);
-      if (!existing) return JSON.stringify({ status: "error", message: "entry not found" });
+      // Resolve the record through the backend, not the cast: under a cartridge
+      // the cast points at a `ScopedMemoryStore`, which has no `getNeuron`, so
+      // this guard would read `undefined` and let the write through (#986).
+      const target = recordStore(store);
+      if (!target.getNeuron?.(id)) return JSON.stringify({ status: "error", message: "entry not found" });
       // `updateNeuron` takes no scope, so the guard cannot live in the store
-      // method: the record's own reported scope is the only thing that can tell
-      // a writable entry from one the owner wrote (#986).
-      const locked = lockedScopeRefusal(existing.scope);
+      // method: the record's own scope is the only thing that can tell a
+      // writable entry from one the owner wrote (#986).
+      const locked = lockedScopeRefusal(lockedRecordScope(target, id));
       if (locked) return locked;
       entityStore.updateNeuron(
         id,
@@ -779,36 +804,61 @@ async function handleAnimaMemoryTool(
       try { parsed = JSON.parse(String(args.data ?? "")); } catch { return JSON.stringify({ status: "error", message: "invalid JSON" }); }
       const merge = args.merge !== false;
       const neurons = parsed.neurons ?? [];
+      const target = recordStore(store);
       // `importAll` writes with INSERT OR REPLACE, so an incoming record can land
       // in a locked scope two ways: it declares one, or it reuses the id of an
       // existing locked record and overwrites it from a writable scope. Both are
       // refusals, and the whole snapshot is refused rather than applied in part
       // — a half-imported identity layer is worse than an unchanged one (#986).
       for (const neuron of neurons as Array<Record<string, unknown>>) {
-        // Resolve with `||`, the rule both stores' read paths use, not `??`:
-        // an empty-string scope falls through to `type` when the record is read
-        // back, so `??` would let `{scope: "", type: "identity"}` past a guard
-        // that then reports the record as writable (#986 review).
-        // `type` is checked on its own too, not only as the fallback: it is a
-        // persisted column that `exportAll` selects on, so a writable scope
-        // does not license a locked type.
-        const refusal = lockedScopeRefusal(neuron.scope || neuron.type || "fact")
-          ?? lockedScopeRefusal(neuron.type)
-          ?? lockedScopeRefusal(reportedScope(entityStore, String(neuron.id ?? "")));
+        // `importAll` reports a non-object entry in its `errors`; the guard must
+        // not turn that report into a throw (#986 review).
+        if (!neuron || typeof neuron !== "object") continue;
+        const id = String(neuron.id ?? "");
+        // Under `merge`, an id that already exists is skipped, so nothing is
+        // written and a locked row carried by an `anima_export` dump never
+        // lands. Refusing there would block a backup restore and close nothing.
+        if (merge && id && target.getNeuron?.(id)) continue;
+        // Resolve the incoming row with `||`, the rule both stores' read paths
+        // use, not `??`: an empty-string scope falls through to `type` when the
+        // record is read back, so `??` would let `{scope: "", type: "identity"}`
+        // past a guard that then reports the record as writable (#986 review).
+        // `type` is checked on its own too — it is a persisted column that
+        // `exportAll` selects on, so a writable scope does not license a locked
+        // type — and so is the metadata marker the egress guard honours.
+        const refusal = lockedScopeRefusal(lockedScopeOf({
+          scope: neuron.scope || neuron.type || "fact",
+          type: neuron.type,
+          metadata: neuron.metadata,
+        }))
+          // This row replaces the record its id names, so that record decides
+          // whether an agent may touch it.
+          ?? lockedScopeRefusal(id ? lockedRecordScope(target, id) : null);
         if (refusal) return refusal;
       }
       const result = entityStore.importAll(neurons, parsed.synapses ?? [], merge);
       return JSON.stringify(result);
     }
     case "anima_invalidate": {
-      if (!entityStore.dryRunInvalidateBySource) return JSON.stringify({ status: "error", message: "invalidate not supported" });
+      // A backend that cannot enumerate the set it would write is refused here
+      // rather than allowed to write unenumerated: without `dryRunInvalidateBySource`
+      // there is no preflight to gate on, so "not supported" is the safe answer,
+      // not a bypass (#986 review, finding 1 — confirmed by probe: the handler
+      // returns `{"status":"error","message":"invalidate not supported"}`).
+      if (!entityStore.dryRunInvalidateBySource || !entityStore.invalidateBySource) {
+        return JSON.stringify({ status: "error", message: "invalidate not supported" });
+      }
       const source = String(args.source ?? "");
       const ids = entityStore.dryRunInvalidateBySource(source);
       // Zeroing confidence is a write to every record the source wrote, so a
       // source that also wrote a locked record cannot be invalidated at all: a
       // partial invalidation would leave the caller believing the source was
       // retired while its identity entries survived (#986).
-      const lockedId = ids.find((id) => isLockedScope(reportedScope(entityStore, id)));
+      //
+      // The preflight and the mutation are both keyed on `source` alone, so the
+      // set guarded here is exactly the set `invalidateBySource` updates.
+      const target = recordStore(store);
+      const lockedId = ids.find((id) => lockedRecordScope(target, id) !== null);
       if (lockedId) {
         return JSON.stringify({
           status: "error",

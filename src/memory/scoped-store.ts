@@ -16,20 +16,66 @@ export function isLockedScope(scope: unknown): scope is MemoryScope {
   return typeof scope === "string" && (LOCKED_SCOPES as readonly string[]).includes(scope);
 }
 
+/** Keys a legacy writer may have stamped a scope into the metadata blob with. */
+const SCOPE_MARKERS = ["_scope", "scope"] as const;
+
+/** The three places a stored record can carry its scope. */
+export interface ScopeCandidate {
+  /** The `neurons.scope` column; null on legacy rows. */
+  scope?: unknown;
+  /** The `neurons.type` column, which older rows used as their scope. */
+  type?: unknown;
+  /** The metadata blob, where older writers stamped `_scope`. */
+  metadata?: unknown;
+}
+
 /**
- * Minimal read the write guard needs: one stored record's reported scope.
- * Both backends that expose `getNeuron` report it with the same
+ * The locked scope a stored record belongs to, or `null` when an agent may
+ * rewrite it.
+ *
+ * Reads the same three places `embedding-egress.ts` reads, in the same order of
+ * authority: the `scope` column, the legacy `type`, then the metadata marker. The
+ * two boundaries must agree — a row the egress guard refuses to send anywhere
+ * because `metadata._scope` says `identity` cannot simultaneously be a row the
+ * write guard lets an agent overwrite (#986).
+ *
+ * `metadata` may arrive as the JSON text an import payload carries, so it is
+ * parsed before the marker scan.
+ */
+export function lockedScopeOf(candidate: ScopeCandidate): MemoryScope | null {
+  if (isLockedScope(candidate.scope)) return candidate.scope;
+  if (isLockedScope(candidate.type)) return candidate.type;
+  let metadata = candidate.metadata;
+  if (typeof metadata === "string") {
+    try {
+      metadata = JSON.parse(metadata);
+    } catch {
+      return null;
+    }
+  }
+  if (metadata && typeof metadata === "object") {
+    for (const marker of SCOPE_MARKERS) {
+      const value = (metadata as Record<string, unknown>)[marker];
+      if (isLockedScope(value)) return value;
+    }
+  }
+  return null;
+}
+
+/**
+ * Minimal read the write guard needs: one stored record, by id.
+ * Both backends that expose `getNeuron` report `scope` with the same
  * `scope || type || "fact"` fallback their read paths use, so a guard cannot
  * read `undefined` and silently never fire (#986).
  */
 export interface ScopeReadable {
-  getNeuron?(id: string): { scope?: unknown } | null;
+  getNeuron?(id: string): { scope?: unknown; type?: unknown; metadata?: unknown } | null;
 }
 
-/** The scope a stored record reports, or `undefined` when the store cannot say. */
-export function reportedScope(store: ScopeReadable, id: string): MemoryScope | undefined {
-  const scope = store.getNeuron?.(id)?.scope;
-  return isMemoryScope(scope) ? scope : undefined;
+/** The locked scope a stored record belongs to, or `null` when agents may write it. */
+export function lockedScopeFor(store: ScopeReadable, id: string): MemoryScope | null {
+  const record = store.getNeuron?.(id);
+  return record ? lockedScopeOf(record) : null;
 }
 
 /** Default writable set when a cartridge declares no memory policy. */
@@ -140,9 +186,21 @@ export class ScopedMemoryStore implements AgentMemoryStore {
    * contract's answer for an unknown id and stays that way.
    */
   async forget(id: string): Promise<void> {
-    const scope = reportedScope(this.inner as ScopeReadable, id);
-    if (scope && isLockedScope(scope)) throw new MemoryScopeViolationError(scope);
+    const scope = lockedScopeFor(this.underlying() as ScopeReadable, id);
+    if (scope) throw new MemoryScopeViolationError(scope);
     return this.inner.forget(id);
+  }
+
+  /**
+   * The store this decorator wraps, unwrapped all the way down.
+   *
+   * `getNeuron` is not on the `AgentMemoryStore` contract, so it lives on the
+   * backend. A decorator stacked on another decorator has to reach past itself:
+   * asking `this.inner` for `getNeuron` finds nothing, and a guard that finds
+   * nothing lets the write through.
+   */
+  underlying(): AgentMemoryStore {
+    return this.inner instanceof ScopedMemoryStore ? this.inner.underlying() : this.inner;
   }
 }
 

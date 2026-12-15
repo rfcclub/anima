@@ -65,3 +65,72 @@ describe("locked memory tool writes", () => {
     expect(store.getNeuron(remembered.id)?.content).toBe("updated memory");
   });
 });
+
+/**
+ * The three gaps the first round of review missed, each pinned by a probe that
+ * reproduced it against `fc24071a` before the fix.
+ */
+describe("scope authority and import robustness", () => {
+  /** Insert a row whose scope lives only in the metadata marker, as legacy writers wrote it. */
+  function insertMetadataScoped(id: string, type: string, marker: string) {
+    const now = new Date().toISOString();
+    (store as unknown as { db: { run: (sql: string, params: unknown[]) => void } }).db.run(
+      "INSERT INTO neurons (id,type,content,scope,tags,source,confidence,metadata,access_count,created_at,updated_at) VALUES (?,?,?,NULL,'[]',?,0.9,?,0,?,?)",
+      [id, type, "owner rule", "identity-runtime", JSON.stringify({ _scope: marker }), now, now],
+    );
+  }
+
+  test("refuses update of a row whose only locked marker is metadata._scope", async () => {
+    // `embedding-egress.ts` treats `metadata._scope` as authoritative and keeps
+    // this row off the provider. A write guard that reads only the `scope`
+    // column and `type` sees "fact" and lets an agent overwrite a record the
+    // egress boundary refuses to even transmit (#986).
+    insertMetadataScoped("meta-update", "fact", "identity");
+    expect(await call("anima_update", { id: "meta-update", content: "hijacked" })).toMatchObject({ status: "error" });
+    expect(store.getNeuron("meta-update")?.content).toBe("owner rule");
+  });
+
+  test("refuses forget of a row whose only locked marker is metadata._scope", async () => {
+    insertMetadataScoped("meta-forget", "fact", "heartwood");
+    expect(await call("anima_forget", { id: "meta-forget" })).toMatchObject({ status: "error" });
+    expect(store.getNeuron("meta-forget")).not.toBeNull();
+  });
+
+  test("a non-object payload entry is reported, not thrown", async () => {
+    // A guard that dereferences every entry before `importAll` sees it turns a
+    // reported error into a thrown one, losing the rest of the report (#986).
+    const result = await call("anima_import", { data: JSON.stringify({ neurons: [null, "str"] }) });
+    expect(result).toMatchObject({ imported: 0 });
+    expect(result.errors.length).toBeGreaterThan(0);
+  });
+
+  test("an export → import round trip still restores under merge", async () => {
+    // The dump carries the locked row. `merge` skips an id that already exists,
+    // so nothing locked is written and the restore must not be refused — a
+    // guard that inspects the payload instead of the write blocks backups.
+    await store.remember({ content: "writable memory", scope: "fact", source: "agent-tool", tags: [], confidence: 0.8 });
+    const dump = store.exportAll();
+    expect(dump.neurons.some((n) => (n as { scope?: string }).scope === "identity")).toBe(true);
+    expect(await call("anima_import", { data: JSON.stringify(dump) })).toMatchObject({ imported: 0, skipped: 2 });
+    expect(store.getNeuron(id)?.content).toBe("protected memory");
+  });
+
+  test("a backend that cannot preflight an invalidation is refused, not bypassed", async () => {
+    // Without `dryRunInvalidateBySource` there is no set to guard, so the write
+    // must not proceed unenumerated (#986 review, finding 1).
+    const { executeTool } = await import("../../src/tools/executor");
+    const partial = {
+      getNeuron: () => null,
+      remember: async () => ({ id: "x" }),
+      forget: async () => {},
+      recall: async () => [],
+      bootstrap: async () => [],
+      invalidateBySource: () => 1,
+    } as unknown as Parameters<typeof executeTool>[1]["memoryStore"];
+    const raw = await executeTool(
+      { id: "t", name: "anima_invalidate", arguments: JSON.stringify({ source: "s", confirm: true }) },
+      { policy: null, memoryStore: partial },
+    );
+    expect(JSON.parse(raw)).toMatchObject({ status: "error" });
+  });
+});
