@@ -362,6 +362,57 @@ describe("check-consistency.sh", () => {
     expect(result.err).toContain("report");
   });
 
+  test("a memory path with a .. component behind a missing directory is rejected before the report truncation", () => {
+    const original = "# MEMORY\n\n- voice: held em stance\n";
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, original, "utf-8");
+    const abel = join(blade, "..");
+    const alias = `${abel}/ghost/../MEMORY.md`;
+
+    const result = run({ MEMORY_FILE: alias, REPORT_FILE: memory });
+
+    expect(result.code).toBe(2);
+    expect(result.err).toContain("..");
+    expect(result.err).toContain("MEMORY_FILE");
+    expect(readFileSync(memory, "utf-8")).toBe(original);
+    expect(existsSync(join(abel, "ghost"))).toBe(false);
+  });
+
+  test("a SCENT path with a .. component behind a missing directory is rejected before the report truncation", () => {
+    const original = "# voice: held em stance\n";
+    const residueFile = join(scent, "2026-05-01.md");
+    writeFileSync(residueFile, original, "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const alias = `${blade}/ghost/../SCENT`;
+
+    const result = run({
+      SCENT_DIR: alias,
+      REPORT_FILE: join(scent, "consistency-report.md"),
+    });
+
+    expect(result.code).toBe(2);
+    expect(result.err).toContain("..");
+    expect(result.err).toContain("SCENT_DIR");
+    expect(readFileSync(residueFile, "utf-8")).toBe(original);
+    expect(existsSync(join(scent, "consistency-report.md"))).toBe(false);
+    expect(existsSync(join(blade, "ghost"))).toBe(false);
+  });
+
+  test("a symlinked memory path whose canonical form carries a .. behind a missing directory is rejected", () => {
+    const original = "# MEMORY\n\n- voice: held em stance\n";
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, original, "utf-8");
+    const abel = join(blade, "..");
+    const link = join(root, "memlink.md");
+    symlinkSync(`${abel}/ghost/../MEMORY.md`, link);
+
+    const result = run({ MEMORY_FILE: link, REPORT_FILE: memory });
+
+    expect(result.code).toBe(2);
+    expect(result.err).toContain("..");
+    expect(readFileSync(memory, "utf-8")).toBe(original);
+  });
+
   test("a memory topic may be padded with whitespace before its colon", () => {
     writeFileSync(join(scent, "2026-05-01.md"), "# a: done\n", "utf-8");
     writeFileSync(memory, "# MEMORY\n\n- a : done\n", "utf-8");

@@ -95,14 +95,29 @@ report_canon="$(canonical_path "$REPORT_FILE")" ||
 
 # A ".." component that sits behind a path component which does not exist yet
 # would be resolved by the kernel after mkdir, changing what the path names.
-# Reject such report paths outright instead of trying to compare them with the
-# inputs before the directories exist.
+# Reject such paths outright instead of trying to compare them with the inputs
+# before the directories exist. This applies to every path variable, not only
+# REPORT_FILE: a MEMORY_FILE or SCENT_DIR carrying the same shape produces a
+# canonical form the alias guards cannot match against the real inputs, so the
+# report truncation below could then empty the real input file.
+case "/$MEMORY_FILE/" in
+  */../*) die "MEMORY_FILE must not contain '..': $MEMORY_FILE" ;;
+esac
+case "/$SCENT_DIR/" in
+  */../*) die "SCENT_DIR must not contain '..': $SCENT_DIR" ;;
+esac
 case "/$REPORT_FILE/" in
   */../*) die "REPORT_FILE must not contain '..': $REPORT_FILE" ;;
 esac
 # canonical_path can leave ".." in the result when a symlink target puts it
 # behind a component that does not exist yet. Reject that form too: mkdir would
 # create the component and the kernel would then apply the "..".
+case "/$memory_canon/" in
+  */../*) die "MEMORY_FILE must not contain '..': $MEMORY_FILE" ;;
+esac
+case "/$scent_canon/" in
+  */../*) die "SCENT_DIR must not contain '..': $SCENT_DIR" ;;
+esac
 case "/$report_canon/" in
   */../*) die "REPORT_FILE must not contain '..': $REPORT_FILE" ;;
 esac
