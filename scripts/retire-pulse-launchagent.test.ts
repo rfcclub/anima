@@ -99,7 +99,7 @@ test("PO-7: a running /health with missing Pulse prerequisites is refused — th
     readiness: { ready: false, reason: "pulse-anima scripts are missing in /x" },
     kick: "none",
     runner,
-    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    plistPath: "~/Library/LaunchAgents/com.anima.pulse-anima.plist",
     renameFile: (_from, to) => { renamed.push(to); },
     stamp: "20261022-1100",
   });
@@ -214,7 +214,7 @@ test("PO-7: a non-113 launchctl print failure refuses retirement — no bootout,
     readiness: READY,
     kick: "none",
     runner,
-    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    plistPath: "~/Library/LaunchAgents/com.anima.pulse-anima.plist",
     renameFile: (_from, to) => { renamed.push(to); },
     stamp: "20261022-1100",
   });
@@ -240,7 +240,7 @@ test("PO-7: a non-113 print after bootout also refuses instead of claiming retir
     readiness: READY,
     kick: "none",
     runner,
-    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    plistPath: "~/Library/LaunchAgents/com.anima.pulse-anima.plist",
     renameFile: (_from, to) => { renamed.push(to); },
     stamp: "20261022-1100",
   });
@@ -264,7 +264,7 @@ test("PO-7: a loaded agent is booted out, its plist renamed aside, and the remov
     readiness: READY,
     kick: "none",
     runner,
-    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    plistPath: "~/Library/LaunchAgents/com.anima.pulse-anima.plist",
     renameFile: (from, to) => { renamed.push(to); },
     stamp: "20261022-1100",
   });
@@ -272,10 +272,10 @@ test("PO-7: a loaded agent is booted out, its plist renamed aside, and the remov
   expect(result).toEqual({
     action: "retired",
     bootedOut: true,
-    plistRetiredTo: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist.retired-20261022-1100",
+    plistRetiredTo: "~/Library/LaunchAgents/com.anima.pulse-anima.plist.retired-20261022-1100",
   } satisfies RetireResult);
   expect(calls).toContainEqual(["launchctl", "bootout", `gui/${process.getuid?.() ?? 0}/${PULSE_ANIMA_LAUNCHD_LABEL}`]);
-  expect(renamed).toEqual(["/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist.retired-20261022-1100"]);
+  expect(renamed).toEqual(["~/Library/LaunchAgents/com.anima.pulse-anima.plist.retired-20261022-1100"]);
   // The plist no longer ending in .plist means login does not load it again.
   expect(renamed[0].endsWith(".plist")).toBe(false);
 });
@@ -291,7 +291,7 @@ test("PO-7: an agent that is not loaded is left alone — no bootout, only the p
     readiness: READY,
     kick: "none",
     runner,
-    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    plistPath: "~/Library/LaunchAgents/com.anima.pulse-anima.plist",
     renameFile: (_from, to) => { renamed.push(to); },
     stamp: "20261022-1100",
   });
@@ -315,7 +315,7 @@ test("PO-7: a missing plist is not an error — only bootout runs", async () => 
     readiness: READY,
     kick: "none",
     runner,
-    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    plistPath: "~/Library/LaunchAgents/com.anima.pulse-anima.plist",
     renameFile: () => { throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); },
     stamp: "20261022-1100",
   });
@@ -335,7 +335,7 @@ test("PO-7: still loaded after bootout means the deploy fails loudly and does no
     readiness: READY,
     kick: "none",
     runner,
-    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    plistPath: "~/Library/LaunchAgents/com.anima.pulse-anima.plist",
     renameFile: (_from, to) => { renamed.push(to); },
     stamp: "20261022-1100",
   });
@@ -358,7 +358,7 @@ test("PO-7: a refused retirement runs no launchctl commands at all", async () =>
     readiness: READY,
     kick: "none",
     runner,
-    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    plistPath: "~/Library/LaunchAgents/com.anima.pulse-anima.plist",
     renameFile: () => { throw new Error("must not rename"); },
     stamp: "20261022-1100",
   });
@@ -379,7 +379,7 @@ test("PO-7: a failed kick probe refuses end to end — no launchd command runs",
     readiness: READY,
     kick: await probeKick(runner),
     runner,
-    plistPath: "/Users/x/Library/LaunchAgents/com.anima.pulse-anima.plist",
+    plistPath: "~/Library/LaunchAgents/com.anima.pulse-anima.plist",
     renameFile: (_from, to) => { renamed.push(to); },
     stamp: "20261022-1100",
   });

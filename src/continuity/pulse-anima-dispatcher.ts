@@ -170,8 +170,7 @@ export async function runPulseAnimaStage(stage: PulseAnimaStage, agentId: string
 /** Real schedule cadence (local hours) of the pulse-anima cycle, not the
  *  script's own stale "every 6h" header comment. Two cycles a day, 07:00 and
  *  19:00, each running all four stages; fewer cycles leave more model budget
- *  for the work lane. Exported so deploy-time retirement refuses the same
- *  slot hours the dispatcher actually schedules. */
+ *  for the work lane. */
 export const PULSE_ANIMA_SLOT_HOURS = new Set([7, 19]);
 
 export interface PulseAnimaDispatcherDeps {
