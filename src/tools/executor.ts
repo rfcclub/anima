@@ -785,7 +785,15 @@ async function handleAnimaMemoryTool(
       // refusals, and the whole snapshot is refused rather than applied in part
       // — a half-imported identity layer is worse than an unchanged one (#986).
       for (const neuron of neurons as Array<Record<string, unknown>>) {
-        const refusal = lockedScopeRefusal(neuron.scope ?? neuron.type)
+        // Resolve with `||`, the rule both stores' read paths use, not `??`:
+        // an empty-string scope falls through to `type` when the record is read
+        // back, so `??` would let `{scope: "", type: "identity"}` past a guard
+        // that then reports the record as writable (#986 review).
+        // `type` is checked on its own too, not only as the fallback: it is a
+        // persisted column that `exportAll` selects on, so a writable scope
+        // does not license a locked type.
+        const refusal = lockedScopeRefusal(neuron.scope || neuron.type || "fact")
+          ?? lockedScopeRefusal(neuron.type)
           ?? lockedScopeRefusal(reportedScope(entityStore, String(neuron.id ?? "")));
         if (refusal) return refusal;
       }

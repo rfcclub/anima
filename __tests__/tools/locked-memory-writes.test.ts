@@ -31,6 +31,21 @@ describe("locked memory tool writes", () => {
     expect(await call("anima_import", { data: JSON.stringify({ neurons: [{ id: "new", type: "identity", scope: "identity", content: "new" }] }) })).toMatchObject({ status: "error" });
     expect(store.getNeuron("new")).toBeNull();
   });
+  test("refuses import that hides a locked type behind an empty scope", async () => {
+    // `scope: ""` is not a memory scope, but both stores read a record back
+    // with `scope || type || "fact"`, so the record lands in the locked scope
+    // its `type` names. A guard resolved with `??` sees "" and lets it through.
+    const data = JSON.stringify({ neurons: [{ id: "new", type: "identity", scope: "", content: "new" }] });
+    expect(await call("anima_import", { data })).toMatchObject({ status: "error" });
+    expect(store.getNeuron("new")).toBeNull();
+  });
+  test("refuses import whose type names a locked scope even under a writable scope", async () => {
+    // `type` is persisted and `exportAll` selects on `scope IN (...) OR type IN (...)`,
+    // so a writable scope cannot carry a locked type either.
+    const data = JSON.stringify({ neurons: [{ id: "new", type: "heartwood", scope: "fact", content: "new" }] });
+    expect(await call("anima_import", { data })).toMatchObject({ status: "error" });
+    expect(store.getNeuron("new")).toBeNull();
+  });
   test("refuses import overwrite of locked id", async () => {
     expect(await call("anima_import", { merge: false, data: JSON.stringify({ neurons: [{ id, type: "fact", scope: "fact", content: "changed" }] }) })).toMatchObject({ status: "error" });
     expect(store.getNeuron(id)?.content).toBe("protected memory");
