@@ -261,7 +261,7 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   const candidates: LaneCandidate[] = [];
   // A blocked work whose approval is still open is an approved candidate. Whether the lane may take the next step on
   // its own is not the reason class: it is `boundedStep`, the same decision the dispatcher reads (the alternative
-  // author, the session and continuation allowances, the verified checkpoint). A block outside those conditions is
+  // author and their agent budget, the work root and backlog capacity, the verified checkpoint). A block outside is
   // still listed, marked `owner`, so the read never advertises a retry the dispatcher would refuse, yet the owner
   // still sees the issue the raise is about (rfcclub/anima#801 review).
   // Keyed by issue *and* approval digest, so a block for older text is never offered as the retry of an edited,

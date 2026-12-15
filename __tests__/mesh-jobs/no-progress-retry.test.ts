@@ -1,8 +1,8 @@
 /**
  * A "no progress" block takes one bounded automatic next step (rfcclub/anima#801): the lane re-queues the work for
  * another configured author, records the retry as an event, and never retries the same block again. With no other
- * author, with no session allowance left, or with a pull request recorded, nothing is retried and the block stays
- * for a person. `needsRetry` is the whole decision, so the test does not need a live gateway.
+ * author, with no agent budget left, or with a pull request recorded, nothing is retried and the block stays for a
+ * person. `needsRetry` is the whole decision, so the test does not need a live gateway.
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -43,40 +43,49 @@ function blocked(reason = "no progress in 3 revise rounds") {
 }
 
 describe("the no-progress retry decision", () => {
-  test("a no-progress block with another author and an unused session picks that author", () => {
-    expect(needsRetry(blocked(), workConfig, 0)).toBe("vesta");
+  // A work carries no session allowance any more (#776): the balance that can refuse the next session is the new
+  // author's agent budget, which is the same one the dispatcher's reservation spends.
+  const budgeted = (remainingMs: number) =>
+    ({ agentBudget: () => ({ agent: "vesta", grantedMs: 10_000, spentMs: 0, heldMs: 0, remainingMs, exhausted: false }) }) as never;
+
+  test("a no-progress block with another author and a budget to run picks that author", () => {
+    expect(needsRetry(blocked(), workConfig, 0, budgeted(120_000))).toBe("vesta");
   });
 
   test("a second block of the same kind is not retried again", () => {
-    expect(needsRetry(blocked(), workConfig, 1)).toBeNull();
+    expect(needsRetry(blocked(), workConfig, 1, budgeted(120_000))).toBeNull();
   });
 
   test("without another configured author nothing is retried", () => {
-    expect(needsRetry(blocked(), solo, 0)).toBeNull();
+    expect(needsRetry(blocked(), solo, 0, budgeted(120_000))).toBeNull();
   });
 
   test("the retry never moves to the author that already has the work", () => {
     const once = { author: "vesta", authorMeshId: "vesta@mesh", extraAuthors: [{ agent: "vesta", meshId: "vesta@mesh" }] } as MeshJobsWorkConfig;
-    expect(needsRetry({ ...blocked(), author: "vesta" }, once, 0)).toBeNull();
+    expect(needsRetry({ ...blocked(), author: "vesta" }, once, 0, budgeted(120_000))).toBeNull();
   });
 
   test("a transfer whose new author has no budget left is not taken", () => {
-    // A work carries no session allowance any more (#776): the balance that can refuse the next session is the
-    // new author's agent budget, which is the same one the dispatcher's reservation spends.
     const spent = { agentBudget: () => ({ agent: "vesta", grantedMs: 10, spentMs: 10, heldMs: 0, remainingMs: 0, exhausted: true }) } as never;
     expect(needsRetry(blocked(), workConfig, 0, spent)).toBeNull();
   });
 
+  test("a store that cannot report the agent's budget proves no balance, so nothing is retried", () => {
+    // The gate must fail closed: a narrow store (no `agentBudget`) cannot prove the new author can pay for a
+    // session, and the dispatcher's own reservation would refuse it (#801 review).
+    expect(needsRetry(blocked(), workConfig, 0, {})).toBeNull();
+  });
+
   test("only a no-progress block is retried automatically", () => {
-    expect(needsRetry(blocked("operator stopped the work"), workConfig, 0)).toBeNull();
-    expect(needsRetry(blocked("approval changed"), workConfig, 0)).toBeNull();
+    expect(needsRetry(blocked("operator stopped the work"), workConfig, 0, budgeted(120_000))).toBeNull();
+    expect(needsRetry(blocked("approval changed"), workConfig, 0, budgeted(120_000))).toBeNull();
   });
 
   test("a work with a recorded pull request keeps its author", () => {
     const work = blocked();
     store.recordPullRequest(work.workId, { number: 12, head: "a".repeat(40), url: "https://example.test/pull/12" });
     store.setState(work.workId, "blocked", "no progress in 3 revise rounds");
-    expect(needsRetry(store.getWork(work.workId)!, workConfig, 0)).toBeNull();
+    expect(needsRetry(store.getWork(work.workId)!, workConfig, 0, budgeted(120_000))).toBeNull();
   });
 
   test("the store records the transfer before it moves, then commits it once", () => {

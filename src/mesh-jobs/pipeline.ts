@@ -928,8 +928,9 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
       continue;
     }
     // A "no progress" block takes one bounded automatic next step (rfcclub/anima#801): the same approved work is
-    // re-queued for another configured author while the work's caps still allow it. A second block of the same kind,
-    // a block without another author, or a work whose transfer cannot be verified stays for a person.
+    // re-queued for another configured author while that author's agent budget can pay for a session, which is the
+    // balance the reservation below spends (#776 replaced the per-work allowances with it). A second block of the same
+    // kind, a block without another author, or a work whose transfer cannot be verified stays for a person.
     // The refused attempt is recorded with the same store, so it is required here: without the event the transfer
     // could not be bounded and would be enqueued on every poll (rfcclub/anima#801 review).
     if (latest && store.requestNoProgressRetry && store.completeNoProgressRetry && store.appendEvent) {

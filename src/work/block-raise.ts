@@ -41,9 +41,9 @@ export function blockReasonClass(reason: string | null | undefined): BlockReason
 export function proposedUnblock(cls: BlockReasonClass): string {
   switch (cls) {
     case "limit":
-      return "Continue the work within its remaining continuation budget.";
+      return "Continue the work while its root remains and the lane has backlog capacity.";
     case "no-progress":
-      return "Retry once with another configured author or provider, bounded by the work's caps.";
+      return "Retry once with another configured author or provider, within the agent's remaining budget.";
     case "start-expired":
       return "Re-dispatch the start job once, or close the work if it cannot run.";
     case "approval-changed":

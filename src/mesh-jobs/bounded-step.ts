@@ -1,9 +1,10 @@
 /**
  * The bounded next step a blocked work may take without a person (rfcclub/anima#801).
  *
- * A block is followed by an automatic step only when that step is safe and inside the work's caps: a limit block
- * continues when the work root, a continuation allowance and a free lane slot remain, a "no progress" block is
- * retried once with another configured author when the old execution provably stopped at a verified checkpoint. The
+ * A block is followed by an automatic step only when that step is safe and the lane can still take it: a limit block
+ * continues when the work root remains and the lane has backlog capacity, a "no progress" block is retried once with
+ * another configured author while that author's agent budget can pay for a session and the old execution provably
+ * stopped at a verified checkpoint (rfcclub/anima#776 replaced the per-work allowances with the agent budget). The
  * dispatcher takes that step; the status read uses this same decision to say whether a candidate is one the lane can
  * take on its own or one that needs the owner, so the two can never disagree about what is retry-eligible
  * (rfcclub/anima#801 review).
@@ -76,8 +77,10 @@ export function retryAuthor(
   const other = [work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]
     .find((agent) => agent !== record.author);
   if (!other || !resolveAuthorMeshId(work, other)) return null;
-  // A store that cannot report the agent's budget proves no balance left: the step stays for a person.
-  if (store.agentBudget && store.agentBudget(other).remainingMs <= 0) return null;
+  // A store that cannot report the agent's budget proves no balance left: the step stays for a person. Only the
+  // dispatcher's own reservation decides whether the next session may run, so a caller that cannot ask it here would
+  // otherwise advertise a step the lane then refuses (rfcclub/anima#801 review).
+  if (!store.agentBudget || store.agentBudget(other).remainingMs <= 0) return null;
   return other;
 }
 
