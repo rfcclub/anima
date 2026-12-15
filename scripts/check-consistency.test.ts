@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmodSync,
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
@@ -280,5 +282,93 @@ describe("check-consistency.sh", () => {
     expect(result.code).toBe(2);
     expect(result.err).toContain("SCENT");
     expect(readFileSync(join(scent, "2026-05-01.md"), "utf-8")).toBe(original);
+  });
+
+  test("unreadable memory input is an input error and leaves no stale report", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    expect(run().code).toBe(0);
+    expect(existsSync(report)).toBe(true);
+
+    chmodSync(memory, 0o000);
+    try {
+      const result = run();
+
+      expect(result.code).toBe(2);
+      expect(result.err).toContain("MEMORY.md");
+      expect(result.report).toBe("");
+    } finally {
+      chmodSync(memory, 0o600);
+    }
+  });
+
+  test("unreadable residue is an input error and leaves no stale clean report", () => {
+    const residueFile = join(scent, "2026-05-01.md");
+    writeFileSync(residueFile, "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    expect(run().code).toBe(0);
+    expect(existsSync(report)).toBe(true);
+
+    chmodSync(residueFile, 0o000);
+    try {
+      const result = run();
+
+      expect(result.code).toBe(2);
+      expect(result.err).toContain("2026-05-01.md");
+      expect(result.report).toBe("");
+    } finally {
+      chmodSync(residueFile, 0o600);
+    }
+  });
+
+  test("a report path with a .. component behind a missing directory is rejected", () => {
+    const original = "# MEMORY\n\n- voice: held em stance\n";
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, original, "utf-8");
+    const abel = join(blade, "..");
+    const alias = `${abel}/missing/../MEMORY.md`;
+
+    const result = run({ REPORT_FILE: alias });
+
+    expect(result.code).toBe(2);
+    expect(result.err).toContain("..");
+    expect(readFileSync(memory, "utf-8")).toBe(original);
+    expect(existsSync(join(abel, "missing"))).toBe(false);
+  });
+
+  test("a report path with .. that would reach a residue is rejected", () => {
+    const original = "# voice: held em stance\n";
+    const residueFile = join(scent, "2026-05-01.md");
+    writeFileSync(residueFile, original, "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const alias = `${blade}/ghost/../SCENT/2026-05-01.md`;
+
+    const result = run({ REPORT_FILE: alias });
+
+    expect(result.code).toBe(2);
+    expect(result.err).toContain("..");
+    expect(readFileSync(residueFile, "utf-8")).toBe(original);
+  });
+
+  test("a report directory that cannot be created is an input error", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const blocker = join(blade, "not-a-directory");
+    writeFileSync(blocker, "x", "utf-8");
+
+    const result = run({ REPORT_FILE: join(blocker, "sub", "report.md") });
+
+    expect(result.code).toBe(2);
+    expect(result.err).toContain("report");
+  });
+
+  test("a memory topic may be padded with whitespace before its colon", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# a: done\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- a : done\n", "utf-8");
+
+    const result = run();
+
+    expect(result.code).toBe(0);
+    expect(result.report).toContain("Mismatches: 0");
   });
 });

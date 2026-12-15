@@ -48,10 +48,6 @@ die() {
   exit 2
 }
 
-[[ -f "$MEMORY_FILE" ]] || die "MEMORY.md not found: $MEMORY_FILE"
-[[ -d "$SCENT_DIR" && -r "$SCENT_DIR" ]] ||
-  die "SCENT directory not found or unreadable: $SCENT_DIR"
-
 # Set REPLY to the argument with leading and trailing whitespace removed. Using a
 # global avoids forking a command substitution for every line; callers copy
 # REPLY before the next call.
@@ -97,6 +93,20 @@ scent_canon="$(canonical_path "$SCENT_DIR")" || die "cannot resolve SCENT: $SCEN
 report_canon="$(canonical_path "$REPORT_FILE")" ||
   die "cannot resolve report destination: $REPORT_FILE"
 
+# A ".." component that sits behind a path component which does not exist yet
+# would be resolved by the kernel after mkdir, changing what the path names.
+# Reject such report paths outright instead of trying to compare them with the
+# inputs before the directories exist.
+case "/$REPORT_FILE/" in
+  */../*) die "REPORT_FILE must not contain '..': $REPORT_FILE" ;;
+esac
+# canonical_path can leave ".." in the result when a symlink target puts it
+# behind a component that does not exist yet. Reject that form too: mkdir would
+# create the component and the kernel would then apply the "..".
+case "/$report_canon/" in
+  */../*) die "REPORT_FILE must not contain '..': $REPORT_FILE" ;;
+esac
+
 [[ "$report_canon" != "$memory_canon" ]] ||
   die "REPORT_FILE must not be MEMORY.md: $REPORT_FILE"
 
@@ -120,6 +130,24 @@ if [[ -e "$REPORT_FILE" ]]; then
   done
   unset existing_residues residue_file
 fi
+
+# The alias guards above prove the report is not an input, so it is safe to
+# clear a previous report before the remaining input checks. A failed run must
+# not leave an old "No mismatches" report describing a state that is no longer
+# current. If the report directory does not exist, no stale report can exist.
+report_dir="$(dirname "$REPORT_FILE")"
+if [[ -d "$report_dir" ]]; then
+  : > "$REPORT_FILE" || die "cannot write report: $REPORT_FILE"
+fi
+
+# Input errors use exit 2. Check readability, not just existence: a file that
+# exists but cannot be opened must not be mistaken for a mismatch run (exit 1).
+# This runs after the alias guards and the report truncation above so a failed
+# input check cannot leave a stale clean report behind.
+[[ -f "$MEMORY_FILE" ]] || die "MEMORY.md not found: $MEMORY_FILE"
+[[ -r "$MEMORY_FILE" ]] || die "MEMORY.md not readable: $MEMORY_FILE"
+[[ -d "$SCENT_DIR" && -r "$SCENT_DIR" && -x "$SCENT_DIR" ]] ||
+  die "SCENT directory not found or unreadable: $SCENT_DIR"
 
 # Parse MEMORY.md once into parallel arrays: MEM_TOPICS, MEM_LINES (1-based line
 # number) and MEM_TEXTS (entry text after "topic:"). Topics are looked up by
@@ -170,6 +198,7 @@ shopt -u nullglob
 
 for file in ${residue_files[@]+"${residue_files[@]}"}; do
   [[ -f "$file" ]] || continue
+  [[ -r "$file" ]] || die "SCENT residue not readable: $file"
   base="$(basename "$file")"
   n=0
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -226,7 +255,7 @@ for file in ${residue_files[@]+"${residue_files[@]}"}; do
 done
 unset MEM_MATCH_LINES MEM_MATCH_TEXTS line body topic residue mem_text
 
-mkdir -p "$(dirname "$REPORT_FILE")"
+mkdir -p "$report_dir" || die "cannot create report directory: $report_dir"
 
 {
   echo "# SCENT consistency report"
@@ -242,7 +271,7 @@ mkdir -p "$(dirname "$REPORT_FILE")"
   else
     printf '%s\n' "${details[@]}"
   fi
-} > "$REPORT_FILE"
+} > "$REPORT_FILE" || die "cannot write report: $REPORT_FILE"
 
 echo "Mismatches: $mismatch_count — report: $REPORT_FILE"
 [[ "$mismatch_count" -eq 0 ]] || exit 1
