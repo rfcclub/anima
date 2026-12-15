@@ -288,20 +288,20 @@ export function startCastleCompaction(input: {
   /** The talk path's pre-turn estimate, so the size trigger can ask about the predicted post-turn size. */
   preTurnTokens?: number;
 }): { summary?: string; budget: number; pending?: Promise<CompactionResult> } {
-  // Branching rooms are never compacted and keep the default budget.
+  // While a compaction runs this turn sends only the recent tail; a caller with a tighter budget keeps its own.
+  const compactingBudget = input.priorHistoryBudget === undefined
+    ? COMPACTING_TURN_BUDGET
+    : Math.min(COMPACTING_TURN_BUDGET, input.priorHistoryBudget);
+  // Branching rooms are never compacted; they take the same bounded budget so a small-window room cannot exceed T.
   if (input.branching) {
     const turns = input.store.getTurns(input.sessionId);
     const now = input.now ?? Date.now();
     if (decideCompaction({ turns, incomingMessage: input.incomingMessage, now, thresholdTokens: input.thresholdTokens, replyEstimateTokens: input.replyEstimateTokens, preTurnTokens: input.preTurnTokens }).reason) {
       structuredLog("info", "session compaction skipped", { agent: input.agent, reason: "branching" });
     }
-    return { budget: COMPACTING_TURN_BUDGET };
+    return { budget: compactingBudget };
   }
   const summary = input.store.getSummary(input.sessionId)?.summary;
-  // While a compaction runs this turn sends only the recent tail; a caller with a tighter budget keeps its own.
-  const compactingBudget = input.priorHistoryBudget === undefined
-    ? COMPACTING_TURN_BUDGET
-    : Math.min(COMPACTING_TURN_BUDGET, input.priorHistoryBudget);
   const running = inFlight.get(input.sessionId);
   if (running) return { summary, budget: compactingBudget, pending: running };
   const now = input.now ?? Date.now();

@@ -135,7 +135,13 @@ export async function decideTalkCompactionWithModel(input: {
   }
   const probability = answer?.probability;
   if (typeof probability !== "number" || !Number.isFinite(probability) || probability < 0 || probability > 1) return arithmetic;
-  return { ...arithmetic, compact: arithmetic.preTurnTokens > arithmetic.threshold && probability > 0.5, source: "model" };
+  return {
+    ...arithmetic,
+    compact: arithmetic.preTurnTokens > arithmetic.threshold
+      && arithmetic.predictedPostTurnTokens > arithmetic.threshold
+      && probability > 0.5,
+    source: "model",
+  };
 }
 
 /**
@@ -151,11 +157,13 @@ export function talkCompactionPlan(input: {
   contextWindow?: number;
   /** `session.compactThreshold` — only when config.yaml actually named it (see `compactThresholdExplicit`). */
   override?: number;
+  /** The system prompt's own token estimate; #689 defines pre-turn as pinned summary + live history + system. */
+  systemTokens?: number;
 }): { threshold: number; preTurnTokens: number; replyEstimateTokens: number; budget: number } {
   const threshold = talkCompactThreshold({ contextWindow: input.contextWindow, override: input.override });
   return {
     threshold,
-    preTurnTokens: estimatePreTurnTokens({ summary: input.summary, turns: input.turns }),
+    preTurnTokens: estimatePreTurnTokens({ summary: input.summary, turns: input.turns, systemTokens: input.systemTokens }),
     replyEstimateTokens: estimateReplyTokens(input.turns),
     budget: threshold,
   };
