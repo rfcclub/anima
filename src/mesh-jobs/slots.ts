@@ -6,41 +6,88 @@
  * continues (rfcclub/anima#801 review). Both read the slot predicate here rather than keeping their own copy.
  */
 
-import type { WorkEvent, WorkRecord, WorkStore } from "../work/store";
+import { DEFAULT_REVISE_STALL_MS, latestReviseProgressMs, type WorkEvent, type WorkRecord, type WorkStore } from "../work/store";
 
 const DAY_MS = 24 * 3_600_000;
 
-/** A blocked work is continued only while fewer works than this hold a slot. */
+/**
+ * A blocked work is continued only while fewer *continued* works than this hold a slot. Only works that already
+ * continued from a limit block count: new work keeps the lane busy all day, and counting it starved the backlog
+ * (rfcclub/anima#844).
+ */
 export const BACKLOG_IN_FLIGHT_LIMIT = 2;
 
 /**
- * Whether a work counts against the backlog limit: running or revising always; queued or checkpointed only while
- * something touched it within a job's lifetime, so a dead checkpoint the poll never visits cannot hold a slot forever.
+ * Whether a revising work has had job progress within `reviseStallMs` (rfcclub/anima#781). A stalled revision does
+ * not hold its author or a backlog slot forever.
  */
-export function holdsSlot(store: Partial<Pick<WorkStore, "listEvents">>, record: WorkRecord, now: number): boolean {
-  if (record.state === "running" || record.state === "revising") return true;
+export function reviseWithinLimit(
+  store: Partial<Pick<WorkStore, "listEvents">>,
+  record: WorkRecord,
+  now: number,
+  limitMs = DEFAULT_REVISE_STALL_MS,
+): boolean {
+  if (record.state !== "revising") return true;
+  const events = store.listEvents ? store.listEvents(record.workId) : [];
+  const progress = latestReviseProgressMs(events, record.prHead);
+  const lastAt = progress ? progress.lastProgressAt : (Date.parse(record.updatedAt) || 0);
+  return now - lastAt < limitMs;
+}
+
+/**
+ * Whether a work counts against the backlog limit: running always; revising only while progress is within
+ * reviseStallMs; queued or checkpointed only while something touched it within a job's lifetime, so a dead checkpoint
+ * the poll never visits cannot hold a slot forever.
+ */
+export function holdsSlot(
+  store: Partial<Pick<WorkStore, "listEvents">>,
+  record: WorkRecord,
+  now: number,
+  reviseStallMs = DEFAULT_REVISE_STALL_MS,
+): boolean {
+  if (record.state === "running") return true;
+  if (record.state === "revising") return reviseWithinLimit(store, record, now, reviseStallMs);
   if (record.state !== "queued" && record.state !== "checkpointed") return false;
   const events: WorkEvent[] = store.listEvents ? store.listEvents(record.workId) : [];
   const last = Math.max(Date.parse(record.updatedAt) || 0, ...events.map((event) => Date.parse(event.at) || 0));
   return now - last < DAY_MS;
 }
 
-/** How many works hold a slot now. */
-export function slotsInUse(
-  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents">>,
-  now: number,
-): number {
-  return store.listWorks().filter((record) => holdsSlot(store, record, now)).length;
+/** True once the work was continued after an execution limit, so it belongs to the draining backlog (rfcclub/anima#844). */
+export function hasContinuedAfterLimit(store: Partial<Pick<WorkStore, "listEvents">>, record: WorkRecord): boolean {
+  return store.listEvents ? store.listEvents(record.workId).some((event) => event.kind === "limit-continuation") : false;
 }
 
-/** Whether the lane has room for one more backlog work; a store that cannot list its works has no proven room. */
+/** How many works hold a slot now. */
+export function slotsInUse(
+  store: Partial<Pick<WorkStore, "listWorks" | "listEvents">>,
+  now: number,
+  reviseStallMs = DEFAULT_REVISE_STALL_MS,
+): number {
+  if (!store.listWorks) return 0;
+  return store.listWorks().filter((record) => holdsSlot(store, record, now, reviseStallMs)).length;
+}
+
+/** How many *continued* works hold a slot now: the ones the backlog limit is about (rfcclub/anima#844). */
+export function continuedInFlight(
+  store: Partial<Pick<WorkStore, "listWorks" | "listEvents">>,
+  now: number,
+  reviseStallMs = DEFAULT_REVISE_STALL_MS,
+): number {
+  if (!store.listWorks) return 0;
+  return store.listWorks()
+    .filter((record) => holdsSlot(store, record, now, reviseStallMs) && hasContinuedAfterLimit(store, record)).length;
+}
+
+/**
+ * Whether the lane has room for one more backlog work, by the same count the dispatcher's continuation branch reads.
+ * A store that cannot list its works has no proven room.
+ */
 export function backlogHasCapacity(
   store: Partial<Pick<WorkStore, "listWorks" | "listEvents">>,
   now: number,
+  reviseStallMs = DEFAULT_REVISE_STALL_MS,
 ): boolean {
   if (!store.listWorks) return false;
-  const listWorks = () => store.listWorks!();
-  const events = store.listEvents;
-  return slotsInUse(events ? { listWorks, listEvents: (workId) => events(workId) } : { listWorks }, now) <
-    BACKLOG_IN_FLIGHT_LIMIT;
+  return continuedInFlight(store, now, reviseStallMs) < BACKLOG_IN_FLIGHT_LIMIT;
 }

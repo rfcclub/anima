@@ -447,18 +447,21 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
   });
 
-  test("a limit block continues for the lane while its continuation budget remains", async () => {
+  test("a limit block continues for the lane only while the dispatcher's own conditions hold", async () => {
+    // A work carries no per-work continuation allowance any more (rfcclub/anima#776): the dispatcher's continuation
+    // branch reads the block reason and the work root, and the next session is decided by the agent's budget. The
+    // read offers the same step under the same conditions, and stops offering it when the root is gone.
     const workId = stalled("execution time limit reached", 7);
-    mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    const work = store.getWork(workId)!;
+    mkdirSync(work.root, { recursive: true });
     const { gh } = github([issue(7, "body", ["orca:approved"])], []);
     const first = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
     expect(first.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "lane"]]);
 
-    // Every continuation allowance spent: the dispatcher stops continuing it, so the candidate is the owner's.
-    const work = store.getWork(workId)!;
-    for (let i = 0; i < work.caps.maxContinuations; i += 1) store.appendEvent(workId, "limit-continuation", {});
-    const spent = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
-    expect(spent.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+    // Without its root the dispatcher cannot continue it, so the candidate is the owner's.
+    rmSync(work.root, { recursive: true, force: true });
+    const gone = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+    expect(gone.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
   });
 
   test("a limit block is not marked for the lane while other works hold the backlog slots", async () => {
@@ -471,10 +474,12 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     const free = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
     expect(free.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "lane"]]);
 
+    // Only works that already continued from a limit block count against the backlog limit (#844).
     for (const number of [21, 22]) {
       const other = store.createWork({ repo: "rfcclub/anima", issue: number, approvedDigest: issueDigest12(`body ${number}`),
         config: loadWorkConfig({}) }).work;
       store.setState(other.workId, "running");
+      store.appendEvent(other.workId, "limit-continuation", {});
     }
     const busy = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
     expect(busy.slots).toBe(2);

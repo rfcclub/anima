@@ -41,7 +41,9 @@ function feed(state: { approved: unknown[]; intents: unknown[] }) {
   const gated = async () => JSON.stringify({ data: { repository: { issue: { state: "OPEN", body: approvedBody,
     labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
     closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } });
-  const ghDispatch = async (args: string[]) => (args[0] === "issue" ? gh(args) : gated());
+  // The claim-label re-read before the first enqueue is a plain `api` call; the approval gate is the GraphQL one.
+  const ghDispatch = async (args: string[]) =>
+    (args[0] === "issue" ? gh(args) : args[0] === "api" && args[1] !== "graphql" ? JSON.stringify(["orca:approved"]) : gated());
   const mesh = {
     async enqueue(input: Record<string, unknown>) {
       enqueued.push(input);

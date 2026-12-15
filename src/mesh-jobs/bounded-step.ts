@@ -19,7 +19,7 @@ import { backlogHasCapacity } from "./slots";
 
 /** The work store capabilities a step decision reads; a missing one fails closed (no automatic step). */
 export type BoundedStepStore =
-  Partial<Pick<WorkStore, "listEvents" | "latestEndedSession" | "getStop" | "listSessions" | "listWorks">>;
+  Partial<Pick<WorkStore, "listEvents" | "latestEndedSession" | "getStop" | "listSessions" | "listWorks" | "agentBudget">>;
 
 export interface BoundedStepDeps {
   store: BoundedStepStore;
@@ -61,16 +61,24 @@ export function refusedRetries(store: BoundedStepStore, workId: string, block: n
 
 /**
  * The author a "no progress" block should be retried with, or null when no bounded automatic retry is safe
- * (rfcclub/anima#801). One retry per work: another configured author, an unspent session allowance, no recorded pull
- * request (a pull request is verified against the actor of the author that opened it) and no earlier retry.
+ * (rfcclub/anima#801). One retry per work: another configured author with a mesh ID, an agent budget left to run,
+ * no recorded pull request (a pull request is verified against the actor of the author that opened it) and no
+ * earlier retry.
+ *
+ * A work carries no per-work session allowance any more (rfcclub/anima#776): what can still refuse the next session
+ * is the agent's budget, which is the same balance the dispatcher's reservation spends.
  */
-export function retryAuthor(record: WorkRecord, work: MeshJobsWorkConfig, retries: number): string | null {
+export function retryAuthor(
+  record: WorkRecord, work: MeshJobsWorkConfig, retries: number, store: BoundedStepStore = {},
+): string | null {
   if (!NO_PROGRESS_BLOCK_REASON.test(record.blockedReason ?? "")) return null;
   if (record.prNumber !== null || retries > 0) return null;
-  if (record.sessionsUsed >= record.caps.maxSessions) return null;
   const other = [work.author, ...(work.extraAuthors ?? []).map((extra) => extra.agent)]
     .find((agent) => agent !== record.author);
-  return other && resolveAuthorMeshId(work, other) ? other : null;
+  if (!other || !resolveAuthorMeshId(work, other)) return null;
+  // A store that cannot report the agent's budget proves no balance left: the step stays for a person.
+  if (store.agentBudget && store.agentBudget(other).remainingMs <= 0) return null;
+  return other;
 }
 
 /**
@@ -101,12 +109,14 @@ export function transferIsSafe(deps: Pick<BoundedStepDeps, "store" | "readTree">
   ).ok;
 }
 
-/** Cheap, local checks first: only a limit block with a work root and continuations left may cost remote calls. */
-export function mayContinue(store: BoundedStepStore, record: WorkRecord): boolean {
-  if (!LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") || !existsSync(record.root)) return false;
-  // A store that cannot report its events has no continuation on record: the allowance is unspent, as before.
-  const used = store.listEvents ? store.listEvents(record.workId).filter((event) => event.kind === "limit-continuation").length : 0;
-  return used < record.caps.maxContinuations;
+/**
+ * Cheap, local checks first: only a limit block with a work root may cost remote calls. A work carries no per-work
+ * continuation allowance any more (rfcclub/anima#776): the store re-arms it once per trusted limit stop, and the
+ * next session is then decided by the agent's budget. This is the condition the dispatcher's continuation branch
+ * reads, and the only one.
+ */
+export function mayContinue(record: WorkRecord): boolean {
+  return LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") && existsSync(record.root);
 }
 
 /** Which bounded step the lane may take for this blocked work on its own, or null when only a person can unblock it. */
@@ -121,11 +131,11 @@ export function boundedStep(deps: BoundedStepDeps, record: WorkRecord): BoundedS
   // A continuation is the dispatcher's *backlog* step: it is taken only while the lane has room for one more work
   // (`BACKLOG_IN_FLIGHT_LIMIT`). Reading the same capacity here keeps a candidate marked `lane` one the dispatcher
   // really continues, instead of one it defers while other works hold the slots (rfcclub/anima#801 review).
-  if (record.sessionsUsed > 0 && record.prNumber === null && mayContinue(deps.store, record) &&
+  if (record.sessionsUsed > 0 && record.prNumber === null && mayContinue(record) &&
       backlogHasCapacity(deps.store, (deps.now ?? Date.now)())) return "continuation";
   const { work } = deps;
   if (!work) return null;
-  const author = retryAuthor(record, work, priorRetries(deps.store, record.workId));
+  const author = retryAuthor(record, work, priorRetries(deps.store, record.workId), deps.store);
   if (!author) return null;
   // A block whose transfer the gateway already refused the allowed number of times waits for a person.
   const block = deps.store.listEvents ? blockNumber(deps.store.listEvents(record.workId)) : 0;

@@ -245,7 +245,10 @@ describe("dispatchApprovedIssues", () => {
   test("a configured parked label keeps an approved issue from starting", async () => {
     const enqueued: unknown[] = [];
     const config = { ...CONFIG, parkedLabel: "orca:hold" };
-    const gh = async () => JSON.stringify([issue(7, "body", ["orca:approved", "orca:hold"]), issue(8, "other", ["orca:approved"])]);
+    // The label re-read before the first enqueue is a plain `api` call; the list poll is the issue snapshot.
+    const gh = async (args: string[]) => args[0] === "api" && args[1] !== "graphql"
+      ? JSON.stringify((args[1] ?? "").endsWith("/8") ? ["orca:approved"] : ["orca:approved", "orca:hold"])
+      : JSON.stringify([issue(7, "body", ["orca:approved", "orca:hold"]), issue(8, "other", ["orca:approved"])]);
     const count = await dispatchApprovedIssues({
       config, work: WORK,
       store: { listWorks: () => [] },

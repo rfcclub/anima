@@ -30,10 +30,10 @@ beforeEach(() => {
 afterEach(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
 
 let nextIssue = 7;
-function blocked(reason = "no progress in 3 revise rounds", caps: { maxSessions?: number } = {}) {
+function blocked(reason = "no progress in 3 revise rounds") {
   const work = store.createWork({
     repo: "example/repo", issue: nextIssue++, approvedDigest: "d1d1d1d1d1d1",
-    config: loadWorkConfig({ author: "worker", ...(caps.maxSessions ? { caps: { maxSessions: caps.maxSessions } } : {}) }),
+    config: loadWorkConfig({ author: "worker" }),
   }).work;
   const reserved = store.reserveSession(work.workId, { jobId: "old", claimId: "claim-old" });
   if (!reserved.ok) throw new Error(reserved.reason);
@@ -60,8 +60,11 @@ describe("the no-progress retry decision", () => {
     expect(needsRetry({ ...blocked(), author: "vesta" }, once, 0)).toBeNull();
   });
 
-  test("a work whose session allowance is spent is not retried", () => {
-    expect(needsRetry(blocked("no progress in 3 revise rounds", { maxSessions: 1 }), workConfig, 0)).toBeNull();
+  test("a transfer whose new author has no budget left is not taken", () => {
+    // A work carries no session allowance any more (#776): the balance that can refuse the next session is the
+    // new author's agent budget, which is the same one the dispatcher's reservation spends.
+    const spent = { agentBudget: () => ({ agent: "vesta", grantedMs: 10, spentMs: 10, heldMs: 0, remainingMs: 0, exhausted: true }) } as never;
+    expect(needsRetry(blocked(), workConfig, 0, spent)).toBeNull();
   });
 
   test("only a no-progress block is retried automatically", () => {
@@ -214,8 +217,10 @@ describe("the retry dispatch is durable and independently keyed", () => {
     return { workId: work.workId, head, number };
   }
 
+  // The label re-read before the first enqueue is a plain `api` call; the issue snapshot is the GraphQL one.
   const ghFor = (numbers: number[]) => async (args: string[]) =>
     (args[0] === "issue" ? JSON.stringify(numbers.map((n) => ({ number: n, title: `issue ${n}`, body, createdAt: "2026-11-01T00:00:00Z", labels: [{ name: "orca:approved" }] })))
+      : args[0] === "api" && args[1] !== "graphql" ? JSON.stringify(["orca:approved"])
       : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body, labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
         closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } }));
 
@@ -269,6 +274,7 @@ describe("the retry dispatch is durable and independently keyed", () => {
     const gh = async (args: string[]) => (args[0] === "issue"
       ? JSON.stringify([{ number: store.getWork(workId)!.issue, title: "edited", body: edited, createdAt: "2026-11-01T00:00:00Z",
         labels: [{ name: "orca:approved" }] }])
+      : args[0] === "api" && args[1] !== "graphql" ? JSON.stringify(["orca:approved"])
       : JSON.stringify({ data: { repository: { issue: { state: "OPEN", body: edited, labels: { nodes: [{ name: "orca:approved" }], pageInfo: { hasNextPage: false } },
         closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } } } } } }));
     const enqueued: Array<Record<string, unknown>> = [];

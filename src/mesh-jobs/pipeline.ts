@@ -17,7 +17,7 @@ import { spawnGh, type GhRunner } from "./github";
 import type { ConsumerLog } from "./consumer";
 import type { MeshJobsPresence } from "./start";
 import type { MeshJobsWorkConfig } from "./config";
-import { DEFAULT_REVISE_STALL_MS, LIMIT_BLOCK_REASON, WorkStore, latestReviseProgressMs, type WorkRecord, type WorkState } from "../work/store";
+import { DEFAULT_REVISE_STALL_MS, LIMIT_BLOCK_REASON, WorkStore, sameApprovalDigest, type WorkRecord, type WorkState } from "../work/store";
 import { HIGH_PRIORITY, REVIEW_CR_PRIORITY, START_WORK_PRIORITY, hasHighPriority } from "../work/priority";
 import { ghWorkGitHub } from "../work/gh-adapter";
 import { notifyStandingReviewers, rereviewMessageId, rereviewNoticeKey, type RereviewNotify } from "../work/rereview";
@@ -30,15 +30,30 @@ import { meshRereviewNotify } from "../work/rereview-notify";
 import { acquireWorkLock } from "../work/supervisor";
 import { ASSIGNED_LABEL, DEFAULT_STALE_CLAIM_MS, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, parseClaimedAgent } from "../work/approval";
 import { createGhIssueClaimPort, type IssueClaimPort } from "../work/issue-claims";
+import { PARKED_LABEL } from "./labels";
+import { BACKLOG_IN_FLIGHT_LIMIT, continuedInFlight, hasContinuedAfterLimit, reviseWithinLimit } from "./slots";
+import { laneStatus } from "./lane-status";
+import { blockNumber } from "../work/block-raise";
+import type { TreeRead } from "../work/stops";
+import {
+  mayContinue, priorRetries, refusedRetries, resolveAuthorMeshId, retryAuthor, transferIsSafe, RETRY_REFUSED_EVENT,
+} from "./bounded-step";
 
 const DAY_MS = 24 * 3_600_000;
 /**
- * A blocked work is continued only while fewer continued works than this hold a slot (see holdsSlot). Only works that
- * already continued from a limit block count: new work keeps the lane busy all day, and counting it starved the backlog (#844).
+ * An approved issue that also carries this label is parked by the owner: no new work, no continuation, no
+ * re-dispatch. The constant lives in `labels.ts` so the status read and the dispatcher cannot disagree on it; it is
+ * re-exported here for the callers that already import it from this module (rfcclub/anima#801 review).
  */
-const BACKLOG_IN_FLIGHT_LIMIT = 2;
-/** An approved issue that also carries this label is parked by the owner: no new work, no continuation, no re-dispatch. */
-export const PARKED_LABEL = "orca:backlog";
+export { PARKED_LABEL };
+/**
+ * The author a "no progress" block should be retried with, or null when no bounded automatic retry is safe
+ * (rfcclub/anima#801). Re-exported from the shared decision so the status read and the dispatcher cannot disagree
+ * about which blocks are retry-eligible.
+ */
+export const needsRetry = retryAuthor;
+/** Re-exported for the callers that already import the transfer check from this module (rfcclub/anima#801). */
+export { transferIsSafe };
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const LABEL = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$/;
 const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
@@ -101,7 +116,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("pipeline config must be an object");
   const known = new Set([
-    "repos", "reviewRepos", "intervalMs", "issueLabel", "laneLabel", "intentLabel", "notBefore",
+    "repos", "reviewRepos", "intervalMs", "issueLabel", "laneLabel", "intentLabel", "parkedLabel", "notBefore",
     "maxPerPoll", "maxIntentPerPoll", "maxReviewPerPoll", "maxStartRedispatch", "staleClaimMs",
     "dispatchMode", "laneAssignee", "allowedAssigners",
   ]);
@@ -204,7 +219,7 @@ export function loadPipelineConfig(path: string): PipelineConfig | null {
   }
 
   return {
-    repos, reviewRepos, intervalMs, issueLabel, ...(laneLabel === undefined ? {} : { laneLabel }), intentLabel, notBefore,
+    repos, reviewRepos, intervalMs, issueLabel, ...(laneLabel === undefined ? {} : { laneLabel }), intentLabel, parkedLabel, notBefore,
     maxPerPoll, maxIntentPerPoll, maxReviewPerPoll, maxStartRedispatch,
     ...(staleClaimMs === undefined ? {} : { staleClaimMs }),
     ...(dispatchMode === undefined ? {} : { dispatchMode }),
@@ -310,7 +325,7 @@ function labelledFirst<T>(items: T[], labelsOf: (item: T) => Array<{ name?: stri
 export interface IssueDispatchDeps {
   config: PipelineConfig;
   work: MeshJobsWorkConfig;
-  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "getStop" | "listSessions" | "continueAfterLimit" | "requestNoProgressRetry" | "completeNoProgressRetry" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins" | "appendLaneEvent" | "listLaneEvents" | "latestLaneEvent">>;
+  store: Pick<WorkStore, "listWorks"> & Partial<Pick<WorkStore, "listEvents" | "appendEvent" | "setState" | "latestEndedSession" | "getStop" | "listSessions" | "continueAfterLimit" | "requestNoProgressRetry" | "completeNoProgressRetry" | "agentBudget" | "rereviewNoticeSent" | "recordRereviewNotice" | "rereviewNoticePending" | "markRereviewNoticeSent" | "rereviewNoticeLogins" | "appendLaneEvent" | "listLaneEvents" | "latestLaneEvent">>;
   /**
    * Read-only git in a work tree, used to verify a checkpoint before an automatic transfer (rfcclub/anima#801).
    * Absent means a transfer cannot be verified, so the work stays blocked for a person.
@@ -392,6 +407,8 @@ export async function recordLaneStatus(deps: IssueDispatchDeps): Promise<void> {
       ...(deps.store.latestEndedSession ? { latestEndedSession: (workId: string) => deps.store.latestEndedSession!(workId) } : {}),
       ...(deps.store.getStop ? { getStop: (sessionId: string) => deps.store.getStop!(sessionId) } : {}),
       ...(deps.store.listSessions ? { listSessions: (workId: string) => deps.store.listSessions!(workId) } : {}),
+      // The agent budget a retry is bounded by: the same balance the dispatcher's reservation spends.
+      ...(deps.store.agentBudget ? { agentBudget: (agent: string) => deps.store.agentBudget!(agent) } : {}),
     };
     await laneStatus({
       store, work: deps.work, repos: deps.config.repos, gh: deps.gh,
@@ -644,7 +661,7 @@ async function issueIsLaneEligible(
  */
 export async function issueStillNeedsWork(
   gh: GhRunner, repo: string, issue: number, digest: string, label: string, laneLabel?: string, ownClaimLabel?: string,
-  options?: { assigneeMode?: { laneAssignee: string } },
+  options?: { assigneeMode?: { laneAssignee: string }; parkedLabel?: string },
 ): Promise<boolean> {
   const [owner, name] = repo.split("/");
   const assigneeField = options?.assigneeMode ? " assignees(first:100){nodes{login} pageInfo{hasNextPage}}" : "";
@@ -675,40 +692,13 @@ export async function issueStillNeedsWork(
       (isBugInAssigneeMode || labelNames.includes(label)) &&
       assigneeOk &&
       (laneLabel === undefined || labelNames.includes(laneLabel)) &&
-      !labelNames.includes(PARKED_LABEL) &&
+      !labelNames.includes(options?.parkedLabel ?? PARKED_LABEL) &&
       !labelNames.includes(ASSIGNED_LABEL) &&
       !hasForeignClaimLabel(labelNames, ownAgent) &&
       Array.isArray(prs?.nodes) && prs.pageInfo?.hasNextPage === false && prs.nodes.every((entry) => entry.merged === false);
   } catch {
     return false;
   }
-}
-
-/** Whether a revising work has had job progress within `reviseStallMs` (rfcclub/anima#781). */
-function reviseWithinLimit(store: IssueDispatchDeps["store"], record: WorkRecord, now: number, limitMs: number): boolean {
-  if (record.state !== "revising") return true;
-  const events = store.listEvents ? store.listEvents(record.workId) : [];
-  const progress = latestReviseProgressMs(events, record.prHead);
-  const lastAt = progress ? progress.lastProgressAt : (Date.parse(record.updatedAt) || 0);
-  return now - lastAt < limitMs;
-}
-
-/**
- * Whether a work counts against the backlog limit: running always; revising only while progress is within
- * reviseStallMs; queued or checkpointed only while something touched it within a job's lifetime.
- */
-function holdsSlot(store: IssueDispatchDeps["store"], record: WorkRecord, now: number, reviseStallMs = DEFAULT_REVISE_STALL_MS): boolean {
-  if (record.state === "running") return true;
-  if (record.state === "revising") return reviseWithinLimit(store, record, now, reviseStallMs);
-  if (record.state !== "queued" && record.state !== "checkpointed") return false;
-  const last = Math.max(Date.parse(record.updatedAt) || 0,
-    ...(store.listEvents ? store.listEvents(record.workId).map((event) => Date.parse(event.at) || 0) : []));
-  return now - last < DAY_MS;
-}
-
-/** True once the work has been continued after an execution limit, so it belongs to the draining backlog. */
-function hasContinuedAfterLimit(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
-  return store.listEvents ? store.listEvents(record.workId).some((event) => event.kind === "limit-continuation") : false;
 }
 
 /**
@@ -735,15 +725,6 @@ function freeAuthorsForNewWork(
     ...(work.extraAuthors ?? []).map((extra) => ({ agent: extra.agent, meshId: extra.meshId })),
   ];
   return configured.filter((entry) => !busy.has(entry.agent));
-}
-
-/**
- * Cheap, local checks first: only a limit block with a work root may cost remote calls. A work carries no allowance
- * any more (rfcclub/anima#776): the store re-arms it once per trusted limit stop, and the next session is then
- * decided by the agent's budget.
- */
-function mayContinue(store: IssueDispatchDeps["store"], record: WorkRecord): boolean {
-  return LIMIT_BLOCK_REASON.test(record.blockedReason ?? "") && existsSync(record.root);
 }
 
 /** Recover an existing checkpoint without guessing about the original job or racing a local supervisor. */
@@ -787,7 +768,8 @@ async function recoverCheckpointedWork(
       const assigneeOpt = config.dispatchMode === "assignee" && config.laneAssignee
         ? { assigneeMode: { laneAssignee: config.laneAssignee } }
         : undefined;
-      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.laneLabel, claimLabelFor(record.author), assigneeOpt))) return false;
+      if (!(await issueStillNeedsWork(deps.gh, repo, issue, digest, config.issueLabel, config.laneLabel, claimLabelFor(record.author),
+        { ...(assigneeOpt?.assigneeMode ? { assigneeMode: assigneeOpt.assigneeMode } : {}), parkedLabel: config.parkedLabel ?? PARKED_LABEL }))) return false;
       if (!unchanged(fresh())) return false;
       const competing = store.listWorks().some((candidate) => candidate.workId !== record.workId &&
         candidate.repo.toLowerCase() === repo.toLowerCase() && candidate.issue === issue && ACTIVE_STATES.has(candidate.state));
@@ -879,7 +861,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
           && assignedOk
           && (isBug || labels.some((label) => label?.name === config.issueLabel))
           && (config.laneLabel === undefined || labels.some((label) => label?.name === config.laneLabel))
-          && !labels.some((label) => label?.name === PARKED_LABEL)
+          && !labels.some((label) => label?.name === (config.parkedLabel ?? PARKED_LABEL))
           && !labels.some((label) => label?.name === ASSIGNED_LABEL)
           && (config.notBefore === undefined
             || (typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= config.notBefore));
@@ -934,11 +916,10 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     }
     const matching = records.filter((record) => sameApprovalDigest(record.approvedDigest, digest));
     const latest = matching.at(-1);
-    if (latest?.state === "blocked" && latest.sessionsUsed > 0 && latest.prNumber === null && mayContinue(store, latest)) {
+    if (latest?.state === "blocked" && latest.sessionsUsed > 0 && latest.prNumber === null && mayContinue(latest)) {
       // Drain the blocked backlog slowly: a start job expires a day after it is queued, so flooding the queue
       // behind one author would only expire the jobs and block the works again.
-      const inFlight = store.listWorks().filter((record) =>
-        holdsSlot(store, record, now(), deps.reviseStallMs) && hasContinuedAfterLimit(store, record)).length;
+      const inFlight = continuedInFlight(store, now(), deps.reviseStallMs);
       if (inFlight >= BACKLOG_IN_FLIGHT_LIMIT) {
         log("info", "blocked work continuation deferred: other works are in flight", { repo, issue: issue.number, inFlight });
         continue;
@@ -952,7 +933,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     // The refused attempt is recorded with the same store, so it is required here: without the event the transfer
     // could not be bounded and would be enqueued on every poll (rfcclub/anima#801 review).
     if (latest && store.requestNoProgressRetry && store.completeNoProgressRetry && store.appendEvent) {
-      const retryAuthor = needsRetry(latest, work, priorRetries(store, latest.workId));
+      const retryAuthor = needsRetry(latest, work, priorRetries(store, latest.workId), store);
       const reason = latest.blockedReason ?? "";
       if (retryAuthor && transferIsSafe(deps, latest)) {
         const block = blockNumber(store.listEvents ? store.listEvents(latest.workId) : []);
@@ -1556,6 +1537,11 @@ export interface StartPipelineOptions {
   store?: WorkStore;
   /** Manages `claimed:<agent>` labels on approved issues (rfcclub/anima#833); defaults to the gh-backed port. */
   issueClaims?: IssueClaimPort;
+  /**
+   * Read-only git in a work tree, used to verify a checkpoint before an automatic no-progress transfer
+   * (rfcclub/anima#801). Absent means no transfer can be proven, so no automatic retry is taken.
+   */
+  readTree?: TreeRead;
   /** How long a revising work without progress holds reviseWaiting / a slot (default 2 hours). */
   reviseStallMs?: number;
   /** Overrides `config.staleClaimMs` for stale `claimed:<agent>` release (default 24h). */
@@ -1631,9 +1617,13 @@ export function startPipeline(options: StartPipelineOptions): (() => void) | nul
           ...(options.busyReviewers ? { busyReviewers: options.busyReviewers } : {}),
           ...(options.reviseStallMs !== undefined ? { reviseStallMs: options.reviseStallMs } : {}),
           ...(options.staleClaimMs !== undefined ? { staleClaimMs: options.staleClaimMs } : {}),
+          ...(options.readTree ? { readTree: options.readTree } : {}),
           ...(notify ? { notify } : {}),
         };
         await Promise.all(pipelineDispatchers(options.issueDispatch !== false).map((dispatch) => dispatch(deps)));
+        // One idle/candidate record per idle stretch (rfcclub/anima#801): the dispatch above already did what the
+        // lane may do, so this only records what it found.
+        await recordLaneStatus(deps);
         // Started, not awaited: the lane dispatch above is what a tick owes; the notice poll keeps its own cadence.
         void pollRereviews(deps);
       } catch (error) {

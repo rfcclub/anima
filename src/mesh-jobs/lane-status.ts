@@ -139,7 +139,7 @@ function toIssue(raw: unknown): { number: number; title: string; body: string | 
 
 export interface LaneStatusDeps {
   store: Pick<WorkStore, "listWorks" | "listEvents" | "appendLaneEvent" | "latestLaneEvent"> &
-    Partial<Pick<WorkStore, "latestEndedSession" | "getStop" | "listSessions">>;
+    Partial<Pick<WorkStore, "latestEndedSession" | "getStop" | "listSessions" | "agentBudget">>;
   repos: string[];
   gh: GhRunner;
   /**
@@ -274,6 +274,8 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     ...(store.latestEndedSession ? { latestEndedSession: (workId) => store.latestEndedSession!(workId) } : {}),
     ...(store.getStop ? { getStop: (sessionId) => store.getStop!(sessionId) } : {}),
     ...(store.listSessions ? { listSessions: (workId) => store.listSessions!(workId) } : {}),
+    // The balance the next session spends: a retry whose author has no budget left is not a step the lane takes.
+    ...(store.agentBudget ? { agentBudget: (agent) => store.agentBudget!(agent) } : {}),
   };
   const stepDeps = {
     store: boundedStore,

@@ -396,6 +396,25 @@ export const LEGACY_ALLOWANCE_BLOCK_REASON =
 /** A block written when consecutive revise rounds ended without a new pull request head (rfcclub/anima#712). */
 export const NO_PROGRESS_BLOCK_REASON = /^no progress in \d+ revise rounds$/;
 
+/** The block a stored retry event answers, or null when it carries none (rfcclub/anima#801). */
+export function retryBlockOf(detail: unknown): number | null {
+  const block = (detail as { block?: unknown } | null)?.block;
+  return typeof block === "number" && Number.isSafeInteger(block) ? block : null;
+}
+
+/**
+ * Whether a stored work is approved for the digest being dispatched. The dispatch digest is the 12 hex `issueDigest`;
+ * a stored digest may be longer or differ in case, so its 12-char prefix, compared without regard to case, is the one
+ * comparison every reader shares: the store, the lane read and the dispatcher (rfcclub/anima#801 review).
+ */
+export function sameApprovalDigest(stored: string, digest: string): boolean {
+  return stored.toLowerCase().slice(0, 12) === digest.toLowerCase().slice(0, 12);
+}
+
+function sameApproval(work: WorkRecord, digest: string): boolean {
+  return sameApprovalDigest(work.approvedDigest, digest);
+}
+
 /**
  * The block the reconciler writes when the revision it queued for a head can no longer run (rfcclub/anima#646).
  * A new head on the pull request is exactly what answers it: the revision it named is history, and the new head
