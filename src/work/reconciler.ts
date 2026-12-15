@@ -1130,8 +1130,12 @@ export class Reconciler {
       const payload = entry.payload as { head?: unknown } | null;
       if (typeof payload?.head !== "string" || !payload.head) throw new Error("a previous revision has no outbox head binding");
     }
+    // A retired row is an operation the loop closed without sending because the head it named moved on
+    // (rfcclub/anima#646): it has no Mesh job to bind, so it neither proves nor blocks this re-arm. Anything else that
+    // is not `done` may have been sent, so its binding is ambiguous and the re-arm is refused.
     const rows = revisions.filter((entry) => {
       const payload = entry.payload as { head: string };
+      if (entry.status === "superseded") return false;
       return entry.key === normalKey || payload.head.toLowerCase() === head.toLowerCase();
     });
     if (rows.some((entry) => entry.status !== "done") || rows.length > ids.length ||
