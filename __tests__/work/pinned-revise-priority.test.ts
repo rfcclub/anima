@@ -6,46 +6,8 @@ import { loadWorkConfig } from "../../src/work/config";
 import { HIGH_PRIORITY, HIGH_PRIORITY_LABEL } from "../../src/work/priority";
 import { REVISE_PRIORITY, Reconciler, type MeshEnqueuer, type WorkGitHub } from "../../src/work/reconciler";
 import { WorkStore } from "../../src/work/store";
+import { PriorityQueue } from "../helpers/priority-queue";
 import { buildStartWorkJob, issueDigest } from "../../src/mesh-jobs/pipeline";
-
-interface QueuedJob {
-  id: string;
-  type: string;
-  priority: number;
-  createdAt: number;
-  eligible: string[];
-  target: { repo: string; kind: string; number: number; headSha?: string };
-}
-
-/** Priority-ordered queue matching colony-mesh JobStore: ORDER BY priority DESC, created_at ASC, insertion order. */
-class PriorityQueue {
-  readonly jobs: QueuedJob[] = [];
-  private readonly claimed = new Set<string>();
-
-  enqueue(input: Record<string, unknown>, createdAt: number): QueuedJob {
-    const job: QueuedJob = {
-      id: `job-${this.jobs.length + 1}`,
-      type: String(input.type),
-      priority: typeof input.priority === "number" ? input.priority : 0,
-      createdAt,
-      eligible: Array.isArray(input.eligible) ? (input.eligible as string[]) : [],
-      target: input.target as QueuedJob["target"],
-    };
-    this.jobs.push(job);
-    return job;
-  }
-
-  claim(workerMeshId: string): QueuedJob | null {
-    const w = workerMeshId.toLowerCase();
-    const candidates = this.jobs
-      .map((job, idx) => ({ job, idx }))
-      .filter(({ job }) => !this.claimed.has(job.id) && job.eligible.some((id) => id.toLowerCase() === w))
-      .sort((a, b) => (b.job.priority - a.job.priority) || (a.job.createdAt - b.job.createdAt) || (a.idx - b.idx));
-    const winner = candidates[0]?.job ?? null;
-    if (winner) this.claimed.add(winner.id);
-    return winner;
-  }
-}
 
 describe("pinned revise priority above HIGH_PRIORITY backlog", () => {
   let dir: string;
