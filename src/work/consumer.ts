@@ -501,15 +501,9 @@ export function createWorkHandler(deps: WorkHandlerDeps): WorkJobHandler {
           let feedback: Awaited<ReturnType<NonNullable<typeof deps.validateRevision>>> | undefined;
           try {
             feedback = await deps.validateRevision?.(current);
-          } catch (error) {
-            const text = errorText(error);
-            if (!isTransientRemoteError(text)) {
-              log("error", "revision feedback check failed; reporting the claim failed", { workId: work.workId, error: text.slice(0, 200) });
-              return failed;
-            }
-            return releaseAfterRemoteFailure(work.workId, "revision feedback check", error);
+          } finally {
+            remoteReadSucceeded(work.workId, "revision feedback check");
           }
-          remoteReadSucceeded(work.workId, "revision feedback check");
           if (feedback && !feedback.ok) {
             log("info", "revision refused: review feedback changed", { workId: work.workId, reason: feedback.reason });
             return failed;
