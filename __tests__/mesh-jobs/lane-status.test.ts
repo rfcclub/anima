@@ -486,6 +486,56 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     expect(busy.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
   });
 
+  test("an unattempted approval is offered to the lane only when every dispatch gate lets it start", async () => {
+    // The dispatcher drops an `orca:assigned` issue, an issue carrying a `claimed:<agent>` label, one created before
+    // `notBefore`, and every start when no configured author is free. A `lane` offer must not survive any of those
+    // gates, or the read promises a start the dispatch never makes (rfcclub/anima#801 review).
+    const pool = { author: "worker", authorMeshId: "worker@mesh" } as unknown as MeshJobsWorkConfig;
+    const { gh } = github([
+      issue(11, "body 11", ["orca:approved", "claimed:aria"]),
+      issue(12, "body 12", ["orca:approved", "orca:assigned"]),
+      issue(13, "body 13", ["orca:approved"], "2020-01-01T00:00:00Z"),
+      issue(14, "body 14", ["orca:approved"]),
+    ], []);
+    const status = await laneStatus({
+      store, repos: ["rfcclub/anima"], gh, work: pool,
+      notBefore: Date.parse("2026-01-01T00:00:00Z"),
+    });
+    // Oldest first: #13 (2020) precedes the 2026 issues. Each gated issue is the owner's; only #14 is the lane's.
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.action]))
+      .toEqual([[13, "owner"], [11, "owner"], [12, "owner"], [14, "lane"]]);
+
+    // Assignee mode needs a remote verification this read does not make: the start is the owner's to confirm.
+    const assignedMode = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool, dispatchMode: "assignee" });
+    expect(assignedMode.candidates.map((candidate) => candidate.action).every((action) => action === "owner")).toBe(true);
+
+    // Every configured author busy with a pull request: the dispatcher defers, so the read offers the owner's action.
+    const busy = store.createWork({ repo: "rfcclub/anima", issue: 90, approvedDigest: issueDigest12("busy"),
+      config: loadWorkConfig({ author: "worker" }) }).work;
+    store.recordPullRequest(busy.workId, { number: 90, head: "a".repeat(40), url: "https://example.test/pull/90" });
+    store.setState(busy.workId, "running");
+    const deferred = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+    expect(deferred.candidates.find((candidate) => candidate.issue === 14)!.action).toBe("owner");
+  });
+
+  test("the slot count uses the dispatcher's reviseStallMs, not the default", async () => {
+    // A revising work whose last progress is older than `work.reviseStallMs` is idle by the dispatcher's own clock, so
+    // the read must count the same way or it reports a busy lane the dispatch sees as idle (rfcclub/anima#801 review).
+    const work = store.createWork({ repo: "rfcclub/anima", issue: 91, approvedDigest: issueDigest12("revising"),
+      config: loadWorkConfig({ author: "worker" }) }).work;
+    store.recordPullRequest(work.workId, { number: 91, head: "b".repeat(40), url: "https://example.test/pull/91" });
+    store.setState(work.workId, "revising");
+    store.appendEvent(work.workId, "revise-dispatched", { head: "b".repeat(40) });
+    const { gh } = github([], []);
+    const now = () => Date.parse(work.updatedAt) + 30 * 60_000;
+    // Ten minutes: the revision stalled, so no slot is held.
+    const short = await laneStatus({ store, repos: ["rfcclub/anima"], gh, now, reviseStallMs: 10 * 60_000 });
+    expect(short.slots).toBe(0);
+    // The two-hour default still counts it.
+    const long = await laneStatus({ store, repos: ["rfcclub/anima"], gh, now });
+    expect(long.slots).toBe(1);
+  });
+
   test("a read given no author pool cannot prove a retry and offers only the owner's action", async () => {
     stalled("no progress in 3 revise rounds", 7);
     const { gh } = github([issue(7, "body", ["orca:approved"])], []);

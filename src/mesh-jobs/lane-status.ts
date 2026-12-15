@@ -19,9 +19,9 @@ import type { GhRunner } from "./github";
 import type { MeshJobsWorkConfig } from "./config";
 import { PARKED_LABEL } from "./labels";
 import { boundedStep, type BoundedStepStore } from "./bounded-step";
-import { slotsInUse } from "./slots";
+import { freeAuthorsForNewWork, slotsInUse } from "./slots";
 import { blockRaiseStatus, blockReasonClass, currentBlockRaiseKey, type BlockReasonClass } from "../work/block-raise";
-import { issueDigest12 } from "../work/approval";
+import { ASSIGNED_LABEL, findClaimedLabels, issueDigest12 } from "../work/approval";
 import { sameApprovalDigest, type WorkStore } from "../work/store";
 import type { TreeRead } from "../work/stops";
 
@@ -155,6 +155,19 @@ export interface LaneStatusDeps {
   intentLabel?: string;
   /** An issue carrying this label is parked by the owner: never a candidate; defaults to the shared `PARKED_LABEL`. */
   parkedLabel?: string;
+  /**
+   * How long a revising work without progress holds a slot and an author (default 2 hours). The dispatcher counts with
+   * `work.reviseStallMs`; the read must use the same bound, or it reports a busy lane the dispatcher sees as idle
+   * (rfcclub/anima#801 review).
+   */
+  reviseStallMs?: number;
+  /** The dispatcher's cutoff: an issue created before it is not started, so it is not offered as a lane start either. */
+  notBefore?: number;
+  /**
+   * The dispatcher's start mode. In `assignee` mode a start needs a remote verification of the assigning actor, which
+   * this read does not make, so an unattempted issue is offered to the owner rather than promised to the lane.
+   */
+  dispatchMode?: "label" | "assignee";
   now?: () => number;
 }
 
@@ -204,7 +217,8 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   const parkedLabel = deps.parkedLabel ?? PARKED_LABEL;
 
   const works = store.listWorks();
-  const slots = slotsInUse({ listWorks: () => works, listEvents: (workId) => store.listEvents(workId) }, now());
+  const reviseStallMs = deps.reviseStallMs;
+  const slots = slotsInUse({ listWorks: () => works, listEvents: (workId) => store.listEvents(workId) }, now(), reviseStallMs);
   const blocked = blockedWorks(store);
 
   const approved: Array<{ repo: string; issue: NonNullable<ReturnType<typeof toIssue>> }> = [];
@@ -282,6 +296,7 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     ...(deps.work ? { work: deps.work } : {}),
     ...(deps.readTree ? { readTree: deps.readTree } : {}),
     ...(deps.maxStartRedispatch === undefined ? {} : { maxStartRedispatch: deps.maxStartRedispatch }),
+    ...(reviseStallMs === undefined ? {} : { reviseStallMs }),
     now,
   };
   const blockedByIssue = new Map<string, { work: BlockedLaneWork; action: CandidateAction }>();
@@ -293,6 +308,28 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     const action: CandidateAction = record && boundedStep(stepDeps, record) ? "lane" : "owner";
     blockedByIssue.set(`${work.repo.toLowerCase()}#${work.issue}#${work.approvedDigest.toLowerCase().slice(0, 12)}`, { work, action });
   }
+  /**
+   * Whether the dispatcher starts this unattempted approval on its own. A `lane` offer must survive every gate the
+   * dispatcher applies before it enqueues a start job, or the read promises a start that never happens: an
+   * `orca:assigned` issue, one carrying any `claimed:<agent>` label, one created before `notBefore`, or a pool with
+   * no free author is the owner's to decide. `assignee` mode additionally needs a remote verification of the assigning
+   * actor, which this read does not make, so those starts are offered to the owner too (rfcclub/anima#801 review).
+   */
+  const startAction = (repo: string, issue: NonNullable<ReturnType<typeof toIssue>>): CandidateAction => {
+    if (deps.dispatchMode === "assignee") return "owner";
+    if (issue.labels.includes(ASSIGNED_LABEL)) return "owner";
+    if (findClaimedLabels(issue.labels).length > 0) return "owner";
+    const notBefore = deps.notBefore;
+    if (notBefore !== undefined && !(typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= notBefore)) {
+      return "owner";
+    }
+    // No configured author pool, or every author busy with a pull request: the dispatcher defers the start.
+    if (!deps.work || freeAuthorsForNewWork(
+      { listWorks: () => works, listEvents: (workId) => store.listEvents(workId) }, deps.work, now(), reviseStallMs,
+    ).length === 0) return "owner";
+    return "lane";
+  };
+
   const approvedCandidates: LaneCandidate[] = [];
   for (const { repo, issue } of approved) {
     const key = `${repo.toLowerCase()}#${issue.number}#${issueDigest12(issue.body ?? "")}`;
@@ -303,7 +340,7 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
       blockedByIssue.delete(key);
     } else if (!hasWork(repo, issue)) {
       approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt,
-        reason: "unattempted", action: "lane" });
+        reason: "unattempted", action: startAction(repo, issue) });
     }
   }
   // Approved candidates are offered oldest first too, whatever order the poll returned them in, so the whole list is

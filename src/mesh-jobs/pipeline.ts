@@ -31,7 +31,7 @@ import { acquireWorkLock } from "../work/supervisor";
 import { ASSIGNED_LABEL, DEFAULT_STALE_CLAIM_MS, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, parseClaimedAgent } from "../work/approval";
 import { createGhIssueClaimPort, type IssueClaimPort } from "../work/issue-claims";
 import { PARKED_LABEL } from "./labels";
-import { BACKLOG_IN_FLIGHT_LIMIT, continuedInFlight, hasContinuedAfterLimit, reviseWithinLimit } from "./slots";
+import { BACKLOG_IN_FLIGHT_LIMIT, continuedInFlight, freeAuthorsForNewWork, hasContinuedAfterLimit } from "./slots";
 import { laneStatus } from "./lane-status";
 import { blockNumber } from "../work/block-raise";
 import type { TreeRead } from "../work/stops";
@@ -420,6 +420,11 @@ export async function recordLaneStatus(deps: IssueDispatchDeps): Promise<void> {
       store, work: deps.work, repos: deps.config.repos, gh: deps.gh,
       issueLabel: deps.config.issueLabel, intentLabel: deps.config.intentLabel,
       parkedLabel: deps.config.parkedLabel ?? PARKED_LABEL,
+      // The dispatcher's own bounds, so the read never promises a start or a slot count the dispatch would refuse
+      // (rfcclub/anima#801 review).
+      ...(deps.reviseStallMs === undefined ? {} : { reviseStallMs: deps.reviseStallMs }),
+      ...(deps.config.notBefore === undefined ? {} : { notBefore: deps.config.notBefore }),
+      ...(deps.config.dispatchMode === undefined ? {} : { dispatchMode: deps.config.dispatchMode }),
       // The bounded-step decision the dispatcher takes is the one the read advertises: the same author pool, tree
       // reader and refusal bound (rfcclub/anima#801 review).
       ...(deps.readTree ? { readTree: deps.readTree } : {}),
@@ -705,32 +710,6 @@ export async function issueStillNeedsWork(
   } catch {
     return false;
   }
-}
-
-/**
- * Configured authors that currently have no open PR waiting for or running a revision (rfcclub/anima#712, #716, #781).
- * Reserving a revision changes the work to running, so that author keeps priority while the session executes,
- * while other idle authors in the pool remain eligible for newly approved issues.
- * A revising work whose last progress event is past reviseStallMs does not hold the author busy.
- */
-function freeAuthorsForNewWork(
-  store: IssueDispatchDeps["store"],
-  work: MeshJobsWorkConfig,
-  now: number,
-  reviseStallMs = DEFAULT_REVISE_STALL_MS,
-): Array<{ agent: string; meshId: string }> {
-  const busy = new Set(
-    store.listWorks()
-      .filter((record) =>
-        record.prNumber !== null &&
-        (record.state === "running" || (record.state === "revising" && reviseWithinLimit(store, record, now, reviseStallMs))))
-      .map((record) => record.author),
-  );
-  const configured = [
-    { agent: work.author, meshId: work.authorMeshId },
-    ...(work.extraAuthors ?? []).map((extra) => ({ agent: extra.agent, meshId: extra.meshId })),
-  ];
-  return configured.filter((entry) => !busy.has(entry.agent));
 }
 
 /** Recover an existing checkpoint without guessing about the original job or racing a local supervisor. */

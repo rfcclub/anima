@@ -32,6 +32,12 @@ export interface BoundedStepDeps {
   maxStartRedispatch?: number;
   /** The instant the slot count is taken at; the same clock the dispatcher polls with (default now). */
   now?: () => number;
+  /**
+   * How long a revising work without progress holds a slot (default 2 hours). The dispatcher counts its backlog with
+   * `work.reviseStallMs`; reading the same bound here keeps a continuation marked `lane` one the dispatcher takes
+   * (rfcclub/anima#801 review).
+   */
+  reviseStallMs?: number;
 }
 
 /** The mesh ID of the author a work is pinned to, or null if it cannot be resolved (rfcclub/anima#716). */
@@ -135,7 +141,7 @@ export function boundedStep(deps: BoundedStepDeps, record: WorkRecord): BoundedS
   // (`BACKLOG_IN_FLIGHT_LIMIT`). Reading the same capacity here keeps a candidate marked `lane` one the dispatcher
   // really continues, instead of one it defers while other works hold the slots (rfcclub/anima#801 review).
   if (record.sessionsUsed > 0 && record.prNumber === null && mayContinue(record) &&
-      backlogHasCapacity(deps.store, (deps.now ?? Date.now)())) return "continuation";
+      backlogHasCapacity(deps.store, (deps.now ?? Date.now)(), deps.reviseStallMs)) return "continuation";
   const { work } = deps;
   if (!work) return null;
   const author = retryAuthor(record, work, priorRetries(deps.store, record.workId), deps.store);

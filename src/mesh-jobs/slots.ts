@@ -6,6 +6,7 @@
  * continues (rfcclub/anima#801 review). Both read the slot predicate here rather than keeping their own copy.
  */
 
+import type { MeshJobsWorkConfig } from "./config";
 import { DEFAULT_REVISE_STALL_MS, latestReviseProgressMs, type WorkEvent, type WorkRecord, type WorkStore } from "../work/store";
 
 const DAY_MS = 24 * 3_600_000;
@@ -90,4 +91,33 @@ export function backlogHasCapacity(
 ): boolean {
   if (!store.listWorks) return false;
   return continuedInFlight(store, now, reviseStallMs) < BACKLOG_IN_FLIGHT_LIMIT;
+}
+
+/**
+ * Configured authors that currently have no open PR waiting for or running a revision (rfcclub/anima#712, #716, #781).
+ * Reserving a revision changes the work to running, so that author keeps priority while the session executes,
+ * while other idle authors in the pool remain eligible for newly approved issues.
+ * A revising work whose last progress event is past reviseStallMs does not hold the author busy.
+ *
+ * The dispatcher and the status read both call this, with the same `reviseStallMs`, so a candidate the read offers as
+ * a start the lane will make is one the dispatcher's own author check lets through (rfcclub/anima#801 review).
+ */
+export function freeAuthorsForNewWork(
+  store: Partial<Pick<WorkStore, "listWorks" | "listEvents">>,
+  work: MeshJobsWorkConfig,
+  now: number,
+  reviseStallMs = DEFAULT_REVISE_STALL_MS,
+): Array<{ agent: string; meshId: string }> {
+  const busy = new Set(
+    (store.listWorks ? store.listWorks() : [])
+      .filter((record) =>
+        record.prNumber !== null &&
+        (record.state === "running" || (record.state === "revising" && reviseWithinLimit(store, record, now, reviseStallMs))))
+      .map((record) => record.author),
+  );
+  const configured = [
+    { agent: work.author, meshId: work.authorMeshId },
+    ...(work.extraAuthors ?? []).map((extra) => ({ agent: extra.agent, meshId: extra.meshId })),
+  ];
+  return configured.filter((entry) => !busy.has(entry.agent));
 }
