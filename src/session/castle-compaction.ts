@@ -264,13 +264,13 @@ export async function waitForCastleCompactions(): Promise<void> {
 }
 
 /**
- * The castle talk paths' entry point, for the agent that speaks this turn. Synchronous: when a trigger fires it
- * starts the compaction in the background (at most one per session) and this turn sends history trimmed to
- * COMPACTING_TURN_BUDGET; otherwise the turn sends the stored summary and up to CASTLE_PRIOR_HISTORY_BUDGET.
- * The caller reads the session's turns right after this call, with no await in between, so the summary and
- * the turns it reads come from the same published state.
+ * Start a compaction for this turn when a trigger fires (at most one per session), returning the stored summary and
+ * the prior-history budget for the turn: COMPACTING_TURN_BUDGET while a compaction runs, CASTLE_PRIOR_HISTORY_BUDGET
+ * otherwise. The caller reads the session's turns right after this call, with no await in between, so the summary
+ * and the turns it reads come from the same published state. A turn that must run on the published summary uses
+ * `compactBeforeTurn`, which waits for the compaction this call started.
  */
-export function startCastleCompaction(input: {
+export interface StartCastleCompactionInput {
   store: SessionStore;
   sessionId: string;
   agent: string;
@@ -287,7 +287,9 @@ export function startCastleCompaction(input: {
   priorHistoryBudget?: number;
   /** The talk path's pre-turn estimate, so the size trigger can ask about the predicted post-turn size. */
   preTurnTokens?: number;
-}): { summary?: string; budget: number; pending?: Promise<CompactionResult> } {
+}
+
+export function startCastleCompaction(input: StartCastleCompactionInput): { summary?: string; budget: number; pending?: Promise<CompactionResult> } {
   // While a compaction runs this turn sends only the recent tail; a caller with a tighter budget keeps its own.
   const compactingBudget = input.priorHistoryBudget === undefined
     ? COMPACTING_TURN_BUDGET
@@ -322,6 +324,27 @@ export function startCastleCompaction(input: {
     },
   ));
   return { summary, budget: compactingBudget, pending };
+}
+
+/**
+ * The talk paths' entry point for a turn that must run on the published summary: like `startCastleCompaction`, but
+ * when a compaction starts this waits for it to settle (compacted, failed, skipped or stale) and then re-reads the
+ * stored summary, so the triggering provider call runs on the post-compaction state and exactly one compaction runs
+ * before it (rfcclub/anima#689). A turn that may run on the pre-compaction summary keeps using
+ * `startCastleCompaction` directly.
+ */
+export async function compactBeforeTurn(input: StartCastleCompactionInput): Promise<{ summary?: string; budget: number }> {
+  const started = startCastleCompaction(input);
+  if (!started.pending) return { summary: started.summary, budget: started.budget };
+  const result = await started.pending;
+  // A published summary means the stored turns are now just the kept tail; after a failure or a skip the turn stays
+  // on the bounded budget `startCastleCompaction` chose, so its prompt cannot grow past T.
+  return {
+    summary: input.store.getSummary(input.sessionId)?.summary,
+    budget: result.status === "compacted"
+      ? input.priorHistoryBudget ?? CASTLE_PRIOR_HISTORY_BUDGET
+      : started.budget,
+  };
 }
 
 /**

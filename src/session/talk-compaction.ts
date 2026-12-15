@@ -27,7 +27,7 @@ export function talkCompactThreshold(input: { contextWindow?: number; override?:
   return Math.floor(0.5 * Math.min(window, TALK_WINDOW_CAP));
 }
 
-/** Pinned summary + live history. System content is added by the caller's own estimate when it known. */
+/** Pinned summary + live history + system content, in estimated tokens (`systemTokens` when the caller knows it). */
 export function estimatePreTurnTokens(input: { summary?: string; turns: TurnRecord[]; systemTokens?: number }): number {
   return estimateTokens(input.summary ?? "")
     + input.turns.reduce((sum, turn) => sum + estimateTokens(turn.content), 0)

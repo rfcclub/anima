@@ -112,17 +112,22 @@ describe("castle auto-compact", () => {
     return res.text();
   }
 
-  test("AC-1/AC-2 an idle session starts compacting in the background; that turn does not wait and sends its trimmed history", async () => {
+  test("AC-1/AC-2 an idle session compacts once before the provider call, and that turn runs on the stored summary", async () => {
     room("jade");
     const sessionId = seed("jade", 20, COMPACT_IDLE_MS + 60_000);
     const calls: Recorded[] = [];
     await talk("jade", "hello again", new Map([["jade", recordingProvider(calls)]]));
 
-    expect(calls.map((c) => c.agent).sort()).toEqual(["compactor", "jade"]);
+    // Exactly one compaction ran, and it ran before the provider call (rfcclub/anima#689).
+    expect(calls.map((c) => c.agent)).toEqual(["compactor", "jade"]);
     const sent = calls.find((c) => c.agent === "jade")!.messages;
-    expect(contents(sent.slice(0, -1))).toEqual(Array.from({ length: 20 }, (_, i) => `m${i}`));
+    expect(sent.slice(0, 2)).toEqual([
+      { role: "user", content: `${SUMMARY_MARKER}\nSUMMARY OF EARLIER TURNS` },
+      { role: "assistant", content: SUMMARY_ACK },
+    ]);
+    // The summary is followed by the kept tail, and the new message is last.
+    expect(contents(sent.slice(2, 12))).toEqual(Array.from({ length: 10 }, (_, i) => `m${i + 10}`));
     expect(String(sent.at(-1)!.content)).toContain("hello again");
-    await waitForCastleCompactions();
     expect(store.getSummary(sessionId)?.summary).toBe("SUMMARY OF EARLIER TURNS");
     // The ten summarized turns are hidden; the kept tail and this turn's exchange remain.
     expect(store.getTurns(sessionId)).toHaveLength(12);
@@ -234,7 +239,7 @@ describe("castle auto-compact", () => {
     expect(promptTokens(calls.find((c) => c.agent !== "compactor")!)).toBeLessThan(20_000);
   }, 20_000);
 
-  test("the single-talk endpoint sends a bounded prompt while its compaction is still in flight", async () => {
+  test("the triggering turn waits for its compaction: the provider is not called until the summary is stored", async () => {
     const { calls } = seedLong("jade");
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -243,10 +248,29 @@ describe("castle auto-compact", () => {
       if (req.agent === "compactor") await gate;
       return { message: { role: "assistant", content: "SUMMARY OF EARLIER TURNS" }, usage: { input_tokens: 1, output_tokens: 1 } };
     } } as unknown as Provider;
-    await talk("jade", "hello", new Map([["jade", hanging]]));
-    expect(promptTokens(calls.find((c) => c.agent !== "compactor")!)).toBeLessThan(20_000);
+    const pending = talk("jade", "hello", new Map([["jade", hanging]]));
+    // The compactor is still running, so the triggering turn has not reached the provider yet.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls.map((c) => c.agent)).toEqual(["compactor"]);
     release();
-    await waitForCastleCompactions();
+    await pending;
+    // The provider call that followed carried the summary the compaction stored, and stayed within T.
+    const turn = calls.find((c) => c.agent !== "compactor")!;
+    expect(String(turn.messages[0]!.content)).toContain("SUMMARY OF EARLIER TURNS");
+    expect(promptTokens(turn)).toBeLessThan(20_000);
+  }, 20_000);
+
+  test("a system prompt large enough to cross T on its own triggers the compaction (pre-turn counts system content)", async () => {
+    // 14 turns of 1,000 tokens plus a 10,000-token system prompt: 24,000 pre-turn. Without the system estimate the
+    // trigger would see 14,000 (and a predicted 15,001) under T = 20,000 and never compact (rfcclub/anima#689).
+    const { calls } = seedLong("jade");
+    writeFileSync(join(roomsDir, "jade", "SOUL.md"), "# jade soul\n" + "x".repeat(40_000));
+    const sessionId = store.createSession("jade", "ui");
+    store.ensureMainBranch(sessionId.id);
+    for (let i = 0; i < 14; i++) store.appendTurn(sessionId.id, i % 2 === 0 ? "user" : "assistant", `s${i}:` + "y".repeat(4000));
+    await talk("jade", "hello", new Map([["jade", recordingProvider(calls)]]));
+    expect(calls.map((c) => c.agent)).toEqual(["compactor", "jade"]);
+    expect(store.getSummary(sessionId.id)?.summary).toBe("SUMMARY OF EARLIER TURNS");
   }, 20_000);
 
   test("agentStream sends a bounded prompt even when the compactor fails", async () => {

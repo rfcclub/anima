@@ -338,6 +338,9 @@ test("startCastleCompaction runs a triggered compaction in the background, once 
   expect(startCastleCompaction({ ...input, sessionId: quiet, now: Date.now() })).toEqual({ summary: undefined, budget: CASTLE_PRIOR_HISTORY_BUDGET });
   const branching = session(20, 10, COMPACT_IDLE_MS + 60_000);
   expect(startCastleCompaction({ ...input, sessionId: branching, branching: true })).toEqual({ budget: COMPACTING_TURN_BUDGET });
+  // A branching room's turn is never compacted, but its budget still honours a tighter T (rfcclub/anima#689): a
+  // small-window room (T below COMPACTING_TURN_BUDGET) gets its own T, not the fixed 30,000.
+  expect(startCastleCompaction({ ...input, sessionId: branching, branching: true, priorHistoryBudget: 8_000 })).toEqual({ budget: 8_000 });
   expect(calls).toBe(1);
 });
 
