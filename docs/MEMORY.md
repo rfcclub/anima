@@ -160,22 +160,33 @@ Current, already-implemented guarantees (all covered by
 - A retried event returns the existing record; a changed source version is a new
   record; a reused idempotency key with different content is kept as a second
   event under a derived record key and gets its own backend document id.
-- Hindsight imports are stored with `origin = "hindsight-import"` and get no
-  delivery work, so an import cannot echo back out.
+- `origin` is an explicit envelope field (`native` | `hindsight-import`) that the
+  importer decides, never inferred from a source name. Native records get
+  delivery work; imports get none, so an import cannot echo back out. Native
+  records whose source kind merely starts with `hindsight` are not swallowed, and
+  true imports with another name are not re-exported.
 - Delivery has `pending` / `delivered` / `failed` states, retries reuse the same
   stable document id, and the backend id and version are recorded. An
   acknowledgement for an unknown outbox id throws instead of silently updating
   no rows.
-- `supersede()` is explicit and replay-safe: the write decides whether a replay
-  has already applied, so two connections racing one supersession produce one
-  audit row. The audit row carries both parents and no subject, so it never
-  surfaces as current advice.
+- `supersede()` is explicit, validated and replay-safe: it refuses self
+  supersession, cross-identity or cross-subject replacement, and a second
+  supersession of an already-superseded record. The write decides whether a
+  replay has already applied; a row merely sitting at the audit key is not taken
+  as proof a decision ran. The audit row has its own `supersession` kind with
+  `derived` epistemic status, so bookkeeping is never counted as verified
+  evidence, and it inherits the narrower of the two visibilities so it can never
+  publish a `self` record's key to a wider audience. It carries both parents and
+  no subject, so it never surfaces as current advice.
 - `currentForSubject()` excludes superseded and expired records;
   `history()` still returns them for authorized historical queries, and
   `conflicts()` reports unresolved disagreement instead of picking a winner.
 - Every read names an identity and a visibility allowlist; there is no
   read-everything mode, and an explicit empty allowlist returns nothing rather
-  than widening to every visibility.
+  than widening to every visibility. That includes the single-record lookups
+  (`recordByKey()`, `delivery()`). `self` and `trusted` stay inside the owning
+  identity (no `trusted` admission list exists yet); `shared` is readable by any
+  identity whose allowlist grants `shared`.
 - `visibility` and `scope` are disjoint vocabularies. A visibility (`self`,
   `trusted`, `shared`) says who may read a record; a memory scope (`private`,
   `heartwood`, ...) says what the record is. Nothing is named `"private"` in
