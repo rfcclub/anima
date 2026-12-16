@@ -124,8 +124,12 @@ export interface ReviewLoadStore {
    */
   reserveReviewClaim(input: {
     claimId: string; reviewerMeshId: string; repo: string; number: number; head: string;
+    /** The queue's own lease expiry for this claim, in epoch ms: the evidence its unposted row lives on. */
+    leaseExpiresAt?: number;
     admit: (counts: ReviewClaimCounts) => boolean;
   }): ReviewClaimReservation;
+  /** Fresh lease evidence from the queue: an unposted claim is expired only once this stops being renewed. */
+  renewReviewClaim(input: { claimId: string; leaseExpiresAt: number }): void;
   /** The review was posted: the pull request stays counted until it closes or merges. */
   completeReviewClaim(claimId: string): void;
   /** The claim ended without a review (released, lost, failed): it never counted and is removed. */
@@ -143,7 +147,13 @@ export interface ReviewLoadGuard {
    * Reserves this claim atomically. Null when the worker may run the review and the claim is recorded (or when the
    * worker is outside the pool, which is never counted); otherwise the limit that refused it, and nothing was written.
    */
-  reserve(input: { agent: string; claimId: string; job: ReviewLoadJob }): ReviewClaimRefusal | null;
+  reserve(input: {
+    agent: string; claimId: string; job: ReviewLoadJob;
+    /** The queue's lease expiry for the claim; absent means no liveness evidence, so the age fallback applies. */
+    leaseExpiresAt?: number;
+  }): ReviewClaimRefusal | null;
+  /** A confirmed heartbeat: the claim's live lease, so its unposted row is not expired while the worker runs. */
+  renew(input: { claimId: string; leaseExpiresAt: number }): void;
   /** The review was posted: the pull request stays held until it closes or merges. */
   complete(input: { claimId: string }): void;
   /** The claim ended without a review: free the slot at once. */
@@ -176,7 +186,7 @@ export function reviewLoadGuard(input: {
   /** The pool Mesh ID for a worker, or null when the worker is outside the pool. */
   const poolMeshId = (agent: string): string | null => configured.get(agent.toLowerCase()) ?? null;
   return {
-    reserve({ agent, claimId, job }) {
+    reserve({ agent, claimId, job, leaseExpiresAt }) {
       const reviewer = poolMeshId(agent);
       if (!reviewer) return null;
       if (limits.maxOpenReviewsPerReviewer === undefined && limits.maxReviewersPerPr === undefined) return null;
@@ -187,6 +197,7 @@ export function reviewLoadGuard(input: {
       const result = input.store.reserveReviewClaim({
         claimId, reviewerMeshId: reviewer, repo: job.target.repo, number: job.target.number,
         head: job.target.headSha,
+        ...(leaseExpiresAt !== undefined ? { leaseExpiresAt } : {}),
         admit: (counts) => {
           refusal = reviewClaimRefusal({
             reviewer, poolReviewer: true,
@@ -205,6 +216,9 @@ export function reviewLoadGuard(input: {
       // A refused claim names its cap; anything else means no row was recorded, and the review must not run without
       // one (rfcclub/anima#823 review). Both fail closed, exactly as a refusal does.
       return refusal ?? { limit: "open-reviews", reason: "the review claim could not be recorded; not running without one" };
+    },
+    renew({ claimId, leaseExpiresAt }) {
+      input.store.renewReviewClaim({ claimId, leaseExpiresAt });
     },
     complete({ claimId }) {
       input.store.completeReviewClaim(claimId);

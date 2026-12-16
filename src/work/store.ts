@@ -710,9 +710,12 @@ export class WorkStore {
         head TEXT NOT NULL,
         state TEXT NOT NULL,
         created_at TEXT NOT NULL,
-        updated_at TEXT
+        updated_at TEXT,
+        lease_expires_at INTEGER
       )
     `);
+    const claimColumns = (this.db.query("PRAGMA table_info(review_claims)").all() as Array<{ name: string }>).map((c) => c.name);
+    if (!claimColumns.includes("lease_expires_at")) this.db.run("ALTER TABLE review_claims ADD COLUMN lease_expires_at INTEGER");
     this.db.run("CREATE INDEX IF NOT EXISTS idx_review_claims_reviewer ON review_claims(reviewer_mesh_id)");
     this.db.run("CREATE INDEX IF NOT EXISTS idx_review_claims_pr ON review_claims(repo, number, head)");
     // Budget is granted to an agent, not to a work (rfcclub/anima#776).
@@ -2587,6 +2590,8 @@ export class WorkStore {
    */
   reserveReviewClaim(input: {
     claimId: string; reviewerMeshId: string; repo: string; number: number; head: string;
+    /** The queue's own lease expiry for the claim, in epoch ms: the evidence that keeps an unposted row alive. */
+    leaseExpiresAt?: number;
     admit: (counts: ReviewClaimCounts) => boolean;
   }): ReviewClaimReservation {
     const reviewer = input.reviewerMeshId.toLowerCase();
@@ -2600,9 +2605,18 @@ export class WorkStore {
           "SELECT reviewer_mesh_id, repo, number FROM review_claims WHERE claim_id = ?",
         ).get(input.claimId) as { reviewer_mesh_id: string; repo: string; number: number } | null;
         if (existing) {
-          return existing.reviewer_mesh_id === reviewer && existing.repo === repo && existing.number === input.number
-            ? { kind: "existing" }
-            : { kind: "conflict" };
+          if (existing.reviewer_mesh_id !== reviewer || existing.repo !== repo || existing.number !== input.number) {
+            return { kind: "conflict" };
+          }
+          // The same claim being reserved again is the same live reservation, and this call is itself fresh evidence:
+          // its lease is pushed forward so a retried claim is never pruned from under the worker running it.
+          if (input.leaseExpiresAt !== undefined) {
+            this.db.run(
+              "UPDATE review_claims SET lease_expires_at = ?, updated_at = ? WHERE claim_id = ? AND state = 'claimed'",
+              [input.leaseExpiresAt, this.stamp(), input.claimId],
+            );
+          }
+          return { kind: "existing" };
         }
         const otherOpenReviews = (this.db.query(
           "SELECT COUNT(DISTINCT repo || '#' || number) AS n FROM review_claims WHERE reviewer_mesh_id = ? AND NOT (repo = ? AND number = ?)",
@@ -2617,8 +2631,8 @@ export class WorkStore {
         ).get(reviewer, repo, input.number) as { held: number }).held === 1;
         if (!input.admit({ otherOpenReviews, otherReviewersOnHead, holdsTarget })) return { kind: "refused" };
         const written = this.db.run(
-          "INSERT OR IGNORE INTO review_claims (claim_id, reviewer_mesh_id, repo, number, head, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?)",
-          [input.claimId, reviewer, repo, input.number, head, this.stamp(), this.stamp()],
+          "INSERT OR IGNORE INTO review_claims (claim_id, reviewer_mesh_id, repo, number, head, state, created_at, updated_at, lease_expires_at) VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?, ?)",
+          [input.claimId, reviewer, repo, input.number, head, this.stamp(), this.stamp(), input.leaseExpiresAt ?? null],
         );
         // A row for this claim_id is what the review runs under: without one, the caller must not start the review.
         return written.changes > 0 ? { kind: "reserved" } : { kind: "conflict" };
@@ -2629,6 +2643,18 @@ export class WorkStore {
       if (!isSqliteBusy(error)) throw error;
       return { kind: "busy" };
     }
+  }
+
+  /**
+   * Records fresh lease evidence for a claim the queue has just confirmed still live (rfcclub/anima#823 review): the
+   * row's `lease_expires_at` is pushed forward, so an unposted claim is expired only once its lease really stopped
+   * being renewed — never by the wall clock alone.
+   */
+  renewReviewClaim(input: { claimId: string; leaseExpiresAt: number }): void {
+    this.db.run(
+      "UPDATE review_claims SET lease_expires_at = ?, updated_at = ? WHERE claim_id = ? AND state = 'claimed'",
+      [input.leaseExpiresAt, this.stamp(), input.claimId],
+    );
   }
 
   /** The review was posted: the pull request stays counted as one the reviewer holds until it closes or merges. */
@@ -2670,13 +2696,22 @@ export class WorkStore {
   }
 
   /**
-   * Clears only an *unposted* claim whose lease has run out (rfcclub/anima#823 review): a `claimed` row a crash left
-   * behind stops blocking its reviewer, while a `done` row — a review that was posted — is kept until its pull request
-   * is known closed, so a long but live review can never have its slot handed to somebody else by age alone.
+   * Clears only an *unposted* claim whose lease evidence says it is dead (rfcclub/anima#823 review). A `done` row — a
+   * review that was posted — is never pruned here: it stops counting only when its pull request is known closed or
+   * merged, so a long but live review can never have its slot handed to somebody else.
+   *
+   * A `claimed` row is expired on the lease the queue itself confirmed for it: every heartbeat renews
+   * `lease_expires_at`, so a row whose lease has run out is one nobody is holding any more. A row with no lease
+   * evidence at all (written before this evidence existed) falls back to the untouched-for-a-day bound, so a crash
+   * cannot block its reviewer forever. The prune runs inside the reservation transaction, before the counts are read,
+   * so a reviewer whose own stale row is what fills its cap still reaches it.
    */
   private pruneReviewClaims(): void {
-    this.db.run("DELETE FROM review_claims WHERE state = 'claimed' AND updated_at IS NOT NULL AND updated_at < ?",
-      [new Date(this.now() - REVIEW_CLAIM_LEASE_MS).toISOString()]);
+    const now = this.now();
+    this.db.run(
+      "DELETE FROM review_claims WHERE state = 'claimed' AND ((lease_expires_at IS NOT NULL AND lease_expires_at < ?) OR (lease_expires_at IS NULL AND updated_at IS NOT NULL AND updated_at < ?))",
+      [now, new Date(now - REVIEW_CLAIM_LEASE_MS).toISOString()],
+    );
   }
 
 }

@@ -501,6 +501,60 @@ describe("review claims (rfcclub/anima#823)", () => {
     expect(s.openReviewCountForReviewer("nash@anima")).toBe(1);
   });
 
+  /**
+   * rfcclub/anima#823 review: an unposted claim is expired on the lease the queue confirmed for it, not on the wall
+   * clock. A worker that keeps heartbeating keeps its row; a lease that ran out frees the slot for the next claim.
+   */
+  test("an unposted claim lives on its renewed lease, not on its age", () => {
+    let clock = Date.parse("2026-11-01T00:00:00Z");
+    const s = WorkStore.open(":memory:", { now: () => clock });
+    stores.push(s);
+    // A row written with lease evidence, renewed as if its worker kept heartbeating through a long review.
+    s.reserveReviewClaim({
+      claimId: "live", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: HEAD,
+      leaseExpiresAt: clock + 300_000, admit: () => true,
+    });
+    for (let i = 0; i < 5; i += 1) {
+      clock += 8 * 3_600_000; // well past any age bound, but the lease keeps being renewed
+      s.renewReviewClaim({ claimId: "live", leaseExpiresAt: clock + 300_000 });
+      claim(s, { claimId: `other-${i}`, reviewerMeshId: "jade@anima", number: 100 + i });
+      expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    }
+    // The heartbeats stop: once the last confirmed lease runs out, the row stops counting.
+    clock += 400_000;
+    claim(s, { claimId: "after-loss", reviewerMeshId: "nash@anima", number: 200 });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+  });
+
+  test("a claim with no lease evidence still expires by age, so a crash cannot block its reviewer", () => {
+    let clock = Date.parse("2026-11-01T00:00:00Z");
+    const s = WorkStore.open(":memory:", { now: () => clock });
+    stores.push(s);
+    // No lease from the queue (a crash between the claim and its first heartbeat).
+    claim(s, { claimId: "no-evidence", reviewerMeshId: "cleo@anima" });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    clock += 25 * 3_600_000;
+    claim(s, { claimId: "later", reviewerMeshId: "jade@anima", number: 8 });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+  });
+
+  test("a posted review is never expired by its lease running out, only by its pull request closing", () => {
+    let clock = Date.parse("2026-11-01T00:00:00Z");
+    const s = WorkStore.open(":memory:", { now: () => clock });
+    stores.push(s);
+    s.reserveReviewClaim({
+      claimId: "posted", reviewerMeshId: "cleo@anima", repo: "rfcclub/anima", number: 7, head: HEAD,
+      leaseExpiresAt: clock + 300_000, admit: () => true,
+    });
+    s.completeReviewClaim("posted");
+    clock += 30 * 24 * 3_600_000;
+    claim(s, { claimId: "unrelated", reviewerMeshId: "jade@anima", number: 8 });
+    // The lease ran out long ago, but the review was posted: the slot is held until the pull request closes.
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(1);
+    s.finishReviewClaims({ repo: "rfcclub/anima", number: 7 });
+    expect(s.openReviewCountForReviewer("cleo@anima")).toBe(0);
+  });
+
   test("a claim ID held by another claim is a conflict, so no review runs under the wrong row", () => {
     const s = open();
     expect(reserved(s, { claimId: "c1", reviewerMeshId: "cleo@anima" })).toBe(true);

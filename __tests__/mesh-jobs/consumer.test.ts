@@ -729,6 +729,7 @@ describe("MeshJobConsumer: a written review is posted (#725)", () => {
       postReview,
       reviewLoad: {
         reserve: () => null,
+        renew: () => {},
         complete: ({ claimId }: { claimId: string }) => { completed.push(claimId); },
         drop: ({ claimId }: { claimId: string }) => { dropped.push(claimId); },
       },
@@ -748,6 +749,7 @@ describe("MeshJobConsumer: a written review is posted (#725)", () => {
     const { c } = consumerWith(jobs, world.gh, t, {
       reviewLoad: {
         reserve: () => null,
+        renew: () => {},
         complete: () => {},
         drop: ({ claimId }: { claimId: string }) => { dropped.push(claimId); },
       },
@@ -841,6 +843,7 @@ describe("MeshJobConsumer: review load caps (rfcclub/anima#823)", () => {
       now: () => CLAIM_AT,
       reviewLoad: {
         reserve: () => ({ limit: "open-reviews", reason: "jade already holds 2 other open reviews; the pool limit is 2" }),
+        renew: () => {},
         complete: () => {},
         drop: () => {},
       },
@@ -855,6 +858,45 @@ describe("MeshJobConsumer: review load caps (rfcclub/anima#823)", () => {
     const refusal = lines.filter((line) => line.includes("review claim refused"));
     expect(refusal).toHaveLength(1);
     expect(refusal[0]).toContain("open-reviews");
+  });
+
+  /**
+   * rfcclub/anima#823 review: the reservation carries the queue's lease and every confirmed heartbeat renews it, so
+   * an unposted row is expired on evidence its lease stopped, never on the wall clock alone.
+   */
+  test("the reservation carries the queue's lease and each confirmed heartbeat renews it", async () => {
+    const jobs = new FakeJobs();
+    const renewals: number[] = [];
+    let reservedWith: number | undefined;
+    // A review that exists only as the turn's text: the host writes it, and must confirm the lease first (`alive`),
+    // which is the heartbeat whose lease evidence renews the claim row.
+    const posted: PullRequestReview[] = [];
+    const base = github([]);
+    const calls: unknown[] = [];
+    const gh: GitHubReader = { ...base, reviews: async () => [...posted] };
+    const t = turn(async () => {}, "Reviewer: jade\nAPPROVE\nNo findings");
+    const postReview = async (input: unknown) => { calls.push(input); posted.push(review()); };
+    const c2 = new MeshJobConsumer({
+      workers: [{ agent: "jade", jobs }],
+      github: gh, runTurn: t.run, postReview,
+      heartbeatMs: 60_000, turnTimeoutMs: 600_000,
+      now: () => CLAIM_AT,
+      reviewLoad: {
+        reserve: ({ leaseExpiresAt }: { leaseExpiresAt?: number }) => { reservedWith = leaseExpiresAt; return null; },
+        renew: ({ leaseExpiresAt }: { claimId: string; leaseExpiresAt: number }) => { renewals.push(leaseExpiresAt); },
+        complete: () => {},
+        drop: () => {},
+      },
+      log: () => {},
+    });
+    await c2.tick();
+    // The claim's own lease is the evidence the row is first written with...
+    expect(reservedWith).toBe(CLAIM.leaseExpiresAt);
+    // ...and every confirmed heartbeat renews it with the lease the queue handed back.
+    expect(renewals.length).toBeGreaterThan(0);
+    expect(renewals.every((at) => at === CLAIM.leaseExpiresAt)).toBe(true);
+    // The review really was posted, so this is the confirmed post path and not a stand-in.
+    expect(calls).toHaveLength(1);
   });
 });
 

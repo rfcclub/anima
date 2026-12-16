@@ -59,7 +59,7 @@ describe("reviewClaimRefusal", () => {
  * self-exclusion of the claimed pull request and reviewer is exercised exactly as the real store does it.
  */
 function fakeStore() {
-  const rows = new Map<string, { reviewer: string; repo: string; number: number; head: string; state: "claimed" | "done" }>();
+  const rows = new Map<string, { reviewer: string; repo: string; number: number; head: string; state: "claimed" | "done"; leaseExpiresAt?: number }>();
   const store: ReviewLoadStore & {
     rows: typeof rows;
     finishReviewClaims(input: { repo: string; number: number }): void;
@@ -90,6 +90,10 @@ function fakeStore() {
       if (!input.admit(counts)) return { kind: "refused" as const };
       rows.set(input.claimId, { reviewer, repo, number: input.number, head, state: "claimed" });
       return { kind: "reserved" as const };
+    },
+    renewReviewClaim(input: { claimId: string; leaseExpiresAt: number }): void {
+      const row = rows.get(input.claimId);
+      if (row) row.leaseExpiresAt = input.leaseExpiresAt;
     },
     completeReviewClaim(claimId: string): void {
       const row = rows.get(claimId);
@@ -198,6 +202,25 @@ describe("reviewLoadGuard", () => {
     const movedHead = { target: { repo: "rfcclub/anima", number: 3, headSha: "b".repeat(40) } };
     expect(guard.reserve({ agent: "cleo", claimId: "head-b-3", job: movedHead })).toBeNull();
     expect(store.rows.has("sixth")).toBe(false);
+  });
+
+  /**
+   * rfcclub/anima#823 review: the two-head, cap-one fixture. A reviewer whose only open pull request is the one being
+   * assigned a new head is not refused: re-reviewing it adds no open pull request, so the cap is not the thing that
+   * would be exceeded. The same reviewer taking a second, different pull request is still refused.
+   */
+  test("with a cap of one, a reviewer takes the new head of the one pull request it holds", () => {
+    const store = fakeStore();
+    const guard = reviewLoadGuard({ store, reviewers: POOL, limits: { maxOpenReviewsPerReviewer: 1 } });
+    const headA = { target: { repo: "rfcclub/anima", number: 9, headSha: HEAD } };
+    const headB = { target: { repo: "rfcclub/anima", number: 9, headSha: "b".repeat(40) } };
+    expect(guard.reserve({ agent: "cleo", claimId: "c1", job: headA })).toBeNull();
+    guard.complete({ claimId: "c1" });
+    // The head moved: the same pull request, so the cap of one does not refuse it.
+    expect(guard.reserve({ agent: "cleo", claimId: "c2", job: headB })).toBeNull();
+    // A different pull request would be a second open review, and the cap of one refuses it.
+    expect(guard.reserve({ agent: "cleo", claimId: "c3", job: jobAt("rfcclub/anima", 10) }))
+      .toMatchObject({ limit: "open-reviews" });
   });
 
   test("a released claim frees the slot at once, without waiting for the pull request to close", () => {
