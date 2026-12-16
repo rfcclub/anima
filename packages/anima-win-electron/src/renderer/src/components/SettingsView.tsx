@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { normalizeApiUrl, type SettingsStore } from "../lib/settings";
+import { normalizeApiUrl, tokenForSave, type SettingsStore } from "../lib/settings";
 
 interface Props {
   store: SettingsStore;
@@ -7,6 +7,7 @@ interface Props {
 
 export function SettingsView({ store }: Props) {
   const [value, setValue] = useState(store.getApiUrl());
+  const [token, setToken] = useState(store.getApiToken());
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
 
@@ -16,8 +17,15 @@ export function SettingsView({ store }: Props) {
       setSaved(false);
       return;
     }
+    // Resolve the credential against the origin it was entered for *before*
+    // the URL moves: an unchanged token belongs to the previous server and must
+    // not be rebound to the new one. Null means "write nothing": the new origin
+    // keeps whatever credential it already had.
+    const nextToken = tokenForSave(store, value, token);
     store.setApiUrl(value);
+    if (nextToken !== null) store.setApiToken(nextToken);
     setValue(store.getApiUrl());
+    setToken(store.getApiToken());
     setError(null);
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
@@ -54,6 +62,20 @@ export function SettingsView({ store }: Props) {
             Save
           </button>
         </div>
+        <h2 className="mb-1 mt-6 text-sm font-semibold">API token</h2>
+        <p className="mb-4 text-xs" style={{ color: "var(--muted)" }}>
+          The server&apos;s <code>ANIMA_API_TOKEN</code>, when it was started with one. Kept
+          locally and sent as a bearer header; leave empty for a loopback server without a token.
+        </p>
+        <input
+          type="password"
+          value={token}
+          onChange={(e) => setToken(e.target.value)}
+          placeholder="(none)"
+          autoComplete="off"
+          className="w-full rounded-lg border px-3 py-2 text-sm outline-none"
+          style={{ background: "var(--panel-2)", borderColor: "var(--border)", color: "var(--text)" }}
+        />
         {error && (
           <p className="mt-2 text-xs" style={{ color: "var(--bad)" }}>
             {error}
