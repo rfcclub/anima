@@ -18,8 +18,10 @@ export const CONTINUITY_ENVELOPE_VERSION = 1;
 /**
  * Who may see a record:
  * - `self`: only the identity that owns the record. The default and strictest.
- * - `trusted`: other identities the owner explicitly admitted.
- * - `shared`: intentionally published to a wider audience.
+ * - `trusted`: reserved for identities the owner explicitly admitted. No
+ *   admission list exists yet, so today it reads exactly like `self`.
+ * - `shared`: intentionally published beyond the owning identity. A read whose
+ *   allowlist contains `shared` returns `shared` rows of *any* identity.
  *
  * There is no implicit colony-wide value, so `"colony"` and unknown strings are
  * rejected.
@@ -32,6 +34,20 @@ export const CONTINUITY_ENVELOPE_VERSION = 1;
  */
 export const CONTINUITY_VISIBILITIES = ["self", "trusted", "shared"] as const;
 export type ContinuityVisibility = (typeof CONTINUITY_VISIBILITIES)[number];
+
+/**
+ * How far a visibility reaches, narrowest first. Used where a record derived
+ * from others may not be shown to anyone who could not see all of its inputs.
+ */
+const VISIBILITY_REACH: Record<ContinuityVisibility, number> = { self: 0, trusted: 1, shared: 2 };
+
+/** The narrower of two visibilities, so a derived record never widens its inputs. */
+export function narrowestVisibility(
+  a: ContinuityVisibility,
+  b: ContinuityVisibility,
+): ContinuityVisibility {
+  return VISIBILITY_REACH[a] <= VISIBILITY_REACH[b] ? a : b;
+}
 
 /**
  * What a record is. Observations, claims, reflections and decisions carry
@@ -47,8 +63,26 @@ export const CONTINUITY_RECORD_KINDS = [
   "feedback",
   "commitment",
   "verified_outcome",
+  /**
+   * Ledger bookkeeping, not a captured signal: the audit row a supersession
+   * writes. Its own kind exists so it can never be mistaken for evidence.
+   */
+  "supersession",
 ] as const;
 export type ContinuityRecordKind = (typeof CONTINUITY_RECORD_KINDS)[number];
+
+/** The one bookkeeping kind: audit rows written by `ContinuityLedger.supersede()`. */
+export const CONTINUITY_AUDIT_KIND = "supersession" as const;
+export type ContinuityAuditKind = typeof CONTINUITY_AUDIT_KIND;
+
+/**
+ * Where a record came from, decided by the component that creates it rather
+ * than inferred from a source name:
+ * - `native`: captured here, so it still has to reach the semantic backend.
+ * - `hindsight-import`: imported one-way, so it must never be sent back out.
+ */
+export const CONTINUITY_ORIGINS = ["native", "hindsight-import"] as const;
+export type ContinuityOrigin = (typeof CONTINUITY_ORIGINS)[number];
 
 /**
  * Epistemic status, deliberately separate from record kind:
@@ -85,6 +119,13 @@ export interface ContinuityEnvelopeV1 {
   ingestedAt: string;
   kind: ContinuityRecordKind;
   epistemic: ContinuityEpistemicStatus;
+  /**
+   * One-way import or native capture. Explicit, because a source kind is a
+   * caller-controlled string: `"hindsight-reflect"` can name a native
+   * reflection and `"bank-import"` can name a real import, so a prefix test on
+   * `source.kind` gets both cases backwards. Defaults to `native`.
+   */
+  origin: ContinuityOrigin;
   /** Canonical records this one was derived from; empty for primaries. */
   parents: string[];
   scope: MemoryScope;
@@ -195,6 +236,7 @@ export function parseContinuityEnvelope(raw: unknown): ContinuityEnvelopeV1 {
   const visibility = requireOneOf(input.visibility, CONTINUITY_VISIBILITIES, "visibility");
   const epistemic = requireOneOf(input.epistemic, CONTINUITY_EPISTEMIC_STATUSES, "epistemic");
   const scope = requireOneOf(input.scope, MEMORY_SCOPES, "scope");
+  const origin = requireOneOf(input.origin ?? "native", CONTINUITY_ORIGINS, "origin");
 
   const parents = input.parents ?? [];
   if (!Array.isArray(parents) || parents.some((p) => !NON_EMPTY(p))) {
@@ -211,6 +253,7 @@ export function parseContinuityEnvelope(raw: unknown): ContinuityEnvelopeV1 {
     ingestedAt: requireIsoTime(input.ingestedAt, "ingestedAt"),
     kind,
     epistemic,
+    origin,
     parents: [...parents],
     scope,
     content: input.content,
@@ -240,6 +283,10 @@ export interface CoalescedContinuityRecord extends ContinuityEnvelopeV1 {
  * Observable content of one record, used to decide whether two records that
  * claim the same identity are really the same event. Exported so a durable
  * ledger can make the same decision across restarts instead of re-deriving it.
+ *
+ * `origin` is part of the signature: a native capture and a one-way import with
+ * otherwise identical content are not the same event, because only one of them
+ * may be sent to the backend.
  */
 export function recordSignature(record: ContinuityEnvelopeV1): string {
   return JSON.stringify([
@@ -249,6 +296,7 @@ export function recordSignature(record: ContinuityEnvelopeV1): string {
     record.visibility,
     record.scope,
     record.epistemic,
+    record.origin,
     record.expiresAt ?? null,
     record.parents,
   ]);
@@ -299,6 +347,58 @@ export function sourceRoot(source: ContinuitySourceRef): string {
   return `${source.kind}:${source.id}`;
 }
 
+export interface ContinuityRecordIndex {
+  /** Record key (canonical or collided) to the record stored under it. */
+  byKey: Map<string, ContinuityEnvelopeV1>;
+  /** The first record that claimed each idempotency key: the canonical event. */
+  canonicalByKey: Map<string, ContinuityEnvelopeV1>;
+  /** The record a parent key refers to: the canonical event, never a collided one. */
+  resolve(recordKey: string): ContinuityEnvelopeV1 | undefined;
+  /** Whether this record is the canonical claimant of its idempotency key. */
+  isCanonical(record: ContinuityEnvelopeV1): boolean;
+}
+
+/** Record key of a record: the collided key when it has one, the derived key otherwise. */
+function recordKeyOf(record: ContinuityEnvelopeV1): string {
+  return (record as Partial<CoalescedContinuityRecord>).recordKey ?? record.idempotencyKey;
+}
+
+/**
+ * Indexes records by record key and resolves parent keys to the *canonical*
+ * record.
+ *
+ * One idempotency key identifies one event. When two different records claim the
+ * same key, the first claimant is canonical and every later claimant is stored
+ * under a different record key, so it must never shadow the record a parent
+ * refers to. Resolving a parent to "whichever record reused the key last" would
+ * let a caller-controlled key silently re-point a derived record at an unrelated
+ * source.
+ */
+export function indexContinuityRecords(records: ContinuityEnvelopeV1[]): ContinuityRecordIndex {
+  const byKey = new Map<string, ContinuityEnvelopeV1>();
+  const canonicalByKey = new Map<string, ContinuityEnvelopeV1>();
+  // A canonical record is stored under its own idempotency key. A record that
+  // reused a key someone else already owns is stored under a derived record key,
+  // so it can never answer for that key.
+  for (const record of records) {
+    const key = recordKeyOf(record);
+    if (!byKey.has(key)) byKey.set(key, record);
+    if (key !== record.idempotencyKey) continue;
+    if (!canonicalByKey.has(record.idempotencyKey)) canonicalByKey.set(record.idempotencyKey, record);
+  }
+  // Raw (uncoalesced) input has no record keys at all, so every record claims its
+  // own key. The first claimant is then the canonical one, never the last.
+  for (const record of records) {
+    if (!canonicalByKey.has(record.idempotencyKey)) canonicalByKey.set(record.idempotencyKey, record);
+  }
+  return {
+    byKey,
+    canonicalByKey,
+    resolve: (recordKey: string) => canonicalByKey.get(recordKey),
+    isCanonical: (record) => canonicalByKey.get(record.idempotencyKey) === record,
+  };
+}
+
 /**
  * Distinct independent roots behind a set of records.
  *
@@ -311,37 +411,37 @@ export function sourceRoot(source: ContinuitySourceRef): string {
  * supplied records to *its* roots. Counting a parent key as a root would let a
  * single verified outcome plus a reflection of it look like two independent
  * sources; a parent that resolves to no supplied record is not evidence at all.
+ *
+ * Two records that reused one idempotency key are one event with a caller bug,
+ * not two sources: only the canonical claimant contributes at the top level, so a
+ * duplicated key can never manufacture corroboration. Ledger bookkeeping
+ * (`kind: "supersession"`) is not a captured signal either: an audit row never
+ * adds a root and never counts as verified evidence.
  */
 export function independentEvidence(records: ContinuityEnvelopeV1[]): string[] {
-  const byKey = new Map<string, ContinuityEnvelopeV1>();
-  // Canonical record keys win: a second event that reuses an idempotency key is
-  // stored under a derived record key, so it must never shadow the canonical
-  // record a parent refers to. Only the first record claiming an idempotency key
-  // may be resolved through it.
-  for (const record of records) {
-    const recordKey = (record as Partial<CoalescedContinuityRecord>).recordKey ?? record.idempotencyKey;
-    byKey.set(recordKey, record);
-  }
-  for (const record of records) {
-    if (!byKey.has(record.idempotencyKey)) byKey.set(record.idempotencyKey, record);
-  }
+  const index = indexContinuityRecords(records);
 
   const roots = new Set<string>();
   const visited = new Set<ContinuityEnvelopeV1>();
-  const visit = (record: ContinuityEnvelopeV1): void => {
+  const visit = (record: ContinuityEnvelopeV1 | undefined): void => {
+    if (!record) return; // a parent that resolves to no supplied record is not evidence
     if (visited.has(record)) return; // cycles cannot inflate or hang
     visited.add(record);
+    // Bookkeeping is not a captured signal: an audit row contributes no root.
+    if (record.kind === CONTINUITY_AUDIT_KIND) return;
     if (record.epistemic !== "derived") {
       roots.add(sourceRoot(record.source));
       return;
     }
     for (const parent of record.parents) {
-      const parentRecord = byKey.get(parent);
-      if (parentRecord) visit(parentRecord);
+      visit(index.resolve(parent));
     }
   };
 
-  for (const record of records) visit(record);
+  for (const record of records) {
+    if (!index.isCanonical(record)) continue;
+    visit(record);
+  }
   return [...roots].sort();
 }
 
@@ -364,7 +464,15 @@ export interface LessonAssessment {
  */
 export function assessLesson(records: ContinuityEnvelopeV1[]): LessonAssessment {
   const independentSources = independentEvidence(records).length;
-  const verified = records.some((record) => record.epistemic === "verified" && record.kind !== "reflection");
+  // Bookkeeping is never evidence: a supersession audit row must not turn an
+  // unverified claim into a supported lesson just because the ledger re-pointed
+  // a record.
+  const verified = records.some(
+    (record) =>
+      record.epistemic === "verified" &&
+      record.kind !== "reflection" &&
+      record.kind !== CONTINUITY_AUDIT_KIND,
+  );
   return {
     status: verified && independentSources >= 2 ? "supported" : "provisional",
     independentSources,

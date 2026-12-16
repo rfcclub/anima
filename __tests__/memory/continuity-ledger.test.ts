@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CONTINUITY_ENVELOPE_VERSION,
+  assessLesson,
   type ContinuityEnvelopeV1,
 } from "../../src/memory/continuity-envelope";
 import { ContinuityLedger } from "../../src/memory/continuity-ledger";
@@ -29,6 +30,7 @@ function envelope(overrides: Partial<ContinuityEnvelopeV1> = {}): ContinuityEnve
     ingestedAt: "2026-07-01T10:00:05.000Z",
     kind: "decision",
     epistemic: "asserted",
+    origin: "native",
     parents: [],
     scope: "decision",
     content: "Deploy window is Thursday.",
@@ -74,7 +76,7 @@ describe("continuity ledger", () => {
     const retried = ledger.dueDeliveries();
     expect(retried.map((w) => w.documentId)).toEqual([record.idempotencyKey]);
     ledger.delivered(retried[0]!.outboxId, { backendId: "hs-doc-9", version: "3" });
-    expect(ledger.delivery(record.idempotencyKey)).toMatchObject({
+    expect(ledger.delivery(record.idempotencyKey, reader())).toMatchObject({
       status: "delivered",
       backendId: "hs-doc-9",
       version: "3",
@@ -97,6 +99,7 @@ describe("continuity ledger", () => {
     const ledger = new ContinuityLedger(dbPath());
     const imported = ledger.commit(
       envelope({
+        origin: "hindsight-import",
         source: { kind: "hindsight:import", id: "hs-abc", version: "1" },
         parents: ["hs-abc"],
       }),
@@ -274,14 +277,47 @@ describe("continuity ledger supersession audit", () => {
     );
     ledger.supersede(old.record.recordKey, newer.record.recordKey, "operator replaced the decision");
 
-    const audit = ledger.recordByKey(`${newer.record.recordKey}:supersedes:${old.record.recordKey}`);
+    const audit = ledger.recordByKey(`${newer.record.recordKey}:supersedes:${old.record.recordKey}`, reader());
     expect(audit?.subject).toBeUndefined();
     expect(audit?.parents).toEqual([old.record.recordKey, newer.record.recordKey]);
     expect(ledger.currentForSubject("deploy-window", reader()).map((r) => r.content)).toEqual(["Use the production bucket."]);
     ledger.close();
   });
 
-  test("two connections racing one supersession apply it exactly once", () => {
+  test("a supersession is decided by its own write: a planted audit row is not an applied decision", () => {
+    const ledger = new ContinuityLedger(dbPath());
+    const old = ledger.commit(envelope({ content: "Use the staging bucket." }));
+    const newer = ledger.commit(
+      envelope({
+        content: "Use the production bucket.",
+        source: { kind: "session-turn", id: "sess-1:turn-2", version: "1" },
+        eventTime: "2026-07-02T10:00:00.000Z",
+      }),
+    );
+
+    // A caller can mint a record at the audit key through the ordinary commit
+    // path. Seeing *something* there is not proof that a supersession ran; only
+    // the old record pointing at its successor is.
+    const auditKey = `${newer.record.recordKey}:supersedes:${old.record.recordKey}`;
+    const planted = ledger.commit(
+      envelope({
+        content: "Not an audit row.",
+        source: { kind: "session-turn", id: "sess-1:planted", version: "1" },
+        eventTime: "2026-07-03T10:00:00.000Z",
+        idempotencyKey: auditKey,
+      }),
+    );
+    expect(planted.record.recordKey).toBe(auditKey);
+
+    expect(() =>
+      ledger.supersede(old.record.recordKey, newer.record.recordKey, "operator replaced the decision"),
+    ).toThrow(/already occupied/);
+    // The refusal left the record state alone rather than silently "succeeding".
+    expect(ledger.recordByKey(old.record.recordKey, reader())?.supersededBy).toBeUndefined();
+    ledger.close();
+  });
+
+  test("a second connection replaying an applied supersession is a no-op on two connections", () => {
     const path = dbPath();
     const first = new ContinuityLedger(path);
     const old = first.commit(envelope({ content: "Use the staging bucket." }));
@@ -292,22 +328,83 @@ describe("continuity ledger supersession audit", () => {
         eventTime: "2026-07-02T10:00:00.000Z",
       }),
     );
+    first.supersede(old.record.recordKey, newer.record.recordKey, "operator replaced the decision");
 
-    // Both connections can observe the audit row as absent; the write decides who
-    // wins instead of the earlier read, so the loser must be a silent no-op.
     const second = new ContinuityLedger(path);
-    expect(() => {
-      first.supersede(old.record.recordKey, newer.record.recordKey, "operator replaced the decision");
-      second.supersede(old.record.recordKey, newer.record.recordKey, "operator replaced the decision");
-    }).not.toThrow();
+    expect(() =>
+      second.supersede(old.record.recordKey, newer.record.recordKey, "operator replaced the decision"),
+    ).not.toThrow();
 
     const audits = second
       .records(reader())
       .filter((r) => r.recordKey === `${newer.record.recordKey}:supersedes:${old.record.recordKey}`);
     expect(audits).toHaveLength(1);
-    expect(second.recordByKey(old.record.recordKey)?.supersededBy).toBe(newer.record.recordKey);
+    expect(second.recordByKey(old.record.recordKey, reader())?.supersededBy).toBe(newer.record.recordKey);
     second.close();
     first.close();
+  });
+
+  test("a supersession cannot be re-pointed: the second decision is refused and state and audit agree", () => {
+    const ledger = new ContinuityLedger(dbPath());
+    const old = ledger.commit(envelope({ content: "Use the staging bucket." }));
+    const first = ledger.commit(
+      envelope({
+        content: "Use the production bucket.",
+        source: { kind: "session-turn", id: "sess-1:turn-2", version: "1" },
+        eventTime: "2026-07-02T10:00:00.000Z",
+      }),
+    );
+    const second = ledger.commit(
+      envelope({
+        content: "Use the archive bucket.",
+        source: { kind: "session-turn", id: "sess-1:turn-3", version: "1" },
+        eventTime: "2026-07-03T10:00:00.000Z",
+      }),
+    );
+    ledger.supersede(old.record.recordKey, first.record.recordKey, "first replacement");
+    expect(() =>
+      ledger.supersede(old.record.recordKey, second.record.recordKey, "second replacement"),
+    ).toThrow(/already superseded/);
+
+    expect(ledger.recordByKey(old.record.recordKey, reader())?.supersededBy).toBe(first.record.recordKey);
+    const audits = ledger
+      .records(reader())
+      .filter((r) => r.recordKey.endsWith(`:supersedes:${old.record.recordKey}`));
+    expect(audits.map((r) => r.parents)).toEqual([[old.record.recordKey, first.record.recordKey]]);
+    ledger.close();
+  });
+
+  test("a record cannot supersede itself, another identity's record, or a different subject", () => {
+    const ledger = new ContinuityLedger(dbPath());
+    const mine = ledger.commit(envelope({ content: "Use the staging bucket." }));
+    const theirs = ledger.commit(
+      envelope({
+        content: "Other agent's bucket is Tuesday.",
+        identity: "other-agent",
+        source: { kind: "session-turn", id: "sess-2:turn-1", version: "1" },
+      }),
+    );
+    const otherSubject = ledger.commit(
+      envelope({
+        content: "The retro is on Tuesday.",
+        subject: "colony-retro",
+        source: { kind: "session-turn", id: "sess-1:turn-9", version: "1" },
+      }),
+    );
+
+    expect(() => ledger.supersede(mine.record.recordKey, mine.record.recordKey, "self")).toThrow(/itself/);
+    expect(() =>
+      ledger.supersede(mine.record.recordKey, theirs.record.recordKey, "cross-identity"),
+    ).toThrow(/another identity/);
+    expect(() =>
+      ledger.supersede(mine.record.recordKey, otherSubject.record.recordKey, "cross-subject"),
+    ).toThrow(/across subjects/);
+
+    // None of the refusals touched live state: the subject still has its record.
+    expect(ledger.currentForSubject("deploy-window", reader())).toHaveLength(1);
+    expect(ledger.recordByKey(mine.record.recordKey, reader())?.supersededBy).toBeUndefined();
+    expect(ledger.recordByKey(theirs.record.recordKey, reader())?.supersededBy).toBeUndefined();
+    ledger.close();
   });
 
   test("replaying the same supersession after restart is a no-op, not a primary-key crash", () => {
@@ -362,12 +459,155 @@ describe("continuity ledger idempotency collisions", () => {
     expect(conflicting.record.content).toBe("Freeze starts 2026-07-03.");
     expect(ledger.records(reader())).toHaveLength(3);
     // The original stays intact and still owns its key.
-    expect(ledger.recordByKey(first.record.recordKey)?.content).toBe("Freeze starts 2026-07-01.");
+    expect(ledger.recordByKey(first.record.recordKey, reader())?.content).toBe("Freeze starts 2026-07-01.");
     // Each canonical record gets its own stable backend document id, so the second
     // event is not delivered as an update of the first.
     const documents = ledger.dueDeliveries().map((w) => w.documentId);
     expect(documents).toHaveLength(3);
     expect(new Set(documents).size).toBe(3);
+    ledger.close();
+  });
+});
+
+describe("continuity ledger review regressions", () => {
+  test("the supersession audit row is bookkeeping, never verified evidence for a lesson", () => {
+    const ledger = new ContinuityLedger(dbPath());
+    const reflection = ledger.commit(
+      envelope({
+        kind: "reflection",
+        epistemic: "derived",
+        content: "Thursday deploys feel right.",
+        source: { kind: "dream-lucid", id: "episode-1", version: "1" },
+      }),
+    );
+    const claim = ledger.commit(
+      envelope({
+        kind: "claim",
+        source: { kind: "session-turn", id: "sess-1:claim", version: "1" },
+        content: "Thursday deploys are safest.",
+        eventTime: "2026-07-02T10:00:00.000Z",
+      }),
+    );
+    const before = assessLesson(ledger.records(reader()));
+    expect(before.status).toBe("provisional");
+    expect(before.independentSources).toBe(1);
+
+    ledger.supersede(reflection.record.recordKey, claim.record.recordKey, "claim replaced the reflection");
+    const after = assessLesson(ledger.records(reader()));
+    // Re-pointing a record is not a verified outcome: no `verified_outcome` row
+    // exists anywhere in the table, so the lesson must stay provisional.
+    expect(after.status).toBe("provisional");
+    expect(after.independentSources).toBe(1);
+
+    const audit = ledger.recordByKey(
+      `${claim.record.recordKey}:supersedes:${reflection.record.recordKey}`,
+      reader(),
+    );
+    expect(audit?.kind).toBe("supersession");
+    expect(audit?.epistemic).toBe("derived");
+    ledger.close();
+  });
+
+  test("recordByKey() and delivery() are scoped reads, not read-everything modes", () => {
+    const ledger = new ContinuityLedger(dbPath());
+    const secret = ledger.commit(
+      envelope({
+        identity: "other-agent",
+        visibility: "self",
+        content: "Other agent secret.",
+        source: { kind: "session-turn", id: "sess-9:turn-1", version: "1" },
+      }),
+    );
+
+    expect(ledger.recordByKey(secret.record.recordKey, reader("pilot"))).toBeUndefined();
+    expect(ledger.delivery(secret.record.recordKey, reader("pilot"))).toBeUndefined();
+    // The owner still reads its own record and delivery state.
+    expect(ledger.recordByKey(secret.record.recordKey, reader("other-agent"))?.content).toBe("Other agent secret.");
+    expect(ledger.delivery(secret.record.recordKey, reader("other-agent"))?.status).toBe("pending");
+    // An empty allowlist is no access at all.
+    expect(ledger.recordByKey(secret.record.recordKey, { identity: "other-agent", visibility: [] })).toBeUndefined();
+    ledger.close();
+  });
+
+  test("origin comes from the envelope, so source-kind prefixes decide neither direction", () => {
+    const ledger = new ContinuityLedger(dbPath());
+    // A native reflection whose source name merely *looks* imported.
+    const native = ledger.commit(
+      envelope({
+        kind: "reflection",
+        epistemic: "derived",
+        origin: "native",
+        source: { kind: "hindsight-reflect", id: "reflect-1", version: "1" },
+      }),
+    );
+    expect(native.record.origin).toBe("native");
+    expect(native.delivery?.status).toBe("pending");
+    expect(ledger.dueDeliveries().map((w) => w.recordKey)).toEqual([native.record.recordKey]);
+
+    // A true import whose source name does not look imported.
+    const imported = ledger.commit(
+      envelope({
+        origin: "hindsight-import",
+        source: { kind: "bank-import", id: "bank-7", version: "1" },
+      }),
+    );
+    expect(imported.record.origin).toBe("hindsight-import");
+    expect(imported.delivery).toBeUndefined();
+    expect(ledger.dueDeliveries().map((w) => w.recordKey)).not.toContain(imported.record.recordKey);
+    ledger.close();
+  });
+
+  test("a shared record is readable by another identity whose allowlist grants shared, and self rows stay private", () => {
+    const ledger = new ContinuityLedger(dbPath());
+    ledger.commit(
+      envelope({
+        content: "The colony retro is on Tuesday.",
+        visibility: "shared",
+        source: { kind: "session-turn", id: "sess-1:turn-4", version: "1" },
+      }),
+    );
+    ledger.commit(
+      envelope({
+        content: "Pilot's private note.",
+        visibility: "self",
+        source: { kind: "session-turn", id: "sess-1:turn-5", version: "1" },
+      }),
+    );
+
+    const other = ledger.records({ identity: "other-agent", visibility: ["shared"] });
+    expect(other.map((r) => r.content)).toEqual(["The colony retro is on Tuesday."]);
+    // A shared read never opens self or trusted rows.
+    expect(ledger.records({ identity: "other-agent", visibility: ["self", "trusted"] })).toEqual([]);
+    ledger.close();
+  });
+
+  test("the audit row inherits the narrower visibility, so a self key is never published as shared", () => {
+    const ledger = new ContinuityLedger(dbPath());
+    const sharedOld = ledger.commit(
+      envelope({
+        content: "Shared deploy window.",
+        visibility: "shared",
+        source: { kind: "session-turn", id: "sess-1:turn-6", version: "1" },
+      }),
+    );
+    const secretNew = ledger.commit(
+      envelope({
+        content: "Secret deploy replacement.",
+        visibility: "self",
+        source: { kind: "session-turn", id: "sess-1:turn-7", version: "1" },
+        eventTime: "2026-07-02T10:00:00.000Z",
+      }),
+    );
+    ledger.supersede(sharedOld.record.recordKey, secretNew.record.recordKey, "replaced");
+
+    const shared = ledger.records({ identity: "other-agent", visibility: ["shared"] });
+    // Neither the audit row nor the private successor leaks to a shared reader.
+    expect(shared.map((r) => r.recordKey)).toEqual([sharedOld.record.recordKey]);
+    const audit = ledger.recordByKey(
+      `${secretNew.record.recordKey}:supersedes:${sharedOld.record.recordKey}`,
+      reader(),
+    );
+    expect(audit?.visibility).toBe("self");
     ledger.close();
   });
 });

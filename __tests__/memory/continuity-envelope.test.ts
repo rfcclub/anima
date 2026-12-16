@@ -258,15 +258,20 @@ describe("continuity envelope", () => {
         content: "Deploying on Thursday succeeded.",
       }),
     );
-    // A second, different event that reuses the same derived key.
-    const unrelated = parseContinuityEnvelope(
-      envelope({
-        kind: "verified_outcome",
-        epistemic: "verified",
-        source: { kind: "task-run", id: "run-8", version: "1" },
-        content: "An unrelated deployment was abandoned.",
-      }),
-    );
+    // A second, unrelated event that claims the same derived key. Its source root
+    // is deliberately different, so which record the parent resolves to changes
+    // the answer instead of being masked by an identical root.
+    const shadower: ContinuityEnvelopeV1 = {
+      ...parseContinuityEnvelope(
+        envelope({
+          kind: "verified_outcome",
+          epistemic: "verified",
+          source: { kind: "dream-lucid", id: "episode-1", version: "1" },
+          content: "An unrelated deployment was abandoned.",
+        }),
+      ),
+      idempotencyKey: canonical.idempotencyKey,
+    };
     const reflection = parseContinuityEnvelope(
       envelope({
         kind: "reflection",
@@ -276,12 +281,39 @@ describe("continuity envelope", () => {
       }),
     );
 
-    const coalesced = coalesceExactDuplicates([canonical, unrelated, reflection]);
+    const coalesced = coalesceExactDuplicates([canonical, shadower, reflection]);
     expect(coalesced).toHaveLength(3);
-    // Both colliding events share a source root here, so the count alone cannot
-    // distinguish them; the rule under test is that the parent resolves to the
-    // canonical record and therefore contributes exactly that one root.
+    // The parent resolves to the canonical event, so its root is the one that
+    // counts. Resolving to the last claimant instead would return "dream-lucid:episode-1".
     expect(independentEvidence(coalesced)).toEqual(["task-run:run-8"]);
+    expect(independentEvidence([canonical, reflection])).toEqual(["task-run:run-8"]);
+
+    // Two records that merely reused one key are one event, not two sources: only
+    // the canonical claimant contributes, so a duplicated key cannot manufacture
+    // the two independent roots a lesson needs to become "supported".
+    expect(independentEvidence([canonical, shadower])).toEqual(["task-run:run-8"]);
+    expect(assessLesson([canonical, shadower]).independentSources).toBe(1);
+    expect(assessLesson([canonical, shadower]).status).toBe("provisional");
+  });
+
+  test("origin is an explicit envelope field and an unknown value is rejected", () => {
+    expect(parseContinuityEnvelope(envelope({ origin: "hindsight-import" })).origin).toBe("hindsight-import");
+    // Absent origin defaults to native capture, so a caller cannot forget it and
+    // accidentally get the import (no-delivery) behaviour.
+    expect(parseContinuityEnvelope(envelope()).origin).toBe("native");
+    expect(() => parseContinuityEnvelope(envelope({ origin: "hindsight" }))).toThrow(ContinuityEnvelopeError);
+  });
+
+  test("an import and a native record are distinct events even with the same identity key", () => {
+    const native = parseContinuityEnvelope(envelope({ kind: "observation", source: { kind: "tool-event", id: "e9", version: "1" } }));
+    const imported = parseContinuityEnvelope(
+      envelope({ kind: "observation", origin: "hindsight-import", source: { kind: "tool-event", id: "e9", version: "1" } }),
+    );
+    // Same derived key, different origin: coalescing them would silently drop the
+    // delivery decision, so the signature keeps them apart.
+    expect(imported.idempotencyKey).toBe(native.idempotencyKey);
+    expect(recordSignature(imported)).not.toBe(recordSignature(native));
+    expect(coalesceExactDuplicates([native, imported])).toHaveLength(2);
   });
 
   test("a subagent record keeps the parent run so authority stays with the parent", () => {

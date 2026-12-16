@@ -19,15 +19,20 @@ import { Database } from "bun:sqlite";
 import { dirname } from "node:path";
 import { existsSync, mkdirSync } from "node:fs";
 import {
+  CONTINUITY_AUDIT_KIND,
   CONTINUITY_ENVELOPE_VERSION,
+  CONTINUITY_ORIGINS,
+  CONTINUITY_VISIBILITIES,
   collidedRecordKey,
+  narrowestVisibility,
   recordSignature,
   type CoalescedContinuityRecord,
   type ContinuityEnvelopeV1,
+  type ContinuityOrigin,
   type ContinuityVisibility,
 } from "./continuity-envelope";
 
-export type ContinuityOrigin = "native" | "hindsight-import";
+export type { ContinuityOrigin };
 
 export interface ContinuityRecord extends CoalescedContinuityRecord {
   origin: ContinuityOrigin;
@@ -131,9 +136,28 @@ interface DeliveryRow {
   retry_at: number;
 }
 
-/** A record whose source came from a one-way Hindsight import must never flow back out. */
-function originOf(envelope: ContinuityEnvelopeV1): ContinuityOrigin {
-  return envelope.source.kind.startsWith("hindsight") ? "hindsight-import" : "native";
+/**
+ * A stored origin outside the vocabulary means the database was written by
+ * something other than this module. Refuse it instead of casting, so a corrupt
+ * or hand-edited row cannot be read as `native` and re-exported.
+ */
+function requireStoredOrigin(value: string): ContinuityOrigin {
+  if (!(CONTINUITY_ORIGINS as readonly string[]).includes(value)) {
+    throw new Error(`unknown continuity origin: ${value}`);
+  }
+  return value as ContinuityOrigin;
+}
+
+/**
+ * A stored visibility outside the vocabulary means the database was written by
+ * something other than this module. Rejecting it at the read boundary keeps a
+ * hand-edited row from being returned by a scoped read that was never asked for.
+ */
+function requireStoredVisibility(value: string): ContinuityVisibility {
+  if (!(CONTINUITY_VISIBILITIES as readonly string[]).includes(value)) {
+    throw new Error(`unknown continuity visibility: ${value}`);
+  }
+  return value as ContinuityVisibility;
 }
 
 function toRecord(row: RecordRow): ContinuityRecord {
@@ -141,7 +165,7 @@ function toRecord(row: RecordRow): ContinuityRecord {
     version: CONTINUITY_ENVELOPE_VERSION,
     identity: row.identity,
     actor: row.actor,
-    visibility: row.visibility as ContinuityVisibility,
+    visibility: requireStoredVisibility(row.visibility),
     source: { kind: row.source_kind, id: row.source_id, version: row.source_version },
     sessionId: row.session_id ?? undefined,
     runId: row.run_id ?? undefined,
@@ -157,7 +181,7 @@ function toRecord(row: RecordRow): ContinuityRecord {
     expiresAt: row.expires_at ?? undefined,
     idempotencyKey: row.idempotency_key,
     recordKey: row.record_key,
-    origin: row.origin as ContinuityOrigin,
+    origin: requireStoredOrigin(row.origin),
     supersededBy: row.superseded_by ?? undefined,
   };
 }
@@ -250,7 +274,7 @@ export class ContinuityLedger {
    * silently swallowed. A changed source version is simply a new key.
    */
   commit(envelope: ContinuityEnvelopeV1): CommitResult {
-    const origin = originOf(envelope);
+    const origin = envelope.origin;
     const signature = recordSignature(envelope);
 
     return this.db.transaction((): CommitResult => {
@@ -258,14 +282,14 @@ export class ContinuityLedger {
       const duplicate = sameKey.find((row) => recordSignature(toRecord(row)) === signature);
       if (duplicate) {
         const record = toRecord(duplicate);
-        return { created: false, record, delivery: this.delivery(record.recordKey) };
+        return { created: false, record, delivery: this.rawDelivery(record.recordKey) };
       }
 
       const recordKey =
         sameKey.length === 0 ? envelope.idempotencyKey : collidedRecordKey(envelope.idempotencyKey, signature);
-      const stored = this.recordByKey(recordKey);
+      const stored = this.rawRecordByKey(recordKey);
       if (stored) {
-        return { created: false, record: stored, delivery: this.delivery(stored.recordKey) };
+        return { created: false, record: stored, delivery: this.rawDelivery(stored.recordKey) };
       }
 
       this.db
@@ -299,7 +323,7 @@ export class ContinuityLedger {
           new Date().toISOString(),
         );
 
-      const record = this.recordByKey(recordKey)!;
+      const record = this.rawRecordByKey(recordKey)!;
       if (origin === "hindsight-import") {
         return { created: true, record };
       }
@@ -315,7 +339,7 @@ export class ContinuityLedger {
         )
         .run(outboxId, recordKey, recordKey, new Date().toISOString());
 
-      return { created: true, record, delivery: this.delivery(recordKey) };
+      return { created: true, record, delivery: this.rawDelivery(recordKey) };
     }).immediate();
   }
 
@@ -375,74 +399,167 @@ export class ContinuityLedger {
     if (changes === 0) throw new Error(`unknown delivery: ${outboxId}`);
   }
 
-  delivery(recordKey: string): DeliveryState | undefined {
-    const row = this.db
-      .query("SELECT * FROM continuity_deliveries WHERE record_key = ?")
-      .get(recordKey) as DeliveryRow | undefined;
-    return row ? toDelivery(row) : undefined;
+  /**
+   * Delivery state of one record. Scoped like every other read: a caller that may
+   * not read the record may not read its delivery progress either.
+   */
+  delivery(recordKey: string, query: ContinuityReadQuery): DeliveryState | undefined {
+    if (!this.recordByKey(recordKey, query)) return undefined;
+    return this.rawDelivery(recordKey);
   }
 
-  recordByKey(recordKey: string): ContinuityRecord | undefined {
+  /** One record by key, subject to the same identity and visibility rules as a bulk read. */
+  recordByKey(recordKey: string, query: ContinuityReadQuery): ContinuityRecord | undefined {
+    if (query.visibility.length === 0) return undefined;
+    const row = this.db
+      .query(`SELECT ${COLUMNS} FROM continuity_records WHERE record_key = ? AND ${this.scopePredicate(query)}`)
+      .get(recordKey, ...this.scopeParams(query)) as RecordRow | undefined;
+    return row ? toRecord(row) : undefined;
+  }
+
+  /** Internal read for transaction bodies and tests: no access decision is made here. */
+  private rawRecordByKey(recordKey: string): ContinuityRecord | undefined {
     const row = this.db
       .query(`SELECT ${COLUMNS} FROM continuity_records WHERE record_key = ?`)
       .get(recordKey) as RecordRow | undefined;
     return row ? toRecord(row) : undefined;
   }
 
+  private rawDelivery(recordKey: string): DeliveryState | undefined {
+    const row = this.db
+      .query("SELECT * FROM continuity_deliveries WHERE record_key = ?")
+      .get(recordKey) as DeliveryRow | undefined;
+    return row ? toDelivery(row) : undefined;
+  }
+
   /**
-   * Every record the caller may read, across subjects. Still scoped: it takes the
-   * same identity and visibility allowlist as a subject read, because a caller
-   * that may not see a row for one subject may not see it here either.
+   * Identity and visibility predicate shared by every scoped read.
+   *
+   * `self` and `trusted` stay inside the reading identity: no admission list for
+   * `trusted` exists yet, so it cannot honestly widen anything. `shared` is the
+   * one token that publishes beyond the owner, so its rows are reachable by any
+   * identity whose allowlist contains it. The allowlist is still a grant: a
+   * visibility nobody asked for is never returned, and an empty allowlist is
+   * short-circuited by each caller before this runs.
+   */
+  private scopePredicate(query: ContinuityReadQuery): string {
+    const clauses = query.visibility.map((visibility) =>
+      visibility === "shared" ? "visibility = 'shared'" : "(identity = ? AND visibility = ?)",
+    );
+    return `(${clauses.join(" OR ")})`;
+  }
+
+  private scopeParams(query: ContinuityReadQuery): string[] {
+    const params: string[] = [];
+    for (const visibility of query.visibility) {
+      if (visibility === "shared") continue;
+      params.push(query.identity, visibility);
+    }
+    return params;
+  }
+
+  /**
+   * Every record the caller may read, across subjects. Scoped: it takes the same
+   * identity and visibility allowlist as a subject read, because a caller that
+   * may not see a row for one subject may not see it here either.
    */
   records(query: ContinuityReadQuery): ContinuityRecord[] {
     if (query.visibility.length === 0) return [];
     return (this.db
       .query(
         `SELECT ${COLUMNS} FROM continuity_records
-         WHERE identity = ? AND visibility IN (${query.visibility.map(() => "?").join(", ")})
+         WHERE ${this.scopePredicate(query)}
          ORDER BY ingested_at, record_key`,
       )
-      .all(query.identity, ...query.visibility) as RecordRow[]).map(toRecord);
+      .all(...this.scopeParams(query)) as RecordRow[]).map(toRecord);
   }
 
   /**
    * Replaces an older record with a newer one. Only an explicit call does this:
    * a newer ingestion timestamp alone never establishes a newer real-world fact.
    *
-   * The supersession itself is recorded as an audit decision whose parents are
-   * both records. It carries no subject and no content of its own, so it can
-   * never surface as current advice for a subject, and replaying the same
-   * supersession (after a restart or a retry) is a no-op rather than a crash.
+   * The call is validated, not merely existence-checked:
+   * - a record cannot supersede itself, because that would leave the subject with
+   *   no current record and no successor;
+   * - both records must belong to the same identity and the same subject, so one
+   *   identity can neither erase another's state nor fold two subjects together;
+   * - an already-superseded record cannot be re-pointed, because two audit rows
+   *   claiming one record would disagree with the record's own state.
+   *
+   * The supersession itself is recorded as an audit row of its own kind
+   * (`supersession`) with `derived` epistemic status, so no evidence-counting
+   * path can mistake bookkeeping for a verified outcome. It carries no subject
+   * and no content of its own, so it can never surface as current advice, and it
+   * inherits the *narrower* of the two records' visibilities so it can never
+   * publish a `self` record's key to a wider audience.
    */
   supersede(oldRecordKey: string, newRecordKey: string, reason: string): void {
+    if (oldRecordKey === newRecordKey) {
+      throw new Error(`cannot supersede a record with itself: ${oldRecordKey}`);
+    }
     const auditKey = `${newRecordKey}:supersedes:${oldRecordKey}`;
+
     this.db.transaction(() => {
-      if (!this.recordByKey(oldRecordKey) || !this.recordByKey(newRecordKey)) {
+      const oldRecord = this.rawRecordByKey(oldRecordKey);
+      const newRecord = this.rawRecordByKey(newRecordKey);
+      if (!oldRecord || !newRecord) {
         throw new Error(`cannot supersede unknown record: ${oldRecordKey} -> ${newRecordKey}`);
       }
+      if (oldRecord.identity !== newRecord.identity) {
+        throw new Error(
+          `cannot supersede a record owned by another identity: ${oldRecord.identity} -> ${newRecord.identity}`,
+        );
+      }
+      if (oldRecord.subject !== newRecord.subject) {
+        throw new Error(
+          `cannot supersede across subjects: ${oldRecord.subject ?? "(none)"} -> ${newRecord.subject ?? "(none)"}`,
+        );
+      }
+      if (oldRecord.supersededBy !== undefined) {
+        // Replaying the same supersession (after a restart or a retry) is a no-op.
+        if (oldRecord.supersededBy === newRecordKey) return;
+        throw new Error(
+          `record ${oldRecordKey} is already superseded by ${oldRecord.supersededBy}`,
+        );
+      }
+      if (newRecord.supersededBy !== undefined) {
+        throw new Error(`cannot supersede with an already-superseded record: ${newRecordKey}`);
+      }
 
-      // Decide "already applied" from the write itself rather than a prior read.
-      // Two callers that both saw the audit row as absent cannot both insert:
-      // the primary key admits one, and the loser reads `changes = 0` and stops.
+      // Decide "already applied" from the write itself rather than from a prior
+      // read. Two callers that both saw the audit row as absent cannot both
+      // insert: the primary key admits one, and the loser re-reads the record.
       const now = new Date().toISOString();
       const audit = this.db
         .query(
           `INSERT OR IGNORE INTO continuity_records (${COLUMNS}, created_at)
-           SELECT ?, ?, identity, actor, visibility, source_kind, source_id, source_version,
-                  session_id, run_id, parent_run_id, event_time, ?, 'decision', 'verified', ?,
-                  scope, ?, NULL, expires_at, origin, NULL, ?
+           SELECT ?, ?, identity, actor, ?, source_kind, source_id, source_version,
+                  session_id, run_id, parent_run_id, event_time, ?, ?, 'derived', ?,
+                  scope, ?, NULL, NULL, origin, NULL, ?
            FROM continuity_records WHERE record_key = ?`,
         )
         .run(
           auditKey,
           auditKey,
+          narrowestVisibility(oldRecord.visibility, newRecord.visibility),
           now,
+          CONTINUITY_AUDIT_KIND,
           JSON.stringify([oldRecordKey, newRecordKey]),
           `superseded by ${newRecordKey}: ${reason}`,
           now,
           oldRecordKey,
         );
-      if (audit.changes === 0) return; // a replay: the audit row already exists
+
+      if (audit.changes === 0) {
+        // A row already sits at the audit key. That is only evidence a
+        // supersession was applied when the record itself says so; otherwise it
+        // is a caller-planted key and must not be mistaken for the decision.
+        const current = this.rawRecordByKey(oldRecordKey);
+        if (current?.supersededBy === newRecordKey) return;
+        throw new Error(
+          `audit key ${auditKey} is already occupied by an unrelated record; refusing to treat it as an applied supersession`,
+        );
+      }
 
       this.db
         .query("UPDATE continuity_records SET superseded_by = ? WHERE record_key = ?")
@@ -495,10 +612,9 @@ export class ContinuityLedger {
 
   private subjectRows(subject: string, options: SubjectQuery): RecordRow[] {
     if (options.visibility.length === 0) return [];
-    const params: string[] = [subject, options.identity, ...options.visibility];
     const sql = `SELECT ${COLUMNS} FROM continuity_records
-      WHERE subject = ? AND identity = ? AND visibility IN (${options.visibility.map(() => "?").join(", ")})`;
-    return this.db.query(sql).all(...params) as RecordRow[];
+      WHERE subject = ? AND ${this.scopePredicate(options)}`;
+    return this.db.query(sql).all(subject, ...this.scopeParams(options)) as RecordRow[];
   }
 
   close(): void {
