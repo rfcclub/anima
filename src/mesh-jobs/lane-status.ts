@@ -23,7 +23,7 @@ import { boundedStep, type BoundedStepStore } from "./bounded-step";
 import { ACTIVE_WORK_STATES, freeAuthorsForNewWork, slotsInUse } from "./slots";
 import { blockRaiseStatus, blockReasonClass, currentBlockRaiseKey, type BlockReasonClass } from "../work/block-raise";
 import { ASSIGNED_LABEL, findClaimedLabels, issueDigest12 } from "../work/approval";
-import { sameApprovalDigest, type WorkStore } from "../work/store";
+import { sameApprovalDigest, type WorkRecord, type WorkStore } from "../work/store";
 import type { TreeRead } from "../work/stops";
 
 /**
@@ -323,35 +323,43 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     ...(reviseStallMs === undefined ? {} : { reviseStallMs }),
     now,
   };
-  const blockedByIssue = new Map<string, { work: BlockedLaneWork; action: CandidateAction }>();
+  const blockedByIssue = new Map<string, { work: BlockedLaneWork; record: WorkRecord }>();
   for (const work of blocked) {
     // Only a class that could ever take a bounded step is offered; a start-expired or operator block is raised for a
     // person and is not a candidate the owner needs to be told about again.
     if (!retryEligible(work.reasonClass)) continue;
     const record = works.find((candidate) => candidate.workId === work.workId);
-    const action: CandidateAction = record && boundedStep(stepDeps, record) ? "lane" : "owner";
-    blockedByIssue.set(`${work.repo.toLowerCase()}#${work.issue}#${work.approvedDigest.toLowerCase().slice(0, 12)}`, { work, action });
+    if (!record) continue;
+    blockedByIssue.set(`${work.repo.toLowerCase()}#${work.issue}#${work.approvedDigest.toLowerCase().slice(0, 12)}`, { work, record });
   }
   /**
-   * Whether the dispatcher starts this unattempted approval on its own. A `lane` offer must survive every gate the
-   * dispatcher applies before it enqueues a start job, or the read promises a start that never happens: an
-   * `orca:assigned` issue, one carrying any `claimed:<agent>` label, one created before `notBefore`, one behind a work
-   * that is still open, or a pool with no free author is the owner's to decide. `assignee` mode additionally needs a
-   * remote verification of the assigning actor, which this read does not make, so those starts are offered to the
-   * owner too (rfcclub/anima#801 review).
+   * The issue-level gates the dispatcher applies before it moves *any* work for an issue: an `orca:assigned` issue,
+   * one carrying a `claimed:<agent>` label, one created before `notBefore`, one whose own read would fail closed, and
+   * `assignee` mode's remote verification of the assigning actor (which this read does not make). Both branches that
+   * can offer the lane a step read them: an unattempted approval's start, and a blocked work's continuation, whose
+   * dispatcher path (`recoverCheckpointedWork`) re-reads the issue with `issueStillNeedsWork` and
+   * `verifyAssigneeDispatch` before it enqueues (rfcclub/anima#801 review).
    */
-  const startAction = (repo: string, issue: NonNullable<ReturnType<typeof toIssue>>): CandidateAction => {
-    if (deps.dispatchMode === "assignee") return "owner";
-    if (issue.labels.includes(ASSIGNED_LABEL)) return "owner";
-    if (findClaimedLabels(issue.labels).length > 0) return "owner";
+  const issueGatesOpen = (repo: string, issue: NonNullable<ReturnType<typeof toIssue>>): boolean => {
+    if (deps.dispatchMode === "assignee") return false;
+    if (issue.labels.includes(ASSIGNED_LABEL)) return false;
+    if (findClaimedLabels(issue.labels).length > 0) return false;
     const notBefore = deps.notBefore;
     if (notBefore !== undefined && !(typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= notBefore)) {
-      return "owner";
+      return false;
     }
     // A work for the same issue is still open, whatever its approval digest: the dispatcher skips the start
     // ("work already active"), so an edited, re-approved issue behind a live work is the owner's to resolve
     // (rfcclub/anima#801 review).
-    if (openWorkBlocksStart(repo, issue)) return "owner";
+    return !openWorkBlocksStart(repo, issue);
+  };
+  /**
+   * Whether the dispatcher starts this unattempted approval on its own: the issue gates above, plus a free author in
+   * the configured pool (the dispatcher defers a start otherwise). A `lane` offer must survive every one of them, or
+   * the read promises a start that never happens (rfcclub/anima#801 review).
+   */
+  const startAction = (repo: string, issue: NonNullable<ReturnType<typeof toIssue>>): CandidateAction => {
+    if (!issueGatesOpen(repo, issue)) return "owner";
     // No configured author pool, or every author busy with a pull request: the dispatcher defers the start.
     if (!deps.work || freeAuthorsForNewWork(
       { listWorks: () => works, listEvents: (workId) => store.listEvents(workId) }, deps.work, now(), reviseStallMs,
@@ -364,8 +372,13 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     const key = `${repo.toLowerCase()}#${issue.number}#${issueDigest12(issue.body ?? "")}`;
     const entry = blockedByIssue.get(key);
     if (entry) {
+      // The bounded step is necessary but not sufficient: the dispatcher's continuation path also re-reads the issue
+      // (labels, claim, cutoff, assignee mode) before it enqueues, so the same gates decide the offer here
+      // (rfcclub/anima#801 review).
+      const step = boundedStep(stepDeps, entry.record);
+      const action: CandidateAction = step && issueGatesOpen(repo, issue) ? "lane" : "owner";
       approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt,
-        reason: entry.work.reasonClass, action: entry.action });
+        reason: entry.work.reasonClass, action });
       blockedByIssue.delete(key);
     } else if (!hasWork(repo, issue)) {
       approvedCandidates.push({ kind: "approved", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt,

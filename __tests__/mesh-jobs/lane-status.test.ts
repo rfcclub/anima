@@ -581,6 +581,21 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     expect(status.idle).toBe(false);
   });
 
+  test("a blocked work the dispatcher would re-read as ineligible is the owner's, not the lane's", async () => {
+    // The continuation branch re-reads the issue (`issueStillNeedsWork`, `verifyAssigneeDispatch`) before it enqueues,
+    // so the bounded step alone is not the answer: an issue now carrying a claim, an `orca:assigned` label or a stale
+    // cutoff is the owner's to resolve (rfcclub/anima#801 review).
+    const workId = stalled("execution time limit reached", 7);
+    mkdirSync(store.getWork(workId)!.root, { recursive: true });
+    const { gh } = github([issue(7, "body", ["orca:approved", "claimed:aria"])], []);
+    const claimed = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+    expect(claimed.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+
+    const other = github([issue(7, "body", ["orca:approved", "orca:assigned"])], []);
+    const assigned = await laneStatus({ store, repos: ["rfcclub/anima"], gh: other.gh, work: pool });
+    expect(assigned.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[7, "owner"]]);
+  });
+
   test("the slot count uses the dispatcher's reviseStallMs, not the default", async () => {
     // A revising work whose last progress is older than `work.reviseStallMs` is idle by the dispatcher's own clock, so
     // the read must count the same way or it reports a busy lane the dispatch sees as idle (rfcclub/anima#801 review).
