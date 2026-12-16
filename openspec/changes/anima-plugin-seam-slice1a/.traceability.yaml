@@ -1,0 +1,17 @@
+scenarios:
+  - scenario: operator-enabled-startup-plugin-loader-no-op-when-empty-and-valid-plugin-loading-without-execution
+    test: __tests__/plugins/loader.test.ts
+    assertion: '[AC-1] returns no-op on empty enabled list and loads valid plugin with canonical paths without executing it'
+    status: passing
+  - scenario: pure-plugin-manifest-validation-strict-manifest-schema-and-size-enforcement
+    test: __tests__/plugins/loader.test.ts
+    assertion: '[AC-2] rejects oversized, symlink, malformed, unknown-key, bad-id, bad-tool, and network-capability manifests without leaking paths or raw content'
+    status: passing
+  - scenario: operator-enabled-startup-plugin-loader-capability-grant-subset-and-entrypoint-containment-enforcement
+    test: __tests__/plugins/loader.test.ts
+    assertion: '[AC-3] skips ungranted capabilities, escaped entrypoints or plugin dirs, and non-executable entrypoints while valid siblings still load'
+    status: passing
+  - scenario: operator-enabled-startup-plugin-loader-reserved-and-duplicate-tool-collision-rejection
+    test: __tests__/plugins/loader.test.ts
+    assertion: '[AC-4] skips plugins with reserved built-in or duplicate tool names while keeping valid plugins loaded'
+    status: passing

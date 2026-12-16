@@ -1,0 +1,8 @@
+## Acceptance Criteria
+
+- AC-1: WHEN probing configured owned launchd labels THEN invoke launchctl with argument array ["print", "gui/<uid>/<label>"] without a shell under bounded timeout and output limits and return LaunchdProbe { label, output } with stdout on exit 0 or output: null on non-zero exit, execution error, timeout, or output overflow
+- AC-2: WHEN probing configured TCP listening ports THEN invoke lsof with a read-only argument array without a shell under bounded timeout and output limits, returning a complete empty PortProbe only on clean no-match and returning unknown with a bounded non-sensitive reason on stderr or permission error, other non-zero exit, execution error, timeout, or truncated or malformed output
+- AC-3: WHEN a port listener PID equals exactly one configured job PID from the same collection THEN render that listener with the exact configured label and PID so checkLaunchd, checkCrashLoop, and checkPorts recognize owner-only listeners as pass and deduplicate IPv4 and IPv6 records for the same PID
+- AC-4: WHEN a port's expected owner PID is known from the same collection and a listener has a distinct non-ambiguous PID THEN preserve that distinct PID as a foreign listener so checkPorts reports fail for foreign-only or owner-plus-foreign listeners
+- AC-5: WHEN a port's expected owner launchd PID is missing, multiple configured labels resolve to the same PID, or lsof output is incomplete or unparseable THEN return unknown for that port without fabricating an empty or passing observation and without misreporting other ports or jobs as healthy
+- AC-6: WHEN the config contains an invalid label or port THEN return unknown or reject before invoking any command

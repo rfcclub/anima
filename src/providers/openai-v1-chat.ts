@@ -1,13 +1,39 @@
+import { version } from "../../package.json";
 import type { ProviderDef, ProviderModelDef } from "../config/types";
 import { ProviderError, type Provider, type ProviderMessage, type ProviderRequest, type ProviderResponse } from "./interface";
+import { isLoopbackBaseUrl } from "../shared-knowledge/boundary";
+
+export function openCodeGoMetadata(
+  config: Pick<ProviderDef, "id" | "baseUrl">,
+  request: Pick<ProviderRequest, "agent" | "sessionId">,
+): { userAgent: string; sessionId: string } | undefined {
+  if (config.id !== "opencode-go-oai") {
+    const url = URL.parse(config.baseUrl);
+    if (url?.origin !== "https://opencode.ai" || !/^\/zen\/go(?:\/|$)/.test(url.pathname)) {
+      return undefined;
+    }
+  }
+
+  const agent = /^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(request.agent) ? request.agent : "agent";
+  const clientVersion = /^[a-z0-9][a-z0-9.+-]{0,63}$/i.test(version) ? version : "unknown";
+  return {
+    userAgent: `anima/${clientVersion} (${agent})`,
+    sessionId: request.sessionId?.trim() || `anima:${request.agent}`,
+  };
+}
 
 export class OpenAIv1ChatProvider implements Provider {
   readonly name: string;
   readonly sharedSafe: boolean;
+  readonly localOnly: boolean;
+
+  /** Rejected reasoning efforts already warned about, per turn (the turn's abort signal is shared by all of its queries). */
+  private readonly warnedEfforts = new WeakMap<AbortSignal, Set<string>>();
 
   constructor(private readonly config: ProviderDef) {
     this.name = config.id;
     this.sharedSafe = config.sharedSafe ?? false;
+    this.localOnly = isLoopbackBaseUrl(config.baseUrl);
   }
 
   // Providers using api: anthropic-messages that require explicit cache_control breakpoints.
@@ -16,10 +42,6 @@ export class OpenAIv1ChatProvider implements Provider {
 
   private get isAnthropic(): boolean {
     return this.config.api === "anthropic-messages";
-  }
-
-  private get isOpenCodeGo(): boolean {
-    return this.config.id === "opencode-go-oai" || this.config.baseUrl.includes("opencode.ai/zen/go");
   }
 
   async query(req: ProviderRequest): Promise<ProviderResponse> {
@@ -52,9 +74,14 @@ export class OpenAIv1ChatProvider implements Provider {
             "Content-Type": "application/json",
           };
 
-      const requestHeaders = { ...headers, ...this.config.headers };
-      if (this.isOpenCodeGo) {
-        requestHeaders["x-opencode-session"] = req.sessionId?.trim() || `anima:${req.agent}`;
+      const configuredHeaders = { ...headers, ...this.config.headers };
+      const metadata = openCodeGoMetadata(this.config, req);
+      let requestHeaders: HeadersInit = configuredHeaders;
+      if (metadata) {
+        const openCodeHeaders = new Headers(configuredHeaders);
+        openCodeHeaders.set("User-Agent", metadata.userAgent);
+        openCodeHeaders.set("x-opencode-session", metadata.sessionId);
+        requestHeaders = openCodeHeaders;
       }
 
       response = await fetch(this.url(), {
@@ -100,12 +127,35 @@ export class OpenAIv1ChatProvider implements Provider {
       ...(req.tools ? { tools: req.tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: 'parameters' in t ? t.parameters : t.input_schema } })) } : {}),
       ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
     };
+    // A request-level reasoning effort wins over extraParams, but only for values the model entry lists:
+    // an unlisted value would be rejected by the endpoint, so it is dropped with one warning.
+    const requestedEffort = req.reasoningEffort?.trim();
+    if (requestedEffort) {
+      if (model.reasoningEfforts?.includes(requestedEffort)) {
+        body.reasoning_effort = requestedEffort;
+      } else {
+        // An explicit request the model cannot take must not fall back to a configured value of the same field.
+        delete body.reasoning_effort;
+        this.warnUnlistedEffort(model.id, requestedEffort, req.signal);
+      }
+    }
     // Streaming needs stream_options.include_usage or the final chunk never
     // carries usage — cost tracking would silently go blind.
     if (body.stream === true && body.stream_options === undefined) {
       body.stream_options = { include_usage: true };
     }
     return body;
+  }
+
+  private warnUnlistedEffort(modelId: string, value: string, turn?: AbortSignal): void {
+    if (turn) {
+      const seen = this.warnedEfforts.get(turn) ?? new Set<string>();
+      const key = `${modelId}\u0000${value}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      this.warnedEfforts.set(turn, seen);
+    }
+    console.warn(`[providers] ${this.config.id}/${modelId}: reasoning_effort "${value}" is not listed in reasoningEfforts; sending the model default`);
   }
 
   private parseOpenAIResponse(parsed: OpenAIChatResponse, sentModel?: string): ProviderResponse {

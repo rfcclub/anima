@@ -34,6 +34,7 @@ export const SURFACES: Record<string, Surface> = {
   codex: { clientId: "codex", surfaceId: (agent) => `codex-${agent}` },
   omp: { clientId: "omp", surfaceId: (agent) => `${agent}-omp` },
   reasonix: { clientId: "reasonix", surfaceId: (agent) => `reasonix-${agent}` },
+  agy: { clientId: "agy", surfaceId: (agent) => `agy-${agent}` },
 };
 
 export interface PrepareOptions {
