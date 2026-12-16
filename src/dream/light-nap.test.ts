@@ -1,5 +1,5 @@
 import { test, expect, beforeEach, afterEach } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { acquireBeamFileLock, appendBeamEntries, parseBeamEntries, type BeamEntry } from "./light-nap";
@@ -337,4 +337,28 @@ test("clearing a dead waiter's marker never deletes a successor's live marker", 
 
   // The successor's live marker survives: it still fences reclamation for its owner.
   expect(JSON.parse(readFileSync(`${lockPath}.break`, "utf-8")).token).toBe("successor-live");
+});
+
+test("a failed publish leaves the previous file intact", async () => {
+  const beamsDir = join(dir, "staging", "beams");
+  mkdirSync(beamsDir, { recursive: true });
+  const filePath = join(beamsDir, "2026-09-13.md");
+  writeFileSync(filePath, "# Beams — 2026-09-13\n\n## Beam — old\n- Agent: hana\n\n");
+
+  // Make the directory refuse new entries: the temporary file cannot be
+  // created, so the publish must abort before the visible file changes. An
+  // in-place rewrite would have truncated the beams already on disk.
+  chmodSync(beamsDir, 0o500);
+  try {
+    await expect(appendBeamEntries(dir, [makeBeam()])).rejects.toThrow();
+  } finally {
+    chmodSync(beamsDir, 0o700);
+  }
+  expect(readFileSync(filePath, "utf-8")).toBe("# Beams — 2026-09-13\n\n## Beam — old\n- Agent: hana\n\n");
+}, 20_000);
+
+test("a completed append leaves no temporary publish file behind", async () => {
+  await appendBeamEntries(dir, [makeBeam()]);
+  const leftovers = readdirSync(join(dir, "staging", "beams")).filter((name) => name.endsWith(".tmp"));
+  expect(leftovers).toEqual([]);
 });

@@ -26,6 +26,7 @@ import { baseForRepo, DEFAULT_AUTHOR, DEFAULT_CAPS } from "./config";
 import { createSessionExecutor } from "./executor";
 import type { WorkerAdapter, WorkerAdapterInput, WorkerAdapterResult } from "./adapter";
 import { createLowAdapter } from "./adapter-low";
+import { buildLaneView, type LaneView } from "./lane";
 import { workAuthorIdentity } from "./author-identity";
 import { createContainerRunner } from "./container-runner";
 import { laneAgents } from "./lane-agents";
@@ -134,6 +135,24 @@ export function buildHostCheckpoint(
 /** Recovery additionally binds Git's worktree and gitdir to the recorded workspace. */
 export function gitInRecoveryTree(cwd: string, args: string[]): string {
   return readRecoveryTreeGit(cwd, args, { denyReadRoots: defaultDenyReadRoots() });
+}
+
+/**
+ * The author's programming view for a work session (rfcclub/anima#420), resolved from the agent's substrate map.
+ * An author without a map has no view and works exactly as before, so adding this context never blocks an author
+ * that has no map. A map that exists but cannot be read or parsed is a load failure (a named stop), never a
+ * silent "no substrate map".
+ */
+export function authorSubstrateView(
+  loader: Pick<AgentLoader, "substrate">,
+): (author: string) => Promise<LaneView | undefined> {
+  return async (author) => {
+    const { substrateAdapter, substrateViewLayer, substrateError } = await loader.substrate(author);
+    if (substrateError) throw substrateError;
+    if (!substrateAdapter || !substrateViewLayer) return undefined;
+    // The view is built for the map's own agent id, so an aliased author name still reads the canonical identity.
+    return buildLaneView({ layer: substrateViewLayer, adapter: substrateAdapter, agentId: substrateAdapter.agentId });
+  };
 }
 
 /** Bind a retry's producer identity and both requests to one registration, even if presence rejoins. */
@@ -302,6 +321,7 @@ export async function createProductionWorkRuntime(input: ProductionWorkInput): P
       type: config.fallback!.provider,
     }) } : {}),
     loadIdentity: (name) => loader.loadIdentity(name),
+    substrateView: authorSubstrateView(loader),
     issue: (work) => github.issue(work.repo, work.issue),
     reviewFeedback: reviewFeedback(workGithub, config, store),
     readHandoff: (work) => readLimitHandoff(store, work),

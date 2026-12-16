@@ -432,7 +432,17 @@ async function appendBeamsForDate(
     lines.push("");
   }
 
-  await writeFile(filePath, existing + lines.join("\n"), "utf-8");
+  // Publish by atomic replacement: an interrupted write must never truncate
+  // the beams already on disk. The temporary file lives beside the target so
+  // the rename stays on one filesystem.
+  const tempPath = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    await writeFile(tempPath, existing + lines.join("\n"), "utf-8");
+    await rename(tempPath, filePath);
+  } catch (error) {
+    await unlinkQuietly(tempPath);
+    throw error;
+  }
 }
 
 export class LightNap {
