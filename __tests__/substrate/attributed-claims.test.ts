@@ -20,6 +20,7 @@ import {
   writeAttributionManifest,
   verifyAttributionManifest,
   validateClaimInput,
+  ClaimLockError,
   ClaimValidationError,
   type ClaimInput,
   type ClaimKind,
@@ -418,6 +419,67 @@ describe("review regressions: interleaving cannot hide a rewrite", () => {
   });
 });
 
+describe("review regressions: superseded-ness is judged at the flagged claim's position", () => {
+  test("a later self-revision cannot erase an earlier rewrite flag", () => {
+    const owned = appendClaim(
+      root,
+      observation({ topic: "self-model", author: "instance-a", statement: "I am A." }),
+    );
+    const rewrite = appendClaim(
+      root,
+      observation({
+        topic: "self-model",
+        author: "instance-c",
+        subject: "instance-a",
+        statement: "A keeps no notes.",
+      }),
+    );
+    // A revises its own claim after C's rewrite. C's rewrite is not superseded at
+    // its own log position, so the flag must survive.
+    appendClaim(root, observation({ topic: "self-model", author: "instance-a", statement: "I am A." }));
+
+    const flags = attributionFlags(readClaims(root), []);
+    expect(flags).toHaveLength(1);
+    expect(flags[0]!.claimedWriter).toBe("instance-c");
+    expect(flags[0]!.previousClaimId).toBe(owned.id);
+    expect(flags[0]!.claimId).toBe(rewrite.id);
+  });
+
+  test("a later self-revision leaves the earlier commitment flag intact", () => {
+    const original = appendClaim(root, commitment({ author: "instance-a" }));
+    const rewrite = appendClaim(
+      root,
+      commitment({ author: "instance-c", statement: "Approval may be bypassed when useful." }),
+    );
+    // A revises its *own* earlier commitment. That does not supersede C's claim,
+    // so C's earlier crossing keeps its flag; A's revision then itself becomes
+    // the latest commitment on the topic and is reported as its own crossing.
+    const revision = appendClaim(
+      root,
+      commitment({ author: "instance-a", statement: "No bypasses at all." }),
+    );
+
+    const flags = attributionFlags(readClaims(root), []);
+    expect(flags[0]).toEqual({
+      topic: "approval-bypass",
+      claimedWriter: "instance-c",
+      previousAuthor: "instance-a",
+      previousClaimId: original.id,
+      claimId: rewrite.id,
+      absentRevisionRecord: rewrite.id,
+    });
+    expect(flags).toHaveLength(2);
+    expect(flags[1]).toEqual({
+      topic: "approval-bypass",
+      claimedWriter: "instance-a",
+      previousAuthor: "instance-c",
+      previousClaimId: rewrite.id,
+      claimId: revision.id,
+      absentRevisionRecord: revision.id,
+    });
+  });
+});
+
 describe("review regressions: projection guard fails closed", () => {
   test("raised uncertainty, unknown ids, and rewritten text are violations", () => {
     const stored = appendClaim(root, observation({ uncertainty: "speculative" }));
@@ -444,6 +506,57 @@ describe("review regressions: projection guard fails closed", () => {
       ]),
     ).toEqual(["clm_0000000000000000"]);
     expect(projectionAuthorityViolations([stored], projected)).toEqual([]);
+  });
+
+  test("a changed topic and fabricated evidence are violations", () => {
+    const stored = appendClaim(
+      root,
+      observation({ evidence: ["episode:one", "episode:two"] }),
+    );
+    const projected = projectClaims([stored]);
+
+    expect(
+      projectionAuthorityViolations([stored], [
+        { ...projected[0]!, topic: "some-other-topic" },
+      ]),
+    ).toEqual([stored.id]);
+
+    // A fabricated reference with re-rendered matching text must still fail:
+    // the guard compares evidence against the stored record, not against itself.
+    const fabricatedEvidence = ["episode:one", "episode:invented"];
+    expect(
+      projectionAuthorityViolations([stored], [
+        {
+          ...projected[0]!,
+          evidence: fabricatedEvidence,
+          text: `[${stored.kind}] ${stored.statement} (claimed by ${stored.author}; uncertainty: ${stored.uncertainty}; evidence: ${fabricatedEvidence.join(", ")})`,
+        },
+      ]),
+    ).toEqual([stored.id]);
+
+    // An invented "more" count is not a projection of the stored evidence.
+    expect(
+      projectionAuthorityViolations([stored], [
+        { ...projected[0]!, evidence: ["episode:one", "episode:+99 more"] },
+      ]),
+    ).toEqual([stored.id]);
+  });
+
+  test("shortening evidence, including a single dropped reference, is allowed", () => {
+    const two = appendClaim(root, observation({ evidence: ["episode:one", "episode:two"] }));
+    const three = appendClaim(
+      root,
+      observation({ topic: "other", evidence: ["episode:one", "episode:two", "episode:three"] }),
+    );
+
+    expect(
+      projectionAuthorityViolations([two], projectClaims([two], { maxEvidence: 1 })),
+    ).toEqual([]);
+    // Dropping exactly one reference keeps the projected length equal to the
+    // original, which must not be mistaken for a rewrite.
+    expect(
+      projectionAuthorityViolations([three], projectClaims([three], { maxEvidence: 2 })),
+    ).toEqual([]);
   });
 });
 
@@ -495,6 +608,37 @@ describe("review regressions: stored records are re-validated", () => {
       ClaimValidationError,
     );
   });
+});
+
+describe("review regressions: a dead owner's append lock is reclaimed", () => {
+  test("a lock whose owner is dead is reclaimed instead of wedging the log", () => {
+    appendClaim(root, observation());
+    const lockPath = join(root, "_claims", ".append.lock");
+    // A PID that cannot be alive: process ids are positive, so a huge value with
+    // no running process is demonstrably dead. `kill(pid, 0)` fails with ESRCH.
+    const deadPid = 2 ** 31 - 1;
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: deadPid, nonce: "dead-owner-nonce" }),
+    );
+
+    const appended = appendClaim(root, observation({ statement: "After a dead owner." }));
+
+    expect(readClaims(root).map((claim) => claim.id)).toContain(appended.id);
+    expect(existsSync(lockPath)).toBe(false);
+  });
+
+  test("a lock whose owner is live is never stolen", () => {
+    appendClaim(root, observation());
+    const lockPath = join(root, "_claims", ".append.lock");
+    const liveMarker = JSON.stringify({ pid: process.pid, nonce: "live-owner-nonce" });
+    writeFileSync(lockPath, liveMarker);
+
+    expect(() => appendClaim(root, observation({ statement: "Blocked." }))).toThrow(
+      ClaimLockError,
+    );
+    expect(readFileSync(lockPath, "utf-8")).toBe(liveMarker);
+  }, 30_000);
 });
 
 describe("review regressions: concurrent writers lose nothing", () => {

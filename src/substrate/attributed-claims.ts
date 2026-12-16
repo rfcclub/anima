@@ -21,9 +21,11 @@ import {
   fstatSync,
   fsyncSync,
   mkdirSync,
+  linkSync,
   openSync,
   readFileSync,
   readSync,
+  renameSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -306,6 +308,9 @@ function withAppendLock<T>(root: string, fn: () => T, options: WithAppendLockOpt
   }
 }
 
+/** Distinguishes same-process reclaim attempts; the pid already separates processes. */
+let reclaimAttempts = 0;
+
 function reclaimDeadAppendLock(lockPath: string): boolean {
   let marker: string;
   try {
@@ -328,14 +333,35 @@ function reclaimDeadAppendLock(lockPath: string): boolean {
     return false;
   }
   try {
-    // Re-check the marker immediately before removing the lock so a
-    // release/reacquire cannot be mistaken for the stale owner just
-    // inspected. Use an atomic rename-to-temp plus unlink of the temp so a
-    // waiter preempted between the recheck and the unlink cannot delete a
-    // successor's newly acquired lock.
-    if (readFileSync(lockPath, "utf-8") !== marker) return false;
-    const tmpPath = `${lockPath}.${process.pid}.${Date.now()}.reclaim`;
+    // Compare-and-delete by atomic move. `rename` is the only step that touches
+    // the shared lock path, so it removes the stale lock in one atomic call and
+    // exactly one reclaimer can win it; nothing is unlinked by path after a
+    // recheck, so the classic "recheck then unlink" window is gone. The moved
+    // file is then verified: when its content is no longer the stale marker we
+    // lost a race with a successor, so it is put back without clobbering a
+    // newer lock and this attempt backs off.
+    //
+    // Residual window, accepted deliberately: if a successor acquires the lock
+    // and this call renames that fresh lock away before verifying, the lock path
+    // is briefly absent and a third appender can enter. The append path is the
+    // correctness backstop — every record is one O_APPEND write plus fsync of a
+    // self-contained JSON line, so two appenders produce two intact lines and
+    // never a torn one; the lock only orders read-modify-append bookkeeping
+    // (version, supersedes) and a lost race is retried, never corrupted.
+    const tmpPath = `${lockPath}.${process.pid}.${++reclaimAttempts}.reclaim`;
     renameSync(lockPath, tmpPath);
+    if (readFileSync(tmpPath, "utf-8") !== marker) {
+      try {
+        // `link` fails with EEXIST when a newer lock already exists, so a
+        // restore never overwrites one; the captured duplicate is then dropped.
+        linkSync(tmpPath, lockPath);
+      } catch {
+        // A newer lock is already in place; the captured file is a superseded
+        // duplicate and safe to remove.
+      }
+      unlinkSync(tmpPath);
+      return false;
+    }
     unlinkSync(tmpPath);
     return true;
   } catch {
@@ -698,19 +724,28 @@ function shortenEvidence(evidence: string[], maxEvidence?: number): string[] {
   return [...kept, `episode:+${dropped} more`];
 }
 
+/**
+ * True when the projected evidence is the stored evidence or a shortening of
+ * it: a prefix of the original references closed by exactly one
+ * `episode:+N more` summary whose count is the number of references actually
+ * dropped. Anything else — a reference that was never stored, an invented
+ * count, or a summary with no dropped references — is not a projection of the
+ * stored evidence.
+ */
 function isProjectedEvidence(originalEvidence: string[], projectedEvidence: string[]): boolean {
-  if (projectedEvidence.length > originalEvidence.length) return false;
-  const prefixLength = projectedEvidence.length < originalEvidence.length
-    ? projectedEvidence.length - 1
-    : projectedEvidence.length;
-  for (let i = 0; i < prefixLength; i++) {
-    if (projectedEvidence[i] !== originalEvidence[i]) return false;
+  const summary = /^episode:\+(\d+) more$/.exec(projectedEvidence[projectedEvidence.length - 1] ?? "");
+  // No summary token: the projection kept every reference, so it must carry the
+  // stored evidence verbatim. A reference that was never stored fails here.
+  const kept = summary ? projectedEvidence.slice(0, -1) : projectedEvidence;
+  if (kept.length > originalEvidence.length) return false;
+  for (let index = 0; index < kept.length; index++) {
+    if (kept[index] !== originalEvidence[index]) return false;
   }
-  if (projectedEvidence.length < originalEvidence.length) {
-    const last = projectedEvidence[projectedEvidence.length - 1];
-    if (!last.startsWith("episode:+") || !last.endsWith(" more")) return false;
-  }
-  return true;
+  if (!summary) return kept.length === originalEvidence.length;
+  // A summary token must actually replace dropped references, and its count must
+  // be that many: an invented count or a token with nothing dropped is refused.
+  const dropped = originalEvidence.length - kept.length;
+  return dropped > 0 && Number(summary[1]) === dropped;
 }
 
 function renderProjectedText(claim: ClaimRecord, evidence: string[]): string {
@@ -781,6 +816,12 @@ export function projectionAuthorityViolations(
  * before. An intervening claim by anyone else therefore cannot hide a
  * rewrite, and a first claim about another instance's self-model on a topic
  * the instance itself has written on is still flagged.
+ *
+ * Superseded-ness is judged *as of the claim's own log position*: a claim is
+ * superseded only once a later record names it, so a later revision can never
+ * retroactively erase an earlier crossing. A revision that itself moves the
+ * latest commitment away from another author is a crossing at its own
+ * position and is reported separately, never in place of the earlier one.
  */
 export function attributionFlags(
   claims: ClaimRecord[],
