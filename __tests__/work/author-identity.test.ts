@@ -11,10 +11,11 @@ describe("work author identity", () => {
     expect(workAuthorIdentity("erza", apps)).toEqual({ name: "erza-gotako[bot]", email: "338367015+erza-gotako[bot]@users.noreply.github.com" });
   });
 
-  test("never builds <agent>@users.noreply.github.com, which GitHub maps to the account with that login", () => {
+  test("never builds <agent>@users.noreply.github.com or <agent>@anima.local", () => {
     for (const agent of ["maria", "2b", "coda", "nobot", "unknown", "A B", "torvalds"]) {
       expect(workAuthorIdentity(agent, apps).email).toMatch(/@anima\.invalid$/);
       expect(workAuthorIdentity(agent, apps).email).not.toBe(`${agent.toLowerCase()}@users.noreply.github.com`);
+      expect(workAuthorIdentity(agent, apps).email).not.toBe(`${agent.toLowerCase()}@anima.local`);
     }
     expect(workAuthorIdentity("erza", apps).email).toMatch(/^\d+\+[a-z0-9-]+\[bot\]@users\.noreply\.github\.com$/);
   });
