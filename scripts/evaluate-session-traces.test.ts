@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -266,6 +266,99 @@ describe("evaluate-session-traces.sh", () => {
     runOk(held.root);
     runOk(held.root);
     expect(ledger(held.traces)).toEqual([{ trace: 'q"uote.md', outcome: "borderline", score: 3, criteria: 4 }]);
+  });
+
+  // Both permission-based cases need a non-root user: root bypasses the mode bits.
+  const notRoot = process.getuid?.() !== 0;
+
+  test.skipIf(!notRoot)("a failed embers write leaves the trace pending so the promotion is not lost", () => {
+    const { root, kai, traces } = fixture("# Kai gates\n\n- words >= 1\n");
+    writeFileSync(join(traces, "p.md"), passing);
+
+    // An existing read-only embers file makes the append fail after scoring.
+    const embers = join(kai, "EMBERS.md");
+    const existing = "# EMBERS\n\nearlier promotion\n";
+    writeFileSync(embers, existing);
+    chmodSync(embers, 0o444);
+    try {
+      const result = run(root);
+      expect(result.code).not.toBe(0);
+
+      // Nothing was relocated: the trace is still pending, so the next run retries
+      // instead of the promotion disappearing.
+      expect(readdirSync(traces).filter((name) => name.endsWith(".md"))).toEqual(["p.md"]);
+      expect(existsSync(join(traces, "promoted", "p.md"))).toBe(false);
+      expect(readFileSync(embers, "utf8")).toBe(existing);
+    } finally {
+      chmodSync(embers, 0o644);
+    }
+
+    const retry = runOk(root);
+    expect(retry.out).toContain("promoted=1");
+    expect(readFileSync(embers, "utf8")).toContain("## p");
+    expect(ledger(traces)).toEqual([{ trace: "p.md", outcome: "promoted", score: 1, criteria: 1 }]);
+  });
+
+  test.skipIf(!notRoot)("an unreadable ledger aborts the run instead of wiping its history", () => {
+    const { root, kai, traces } = fixture("# Kai gates\n\n- words >= 1\n");
+    const ledgerFile = join(traces, "evaluations.jsonl");
+    const existing = '{"trace":"old.md","outcome":"promoted","score":1,"criteria":1}\n';
+    writeFileSync(ledgerFile, existing);
+    chmodSync(ledgerFile, 0o000);
+    writeFileSync(join(traces, "p.md"), passing);
+
+    let result;
+    try {
+      result = run(root);
+    } finally {
+      chmodSync(ledgerFile, 0o644);
+    }
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain("ledger");
+    // The prior history survives: a grep failure never truncates the ledger.
+    expect(readFileSync(ledgerFile, "utf8")).toBe(existing);
+    expect(existsSync(join(kai, "EMBERS.md"))).toBe(false);
+  });
+
+  test("a trace promoted under a suffixed name keeps one ledger line", () => {
+    const { root, kai, traces } = fixture();
+    mkdirSync(join(traces, "promoted"), { recursive: true });
+    writeFileSync(join(traces, "promoted", "t.md"), "earlier promotion\n");
+    const file = join(traces, "t.md");
+
+    // Pruned first...
+    writeFileSync(file, failing);
+    runOk(root);
+    expect(ledger(traces)).toEqual([{ trace: "t.md", outcome: "pruned", score: 0, criteria: 4 }]);
+
+    // ...then completed and promoted as t~1.md: the ledger line is replaced, not duplicated.
+    writeFileSync(file, passing);
+    runOk(root);
+    expect(readFileSync(join(kai, "EMBERS.md"), "utf8")).toContain("## t~1");
+    expect(ledger(traces)).toEqual([{ trace: "t.md", outcome: "promoted", score: 4, criteria: 4 }]);
+  });
+
+  test("KAI_BORDERLINE_RATIO above one is rejected", () => {
+    const { root, traces } = fixture("# Kai gates\n\n- words >= 1\n- words >= 500\n");
+    writeFileSync(join(traces, "p.md"), passing);
+
+    const result = run(root, { KAI_BORDERLINE_RATIO: "1.5" });
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain("KAI_BORDERLINE_RATIO");
+    expect(readdirSync(traces)).toEqual(["p.md"]);
+    expect(existsSync(join(traces, "evaluations.jsonl"))).toBe(false);
+  });
+
+  test("control bytes in a trace name keep the ledger valid JSONL", () => {
+    const { root, traces } = fixture("# Kai gates\n\n- words >= 1\n");
+    const name = "bad\x01vt\x0bname.md";
+    writeFileSync(join(traces, name), passing);
+
+    runOk(root);
+    // A strict parse of every line must succeed: no raw C0 bytes in the JSON string.
+    const entries = ledger(traces);
+    expect(entries).toEqual([{ trace: name, outcome: "promoted", score: 1, criteria: 1 }]);
+    expect(readFileSync(join(traces, "evaluations.jsonl"), "utf8")).toContain("\\u000b");
   });
 
   test("an empty pending set is a no-op success", () => {

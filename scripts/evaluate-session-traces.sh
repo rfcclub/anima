@@ -14,7 +14,8 @@
 #
 # Every run scores the whole pending set, so a trace left pending is re-scored
 # once the owner completes it. Each trace keeps exactly one line in
-# session-traces/evaluations.jsonl: the latest decision replaces the previous one.
+# session-traces/evaluations.jsonl, keyed on its pending name: the latest decision
+# replaces the previous one, even when the stored file took a suffixed name.
 #
 # Criteria format in GATES.md, one per line:
 #   - <metric> <op> <value>
@@ -38,10 +39,14 @@
 #   KAI_GATES              criteria file (default: $KAI_DIR/GATES.md)
 #   KAI_EMBERS             embers file (default: $KAI_DIR/EMBERS.md)
 #   KAI_BORDERLINE_RATIO   >= this ratio stays pending, below it is pruned (default: 0.75)
+#                          a fraction, so it must be <= 1
 #   KAI_MIN_CRITERIA       refuse to run with fewer criteria (default: 1, minimum: 1)
 #
 # Exit codes: 0 success, 1 the check could not run (missing GATES.md/criteria,
-# malformed criteria, invalid threshold, unreadable trace), 2 usage error.
+# malformed criteria, invalid threshold, unreadable trace or ledger), 2 usage error.
+#
+# A promotion is written to EMBERS.md before the trace is relocated, so a failed
+# embers write leaves the trace pending and the next run retries it.
 set -euo pipefail
 
 DRY_RUN=0
@@ -70,6 +75,10 @@ fail() { echo "evaluate-session-traces.sh: $*" >&2; exit 1; }
 NUMERIC='^-?[0-9]+(\.[0-9]+)?$'
 
 [[ "$BORDERLINE_RATIO" =~ ^[0-9]+(\.[0-9]+)?$ ]] || fail "invalid KAI_BORDERLINE_RATIO: $BORDERLINE_RATIO"
+# The ratio is a fraction: anything above 1 would prune traces that meet no gate.
+if awk -v r="$BORDERLINE_RATIO" 'BEGIN { exit !(r + 0 > 1) }'; then
+  fail "invalid KAI_BORDERLINE_RATIO: $BORDERLINE_RATIO (must be <= 1)"
+fi
 [[ "$MIN_CRITERIA" =~ ^[0-9]+$ ]] || fail "invalid KAI_MIN_CRITERIA: $MIN_CRITERIA"
 (( MIN_CRITERIA >= 1 )) || fail "invalid KAI_MIN_CRITERIA: $MIN_CRITERIA (must be >= 1)"
 [[ -f "$GATES_FILE" ]] || fail "no GATES.md at $GATES_FILE — refusing to score traces without gate criteria"
@@ -154,18 +163,25 @@ ratio_meets() {
 
 # json_escape <string> -> the string with JSON string metacharacters escaped
 json_escape() {
-  local s="$1"
+  local s="$1" i ch
   s="${s//\\/\\\\}"
   s="${s//\"/\\\"}"
   s="${s//$'\n'/\\n}"
   s="${s//$'\r'/\\r}"
   s="${s//$'\t'/\\t}"
+  # The remaining C0 control bytes are legal in a filename but not raw inside a
+  # JSON string, so they are emitted as \u00XX escapes.
+  for (( i = 1; i < 32; i++ )); do
+    printf -v ch "\\$(printf '%03o' "$i")"
+    [[ "$s" == *"$ch"* ]] || continue
+    s="${s//"$ch"/$(printf '\\u%04x' "$i")}"
+  done
   printf '%s' "$s"
 }
 
-# move_unique <file> <dir>: move without ever clobbering an existing file.
-# Prints the basename the trace was stored under.
-move_unique() {
+# unique_name <file> <dir>: print the basename <file> would be stored under in
+# <dir>, never clobbering an existing file.
+unique_name() {
   local src="$1" dir="$2" base name i=1
   base="$(basename "$src")"
   name="$base"
@@ -173,6 +189,14 @@ move_unique() {
     name="${base%.md}~$i.md"
     i=$((i + 1))
   done
+  printf '%s\n' "$name"
+}
+
+# move_unique <file> <dir>: move without ever clobbering an existing file.
+# Prints the basename the trace was stored under.
+move_unique() {
+  local src="$1" dir="$2" name
+  name="$(unique_name "$src" "$dir")"
   mv "$src" "$dir/$name"
   printf '%s\n' "$name"
 }
@@ -193,16 +217,27 @@ if (( ${#pending[@]} == 0 )); then
 fi
 
 LEDGER="$TRACE_DIR/evaluations.jsonl"
+# The ledger is rewritten on every decision: an unreadable ledger would let a
+# later rewrite replace it with a partial copy, so bail out before any trace moves.
+[[ ! -e "$LEDGER" || -r "$LEDGER" ]] || fail "cannot read the ledger at $LEDGER"
 promoted=0; pruned=0; held=0
 
 # record <trace> <outcome> <score>
 # One line per trace: a trace that stays pending is scored again on the next run,
-# so its previous line is replaced instead of accumulating.
+# so its previous line is replaced instead of accumulating. <trace> is the name the
+# trace has while pending, so a trace re-scored under a suffixed storage name still
+# replaces its own line.
 record() {
-  local trace outcome="$2" score="$3" escaped
+  local trace outcome="$2" score="$3" escaped status=0
   escaped="$(json_escape "$1")"
   if [[ -f "$LEDGER" ]]; then
-    grep -Fv "\"trace\":\"$escaped\"" "$LEDGER" > "$LEDGER.next" || true
+    # grep exits 1 when every line matches; anything above that is an I/O error,
+    # and overwriting the ledger with the truncated copy would lose its history.
+    grep -Fv "\"trace\":\"$escaped\"" "$LEDGER" > "$LEDGER.next" || status=$?
+    if (( status > 1 )); then
+      rm -f "$LEDGER.next"
+      fail "cannot read the ledger at $LEDGER"
+    fi
     mv "$LEDGER.next" "$LEDGER"
   fi
   printf '{"trace":"%s","outcome":"%s","score":%d,"criteria":%d}\n' \
@@ -246,17 +281,20 @@ for file in "${pending[@]}"; do
           echo
         } > "$EMBERS_FILE"
       fi
-      stored="$(move_unique "$file" "$TRACE_DIR/promoted")"
+      stored="$(unique_name "$file" "$TRACE_DIR/promoted")"
+      # Write the embers entry from the pending trace *before* relocating it: a
+      # failed append must leave the trace pending so the next run retries instead
+      # of losing the promotion.
       {
         echo "## ${stored%.md}"
         echo
-        cat "$TRACE_DIR/promoted/$stored"
+        cat "$file"
         echo
       } >> "$EMBERS_FILE"
-      name="$stored"
+      mv "$file" "$TRACE_DIR/promoted/$stored"
       promoted=$((promoted + 1)) ;;
     pruned)
-      name="$(move_unique "$file" "$TRACE_DIR/pruned")"
+      move_unique "$file" "$TRACE_DIR/pruned" > /dev/null
       pruned=$((pruned + 1)) ;;
     *)
       held=$((held + 1)) ;;
