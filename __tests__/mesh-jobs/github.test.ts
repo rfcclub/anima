@@ -83,9 +83,13 @@ describe("ghReader", () => {
     writeFileSync(fakeGh, "#!/bin/sh\nprintf 'resolving...\\n' >&2\nsleep 10\n");
     chmodSync(fakeGh, 0o755);
     const reader = ghReader(async (args) => spawnGh(fakeGh, 100)(args), 100);
+    const started = Date.now();
     const error = await reader.pullRequest("rfcclub/anima", 80).then(() => null, (caught: unknown) => caught as Error);
     expect(error?.message).toMatch(/timed out after 100ms/);
     expect(error?.message).not.toMatch(/exited 143/);
+    // The shell forks `sleep`, which inherits the stderr write end and survives the kill; a drain that waits for the
+    // pipe to close waits out the whole sleep instead of the deadline (rfcclub/anima#426 review, a CI hang).
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 
   test("a 5xx from gh is thrown as a server error", async () => {

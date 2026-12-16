@@ -83,11 +83,51 @@ export function ghReader(run: GhRunner): GitHubReader {
   };
 }
 
+/**
+ * How long a pipe drain may wait after the child is gone. A process that forks (a shell wrapper, a pager) leaves a
+ * grandchild holding the write end past the kill, so a drain that waits for the pipe to close never returns.
+ */
+const DRAIN_GRACE_MS = 250;
+
+/**
+ * Reads a pipe while it runs and settles with the text read so far. The read starts immediately so the child never
+ * blocks on a full pipe, and `settle` bounds the wait for the closing write end.
+ */
+function drainPipe(stream: ReadableStream<Uint8Array>) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let closed = false;
+  const done = (async () => {
+    try {
+      for (;;) {
+        const { done: ended, value } = await reader.read();
+        if (ended) break;
+        text += decoder.decode(value, { stream: true });
+      }
+    } catch { /* the pipe died with the child */ }
+    closed = true;
+  })();
+  return {
+    async settle(graceMs: number): Promise<string> {
+      await Promise.race([done, Bun.sleep(graceMs)]);
+      // The write end outlived the child: stop reading and keep what arrived instead of gating the result on it.
+      if (!closed) await reader.cancel().catch(() => {});
+      return text;
+    },
+  };
+}
+
 /** Production runner: spawns `gh` with a timeout. */
 export function spawnGh(ghPath = Bun.which("gh") ?? "/opt/homebrew/bin/gh", timeoutMs = 60_000): GhRunner {
   return async (args) => {
     const proc = Bun.spawn([ghPath, ...args], { stdout: "pipe", stderr: "pipe", timeout: timeoutMs });
-    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    const out = drainPipe(proc.stdout);
+    const err = drainPipe(proc.stderr);
+    const code = await proc.exited;
+    // A grandchild that inherited the pipes survives the kill, so the drains are bounded rather than awaited outright
+    // (rfcclub/anima#426 review).
+    const [stdout, stderr] = await Promise.all([out.settle(DRAIN_GRACE_MS), err.settle(DRAIN_GRACE_MS)]);
     if (code !== 0) {
       // 143 is how Bun's spawn timeout kills the child, and it is the only reason gh dies that way here. The kill is
       // reported as a timeout even when gh had already written progress or a warning to stderr: an `exited 143: ...`
