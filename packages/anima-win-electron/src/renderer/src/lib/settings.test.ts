@@ -242,4 +242,20 @@ describe("saving the URL and the token together", () => {
     store.setApiToken("token-for-a");
     expect(tokenForSave(store, "http://a.example:3700", "   ")).toBe("");
   });
+
+  test("an emptied token field after an origin change does not erase the new origin's token", () => {
+    const store = createSettingsStore(memoryBackend());
+    store.setApiUrl("http://b.example:3700");
+    store.setApiToken("token-for-b");
+    // The form mounted while A was current and A has no token, so the field is empty.
+    store.setApiUrl("http://a.example:3700");
+    const mounted = store.getApiToken();
+    expect(mounted).toBe("");
+
+    const next = tokenForSave(store, "http://b.example:3700", mounted);
+    expect(next).toBeNull();
+    store.setApiUrl("http://b.example:3700");
+    if (next !== null) store.setApiToken(next);
+    expect(store.getApiToken()).toBe("token-for-b");
+  });
 });
