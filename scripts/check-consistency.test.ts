@@ -38,13 +38,17 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 function run(env: Record<string, string> = {}) {
+  // "cwd" is a spawn option, not an environment variable: it lets a test run
+  // the script from inside the BLADE directory with a relative path.
+  const { cwd, ...vars } = env;
   const proc = Bun.spawnSync(["bash", SCRIPT], {
+    cwd,
     env: {
       ...process.env,
       BLADE_DIR: blade,
       MEMORY_FILE: memory,
       REPORT_FILE: report,
-      ...env,
+      ...vars,
     },
   });
   return {
@@ -411,6 +415,65 @@ describe("check-consistency.sh", () => {
     expect(result.code).toBe(2);
     expect(result.err).toContain("..");
     expect(readFileSync(memory, "utf-8")).toBe(original);
+  });
+
+  test("a memory path expressed with .. through existing directories is accepted", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    const abel = join(blade, "..");
+
+    const result = run({ MEMORY_FILE: `${abel}/MEMORY.md` });
+
+    expect(result.code).toBe(0);
+    expect(result.report).toContain("Mismatches: 0");
+  });
+
+  test("a relative .. memory path run from the BLADE directory is accepted", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+
+    const result = run({ MEMORY_FILE: "../MEMORY.md", cwd: blade });
+
+    expect(result.code).toBe(0);
+    expect(result.report).toContain("Mismatches: 0");
+  });
+
+  test("a SCENT path expressed with .. through existing directories is accepted", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+
+    const result = run({ SCENT_DIR: `../BLADE/SCENT`, cwd: blade });
+
+    expect(result.code).toBe(0);
+    expect(result.report).toContain("Mismatches: 0");
+  });
+
+  test("a report destination spelled with a different letter case than SCENT is rejected", () => {
+    writeFileSync(join(scent, "2026-05-01.md"), "# voice: held em stance\n", "utf-8");
+    writeFileSync(memory, "# MEMORY\n\n- voice: held em stance\n", "utf-8");
+    // The string guard is case-sensitive; on a case-insensitive filesystem the
+    // kernel treats this directory as the real SCENT directory, so a new report
+    // would land among the residues and be parsed as one by the next run.
+    const variant = join(blade, "scent", "consistency-report.md");
+    const caseInsensitive = (() => {
+      try {
+        return (
+          Bun.spawnSync(["bash", "-c", `[[ "${join(blade, "scent")}" -ef "${scent}" ]]`]).exitCode === 0
+        );
+      } catch {
+        return false;
+      }
+    })();
+
+    const result = run({ REPORT_FILE: variant });
+
+    if (caseInsensitive) {
+      expect(result.code).toBe(2);
+      expect(result.err).toContain("SCENT");
+      expect(existsSync(join(scent, "consistency-report.md"))).toBe(false);
+    } else {
+      expect(result.code).toBe(0);
+    }
   });
 
   test("a memory topic may be padded with whitespace before its colon", () => {

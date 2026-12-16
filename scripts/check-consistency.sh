@@ -16,6 +16,10 @@
 # a later duplicate entry is not reported. Divergences list all of the topic's
 # entries so each one can be checked by hand.
 #
+# Both sides split the entry on the first colon and trim whitespace around the
+# topic, so "- a : done" is an entry for topic "a"; an earlier literal
+# "- a:" parse rejected that form. The looser parse is the documented rule.
+#
 # Known limitation: because MEMORY.md may extend a residue, a residue that is
 # itself the negated part of an entry is not detected. Residue "deploy:
 # approved" is consistent with "deploy: approved? no, rejected", and "done"
@@ -27,6 +31,10 @@
 # MEMORY_FILE or inside SCENT_DIR, and when it is the same file as MEMORY.md or
 # a residue (symlink or hardlink).
 #
+# Requires bash 3.2 or newer (the macOS default /bin/bash). The script uses
+# `local`, `[[ ]]`, `shopt` and `${array[@]+...}`; run it with bash, not sh:
+# under /bin/sh on Debian/Ubuntu (dash) it fails to parse.
+#
 # Usage: bash check-consistency.sh
 #   BLADE_DIR    BLADE root (default ~/agora/familia/abel/BLADE)
 #   MEMORY_FILE  MEMORY.md to validate against (default ~/agora/familia/abel/MEMORY.md)
@@ -34,7 +42,9 @@
 #   REPORT_FILE  report destination (default $BLADE_DIR/consistency-report.md)
 #
 # Exit codes: 0 clean, 1 mismatches found, 2 input error.
-# The report is overwritten on every run.
+# The report is overwritten on every run. A run that fails after the alias
+# guards have passed leaves an empty report rather than the previous run's
+# verdict, so a nonzero exit never leaves a stale "No mismatches" behind.
 
 set -euo pipefail
 
@@ -43,8 +53,20 @@ MEMORY_FILE="${MEMORY_FILE:-$HOME/agora/familia/abel/MEMORY.md}"
 SCENT_DIR="${SCENT_DIR:-$BLADE_DIR/SCENT}"
 REPORT_FILE="${REPORT_FILE:-$BLADE_DIR/consistency-report.md}"
 
+# Set once the alias guards below have proven the report is not one of the
+# inputs. From that point on a failed run clears the previous report, so a
+# stale "No mismatches" verdict cannot survive a nonzero exit. Until the guards
+# pass, the report file must not be touched at all.
+report_guarded=0
+
 die() {
   echo "check-consistency: $*" >&2
+  if [[ "$report_guarded" -eq 1 ]]; then
+    report_dir="$(dirname "$REPORT_FILE")"
+    if [[ -d "$report_dir" && -w "$report_dir" ]]; then
+      : > "$REPORT_FILE" 2>/dev/null || true
+    fi
+  fi
   exit 2
 }
 
@@ -95,23 +117,15 @@ report_canon="$(canonical_path "$REPORT_FILE")" ||
 
 # A ".." component that sits behind a path component which does not exist yet
 # would be resolved by the kernel after mkdir, changing what the path names.
-# Reject such paths outright instead of trying to compare them with the inputs
-# before the directories exist. This applies to every path variable, not only
-# REPORT_FILE: a MEMORY_FILE or SCENT_DIR carrying the same shape produces a
-# canonical form the alias guards cannot match against the real inputs, so the
-# report truncation below could then empty the real input file.
-case "/$MEMORY_FILE/" in
-  */../*) die "MEMORY_FILE must not contain '..': $MEMORY_FILE" ;;
-esac
-case "/$SCENT_DIR/" in
-  */../*) die "SCENT_DIR must not contain '..': $SCENT_DIR" ;;
-esac
-case "/$REPORT_FILE/" in
-  */../*) die "REPORT_FILE must not contain '..': $REPORT_FILE" ;;
-esac
-# canonical_path can leave ".." in the result when a symlink target puts it
-# behind a component that does not exist yet. Reject that form too: mkdir would
-# create the component and the kernel would then apply the "..".
+# canonical_path leaves such a ".." in its result, which is exactly the form to
+# reject: it is present only when the component in front of it is missing, so
+# the kernel would apply it later and name something the alias guards never
+# compared. Legitimate ".." paths (a relative "../MEMORY.md", or a path through
+# directories that all exist) are resolved by canonical_path and never reach
+# these checks. This applies to every path variable, not only REPORT_FILE: a
+# MEMORY_FILE or SCENT_DIR carrying the phantom shape produces a canonical form
+# the alias guards cannot match against the real inputs, so the report
+# truncation below could then empty the real input file.
 case "/$memory_canon/" in
   */../*) die "MEMORY_FILE must not contain '..': $MEMORY_FILE" ;;
 esac
@@ -129,9 +143,31 @@ if [[ "$report_canon" == "$scent_canon" || "$report_canon" == "$scent_canon"/* ]
   die "REPORT_FILE must not be inside the SCENT directory: $REPORT_FILE"
 fi
 
+# The string comparison above is case-sensitive; on a case-insensitive
+# filesystem (APFS, NTFS) a report directory spelled with different letter case
+# is the same directory to the kernel, so a new file would be created inside the
+# real SCENT directory and parsed as a residue by the next run. Compare the
+# report's nearest existing ancestor directories by inode as well: -ef is a
+# filesystem identity check and catches the case variant. Only existing
+# directories can be compared, which is exactly the set that matters: a
+# component that does not exist yet cannot be the SCENT directory.
+report_ancestor="$(dirname "$REPORT_FILE")"
+while :; do
+  if [[ -d "$report_ancestor" && "$report_ancestor" -ef "$SCENT_DIR" ]]; then
+    die "REPORT_FILE must not be inside the SCENT directory: $REPORT_FILE"
+  fi
+  case "$report_ancestor" in
+    "" | "." | "/" ) break ;;
+  esac
+  report_ancestor="$(dirname "$report_ancestor")"
+done
+unset report_ancestor
+
 # Path comparison misses hardlinks and case-insensitive aliases, which are the
 # same file with different names. Compare inodes instead, and only when the
-# report already exists: -ef is a filesystem identity check.
+# report already exists: -ef is a filesystem identity check. Case variants of
+# the SCENT directory that already exist are caught by the ancestor walk above;
+# a residue reached through a case variant is caught here.
 if [[ -e "$REPORT_FILE" ]]; then
   [[ ! "$REPORT_FILE" -ef "$MEMORY_FILE" ]] ||
     die "REPORT_FILE must not be the same file as MEMORY.md: $REPORT_FILE"
@@ -146,19 +182,18 @@ if [[ -e "$REPORT_FILE" ]]; then
   unset existing_residues residue_file
 fi
 
-# The alias guards above prove the report is not an input, so it is safe to
-# clear a previous report before the remaining input checks. A failed run must
-# not leave an old "No mismatches" report describing a state that is no longer
-# current. If the report directory does not exist, no stale report can exist.
+# The alias guards above prove the report is not an input, so from here on a
+# failed run may safely clear the previous report: a stale "No mismatches"
+# verdict must not survive a nonzero exit. die() truncates once this flag is
+# set, so every remaining failure path (input checks, an unreadable residue, an
+# unwritable destination) leaves an empty report rather than an old clean one.
+report_guarded=1
 report_dir="$(dirname "$REPORT_FILE")"
-if [[ -d "$report_dir" ]]; then
-  : > "$REPORT_FILE" || die "cannot write report: $REPORT_FILE"
-fi
 
 # Input errors use exit 2. Check readability, not just existence: a file that
 # exists but cannot be opened must not be mistaken for a mismatch run (exit 1).
-# This runs after the alias guards and the report truncation above so a failed
-# input check cannot leave a stale clean report behind.
+# This runs after the alias guards so a failed input check cannot leave a stale
+# clean report behind (die() clears it once report_guarded is set).
 [[ -f "$MEMORY_FILE" ]] || die "MEMORY.md not found: $MEMORY_FILE"
 [[ -r "$MEMORY_FILE" ]] || die "MEMORY.md not readable: $MEMORY_FILE"
 [[ -d "$SCENT_DIR" && -r "$SCENT_DIR" && -x "$SCENT_DIR" ]] ||
