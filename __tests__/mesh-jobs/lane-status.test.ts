@@ -205,10 +205,12 @@ describe("the status read reports the current block and the current approval", (
   });
 
   test("an edited, re-approved issue waits to start instead of hiding behind the old work", async () => {
-    // The work belongs to the older text; the issue has since been edited and approved again.
+    // The work belongs to the older text; the issue has since been edited and approved again. The dispatcher's
+    // gate is *any* open work for the issue, not just one for this digest (rfcclub/anima#801 review).
     blockedWork("no progress in 3 revise rounds", 7, "the old body");
     const { gh } = github([issue(7, "the new body", ["orca:approved"])], []);
-    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: { author: "worker", authorMeshId: "worker@mesh" } as never });
+    // The old work is blocked, not open, so the dispatcher would start the edited approval: the lane is not idle.
     expect(status.idle).toBe(false);
     expect(status.candidates.map((candidate) => candidate.issue)).toContain(7);
     // The old block answers the older approval: the fresh approval is not offered as its retry, but as unattempted
@@ -221,7 +223,7 @@ describe("the status read reports the current block and the current approval", (
     // The approval label wins: the issue is dispatchable now, so it must not be hidden behind the intent draft poll
     // (rfcclub/anima#801 review).
     const { gh } = github([issue(7, "body", ["orca:intent", "orca:approved"])], [issue(7, "body", ["orca:intent", "orca:approved"])]);
-    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh });
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: { author: "worker", authorMeshId: "worker@mesh" } as never });
     expect(status.idle).toBe(false);
     // It is offered once, as the approved start it is, never as an intent to approve.
     expect(status.candidates.map((candidate) => [candidate.issue, candidate.kind, candidate.reason]))
@@ -516,6 +518,55 @@ describe("a candidate says who can act, from the dispatcher's own bounded-step c
     store.setState(busy.workId, "running");
     const deferred = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
     expect(deferred.candidates.find((candidate) => candidate.issue === 14)!.action).toBe("owner");
+  });
+
+  test("an edited approval behind a live work is the owner's, and the lane stays idle", async () => {
+    // The dispatcher skips on *any* open work for the issue number, whatever its approval digest, except the one case
+    // it resolves: a single `queued` work that never started for older text is superseded and the edited approval
+    // starts (rfcclub/anima#801 review). The read must say the same thing, and count only its own starts as work.
+    const pool = { author: "worker", authorMeshId: "worker@mesh" } as unknown as MeshJobsWorkConfig;
+    for (const state of ["running", "checkpointed", "in-review"] as const) {
+      const live = store.createWork({ repo: "rfcclub/anima", issue: 60, approvedDigest: issueDigest12("old text"),
+        config: loadWorkConfig({ author: "worker" }) }).work;
+      store.setState(live.workId, state);
+      const { gh } = github([issue(60, "new text", ["orca:approved"])], []);
+      const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+      // The issue is still shown to the owner, but as the owner's decision: the read never promises the start.
+      expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[60, "owner"]]);
+      store.setState(live.workId, "accepted");
+    }
+
+    // A single queued work that never started for older text: the dispatcher supersedes it and starts the approval.
+    const stale = store.createWork({ repo: "rfcclub/anima", issue: 61, approvedDigest: issueDigest12("old text"),
+      config: loadWorkConfig({ author: "worker" }) }).work;
+    expect(store.getWork(stale.workId)!.sessionsUsed).toBe(0);
+    const queued = github([issue(61, "new text", ["orca:approved"])], []);
+    const started = await laneStatus({ store, repos: ["rfcclub/anima"], gh: queued.gh, work: pool });
+    expect(started.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[61, "lane"]]);
+    expect(started.idle).toBe(false);
+  });
+
+  test("an approved issue outside the configured lane label is never offered as a lane start", async () => {
+    // The dispatcher polls with `--label <laneLabel>` and drops an issue without it, so such an issue is never
+    // started; the read must not offer it as a start of its own (rfcclub/anima#801 review).
+    const pool = { author: "worker", authorMeshId: "worker@mesh" } as unknown as MeshJobsWorkConfig;
+    const { gh } = github([
+      issue(80, "outside", ["orca:approved"]),
+      issue(81, "inside", ["orca:approved", "orca:lane"]),
+    ], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool, laneLabel: "orca:lane" });
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[81, "lane"]]);
+  });
+
+  test("owner-only approvals keep the lane idle when it has nothing of its own to start", async () => {
+    // With only an `orca:assigned` approval and no pool author free, the lane can start nothing, so it is idle: the
+    // offer is still listed for the owner, but it must not suppress the idle signal (rfcclub/anima#801 review).
+    const pool = { author: "worker", authorMeshId: "worker@mesh" } as unknown as MeshJobsWorkConfig;
+    const { gh } = github([issue(81, "body 81", ["orca:approved", "orca:assigned"])], []);
+    const status = await laneStatus({ store, repos: ["rfcclub/anima"], gh, work: pool });
+    expect(status.candidates.map((candidate) => [candidate.issue, candidate.action])).toEqual([[81, "owner"]]);
+    expect(status.idle).toBe(true);
+    expect(store.listLaneEvents().filter((event) => event.kind === "idle")).toHaveLength(1);
   });
 
   test("the slot count uses the dispatcher's reviseStallMs, not the default", async () => {

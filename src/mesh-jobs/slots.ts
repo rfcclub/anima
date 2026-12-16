@@ -7,9 +7,19 @@
  */
 
 import type { MeshJobsWorkConfig } from "./config";
-import { DEFAULT_REVISE_STALL_MS, latestReviseProgressMs, type WorkEvent, type WorkRecord, type WorkStore } from "../work/store";
+import {
+  DEFAULT_REVISE_STALL_MS, latestReviseProgressMs, type WorkEvent, type WorkRecord, type WorkState, type WorkStore,
+} from "../work/store";
 
 const DAY_MS = 24 * 3_600_000;
+
+/**
+ * The states that make a work "open" for its issue: the dispatcher skips a start while any work for the same issue
+ * number is in one of them, whatever its approval digest. The status read applies the same set, so an edited,
+ * re-approved issue with a live work behind it is offered as the owner's, never as a start the dispatcher refuses
+ * (rfcclub/anima#801 review). Shared here rather than copied, so the two can never drift apart.
+ */
+export const ACTIVE_WORK_STATES: ReadonlySet<WorkState> = new Set(["queued", "running", "checkpointed", "in-review", "revising"]);
 
 /**
  * A blocked work is continued only while fewer *continued* works than this hold a slot. Only works that already

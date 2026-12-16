@@ -31,7 +31,9 @@ import { acquireWorkLock } from "../work/supervisor";
 import { ASSIGNED_LABEL, DEFAULT_STALE_CLAIM_MS, claimLabelFor, findClaimedLabels, hasForeignClaimLabel, parseClaimedAgent } from "../work/approval";
 import { createGhIssueClaimPort, type IssueClaimPort } from "../work/issue-claims";
 import { PARKED_LABEL } from "./labels";
-import { BACKLOG_IN_FLIGHT_LIMIT, continuedInFlight, freeAuthorsForNewWork, hasContinuedAfterLimit } from "./slots";
+import {
+  ACTIVE_WORK_STATES, BACKLOG_IN_FLIGHT_LIMIT, continuedInFlight, freeAuthorsForNewWork, hasContinuedAfterLimit,
+} from "./slots";
 import { laneStatus } from "./lane-status";
 import { blockNumber } from "../work/block-raise";
 import type { TreeRead } from "../work/stops";
@@ -58,7 +60,6 @@ const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const LABEL = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$/;
 const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const GITHUB_ACTOR_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:\[bot\])?$/;
-const ACTIVE_STATES: ReadonlySet<WorkState> = new Set(["queued", "running", "checkpointed", "in-review", "revising"]);
 
 export type PipelineDispatchMode = "label" | "assignee";
 
@@ -415,6 +416,9 @@ export async function recordLaneStatus(deps: IssueDispatchDeps): Promise<void> {
       ...(deps.store.listSessions ? { listSessions: (workId: string) => deps.store.listSessions!(workId) } : {}),
       // The agent budget a retry is bounded by: the same balance the dispatcher's reservation spends.
       ...(deps.store.agentBudget ? { agentBudget: (agent: string) => deps.store.agentBudget!(agent) } : {}),
+      // The write the dispatcher uses to supersede a queued work for older text: without it the read must assume an
+      // edited approval behind any open work stays for the owner (rfcclub/anima#801 review).
+      ...(deps.store.setState ? { setState: (workId: string, state: WorkState, reason?: string) => deps.store.setState!(workId, state, reason) } : {}),
     };
     await laneStatus({
       store, work: deps.work, repos: deps.config.repos, gh: deps.gh,
@@ -758,7 +762,7 @@ async function recoverCheckpointedWork(
         { ...(assigneeOpt?.assigneeMode ? { assigneeMode: assigneeOpt.assigneeMode } : {}), parkedLabel: config.parkedLabel ?? PARKED_LABEL }))) return false;
       if (!unchanged(fresh())) return false;
       const competing = store.listWorks().some((candidate) => candidate.workId !== record.workId &&
-        candidate.repo.toLowerCase() === repo.toLowerCase() && candidate.issue === issue && ACTIVE_STATES.has(candidate.state));
+        candidate.repo.toLowerCase() === repo.toLowerCase() && candidate.issue === issue && ACTIVE_WORK_STATES.has(candidate.state));
       if (competing) return false;
       if (config.dispatchMode === "assignee") {
         const verified = await verifyAssigneeDispatch(deps.gh, repo, "issue", issue, config.laneAssignee!, config.allowedAssigners!);
@@ -881,7 +885,7 @@ export async function dispatchApprovedIssues(deps: IssueDispatchDeps): Promise<n
     const digest = issueDigest(issue.body);
     const records = store.listWorks().filter((record) =>
       record.repo.toLowerCase() === repo.toLowerCase() && record.issue === issue.number);
-    let open = records.filter((record) => ACTIVE_STATES.has(record.state));
+    let open = records.filter((record) => ACTIVE_WORK_STATES.has(record.state));
     // A work that never started and was approved for older text is superseded by the edited issue.
     for (const stale of open.filter((r) => r.state === "queued" && r.sessionsUsed === 0 && !sameApprovalDigest(r.approvedDigest, digest))) {
       if (!store.setState) continue;

@@ -6,8 +6,9 @@
  * approved issue is waiting to start, the lane records one `idle` event for that candidate set, so a second poll in
  * the same idle stretch writes nothing.
  *
- * The candidate list is an offer, never a start: only an issue already labelled `orca:approved` and free of a work
- * for its current approval may be dispatched, and that decision stays with `dispatchApprovedIssues`.
+ * The candidate list is an offer, never a start: an issue is `lane` only when it carries the labels the dispatcher
+ * polls for, has no open work against it, and a configured author is free — the gates `dispatchApprovedIssues`
+ * applies — and even then the decision stays with the dispatcher.
  *
  * A blocked work is a candidate only in the classes that can ever take a bounded step, and whether the lane takes
  * that step itself is `boundedStep` — the dispatcher's own decision, over the same author pool, tree reader and
@@ -19,7 +20,7 @@ import type { GhRunner } from "./github";
 import type { MeshJobsWorkConfig } from "./config";
 import { PARKED_LABEL } from "./labels";
 import { boundedStep, type BoundedStepStore } from "./bounded-step";
-import { freeAuthorsForNewWork, slotsInUse } from "./slots";
+import { ACTIVE_WORK_STATES, freeAuthorsForNewWork, slotsInUse } from "./slots";
 import { blockRaiseStatus, blockReasonClass, currentBlockRaiseKey, type BlockReasonClass } from "../work/block-raise";
 import { ASSIGNED_LABEL, findClaimedLabels, issueDigest12 } from "../work/approval";
 import { sameApprovalDigest, type WorkStore } from "../work/store";
@@ -84,11 +85,11 @@ export function formatLaneStatus(status: LaneStatus): string {
 }
 
 /**
- * Whether a block's class is one the lane can ever follow with a bounded next step: a limit block may continue
- * within its continuation budget, and a "no progress" block may be retried once with another configured author. The
- * class alone does not make a block eligible — whether the step may be taken *now* is `boundedStep`, which reads the
- * same conditions the dispatcher does, and the candidates carry that answer as their `action`
- * (rfcclub/anima#801 review).
+ * Whether a block's class is one the lane can ever follow with a bounded next step: a limit block may continue while
+ * the work root is still there and the backlog has capacity, and a "no progress" block may be retried once with
+ * another configured author whose agent budget can pay for a session. The class alone does not make a block
+ * eligible — whether the step may be taken *now* is `boundedStep`, which reads the same conditions the dispatcher
+ * does, and the candidates carry that answer as their `action` (rfcclub/anima#801 review).
  *
  * A `start-expired` block is *not* of such a class: the work was blocked because its start-job re-dispatch bound
  * (`maxStartRedispatch`) was already spent, so there is no bounded step left — it is raised for a person.
@@ -139,7 +140,7 @@ function toIssue(raw: unknown): { number: number; title: string; body: string | 
 
 export interface LaneStatusDeps {
   store: Pick<WorkStore, "listWorks" | "listEvents" | "appendLaneEvent" | "latestLaneEvent"> &
-    Partial<Pick<WorkStore, "latestEndedSession" | "getStop" | "listSessions" | "agentBudget">>;
+    Partial<Pick<WorkStore, "latestEndedSession" | "getStop" | "listSessions" | "agentBudget" | "setState">>;
   repos: string[];
   gh: GhRunner;
   /**
@@ -251,9 +252,10 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
           if (!issue || !issue.labels.includes(label)) continue;
           // The owner parked it: never a candidate for a start or an approval.
           if (issue.labels.includes(parkedLabel)) continue;
-          // The dispatcher polls with the lane label too: an issue outside the lane is never started, so it is not
-          // offered as a candidate either (rfcclub/anima#801 review).
-          if (deps.laneLabel !== undefined && !issue.labels.includes(deps.laneLabel)) continue;
+          // The dispatcher's approved poll adds the lane label and drops an issue without it, so such an issue is
+          // never started and is not offered as a start here either. The intent poll reads no lane label, so this
+          // drop is the approved poll's alone (rfcclub/anima#801 review).
+          if (label === issueLabel && deps.laneLabel !== undefined && !issue.labels.includes(deps.laneLabel)) continue;
           // An issue carrying both labels is approved already: it is a start the work loop owes, so it is read from
           // the approved poll only and never offered again as an intent to approve (rfcclub/anima#801 review).
           if (label === intentLabel && issue.labels.includes(issueLabel)) continue;
@@ -277,8 +279,22 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     return works.some((work) => work.repo.toLowerCase() === repo.toLowerCase() && work.issue === issue.number &&
       sameApprovalDigest(work.approvedDigest, digest));
   };
-  const approvedWaiting = approved.some(({ repo, issue }) => !hasWork(repo, issue));
-  const idle = polled && slots === 0 && !approvedWaiting;
+  /**
+   * Whether the dispatcher would skip this issue because a work for it is still open, whatever its approval digest:
+   * `dispatchApprovedIssues` skips every issue with an active work ("work already active"), so an edited, re-approved
+   * issue behind a live work is not a start the lane makes (rfcclub/anima#801 review). The one exception is the one
+   * the dispatcher resolves itself: a single `queued` work that never started, approved for older text, is
+   * superseded and the edited approval is started. Both read the shared active-state set, so the two can never
+   * disagree.
+   */
+  const openWorkBlocksStart = (repo: string, issue: { number: number; body: string | null }): boolean => {
+    const open = works.filter((work) => work.repo.toLowerCase() === repo.toLowerCase() && work.issue === issue.number &&
+      ACTIVE_WORK_STATES.has(work.state));
+    if (open.length === 0) return false;
+    const digest = issueDigest12(issue.body ?? "");
+    return !(open.length === 1 && open[0]!.state === "queued" && open[0]!.sessionsUsed === 0 &&
+      !sameApprovalDigest(open[0]!.approvedDigest, digest) && Boolean(store.setState));
+  };
 
   const candidates: LaneCandidate[] = [];
   // A blocked work whose approval is still open is an approved candidate. Whether the lane may take the next step on
@@ -319,9 +335,10 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
   /**
    * Whether the dispatcher starts this unattempted approval on its own. A `lane` offer must survive every gate the
    * dispatcher applies before it enqueues a start job, or the read promises a start that never happens: an
-   * `orca:assigned` issue, one carrying any `claimed:<agent>` label, one created before `notBefore`, or a pool with
-   * no free author is the owner's to decide. `assignee` mode additionally needs a remote verification of the assigning
-   * actor, which this read does not make, so those starts are offered to the owner too (rfcclub/anima#801 review).
+   * `orca:assigned` issue, one carrying any `claimed:<agent>` label, one created before `notBefore`, one behind a work
+   * that is still open, or a pool with no free author is the owner's to decide. `assignee` mode additionally needs a
+   * remote verification of the assigning actor, which this read does not make, so those starts are offered to the
+   * owner too (rfcclub/anima#801 review).
    */
   const startAction = (repo: string, issue: NonNullable<ReturnType<typeof toIssue>>): CandidateAction => {
     if (deps.dispatchMode === "assignee") return "owner";
@@ -331,6 +348,10 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     if (notBefore !== undefined && !(typeof issue.createdAt === "string" && Date.parse(issue.createdAt) >= notBefore)) {
       return "owner";
     }
+    // A work for the same issue is still open, whatever its approval digest: the dispatcher skips the start
+    // ("work already active"), so an edited, re-approved issue behind a live work is the owner's to resolve
+    // (rfcclub/anima#801 review).
+    if (openWorkBlocksStart(repo, issue)) return "owner";
     // No configured author pool, or every author busy with a pull request: the dispatcher defers the start.
     if (!deps.work || freeAuthorsForNewWork(
       { listWorks: () => works, listEvents: (workId) => store.listEvents(workId) }, deps.work, now(), reviseStallMs,
@@ -363,6 +384,12 @@ export async function laneStatus(deps: LaneStatusDeps): Promise<LaneStatus> {
     candidates.push({ kind: "intent", repo, issue: issue.number, title: issue.title, createdAt: issue.createdAt,
       reason: "complete-intent", action: "owner" });
   }
+
+  // The lane is idle only when it holds no slot and offers itself no start: an approved issue the dispatcher's gates
+  // would refuse (or one behind a still-open work) is the owner's, so it never keeps the lane from being called idle
+  // (rfcclub/anima#801 review).
+  const approvedWaiting = approvedCandidates.some((candidate) => candidate.reason === "unattempted" && candidate.action === "lane");
+  const idle = polled && slots === 0 && !approvedWaiting;
 
   // An idle *stretch* is what is recorded, not the last fingerprint: the stretch ends when the lane stops being idle,
   // and the next idle poll — even with the same candidates — starts a new one (rfcclub/anima#801 review).

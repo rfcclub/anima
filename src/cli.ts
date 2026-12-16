@@ -199,6 +199,11 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
             store, work, readTree: gitInTree, maxStartRedispatch: pipeline.maxStartRedispatch,
             repos: pipeline.repos, gh: spawnGh(),
             issueLabel: pipeline.issueLabel, intentLabel: pipeline.intentLabel, parkedLabel: pipeline.parkedLabel,
+            // The dispatcher's own bounds, so this one caller does not read against the defaults (rfcclub/anima#801
+            // review): the same stall window it counts slots with, and the same start gates it applies.
+            ...(pipeline.laneLabel === undefined ? {} : { laneLabel: pipeline.laneLabel }),
+            reviseStallMs: work.reviseStallMs, notBefore: pipeline.notBefore,
+            ...(pipeline.dispatchMode === undefined ? {} : { dispatchMode: pipeline.dispatchMode }),
           });
           process.stdout.write(`${formatLaneStatus(status)}\n`);
         } finally {
