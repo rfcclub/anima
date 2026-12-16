@@ -89,7 +89,13 @@ export function spawnGh(ghPath = Bun.which("gh") ?? "/opt/homebrew/bin/gh", time
     const proc = Bun.spawn([ghPath, ...args], { stdout: "pipe", stderr: "pipe", timeout: timeoutMs });
     const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     if (code !== 0) {
-      if (code === 143 && stderr.trim() === "") throw new Error(`gh ${args.slice(0, 2).join(" ")} timed out after ${timeoutMs}ms`);
+      // 143 is how Bun's spawn timeout kills the child, and it is the only reason gh dies that way here. The kill is
+      // reported as a timeout even when gh had already written progress or a warning to stderr: an `exited 143: ...`
+      // string would not be recognised as an outage (rfcclub/anima#426 review).
+      if (code === 143) {
+        const said = stderr.trim().slice(0, 200);
+        throw new Error(`gh ${args.slice(0, 2).join(" ")} timed out after ${timeoutMs}ms${said ? `: ${said}` : ""}`);
+      }
       throw new Error(`gh ${args.slice(0, 2).join(" ")} exited ${code}: ${stderr.trim().slice(0, 200)}`);
     }
     return stdout;

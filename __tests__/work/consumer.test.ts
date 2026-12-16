@@ -429,7 +429,7 @@ describe("a remote read before the session (#426)", () => {
 
   test("a failing pull-request lookup releases the claim with its reason before any session", async () => {
     const { handler, executor } = handlerWith({
-      github: { ...github, pullRequest: async () => { throw new Error("error connecting to the api host"); } },
+      github: { ...github, pullRequest: async () => { throw new Error("error connecting to ghes.example.test:443"); } },
     });
     const revise = revising();
     const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
@@ -450,7 +450,27 @@ describe("a remote read before the session (#426)", () => {
 
   test("a failing revision feedback check releases the claim with its reason", async () => {
     const { handler } = handlerWith({
-      validateRevision: async () => { throw new Error("error connecting to the api host"); },
+      validateRevision: async () => { throw new Error("error connecting to ghes.example.test:443"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+  });
+
+  test("the gh runner's own timeout text is a transient remote read, not a verdict", async () => {
+    // The exact message spawnGh throws when Bun's spawn deadline kills gh (src/mesh-jobs/github.ts).
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh pr view timed out after 60000ms"); },
+    });
+    const revise = revising();
+    const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
+    expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
+    expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
+  });
+
+  test("GitHub's rate limit answer is a transient remote read", async () => {
+    const { handler } = handlerWith({
+      validateRevision: async () => { throw new Error("gh: API rate limit exceeded for 203.0.113.7. (HTTP 403)"); },
     });
     const revise = revising();
     const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
@@ -465,24 +485,6 @@ describe("a remote read before the session (#426)", () => {
     const result = await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
     expect(result).toEqual({ kind: "release", reason: "revision feedback check failed" });
     expect(store.getWork("wabc1234ef0")!.state).toBe("revising");
-  });
-
-  test("a successful feedback check after a failed one resets the consecutive-failure count", async () => {
-    let fail = true;
-    const { handler } = handlerWith({
-      validateRevision: async () => {
-        if (fail) throw new Error("error connecting to the api host");
-        return { ok: true };
-      },
-    });
-    const revise = revising();
-    expect((await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() })).kind).toBe("release");
-    fail = false;
-    await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() });
-    fail = true;
-    const outcomes = [];
-    for (let i = 0; i < 5; i++) outcomes.push((await handler.run({ worker: "finn", claim, job: revise, jobs: new FakeJobs() })).kind);
-    expect(outcomes).toEqual(Array(5).fill("release"));
   });
 
   test("a permanent misconfiguration is not released forever: after the bound the work blocks with the cause", async () => {
@@ -516,7 +518,7 @@ describe("a remote read before the session (#426)", () => {
     // answered every time must never accumulate its way into the bound (rfcclub/anima#426 review).
     let fail = true;
     const { handler } = handlerWith({
-      validateRevision: async () => { if (fail) throw new Error("error connecting to the api host"); return { ok: true }; },
+      validateRevision: async () => { if (fail) throw new Error("error connecting to ghes.example.test:443"); return { ok: true }; },
     });
     const revise = revising();
     const retries = () => store.countEventsSince("wabc1234ef0",
@@ -539,7 +541,7 @@ describe("a remote read before the session (#426)", () => {
     executor.results.push({ stopCause: "done", iterations: 1, execMs: 100, cessation: "proven" });
     const { jobs, consumer } = build({
       executor,
-      evidence: async () => { throw new Error("error connecting to the api host"); },
+      evidence: async () => { throw new Error("error connecting to ghes.example.test:443"); },
     });
     jobs.queued.push(workJob());
     await consumer.tick();

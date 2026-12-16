@@ -168,7 +168,8 @@ const PR_GONE = /could not resolve to a pull ?request with the number/i;
  * that happens to match one of these strings would be released up to `MAX_TRANSIENT_RELEASES` times and then blocked.
  */
 const TRANSIENT_ERROR_PATTERNS = [
-  /error connecting to api\.github\.com/i,
+  // A failed connection to any host: gh words this with the API base it was pointed at, so a GHES host must match too.
+  /error connecting to \S/i,
   /getaddrinfo/i,
   /ENOTFOUND/i,
   /EAI_AGAIN/i,
@@ -177,9 +178,14 @@ const TRANSIENT_ERROR_PATTERNS = [
   /ETIMEDOUT/i,
   /ENETUNREACH/i,
   /socket hang up/i,
-  /timed out/i,
+  // A deadline kill, worded either by the gh runner (`gh pr view timed out after 60000ms`) or by a transport.
+  /timed out(?: after \d+\s*ms)?/i,
+  // A GitHub 5xx, as gh prints it (`gh: Server Error (HTTP 502)`).
   /HTTP 50\d/i,
   /gh: Server Error/i,
+  // GitHub's rate limit answer, which is a 403 but an outage in practice: the same call succeeds after the window.
+  /API rate limit exceeded/i,
+  /secondary rate limit/i,
 ];
 function isTransientRemoteError(text: string): boolean {
   return TRANSIENT_ERROR_PATTERNS.some((re) => re.test(text));

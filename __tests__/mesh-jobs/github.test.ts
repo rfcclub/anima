@@ -76,6 +76,18 @@ describe("ghReader", () => {
     await expect(reader.pullRequest("rfcclub/anima", 80)).rejects.toThrow(/timed out after 100ms/);
   });
 
+  test("a gh killed at the deadline is a timeout even when it wrote to stderr", async () => {
+    // Bun's spawn timeout is the only reason gh dies 143 in this runner; whatever gh wrote before the kill must not
+    // turn the outage into an unrecognised `exited 143` string (rfcclub/anima#426 review).
+    const fakeGh = join(root, "fake-gh-noisy.sh");
+    writeFileSync(fakeGh, "#!/bin/sh\nprintf 'resolving...\\n' >&2\nsleep 10\n");
+    chmodSync(fakeGh, 0o755);
+    const reader = ghReader(async (args) => spawnGh(fakeGh, 100)(args), 100);
+    const error = await reader.pullRequest("rfcclub/anima", 80).then(() => null, (caught: unknown) => caught as Error);
+    expect(error?.message).toMatch(/timed out after 100ms/);
+    expect(error?.message).not.toMatch(/exited 143/);
+  });
+
   test("a 5xx from gh is thrown as a server error", async () => {
     const fakeGh = join(root, "fake-gh.sh");
     writeFileSync(fakeGh, "#!/bin/sh\nprintf 'gh: Server Error (HTTP 502)\n' >&2\nexit 1\n");
